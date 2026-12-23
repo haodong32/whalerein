@@ -59,6 +59,12 @@ pub enum AppAction {
     RevokeDevice,
     /// Revoke this device's grant for exactly one Cloud Host.
     RevokeCloudHost { host_id: String },
+    /// Remove exactly one Standalone Host from this device.
+    ///
+    /// Only the target Host's pin, grant and Host-scoped local cache are
+    /// cleared; the other paired Hosts, the instance and its CA stay. Removing
+    /// the last Host leaves the instance unpaired but kept.
+    RemoveStandaloneHost { host_id: String },
 
     /// Start a Standalone pairing from one invitation URI.
     ///

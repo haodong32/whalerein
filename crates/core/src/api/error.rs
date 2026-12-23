@@ -117,6 +117,31 @@ pub enum CoreError {
     Config(String),
     #[error("client environment: {0}")]
     Configuration(Box<ConfigurationError>),
+    /// The peer presented a TLS certificate this client does not trust. A
+    /// self-hosted deployment with an imported CA is the documented recovery.
+    #[error("the TLS certificate presented by the server is not trusted")]
+    TlsUntrusted,
+    /// The operating system denied local-network access (for example the iOS
+    /// or Android local-network permission).
+    #[error("the local network denied the connection")]
+    LocalNetworkDenied,
+    /// The invitation names a different self-hosted Access origin than the one
+    /// this instance is already bound to.
+    #[error("the invitation belongs to a different self-hosted server: {bound_origin}")]
+    ServerMismatch {
+        /// Canonical origin this instance is currently bound to.
+        bound_origin: String,
+    },
+    /// The invitation or enrollment token is past its deadline.
+    #[error("the invitation has expired")]
+    InvitationExpired,
+    /// The invitation or enrollment token is invalid, unknown or already used.
+    #[error("the invitation is invalid or was already used")]
+    InvitationInvalid,
+    /// A bound `https://` origin would silently become the same-authority
+    /// plaintext `http://` origin.
+    #[error("refusing to downgrade a bound HTTPS origin to plaintext HTTP")]
+    InsecureDowngrade,
 }
 
 impl CoreError {
@@ -187,6 +212,12 @@ impl CoreError {
             Self::Internal(_) => "internal",
             Self::Config(_) => "invalid_configuration",
             Self::Configuration(error) => error.code(),
+            Self::TlsUntrusted => "tls_untrusted",
+            Self::LocalNetworkDenied => "local_network_denied",
+            Self::ServerMismatch { .. } => "server_mismatch",
+            Self::InvitationExpired => "invitation_expired",
+            Self::InvitationInvalid => "invitation_invalid",
+            Self::InsecureDowngrade => "insecure_downgrade",
         }
     }
 
@@ -211,6 +242,11 @@ impl CoreError {
             | Self::RemovalReviewRequired(_) => "cloud",
             Self::Revoked | Self::RevokedRetentionUnverified => "access",
             Self::QuotaExhausted { .. } => "access",
+            Self::TlsUntrusted | Self::LocalNetworkDenied => "transport",
+            Self::ServerMismatch { .. }
+            | Self::InvitationExpired
+            | Self::InvitationInvalid
+            | Self::InsecureDowngrade => "core",
             _ => "core",
         }
     }
@@ -257,6 +293,10 @@ impl CoreError {
             Self::Host { code: None, .. }
             | Self::Source { code: None, .. }
             | Self::Api { code: None, .. } => 1,
+            Self::TlsUntrusted | Self::LocalNetworkDenied => 5,
+            Self::ServerMismatch { .. } => 4,
+            Self::InvitationExpired => 7,
+            Self::InvitationInvalid | Self::InsecureDowngrade => 2,
         }
     }
 
@@ -308,6 +348,10 @@ impl CoreError {
             | Self::Source { code: None, .. }
             | Self::Api { code: None, .. } => "retry",
             Self::Cache(_) | Self::Security(_) | Self::Internal(_) => "retry",
+            Self::TlsUntrusted | Self::InsecureDowngrade | Self::InvitationInvalid => "fix_input",
+            Self::LocalNetworkDenied => "retry",
+            Self::ServerMismatch { .. } => "reauth",
+            Self::InvitationExpired => "restart_pairing",
         }
     }
 
@@ -418,6 +462,11 @@ impl From<AccessError> for CoreError {
             };
         }
         match error.kind {
+            // TLS trust and local-network denial are transport facts with their
+            // own recovery paths. A code-bearing response keeps its explicit
+            // conversation above; these variants never carry one.
+            AccessErrorKind::TlsUntrusted => Self::TlsUntrusted,
+            AccessErrorKind::NetworkDenied => Self::LocalNetworkDenied,
             AccessErrorKind::NotSent | AccessErrorKind::Transport => {
                 Self::Unavailable(error.message)
             }
@@ -436,6 +485,45 @@ impl From<AccessError> for CoreError {
             }
             AccessErrorKind::Protocol => Self::Internal(error.message),
         }
+    }
+}
+
+impl CoreError {
+    /// Classify one invitation-URI parse failure as an invitation outcome.
+    ///
+    /// Invitation pairing is the only caller that parses this grammar, so a
+    /// malformed or unsupported link is the invitation itself being invalid —
+    /// a "request a fresh QR" outcome rather than a generic input failure.
+    pub(crate) fn from_invitation_parse(error: PairingError) -> Self {
+        match error {
+            PairingError::InvalidUri | PairingError::UnsupportedVersion => Self::InvitationInvalid,
+            other => Self::from(other),
+        }
+    }
+
+    /// Classify one Standalone invitation claim failure as an invitation
+    /// outcome, when Access proved the invitation itself is unusable.
+    ///
+    /// Access answers an expired invitation with HTTP 410 / `expired`, an
+    /// unknown one with 404, and an already-redeemed one with 409 and a stable
+    /// message. These are actionable pairing outcomes (request a fresh QR), not
+    /// generic availability or not-found failures, so the claim paths check
+    /// this first and keep their existing terminal-pairing classification for
+    /// every other failure.
+    pub(crate) fn invitation_claim_classification(error: &AccessError) -> Option<Self> {
+        if matches!(error.code, Some(ErrorCode::Expired)) || error.status == Some(410) {
+            return Some(Self::InvitationExpired);
+        }
+        if error.kind == AccessErrorKind::Http && error.status == Some(404) {
+            return Some(Self::InvitationInvalid);
+        }
+        let message = error.message.to_ascii_lowercase();
+        if error.kind == AccessErrorKind::Http
+            && (message.contains("already used") || message.contains("token used"))
+        {
+            return Some(Self::InvitationInvalid);
+        }
+        None
     }
 }
 
@@ -706,6 +794,14 @@ impl CoreError {
             Self::Configuration(Box::new(ConfigurationError::AuthorityOverride {
                 environment: String::new(),
             })),
+            Self::TlsUntrusted,
+            Self::LocalNetworkDenied,
+            Self::ServerMismatch {
+                bound_origin: String::new(),
+            },
+            Self::InvitationExpired,
+            Self::InvitationInvalid,
+            Self::InsecureDowngrade,
         ];
         // Every protocol `ErrorCode` variant can surface through a Host,
         // Source or Access boundary; `channel_replaced` uses wire value 220.
@@ -1362,5 +1458,136 @@ mod classification_tests {
         assert_eq!(info.action, error_code_action(ErrorCode::Unavailable));
         assert_eq!(info.exit_code, error_code_exit_code(ErrorCode::Unavailable));
         assert_eq!(classify_error_code("not_a_wire_code"), None);
+    }
+
+    fn access_error(
+        kind: AccessErrorKind,
+        status: Option<u16>,
+        code: Option<ErrorCode>,
+        message: &str,
+    ) -> AccessError {
+        AccessError {
+            kind,
+            status,
+            code,
+            message: message.to_owned(),
+            reason: String::new(),
+            meter: None,
+            reset_at: None,
+            retry_after_ms: None,
+        }
+    }
+
+    #[test]
+    fn standalone_transport_failures_keep_their_own_codes() {
+        let tls = CoreError::from(access_error(
+            AccessErrorKind::TlsUntrusted,
+            None,
+            None,
+            "certificate",
+        ));
+        assert_eq!(tls.code(), "tls_untrusted");
+        assert_eq!(tls.exit_code(), 5);
+        assert_eq!(tls.action(), "fix_input");
+        assert_eq!(tls.source_layer(), "transport");
+
+        let denied = CoreError::from(access_error(
+            AccessErrorKind::NetworkDenied,
+            None,
+            None,
+            "local network",
+        ));
+        assert_eq!(denied.code(), "local_network_denied");
+        assert_eq!(denied.exit_code(), 5);
+        assert_eq!(denied.action(), "retry");
+        assert_eq!(denied.source_layer(), "transport");
+
+        // A plain transport failure keeps the existing availability mapping.
+        let generic = CoreError::from(access_error(AccessErrorKind::NotSent, None, None, "down"));
+        assert_eq!(generic.code(), "unavailable");
+    }
+
+    #[test]
+    fn standalone_server_and_invitation_codes_follow_the_core_tables() {
+        let mismatch = CoreError::ServerMismatch {
+            bound_origin: "https://bound.test/".into(),
+        };
+        assert_eq!(mismatch.code(), "server_mismatch");
+        assert_eq!(mismatch.exit_code(), 4);
+        assert_eq!(mismatch.action(), "reauth");
+        assert_eq!(mismatch.source_layer(), "core");
+
+        let expired = CoreError::InvitationExpired;
+        assert_eq!(expired.code(), "invitation_expired");
+        assert_eq!(expired.exit_code(), 7);
+        assert_eq!(expired.action(), "restart_pairing");
+
+        let invalid = CoreError::from_invitation_parse(crate::pairing::PairingError::InvalidUri);
+        assert_eq!(invalid.code(), "invitation_invalid");
+        assert_eq!(invalid.exit_code(), 2);
+        assert_eq!(invalid.action(), "fix_input");
+        assert_eq!(
+            CoreError::from_invitation_parse(crate::pairing::PairingError::UnsupportedVersion)
+                .code(),
+            "invitation_invalid"
+        );
+        // Other pairing errors keep their existing classification.
+        assert!(matches!(
+            CoreError::from_invitation_parse(crate::pairing::PairingError::Cancelled),
+            CoreError::PairingCancelled
+        ));
+
+        let downgrade = CoreError::InsecureDowngrade;
+        assert_eq!(downgrade.code(), "insecure_downgrade");
+        assert_eq!(downgrade.exit_code(), 2);
+        assert_eq!(downgrade.action(), "fix_input");
+    }
+
+    #[test]
+    fn invitation_claim_failures_map_to_expired_or_invalid() {
+        let expired = access_error(
+            AccessErrorKind::Http,
+            Some(410),
+            Some(ErrorCode::Expired),
+            "pairing token expired",
+        );
+        assert!(matches!(
+            CoreError::invitation_claim_classification(&expired),
+            Some(CoreError::InvitationExpired)
+        ));
+        // The protocol code alone proves expiry even without a 410.
+        let expired_code = access_error(
+            AccessErrorKind::Protocol,
+            None,
+            Some(ErrorCode::Expired),
+            "expired",
+        );
+        assert!(matches!(
+            CoreError::invitation_claim_classification(&expired_code),
+            Some(CoreError::InvitationExpired)
+        ));
+        let unknown = access_error(AccessErrorKind::Http, Some(404), None, "not found");
+        assert!(matches!(
+            CoreError::invitation_claim_classification(&unknown),
+            Some(CoreError::InvitationInvalid)
+        ));
+        let used = access_error(
+            AccessErrorKind::Http,
+            Some(409),
+            Some(ErrorCode::Conflict),
+            "pairing token already used",
+        );
+        assert!(matches!(
+            CoreError::invitation_claim_classification(&used),
+            Some(CoreError::InvitationInvalid)
+        ));
+        // An unrelated conflict is not an invitation outcome.
+        let conflict = access_error(
+            AccessErrorKind::Http,
+            Some(409),
+            Some(ErrorCode::Conflict),
+            "another claim on this invitation is in progress",
+        );
+        assert!(CoreError::invitation_claim_classification(&conflict).is_none());
     }
 }

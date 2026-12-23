@@ -207,6 +207,14 @@ pub struct PairingSnapshot {
 pub struct HostRow {
     pub host_id: String,
     pub display_name: String,
+    /// Hybrid peer fingerprint confirmed during pairing. Empty when the Host
+    /// has not been pinned yet.
+    #[serde(default)]
+    pub fingerprint: String,
+    /// Standalone Access origin this Host is bound through, canonicalized.
+    /// `None` for Cloud rows: a Cloud route is not a self-hosted origin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_origin: Option<String>,
     pub online: bool,
     pub protocol_version: u32,
     pub agent_count: u32,

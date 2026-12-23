@@ -231,9 +231,28 @@ impl WsSettings {
     ///
     /// The raw URL must name an explicit authority; hostless and
     /// backslash-ambiguous spellings are rejected before `Url` normalization.
+    ///
+    /// Kept as the strict default; the instance-scoped path selects the policy
+    /// with [`WsSettings::from_access_url_with_policy`].
+    #[allow(dead_code)]
     pub fn from_access_url(value: &str) -> Result<Self, AccessError> {
-        let endpoint =
-            whalerein_endpoint::websocket_from_access(value).map_err(access_url_error)?;
+        Self::from_access_url_with_policy(
+            value,
+            whalerein_endpoint::TransportSecurityPolicy::StrictHttps,
+        )
+    }
+
+    /// Derive the WebSocket endpoint under an explicit transport policy.
+    ///
+    /// A Standalone instance bound to a plaintext Access origin derives a
+    /// plaintext endpoint on the same host and port; the scheme is never
+    /// silently rewritten in either direction.
+    pub fn from_access_url_with_policy(
+        value: &str,
+        policy: whalerein_endpoint::TransportSecurityPolicy,
+    ) -> Result<Self, AccessError> {
+        let endpoint = whalerein_endpoint::websocket_from_access_with_policy(value, policy)
+            .map_err(access_url_error)?;
         Ok(Self {
             endpoint,
             ca_pem: None,
@@ -246,8 +265,22 @@ impl WsSettings {
 
     /// Parse an explicit endpoint. `ws`/`wss` and `http`/`https` are accepted;
     /// the path is always normalized to [`whalerein_endpoint::WS_PATH`].
+    /// Kept as the strict default; the instance-scoped path selects the policy
+    /// with [`WsSettings::parse_with_policy`].
+    #[allow(dead_code)]
     pub fn parse(value: &str) -> Result<Self, AccessError> {
-        let endpoint = whalerein_endpoint::normalized_websocket_url(value)
+        Self::parse_with_policy(
+            value,
+            whalerein_endpoint::TransportSecurityPolicy::StrictHttps,
+        )
+    }
+
+    /// Parse an explicit endpoint under an explicit transport policy.
+    pub fn parse_with_policy(
+        value: &str,
+        policy: whalerein_endpoint::TransportSecurityPolicy,
+    ) -> Result<Self, AccessError> {
+        let endpoint = whalerein_endpoint::normalized_websocket_url_with_policy(value, policy)
             .map_err(websocket_endpoint_error)?;
         Ok(Self {
             endpoint,
@@ -2243,6 +2276,15 @@ fn verify_subprotocol<B>(
 
 fn handshake_error(error: &tokio_tungstenite::tungstenite::Error) -> AccessError {
     use tokio_tungstenite::tungstenite::Error;
+    // TLS trust and platform local-network denial are decided from the error
+    // chain before the WebSocket-specific mapping, so a self-signed or
+    // permission-denied failure stays distinguishable from an outage.
+    if super::http::is_certificate_rejection(error) {
+        return AccessError::tls_untrusted();
+    }
+    if super::http::is_network_denial(error) {
+        return AccessError::network_denied();
+    }
     match error {
         Error::Http(response) => match response.status().as_u16() {
             status @ (401 | 403) => AccessError {
@@ -2325,6 +2367,8 @@ fn disconnected_from(error: &AccessError, stable: bool) -> Outcome {
     let (reason, reason_code) = match error.kind {
         super::AccessErrorKind::Timeout | super::AccessErrorKind::WaitTimeout => ("timeout", -1),
         super::AccessErrorKind::Transport => ("io_error", -1),
+        super::AccessErrorKind::TlsUntrusted => ("tls_untrusted", -1),
+        super::AccessErrorKind::NetworkDenied => ("local_network_denied", -1),
         _ => ("transport_closed", -1),
     };
     Outcome::Disconnected {

@@ -162,5 +162,11 @@ internal fun ErrorCode.wireName(): String = when (this) {
     ErrorCode.STALE_CATALOG -> "stale_catalog"
     ErrorCode.NOT_OPEN -> "not_open"
     ErrorCode.UNKNOWN_SCENARIO -> "unknown_scenario"
+    ErrorCode.TLS_UNTRUSTED -> "tls_untrusted"
+    ErrorCode.LOCAL_NETWORK_DENIED -> "local_network_denied"
+    ErrorCode.SERVER_MISMATCH -> "server_mismatch"
+    ErrorCode.INVITATION_EXPIRED -> "invitation_expired"
+    ErrorCode.INVITATION_INVALID -> "invitation_invalid"
+    ErrorCode.INSECURE_DOWNGRADE -> "insecure_downgrade"
     ErrorCode.OTHER -> "other"
 }

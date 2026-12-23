@@ -11,9 +11,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::api::{
     Cancellation, CommandHandle, CoreError, CoreResult, CreateSessionInput, DownloadOutcome,
-    DownloadProgress, InputKind, ObservationInterests, PairingDecision, PairingOutcome,
-    PairingPrompt, PendingQueueAction, QuestionAnswer, SendReply, SessionCapabilities,
-    SessionEvent, WaitObservation, WaitReason,
+    DownloadProgress, InputKind, InvitationPreflight, ObservationInterests, PairingDecision,
+    PairingOutcome, PairingPrompt, PendingQueueAction, QuestionAnswer, SendReply,
+    SessionCapabilities, SessionEvent, WaitObservation, WaitReason,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -1071,6 +1071,9 @@ impl AppController {
             AppAction::ForgetLocalDevice => self.forget_identity(ForgetMode::LocalOnly).await,
             AppAction::RevokeDevice => self.revoke_device().await,
             AppAction::RevokeCloudHost { host_id } => self.revoke_cloud_host(&host_id).await,
+            AppAction::RemoveStandaloneHost { host_id } => {
+                self.remove_standalone_host(&host_id).await
+            }
             AppAction::PairingStart { invitation } => self.pairing_start(&invitation).await,
             AppAction::PairingDecide {
                 approved,
@@ -1321,6 +1324,19 @@ impl AppController {
             self.record_access_failure(error);
         }
         result
+    }
+
+    /// Report what one invitation would do without starting a pairing attempt.
+    ///
+    /// A shell calls this from the camera/paste flow so the confirmation sheet
+    /// is driven by Core policy: plaintext warning, local-network hint and a
+    /// bound-origin conflict. Nothing is persisted and no network call happens.
+    pub async fn pairing_preflight(&self, uri: &str) -> AppResult<InvitationPreflight> {
+        self.shared
+            .backend
+            .pairing_preflight(uri)
+            .await
+            .map_err(AppError::from)
     }
 }
 

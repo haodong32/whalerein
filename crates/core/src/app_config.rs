@@ -26,6 +26,9 @@ const APP_DOCUMENT_VERSION: u32 = 1;
 const INSTANCE_VERSION: u32 = 1;
 const MAX_PATH_BYTES: usize = 4096;
 const MAX_PEM_BYTES: usize = 1024 * 1024;
+/// Bound for an imported Standalone CA bundle. The bundle is a small trust
+/// root; a value above this is refused before any parse or disk write.
+const MAX_STANDALONE_CA_BYTES: usize = 256 * 1024;
 const ACTIVE_CLOUD_ID: &str = "cloud-production";
 const STANDALONE_ID: &str = "standalone";
 const LOCAL_ENVIRONMENT: &str = "local";
@@ -313,16 +316,17 @@ fn remove_file_if_present(path: &Path) -> AppResult<()> {
     }
 }
 
-/// Create the document on first launch and materialize its active instance.
+/// Create the document on first launch and materialize every instance.
 ///
 /// An existing document is never overwritten. Legacy `preferences.json` and
 /// `core/` paths are never read, migrated or deleted.
 ///
 /// Control-plane isolation: once the authoritative document itself is valid,
-/// materializing the currently active instance is best-effort during bootstrap.
-/// A corrupt or polluted `data_dir` on one instance must not prevent the shell
-/// from loading the configuration document and switching to another healthy
-/// instance; opening or activating that instance still enforces full validation.
+/// materializing each instance is best-effort. A corrupt or polluted `data_dir`
+/// on one instance must not prevent the shell from loading the configuration
+/// document or from opening another healthy instance, so one failure never
+/// stops the remaining entries. Opening or activating an instance still
+/// enforces full validation.
 pub fn bootstrap(path: &Path) -> AppResult<AppConfigView> {
     validate_path(path)?;
     let path = absolute(path)?;
@@ -334,7 +338,28 @@ pub fn bootstrap(path: &Path) -> AppResult<AppConfigView> {
         commit_document(&loaded, &write_document)?;
     }
     let loaded = read_document(&path)?;
-    let _ = materialize(&loaded, &loaded.doc.app.active_instance);
+    // Every built-in and user instance gets its Core TOML now: a shell may open
+    // a non-active instance (the temporary Standalone bridge, a service switch)
+    // without first forcing `active_instance`, and it must not have to write a
+    // file itself.
+    for id in loaded.doc.instances.keys() {
+        let _ = materialize(&loaded, id);
+    }
+    Ok(loaded.view())
+}
+
+/// Materialize one instance's Core TOML without changing the active selection.
+///
+/// This is the idempotent preparation primitive a shell calls before it opens a
+/// non-active instance. It never rewrites the app document and never creates
+/// instance runtime state; a failure leaves the document untouched.
+pub fn prepare_instance(path: &Path, id: &str) -> AppResult<AppConfigView> {
+    let loaded = read_document(path)?;
+    validate_id(id)?;
+    if !loaded.doc.instances.contains_key(id) {
+        return Err(not_found());
+    }
+    materialize(&loaded, id)?;
     Ok(loaded.view())
 }
 
@@ -459,12 +484,14 @@ pub fn save_instance(path: &Path, input: InstanceInput) -> AppResult<AppConfigVi
         &input.id,
         "ca.pem",
         input.standalone_ca_pem.as_deref(),
+        MAX_STANDALONE_CA_BYTES,
     )?;
     let created_cloud = write_ca_if_provided(
         &base,
         &input.id,
         "cloud-ca.pem",
         input.cloud_ca_pem.as_deref(),
+        MAX_PEM_BYTES,
     )?;
 
     if input.standalone_ca_pem.is_some() {
@@ -514,11 +541,12 @@ fn write_ca_if_provided(
     id: &str,
     file_name: &str,
     pem: Option<&str>,
+    max_bytes: usize,
 ) -> AppResult<Option<PathBuf>> {
     let Some(pem) = pem else {
         return Ok(None);
     };
-    if pem.is_empty() || pem.len() > MAX_PEM_BYTES {
+    if pem.is_empty() || pem.len() > max_bytes {
         return Err(invalid_input());
     }
     let target = instance_directory(base, id).join(file_name);
@@ -611,17 +639,36 @@ fn validate_candidate(
     standalone_ca_pem: Option<&str>,
     cloud_ca_pem: Option<&str>,
 ) -> AppResult<()> {
-    let pem_override = standalone_ca_pem.or(cloud_ca_pem);
-    if let Some(pem) = pem_override {
+    // A Standalone CA is validated here, before any disk write: non-empty,
+    // within the small-bundle bound, and at least one parseable X.509
+    // certificate. The local Cloud CA keeps the legacy larger bound because it
+    // can be a full development trust bundle.
+    if let Some(pem) = standalone_ca_pem {
+        validate_standalone_ca_pem(pem)?;
+    }
+    if let Some(pem) = cloud_ca_pem {
         if pem.is_empty() || pem.len() > MAX_PEM_BYTES {
             return Err(invalid_input());
         }
     }
+    let pem_override = standalone_ca_pem.or(cloud_ca_pem);
     let instance_dir = instance_directory(&loaded.base(), id);
     let config_path = instance_dir.join("instance.toml");
     let config = client_config(record, &loaded.base(), &instance_dir)?;
     Instance::validate_with_ca(&config_path, &config, pem_override.map(str::as_bytes))
         .map_err(|_| invalid_input())
+}
+
+/// Validate one imported Standalone CA bundle before it reaches the disk.
+///
+/// The bundle must be non-empty, at most [`MAX_STANDALONE_CA_BYTES`], and decode
+/// to at least one parseable X.509 certificate. Arbitrary text or a truncated
+/// PEM is rejected instead of being staged as a trust root.
+fn validate_standalone_ca_pem(pem: &str) -> AppResult<()> {
+    if pem.is_empty() || pem.len() > MAX_STANDALONE_CA_BYTES {
+        return Err(invalid_input());
+    }
+    crate::configuration::trust::validate_x509_ca_pem(pem.as_bytes()).map_err(|_| invalid_input())
 }
 
 fn materialize(loaded: &LoadedDocument, id: &str) -> AppResult<()> {
@@ -861,8 +908,17 @@ kg3kmwrRgJT2uxIVgusk+cBIKzWjxMwkC7uvy8RsrQ==
         assert!(Path::new(&standalone.config_path)
             .ends_with("client/instances/standalone/instance.toml"));
         assert!(Path::new(&view.path).is_file());
+        // Bootstrap materializes every entry, not only the active one, so a
+        // shell can open a non-active instance without forcing activation.
+        for instance in &view.instances {
+            assert!(
+                Path::new(&instance.config_path).is_file(),
+                "{} was not materialized",
+                instance.id
+            );
+        }
         let active = view.active_instance().unwrap();
-        assert!(Path::new(&active.config_path).is_file());
+        assert_eq!(active.id, "cloud-production");
 
         // An existing document is never overwritten.
         let path = Path::new(&view.path);
@@ -997,9 +1053,14 @@ kg3kmwrRgJT2uxIVgusk+cBIKzWjxMwkC7uvy8RsrQ==
             .instances
             .iter()
             .any(|instance| instance.id == "standalone"));
-        // Validation never materializes the instance or rewrites the document.
+        // Validation never rewrites the document or the already prepared
+        // instance TOML written by bootstrap.
         assert_eq!(fs::read(path).unwrap(), before);
-        assert!(!root.path().join("client/instances/standalone").exists());
+        let materialized = root
+            .path()
+            .join("client/instances/standalone/instance.toml");
+        let prepared = fs::read(&materialized).unwrap();
+        assert!(!prepared.is_empty());
 
         let mut invalid = standalone_input(None);
         invalid.id = "../escape".into();
@@ -1008,6 +1069,7 @@ kg3kmwrRgJT2uxIVgusk+cBIKzWjxMwkC7uvy8RsrQ==
             ErrorCode::InvalidInput
         );
         assert_eq!(fs::read(path).unwrap(), before);
+        assert_eq!(fs::read(&materialized).unwrap(), prepared);
     }
 
     #[test]
@@ -1296,6 +1358,146 @@ kg3kmwrRgJT2uxIVgusk+cBIKzWjxMwkC7uvy8RsrQ==
                 .unwrap_err()
                 .code,
             ErrorCode::InvalidInput
+        );
+    }
+
+    #[test]
+    fn prepare_instance_materializes_one_entry_without_activating_it() {
+        let root = tempfile::tempdir().unwrap();
+        let document_path = document(root.path());
+        let initial = bootstrap(root.path());
+        assert_eq!(initial.app.active_instance_id, "cloud-production");
+        // Remove a materialized file to prove preparation writes it back.
+        let standalone = initial
+            .instances
+            .iter()
+            .find(|instance| instance.id == "standalone")
+            .unwrap();
+        let path = Path::new(&standalone.config_path);
+        fs::remove_file(path).unwrap();
+        assert!(!path.exists());
+
+        let before = fs::read(&document_path).unwrap();
+        let view = prepare_instance(&document_path, "standalone").unwrap();
+        assert_eq!(view.app.active_instance_id, "cloud-production");
+        assert!(path.is_file());
+        // Idempotent: a second call and the document itself stay unchanged.
+        prepare_instance(&document_path, "standalone").unwrap();
+        assert_eq!(fs::read(&document_path).unwrap(), before);
+        assert_eq!(
+            prepare_instance(&document_path, "missing")
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+        assert_eq!(
+            prepare_instance(&document_path, "Bad Id").unwrap_err().code,
+            ErrorCode::InvalidInput
+        );
+    }
+
+    #[test]
+    fn one_corrupt_instance_never_blocks_the_others_materialization() {
+        let root = tempfile::tempdir().unwrap();
+        let initial = bootstrap(root.path());
+        // Pollute the active Cloud data directory so its materialization fails,
+        // leaving the Standalone entry to materialize independently.
+        let active_data_dir = PathBuf::from(&initial.active_instance().unwrap().data_dir);
+        fs::create_dir_all(&active_data_dir).unwrap();
+        fs::write(active_data_dir.join("preferences.json"), b"{}").unwrap();
+
+        let recovered = super::bootstrap(&document(root.path())).unwrap();
+        let standalone = recovered
+            .instances
+            .iter()
+            .find(|instance| instance.id == "standalone")
+            .unwrap();
+        assert!(Path::new(&standalone.config_path).is_file());
+    }
+
+    #[test]
+    fn standalone_ca_rejects_garbage_and_oversized_bundles() {
+        let root = tempfile::tempdir().unwrap();
+        let document_path = document(root.path());
+        bootstrap(root.path());
+        let before = fs::read(&document_path).unwrap();
+        for rejected in [
+            // Not PEM at all.
+            "not a certificate",
+            // PEM framing with a payload that is not a certificate.
+            "-----BEGIN CERTIFICATE-----\nbm90IGEgY2VydGlmaWNhdGU=\n-----END CERTIFICATE-----\n",
+            // PEM framing with an empty payload.
+            "-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n",
+        ] {
+            assert_eq!(
+                save(root.path(), standalone_input(Some(rejected)))
+                    .unwrap_err()
+                    .code,
+                ErrorCode::InvalidInput,
+                "accepted invalid CA {rejected:?}"
+            );
+        }
+        assert_eq!(fs::read(&document_path).unwrap(), before);
+        assert!(!root
+            .path()
+            .join("client/instances/standalone/ca.pem")
+            .exists());
+
+        // A real certificate at the exact size bound is accepted; one byte more
+        // is refused before any write.
+        let mut boundary = VALID_PEM.to_owned();
+        while boundary.len() + VALID_PEM.len() <= MAX_STANDALONE_CA_BYTES {
+            boundary.push_str(VALID_PEM);
+        }
+        while boundary.len() < MAX_STANDALONE_CA_BYTES {
+            boundary.push('\n');
+        }
+        assert_eq!(boundary.len(), MAX_STANDALONE_CA_BYTES);
+        save(root.path(), standalone_input(Some(boundary.as_str()))).unwrap();
+        let mut oversized = boundary;
+        oversized.push('\n');
+        assert_eq!(
+            save(root.path(), standalone_input(Some(oversized.as_str())))
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidInput
+        );
+    }
+
+    #[test]
+    fn standalone_ca_is_consumed_only_by_the_standalone_instance() {
+        let root = tempfile::tempdir().unwrap();
+        bootstrap(root.path());
+        let view = save(root.path(), standalone_input(Some(VALID_PEM))).unwrap();
+        let standalone = view
+            .instances
+            .iter()
+            .find(|instance| instance.id == "standalone")
+            .unwrap();
+        assert!(standalone.has_standalone_ca);
+        let cloud = view
+            .instances
+            .iter()
+            .find(|instance| instance.id == "cloud-production")
+            .unwrap();
+        assert!(!cloud.has_standalone_ca);
+        assert!(cloud.standalone_ca_path.is_none());
+        assert!(!cloud.has_cloud_ca);
+        // Cloud's materialized Core TOML never references the Standalone bundle.
+        let cloud_toml = fs::read_to_string(&cloud.config_path).unwrap();
+        assert!(!cloud_toml.contains("ca.pem"));
+        assert!(!cloud_toml.contains("standalone_ca_certificate"));
+        // Removing the Standalone bundle leaves Cloud untouched.
+        let removed = remove_ca(&document(root.path()), "standalone").unwrap();
+        let cloud_after = removed
+            .instances
+            .iter()
+            .find(|instance| instance.id == "cloud-production")
+            .unwrap();
+        assert_eq!(cloud_after.config_path, cloud.config_path);
+        assert_eq!(
+            fs::read_to_string(&cloud_after.config_path).unwrap(),
+            cloud_toml
         );
     }
 }

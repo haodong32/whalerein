@@ -582,6 +582,25 @@ impl AppController {
         self.refresh_shell().await
     }
 
+    /// Remove exactly one Standalone Host from this device.
+    ///
+    /// Core owns the pin/grant/cache removal and the promote-or-unpair decision;
+    /// this handler drops the live connection, removes the row locally so an
+    /// offline reload cannot resurrect it, and reloads the authoritative shell.
+    pub(super) async fn remove_standalone_host(&self, host_id: &str) -> AppResult<()> {
+        if self.shared.backend.service() != crate::api::ClientService::Standalone {
+            return Err(AppError::new(ErrorCode::InvalidInput));
+        }
+        self.shared.backend.disconnect_host(host_id);
+        self.shared
+            .backend
+            .remove_standalone_host(host_id)
+            .await
+            .map_err(AppError::from)?;
+        self.shared.update(|state| state.shell.remove_host(host_id));
+        self.refresh_shell().await
+    }
+
     /// Start one Standalone pairing attempt.
     ///
     /// Dispatch returns as soon as the attempt is running and publishes the

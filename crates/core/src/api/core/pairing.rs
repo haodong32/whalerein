@@ -3,6 +3,28 @@
 use super::*;
 
 impl Core {
+    /// Report what one invitation would do before any connection is attempted.
+    ///
+    /// This is the mobile/CLI scan preflight: it parses the link, canonicalizes
+    /// the origin and reads only the already-loaded profile to name an origin
+    /// conflict. It never creates instance state, reads a secret or contacts
+    /// Access, so a shell can call it while merely previewing a camera scan.
+    pub fn pairing_preflight(&self, uri: &str) -> CoreResult<InvitationPreflight> {
+        // Mirror the pairing guard: a configured Cloud instance never reports a
+        // self-hosted origin conflict. A profile without an instance TOML (the
+        // headless/test path) is otherwise treated as pairing-capable, exactly
+        // as `connect_standalone` does.
+        let bound = match self
+            .instance
+            .as_ref()
+            .map(|instance| instance.configuration.service)
+        {
+            Some(ClientService::WhaleReinCloud) => None,
+            _ => self.current_config().map(|config| config.access_url),
+        };
+        crate::pairing::invitation_preflight(uri, bound.as_deref())
+    }
+
     pub(super) async fn adopt_cloud_route(
         &self,
         access: &AccessClient,
@@ -207,13 +229,37 @@ impl Core {
                 "invitations require the standalone service".into(),
             ));
         }
-        let parsed = parse_pairing_uri(uri)?;
+        let parsed = parse_pairing_uri(uri).map_err(CoreError::from_invitation_parse)?;
         self.ensure_instance_state()?;
         let guard = self.identity_lock()?;
         self.refresh_regional_state()?;
         let identity = self.device_identity_locked(&guard)?;
         if self.is_paired() {
             let config = self.require_config()?;
+            // A single Standalone instance binds one Access origin. Decide a
+            // different server locally, before any Access call: it names the
+            // bound origin (`server_mismatch`) and refuses a same-authority
+            // HTTPS -> HTTP replacement (`insecure_downgrade`) instead of
+            // rewriting the scheme. Only the same-origin path needs the Host
+            // listing below.
+            if !crate::api::config::same_access_origin(
+                parsed.access_url.as_str(),
+                &config.access_url,
+            ) {
+                let policy = self.transport_policy();
+                let bound = crate::api::config::persisted_access_url_with_policy(
+                    &config.access_url,
+                    policy,
+                )?;
+                if whalerein_endpoint::downgrade_conflict(&parsed.access_url, &bound) {
+                    return Err(CoreError::InsecureDowngrade);
+                }
+                return Err(CoreError::ServerMismatch {
+                    bound_origin: whalerein_endpoint::canonical_origin(bound)
+                        .as_str()
+                        .to_owned(),
+                });
+            }
             load_or_create_cache_key(&self.options.secrets, &config.device_id)?;
             match self.hosts().await {
                 // A signed invitation on the same Access origin starts a
@@ -224,7 +270,7 @@ impl Core {
                         parsed.access_url.as_str(),
                         &config.access_url,
                     ) => {}
-                Ok(_) => return Err(CoreError::Conflict("client is already paired".into())),
+                Ok(_) => {}
                 Err(CoreError::Revoked | CoreError::RevokedRetentionUnverified) => {
                     self.runtime.accept_pairing()
                 }
@@ -341,10 +387,10 @@ impl Core {
             display_name,
         )?;
 
-        let hello_response = access
-            .pair_claim(&hello)
-            .await
-            .map_err(CoreError::from_pairing_hello_access)?;
+        let hello_response = access.pair_claim(&hello).await.map_err(|error| {
+            CoreError::invitation_claim_classification(&error)
+                .unwrap_or_else(|| CoreError::from_pairing_hello_access(error))
+        })?;
         let confirmation = session.accept_hello(&hello_response)?;
         if let Some(current) = self.current_config() {
             let existing = if current.host_id == confirmation.host_id {
@@ -451,6 +497,95 @@ impl Core {
     // -----------------------------------------------------------------
     // Snapshot API
     // -----------------------------------------------------------------
+
+    /// Remove exactly one Standalone Host from this device.
+    ///
+    /// The target Host's pin, grant, pending FINISH journal and Host-scoped
+    /// local cache (sessions, drafts, catalogs, conversation views, history
+    /// receipts, commands) are cleared and its live connection is dropped. A
+    /// remaining pinned Host is promoted into the primary slot; when the target
+    /// was the last Host the pairing profile is deleted so the instance becomes
+    /// unpaired but is kept (manifest, materialized TOML, CA and device identity
+    /// all survive). The operation is idempotent for an already-removed Host
+    /// only in the sense that it reports `not_found`; callers reload the shell.
+    pub async fn remove_standalone_host(&self, host_id: &str) -> CoreResult<()> {
+        if whalerein_proto::validate_id(whalerein_proto::IdKind::Host, host_id).is_err() {
+            return Err(CoreError::InvalidInput("invalid Host identity".into()));
+        }
+        if self
+            .instance
+            .as_ref()
+            .is_some_and(|instance| instance.configuration.service != ClientService::Standalone)
+        {
+            return Err(CoreError::InvalidInput(
+                "host removal requires the standalone service".into(),
+            ));
+        }
+        let _guard = self.identity_lock()?;
+        self.refresh_regional_state()?;
+        let mut config = self.require_config()?;
+        let is_primary = config.host_id == host_id;
+        let pinned = config.host_fingerprints.contains_key(host_id);
+        let granted = config.host_grant_ids.contains_key(host_id);
+        if !is_primary && !pinned && !granted {
+            return Err(CoreError::NotFound("standalone Host".into()));
+        }
+        // Drop the live connection/observation before its row disappears.
+        self.disconnect_host(host_id);
+        // Clear the Host-scoped cache. A profile that never created a cache
+        // must not create one here.
+        if self.options.data_dir.join("cache.sqlite3").is_file() {
+            self.cache()?.delete_host(host_id)?;
+        }
+        // Remove a pending pairing FINISH that belongs to the removed Host, so a
+        // later recovery cannot resurrect it.
+        if let Some(pending) = self.load_pending_pairing(&config.device_id)? {
+            if pending.config.host_id == host_id {
+                let _ = self
+                    .options
+                    .secrets
+                    .delete(&keys::pending_pairing(&config.device_id));
+            }
+        }
+        // Cold-launch routing must not point at a Host this device no longer has.
+        if self
+            .last_session()?
+            .is_some_and(|session| session.host_id == host_id)
+        {
+            self.clear_last_session()?;
+        }
+        config.host_fingerprints.remove(host_id);
+        config.host_grant_ids.remove(host_id);
+        if !is_primary {
+            self.config_store().save(&config)?;
+            *self.config.write().expect("config lock") = Some(config);
+            return Ok(());
+        }
+        // The primary Host is going away. Promote a remaining pinned Host, or
+        // clear the profile entirely when this was the last one.
+        let promoted = config
+            .host_fingerprints
+            .iter()
+            .next()
+            .map(|(id, pin)| (id.clone(), pin.clone()));
+        match promoted {
+            Some((promoted_id, pin)) => {
+                let grant = config.host_grant_ids.remove(&promoted_id);
+                config.host_id = promoted_id;
+                config.host_fingerprint = Some(pin);
+                config.host_grant_id = grant;
+                self.config_store().save(&config)?;
+                *self.config.write().expect("config lock") = Some(config);
+            }
+            None => {
+                // Last Host: unpaired but kept. The device identity, cache key
+                // and instance files stay so a later pairing reuses them.
+                self.config_store().delete()?;
+                *self.config.write().expect("config lock") = None;
+            }
+        }
+        Ok(())
+    }
 
     /// One regional Host-directory read plus its authorization settlement.
     ///

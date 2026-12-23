@@ -145,6 +145,14 @@ impl CoreBackend for LiveCoreBackend {
         self.core.client_config().service
     }
 
+    fn pairing_preflight(
+        &self,
+        uri: &str,
+    ) -> BoxFuture<'_, CoreResult<crate::api::InvitationPreflight>> {
+        let uri = uri.to_owned();
+        Box::pin(async move { self.core.pairing_preflight(&uri) })
+    }
+
     fn load_shell(&self) -> BoxFuture<'_, CoreResult<ShellStatus>> {
         self.load_shell_with(ShellLoadOptions::default())
     }
@@ -210,6 +218,25 @@ impl CoreBackend for LiveCoreBackend {
             }
             cloud.logout_pending = self.core.account_logout_pending().unwrap_or(false);
             cloud.current_session_id = current_cloud_session_id;
+            // A Standalone instance binds every locally paired Host to one
+            // Access origin; the shell renders it on the host rows. Cloud rows
+            // stay origin-less because a Cloud route is not a self-hosted
+            // deployment.
+            let access_origin =
+                if paired && matches!(status.service, crate::api::ClientService::Standalone) {
+                    self.core
+                        .access_address()
+                        .and_then(|address| {
+                            crate::api::config::access_origin_with_policy(
+                                &address,
+                                self.core.transport_policy(),
+                            )
+                            .ok()
+                        })
+                        .map(|origin| origin.to_string())
+                } else {
+                    None
+                };
             Ok(ShellStatus {
                 paired,
                 signed_in,
@@ -219,6 +246,7 @@ impl CoreBackend for LiveCoreBackend {
                 last_session,
                 connections,
                 service,
+                access_origin,
                 config_path: status.config.to_string_lossy().into_owned(),
                 data_dir: status.data_dir.to_string_lossy().into_owned(),
                 testing_environment: status.testing_environment.map(str::to_owned),
@@ -874,6 +902,11 @@ impl CoreBackend for LiveCoreBackend {
         })
     }
 
+    fn remove_standalone_host(&self, host_id: &str) -> BoxFuture<'_, CoreResult<()>> {
+        let host_id = host_id.to_owned();
+        Box::pin(async move { self.core.remove_standalone_host(&host_id).await })
+    }
+
     fn cloud_auth_start(&self) -> BoxFuture<'_, CoreResult<CloudAuthAttemptInfo>> {
         Box::pin(async move { self.core.cloud_auth_start().await.map(cloud_attempt) })
     }
@@ -1308,6 +1341,32 @@ mod tests {
             .await
             .expect("pair fake Host");
         (dir, backend, key, access)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_backend_preflights_and_removes_one_standalone_host() {
+        let (_dir, backend, _key, access) = paired_backend().await;
+        let invitation = access.pairing_uri();
+        let preflight = backend
+            .pairing_preflight(&invitation)
+            .await
+            .expect("live preflight");
+        assert_eq!(preflight.host_id, "host-1");
+        // The fake Access fixture is a loopback plaintext origin.
+        assert!(preflight.is_insecure_http);
+        assert!(preflight.is_local_network);
+        assert!(preflight.conflicts_with_bound_origin.is_none());
+        assert!(backend.pairing_preflight("not a link").await.is_err());
+
+        assert!(matches!(
+            backend.remove_standalone_host("host-missing").await,
+            Err(CoreError::NotFound(_))
+        ));
+        backend
+            .remove_standalone_host("host-1")
+            .await
+            .expect("remove the only Host");
+        assert!(!backend.core().is_paired());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

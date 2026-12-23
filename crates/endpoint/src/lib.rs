@@ -23,6 +23,34 @@ use url::{Origin, Url};
 /// Path every Access node serves its authenticated WebSocket endpoint on.
 pub const WS_PATH: &str = "/v1/ws";
 
+/// How much plaintext transport one caller accepts.
+///
+/// The shared grammar never rewrites a scheme. Callers choose the policy once
+/// from the instance authority (Cloud is always [`StrictHttps`], Standalone is
+/// [`StandaloneFlexible`]) and then hand it to every URL entry point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportSecurityPolicy {
+    /// Cloud: HTTPS everywhere, plain HTTP only for the loopback aliases.
+    StrictHttps,
+    /// Self-hosted Standalone: HTTP and HTTPS on any host.
+    ///
+    /// This policy still forbids a silent `https` -> `http` downgrade through
+    /// [`downgrade_conflict`]; a caller that replaces a bound origin must ask
+    /// for that check explicitly because the grammar alone cannot see the
+    /// previous value.
+    StandaloneFlexible,
+}
+
+impl TransportSecurityPolicy {
+    /// Whether plain HTTP/WebSocket is accepted for `host` under this policy.
+    pub fn allows_plaintext(self, host: &str) -> bool {
+        match self {
+            Self::StrictHttps => LoopbackHttp::Aliases.allows(host),
+            Self::StandaloneFlexible => true,
+        }
+    }
+}
+
 /// Which plain-HTTP loopback hosts a caller accepts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoopbackHttp {
@@ -75,6 +103,10 @@ pub enum EndpointError {
     NotAnOrigin,
     /// The scheme is not one this endpoint kind accepts.
     UnsupportedScheme,
+    /// A bound `https://` origin is being replaced by a same-authority
+    /// `http://` value. The caller asked for an explicit refusal instead of a
+    /// silent scheme rewrite.
+    InsecureDowngrade,
 }
 
 /// Whether `host` is one of the loopback hosts the plaintext policies accept.
@@ -92,6 +124,43 @@ pub fn is_loopback_host(host: &str) -> bool {
         || host
             .parse::<std::net::Ipv4Addr>()
             .is_ok_and(|address| address.is_loopback())
+}
+
+/// Whether `host` belongs to a local network rather than the public Internet.
+///
+/// A self-hosted Access node commonly runs on a home or office LAN, so a shell
+/// needs this fact to explain a connection failure (local-network permission)
+/// without guessing from the error text. The accepted set is:
+///
+/// - loopback (see [`is_loopback_host`]),
+/// - RFC 1918 private IPv4 (`10/8`, `172.16/12`, `192.168/16`),
+/// - IPv4 link-local (`169.254/16`),
+/// - IPv6 unique-local (`fc00::/7`) and link-local (`fe80::/10`),
+/// - the `.local` mDNS suffix and the `localhost`/`[::1]` aliases.
+///
+/// A dotted name that merely looks numeric (`192.168.1.1.evil.example`) is a
+/// domain and is not local; only a parsed address qualifies.
+pub fn is_local_network_host(host: &str) -> bool {
+    if is_loopback_host(host) {
+        return true;
+    }
+    let lowered = host.to_ascii_lowercase();
+    if lowered == "localhost" || lowered.ends_with(".local") {
+        return true;
+    }
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(address) = bare.parse::<std::net::Ipv4Addr>() {
+        return address.is_private() || address.is_link_local();
+    }
+    if let Ok(address) = bare.parse::<std::net::Ipv6Addr>() {
+        return address.is_loopback()
+            || address.is_unique_local()
+            || address.is_unicast_link_local();
+    }
+    false
 }
 
 /// Whether `value` contains a control character or any whitespace.
@@ -196,6 +265,26 @@ pub fn validate_secure_http_url(url: &Url, loopback: LoopbackHttp) -> Result<(),
     Ok(())
 }
 
+/// Validate one parsed HTTP(S) URL under an explicit transport policy.
+///
+/// [`TransportSecurityPolicy::StrictHttps`] is the existing Cloud rule.
+/// [`TransportSecurityPolicy::StandaloneFlexible`] accepts plaintext HTTP on
+/// any host; whether a specific replacement is a downgrade is a separate
+/// decision made with [`downgrade_conflict`].
+pub fn validate_secure_http_url_with_policy(
+    url: &Url,
+    policy: TransportSecurityPolicy,
+) -> Result<(), EndpointError> {
+    validate_http_url(url)?;
+    let host = url.host_str().unwrap_or_default();
+    let secure =
+        url.scheme() == "https" || (url.scheme() == "http" && policy.allows_plaintext(host));
+    if !secure {
+        return Err(EndpointError::Insecure);
+    }
+    Ok(())
+}
+
 /// Reject a query or fragment on a value that must be an origin.
 pub fn require_no_query_or_fragment(url: &Url) -> Result<(), EndpointError> {
     if url.query().is_some() || url.fragment().is_some() {
@@ -223,6 +312,15 @@ pub fn validate_origin_url(url: &Url, loopback: LoopbackHttp) -> Result<(), Endp
     require_no_query_or_fragment(url)
 }
 
+/// Validate an already parsed HTTP(S) origin under an explicit transport policy.
+pub fn validate_origin_url_with_policy(
+    url: &Url,
+    policy: TransportSecurityPolicy,
+) -> Result<(), EndpointError> {
+    validate_secure_http_url_with_policy(url, policy)?;
+    require_no_query_or_fragment(url)
+}
+
 /// Parse one raw HTTP(S) endpoint and apply the shared authority policy.
 ///
 /// Paths, queries and fragments are preserved: callers that require an origin
@@ -230,6 +328,16 @@ pub fn validate_origin_url(url: &Url, loopback: LoopbackHttp) -> Result<(), Endp
 pub fn parse_http_endpoint(value: &str, loopback: LoopbackHttp) -> Result<Url, EndpointError> {
     let url = parse_raw(value)?;
     validate_secure_http_url(&url, loopback)?;
+    Ok(url)
+}
+
+/// Parse one raw HTTP(S) endpoint under an explicit transport policy.
+pub fn parse_http_endpoint_with_policy(
+    value: &str,
+    policy: TransportSecurityPolicy,
+) -> Result<Url, EndpointError> {
+    let url = parse_raw(value)?;
+    validate_secure_http_url_with_policy(&url, policy)?;
     Ok(url)
 }
 
@@ -313,6 +421,60 @@ pub fn websocket_from_access(value: &str) -> Result<Url, EndpointError> {
     normalize_websocket_endpoint(url, scheme)
 }
 
+/// Parse one raw `ws://`/`wss://` endpoint under an explicit transport policy.
+pub fn parse_websocket_url_with_policy(
+    value: &str,
+    policy: TransportSecurityPolicy,
+) -> Result<Url, EndpointError> {
+    let url = parse_raw(value)?;
+    validate_http_url(&url)?;
+    match url.scheme() {
+        "wss" => Ok(url),
+        "ws" if allows_plaintext_websocket_with_policy(&url, policy) => Ok(url),
+        "ws" => Err(EndpointError::Insecure),
+        _ => Err(EndpointError::UnsupportedScheme),
+    }
+}
+
+/// Parse and normalize one WebSocket endpoint under an explicit transport policy.
+pub fn normalized_websocket_url_with_policy(
+    value: &str,
+    policy: TransportSecurityPolicy,
+) -> Result<Url, EndpointError> {
+    let url = parse_raw(value)?;
+    validate_http_url(&url)?;
+    let scheme = match url.scheme() {
+        "wss" | "https" => "wss",
+        "ws" | "http" => "ws",
+        _ => return Err(EndpointError::UnsupportedScheme),
+    };
+    if scheme == "ws" && !allows_plaintext_websocket_with_policy(&url, policy) {
+        return Err(EndpointError::Insecure);
+    }
+    normalize_websocket_endpoint(url, scheme)
+}
+
+/// Derive the WebSocket endpoint from an Access origin under an explicit policy.
+///
+/// The scheme is never rewritten: a plaintext origin stays plaintext only when
+/// the policy accepts it, and an `https` origin always derives `wss`.
+pub fn websocket_from_access_with_policy(
+    value: &str,
+    policy: TransportSecurityPolicy,
+) -> Result<Url, EndpointError> {
+    let url = parse_raw(value)?;
+    validate_http_url(&url)?;
+    let scheme = match url.scheme() {
+        "https" => "wss",
+        "http" => "ws",
+        _ => return Err(EndpointError::UnsupportedScheme),
+    };
+    if scheme == "ws" && !allows_plaintext_websocket_with_policy(&url, policy) {
+        return Err(EndpointError::Insecure);
+    }
+    normalize_websocket_endpoint(url, scheme)
+}
+
 /// Whether plaintext `ws://` is accepted for the parsed endpoint.
 ///
 /// Plaintext WebSocket mirrors the plain-HTTP rule: credentials and frames must
@@ -321,6 +483,10 @@ pub fn websocket_from_access(value: &str) -> Result<Url, EndpointError> {
 /// Access origin and the invitation parser use.
 fn allows_plaintext_websocket(url: &Url) -> bool {
     LoopbackHttp::Aliases.allows(url.host_str().unwrap_or_default())
+}
+
+fn allows_plaintext_websocket_with_policy(url: &Url, policy: TransportSecurityPolicy) -> bool {
+    policy.allows_plaintext(url.host_str().unwrap_or_default())
 }
 
 fn normalize_websocket_endpoint(mut url: Url, scheme: &str) -> Result<Url, EndpointError> {
@@ -347,6 +513,26 @@ pub fn same_origin(left: &str, right: &str) -> bool {
         (Some(left), Some(right)) => same_parsed_origin(&left, &right),
         _ => false,
     }
+}
+
+/// Whether `attempted` downgrades the same authority that `bound` serves over
+/// HTTPS to plaintext HTTP.
+///
+/// The comparison is host plus effective port, so `https://access.test:8443`
+/// followed by `http://access.test:8443` is a downgrade, while a different host
+/// or port is a different server (the caller reports a mismatch instead). The
+/// grammar never rewrites a scheme on its own: a caller that replaces a bound
+/// Access origin checks this first and refuses with
+/// [`EndpointError::InsecureDowngrade`].
+pub fn downgrade_conflict(attempted: &Url, bound: &Url) -> bool {
+    if bound.scheme() != "https" || attempted.scheme() != "http" {
+        return false;
+    }
+    let (Some(bound_host), Some(attempted_host)) = (bound.host_str(), attempted.host_str()) else {
+        return false;
+    };
+    bound_host.eq_ignore_ascii_case(attempted_host)
+        && bound.port_or_known_default() == attempted.port_or_known_default()
 }
 
 fn comparable_origin(value: &str) -> Option<Url> {
@@ -874,6 +1060,194 @@ mod tests {
                 ),
                 format!("https://access.test/v1/hosts/{encoded}/devices/dev%3F1/revocation"),
                 "unexpected encoded endpoint for {host_id:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn transport_policy_separates_cloud_from_self_hosted_plaintext() {
+        // Strict HTTPS is the existing Cloud rule: only loopback may be plain.
+        for (value, accepted) in [
+            ("https://access.test", true),
+            ("http://127.0.0.1:8080", true),
+            ("http://192.168.1.20:8080", false),
+            ("http://access.test", false),
+        ] {
+            let url = Url::parse(value).unwrap();
+            assert_eq!(
+                validate_secure_http_url_with_policy(&url, TransportSecurityPolicy::StrictHttps)
+                    .is_ok(),
+                accepted,
+                "strict policy for {value:?}"
+            );
+        }
+        // Standalone accepts plaintext on any host and never rewrites a scheme.
+        for value in [
+            "https://access.test",
+            "http://192.168.1.20:8080",
+            "http://access.test:8080",
+        ] {
+            assert!(
+                validate_secure_http_url_with_policy(
+                    &Url::parse(value).unwrap(),
+                    TransportSecurityPolicy::StandaloneFlexible
+                )
+                .is_ok(),
+                "flexible policy rejected {value:?}"
+            );
+        }
+        assert!(parse_http_endpoint_with_policy(
+            "http://home.test:8080",
+            TransportSecurityPolicy::StandaloneFlexible
+        )
+        .is_ok());
+        assert!(parse_http_endpoint_with_policy(
+            "http://home.test:8080",
+            TransportSecurityPolicy::StrictHttps
+        )
+        .is_err());
+        assert!(parse_http_endpoint_with_policy(
+            "ftp://home.test",
+            TransportSecurityPolicy::StandaloneFlexible
+        )
+        .is_err());
+        assert!(validate_origin_url_with_policy(
+            &Url::parse("http://home.test:8080/?x=1").unwrap(),
+            TransportSecurityPolicy::StandaloneFlexible
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn flexible_policy_derives_plaintext_websockets_without_rewriting() {
+        assert_eq!(
+            websocket_from_access_with_policy(
+                "http://192.168.1.20:8080",
+                TransportSecurityPolicy::StandaloneFlexible
+            )
+            .unwrap()
+            .as_str(),
+            "ws://192.168.1.20:8080/v1/ws"
+        );
+        assert_eq!(
+            websocket_from_access_with_policy(
+                "https://access.test",
+                TransportSecurityPolicy::StandaloneFlexible
+            )
+            .unwrap()
+            .as_str(),
+            "wss://access.test/v1/ws"
+        );
+        assert_eq!(
+            websocket_from_access_with_policy(
+                "http://192.168.1.20:8080",
+                TransportSecurityPolicy::StrictHttps
+            ),
+            Err(EndpointError::Insecure)
+        );
+        for (value, policy, accepted) in [
+            (
+                "ws://192.168.1.20:8080/v1/ws",
+                TransportSecurityPolicy::StandaloneFlexible,
+                true,
+            ),
+            (
+                "ws://192.168.1.20:8080/v1/ws",
+                TransportSecurityPolicy::StrictHttps,
+                false,
+            ),
+            (
+                "wss://access.test/v1/ws",
+                TransportSecurityPolicy::StrictHttps,
+                true,
+            ),
+        ] {
+            assert_eq!(
+                parse_websocket_url_with_policy(value, policy).is_ok(),
+                accepted,
+                "policy {policy:?} for {value:?}"
+            );
+        }
+        assert_eq!(
+            normalized_websocket_url_with_policy(
+                "http://192.168.1.20:8080/some/path",
+                TransportSecurityPolicy::StandaloneFlexible
+            )
+            .unwrap()
+            .as_str(),
+            "ws://192.168.1.20:8080/v1/ws"
+        );
+        assert_eq!(
+            normalized_websocket_url_with_policy(
+                "http://192.168.1.20:8080",
+                TransportSecurityPolicy::StrictHttps
+            ),
+            Err(EndpointError::Insecure)
+        );
+    }
+
+    #[test]
+    fn downgrade_conflict_requires_the_same_authority() {
+        let bound = Url::parse("https://access.test:8443").unwrap();
+        let downgrade = Url::parse("http://access.test:8443").unwrap();
+        let other_host = Url::parse("http://other.test:8443").unwrap();
+        let other_port = Url::parse("http://access.test:9443").unwrap();
+        let same_scheme = Url::parse("https://access.test:8443").unwrap();
+        let default_ports = (
+            Url::parse("https://access.test").unwrap(),
+            Url::parse("http://access.test").unwrap(),
+        );
+        assert!(downgrade_conflict(&downgrade, &bound));
+        assert!(!downgrade_conflict(&other_host, &bound));
+        assert!(!downgrade_conflict(&other_port, &bound));
+        assert!(!downgrade_conflict(&same_scheme, &bound));
+        // An implicit port is the scheme default, so https 443 and http 80 are
+        // different authorities rather than a downgrade.
+        assert!(!downgrade_conflict(&default_ports.1, &default_ports.0));
+        // A plaintext bound origin is never "downgraded" again.
+        assert!(!downgrade_conflict(&downgrade, &downgrade));
+    }
+
+    #[test]
+    fn local_network_hosts_cover_rfc1918_link_local_and_ula() {
+        for host in [
+            "localhost",
+            "127.0.0.1",
+            "127.0.0.2",
+            "::1",
+            "[::1]",
+            "10.0.0.5",
+            "10.255.255.254",
+            "172.16.0.1",
+            "172.31.255.255",
+            "192.168.1.20",
+            "169.254.10.1",
+            "fd00::1",
+            "fc00::1",
+            "fe80::1",
+            "macbook.local",
+            "MacBook.Local",
+        ] {
+            assert!(
+                is_local_network_host(host),
+                "rejected local network host {host:?}"
+            );
+        }
+        for host in [
+            "access.test",
+            "8.8.8.8",
+            "1.1.1.1",
+            "172.15.0.1",
+            "172.32.0.1",
+            "192.169.1.1",
+            "128.0.0.1",
+            "2001:db8::1",
+            "192.168.1.1.evil.example",
+            "not-local.example",
+        ] {
+            assert!(
+                !is_local_network_host(host),
+                "accepted public host {host:?}"
             );
         }
     }

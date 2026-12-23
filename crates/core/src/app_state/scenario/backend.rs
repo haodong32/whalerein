@@ -634,6 +634,46 @@ impl CoreBackend for ScenarioBackend {
         Box::pin(async move { Ok("revoked".to_owned()) })
     }
 
+    /// Remove one Standalone Host from the deterministic shell.
+    ///
+    /// The scenario stays total: an unknown Host is `not_found`, removing the
+    /// only Host marks the identity unpaired (the next load reports no Hosts),
+    /// and the default Host is cleared when it was the target.
+    fn remove_standalone_host(&self, host_id: &str) -> BoxFuture<'_, CoreResult<()>> {
+        let exists = self
+            .scenario
+            .shell
+            .hosts
+            .iter()
+            .any(|host| host.host_id == host_id);
+        if !exists {
+            return Box::pin(async { Err(CoreError::NotFound("standalone Host".into())) });
+        }
+        let host_id = host_id.to_owned();
+        {
+            let mut removed = self.removed_hosts.lock().expect("removed hosts");
+            if !removed.contains(&host_id) {
+                removed.push(host_id.clone());
+            }
+            let mut default = self.default_host.lock().expect("default host");
+            if default.as_deref() == Some(host_id.as_str()) {
+                *default = None;
+            }
+        }
+        let remaining = self
+            .scenario
+            .shell
+            .hosts
+            .iter()
+            .filter(|host| host.host_id != host_id)
+            .count();
+        if remaining == 0 {
+            self.identity_reset
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        Box::pin(async { Ok(()) })
+    }
+
     fn pair_standalone(
         &self,
         _invitation: &str,
@@ -688,6 +728,19 @@ impl CoreBackend for ScenarioBackend {
                 host_grant_id: None,
             })
         })
+    }
+
+    /// Deterministic preflight: parse the same grammar Core uses, report no
+    /// bound-origin conflict because a scenario has no persisted profile.
+    fn pairing_preflight(
+        &self,
+        uri: &str,
+    ) -> BoxFuture<'_, CoreResult<crate::api::InvitationPreflight>> {
+        if self.behavior.pairing_revoked {
+            return Box::pin(async { Err(CoreError::Revoked) });
+        }
+        let result = crate::pairing::invitation_preflight(uri, None);
+        Box::pin(async move { result })
     }
 
     fn select_default_host(&self, host_id: &str) -> BoxFuture<'_, CoreResult<()>> {

@@ -161,7 +161,8 @@ impl Core {
                 }
                 Ok(Err(error)) => {
                     let retryable = error.is_retryable_transport();
-                    let error = CoreError::from_pairing_access(error);
+                    let error = CoreError::invitation_claim_classification(&error)
+                        .unwrap_or_else(|| CoreError::from_pairing_access(error));
                     let polling = request.phase == PairingPhase::Status as i32;
                     if !polling
                         || (!retryable && !matches!(error, CoreError::PairingCommittedUnconfirmed))
@@ -372,7 +373,7 @@ impl Core {
         };
         let pending: PendingPairing = serde_json::from_slice(&bytes)
             .map_err(|_| CoreError::Security("invalid pending pairing".into()))?;
-        pending.config.validate()?;
+        self.validate_transport_profile(&pending.config)?;
         if pending.config.device_id != device_id
             || pending.finish.device_id != device_id
             || pending.finish.phase != PairingPhase::Finish as i32
@@ -396,7 +397,7 @@ impl Core {
         // FINISH. Never retain a profile that `load_pending_pairing` would
         // reject, or a malformed invitation would make recovery unreachable
         // after the Host commit.
-        pending.config.validate()?;
+        self.validate_transport_profile(&pending.config)?;
         let guard =
             crate::security::device::ProfileLock::acquire_admission_waiting(&self.options.data_dir)
                 .map_err(pairing_admission_error)?;
@@ -663,7 +664,7 @@ impl Core {
     ) -> CoreResult<()> {
         // Validate before any admission, credential or fence side effect. An
         // invalid profile must not clear a revocation fence or store a token.
-        persisted.validate()?;
+        self.validate_transport_profile(&persisted)?;
         let _admission =
             crate::security::device::ProfileLock::acquire_admission_waiting(&self.options.data_dir)
                 .map_err(pairing_admission_error)?;
@@ -785,7 +786,7 @@ impl Core {
         } else {
             persisted
         };
-        persisted.validate()?;
+        self.validate_transport_profile(&persisted)?;
         // Capture the exact pre-attempt credentials after any superseded
         // revocation material was cleared. They are restored only if the
         // profile write fails before the replacement can be observed.

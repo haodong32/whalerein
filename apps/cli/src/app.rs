@@ -586,22 +586,47 @@ fn open_projection_failure(snapshot: &ConversationSnapshot) -> Option<(AppError,
     }
 }
 
+/// Process exit status for one Core failure code.
+///
+/// The bands are the stable CLI output contract (`docs/architecture/cli.md`,
+/// `apps/cli/README.md`): 1 internal, 2 caller input or configuration rejected
+/// before any Host effect, 3 not found, 4 identity or authorization mismatch,
+/// 5 Host or transport unavailable, 6 Host rejection, 7 expired or uncertain
+/// outcome, 8 conflict or retryable pending state, 9 unsupported or
+/// incompatible.
+///
+/// The Standalone failure codes follow the same bands as their Wire
+/// counterparts: `InvitationInvalid`/`InsecureDowngrade` reject caller-supplied
+/// configuration (2, like `invalid_argument`), `TlsUntrusted`/
+/// `LocalNetworkDenied` are transport availability failures (5, like
+/// `unavailable`), `ServerMismatch` is an identity mismatch (4, like
+/// `unauthorized`/`not_paired`), and `InvitationExpired` is an expired
+/// credential (7, like Wire `expired`).
+///
+/// `failure_exit_codes_match_the_wire_and_core_tables` pins the whole table.
 fn exit_code(code: ErrorCode) -> u8 {
     match code {
         ErrorCode::InvalidInput
         | ErrorCode::SelectionRequired
         | ErrorCode::Cancelled
         | ErrorCode::NotOpen
-        | ErrorCode::StaleCatalog => 2,
+        | ErrorCode::StaleCatalog
+        | ErrorCode::InvitationInvalid
+        | ErrorCode::InsecureDowngrade => 2,
         ErrorCode::NotFound => 3,
         ErrorCode::Unauthorized
         | ErrorCode::AuthenticationRequired
         | ErrorCode::AuthorizationExpired
         | ErrorCode::Revoked
-        | ErrorCode::NotPaired => 4,
-        ErrorCode::HostOffline | ErrorCode::Unavailable | ErrorCode::PayloadTooLarge => 5,
+        | ErrorCode::NotPaired
+        | ErrorCode::ServerMismatch => 4,
+        ErrorCode::HostOffline
+        | ErrorCode::Unavailable
+        | ErrorCode::PayloadTooLarge
+        | ErrorCode::TlsUntrusted
+        | ErrorCode::LocalNetworkDenied => 5,
         ErrorCode::HostRejected => 6,
-        ErrorCode::Timeout | ErrorCode::UnknownResult => 7,
+        ErrorCode::Timeout | ErrorCode::UnknownResult | ErrorCode::InvitationExpired => 7,
         ErrorCode::Conflict
         | ErrorCode::QuotaExhausted
         | ErrorCode::DeviceQuotaExceeded
@@ -808,6 +833,74 @@ mod tests {
             true
         );
         assert!(outcome.human.contains("Release checklist"));
+    }
+
+    /// Pins the projection contract the Standalone redesign extends: the
+    /// `whalerein app --json` envelope is Core's `StoreSnapshot` document
+    /// unchanged, so the new `HostRow` identity fields mobile renders
+    /// (`fingerprint`, `access_origin`) reach CLI consumers verbatim.
+    #[tokio::test]
+    async fn app_json_projection_pins_standalone_host_identity() {
+        let fixture = serde_json::json!({
+            "host_id": "studio-mac",
+            "active_session": "session-standalone",
+            "sessions": [],
+            "conversation": []
+        })
+        .to_string();
+        let controller = AppController::for_fixture(&fixture).expect("fixture controller");
+        let snapshot = controller.snapshot(StoreScope::Shell);
+        let mut output = Vec::new();
+        let outcome = execute(
+            &controller,
+            "studio-mac",
+            &AppCommand::Snapshot {
+                store: AppStore::Shell,
+            },
+            &command(),
+            true,
+            &mut output,
+        )
+        .await;
+        assert_eq!(outcome.exit, 0);
+        let data = outcome.data.expect("data");
+        assert_eq!(data["schema"], "whalerein/app-state/v1");
+        assert_eq!(
+            data["snapshot"],
+            serde_json::to_value(&snapshot).expect("core snapshot"),
+            "the envelope must carry the Core document unchanged"
+        );
+        let host = &data["snapshot"]["state"]["hosts"][0];
+        assert_eq!(host["host_id"], "studio-mac");
+        assert_eq!(host["fingerprint"], "fixture");
+        assert_eq!(host["access_origin"], "https://access.standalone.test/");
+    }
+
+    /// A Cloud host row keeps the pinned `fingerprint` but has no Standalone
+    /// origin; Core omits the `None` field instead of serializing `null`, and
+    /// the CLI projection must preserve that shape rather than invent one.
+    #[tokio::test]
+    async fn app_json_projection_omits_standalone_origin_on_cloud_rows() {
+        let mut output = Vec::new();
+        let outcome = run_scenario(
+            "conversation.idle-ready",
+            &AppCommand::Snapshot {
+                store: AppStore::Shell,
+            },
+            &command(),
+            true,
+            &mut output,
+        )
+        .await;
+        assert_eq!(outcome.exit, 0);
+        let data = outcome.data.expect("data");
+        let host = &data["snapshot"]["state"]["hosts"][0];
+        assert_eq!(host["host_id"], "host-local");
+        assert_eq!(host["fingerprint"], "fingerprint");
+        assert!(
+            host.get("access_origin").is_none(),
+            "Cloud rows must not expose a Standalone origin: {host}"
+        );
     }
 
     #[tokio::test]
@@ -1296,6 +1389,12 @@ mod tests {
             ErrorCode::StaleCatalog,
             ErrorCode::NotOpen,
             ErrorCode::UnknownScenario,
+            ErrorCode::TlsUntrusted,
+            ErrorCode::LocalNetworkDenied,
+            ErrorCode::ServerMismatch,
+            ErrorCode::InvitationExpired,
+            ErrorCode::InvitationInvalid,
+            ErrorCode::InsecureDowngrade,
             ErrorCode::Other,
         ] {
             assert!(exit_code(code) >= 1, "{code:?}");
@@ -1342,6 +1441,12 @@ mod tests {
             (ErrorCode::StaleCatalog, 2),
             (ErrorCode::NotOpen, 2),
             (ErrorCode::UnknownScenario, 9),
+            (ErrorCode::TlsUntrusted, 5),
+            (ErrorCode::LocalNetworkDenied, 5),
+            (ErrorCode::ServerMismatch, 4),
+            (ErrorCode::InvitationExpired, 7),
+            (ErrorCode::InvitationInvalid, 2),
+            (ErrorCode::InsecureDowngrade, 2),
         ] {
             assert_eq!(exit_code(code), expected, "{code:?}");
         }

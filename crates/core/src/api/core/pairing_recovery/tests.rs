@@ -269,7 +269,7 @@ async fn over_limit_invitation_access_url_is_rejected_before_any_pairing_side_ef
         .await
         .unwrap_err();
     assert!(
-        matches!(error, CoreError::InvalidInput(_)),
+        matches!(error, CoreError::InvitationInvalid),
         "an over-limit Access URL must be rejected as an invalid invitation: {error:?}"
     );
     {

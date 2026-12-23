@@ -35,6 +35,8 @@ const MAX_CA_PEM_BYTES: usize = 4 * 1024 * 1024;
 const DISPATCH_TIMEOUT: Duration = Duration::from_secs(60);
 /// Read budget for one persisted draft.
 const DRAFT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bound on an app-supplied invitation link. Matches the Core parser bound.
+const MAX_INVITATION_BYTES: usize = 8192;
 
 /// Reject an unusable platform trust bundle before it reaches Core. A real
 /// platform store is far smaller than the bound; the check only stops absurd or
@@ -170,6 +172,29 @@ impl MobileAppController {
             tokio::time::timeout(DISPATCH_TIMEOUT, controller.dispatch(action)).await
         }) {
             Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(FfiError::from(error)),
+            Err(_) => Err(FfiError::timeout()),
+        }
+    }
+
+    /// Report what one invitation would do before any pairing attempt starts.
+    ///
+    /// A shell calls this from the camera/paste flow. The result carries the
+    /// canonical origin, the plaintext/local-network facts and any conflict
+    /// with the origin this instance is bound to. Nothing is persisted and no
+    /// network call happens.
+    pub fn pairing_preflight(
+        &self,
+        uri: String,
+    ) -> Result<crate::api::InvitationPreflight, FfiError> {
+        if uri.is_empty() || uri.len() > MAX_INVITATION_BYTES {
+            return Err(FfiError::invalid_input());
+        }
+        let controller = &self.controller;
+        match self.runtime.handle().block_on(async {
+            tokio::time::timeout(DISPATCH_TIMEOUT, controller.pairing_preflight(&uri)).await
+        }) {
+            Ok(Ok(preflight)) => Ok(preflight),
             Ok(Err(error)) => Err(FfiError::from(error)),
             Err(_) => Err(FfiError::timeout()),
         }
@@ -759,5 +784,39 @@ mod tests {
             stopped.load(Ordering::SeqCst),
             "MobileAppController::shutdown did not enter the runtime to stop host monitor"
         );
+    }
+}
+
+#[cfg(test)]
+mod preflight_tests {
+    use super::*;
+    use crate::ErrorCode;
+
+    #[test]
+    fn pairing_preflight_through_uniffi_reports_flags_without_starting_pairing() {
+        let controller =
+            MobileAppController::scenario("conversation.idle-ready".to_owned()).unwrap();
+        let uri =
+            "whalerein://pair?v=1&access=http%3A%2F%2F192.168.1.20%3A8080&host=host-1&token=t";
+        let preflight = controller
+            .pairing_preflight(uri.to_owned())
+            .expect("preflight");
+        assert_eq!(preflight.access_origin, "http://192.168.1.20:8080/");
+        assert_eq!(preflight.host_id, "host-1");
+        assert!(preflight.is_insecure_http);
+        assert!(preflight.is_local_network);
+        assert!(preflight.conflicts_with_bound_origin.is_none());
+        // The preflight never starts an attempt: the shell stays unarmed.
+        let StoreSnapshot::Shell(shell) = controller.snapshot(StoreScope::Shell) else {
+            panic!("expected shell snapshot");
+        };
+        assert!(!shell.pairing.loading);
+        assert!(shell.pairing.prompt.is_none());
+
+        assert!(controller.pairing_preflight(String::new()).is_err());
+        let error = controller
+            .pairing_preflight("not a link".to_owned())
+            .expect_err("malformed invitation");
+        assert_eq!(error.app_error().code, ErrorCode::InvitationInvalid);
     }
 }

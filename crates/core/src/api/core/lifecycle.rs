@@ -56,7 +56,8 @@ impl Core {
     ) -> CoreResult<Self> {
         let loaded = Instance::open(config_path).and_then(|instance| {
             let data_dir = instance.runtime_dir();
-            let config = ConfigStore::for_instance(&data_dir)
+            let policy = crate::api::config::transport_policy_for(instance.configuration.service);
+            let config = ConfigStore::for_instance_with_policy(&data_dir, policy)
                 .load()
                 .map_err(|error| {
                     CoreError::Config(format!(
@@ -373,6 +374,25 @@ impl Core {
         self.config.read().expect("config lock").clone()
     }
 
+    /// The transport-security policy selected by this instance authority.
+    ///
+    /// Every URL entry point (persisted profile, invitation, WebSocket
+    /// derivation) reads it from here so a Standalone instance cannot be
+    /// validated with the Cloud rule and vice versa.
+    pub(crate) fn transport_policy(&self) -> whalerein_endpoint::TransportSecurityPolicy {
+        self.instance
+            .as_ref()
+            .map(|instance| {
+                crate::api::config::transport_policy_for(instance.configuration.service)
+            })
+            .unwrap_or(whalerein_endpoint::TransportSecurityPolicy::StrictHttps)
+    }
+
+    /// Validate one profile with the policy of this instance authority.
+    pub(crate) fn validate_transport_profile(&self, config: &PersistedConfig) -> CoreResult<()> {
+        config.validate_with_policy(self.transport_policy())
+    }
+
     pub(crate) fn require_config(&self) -> CoreResult<PersistedConfig> {
         self.current_config().ok_or(CoreError::NotPaired)
     }
@@ -380,9 +400,9 @@ impl Core {
     pub(super) fn config_store(&self) -> ConfigStore {
         #[cfg(test)]
         if self.instance.is_none() {
-            return ConfigStore::new(&self.options.data_dir);
+            return ConfigStore::new_with_policy(&self.options.data_dir, self.transport_policy());
         }
-        ConfigStore::for_instance(&self.options.data_dir)
+        ConfigStore::for_instance_with_policy(&self.options.data_dir, self.transport_policy())
     }
 
     pub(crate) fn cache(&self) -> CoreResult<Arc<Cache>> {
@@ -523,10 +543,11 @@ impl Core {
     }
 
     pub(crate) fn ws_settings(&self, config: &PersistedConfig) -> CoreResult<WsSettings> {
+        let policy = self.transport_policy();
         let override_url = self.ws_override().or_else(|| config.ws_url.clone());
         let settings = match override_url {
-            Some(url) => WsSettings::parse(&url)?,
-            None => WsSettings::from_access_url(&config.access_url)?,
+            Some(url) => WsSettings::parse_with_policy(&url, policy)?,
+            None => WsSettings::from_access_url_with_policy(&config.access_url, policy)?,
         };
         Ok(settings
             .with_ca(self.ca_pem())
