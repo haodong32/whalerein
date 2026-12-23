@@ -4216,7 +4216,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "工作中…"
+            "value" : "处理中…"
           }
         }
       }
@@ -4336,7 +4336,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "正在思考…"
+            "value" : "思考中…"
           }
         }
       }

@@ -283,13 +283,8 @@ pub(crate) fn committed_block_payload(
             let parsed_answers = raw_output
                 .as_deref()
                 .and_then(parse_question_answers_output);
-            let plain_summary = || {
-                activity
-                    .summary
-                    .as_deref()
-                    .filter(|s| !is_generic_tool_summary(s, &activity.name))
-                    .map(str::to_owned)
-            };
+            let plain_summary =
+                || normalize_tool_summary(activity.summary.as_deref(), &activity.name);
             let (summary, output) = if is_question {
                 if let Some((formatted_summary, formatted_output, answers)) = parsed_answers {
                     if questions.is_empty() {
@@ -308,12 +303,9 @@ pub(crate) fn committed_block_payload(
                     } else {
                         merge_question_answers(&mut questions, &answers);
                     }
-                    let summary = match activity.summary.as_deref() {
-                        Some(existing) if !is_generic_tool_summary(existing, &activity.name) => {
-                            Some(existing.to_owned())
-                        }
-                        _ => formatted_summary,
-                    };
+                    let summary =
+                        normalize_tool_summary(activity.summary.as_deref(), &activity.name)
+                            .or(formatted_summary);
                     (summary, formatted_output)
                 } else {
                     (plain_summary(), bounded_output)
@@ -376,6 +368,24 @@ pub(crate) fn is_generic_tool_summary(summary: &str, name: &str) -> bool {
         trimmed.to_ascii_lowercase().as_str(),
         "tool" | "tool completed" | "tool failed" | "tool interrupted" | "tool abandoned"
     )
+}
+
+/// Sanitize a tool summary across timeline blocks, preview tools, and live
+/// deltas so empty or generic placeholder summaries never leak to the UI.
+pub(crate) fn normalize_tool_summary(summary: Option<&str>, name: &str) -> Option<String> {
+    let raw = summary?;
+    let trimmed = raw.trim();
+    if is_generic_tool_summary(trimmed, name) {
+        return None;
+    }
+    let line = trimmed
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    if is_generic_tool_summary(line, name) {
+        return None;
+    }
+    Some(line.to_owned())
 }
 
 fn is_question_tool_name(name: &str) -> bool {

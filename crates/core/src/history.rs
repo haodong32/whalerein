@@ -19,7 +19,7 @@ use whalerein_proto::{
 
 const DEFAULT_MAX_MESSAGES: u32 = 100;
 const MAX_PAGE_MESSAGES: u32 = 1000;
-const DEFAULT_MAX_BYTES: u32 = 256 * 1024;
+const DEFAULT_MAX_BYTES: u32 = 384 * 1024;
 const MAX_PAGE_BYTES: u32 = 1024 * 1024;
 /// Continuations are a bounded, user-facing continuation, never an
 /// authorization token. Expiry forces an explicit restart instead of silently

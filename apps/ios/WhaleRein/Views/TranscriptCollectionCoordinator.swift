@@ -41,24 +41,36 @@ extension TranscriptCollectionView {
         private var lastScrollTrigger = 0
         private var lastLiveLength = 0
         private var pendingConverge = false
-        private var isApplyingRows = false
+        private var awaitingInitialReveal = false
+        private var didNotifyInitialLayoutReady = false
+        private var onInitialLayoutReady: (() -> Void)?
         private var isApplyingOffsetPreserving = false
-        private var isConverging = false
         private var isPerformingProgrammaticScroll = false
+        private var isAnimatingKeyboard = false
+        private var isPrefetchingOlderHistory = false
         private var reportScheduled = false
+        private var keyboardObserver: NSObjectProtocol?
+
+        deinit {
+            if let keyboardObserver {
+                NotificationCenter.default.removeObserver(keyboardObserver)
+            }
+        }
 
         init(
             bridge: AppStateBridge,
             hostId: String,
             sessionId: String,
             isNearBottom: Binding<Bool>,
-            hasUnreadBelow: Binding<Bool>
+            hasUnreadBelow: Binding<Bool>,
+            onInitialLayoutReady: (() -> Void)? = nil
         ) {
             self.bridge = bridge
             self.hostId = hostId
             self.sessionId = sessionId
             self.isNearBottomBinding = isNearBottom
             self.hasUnreadBelowBinding = hasUnreadBelow
+            self.onInitialLayoutReady = onInitialLayoutReady
         }
 
         func configure(
@@ -67,6 +79,7 @@ extension TranscriptCollectionView {
         ) {
             self.collectionView = collectionView
             self.scrollHost = scrollHost ?? collectionView
+            registerKeyboardObserver()
 
             let historyRegistration = UICollectionView.CellRegistration<UICollectionViewCell, Void> {
                 [weak self] cell, _, _ in
@@ -150,7 +163,8 @@ extension TranscriptCollectionView {
             reasoningVisible: Bool,
             hostId: String,
             sessionId: String,
-            scrollToBottomTrigger: Int
+            scrollToBottomTrigger: Int,
+            onInitialLayoutReady: (() -> Void)? = nil
         ) {
             guard collectionView != nil, let dataSource else { return }
 
@@ -159,6 +173,9 @@ extension TranscriptCollectionView {
             self.reasoningVisible = reasoningVisible
             self.hostId = hostId
             self.sessionId = sessionId
+            if let onInitialLayoutReady {
+                self.onInitialLayoutReady = onInitialLayoutReady
+            }
 
             if sessionChanged {
                 resetSession()
@@ -232,7 +249,6 @@ extension TranscriptCollectionView {
                 if !projection.changedRows.isEmpty {
                     snapshot.reconfigureItems(projection.changedRows)
                 }
-                isApplyingRows = true
                 if preserveReaderAnchor {
                     applyReaderAnchorPreservingOffset(snapshot: snapshot, dataSource: dataSource)
                 } else if projection.isPrepend {
@@ -244,18 +260,20 @@ extension TranscriptCollectionView {
                         hasTailAppend: tailGrew
                     )
                 } else {
-                    CATransaction.begin()
-                    CATransaction.setDisableActions(true)
-                    dataSource.apply(snapshot, animatingDifferences: false)
-                    CATransaction.commit()
+                    UIView.performWithoutAnimation {
+                        CATransaction.begin()
+                        CATransaction.setDisableActions(true)
+                        dataSource.apply(snapshot, animatingDifferences: false)
+                        CATransaction.commit()
+                    }
                 }
-                isApplyingRows = false
             }
 
             if !projection.isEmpty {
                 hasAppliedRows = true
             }
 
+            let wasAwaitingInitialLayout = anchor.state == .awaitingInitialLayout
             if forceScroll {
                 request(.jumpRequested)
             } else if projection.isPrepend {
@@ -280,12 +298,19 @@ extension TranscriptCollectionView {
                 } else {
                     // rowsReady re-pins a pinned anchor, refreshes a reading
                     // anchor's distance, and finishes an initial layout.
-                    request(.rowsReady)
+                    request(.rowsReady, allowImmediate: true)
                 }
             } else if tailGrew {
-                request(.contentAppended)
+                request(.contentAppended, allowImmediate: wasAwaitingInitialLayout)
             } else {
-                request(.rowsReady)
+                request(.rowsReady, allowImmediate: true)
+            }
+
+            if !rowIds.isEmpty, anchor.state == .awaitingInitialLayout {
+                awaitingInitialReveal = true
+                collectionView?.alpha = 0
+            } else if !rowIds.isEmpty {
+                revealAfterInitialPin(deferCallback: true)
             }
         }
 
@@ -327,28 +352,23 @@ extension TranscriptCollectionView {
             guard snapshot.indexOfItem(rowId) != nil else { return }
             snapshot.reconfigureItems([rowId])
 
-            isApplyingRows = true
             withProgrammaticScroll {
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                dataSource.apply(snapshot, animatingDifferences: false)
-                scrollHost.layoutNow()
-                if let anchorInViewport,
-                   let newIndexPath = dataSource.indexPath(for: rowId),
-                   let newMinY = collectionView.layoutAttributesForItem(at: newIndexPath)?.frame.minY {
-                    let minOffset = -scrollHost.adjustedTopInset
-                    let maxOffset = max(
-                        minOffset,
-                        scrollHost.contentHeight - scrollHost.viewportHeight + scrollHost.adjustedBottomInset
-                    )
-                    let desiredOffset = min(maxOffset, max(minOffset, newMinY - anchorInViewport))
-                    if abs(desiredOffset - scrollHost.contentOffsetY) > 0.5 {
-                        scrollHost.setOffsetY(desiredOffset, animated: false)
+                UIView.performWithoutAnimation {
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    dataSource.apply(snapshot, animatingDifferences: false)
+                    scrollHost.layoutNow()
+                    if let anchorInViewport,
+                       let newIndexPath = dataSource.indexPath(for: rowId),
+                       let newMinY = collectionView.layoutAttributesForItem(at: newIndexPath)?.frame.minY {
+                        let desiredOffset = clampedOffsetY(newMinY - anchorInViewport, for: scrollHost)
+                        if abs(desiredOffset - scrollHost.contentOffsetY) > 0.5 {
+                            scrollHost.setOffsetY(desiredOffset, animated: false)
+                        }
                     }
+                    CATransaction.commit()
                 }
-                CATransaction.commit()
             }
-            isApplyingRows = false
 
             // Refresh distance/near-bottom reports after the anchored resize.
             _ = anchor.handle(.didScroll, metrics: currentMetrics())
@@ -360,7 +380,15 @@ extension TranscriptCollectionView {
         /// Single geometry hook from the collection view: viewport size,
         /// content height (including `0 -> non-zero`) or adjusted insets changed.
         func handleLayoutGeometryChanged() {
-            guard scrollHost != nil, !isApplyingRows, !isApplyingOffsetPreserving else { return }
+            guard let scrollHost, !isApplyingOffsetPreserving else { return }
+            if isAnimatingKeyboard {
+                if anchor.state == .pinnedToBottom, !scrollHost.isUserInteracting {
+                    withProgrammaticScroll {
+                        scrollHost.setOffsetY(scrollHost.bottomOffsetY, animated: false)
+                    }
+                }
+                return
+            }
             request(.layoutGeometryChanged)
         }
 
@@ -370,6 +398,7 @@ extension TranscriptCollectionView {
         }
 
         func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+            revealAfterInitialPin()
             request(.willBeginDragging)
         }
 
@@ -390,10 +419,35 @@ extension TranscriptCollectionView {
             // Programmatic scrolls fire `scrollViewDidScroll` synchronously, and
             // a deceleration flag can still read as true at that instant. Feeding
             // those frames to the anchor would misread a jump as a reader drag.
-            guard !isApplyingRows, !isApplyingOffsetPreserving, !isPerformingProgrammaticScroll else {
+            guard !isApplyingOffsetPreserving, !isPerformingProgrammaticScroll else {
                 return
             }
             request(.didScroll)
+            maybePrefetchOlderHistory()
+        }
+
+        /// Automatically loads the previous history page when the reader
+        /// scrolls near the top (or pulls down at the top of a short list),
+        /// eliminating the need to tap "Load earlier" manually.
+        private func maybePrefetchOlderHistory() {
+            guard !isPrefetchingOlderHistory,
+                  let scrollHost,
+                  let history = bridge.conversation?.history,
+                  history.canLoadOlder,
+                  !history.loading,
+                  history.error == nil,
+                  !(bridge.conversation?.timeline.isEmpty ?? true)
+            else { return }
+            let distanceFromTop = scrollHost.contentOffsetY + scrollHost.adjustedTopInset
+            let readerAtTop = anchor.state == .readingHistory
+                || (scrollHost.isUserInteracting && distanceFromTop <= 0)
+            guard readerAtTop, distanceFromTop <= 240 else { return }
+            isPrefetchingOlderHistory = true
+            let bridge = self.bridge
+            Task { @MainActor [weak self] in
+                await bridge.loadOlderHistory()
+                self?.isPrefetchingOlderHistory = false
+            }
         }
 
         func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
@@ -429,17 +483,30 @@ extension TranscriptCollectionView {
             )
         }
 
-        private func request(_ event: TranscriptAnchorEvent) {
-            perform(anchor.handle(event, metrics: currentMetrics()))
+        private func request(_ event: TranscriptAnchorEvent, allowImmediate: Bool = false) {
+            perform(anchor.handle(event, metrics: currentMetrics()), allowImmediate: allowImmediate)
         }
 
-        private func perform(_ request: TranscriptAnchorScrollRequest) {
+        private func perform(_ request: TranscriptAnchorScrollRequest, allowImmediate: Bool = false) {
             guard let scrollHost else { return }
             switch request {
             case .none:
                 break
             case .convergeImmediately:
-                convergeToBottomImmediately()
+                if allowImmediate {
+                    pendingConverge = false
+                    withProgrammaticScroll {
+                        TranscriptBottomConvergence.convergeImmediately(
+                            host: scrollHost,
+                            lastRowIndex: lastRowIndex
+                        )
+                    }
+                    revealAfterInitialPin(deferCallback: true)
+                } else {
+                    // Never run layoutNow() or scrollToItem re-entrantly inside
+                    // layoutSubviews or KVO geometry callbacks.
+                    scheduleBottomConvergence()
+                }
             case .scheduleConverge:
                 scheduleBottomConvergence()
             case .animateToBottom:
@@ -471,26 +538,8 @@ extension TranscriptCollectionView {
             body()
         }
 
-        /// The only synchronous bottom anchor in the transcript. Guards against
-        /// re-entering itself, because convergence can trigger a layout pass
-        /// that samples geometry and asks to converge again.
-        private func convergeToBottomImmediately() {
-            guard let scrollHost, !isConverging, !isApplyingRows, !isApplyingOffsetPreserving else {
-                return
-            }
-            isConverging = true
-            withProgrammaticScroll {
-                TranscriptBottomConvergence.convergeImmediately(
-                    host: scrollHost,
-                    lastRowIndex: lastRowIndex
-                )
-            }
-            isConverging = false
-        }
-
-        /// Coalesces high-frequency streaming appends into one convergence on
-        /// the next runloop, and re-checks that the reader is still at the
-        /// bottom before moving anything.
+        /// Coalesces geometry changes and streaming appends into one post-layout
+        /// convergence pass on the main queue.
         private func scheduleBottomConvergence() {
             guard !pendingConverge else { return }
             pendingConverge = true
@@ -506,10 +555,93 @@ extension TranscriptCollectionView {
         /// streaming growth is never lost behind an interaction guard.
         private func flushScheduledConvergence() {
             guard pendingConverge, let scrollHost else { return }
-            guard anchor.state == .pinnedToBottom, !scrollHost.isUserInteracting else { return }
+            guard anchor.state == .pinnedToBottom, !scrollHost.isUserInteracting else {
+                revealAfterInitialPin()
+                return
+            }
             pendingConverge = false
-            convergeToBottomImmediately()
+            withProgrammaticScroll {
+                TranscriptBottomConvergence.convergeImmediately(
+                    host: scrollHost,
+                    lastRowIndex: lastRowIndex
+                )
+            }
+            revealAfterInitialPin()
             publishAnchorReports()
+        }
+
+        private func revealAfterInitialPin(deferCallback: Bool = false) {
+            if awaitingInitialReveal {
+                awaitingInitialReveal = false
+                UIView.performWithoutAnimation {
+                    collectionView?.alpha = 1
+                }
+            }
+            guard !didNotifyInitialLayoutReady else { return }
+            didNotifyInitialLayoutReady = true
+            guard let callback = onInitialLayoutReady else { return }
+            if deferCallback {
+                DispatchQueue.main.async {
+                    callback()
+                }
+            } else {
+                callback()
+            }
+        }
+
+        // MARK: - Keyboard sync
+
+        private func registerKeyboardObserver() {
+            guard keyboardObserver == nil else { return }
+            keyboardObserver = NotificationCenter.default.addObserver(
+                forName: UIResponder.keyboardWillChangeFrameNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] notification in
+                MainActor.assumeIsolated {
+                    self?.handleKeyboardWillChangeFrame(notification)
+                }
+            }
+        }
+
+        private func handleKeyboardWillChangeFrame(_ notification: Notification) {
+            guard let collectionView,
+                  let scrollHost,
+                  let payload = KeyboardFramePayload(notification: notification)
+            else { return }
+            let screenBounds = collectionView.window?.screen.bounds ?? UIScreen.main.bounds
+            let shouldFollow = anchor.state == .pinnedToBottom && !scrollHost.isUserInteracting
+            collectionView.updateKeyboardFrame(payload.endFrame, screenBounds: screenBounds)
+            guard shouldFollow else { return }
+            pendingConverge = false
+            if payload.duration > 0 {
+                isAnimatingKeyboard = true
+                UIView.animate(
+                    withDuration: payload.duration,
+                    delay: 0,
+                    options: [payload.animationOptions, .beginFromCurrentState]
+                ) {
+                    self.withProgrammaticScroll {
+                        scrollHost.layoutNow()
+                        scrollHost.setOffsetY(scrollHost.bottomOffsetY, animated: false)
+                    }
+                } completion: { [weak self] _ in
+                    guard let self else { return }
+                    self.isAnimatingKeyboard = false
+                    if self.anchor.state == .pinnedToBottom,
+                       !scrollHost.isUserInteracting,
+                       scrollHost.distanceFromBottom > TranscriptScrollAnchor.convergedThreshold {
+                        self.scheduleBottomConvergence()
+                    }
+                    self.publishAnchorReports()
+                }
+            } else {
+                withProgrammaticScroll {
+                    scrollHost.layoutNow()
+                    scrollHost.setOffsetY(scrollHost.bottomOffsetY, animated: false)
+                }
+                publishAnchorReports()
+            }
         }
 
         private func resetSession() {
@@ -521,14 +653,20 @@ extension TranscriptCollectionView {
             lastReasoningVisible = nil
             lastShowsWorking = false
             lastIsRunning = false
+            awaitingInitialReveal = false
+            didNotifyInitialLayoutReady = false
+            collectionView?.alpha = 1
             lastLiveLength = 0
             pendingConverge = false
+            isPrefetchingOlderHistory = false
             _ = perform(anchor.handle(.reset, metrics: .empty))
         }
 
         /// Applies a snapshot that prepends older history without moving the
-        /// visible content: the content grows above the viewport, so the reader's
-        /// offset shifts by exactly the growth.
+        /// visible content: anchors to the first surviving visible message row
+        /// (excluding `.historyHeader`, which stays at index 0 above the new
+        /// rows) and settles its viewport position in two passes so estimated
+        /// heights on prepended cells cannot scramble the reader's position.
         func applyPrependPreservingOffset(
             snapshot: NSDiffableDataSourceSnapshot<Int, TranscriptRowID>,
             dataSource: UICollectionViewDiffableDataSource<Int, TranscriptRowID>
@@ -536,16 +674,57 @@ extension TranscriptCollectionView {
             guard let scrollHost else { return }
             let oldHeight = scrollHost.contentHeight
             let oldOffsetY = scrollHost.contentOffsetY
-            isApplyingOffsetPreserving = true
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            dataSource.apply(snapshot, animatingDifferences: false)
-            scrollHost.layoutNow()
-            let delta = scrollHost.contentHeight - oldHeight
-            if delta > 0 {
-                scrollHost.setOffsetY(oldOffsetY + delta, animated: false)
+            let oldRowIds = dataSource.snapshot().itemIdentifiers
+            let survivingMessageIds = Set(snapshot.itemIdentifiers.filter { rowId in
+                if case .message = rowId { return true }
+                return false
+            })
+            let anchor = TranscriptVisibleRowAnchor.select(
+                oldRowIds: oldRowIds,
+                survivingRowIds: survivingMessageIds,
+                oldOffsetY: oldOffsetY
+            ) { rowId in
+                dataSource.indexPath(for: rowId).flatMap { indexPath in
+                    self.collectionView?.layoutAttributesForItem(at: indexPath)?.frame
+                }
             }
-            CATransaction.commit()
+            if scrollHost.isDecelerating {
+                scrollHost.stopScrolling()
+            }
+            isApplyingOffsetPreserving = true
+            UIView.performWithoutAnimation {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                dataSource.apply(snapshot, animatingDifferences: false)
+                scrollHost.layoutNow()
+                if let anchorRowId = anchor?.rowId,
+                   let anchorInViewport = anchor?.inViewport,
+                   let collectionView,
+                   let newIndexPath = dataSource.indexPath(for: anchorRowId) {
+                    // Bring the anchor row into the layout window first so its
+                    // frame reflects measured heights rather than estimates.
+                    collectionView.scrollToItem(at: newIndexPath, at: .top, animated: false)
+                    scrollHost.layoutNow()
+                    for _ in 0..<2 {
+                        guard let newMinY = collectionView
+                            .layoutAttributesForItem(at: newIndexPath)?
+                            .frame.minY
+                        else { break }
+                        let desiredOffset = clampedOffsetY(newMinY - anchorInViewport, for: scrollHost)
+                        if abs(desiredOffset - scrollHost.contentOffsetY) <= 0.5 {
+                            break
+                        }
+                        scrollHost.setOffsetY(desiredOffset, animated: false)
+                        scrollHost.layoutNow()
+                    }
+                } else {
+                    let delta = scrollHost.contentHeight - oldHeight
+                    if delta > 0 {
+                        scrollHost.setOffsetY(oldOffsetY + delta, animated: false)
+                    }
+                }
+                CATransaction.commit()
+            }
             isApplyingOffsetPreserving = false
         }
 
@@ -626,23 +805,20 @@ extension TranscriptCollectionView {
             let oldOffsetY = scrollHost.contentOffsetY
             let headOnly = headOnlySnapshot(snapshot, removing: appendedTailIds)
             isApplyingOffsetPreserving = true
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            dataSource.apply(headOnly, animatingDifferences: false)
-            scrollHost.layoutNow()
-            let headOnlyDelta = scrollHost.contentHeight - oldHeight
-            dataSource.apply(snapshot, animatingDifferences: false)
-            scrollHost.layoutNow()
-            let minOffset = -scrollHost.adjustedTopInset
-            let maxOffset = max(
-                minOffset,
-                scrollHost.contentHeight - scrollHost.viewportHeight + scrollHost.adjustedBottomInset
-            )
-            let desiredOffset = min(maxOffset, max(minOffset, oldOffsetY + headOnlyDelta))
-            if abs(desiredOffset - scrollHost.contentOffsetY) > 0.5 {
-                scrollHost.setOffsetY(desiredOffset, animated: false)
+            UIView.performWithoutAnimation {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                dataSource.apply(headOnly, animatingDifferences: false)
+                scrollHost.layoutNow()
+                let headOnlyDelta = scrollHost.contentHeight - oldHeight
+                dataSource.apply(snapshot, animatingDifferences: false)
+                scrollHost.layoutNow()
+                let desiredOffset = clampedOffsetY(oldOffsetY + headOnlyDelta, for: scrollHost)
+                if abs(desiredOffset - scrollHost.contentOffsetY) > 0.5 {
+                    scrollHost.setOffsetY(desiredOffset, animated: false)
+                }
+                CATransaction.commit()
             }
-            CATransaction.commit()
             isApplyingOffsetPreserving = false
         }
 
@@ -708,36 +884,42 @@ extension TranscriptCollectionView {
             let oldHeight = scrollHost.contentHeight
             let oldOffsetY = scrollHost.contentOffsetY
             isApplyingOffsetPreserving = true
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            dataSource.apply(snapshot, animatingDifferences: false)
-            scrollHost.layoutNow()
-            let newAnchorMinY: CGFloat? = anchorRowId.flatMap { rowId in
-                dataSource.indexPath(for: rowId).flatMap { indexPath in
-                    collectionView?.layoutAttributesForItem(at: indexPath)
-                        .map(\.frame.minY)
+            UIView.performWithoutAnimation {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                dataSource.apply(snapshot, animatingDifferences: false)
+                scrollHost.layoutNow()
+                let newAnchorMinY: CGFloat? = anchorRowId.flatMap { rowId in
+                    dataSource.indexPath(for: rowId).flatMap { indexPath in
+                        collectionView?.layoutAttributesForItem(at: indexPath)
+                            .map(\.frame.minY)
+                    }
                 }
-            }
 
-            let minOffset = -scrollHost.adjustedTopInset
-            let maxOffset = max(
-                minOffset,
-                scrollHost.contentHeight - scrollHost.viewportHeight + scrollHost.adjustedBottomInset
-            )
-            let desiredOffset = TranscriptOffsetPreservation.offset(
-                oldOffset: oldOffsetY,
-                contentDelta: scrollHost.contentHeight - oldHeight,
-                anchorInViewport: anchorInViewport,
-                newAnchorMinY: newAnchorMinY,
-                minOffset: minOffset,
-                maxOffset: maxOffset,
-                fallbackDelta: fallbackDelta
-            )
-            if abs(desiredOffset - scrollHost.contentOffsetY) > 0.5 {
-                scrollHost.setOffsetY(desiredOffset, animated: false)
+                let desiredOffset = clampedOffsetY(
+                    TranscriptOffsetPreservation.offset(
+                        oldOffset: oldOffsetY,
+                        contentDelta: scrollHost.contentHeight - oldHeight,
+                        anchorInViewport: anchorInViewport,
+                        newAnchorMinY: newAnchorMinY,
+                        minOffset: -scrollHost.adjustedTopInset,
+                        maxOffset: scrollHost.bottomOffsetY,
+                        fallbackDelta: fallbackDelta
+                    ),
+                    for: scrollHost
+                )
+                if abs(desiredOffset - scrollHost.contentOffsetY) > 0.5 {
+                    scrollHost.setOffsetY(desiredOffset, animated: false)
+                }
+                CATransaction.commit()
             }
-            CATransaction.commit()
             isApplyingOffsetPreserving = false
+        }
+
+        private func clampedOffsetY(_ desired: CGFloat, for scrollHost: any TranscriptScrollHost) -> CGFloat {
+            let minOffset = -scrollHost.adjustedTopInset
+            let maxOffset = scrollHost.bottomOffsetY
+            return min(maxOffset, max(minOffset, desired))
         }
 
         // MARK: - SwiftUI reports

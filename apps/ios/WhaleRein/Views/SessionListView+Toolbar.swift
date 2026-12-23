@@ -61,22 +61,20 @@ extension SessionListView {
 
     @ToolbarContentBuilder
     var toolbar: some ToolbarContent {
-        ToolbarItem(placement: .topBarTrailing) {
-            HStack(spacing: 14) {
-                Menu {
-                    hostSwitcherMenuContent
-                } label: {
-                    Image(systemName: "desktopcomputer")
-                }
-                .accessibilityLabel(Text(L10n.hostsTitle.key))
-                .accessibilityIdentifier("sessions.hostMenu")
-
-                Button(action: onSettings) {
-                    Image(systemName: "gearshape")
-                }
-                .accessibilityLabel(Text(L10n.hostsSettings.key))
-                .accessibilityIdentifier("sessions.settings")
+        ToolbarItemGroup(placement: .topBarTrailing) {
+            Menu {
+                hostSwitcherMenuContent
+            } label: {
+                Image(systemName: "desktopcomputer")
             }
+            .accessibilityLabel(Text(L10n.hostsTitle.key))
+            .accessibilityIdentifier("sessions.hostMenu")
+
+            Button(action: onSettings) {
+                Image(systemName: "gearshape")
+            }
+            .accessibilityLabel(Text(L10n.hostsSettings.key))
+            .accessibilityIdentifier("sessions.settings")
         }
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {

@@ -8,7 +8,7 @@ use crate::conversation::{
     AttemptOutcome, AttemptRef, ConversationMessage, MessageRole, ViewUpdate,
 };
 
-use crate::app_state::policy::{committed_block_payload, tool_state};
+use crate::app_state::policy::{committed_block_payload, normalize_tool_summary, tool_state};
 use crate::app_state::snapshot::{
     BlockPayload, ItemRole, ItemState, LivePreview, PreviewBlock, PreviewKind, TimelineBlock,
     TimelineItem, ToolRunState, ToolView,
@@ -113,70 +113,11 @@ struct SettledTool {
     questions: Vec<crate::app_state::snapshot::ToolQuestion>,
 }
 
-/// Fold settled tool results into earlier non-terminal `call_id` entries so a
-/// completed tool call never stays rendered as a stale preparing/running row.
+/// Fold standalone tool rows into matching `call_id` entries so a tool call
+/// never renders twice (e.g. an embedded `Assistant` tool block plus a
+/// standalone `tool/call` or `tool/result` row) and a completed tool never
+/// stays rendered as a stale preparing/running row.
 fn coalesce_tool_calls(items: &mut Vec<TimelineItem>) {
-    let mut settled: std::collections::HashMap<String, SettledTool> =
-        std::collections::HashMap::new();
-    for item in items.iter() {
-        for block in &item.blocks {
-            if let BlockPayload::Tool {
-                call_id,
-                name,
-                summary,
-                state,
-                failure_code,
-                output,
-                questions,
-                ..
-            } = &block.payload
-            {
-                if !call_id.is_empty() && is_terminal_tool_state(*state) {
-                    let useful_summary = summary
-                        .as_deref()
-                        .filter(|s| !crate::app_state::policy::is_generic_tool_summary(s, name))
-                        .map(str::to_owned);
-                    settled.insert(
-                        call_id.clone(),
-                        SettledTool {
-                            state: *state,
-                            failure_code: failure_code.clone(),
-                            output: output.clone(),
-                            summary: useful_summary,
-                            questions: questions.clone(),
-                        },
-                    );
-                }
-            }
-        }
-    }
-    if settled.is_empty() {
-        bound_unconsumed_tool_outputs(items);
-        annotate_turn_durations(items);
-        return;
-    }
-
-    let mut names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    for item in items.iter() {
-        for block in &item.blocks {
-            if let BlockPayload::Tool {
-                call_id,
-                name,
-                state,
-                ..
-            } = &block.payload
-            {
-                if !is_terminal_tool_state(*state)
-                    && settled.contains_key(call_id.as_str())
-                    && !name.is_empty()
-                    && name != "Tool"
-                {
-                    names.entry(call_id.clone()).or_insert_with(|| name.clone());
-                }
-            }
-        }
-    }
-
     let mut embedded_call_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     for item in items.iter() {
         if item.role != ItemRole::Assistant {
@@ -191,9 +132,76 @@ fn coalesce_tool_calls(items: &mut Vec<TimelineItem>) {
         }
     }
 
-    // Drop standalone Tool rows whose every call_id is either superseded by a
-    // settled result or already embedded in an Assistant message (which receives
-    // the settled state below).
+    let mut settled: std::collections::HashMap<String, SettledTool> =
+        std::collections::HashMap::new();
+    let mut non_terminal_summaries: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for item in items.iter() {
+        for block in &item.blocks {
+            if let BlockPayload::Tool {
+                call_id,
+                name,
+                summary,
+                state,
+                failure_code,
+                output,
+                questions,
+                ..
+            } = &block.payload
+            {
+                if call_id.is_empty() {
+                    continue;
+                }
+                let useful_summary = summary
+                    .as_deref()
+                    .filter(|s| !crate::app_state::policy::is_generic_tool_summary(s, name))
+                    .map(str::to_owned);
+                if is_terminal_tool_state(*state) {
+                    settled.insert(
+                        call_id.clone(),
+                        SettledTool {
+                            state: *state,
+                            failure_code: failure_code.clone(),
+                            output: output.clone(),
+                            summary: useful_summary,
+                            questions: questions.clone(),
+                        },
+                    );
+                } else if let Some(useful) = useful_summary {
+                    non_terminal_summaries
+                        .entry(call_id.clone())
+                        .or_insert(useful);
+                }
+            }
+        }
+    }
+
+    let mut names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    if !settled.is_empty() {
+        for item in items.iter() {
+            for block in &item.blocks {
+                if let BlockPayload::Tool {
+                    call_id,
+                    name,
+                    state,
+                    ..
+                } = &block.payload
+                {
+                    if !is_terminal_tool_state(*state)
+                        && settled.contains_key(call_id.as_str())
+                        && !name.is_empty()
+                        && name != "Tool"
+                    {
+                        names.entry(call_id.clone()).or_insert_with(|| name.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    // Drop standalone Tool rows whose every call_id is either already embedded
+    // in an Assistant message (regardless of terminal/non-terminal state) or
+    // superseded by a settled result.
     items.retain(|item| {
         if item.role != ItemRole::Tool || item.blocks.is_empty() {
             return true;
@@ -202,12 +210,64 @@ fn coalesce_tool_calls(items: &mut Vec<TimelineItem>) {
             matches!(
                 &block.payload,
                 BlockPayload::Tool { call_id, state, .. }
-                    if (!is_terminal_tool_state(*state) && settled.contains_key(call_id.as_str()))
-                        || (is_terminal_tool_state(*state) && embedded_call_ids.contains(call_id.as_str()))
+                    if (!call_id.is_empty() && embedded_call_ids.contains(call_id.as_str()))
+                        || (!is_terminal_tool_state(*state) && settled.contains_key(call_id.as_str()))
             )
         });
         !all_redundant
     });
+
+    if !non_terminal_summaries.is_empty() {
+        for item in items.iter_mut() {
+            if item.role != ItemRole::Assistant {
+                continue;
+            }
+            for block in &mut item.blocks {
+                if let BlockPayload::Tool {
+                    call_id,
+                    name,
+                    summary,
+                    ..
+                } = &mut block.payload
+                {
+                    let needs_summary = summary
+                        .as_deref()
+                        .is_none_or(|s| crate::app_state::policy::is_generic_tool_summary(s, name));
+                    if needs_summary {
+                        if let Some(useful) = non_terminal_summaries.get(call_id.as_str()) {
+                            *summary = Some(useful.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Enforce global `call_id` uniqueness across Assistant items too (e.g. if a
+    // live work-only assistant message and a later turn-aggregated assistant
+    // message both carry the same `call_id`, keep only the latest occurrence).
+    let mut seen_assistant_calls: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    for item in items.iter_mut().rev() {
+        if item.role != ItemRole::Assistant {
+            continue;
+        }
+        item.blocks.retain(|block| {
+            if let BlockPayload::Tool { call_id, .. } = &block.payload {
+                if !call_id.is_empty() {
+                    return seen_assistant_calls.insert(call_id.clone());
+                }
+            }
+            true
+        });
+    }
+    items.retain(|item| item.role != ItemRole::Assistant || !item.blocks.is_empty());
+
+    if settled.is_empty() {
+        bound_unconsumed_tool_outputs(items);
+        annotate_turn_durations(items);
+        return;
+    }
 
     // Propagate settled status onto any remaining embedded Tool blocks (e.g.
     // inside Assistant messages) and restore real tool names on generic results.
@@ -493,6 +553,54 @@ pub(crate) fn replace_history(
     coalesce_tool_calls(items);
 }
 
+/// Merge a fresh tail page into an already-loaded online timeline when the two
+/// share at least one committed `item_id`. Older items before the overlap are
+/// preserved intact so reconnects or mid-turn refreshes never evict the current
+/// turn or previously loaded history behind "Load earlier".
+pub(crate) fn merge_tail_history(items: &mut Vec<TimelineItem>, incoming: Vec<TimelineItem>) {
+    let incoming: Vec<TimelineItem> = incoming
+        .into_iter()
+        .filter(|item| !is_suppressed_internal_notice(item))
+        .collect();
+    if incoming.is_empty() {
+        return;
+    }
+    let incoming_ids: std::collections::HashSet<&str> =
+        incoming.iter().map(|item| item.item_id.as_str()).collect();
+    if let Some(first_overlap) = items
+        .iter()
+        .position(|item| !is_optimistic(item) && incoming_ids.contains(item.item_id.as_str()))
+    {
+        // Preserve already-loaded older history before `first_overlap` and any
+        // optimistic submissions, while letting `incoming` authoritatively
+        // replace the entire tail (sweeping away live work-only intermediates
+        // now subsumed into a turn-aggregated history message).
+        let tail = items.split_off(first_overlap);
+        items.extend(tail.into_iter().filter(is_optimistic));
+    } else {
+        items.retain(|item| is_optimistic(item) || !incoming_ids.contains(item.item_id.as_str()));
+    }
+    items.extend(incoming);
+    resort(items);
+    coalesce_tool_calls(items);
+}
+
+/// Return true when `incoming` shares at least one committed `item_id` with
+/// `existing`, proving continuity for a tail merge.
+pub(crate) fn has_committed_overlap(existing: &[TimelineItem], incoming: &[TimelineItem]) -> bool {
+    let incoming_ids: std::collections::HashSet<&str> = incoming
+        .iter()
+        .filter(|item| !is_suppressed_internal_notice(item))
+        .map(|item| item.item_id.as_str())
+        .collect();
+    if incoming_ids.is_empty() {
+        return false;
+    }
+    existing
+        .iter()
+        .any(|item| !is_optimistic(item) && incoming_ids.contains(item.item_id.as_str()))
+}
+
 /// Prepend older history messages, skipping identities already present.
 pub(crate) fn prepend_history(items: &mut Vec<TimelineItem>, incoming: Vec<TimelineItem>) {
     let mut older: Vec<TimelineItem> = incoming
@@ -506,6 +614,40 @@ pub(crate) fn prepend_history(items: &mut Vec<TimelineItem>, incoming: Vec<Timel
     *items = older;
     resort(items);
     coalesce_tool_calls(items);
+}
+
+/// Return true when the committed timeline already owns `call_id`.
+pub(crate) fn has_committed_tool(items: &[TimelineItem], call_id: &str) -> bool {
+    if call_id.is_empty() {
+        return false;
+    }
+    items.iter().any(|item| {
+        item.blocks.iter().any(|block| match &block.payload {
+            BlockPayload::Tool { call_id: id, .. } => id == call_id,
+            _ => false,
+        })
+    })
+}
+
+fn recompute_active_tool_label(preview: &mut LivePreview) {
+    preview.active_tool_label = preview
+        .tools
+        .iter()
+        .rev()
+        .find(|tool| {
+            matches!(
+                tool.state,
+                crate::app_state::snapshot::ToolRunState::Running
+                    | crate::app_state::snapshot::ToolRunState::Preparing
+            )
+        })
+        .and_then(|tool| {
+            tool.summary
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| (!tool.name.trim().is_empty()).then_some(tool.name.as_str()))
+                .map(str::to_owned)
+        });
 }
 
 /// Apply one preview frame to the live preview.
@@ -570,7 +712,7 @@ pub(crate) fn apply_preview(preview: &mut LivePreview, update: &ViewUpdate) -> b
             let view = ToolView {
                 call_id: activity.id.call_id.clone(),
                 name: activity.name.clone(),
-                summary: activity.summary.clone(),
+                summary: normalize_tool_summary(activity.summary.as_deref(), &activity.name),
                 state: tool_state(activity),
                 progress: activity.progress.clone(),
                 failure_code: activity.failure_code.clone(),
@@ -583,24 +725,7 @@ pub(crate) fn apply_preview(preview: &mut LivePreview, update: &ViewUpdate) -> b
                 Some(existing) => *existing = view,
                 None => preview.tools.push(view),
             }
-            preview.active_tool_label = preview
-                .tools
-                .iter()
-                .rev()
-                .find(|tool| {
-                    matches!(
-                        tool.state,
-                        crate::app_state::snapshot::ToolRunState::Running
-                            | crate::app_state::snapshot::ToolRunState::Preparing
-                    )
-                })
-                .and_then(|tool| {
-                    tool.summary
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                        .or_else(|| (!tool.name.trim().is_empty()).then_some(tool.name.as_str()))
-                        .map(str::to_owned)
-                });
+            recompute_active_tool_label(preview);
             true
         }
         ViewUpdate::Message {
@@ -617,7 +742,31 @@ pub(crate) fn apply_preview(preview: &mut LivePreview, update: &ViewUpdate) -> b
                 preview.active_tool_label = None;
                 true
             } else {
-                false
+                let committed_call_ids: std::collections::HashSet<&str> = message
+                    .blocks
+                    .iter()
+                    .filter_map(|block| match block.content.as_ref()? {
+                        crate::conversation::content_block::Content::ToolActivity(activity)
+                            if !activity.id.call_id.is_empty() =>
+                        {
+                            Some(activity.id.call_id.as_str())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if committed_call_ids.is_empty() {
+                    return false;
+                }
+                let before = preview.tools.len();
+                preview
+                    .tools
+                    .retain(|tool| !committed_call_ids.contains(tool.call_id.as_str()));
+                if preview.tools.len() != before {
+                    recompute_active_tool_label(preview);
+                    true
+                } else {
+                    false
+                }
             }
         }
         ViewUpdate::AttemptEnded { attempt, outcome } => {
@@ -1175,6 +1324,67 @@ mod tests {
             item.blocks[1].payload,
             BlockPayload::Attachment { ref name, size: 12, .. } if name == "image.png"
         ));
+    }
+
+    #[test]
+    fn coalesce_tool_calls_drops_non_terminal_standalone_row_embedded_in_assistant() {
+        let mut items = Vec::new();
+        insert_committed(
+            &mut items,
+            TimelineItem {
+                item_id: "assistant-1".into(),
+                role: ItemRole::Assistant,
+                state: ItemState::Committed,
+                blocks: vec![TimelineBlock {
+                    block_id: "b1".into(),
+                    streaming: false,
+                    payload: BlockPayload::Tool {
+                        call_id: "call-approval".into(),
+                        name: "bash".into(),
+                        summary: Some("echo demo".into()),
+                        state: ToolRunState::Preparing,
+                        progress: None,
+                        failure_code: None,
+                        output: None,
+                        questions: Vec::new(),
+                    },
+                }],
+                authored_at_unix_ms: 100,
+                attempt_id: None,
+                client_id: None,
+                operation_id: None,
+                turn_duration_ms: None,
+            },
+        );
+        insert_committed(
+            &mut items,
+            TimelineItem {
+                item_id: "tool-call-1".into(),
+                role: ItemRole::Tool,
+                state: ItemState::Committed,
+                blocks: vec![TimelineBlock {
+                    block_id: "b2".into(),
+                    streaming: false,
+                    payload: BlockPayload::Tool {
+                        call_id: "call-approval".into(),
+                        name: "bash".into(),
+                        summary: Some("echo demo".into()),
+                        state: ToolRunState::Preparing,
+                        progress: None,
+                        failure_code: None,
+                        output: None,
+                        questions: Vec::new(),
+                    },
+                }],
+                authored_at_unix_ms: 105,
+                attempt_id: None,
+                client_id: None,
+                operation_id: None,
+                turn_duration_ms: None,
+            },
+        );
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].item_id, "assistant-1");
     }
 
     #[test]
@@ -1969,5 +2179,85 @@ mod tests {
         assert_eq!(items[0].turn_duration_ms, None);
         assert_eq!(items[1].turn_duration_ms, Some(15_000));
         assert_eq!(items[2].turn_duration_ms, Some(60_000));
+    }
+
+    #[test]
+    fn apply_preview_normalizes_tool_summaries_and_prunes_committed_calls() {
+        use crate::conversation::{ToolActivity, ToolActivityId, ToolOutcome, ToolState};
+
+        let make_tool = |call_id: &str,
+                         name: &str,
+                         summary: Option<&str>,
+                         state: ToolState,
+                         attempt: Option<AttemptRef>| ToolActivity {
+            id: ToolActivityId {
+                call_id: call_id.into(),
+            },
+            name: name.into(),
+            summary: summary.map(str::to_owned),
+            order: 1,
+            state,
+            stages: Vec::new(),
+            progress: None,
+            failure_code: None,
+            result: Vec::new(),
+            outcome: ToolOutcome::Unspecified,
+            attempt,
+            call_missing: false,
+            questions: Vec::new(),
+        };
+
+        let mut preview = LivePreview::default();
+        assert!(apply_preview(
+            &mut preview,
+            &ViewUpdate::ToolActivity(make_tool(
+                "c1",
+                "bash",
+                Some("Tool completed"),
+                ToolState::Running,
+                Some(attempt("a1")),
+            ))
+        ));
+        assert!(apply_preview(
+            &mut preview,
+            &ViewUpdate::ToolActivity(make_tool(
+                "c2",
+                "read",
+                Some("src/lib.rs\nextra"),
+                ToolState::Running,
+                Some(attempt("a1")),
+            ))
+        ));
+        assert_eq!(preview.tools[0].summary, None);
+        assert_eq!(preview.tools[1].summary.as_deref(), Some("src/lib.rs"));
+        assert_eq!(preview.active_tool_label.as_deref(), Some("src/lib.rs"));
+
+        let committed_tool = ConversationMessage {
+            message_id: "tool-c2".into(),
+            role: MessageRole::Tool,
+            blocks: vec![ContentBlock {
+                block_id: "b-c2".into(),
+                content: Some(content_block::Content::ToolActivity(make_tool(
+                    "c2",
+                    "read",
+                    None,
+                    ToolState::Succeeded,
+                    None,
+                ))),
+            }],
+            authored_at_unix_ms: 50,
+            delivery_id: None,
+        };
+        assert!(apply_preview(
+            &mut preview,
+            &ViewUpdate::Message {
+                message: committed_tool,
+                origin: None,
+                preview_prefix: None,
+            }
+        ));
+        assert_eq!(preview.tools.len(), 1);
+        assert_eq!(preview.tools[0].call_id, "c1");
+        assert_eq!(preview.active_tool_label.as_deref(), Some("bash"));
     }
 }

@@ -52,6 +52,14 @@ struct StreamMarkdownTableView: View {
             } label: {
                 Label(copy.copyTable, systemImage: "doc.on.doc")
             }
+        } preview: {
+            ScrollView([.horizontal, .vertical]) {
+                tableGrid(expandToFill: false)
+                    .fixedSize(horizontal: true, vertical: true)
+                    .padding(8)
+            }
+            .frame(idealWidth: 340, maxWidth: 360, maxHeight: 320)
+            .background(theme.tableBackground)
         }
     }
 

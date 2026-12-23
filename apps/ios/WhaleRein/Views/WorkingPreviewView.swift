@@ -42,13 +42,27 @@ struct WorkingPreviewView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if !live.tools.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(live.tools, id: \.callId) { tool in
+                        ToolLine(
+                            callId: tool.callId,
+                            name: tool.name,
+                            summary: tool.summary,
+                            state: tool.state
+                        )
+                    }
+                }
+                .transaction { $0.animation = nil }
+            }
+
             if showsStatusHeader {
                 Button {
                     if !live.reasoning.isEmpty {
                         reasoningExpanded.toggle()
                     }
                 } label: {
-                    HStack(spacing: 8) {
+                    HStack(alignment: .center, spacing: 8) {
                         if isActivelyStreaming {
                             PulsingDot()
                         } else {
@@ -61,6 +75,7 @@ struct WorkingPreviewView: View {
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
+                            .transaction { $0.animation = nil }
                         if !live.reasoning.isEmpty {
                             Image(systemName: "chevron.right")
                                 .font(.caption2)
@@ -75,29 +90,18 @@ struct WorkingPreviewView: View {
                 .accessibilityIdentifier("conversation.working")
             }
 
-            if !live.tools.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    ForEach(live.tools, id: \.callId) { tool in
-                        ToolLine(
-                            callId: tool.callId,
-                            name: tool.name,
-                            summary: tool.summary,
-                            state: tool.state
-                        )
-                    }
-                }
-            }
-
             if reasoningExpanded && !live.reasoning.isEmpty {
                 Text(verbatim: live.reasoning)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                    .transaction { $0.animation = nil }
             }
 
             if !live.text.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
                     MarkdownView(text: live.text, messageId: "live", isStreaming: isActivelyStreaming)
+                        .transaction { $0.animation = nil }
                     if isActivelyStreaming {
                         HStack(spacing: 6) {
                             PulsingDot()
@@ -116,16 +120,17 @@ struct WorkingPreviewView: View {
 }
 
 private struct PulsingDot: View {
-    @State private var dimmed = false
-
     var body: some View {
-        Circle()
-            .fill(Color.accentColor)
-            .frame(width: 7, height: 7)
-            .opacity(dimmed ? 0.25 : 0.9)
-            .scaleEffect(dimmed ? 0.85 : 1.05)
-            .animation(.easeInOut(duration: 0.7).repeatForever(autoreverses: true), value: dimmed)
-            .onAppear { dimmed = true }
-            .accessibilityHidden(true)
+        PhaseAnimator([false, true]) { dimmed in
+            Circle()
+                .fill(Color.accentColor)
+                .frame(width: 7, height: 7)
+                .opacity(dimmed ? 0.25 : 0.9)
+                .scaleEffect(dimmed ? 0.85 : 1.05)
+        } animation: { _ in
+            .easeInOut(duration: 0.7)
+        }
+        .frame(width: 7, height: 7)
+        .accessibilityHidden(true)
     }
 }

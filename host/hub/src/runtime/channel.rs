@@ -489,6 +489,16 @@ impl ChannelRegistry {
         Some(watch.state_revision)
     }
 
+    /// Advance the watch state revision while preserving the current run phase,
+    /// used for state transitions like approval changes that do not alter run
+    /// phase but require clients to refresh their bounded approval list.
+    pub(crate) fn advance_watch_revision(&self, watch_id: &str) -> Option<(u64, i32)> {
+        let mut state = self.lock();
+        let watch = state.watches.get_mut(watch_id)?;
+        watch.state_revision = watch.state_revision.saturating_add(1);
+        Some((watch.state_revision, watch.state_run_phase))
+    }
+
     /// Read the last emitted `(revision, run phase)` pair in one snapshot.
     ///
     /// Because [`Self::advance_watch_state`] writes both fields under one lock,

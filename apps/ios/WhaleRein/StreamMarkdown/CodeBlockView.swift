@@ -54,7 +54,7 @@ struct StreamMarkdownCodeBlockView: View {
             Divider().overlay(theme.border)
             if let custom = configuration.customCodeBlockView?(language, content) {
                 custom.padding(theme.codePadding)
-            } else if isDiff || isWrapped || isFolded {
+            } else if isDiff || isWrapped {
                 wrappedBody
             } else {
                 scrollBody
@@ -248,15 +248,25 @@ struct StreamMarkdownCodeBlockView: View {
 
     private var scrollText: (content: String, spans: [MarkdownHighlightSpan], lineCount: Int) {
         let raw = content.hasSuffix("\n") ? String(content.dropLast()) : content
-        let count = max(1, lines.count)
-        let limit = UInt32(raw.utf8.count)
+        let sliced: String
+        let count: Int
+        if isFolded {
+            sliced = raw.split(separator: "\n", omittingEmptySubsequences: false)
+                .prefix(threshold)
+                .joined(separator: "\n")
+            count = max(1, min(threshold, lines.count))
+        } else {
+            sliced = raw
+            count = max(1, lines.count)
+        }
+        let limit = UInt32(sliced.utf8.count)
         let clamped = resolvedSpans.compactMap { span -> MarkdownHighlightSpan? in
             guard span.start < limit else { return nil }
             let end = min(span.end, limit)
             guard end > span.start else { return nil }
             return MarkdownHighlightSpan(start: span.start, end: end, kind: span.kind)
         }
-        return (raw, clamped, count)
+        return (sliced, clamped, count)
     }
 
     private var visibleLines: [StreamMarkdownCodeLine] {
@@ -265,23 +275,15 @@ struct StreamMarkdownCodeBlockView: View {
 
     private var layout: StreamMarkdownCodeLineLayout {
         StreamMarkdownCodeLineLayout.cached(
-            content: content,
-            spans: resolvedSpans,
-            isDiff: isDiff,
-            addTint: theme.diffAddTint,
-            deleteTint: theme.diffDeleteTint,
-            hunkTint: theme.diffHunkTint
+            content: content, spans: resolvedSpans, isDiff: isDiff,
+            addTint: theme.diffAddTint, deleteTint: theme.diffDeleteTint, hunkTint: theme.diffHunkTint
         )
     }
 
     private var gutterWidth: CGFloat { layout.gutterWidth }
 
     private func copyContent() {
-        if let onCopyCode = configuration.onCopyCode {
-            onCopyCode(content)
-        } else {
-            StreamMarkdownPasteboard.copy(content)
-        }
+        if let onCopyCode = configuration.onCopyCode { onCopyCode(content) } else { StreamMarkdownPasteboard.copy(content) }
         didCopy = true
         copyResetTask?.cancel()
         copyResetTask = Task { @MainActor in

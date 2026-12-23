@@ -869,6 +869,7 @@ async fn read_history_result_is_not_persisted_as_content() {
             cut: Some(cursor.clone()),
             cursor: Some(cursor),
             limit: 50,
+            max_bytes: 0,
             exact: None,
         },
         deadline_ms: 5_000,

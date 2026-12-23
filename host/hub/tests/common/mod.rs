@@ -136,6 +136,7 @@ pub fn read_op(session: &PublicSessionId, id: &str) -> RoutedOperation {
             cut: None,
             cursor: None,
             limit: 50,
+            max_bytes: 0,
             exact: None,
         },
     )
@@ -150,6 +151,7 @@ pub fn history_op(session: &PublicSessionId, cursor: Option<&str>, id: &str) -> 
             cut: None,
             cursor: cursor.map(|value| HistoryCursor(value.to_string())),
             limit: 50,
+            max_bytes: 0,
             exact: None,
         },
     )

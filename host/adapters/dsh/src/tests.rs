@@ -2204,11 +2204,14 @@ async fn retry_cancellation_survives_page_boundaries_and_matches_live_projection
     );
 
     // Started retry split across three pages must NOT be cancelled at step/end.
+    // With limit=1 only the newest message is returned (seeding retry state
+    // across older pages); with limit=5 all three pages are folded into one
+    // response without any cancellation notice.
     let started_page = connection
         .read_history(
             &NativeSessionId("retry-started-split-history".into()),
             None,
-            5,
+            1,
         )
         .await
         .unwrap();
@@ -2220,6 +2223,22 @@ async fn retry_cancellation_survives_page_boundaries_and_matches_live_projection
             .collect::<Vec<_>>(),
         ["m5"]
     );
+    let started_full = connection
+        .read_history(
+            &NativeSessionId("retry-started-split-history".into()),
+            None,
+            5,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        started_full
+            .messages
+            .iter()
+            .map(|message| message.message_id.as_str())
+            .collect::<Vec<_>>(),
+        ["notice-2", "notice-3", "m5"]
+    );
 
     // Retry already cancelled by step/end on an older page must NOT be cancelled again at turn/end.
     let settled_page = connection
@@ -2230,7 +2249,14 @@ async fn retry_cancellation_survives_page_boundaries_and_matches_live_projection
         )
         .await
         .unwrap();
-    assert!(settled_page.messages.is_empty());
+    assert_eq!(
+        settled_page
+            .messages
+            .iter()
+            .map(|message| message.message_id.as_str())
+            .collect::<Vec<_>>(),
+        ["notice-2", "notice-retry-cancelled-3-r1"]
+    );
 
     server.abort();
 }

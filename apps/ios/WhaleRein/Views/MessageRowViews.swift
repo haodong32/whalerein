@@ -29,7 +29,7 @@ struct MessageRowView: View {
                     .padding(.vertical, 4)
             }
             if item.role == .user {
-                userRow
+                withMessageContextMenu(userRow)
             } else {
                 assistantBody
             }
@@ -45,18 +45,6 @@ struct MessageRowView: View {
             maxHeight: .infinity,
             alignment: item.role == .user ? .topTrailing : .topLeading
         )
-        .contextMenu {
-            if !fullText.isEmpty {
-                Button(L10n.conversationMessageCopy.key) {
-                    PlatformPasteboard.setString(fullText)
-                }
-                Button {
-                    showsSelectText = true
-                } label: {
-                    Label(L10n.conversationMessageSelectText.key, systemImage: "text.cursor")
-                }
-            }
-        }
         .sheet(isPresented: $showsSelectText) {
             NavigationStack {
                 ScrollView {
@@ -244,14 +232,44 @@ struct MessageRowView: View {
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 2)
             }
-            ForEach(contentBlocks) { block in
-                blockView(block)
+            if !contentBlocks.isEmpty {
+                withMessageContextMenu(
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(contentBlocks) { block in
+                            blockView(block)
+                        }
+                    }
+                )
             }
             if isTurnEnd {
                 turnCompletionFooter
             }
         }
         .frame(maxWidth: .infinity, alignment: .topLeading)
+    }
+
+    @ViewBuilder
+    private func withMessageContextMenu<V: View>(_ content: V) -> some View {
+        if fullText.isEmpty {
+            content
+        } else {
+            content.contextMenu {
+                Button(L10n.conversationMessageCopy.key) { PlatformPasteboard.setString(fullText) }
+                Button { showsSelectText = true } label: {
+                    Label(L10n.conversationMessageSelectText.key, systemImage: "text.cursor")
+                }
+            } preview: {
+                ScrollView {
+                    Text(verbatim: fullText)
+                        .font(.body)
+                        .foregroundStyle(.primary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(14)
+                }
+                .frame(idealWidth: 320, maxWidth: 340, maxHeight: 360)
+                .background(Color(.secondarySystemGroupedBackground))
+            }
+        }
     }
 
     private var turnCompletionFooter: some View {

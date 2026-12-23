@@ -818,6 +818,49 @@ async fn watch_events_are_sealed_for_the_device_channel() {
     assert_eq!(state.live_epoch, "watch:watch-1");
     assert_eq!(state.projection_id, "whalerein/hub/v1");
 
+    let approval_id = crate::PublicApprovalId::generate();
+    events
+        .send(crate::RoutedEvent::ApprovalRequested {
+            instance: "i".into(),
+            approval: crate::RoutedApproval {
+                approval_id: approval_id.clone(),
+                session: session.clone(),
+                instance: "i".into(),
+                tool_name: "bash".into(),
+                call_id: "c1".into(),
+                reason: "run echo".into(),
+                version: 1,
+                digest_hex: "00".into(),
+                expires_at_unix_ms: 1_000,
+                decision: None,
+            },
+        })
+        .await
+        .unwrap();
+    let envelope = take_envelope(published.recv().await.unwrap());
+    let payload = decrypt(&envelope);
+    let update = payload.update.unwrap();
+    let whalerein_proto::session_update::Payload::State(state) = update.payload.unwrap() else {
+        panic!("approval requested must emit state revision bump");
+    };
+    assert_eq!(state.revision, 2);
+    assert_eq!(state.run_phase, whalerein_proto::RunPhase::Running as i32);
+
+    events
+        .send(crate::RoutedEvent::ApprovalResolved {
+            approval: approval_id,
+        })
+        .await
+        .unwrap();
+    let envelope = take_envelope(published.recv().await.unwrap());
+    let payload = decrypt(&envelope);
+    let update = payload.update.unwrap();
+    let whalerein_proto::session_update::Payload::State(state) = update.payload.unwrap() else {
+        panic!("approval resolved must emit state revision bump");
+    };
+    assert_eq!(state.revision, 3);
+    assert_eq!(state.run_phase, whalerein_proto::RunPhase::Running as i32);
+
     events
         .send(crate::RoutedEvent::SessionWithdrawn {
             instance: "i".into(),

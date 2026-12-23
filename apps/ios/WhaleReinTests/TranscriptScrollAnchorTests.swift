@@ -23,7 +23,6 @@ private final class FakeTranscriptScrollHost: TranscriptScrollHost {
     var contentOffsetY: CGFloat = 0
     var isUserInteracting = false
     var isDecelerating = false
-    var isInsideLayoutPass = false
 
     private(set) var layoutCount = 0
     /// Animated row alignments plus animated offset sets: every request for a
@@ -627,6 +626,24 @@ struct TranscriptScrollAnchorTests {
         )
         #expect(none == nil)
     }
+
+    @Test("non-user didScroll while pinned never drops nearBottom and schedules convergence")
+    func nonUserDidScrollWhilePinnedKeepsNearBottomAndConverges() {
+        var anchor = TranscriptScrollAnchor()
+        let host = FakeTranscriptScrollHost()
+        host.viewportHeight = 600
+        host.contentHeight = 2_000
+        apply(anchor.handle(.rowsReady, metrics: host.metrics), to: host)
+        #expect(anchor.state == .pinnedToBottom)
+
+        // Content grows far past nearBottomThreshold without user interaction.
+        host.contentHeight = 2_500
+        let request = anchor.handle(.didScroll, metrics: host.metrics)
+        #expect(request == .scheduleConverge)
+        #expect(anchor.state == .pinnedToBottom)
+        #expect(anchor.isNearBottom)
+        #expect(!anchor.hasUnreadBelow)
+    }
 }
 
 // MARK: - Geometry sampling
@@ -739,6 +756,41 @@ struct TranscriptGeometrySamplerTests {
         #expect(collectionView.verticalScrollIndicatorInsets.bottom == TranscriptUIKitCollectionView.baseBottomContentInset + 98)
         #expect(changes > afterBase)
     }
+
+    @Test("keyboard overlap computes exact intersection without double counting")
+    func keyboardOverlapAvoidsDoubleCounting() {
+        let screen = CGRect(x: 0, y: 0, width: 390, height: 844)
+        let keyboard = CGRect(x: 0, y: 544, width: 390, height: 300)
+
+        // Collection view already shrunk above the keyboard: overlap is 0.
+        let shrunk = CGRect(x: 0, y: 0, width: 390, height: 544)
+        #expect(
+            TranscriptUIKitCollectionView.keyboardOverlap(
+                collectionFrameInWindow: shrunk,
+                keyboardEndFrame: keyboard,
+                screenBounds: screen
+            ) == 0
+        )
+
+        // Collection view extends behind the keyboard: exact overlap is 300.
+        #expect(
+            TranscriptUIKitCollectionView.keyboardOverlap(
+                collectionFrameInWindow: screen,
+                keyboardEndFrame: keyboard,
+                screenBounds: screen
+            ) == 300
+        )
+
+        // Keyboard dismissed below the screen: overlap is 0.
+        let dismissed = CGRect(x: 0, y: 844, width: 390, height: 300)
+        #expect(
+            TranscriptUIKitCollectionView.keyboardOverlap(
+                collectionFrameInWindow: screen,
+                keyboardEndFrame: dismissed,
+                screenBounds: screen
+            ) == 0
+        )
+    }
 }
 
 // MARK: - Coordinator wiring
@@ -835,8 +887,16 @@ struct TranscriptCoordinatorAnchoringTests {
         )
     }
 
+    private func drainMainQueue() async {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async {
+                continuation.resume()
+            }
+        }
+    }
+
     @Test("opening an idle conversation lands and stays at the bottom")
-    func idleConversationStaysAtBottom() throws {
+    func idleConversationStaysAtBottom() async throws {
         let bridge = try AppStateBridge.scenario("conversation.idle-ready")
         let host = FakeTranscriptScrollHost()
         let (coordinator, collectionView) = makeCoordinator(bridge: bridge, host: host)
@@ -852,6 +912,7 @@ struct TranscriptCoordinatorAnchoringTests {
         host.viewportHeight = 844
         host.contentHeight = 88
         coordinator.handleLayoutGeometryChanged()
+        await drainMainQueue()
         #expect(coordinator.anchor.state == .pinnedToBottom)
         #expect(host.distanceFromBottom <= 1)
 
@@ -859,6 +920,7 @@ struct TranscriptCoordinatorAnchoringTests {
         // the session is not running.
         host.contentHeight = 1_800
         coordinator.handleLayoutGeometryChanged()
+        await drainMainQueue()
         #expect(coordinator.anchor.state == .pinnedToBottom)
         #expect(host.distanceFromBottom <= 1)
         #expect(coordinator.anchor.isNearBottom)
@@ -866,6 +928,7 @@ struct TranscriptCoordinatorAnchoringTests {
         // The composer safe-area inset changes on its own.
         host.adjustedBottomInset = 96
         coordinator.handleLayoutGeometryChanged()
+        await drainMainQueue()
         #expect(host.distanceFromBottom <= 1)
     }
 
@@ -929,7 +992,7 @@ struct TranscriptCoordinatorAnchoringTests {
     }
 
     @Test("switching sessions resets the anchor and re-anchors on the next layout")
-    func sessionSwitchResetsAnchor() throws {
+    func sessionSwitchResetsAnchor() async throws {
         let bridge = try AppStateBridge.scenario("conversation.idle-ready")
         let host = FakeTranscriptScrollHost()
         let (coordinator, collectionView) = makeCoordinator(bridge: bridge, host: host)
@@ -937,6 +1000,7 @@ struct TranscriptCoordinatorAnchoringTests {
         host.viewportHeight = 844
         host.contentHeight = 1_800
         update(coordinator, bridge)
+        await drainMainQueue()
         #expect(coordinator.anchor.state == .pinnedToBottom)
 
         // The replacement view starts without bounds.
@@ -947,6 +1011,7 @@ struct TranscriptCoordinatorAnchoringTests {
         host.viewportHeight = 844
         host.contentHeight = 1_800
         coordinator.handleLayoutGeometryChanged()
+        await drainMainQueue()
         #expect(coordinator.anchor.state == .pinnedToBottom)
         #expect(host.distanceFromBottom <= 1)
     }
@@ -1063,7 +1128,7 @@ struct TranscriptCoordinatorAnchoringTests {
     }
 
     @Test("expanding a work disclosure while pinned switches to reading and stays in place")
-    func expandingWorkDisclosureDoesNotYankToBottom() throws {
+    func expandingWorkDisclosureDoesNotYankToBottom() async throws {
         let bridge = try AppStateBridge.scenario("conversation.idle-ready")
         var snapshot = try #require(bridge.conversation)
         let answer = TimelineItem(
@@ -1107,6 +1172,7 @@ struct TranscriptCoordinatorAnchoringTests {
         host.contentHeight = 1_200
         update(coordinator, bridge)
         coordinator.handleLayoutGeometryChanged()
+        await drainMainQueue()
         #expect(coordinator.anchor.state == .pinnedToBottom)
         #expect(host.contentOffsetY == 356)
         #expect(bridge.expandedBlockIds.isEmpty)
@@ -1623,6 +1689,41 @@ struct TranscriptCoordinatorAnchoringTests {
         #expect(dataSource.snapshot().itemIdentifiers == rowsBefore)
         #expect(coordinator.anchor.state == .readingHistory)
         #expect(!coordinator.anchor.hasUnreadBelow)
+    }
+
+    @Test func keyboardOverlapReturnsExactIntersectionAndAvoidsDoubleCounting() {
+        let screen = CGRect(x: 0, y: 0, width: 393, height: 852)
+        let keyboardVisible = CGRect(x: 0, y: 516, width: 393, height: 336)
+        let keyboardHidden = CGRect(x: 0, y: 852, width: 393, height: 336)
+
+        // Full-height collection view extending behind the keyboard gets exact overlap.
+        let fullFrame = CGRect(x: 0, y: 0, width: 393, height: 852)
+        #expect(
+            TranscriptUIKitCollectionView.keyboardOverlap(
+                collectionFrameInWindow: fullFrame,
+                keyboardEndFrame: keyboardVisible,
+                screenBounds: screen
+            ) == 336
+        )
+
+        // Once SwiftUI shrinks bounds above the keyboard, overlap drops to 0.
+        let shrunkFrame = CGRect(x: 0, y: 0, width: 393, height: 516)
+        #expect(
+            TranscriptUIKitCollectionView.keyboardOverlap(
+                collectionFrameInWindow: shrunkFrame,
+                keyboardEndFrame: keyboardVisible,
+                screenBounds: screen
+            ) == 0
+        )
+
+        // Off-screen keyboard produces 0 overlap.
+        #expect(
+            TranscriptUIKitCollectionView.keyboardOverlap(
+                collectionFrameInWindow: fullFrame,
+                keyboardEndFrame: keyboardHidden,
+                screenBounds: screen
+            ) == 0
+        )
     }
 }
 

@@ -1492,14 +1492,21 @@ impl Hub {
         };
         match &operation.kind {
             OperationKind::ReadHistory => {
-                let (cursor, cut, limit, exact) = match &operation.payload {
+                let (cursor, cut, limit, max_bytes, exact) = match &operation.payload {
                     OperationPayload::ReadHistory {
                         cursor,
                         cut,
                         limit,
+                        max_bytes,
                         exact,
-                    } => (cursor.clone(), cut.clone(), *limit, exact.clone()),
-                    _ => (None, None, 50, None),
+                    } => (
+                        cursor.clone(),
+                        cut.clone(),
+                        *limit,
+                        *max_bytes,
+                        exact.clone(),
+                    ),
+                    _ => (None, None, 50, 0, None),
                 };
                 let limit = limit.clamp(1, 200);
                 let native = NativeSessionId(session.native_id.clone());
@@ -1525,7 +1532,7 @@ impl Hub {
                 }
                 let call = attached
                     .connection
-                    .read_history_at(&native, cursor, cut, limit);
+                    .read_history_budgeted(&native, cursor, cut, limit, max_bytes);
                 match tokio::time::timeout(deadline, call).await {
                     Err(_) => NativeCallOutcome::Unknown("deadline exceeded".into()),
                     Ok(Ok(page)) => NativeCallOutcome::Value(

@@ -15,6 +15,7 @@ struct TranscriptCollectionView: UIViewRepresentable {
     var bottomContentInset: CGFloat = 0
     @Binding var isNearBottom: Bool
     @Binding var hasUnreadBelow: Bool
+    var onInitialLayoutReady: (() -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
@@ -22,7 +23,8 @@ struct TranscriptCollectionView: UIViewRepresentable {
             hostId: hostId,
             sessionId: sessionId,
             isNearBottom: $isNearBottom,
-            hasUnreadBelow: $hasUnreadBelow
+            hasUnreadBelow: $hasUnreadBelow,
+            onInitialLayoutReady: onInitialLayoutReady
         )
     }
 
@@ -63,7 +65,8 @@ struct TranscriptCollectionView: UIViewRepresentable {
             reasoningVisible: reasoningVisible,
             hostId: hostId,
             sessionId: sessionId,
-            scrollToBottomTrigger: scrollToBottomTrigger
+            scrollToBottomTrigger: scrollToBottomTrigger,
+            onInitialLayoutReady: onInitialLayoutReady
         )
     }
 }
@@ -83,32 +86,95 @@ final class TranscriptUIKitCollectionView: UICollectionView {
 
     var onLayoutGeometryChanged: (() -> Void)?
     private var geometrySampler = TranscriptGeometrySampler()
-    /// True while the host runs its own layout pass; convergence then must not
-    /// request a nested layout.
-    private(set) var isInsideLayoutPass = false
+    private var baseExtraBottomInset: CGFloat = 0
+    private var keyboardBottomOverlap: CGFloat = 0
+    private var activeKeyboardEndFrame: CGRect?
+    private var activeKeyboardScreenBounds: CGRect = .zero
+    private var contentSizeObservation: NSKeyValueObservation?
+
+    override init(frame: CGRect, collectionViewLayout layout: UICollectionViewLayout) {
+        super.init(frame: frame, collectionViewLayout: layout)
+        // Observe contentSize so async UIHostingConfiguration / StreamMarkdownView
+        // self-sizing always schedules bottom convergence.
+        contentSizeObservation = observe(\.contentSize, options: [.old, .new]) { [weak self] _, change in
+            guard let self, change.oldValue != change.newValue else { return }
+            self.sampleLayoutGeometry()
+        }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    /// Computes exact geometric overlap between the keyboard frame and this
+    /// collection view in window coordinates so we never double-count when
+    /// SwiftUI has already shrunk the bounds above the keyboard.
+    static func keyboardOverlap(
+        collectionFrameInWindow: CGRect,
+        keyboardEndFrame: CGRect,
+        screenBounds: CGRect
+    ) -> CGFloat {
+        guard !collectionFrameInWindow.isNull,
+              !collectionFrameInWindow.isEmpty,
+              !keyboardEndFrame.isNull,
+              !keyboardEndFrame.isEmpty,
+              keyboardEndFrame.minY < screenBounds.maxY
+        else { return 0 }
+        let intersection = collectionFrameInWindow.intersection(keyboardEndFrame)
+        guard !intersection.isNull else { return 0 }
+        return max(0, intersection.height)
+    }
 
     /// Keeps the transcript and its scroll indicator clear of the floating
     /// composer while the collection view extends edge-to-edge behind it.
     func applyBottomContentInset(_ extraBottomInset: CGFloat) {
-        let target = Self.baseBottomContentInset + max(0, extraBottomInset)
+        baseExtraBottomInset = max(0, extraBottomInset)
+        recomputeBottomContentInset(notify: true)
+    }
+
+    /// Tracks the latest keyboard end frame and updates any overlap not already
+    /// absorbed by SwiftUI shrinking `bounds`. Re-evaluated in `layoutSubviews`
+    /// so SwiftUI's subsequent keyboard layout pass never double-counts height.
+    func updateKeyboardFrame(_ endFrame: CGRect?, screenBounds: CGRect) {
+        activeKeyboardEndFrame = endFrame
+        activeKeyboardScreenBounds = screenBounds
+        refreshKeyboardBottomOverlap(notify: false)
+    }
+
+    private func refreshKeyboardBottomOverlap(notify: Bool) {
+        let overlap: CGFloat
+        if let endFrame = activeKeyboardEndFrame {
+            let frameInWindow = convert(bounds, to: nil)
+            overlap = Self.keyboardOverlap(
+                collectionFrameInWindow: frameInWindow,
+                keyboardEndFrame: endFrame,
+                screenBounds: activeKeyboardScreenBounds
+            )
+        } else {
+            overlap = 0
+        }
+        guard abs(keyboardBottomOverlap - overlap) > 0.5 else { return }
+        keyboardBottomOverlap = overlap
+        recomputeBottomContentInset(notify: notify)
+    }
+
+    private func recomputeBottomContentInset(notify: Bool) {
+        let target = Self.baseBottomContentInset + baseExtraBottomInset + keyboardBottomOverlap
         guard abs(contentInset.bottom - target) > 0.5
             || abs(verticalScrollIndicatorInsets.bottom - target) > 0.5
         else { return }
         contentInset.bottom = target
         verticalScrollIndicatorInsets.bottom = target
-        sampleLayoutGeometry()
+        if notify {
+            sampleLayoutGeometry()
+        }
     }
 
     override func layoutSubviews() {
-        // Stay inside the flag while sampling: convergence triggered by the
-        // sample runs at the end of this layout pass and must not request a
-        // nested layout. Restore rather than clear it, so a nested pass cannot
-        // drop the outer pass's protection.
-        let wasInsideLayoutPass = isInsideLayoutPass
-        isInsideLayoutPass = true
         super.layoutSubviews()
+        refreshKeyboardBottomOverlap(notify: false)
         sampleLayoutGeometry()
-        isInsideLayoutPass = wasInsideLayoutPass
     }
 
     override func adjustedContentInsetDidChange() {
@@ -117,8 +183,8 @@ final class TranscriptUIKitCollectionView: UICollectionView {
     }
 
     /// Samples the three geometry signals and forwards a single change hook.
-    /// Exposed for tests; the layout and inset callbacks are the production
-    /// entry points.
+    /// Exposed for tests; the layout, contentSize, and inset callbacks are the
+    /// production entry points.
     func sampleLayoutGeometry() {
         let changed = geometrySampler.consume(
             viewportHeight: bounds.height,

@@ -70,10 +70,17 @@ struct ActiveWorkStepRows: View {
                 case .reasoning(let text):
                     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !trimmed.isEmpty {
-                        Text(verbatim: trimmed)
-                            .font(.caption)
-                            .foregroundStyle(.tertiary)
-                            .lineLimit(2)
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Image(systemName: "brain")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.tertiary)
+                                .frame(width: 14, height: 14)
+                                .accessibilityHidden(true)
+                            Text(verbatim: trimmed)
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(2)
+                        }
                     }
                 default:
                     EmptyView()
@@ -123,8 +130,10 @@ struct TurnWorkDisclosure: View {
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(.tertiary)
                         .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                    Spacer(minLength: 0)
                 }
-                .padding(.vertical, 2)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -178,9 +187,9 @@ struct TurnWorkDisclosure: View {
     }
 }
 
-/// Reasoning block inside an expanded work disclosure. Short and medium notes
-/// display in full without an extra collapse control; only genuinely long
-/// chain-of-thought blocks (> 360 chars or > 6 lines) fold behind a toggle.
+/// Reasoning block inside an expanded work disclosure. Matches `ToolLine`'s
+/// compact single-line header (`brain` icon + first-line summary + chevron)
+/// and expands to show the full chain-of-thought text on tap.
 private struct ReasoningStepRow: View {
     let text: String
     let stepId: String
@@ -192,8 +201,11 @@ private struct ReasoningStepRow: View {
         text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private var needsFold: Bool {
-        trimmed.count > 360 || trimmed.split(separator: "\n", omittingEmptySubsequences: false).count > 6
+    private var previewLine: String {
+        trimmed
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .first(where: { !$0.isEmpty }) ?? trimmed
     }
 
     private var isExpanded: Bool {
@@ -203,9 +215,17 @@ private struct ReasoningStepRow: View {
         return bridge.expandedBlockIds.contains(stepId)
     }
 
+    private var icon: some View {
+        Image(systemName: "brain")
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(.tertiary)
+            .frame(width: 14, height: 14)
+            .accessibilityHidden(true)
+    }
+
     var body: some View {
         if !trimmed.isEmpty {
-            if needsFold {
+            VStack(alignment: .leading, spacing: 6) {
                 Button {
                     if let onToggleExpand {
                         onToggleExpand()
@@ -213,28 +233,38 @@ private struct ReasoningStepRow: View {
                         bridge.toggleBlockExpansion(stepId)
                     }
                 } label: {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(verbatim: trimmed)
+                    HStack(alignment: .center, spacing: 6) {
+                        icon
+                        Text(verbatim: previewLine)
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                            .lineLimit(isExpanded ? nil : 4)
-                            .multilineTextAlignment(.leading)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Text(isExpanded ? L10n.conversationWorkCollapse.key : L10n.conversationWorkExpand.key)
-                            .font(.caption2.weight(.medium))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(.tertiary)
+                            .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                        Spacer(minLength: 0)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-            } else {
-                Text(verbatim: trimmed)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                if isExpanded {
+                    Text(verbatim: trimmed)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(
+                            Color(.tertiarySystemFill),
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        )
+                }
             }
         }
     }

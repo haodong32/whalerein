@@ -111,6 +111,8 @@ pub enum OperationPayload {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cut: Option<HistoryCursor>,
         limit: usize,
+        #[serde(default)]
+        max_bytes: usize,
         exact: Option<String>,
     },
     MessageReply {

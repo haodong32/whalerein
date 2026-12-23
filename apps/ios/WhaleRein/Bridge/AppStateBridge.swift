@@ -574,18 +574,23 @@ final class AppStateBridge {
             && !value.preview.incomplete
             && !live.isEmpty {
             live.reset()
-        } else if live.isEmpty
-            && (!value.preview.blocks.isEmpty || !value.preview.tools.isEmpty || value.preview.incomplete) {
-            live.attemptId = value.preview.attemptId
-            live.blocks = value.preview.blocks.map { block in
-                LiveReplyState.Block(
-                    blockId: block.blockId,
-                    reasoning: block.kind == .reasoning,
-                    text: block.text
-                )
+        } else {
+            if live.isEmpty && (!value.preview.blocks.isEmpty || value.preview.incomplete) {
+                live.attemptId = value.preview.attemptId
+                live.blocks = value.preview.blocks.map { block in
+                    LiveReplyState.Block(
+                        blockId: block.blockId,
+                        reasoning: block.kind == .reasoning,
+                        text: block.text
+                    )
+                }
+                live.incomplete = value.preview.incomplete
             }
+            if live.attemptId == nil && !value.preview.tools.isEmpty {
+                live.attemptId = value.preview.attemptId
+            }
+            // Keep live.tools aligned with Core's single source of truth so it never drifts.
             live.tools = value.preview.tools
-            live.incomplete = value.preview.incomplete
         }
     }
 
@@ -689,6 +694,17 @@ final class AppStateBridge {
                 live.tools[index] = view
             } else {
                 live.tools.append(view)
+            }
+        case let .messageCommitted(session, item):
+            guard matchesOpenSession(session) else { return }
+            let committedCallIds = Set(item.blocks.compactMap { block -> String? in
+                if case .tool(let callId, _, _, _, _, _, _, _) = block.payload, !callId.isEmpty {
+                    return callId
+                }
+                return nil
+            })
+            if !committedCallIds.isEmpty {
+                live.tools.removeAll { committedCallIds.contains($0.callId) }
             }
         case let .previewCleared(session):
             guard matchesOpenSession(session) else { return }

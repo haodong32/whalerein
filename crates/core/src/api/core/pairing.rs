@@ -858,7 +858,7 @@ impl Core {
     }
 
     /// Everything a connection needs, gathered from the current authority.
-    fn connection_input(
+    pub(super) fn connection_input(
         &self,
         host_id: &str,
         regional: Option<crate::account::native::RegionalSession>,
@@ -913,8 +913,13 @@ impl Core {
                 let core = core.clone();
                 let host = host.clone();
                 Box::pin(async move {
+                    let was_running = core.connections.running(&host).is_some();
                     let changed = core.refresh_cloud_host_route(&host).await.unwrap_or(false);
-                    if changed {
+                    if changed && was_running {
+                        // `refresh_cloud_host_route` already disconnected the
+                        // stale handle synchronously; reset backoff and open a
+                        // fresh connection on the updated route.
+                        core.runtime.reset_reconnect(&host);
                         tokio::spawn(async move {
                             let _ = core.host_connection(&host).await;
                         });
