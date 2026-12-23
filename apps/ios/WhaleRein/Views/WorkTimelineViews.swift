@@ -185,9 +185,9 @@ struct TurnWorkDisclosure: View {
     }
 }
 
-/// Reasoning block inside an expanded work disclosure. Short and medium notes
-/// display in full without an extra collapse control; only genuinely long
-/// chain-of-thought blocks (> 360 chars or > 6 lines) fold behind a toggle.
+/// Reasoning block inside an expanded work disclosure. Matches `ToolLine`'s
+/// compact single-line header (`brain` icon + first-line summary + chevron)
+/// and expands to show the full chain-of-thought text on tap.
 private struct ReasoningStepRow: View {
     let text: String
     let stepId: String
@@ -199,8 +199,11 @@ private struct ReasoningStepRow: View {
         text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private var needsFold: Bool {
-        trimmed.count > 360 || trimmed.split(separator: "\n", omittingEmptySubsequences: false).count > 6
+    private var previewLine: String {
+        trimmed
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .first(where: { !$0.isEmpty }) ?? trimmed
     }
 
     private var isExpanded: Bool {
@@ -220,7 +223,7 @@ private struct ReasoningStepRow: View {
 
     var body: some View {
         if !trimmed.isEmpty {
-            if needsFold {
+            VStack(alignment: .leading, spacing: 6) {
                 Button {
                     if let onToggleExpand {
                         onToggleExpand()
@@ -228,33 +231,37 @@ private struct ReasoningStepRow: View {
                         bridge.toggleBlockExpansion(stepId)
                     }
                 } label: {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    HStack(alignment: .center, spacing: 6) {
                         icon
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(verbatim: trimmed)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(isExpanded ? nil : 4)
-                                .multilineTextAlignment(.leading)
-                                .fixedSize(horizontal: false, vertical: true)
-                            Text(isExpanded ? L10n.conversationWorkCollapse.key : L10n.conversationWorkExpand.key)
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(.tertiary)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        Text(verbatim: previewLine)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                            .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                        Spacer(minLength: 0)
                     }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-            } else {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    icon
+
+                if isExpanded {
                     Text(verbatim: trimmed)
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
                         .multilineTextAlignment(.leading)
-                        .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(
+                            Color(.tertiarySystemFill),
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        )
                 }
             }
         }

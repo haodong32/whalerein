@@ -192,7 +192,7 @@ struct ConversationView: View {
         if isEmpty && (conversation.status == .loading || conversation.status == .failed) {
             return false
         }
-        return true
+        return isEmpty || transcriptReady
     }
 
     private var isEmpty: Bool {
