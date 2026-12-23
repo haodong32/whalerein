@@ -97,6 +97,11 @@ type Dependencies struct {
 	// Meter receives HTTPS relay body bytes after an authenticated data
 	// exchange. A nil value keeps metering absent and every route unchanged.
 	Meter RelayUsageMeter
+	// Standalone is the public Host enrollment seam. It is set only in
+	// Standalone mode: External mode leaves it nil and registers no
+	// /v1/standalone route, so the public port answers 404 for every admin or
+	// enrollment path.
+	Standalone StandaloneEnrollment
 }
 
 // ExternalService is the external account mode boundary.
@@ -175,6 +180,13 @@ func (s *Server) publicRoutes() []routeSpec {
 	}
 	if !s.deps.SeparateMetrics {
 		routes = append(routes, routeSpec{method: http.MethodGet, pattern: "/metrics", handler: s.handleMetrics})
+	}
+	// The public Standalone port exposes exactly one enrollment route. Every
+	// management path lives on the separate loopback admin listener, and
+	// External mode registers no /v1/standalone route at all.
+	if s.deps.Standalone != nil {
+		routes = append(routes, routeSpec{method: http.MethodPost,
+			pattern: "/v1/standalone/hosts/enroll", handler: s.limitControl(s.handleStandaloneEnroll)})
 	}
 	// External endpoints are registered in every build. A deployment that did
 	// not enable external account mode answers 501 unsupported_capability, so

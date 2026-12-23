@@ -147,9 +147,22 @@ type Config struct {
 	// RequireHostEnrollment is set in external account mode. It removes the
 	// Standalone shared-token fallback so an unenrolled Host principal is
 	// denied instead of being projected from a deployment-wide secret.
-	RequireHostEnrollment    bool
+	RequireHostEnrollment bool
+	// RequireHostWhitelist is set in Standalone mode. A Host may authenticate
+	// only when its hosts row exists, is not disabled, and the presented bearer
+	// password hashes to the per-Host relay credential pinned by enrollment.
+	// This path never creates a Host row and never accepts the deployment-wide
+	// provisioning token.
+	RequireHostWhitelist     bool
 	RequireDeviceSession     bool
 	SessionAuthorityRevision string
+}
+
+// HostWhitelistStore is the durable Standalone Host whitelist lookup. *store.Store
+// implements it; a store that does not cannot admit a Standalone Host and the
+// whitelist authentication path fails closed.
+type HostWhitelistStore interface {
+	StandaloneHostCredential(ctx context.Context, hostID string) (store.StandaloneHostCredential, error)
 }
 
 // Dependencies wires the auth service.
@@ -381,6 +394,9 @@ func (s *Service) AuthenticateHost(ctx context.Context, hostID, password string)
 	if s.revocations != nil && !s.revocations.Fresh(s.now()) {
 		return ErrUnavailable
 	}
+	if s.cfg.RequireHostWhitelist {
+		return s.authenticateWhitelistedHost(ctx, hostID, password)
+	}
 	// A managed Host authenticates with the per-enrollment credential hash.
 	// A disabled or unknown enrollment never falls back to another secret.
 	credential, err := s.store.HostRelayCredential(ctx, hostID)
@@ -406,6 +422,34 @@ func (s *Service) AuthenticateHost(ctx context.Context, hostID, password string)
 	}
 	if _, err := s.store.EnsureHost(ctx, hostID); err != nil {
 		return fmt.Errorf("provision host: %w", mapStoreError(err))
+	}
+	return nil
+}
+
+// authenticateWhitelistedHost is the Standalone fail-closed Host gate. The Host
+// row is the only authority: it must exist, it must not be disabled, and the
+// presented password must hash to the credential pinned at enrollment. An
+// unknown Host, a revoked Host and a wrong credential are indistinguishable to
+// the caller. Nothing is auto-created, so revoking a Host row immediately
+// removes every way to re-authenticate.
+func (s *Service) authenticateWhitelistedHost(ctx context.Context, hostID, password string) error {
+	whitelist, ok := s.store.(HostWhitelistStore)
+	if !ok {
+		// A store that cannot prove the Host whitelist must never admit a Host.
+		return ErrUnauthorized
+	}
+	credential, err := whitelist.StandaloneHostCredential(ctx, hostID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return ErrUnauthorized
+		}
+		return fmt.Errorf("authenticate host: %w", mapStoreError(err))
+	}
+	if credential.DisabledAt != nil || len(credential.RelayCredentialHash) != sha256.Size {
+		return ErrUnauthorized
+	}
+	if subtle.ConstantTimeCompare(HashToken(password), credential.RelayCredentialHash) != 1 {
+		return ErrUnauthorized
 	}
 	return nil
 }

@@ -55,25 +55,34 @@ type Config struct {
 	// Drain keeps the process serving established routes but asks the next
 	// sync hello to advertise the incarnation as draining, so Central stops
 	// placing new Hosts on it.
-	Drain                 bool             `yaml:"drain"`
-	Listen                string           `yaml:"listen"`
-	PublicURL             string           `yaml:"public_url"`
-	DatabasePath          string           `yaml:"database_path"`
-	AdminToken            string           `yaml:"admin_token"`
-	HostProvisioningToken string           `yaml:"host_provisioning_token"`
-	WS                    WSConfig         `yaml:"ws"`
-	Admission             AdmissionConfig  `yaml:"admission"`
-	HTTP                  HTTPConfig       `yaml:"http"`
-	External              ExternalConfig   `yaml:"external"`
-	Pairing               PairingConfig    `yaml:"pairing"`
-	Requests              RequestConfig    `yaml:"requests"`
-	Revocation            RevocationConfig `yaml:"revocation"`
-	Cleanup               CleanupConfig    `yaml:"cleanup"`
-	Storage               StorageConfig    `yaml:"storage"`
-	Transport             TransportConfig  `yaml:"transport"`
-	Protocol              ProtocolConfig   `yaml:"protocol"`
-	Log                   LogConfig        `yaml:"log"`
+	Drain                 bool   `yaml:"drain"`
+	Listen                string `yaml:"listen"`
+	PublicURL             string `yaml:"public_url"`
+	DatabasePath          string `yaml:"database_path"`
+	AdminToken            string `yaml:"admin_token"`
+	HostProvisioningToken string `yaml:"host_provisioning_token"`
+	// AdminListen is the loopback-only management listener Standalone mode
+	// starts for Host enrollment and Host/Device administration. External
+	// mode never opens it and never registers a /v1/standalone route.
+	AdminListen string           `yaml:"admin_listen"`
+	WS          WSConfig         `yaml:"ws"`
+	Admission   AdmissionConfig  `yaml:"admission"`
+	HTTP        HTTPConfig       `yaml:"http"`
+	External    ExternalConfig   `yaml:"external"`
+	Pairing     PairingConfig    `yaml:"pairing"`
+	Requests    RequestConfig    `yaml:"requests"`
+	Revocation  RevocationConfig `yaml:"revocation"`
+	Cleanup     CleanupConfig    `yaml:"cleanup"`
+	Storage     StorageConfig    `yaml:"storage"`
+	Transport   TransportConfig  `yaml:"transport"`
+	Protocol    ProtocolConfig   `yaml:"protocol"`
+	Log         LogConfig        `yaml:"log"`
 }
+
+// DefaultAdminListen is the loopback management listener Standalone mode
+// starts. It is deliberately separate from the public business port so an
+// operator never exposes the admin bearer to the network.
+const DefaultAdminListen = "127.0.0.1:8081"
 
 // ExternalConfig describes external account mode.
 //
@@ -409,8 +418,9 @@ func loopbackHost(host string) bool {
 // Default returns the baseline configuration used with a YAML overlay.
 func Default() Config {
 	return Config{
-		Mode:   "standalone",
-		Listen: ":8080",
+		Mode:        "standalone",
+		Listen:      ":8080",
+		AdminListen: DefaultAdminListen,
 		WS: WSConfig{
 			// Empty Listen by default: the transport is mounted on the public
 			// HTTPS handler and a deployment needs exactly one public port.
@@ -804,6 +814,7 @@ func (c Config) Validate() error {
 	require("database_path", c.DatabasePath)
 	require("admin_token", c.AdminToken)
 	require("host_provisioning_token", c.HostProvisioningToken)
+	problems = append(problems, c.validateAdminListen()...)
 	problems = append(problems, c.validateWS()...)
 	if c.WS.PublicURL != "" {
 		u, err := url.Parse(c.WS.PublicURL)
@@ -886,6 +897,28 @@ func (c Config) Validate() error {
 	}
 	if len(problems) > 0 {
 		return errors.New("invalid config: " + strings.Join(problems, "; "))
+	}
+	return nil
+}
+
+// validateAdminListen pins the Standalone management plane to loopback. The
+// admin bearer can mint Host enrollments and revoke Hosts, so it must never be
+// reachable from the public business port or from another host. External mode
+// owns no admin plane and ignores the key.
+func (c Config) validateAdminListen() []string {
+	if c.Mode != "standalone" {
+		return nil
+	}
+	if strings.TrimSpace(c.AdminListen) == "" {
+		problems := []string{"admin_listen is required in standalone mode"}
+		return problems
+	}
+	host, problem := listenHostPort(c.AdminListen)
+	if problem != "" {
+		return []string{"admin_listen " + problem}
+	}
+	if !loopbackHost(host) {
+		return []string{"admin_listen must bind a loopback address"}
 	}
 	return nil
 }
@@ -1089,6 +1122,7 @@ func (c Config) Redacted() map[string]any {
 	return map[string]any{
 		"listen":                              c.Listen,
 		"mode":                                c.Mode,
+		"admin_listen":                        c.AdminListen,
 		"public_url":                          sanitizeURL(c.PublicURL),
 		"ws_public_url":                       sanitizeURL(c.WS.PublicURL),
 		"ws_listen":                           c.WS.Listen,

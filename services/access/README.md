@@ -2,9 +2,11 @@
 
 Internal design: [Access architecture](../../docs/architecture/access.md).
 
-WhaleRein Access is the Standalone-mode Go modular monolith for transport
-authorization, one-time pairing, `HostRequest` copies, and encrypted message
-relay. It owns one local SQLite database and one authenticated WebSocket listener. It does
+WhaleRein Access is the Access Go modular monolith for transport authorization,
+one-time pairing, `HostRequest` copies, and encrypted message relay. It owns one
+local SQLite database and one authenticated WebSocket listener. Standalone mode
+adds a loopback management listener for Host enrollment and Host/Device
+administration; External account mode has no local enrollment plane. Access does
 not execute DSH business logic and never parses encrypted payloads.
 
 The wire contract is `proto/v1/WIRE.md` and `proto/v1/whalerein.proto`. HTTPS
@@ -22,6 +24,7 @@ services/access/
 │  ├─ pairing                 invitations and HELLO/FINISH registration
 │  ├─ payload                 temporary ciphertext admission, staging and cleanup
 │  ├─ requests                request copy, dedupe and forwarding lease
+│  ├─ standalone              Standalone Host enrollment, admin plane and IP limiter
 │  ├─ ws                      in-process WebSocket transport, presence and channel routing
 │  ├─ control                 stateless Cloud heartbeat and host-eviction client
 │  ├─ store                   node-local SQLite state and migrations
@@ -31,17 +34,23 @@ services/access/
    └─ routeproof              route and summary signature verification
 ```
 
-Dependency direction: `httpapi -> auth,pairing,requests,payload`; `requests ->
-store,ws`; `pairing -> store,ws`; `auth -> store`; `payload -> store`; `auth` never imports
-`ws`, `ws` never imports `auth`, and `httpapi` never touches
-SQLite or the WebSocket data plane directly. No other Access node shares its store.
+Dependency direction: `httpapi -> auth,pairing,requests,payload` and, in
+Standalone mode only, `httpapi -> standalone`; `requests -> store,ws`;
+`pairing -> store,ws`; `standalone -> store`; `auth -> store`; `payload ->
+store`; `auth` never imports `ws`, `ws` never imports `auth`, and `httpapi`
+never touches SQLite or the WebSocket data plane directly. No other Access node
+shares its store.
 
 ## Local SQLite schema
 
 Access applies one squashed, checksummed, apply-once schema
-(`internal/store/migrations_sqlite/001_schema.sql`). This is a hard cutover: a
-node database created before the WebSocket cutover has a different checksum and
-is refused at startup with an explicit rebuild instruction. Stop the node,
+(`internal/store/migrations_sqlite/001_schema.sql`) plus append-only additive
+migrations `002`-`006`. Migration `006_standalone_host_enrollment.sql` adds the
+Standalone Host enrollment token table and the two `hosts` columns
+(`disabled_at`, `relay_credential_hash`); because `001`-`005` keep their pinned
+checksums, an existing node upgrades in place. This is a hard cutover for
+databases created before the WebSocket cutover: such a database has a different
+checksum and is refused at startup with an explicit rebuild instruction. Stop the node,
 delete the SQLite file, let Access create the new schema, then let every paired
 Device re-authenticate. A node database is never migrated or downgraded in
 place, and old and new Access binaries must not run against the same file. See
@@ -101,6 +110,7 @@ rejects modified migration history or a newer database schema. Tables:
 | `schema_migrations` | Applied migration names, checksums and timestamps |
 | `grants` | Live/revoked device-to-host authorization and replay state |
 | `pairing_tokens` | SHA-256 invitation hash, expiry, failure count, used_at |
+| `standalone_host_enrollment_tokens` | Standalone enrollment token id, SHA-256 hash, remaining/total uses, expiry, created/last-used |
 | `requests` | the one request/status copy plus forwarding lease |
 | `temporary_ciphertext_objects` | node-local ciphertext scope, state, reserved/exact bytes, digest, hard expiry, reader count and cleanup retries |
 | `temporary_ciphertext_leases` | idempotent reader leases |
@@ -108,6 +118,7 @@ rejects modified migration history or a newer database schema. Tables:
 Important constraints and indexes:
 
 - `device_credentials.auth_hash` unique; devices store no duplicate credential hash.
+- `standalone_host_enrollment_tokens.token_hash` unique; the raw token is never stored.
 - `pairing_tokens.token_hash` primary key (unique).
 - `requests (host_id, device_id, command_id)` unique where `command_id <> ''`.
 - partial `requests (forward_after)` index where `forward_state = 'pending'`.
@@ -177,8 +188,9 @@ Configuration summary:
 | `external.node_id` / `external.incarnation` | This node's registered identity; a replacement disk gets a fresh incarnation |
 | `external.node_token` | Per-node bearer credential; Central holds the same value in `WHALEREIN_NODE_TOKENS` |
 | `external.node_capacity` | Whole-Host placement capacity advertised in the heartbeat |
-| `admin_token` | admin bearer for `DELETE /v1/devices/{id}`. The Host signs local owner invitation and grant revocation requests with Ed25519 |
-| `host_provisioning_token` | shared deployment provisioning token |
+| `admin_token` | admin bearer for the Standalone admin listener and `DELETE /v1/devices/{id}`. The Host signs local owner invitation and grant revocation requests with its hybrid identity |
+| `host_provisioning_token` | legacy shared deployment provisioning token; still required by the schema but no longer authenticates a Standalone Host, which uses its per-enrollment relay credential |
+| `admin_listen` | Standalone-only loopback management listener (default `127.0.0.1:8081`); not started and not routed in External mode |
 | `ws.listen` | Optional dedicated WebSocket listener; empty serves `/v1/ws` on the public HTTPS handler. Plaintext is loopback-only, TLS requires a cert/key |
 | `ws.tls_cert` / `ws.tls_key` | In-process TLS identity for the public WebSocket listener |
 | `ws.public_url` | Optional advertised WebSocket endpoint; defaults to `wss://<public-host>/v1/ws` derived from `public_url` |
@@ -250,6 +262,14 @@ Access runs its embedded migration before serving traffic; no separate
 `createdb`/`psql` step is needed. The compose credentials are development
 defaults and must be replaced for a shared deployment.
 
+The Compose stack keeps the admin listener on container loopback and does not
+publish it; run the enrollment CLI inside the container (the admin token is
+already in its environment):
+
+```bash
+docker exec whalerein-access whalerein-access enroll-host
+```
+
 ### Node metrics
 
 Set `WHALEREIN_INTERNAL_ADDR` to a literal loopback address with a port, such as
@@ -319,6 +339,24 @@ POST   /v1/enrollments/devices/pairing
 GET    /v1/operations/{operation_id}
 ```
 
+Standalone mode additionally serves exactly one public standalone route and a
+separate loopback admin listener:
+
+```text
+Public port (Standalone only):
+POST   /v1/standalone/hosts/enroll        enrollment token redemption (rate-limited per client IP)
+
+Admin listener (Standalone only, admin bearer, loopback):
+POST   /v1/standalone/host-enrollment-tokens
+GET    /v1/standalone/hosts
+POST   /v1/standalone/hosts/{host_id}/revoke
+GET    /v1/standalone/devices
+DELETE /v1/devices/{device_id}
+```
+
+External account mode starts no admin listener and registers no
+`/v1/standalone/*` route, so those paths answer `404`.
+
 The external account endpoints are registered in every build. A Standalone
 deployment answers them with `501 unsupported_capability` instead of a `404`
 that would look like a mistyped path. Compare the [wire contract](../../proto/v1/WIRE.md)
@@ -387,6 +425,50 @@ is rejected with `401 unauthorized`. The pairing URI
 contains `v`, `access`, optional `ws`, `host`, the one-time `token`, and `exp`
 (the invitation expiry in whole Unix seconds, also returned as
 `expiresAtUnixMs`, so clients can reject an expired link locally).
+
+## Standalone Host enrollment
+
+A Standalone node has no account plane. The operator mints a one-time
+`whalerein://enroll?v=1&access=<origin>&token=<base64url 32 bytes>` URI on the
+node, the Desktop Hub redeems it once, and the node then accepts that Host on
+`/v1/ws` and for Host-signed requests.
+
+```bash
+export WHALEREIN_ACCESS_ADMIN_URL='http://127.0.0.1:8081'
+export WHALEREIN_ACCESS_ADMIN_TOKEN='<admin token from the secret store>'
+
+# Prints exactly one whalerein://enroll URI line.
+whalerein-access enroll-host
+whalerein-access enroll-host --uses 2 --ttl 10m --json
+whalerein-access hosts list
+whalerein-access hosts revoke <host-id>
+whalerein-access devices list --host <host-id>
+whalerein-access devices revoke <device-id>
+```
+
+Credential resolution order is environment (`WHALEREIN_ACCESS_ADMIN_URL`,
+`WHALEREIN_ACCESS_ADMIN_TOKEN`, then legacy `WHALEREIN_ADMIN_TOKEN`), then
+`--env-file <path>`, then `--admin-token-stdin`. There is no plaintext
+`--admin-token` flag. The subcommands never load the server configuration, and
+the no-subcommand invocation keeps the existing server flags
+(`-config`, `-check-config`, `-migrate-only`, `-version`).
+
+Access stores only SHA-256 digests: the enrollment token hash and the
+`relayCredential` hash returned once by a successful enrollment. The Hub must
+sign a five-minute-bounded hybrid proof over
+`whalerein/v1/standalone-host-enroll-v1` plus the origin, Host id, fingerprint,
+public key and timestamp. Redemption is one atomic SQL statement, so concurrent
+submissions of a `--uses 1` token yield exactly one success. The enrollment
+endpoint answers `401 token_invalid`, `409 token_used`, `410 token_expired`,
+`429 rate_limited` (with `Retry-After`) and `400 invalid_request`.
+
+A Standalone Host is fail-closed: `/v1/ws`, invitations and every Host-signed
+request require an existing `hosts` row with `disabled_at IS NULL` and a bearer
+credential whose SHA-256 matches `hosts.relay_credential_hash`. There is no
+auto-created Host row and no `host_provisioning_token` fallback in Standalone
+mode. `hosts revoke` sets `disabled_at`, closes live WebSocket connections and
+invalidates the Host's WS credential and signature key on the next request.
+First start on an empty `hosts` table logs one line containing `enroll-host`.
 
 ## WebSocket transport
 

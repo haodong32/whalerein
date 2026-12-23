@@ -21,6 +21,11 @@ type serviceLifecycle struct {
 	readyDelay, shutdownTimeout time.Duration
 	metrics                     *http.Server
 	metricsListener             net.Listener
+	// admin is the loopback-only Standalone management listener. External mode
+	// leaves both fields nil: no admin server is created and no /v1/standalone
+	// route exists on any listener.
+	admin         *http.Server
+	adminListener net.Listener
 	// workerCtx is the cancellable service context shared by background
 	// workers and WebSocket readiness work. Production creates it before
 	// BindHandlers and passes its cancel func here; tests that do not need a
@@ -73,12 +78,18 @@ func runServices(ctx context.Context, publicServer *http.Server, publicListener 
 	}
 	defer cancel()
 
-	errCh := make(chan error, 2)
+	errCh := make(chan error, 3)
 	go serve(publicServer, publicListener, "public", errCh)
 	if lifecycle.metrics != nil {
 		go serve(lifecycle.metrics, lifecycle.metricsListener, "metrics", errCh)
 	}
+	if lifecycle.admin != nil {
+		go serve(lifecycle.admin, lifecycle.adminListener, "admin", errCh)
+	}
 	logger.Info("access listening", "public", publicListener.Addr().String())
+	if lifecycle.admin != nil {
+		logger.Info("access admin listening", "admin", lifecycle.adminListener.Addr().String())
+	}
 
 	var workers sync.WaitGroup
 	workers.Go(func() {
@@ -141,6 +152,13 @@ func runServices(ctx context.Context, publicServer *http.Server, publicListener 
 			_ = lifecycle.metrics.Close()
 		}
 		shutdownErr = errors.Join(shutdownErr, metricsErr)
+	}
+	if lifecycle.admin != nil {
+		adminErr := lifecycle.admin.Shutdown(shutdownCtx)
+		if adminErr != nil {
+			_ = lifecycle.admin.Close()
+		}
+		shutdownErr = errors.Join(shutdownErr, adminErr)
 	}
 
 	cancel()

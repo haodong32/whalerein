@@ -11,6 +11,12 @@ database_path: "${WHALEREIN_DATABASE_PATH:-/var/lib/whalerein/data/access.db}"
 admin_token: "${WHALEREIN_ADMIN_TOKEN}"
 host_provisioning_token: "${WHALEREIN_HOST_PROVISIONING_TOKEN}"
 
+# Standalone-only loopback management listener for Host enrollment and
+# Host/Device administration. It is never registered on the public business
+# port and is not started in external mode. Keep it loopback-only: its bearer
+# can mint Host enrollments and revoke Hosts.
+admin_listen: "127.0.0.1:8081"
+
 ws:
   # URL advertised to clients in whalerein://pair URIs.
   # Official: wss://access.example.com/v1/ws.

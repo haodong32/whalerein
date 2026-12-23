@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -37,6 +38,7 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/revocations"
 	"github.com/whalerein/whalerein/services/access/internal/route"
 	"github.com/whalerein/whalerein/services/access/internal/selfstatus"
+	"github.com/whalerein/whalerein/services/access/internal/standalone"
 	"github.com/whalerein/whalerein/services/access/internal/store"
 	"github.com/whalerein/whalerein/services/access/internal/ws"
 	"github.com/whalerein/whalerein/services/access/pkg/identity"
@@ -132,6 +134,14 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	defer ops.close(db)
 	if err := ops.migrate(ctx, db); err != nil {
 		return fmt.Errorf("migrate store: %w", err)
+	}
+	// First-run guidance: a Standalone node with no Host row cannot be reached
+	// by a Desktop Hub yet, so point the operator at the enrollment CLI exactly
+	// once per empty installation. External nodes enroll through Cloud.
+	if cfg.Mode == "standalone" {
+		if count, countErr := db.StandaloneHostCount(ctx); countErr == nil && count == 0 {
+			logger.Info("no Host is enrolled yet; run `whalerein-access enroll-host` to mint a one-time enrollment URI")
+		}
 	}
 	var routeService *route.Service
 	if metrics != nil && metrics.Registry != nil {
@@ -266,6 +276,20 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		logger.Warn("ws.public_url is not configured; deriving the pairing WebSocket URL",
 			"ws_public_url", wsPublicURL)
 	}
+	// Standalone enrollment mints the one-line whalerein://enroll URI from the
+	// configured public origin and advertises the resolved WebSocket endpoint to
+	// the enrolling Hub. External mode has no local enrollment plane.
+	var enrollmentService *standalone.EnrollmentService
+	if cfg.Mode == "standalone" && strings.TrimSpace(cfg.PublicURL) != "" {
+		enrollmentService, err = standalone.NewEnrollment(standalone.EnrollmentDeps{
+			Store:     db,
+			PublicURL: cfg.PublicURL,
+			WSURL:     wsPublicURL,
+		})
+		if err != nil {
+			return fmt.Errorf("standalone enrollment: %w", err)
+		}
+	}
 
 	admissionService, err := admission.New(admission.Dependencies{
 		Store: db,
@@ -300,6 +324,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 			ProtocolVersion:          cfg.Protocol.Version,
 			RevocationAckTimeout:     cfg.Revocation.AckTimeout.D(),
 			RequireHostEnrollment:    cfg.Mode == "external",
+			RequireHostWhitelist:     cfg.Mode == "standalone",
 			RequireDeviceSession:     cfg.Mode == "external" && cfg.External.RequireDeviceSession,
 			SessionAuthorityRevision: cfg.External.SessionAuthorityRevision,
 		},
@@ -310,6 +335,24 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	authService, err := auth.New(authDeps)
 	if err != nil {
 		return err
+	}
+	// The Standalone admin plane lives on its own loopback listener and is
+	// never mounted on the public handler. External mode builds no handler at
+	// all, so a public /v1/standalone/* request is a plain 404.
+	var adminHandler http.Handler
+	if enrollmentService != nil {
+		admin, adminErr := standalone.NewAdminHandler(standalone.AdminDeps{
+			Auth:       authService,
+			Store:      db,
+			Enrollment: enrollmentService,
+			Presence:   standalonePresence{server: wsServer},
+			Devices:    authService,
+			Logger:     logger,
+		})
+		if adminErr != nil {
+			return fmt.Errorf("standalone admin: %w", adminErr)
+		}
+		adminHandler = admin.Handler()
 	}
 
 	var relayMeter relay.TrafficMeter
@@ -626,6 +669,9 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	if externalService != nil {
 		dependencies.External = externalService
 	}
+	if enrollmentService != nil {
+		dependencies.Standalone = enrollmentService
+	}
 	if blockEnforcer != nil {
 		dependencies.Quota = blockEnforcer
 	}
@@ -655,6 +701,16 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		_ = publicListener.Close()
 		return fmt.Errorf("listen metrics: %w", err)
 	}
+	if adminHandler != nil {
+		lifecycle.admin, lifecycle.adminListener, err = openAdminListener(cfg.AdminListen, adminHandler)
+		if err != nil {
+			if lifecycle.metricsListener != nil {
+				_ = lifecycle.metricsListener.Close()
+			}
+			_ = publicListener.Close()
+			return fmt.Errorf("listen admin: %w", err)
+		}
+	}
 
 	// A ciphertext upload or fetch may legitimately outlive the default HTTP
 	// read/write bounds. Keep the bounds at least as large as the configured
@@ -677,6 +733,9 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	if cfg.WS.Listen != "" {
 		wsListener, err = net.Listen("tcp", cfg.WS.Listen)
 		if err != nil {
+			if lifecycle.adminListener != nil {
+				_ = lifecycle.adminListener.Close()
+			}
 			if lifecycle.metricsListener != nil {
 				_ = lifecycle.metricsListener.Close()
 			}
@@ -687,6 +746,9 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 			certificate, err := tls.LoadX509KeyPair(cfg.WS.TLSCert, cfg.WS.TLSKey)
 			if err != nil {
 				_ = wsListener.Close()
+				if lifecycle.adminListener != nil {
+					_ = lifecycle.adminListener.Close()
+				}
 				if lifecycle.metricsListener != nil {
 					_ = lifecycle.metricsListener.Close()
 				}
