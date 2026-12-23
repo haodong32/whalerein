@@ -532,15 +532,21 @@ internal class StartupAdapter(
     override suspend fun restore(instance: InstanceId): Outcome<StartupSnapshot> = suspendOutcome {
         val record = owner.appConfig().instances.firstOrNull { it.id == instance.value }
         val kind = if (record?.service == "standalone") InstanceKind.Standalone else InstanceKind.Cloud
-        val signedIn = owner.appController().cloudSnapshot()?.account != null
         val lastTarget = store.readTarget(instance)
         val controller = owner.appController()
         try {
-            controller.dispatch(AppAction.RefreshShell)
+            // One cold-start entry point: Core publishes the local cache
+            // projection (Hosts, the last/default Host's cached sessions, auth
+            // and connection state) before this returns and refreshes the
+            // control plane and the Host sessions in the background.
+            controller.dispatch(AppAction.Bootstrap)
         } catch (_: Throwable) {
             // A stale shell must not block startup evidence collection.
         }
         val shell = controller.shellSnapshot()
+        // The cache projection carries the retained Cloud account, so sign-in
+        // evidence is read after Bootstrap rather than from a second read.
+        val signedIn = shell?.cloud?.account != null
         val pairedHosts = shell?.hosts?.map { it.hostId }?.toSet()
         var hostRevoked = lastTarget?.let { target ->
             shell?.hosts
@@ -553,25 +559,21 @@ internal class StartupAdapter(
         if (lastTarget != null && pairedHosts?.contains(lastTarget.host.hostId.value) == true) {
             val hostId = lastTarget.host.hostId.value
             val sessionId = lastTarget.sessionId.value
-            // The snapshot reports whether the inventory came from the Host or
-            // the local cache, so one read separates live from cached evidence.
-            val reachable = try {
-                controller.dispatch(AppAction.LoadSessions(hostId))
-                controller.sessionListSnapshot()
-                    ?.takeIf { it.hostId == hostId }
-                    ?.let { list ->
-                        val ids = list.rows.map { it.sessionId }.toSet()
-                        if (list.showingCached) {
-                            cachedSessionIds = ids
-                            null
-                        } else {
-                            ids
-                        }
-                    }
-            } catch (_: Throwable) {
-                null
-            }
-            sessionIds = reachable
+            // Bootstrap already applied the target Host's cached page, so the
+            // snapshot reports whether the inventory came from the Host or the
+            // local cache without a second network read. A page still loading is
+            // unknown evidence, not an empty live page.
+            val list = controller.sessionListSnapshot()
+            val inventory = sessionInventoryEvidence(
+                targetHostId = hostId,
+                snapshotHostId = list?.hostId,
+                displayState = list?.displayState
+                    ?: com.whalerein.android.corebridge.SessionListDisplayState.LOADING,
+                showingCached = list?.showingCached == true,
+                sessionIds = list?.rows?.map { it.sessionId }?.toSet().orEmpty(),
+            )
+            sessionIds = inventory.liveSessionIds
+            cachedSessionIds = inventory.cachedSessionIds
             cachedMessageCount = try {
                 controller.dispatch(
                     AppAction.LoadCachedMessageCount(
@@ -615,14 +617,21 @@ internal class ExternalEntryAdapter(private val owner: AndroidCore) : ExternalEn
         }
         val record = owner.appConfig().instances.firstOrNull { it.id == owner.activeInstance.value }
         val kind = if (record?.service == "standalone") InstanceKind.Standalone else InstanceKind.Cloud
-        val signedIn = owner.appController().cloudSnapshot()?.account != null
         val controller = owner.appController()
-        try {
-            controller.dispatch(AppAction.RefreshShell)
-        } catch (_: Throwable) {
-            // A stale shell must not block startup evidence collection.
+        var shell = controller.shellSnapshot()
+        if (shell?.hosts.isNullOrEmpty()) {
+            // A hint may arrive before any screen ran the cold-start entry point.
+            // Bootstrap publishes the cache projection, so the shell then has
+            // the paired Hosts without a control-plane refresh. When the shell is
+            // already primed this dispatch is skipped entirely.
+            try {
+                controller.dispatch(AppAction.Bootstrap)
+                shell = controller.shellSnapshot()
+            } catch (_: Throwable) {
+                // A stale shell must not block startup evidence collection.
+            }
         }
-        val shell = controller.shellSnapshot()
+        val signedIn = shell?.cloud?.account != null
         val pairedHosts = shell?.hosts?.map { it.hostId }?.toSet()
             ?: return ExternalAuthorization.Unauthorized
         val hostId = target.hostId
@@ -633,8 +642,10 @@ internal class ExternalEntryAdapter(private val owner: AndroidCore) : ExternalEn
         } ?: false
         val hostGrantRevoked = if (kind == InstanceKind.Cloud && hostId != null) {
             try {
-                owner.appController().dispatch(AppAction.CloudDirectory)
-                val grant = owner.appController().cloudSnapshot()?.directory
+                // Cloud state is required for this check, and only for a Cloud
+                // profile: Standalone hints never read the account directory.
+                controller.dispatch(AppAction.CloudDirectory)
+                val grant = controller.cloudSnapshot()?.directory
                     ?.firstOrNull { it.hostId == hostId.value }
                 grant == null || grant.deviceAccess != "granted"
             } catch (_: Exception) {
@@ -645,7 +656,6 @@ internal class ExternalEntryAdapter(private val owner: AndroidCore) : ExternalEn
         } else {
             false
         }
-        var sessionRevoked = false
         val sessionIds = if (hostId != null && target.sessionId != null &&
             !hostRevoked && !hostGrantRevoked && hostId.value in pairedHosts
         ) {
@@ -669,7 +679,7 @@ internal class ExternalEntryAdapter(private val owner: AndroidCore) : ExternalEn
                 kind = kind,
                 signedIn = signedIn,
                 pairedHostIds = pairedHosts,
-                hostRevoked = hostRevoked || sessionRevoked,
+                hostRevoked = hostRevoked,
                 hostGrantRevoked = hostGrantRevoked,
                 sessionIds = sessionIds,
             ),

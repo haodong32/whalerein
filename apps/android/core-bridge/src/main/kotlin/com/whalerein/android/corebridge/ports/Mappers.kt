@@ -141,6 +141,7 @@ internal fun ErrorCode.wireName(): String = when (this) {
     ErrorCode.REVOKED -> "revoked"
     ErrorCode.QUOTA_EXHAUSTED -> "quota_exhausted"
     ErrorCode.DEVICE_QUOTA_EXCEEDED -> "device_quota_exceeded"
+    ErrorCode.REMOVAL_REVIEW_REQUIRED -> "removal_review_required"
     ErrorCode.HOST_OFFLINE -> "host_offline"
     ErrorCode.HOST_REJECTED -> "rejected"
     ErrorCode.TIMEOUT -> "timeout"

@@ -6,6 +6,7 @@ import com.whalerein.android.state.access.ExternalEntryPort
 import com.whalerein.android.state.access.PairingPort
 import com.whalerein.android.state.access.ProfilePort
 import com.whalerein.android.state.access.StartupPort
+import com.whalerein.android.corebridge.appstate.AppSignalSink
 import com.whalerein.android.state.attachments.AttachmentAuthorizationPort
 import com.whalerein.android.state.attachments.AttachmentPort
 import com.whalerein.android.state.attachments.AttachmentStaging
@@ -66,6 +67,13 @@ interface AppDependencies : AutoCloseable {
     /** Snapshot-driven session inventory, when the graph provides one. */
     fun sessionListFeed(): SessionListFeed? = null
 
+    /**
+     * Process foreground and connectivity intents for the single Core
+     * controller. A graph without Core (the Debug fixture graph) returns a
+     * no-op sink.
+     */
+    fun lifecycleSignals(): AppSignalSink = NoopAppSignals
+
     /** Snapshot-driven model/queue tools for the active Core handle. */
     fun sessionToolsController(): SessionToolsController
 
@@ -97,4 +105,11 @@ interface AppDependencies : AutoCloseable {
 
     /** The Core instance this graph is currently bound to. */
     val instance: InstanceId
+}
+
+/** A graph without Core accepts process signals and does nothing with them. */
+private object NoopAppSignals : AppSignalSink {
+    override fun foreground() = Unit
+
+    override fun networkRestored() = Unit
 }

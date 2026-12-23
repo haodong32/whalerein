@@ -35,8 +35,10 @@ internal class SessionListAdapter(private val owner: AndroidCore) : SessionListP
     override suspend fun list(host: HostRef): Outcome<SessionListSnapshot> = suspendOutcome {
         requireHost(host)
         val bridge = controller
-        bridge.dispatch(AppAction.LoadSessionAgents(host.hostId.value))
-        bridge.dispatch(AppAction.LoadSessionCreateSupport(host.hostId.value))
+        // One refresh: `LoadSessions` already loads the page and the Agent
+        // catalog concurrently and projects the cached rows before the network,
+        // so the separate Agent and create-support probes only added serial
+        // round trips to the same data.
         bridge.dispatch(AppAction.LoadSessions(host.hostId.value))
         val list = bridge.sessionListSnapshot()
             ?: throw CoreFailureException(notFound("The Host inventory is unavailable."))
@@ -44,20 +46,18 @@ internal class SessionListAdapter(private val owner: AndroidCore) : SessionListP
             throw ForeignResult(SessionListFailureCodes.FOREIGN_HOST)
         }
         val management = bridge.sessionManagementSnapshot()
-        val agents = if (management?.agentsHostId == host.hostId.value) {
-            management.agents.map { SessionAgentChoice(it.agentId, it.name) }
-        } else {
-            emptyList()
-        }
         SessionListSnapshot(
             host = host,
             sessions = list.rows.map { it.toSummary() },
             cached = list.showingCached,
             capabilities = SessionCapabilities(
-                canCreate = management?.canCreate == true,
+                // The inventory does not probe create support. Offer creation
+                // when the Host has Agents (or an earlier probe already said
+                // yes); Core rejects an unsupported create explicitly.
+                canCreate = list.agents.isNotEmpty() || management?.canCreate == true,
                 canFork = list.rows.any { it.canFork },
             ),
-            agents = agents,
+            agents = list.agents.map { SessionAgentChoice(it.agentId, it.name) },
         )
     }
 
@@ -110,23 +110,14 @@ internal class SessionListAdapter(private val owner: AndroidCore) : SessionListP
                             retryable = true,
                         ),
                     )
-                val session = SessionRef(host, com.whalerein.android.state.core.SessionId(sessionId))
-                // The Host confirmed this identity. A failed details read must
-                // not discard it, otherwise a retry would create a second
-                // session.
-                val details = runCatching {
-                    bridge.dispatch(AppAction.LoadSessionDetails(session.toAppSessionRef()))
-                    val detail = bridge.sessionManagementSnapshot()?.details
-                    if (detail != null &&
-                        detail.hostId == host.hostId.value &&
-                        detail.sessionId == sessionId
-                    ) {
-                        detail.toDetails(session)
-                    } else {
-                        null
-                    }
-                }.getOrNull()
-                CreatedSession(session, details)
+                // The confirmed identity is the whole contract: `CreatedSession`
+                // allows null details, and the caller opens the session by id.
+                // Reading details here only added a serial round trip to every
+                // create; the details still arrive through Core's projections.
+                CreatedSession(
+                    SessionRef(host, com.whalerein.android.state.core.SessionId(sessionId)),
+                    details = null,
+                )
             }
 
             MutationStatus.UNCERTAIN -> throw CoreFailureException(
@@ -213,12 +204,13 @@ internal class SessionListAdapter(private val owner: AndroidCore) : SessionListP
         }
     }
 
-    private suspend fun requireHost(host: HostRef) {
-        // The shell projection is the one Host authority. Refresh it so an
-        // app-state shell that was not loaded yet cannot reject a valid Host.
-        val bridge = controller
-        bridge.dispatch(AppAction.RefreshShell)
-        val paired = bridge.shellSnapshot()?.hosts.orEmpty()
+    private fun requireHost(host: HostRef) {
+        // The shell projection is the one Host authority and `Bootstrap`
+        // publishes its cache projection before the first snapshot, so this is
+        // a pure read. A `RefreshShell` here would put the control plane back on
+        // the paint path. The null check stays defensive: the snapshot is never
+        // null, and before a load it simply has no Hosts.
+        val paired = controller.shellSnapshot()?.hosts.orEmpty()
         if (paired.none { it.hostId == host.hostId.value }) {
             throw ForeignResult(SessionListFailureCodes.FOREIGN_HOST)
         }

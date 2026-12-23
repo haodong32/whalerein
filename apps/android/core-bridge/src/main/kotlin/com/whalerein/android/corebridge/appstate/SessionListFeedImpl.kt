@@ -28,9 +28,11 @@ import com.whalerein.android.corebridge.StoreSnapshot
 import com.whalerein.android.corebridge.ports.toCoreFailure
 import com.whalerein.android.corebridge.ports.toStableCoreFailure
 
-class SessionListFeedImpl(
+class SessionListFeedImpl internal constructor(
     private val controller: AppControllerBridge,
+    private val readSnapshot: () -> AppSessionListSnapshot?,
 ) : SessionListFeed {
+    constructor(controller: AppControllerBridge) : this(controller, { controller.sessionListSnapshot() })
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val _state = MutableStateFlow(SessionListFeedState())
     override val state: StateFlow<SessionListFeedState> = _state.asStateFlow()
@@ -50,8 +52,23 @@ class SessionListFeedImpl(
 
     override fun open(host: HostRef) {
         this.host = host
-        _state.update { it.copy(host = host, status = SessionListStatus.Loading) }
-        load(host)
+        // `Bootstrap` primes the shared snapshot before the first frame. Paint
+        // it synchronously instead of blanking the inventory behind a spinner
+        // for one collector hop, and skip a duplicate `LoadSessions` when
+        // Bootstrap's data branch already has a load in flight for this Host.
+        val primed = readSnapshot()
+            ?.takeIf { it.hostId == host.hostId.value }
+        if (primed != null) {
+            apply(primed)
+        } else {
+            _state.update { it.copy(host = host, status = SessionListStatus.Loading) }
+        }
+        val loadInFlight = primed != null &&
+            primed.error == null &&
+            (primed.displayState == SessionListDisplayState.LOADING || primed.showingCached)
+        if (!loadInFlight) {
+            load(host)
+        }
     }
 
     override fun refresh() {

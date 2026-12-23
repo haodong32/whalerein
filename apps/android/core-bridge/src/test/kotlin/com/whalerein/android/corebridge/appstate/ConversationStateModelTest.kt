@@ -55,7 +55,9 @@ class ConversationStateModelTest {
             assertTrue(state.items.all { it is CommittedMessageItem }, "items: ${state.items}")
             assertEquals(DeliveryMode.Queue, state.composer.mode)
             val pending = withTimeout(5_000) {
-                model.state.first { it.pendingEntry is PendingEntryUiState.Current }
+                model.state.first {
+                    (it.pendingEntry as? PendingEntryUiState.Current)?.items?.size == 2
+                }
             }.pendingEntry
             assertTrue(pending is PendingEntryUiState.Current, "pending: $pending")
             assertEquals(2, (pending as PendingEntryUiState.Current).items.size)
@@ -273,21 +275,33 @@ class ConversationStateModelTest {
     @Test
     fun `foreground reattach preserves the draft and transcript`() = runBlocking {
         val bridge = AppControllerBridge.scenario("conversation.idle-ready")
+        val actions = java.util.Collections.synchronizedList(mutableListOf<AppAction>())
+        val paused = CompletableDeferred<Unit>()
+        val reconnected = CompletableDeferred<Unit>()
+        bridge.dispatchBefore = { action ->
+            actions += action
+            if (action == AppAction.PauseConversation) paused.complete(Unit)
+            if (action == AppAction.ReconnectConversation) reconnected.complete(Unit)
+        }
         val model = ConversationStateModel(bridge)
         try {
             model.open(session())
             withTimeout(5_000) { model.state.first { it.status == ConversationStatus.Ready } }
             model.updateDraft("kept draft")
             model.detach()
+            withTimeout(5_000) { paused.await() }
             model.open(session())
-            // Reopening briefly publishes the store's reset projection before
-            // the watch replays history; wait for the restored transcript.
+            withTimeout(5_000) { reconnected.await() }
             val state = withTimeout(5_000) {
                 model.state.first {
                     it.status == ConversationStatus.Ready && it.items.size == 2
                 }
             }
             assertEquals("kept draft", state.composer.text)
+            assertTrue(actions.contains(AppAction.PauseConversation))
+            assertTrue(actions.contains(AppAction.ReconnectConversation))
+            assertEquals(1, actions.count { it is AppAction.OpenConversation })
+            assertTrue(actions.none { it is AppAction.CloseConversation })
         } finally {
             model.close()
             bridge.close()

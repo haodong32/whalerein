@@ -2,6 +2,8 @@ package com.whalerein.android.corebridge
 
 import android.content.Context
 import com.whalerein.android.corebridge.appstate.AppControllerBridge
+import com.whalerein.android.corebridge.appstate.AppLifecycleSignals
+import com.whalerein.android.corebridge.appstate.AppSignalSink
 import com.whalerein.android.corebridge.appstate.ConversationStateModel
 import com.whalerein.android.corebridge.appstate.SessionListFeedImpl
 import com.whalerein.android.corebridge.appstate.SessionCreateControllerImpl
@@ -158,6 +160,16 @@ class AndroidCore private constructor(
 
     /** A fresh snapshot-driven session inventory for the active handle. */
     fun sessionListFeed(): SessionListFeed = SessionListFeedImpl(appController())
+
+    /**
+     * Process foreground and connectivity intents for the one AppController.
+     *
+     * The sink resolves the current bridge per dispatch, so a profile switch
+     * that replaces the handle never leaves the platform relay pointing at a
+     * closed controller.
+     */
+    val lifecycleSignals: AppSignalSink
+        get() = AppLifecycleSignals.forController { appController() }
 
     /** A fresh snapshot-driven session tools screen for the active handle. */
     fun sessionToolsController(): SessionToolsController =

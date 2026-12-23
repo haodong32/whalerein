@@ -98,6 +98,39 @@ internal data class StartupRestoreEvidence(
     val hostRevoked: Boolean = false,
 )
 
+/** Session inventory evidence a bootstrapped Core published for the target. */
+internal data class SessionInventoryEvidence(
+    /** Ids the Host reported; null when the page has not settled. */
+    val liveSessionIds: Set<String>? = null,
+    /** Ids served from the durable cache; empty when the page is live. */
+    val cachedSessionIds: Set<String> = emptySet(),
+)
+
+/**
+ * Classify one bootstrapped session inventory.
+ *
+ * A page that is still loading is unknown evidence, not an empty live page: the
+ * launch route must not report the last session as missing while the page that
+ * would prove it is in flight. A cached page proves only cache availability; an
+ * authoritative empty page proves the session is gone.
+ */
+internal fun sessionInventoryEvidence(
+    targetHostId: String,
+    snapshotHostId: String?,
+    displayState: com.whalerein.android.corebridge.SessionListDisplayState,
+    showingCached: Boolean,
+    sessionIds: Set<String>,
+): SessionInventoryEvidence {
+    if (snapshotHostId != targetHostId) return SessionInventoryEvidence()
+    return when {
+        showingCached -> SessionInventoryEvidence(cachedSessionIds = sessionIds)
+        displayState == com.whalerein.android.corebridge.SessionListDisplayState.CONTENT ||
+            displayState == com.whalerein.android.corebridge.SessionListDisplayState.EMPTY ->
+            SessionInventoryEvidence(liveSessionIds = sessionIds)
+        else -> SessionInventoryEvidence()
+    }
+}
+
 /**
  * Decide the startup snapshot from Core evidence.
  *
