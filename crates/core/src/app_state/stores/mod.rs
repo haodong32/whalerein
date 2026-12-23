@@ -127,9 +127,16 @@ impl AppState {
 
     /// Apply a fenced shell status. Sibling-store Host reconciliation is done
     /// once by `Shared::mutate` after the shell state mutation.
+    ///
+    /// `recovery_floor` is the access-failure sequence the caller observed before
+    /// this load began (or before its Bootstrap generation began). A load may only
+    /// *recover* a retained access failure when no failure has been recorded since
+    /// that observation: a shell read that started before a concurrent background
+    /// branch proved the grant revoked must not erase that proof.
     pub(crate) fn apply_shell_load(
         &mut self,
         token: op_fence::OpToken,
+        recovery_floor: u64,
         status: crate::app_state::backend::ShellStatus,
     ) {
         // A load only proves recovery when the device grant itself is healthy.
@@ -137,15 +144,34 @@ impl AppState {
         // sign-in-required or unavailable grant, and clearing the access state
         // in that case would resurrect the UI on a device that Core knows is
         // revoked.
+        //
+        // Recovery also requires that no access failure has been recorded since
+        // the caller observed its recovery floor. A load that was in flight when a
+        // background branch committed `Revoked` must not clear it: both branches
+        // publish through this store, and last-commit-wins would make revocation
+        // detection depend on which network call happened to finish first.
         let recovers_access = (status.signed_in || status.paired)
             && matches!(
                 status.device_access.as_str(),
                 "ready" | "granted" | "unpaired"
-            );
+            )
+            && self.shell.access_recovery_allowed(recovery_floor);
         let applied = self.shell.apply_load(token, status);
         if applied && recovers_access {
             self.shell.clear_access();
         }
+    }
+
+    /// Apply the cache-derived shell projection published before any network
+    /// read on a cold start.
+    ///
+    /// Deliberately distinct from [`AppState::apply_shell_load`]: the cache
+    /// cannot prove recovery, so this transition must not run its
+    /// `recovers_access` rule and must not touch `access`, `loading`, `error` or
+    /// `device_access`. Only the authoritative load that follows may change
+    /// them.
+    pub(crate) fn apply_cache_first(&mut self, status: crate::app_state::backend::ShellStatus) {
+        self.shell.apply_cache_first(status);
     }
 
     /// Drop projections belonging to `removed_hosts` from every store.
@@ -356,6 +382,52 @@ mod tests {
             state.diagnostics.snapshot().capture_id.as_deref(),
             Some("capture")
         );
+    }
+
+    #[test]
+    fn cache_first_projection_never_clears_an_authoritative_access_state() {
+        use crate::app_state::snapshot::AccessState;
+
+        let mut state = AppState::default();
+        // A previous authoritative load proved a revoked device grant, and a
+        // shell load is still in flight.
+        state.shell.apply(ShellStatus {
+            paired: true,
+            signed_in: true,
+            device_access: "revoked".to_owned(),
+            ..ShellStatus::default()
+        });
+        state.shell.set_access(AccessState::Revoked);
+        state.shell.begin_load();
+
+        // The cache-first projection reports a healthy-looking, paired and
+        // signed-in profile with fresh Hosts.
+        state.apply_cache_first(ShellStatus {
+            paired: true,
+            signed_in: true,
+            device_access: "ready".to_owned(),
+            hosts: vec![HostInfo {
+                host_id: "host-cached".to_owned(),
+                display_name: "Cached Host".to_owned(),
+                online: true,
+                ..HostInfo::default()
+            }],
+            ..ShellStatus::default()
+        });
+
+        let snapshot = state.shell_snapshot();
+        // The cache published the rows it owns.
+        assert_eq!(snapshot.hosts.len(), 1);
+        assert_eq!(snapshot.hosts[0].host_id, "host-cached");
+        // …and left every authoritative field exactly as the control plane
+        // proved it.
+        assert_eq!(snapshot.access, AccessState::Revoked);
+        assert!(
+            snapshot.loading,
+            "an in-flight authoritative load keeps the indicator"
+        );
+        assert!(snapshot.error.is_none());
+        assert_eq!(snapshot.device_access, "revoked");
     }
 
     fn cloud_account(id: &str) -> crate::app_state::snapshot::CloudAccountProfile {

@@ -5218,6 +5218,30 @@ struct BarrierBackend {
     details_calls: std::sync::atomic::AtomicUsize,
     /// Number of per-Agent cached-catalog reads the controller requested.
     cached_catalog_reads: std::sync::atomic::AtomicUsize,
+    /// Shell projection returned by the purely local
+    /// (`ShellLoadOptions::local_only`) read Bootstrap Phase 1 performs.
+    local_shell: Option<crate::app_state::backend::ShellStatus>,
+    /// Hold the purely local shell read so a test can interleave a transition
+    /// (forget/revoke) while Bootstrap Phase 1 is in flight.
+    local_shell_entered: Option<Arc<tokio::sync::Notify>>,
+    local_shell_release: Option<Arc<tokio::sync::Notify>>,
+    /// `(verify_remote_account, probe_hosts)` of every `load_shell_with` call.
+    shell_load_options: std::sync::Mutex<Vec<(bool, bool)>>,
+    /// Host ids passed to `reset_reconnect`, in call order.
+    reset_reconnect_hosts: std::sync::Mutex<Vec<String>>,
+    /// Make every `reset_reconnect` fail with an `Unavailable` carrying this
+    /// message.
+    reset_reconnect_error: Option<&'static str>,
+    /// Number of `start_host_monitor` calls.
+    start_monitor_calls: std::sync::atomic::AtomicUsize,
+    /// Hold `start_host_monitor` before it resolves so a test can order the
+    /// data branch's failure commit against the control branch's shell load.
+    monitor_entered: Option<Arc<tokio::sync::Notify>>,
+    monitor_release: Option<Arc<tokio::sync::Notify>>,
+    /// Fail every `start_host_monitor` with `Revoked`.
+    start_monitor_revoked: bool,
+    /// `cwd` received by each session page request, in call order.
+    session_page_cwds: std::sync::Mutex<Vec<Option<String>>>,
 }
 
 fn paired_host_shell(host_id: &str) -> crate::app_state::backend::ShellStatus {
@@ -5343,6 +5367,17 @@ impl BarrierBackend {
             details_block_once: std::sync::atomic::AtomicBool::new(false),
             details_calls: std::sync::atomic::AtomicUsize::new(0),
             cached_catalog_reads: std::sync::atomic::AtomicUsize::new(0),
+            local_shell: None,
+            local_shell_entered: None,
+            local_shell_release: None,
+            shell_load_options: std::sync::Mutex::new(Vec::new()),
+            reset_reconnect_hosts: std::sync::Mutex::new(Vec::new()),
+            reset_reconnect_error: None,
+            start_monitor_calls: std::sync::atomic::AtomicUsize::new(0),
+            monitor_entered: None,
+            monitor_release: None,
+            start_monitor_revoked: false,
+            session_page_cwds: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -5393,6 +5428,35 @@ impl CoreBackend for BarrierBackend {
         '_,
         crate::api::CoreResult<crate::app_state::backend::ShellStatus>,
     > {
+        self.load_shell_with(crate::app_state::backend::ShellLoadOptions::authoritative())
+    }
+
+    fn load_shell_with(
+        &self,
+        options: crate::app_state::backend::ShellLoadOptions,
+    ) -> crate::app_state::backend::BoxFuture<
+        '_,
+        crate::api::CoreResult<crate::app_state::backend::ShellStatus>,
+    > {
+        self.shell_load_options
+            .lock()
+            .expect("shell load options")
+            .push((options.verify_remote_account, options.probe_hosts));
+        if !options.verify_remote_account && !options.probe_hosts {
+            // The purely local read never reaches the network barrier: Bootstrap
+            // publishes it before any network await. A test may still hold it to
+            // interleave a transition while Phase 1 is in flight.
+            let status = self.local_shell.clone().unwrap_or_default();
+            let entered = self.local_shell_entered.clone();
+            let release = self.local_shell_release.clone();
+            return Box::pin(async move {
+                if let (Some(entered), Some(release)) = (entered, release) {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                Ok(status)
+            });
+        }
         let call = self
             .shell_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -5414,6 +5478,23 @@ impl CoreBackend for BarrierBackend {
                 self.shell_after.clone().unwrap_or_default()
             };
             Ok(status)
+        })
+    }
+
+    fn reset_reconnect(
+        &self,
+        host_id: &str,
+    ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<()>> {
+        self.reset_reconnect_hosts
+            .lock()
+            .expect("reset reconnect hosts")
+            .push(host_id.to_owned());
+        let failure = self.reset_reconnect_error;
+        Box::pin(async move {
+            match failure {
+                Some(message) => Err(crate::api::CoreError::Unavailable(message.into())),
+                None => Ok(()),
+            }
         })
     }
     fn forget_device(
@@ -5446,13 +5527,25 @@ impl CoreBackend for BarrierBackend {
         '_,
         crate::api::CoreResult<crate::app_state::backend::HostMonitorSubscription>,
     > {
+        self.start_monitor_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let (connections, changes) = tokio::sync::mpsc::channel(16);
         let (catalog, catalog_changes) = tokio::sync::mpsc::channel(16);
         *self.host_monitor.lock().expect("host monitor channels") = Some(HostMonitorChannels {
             connections,
             catalog,
         });
+        let revoked = self.start_monitor_revoked;
+        let entered = self.monitor_entered.clone();
+        let release = self.monitor_release.clone();
         Box::pin(async move {
+            if let (Some(entered), Some(release)) = (entered, release) {
+                entered.notify_one();
+                release.notified().await;
+            }
+            if revoked {
+                return Err(crate::api::CoreError::Revoked);
+            }
             Ok(crate::app_state::backend::HostMonitorSubscription {
                 changes,
                 catalog_changes: Some(catalog_changes),
@@ -5469,6 +5562,10 @@ impl CoreBackend for BarrierBackend {
             .lock()
             .expect("session page cursors")
             .push(_request.cursor.clone());
+        self.session_page_cwds
+            .lock()
+            .expect("session page cwds")
+            .push(_request.cwd.clone());
         let list = self.sessions.clone();
         let offline = self.session_page_offline;
         let page_error =
@@ -10274,4 +10371,764 @@ async fn a_revoked_cloud_installation_requires_local_forget_from_the_revoked_sta
         "the Cloud account itself stays signed in after a local identity reset"
     );
     assert!(reset.cloud.account.is_some());
+}
+
+/// Minimal `SessionSummary` for the cold-start tests below.
+fn cached_summary(id: &str, cwd: &str) -> crate::api::SessionSummary {
+    crate::api::SessionSummary {
+        session_id: id.into(),
+        title: format!("Session {id}"),
+        cwd: cwd.into(),
+        created_at_unix_ms: 1,
+        updated_at_unix_ms: 2,
+        running: false,
+        agent_available: true,
+        blank: false,
+        parent_session_id: String::new(),
+        origin: String::new(),
+        history_cursor: String::new(),
+        source_capabilities: None,
+        queued_prompts: 0,
+        archived: false,
+        instance_id: "agent".into(),
+        needs_confirmation: false,
+    }
+}
+
+/// One Host-scoped page returned by the fake backend.
+fn cached_page(id: &str, cwd: &str) -> crate::api::SessionList {
+    crate::api::SessionList {
+        sessions: vec![cached_summary(id, cwd)],
+        source: "remote".into(),
+        complete: true,
+        next_cursor: None,
+        archived_count: 0,
+        workspaces: Vec::new(),
+    }
+}
+
+fn cached_host(name: &str) -> crate::api::HostInfo {
+    crate::api::HostInfo {
+        host_id: name.to_owned(),
+        display_name: format!("Host {name}"),
+        online: true,
+        ..crate::api::HostInfo::default()
+    }
+}
+
+fn cloud_local_shell(account_id: &str) -> crate::app_state::backend::ShellStatus {
+    let mut account = crate::app_state::scenario::scenario_cloud_account();
+    account.account_id = account_id.to_owned();
+    crate::app_state::backend::ShellStatus {
+        paired: true,
+        signed_in: true,
+        service: "whalerein_cloud".into(),
+        device_access: "ready".into(),
+        default_host: Some("host-cloud".into()),
+        hosts: vec![cached_host("host-cloud")],
+        cloud: crate::app_state::snapshot::CloudSnapshot {
+            account: Some(account),
+            current_session_id: Some("app-session".into()),
+            ..crate::app_state::snapshot::CloudSnapshot::default()
+        },
+        ..crate::app_state::backend::ShellStatus::default()
+    }
+}
+
+#[tokio::test]
+async fn bootstrap_publishes_the_cache_projection_before_any_network_await() {
+    let mut backend = BarrierBackend::new();
+    backend.local_shell = Some(crate::app_state::backend::ShellStatus {
+        paired: true,
+        signed_in: true,
+        default_host: Some("host-local".into()),
+        hosts: vec![cached_host("host-local")],
+        last_session: Some(crate::app_state::snapshot::LastSessionRef {
+            host_id: "host-local".into(),
+            session_id: "session-cached".into(),
+            title: "Cached".into(),
+        }),
+        ..crate::app_state::backend::ShellStatus::default()
+    });
+    backend.cached_session_rows = Some(vec![cached_summary("session-cached", "/work/cached")]);
+    // Authoritative results that must replace the cache projection afterwards.
+    backend.shell_first = Some(crate::app_state::backend::ShellStatus {
+        paired: true,
+        signed_in: true,
+        default_host: Some("host-local".into()),
+        hosts: vec![cached_host("host-local"), cached_host("host-network")],
+        ..crate::app_state::backend::ShellStatus::default()
+    });
+    backend.sessions = Some(cached_page("session-remote", "/work/remote"));
+    let shell_entered = Arc::new(tokio::sync::Notify::new());
+    let shell_release = Arc::new(tokio::sync::Notify::new());
+    backend.shell_entered = Some(Arc::clone(&shell_entered));
+    backend.shell_release = Some(Arc::clone(&shell_release));
+    let sessions_entered = Arc::new(tokio::sync::Notify::new());
+    let sessions_release = Arc::new(tokio::sync::Notify::new());
+    backend.sessions_entered = Some(Arc::clone(&sessions_entered));
+    backend.sessions_release = Some(Arc::clone(&sessions_release));
+    let backend = Arc::new(backend);
+    let controller = AppController::new(Arc::clone(&backend) as Arc<dyn CoreBackend>);
+
+    controller
+        .dispatch(AppAction::Bootstrap)
+        .await
+        .expect("bootstrap");
+
+    // Both background branches are parked on their network barriers, so the
+    // state visible now can only have come from the local cache read.
+    tokio::time::timeout(Duration::from_secs(5), shell_entered.notified())
+        .await
+        .expect("the control branch reaches the network shell read");
+    tokio::time::timeout(Duration::from_secs(5), sessions_entered.notified())
+        .await
+        .expect("the data branch reaches the network page read");
+
+    let snapshot = all(&controller);
+    assert_eq!(
+        snapshot.shell.hosts.len(),
+        1,
+        "the cache Host list was published before any network result"
+    );
+    assert_eq!(snapshot.shell.hosts[0].host_id, "host-local");
+    assert!(snapshot.session_list.showing_cached);
+    assert_eq!(snapshot.session_list.rows.len(), 1);
+    assert_eq!(snapshot.session_list.rows[0].session_id, "session-cached");
+
+    // Phase 1 is the purely local read; the control plane asks for exactly one
+    // directory probe and never verifies `/api/v1/client/me`.
+    let options = backend
+        .shell_load_options
+        .lock()
+        .expect("shell load options")
+        .clone();
+    assert_eq!(options.first().copied(), Some((false, false)));
+    assert!(
+        options.contains(&(false, true)),
+        "the control plane probes `/v1/hosts` once: {options:?}"
+    );
+    assert!(
+        !options.iter().any(|(verify, _)| *verify),
+        "Bootstrap never checks `/client/me`: {options:?}"
+    );
+
+    shell_release.notify_one();
+    sessions_release.notify_one();
+    wait_until(&controller, |controller| {
+        let snapshot = all(controller);
+        !snapshot.shell.loading
+            && snapshot.shell.hosts.len() == 2
+            && snapshot
+                .session_list
+                .rows
+                .iter()
+                .any(|row| row.session_id == "session-remote")
+    })
+    .await;
+    let snapshot = all(&controller);
+    assert!(snapshot.shell.error.is_none());
+    assert!(
+        !snapshot.session_list.showing_cached,
+        "the fresh page replaces the cached projection"
+    );
+}
+
+#[tokio::test]
+async fn bootstrap_directory_authentication_required_signs_the_shell_out() {
+    let mut backend = BarrierBackend::new();
+    backend.service = crate::api::ClientService::WhaleReinCloud;
+    let local = cloud_local_shell("account-a");
+    backend.local_shell = Some(local.clone());
+    backend.shell_after = Some(local);
+    *backend.cloud_failure.lock().expect("cloud failure") =
+        Some(crate::api::CoreError::AuthenticationRequired);
+    let backend = Arc::new(backend);
+    let controller = AppController::new(Arc::clone(&backend) as Arc<dyn CoreBackend>);
+
+    controller
+        .dispatch(AppAction::Bootstrap)
+        .await
+        .expect("bootstrap");
+    // The directory read is the authoritative revocation signal on this path.
+    wait_until(&controller, |controller| {
+        shell(controller).cloud.account.is_none()
+    })
+    .await;
+    let snapshot = shell(&controller);
+    assert!(
+        snapshot.cloud.account.is_none(),
+        "a `/client/hosts` 401 signs the shell out immediately"
+    );
+    assert!(snapshot.cloud.current_session_id.is_none());
+    assert!(
+        backend
+            .shell_load_options
+            .lock()
+            .expect("shell load options")
+            .iter()
+            .all(|(verify, _)| !*verify),
+        "no `/client/me` fallback was used to detect the sign-out"
+    );
+}
+
+#[tokio::test]
+async fn bootstrap_directory_revoked_publishes_the_access_failure() {
+    let mut backend = BarrierBackend::new();
+    backend.service = crate::api::ClientService::WhaleReinCloud;
+    let mut local = cloud_local_shell("account-a");
+    // The authoritative load cannot prove recovery either, so it must not clear
+    // the retained access state.
+    local.device_access = "revoked".into();
+    backend.local_shell = Some(local.clone());
+    backend.shell_after = Some(local);
+    *backend.cloud_failure.lock().expect("cloud failure") = Some(crate::api::CoreError::Revoked);
+    let backend = Arc::new(backend);
+    let controller = AppController::new(Arc::clone(&backend) as Arc<dyn CoreBackend>);
+
+    controller
+        .dispatch(AppAction::Bootstrap)
+        .await
+        .expect("bootstrap");
+    wait_until(&controller, |controller| {
+        shell(controller).access == AccessState::Revoked
+    })
+    .await;
+    assert_eq!(shell(&controller).access, AccessState::Revoked);
+}
+
+#[tokio::test]
+async fn a_second_bootstrap_supersedes_the_first_without_stranding_loading() {
+    let mut backend = BarrierBackend::new();
+    backend.local_shell = Some(paired_host_shell("host-local"));
+    backend.shell_first = Some(paired_host_shell("host-first"));
+    backend.shell_after = Some(paired_host_shell("host-second"));
+    backend.sessions = Some(cached_page("session-second", "/work"));
+    let shell_entered = Arc::new(tokio::sync::Notify::new());
+    let shell_release = Arc::new(tokio::sync::Notify::new());
+    backend.shell_entered = Some(Arc::clone(&shell_entered));
+    backend.shell_release = Some(Arc::clone(&shell_release));
+    let backend = Arc::new(backend);
+    let controller = AppController::new(Arc::clone(&backend) as Arc<dyn CoreBackend>);
+
+    controller
+        .dispatch(AppAction::Bootstrap)
+        .await
+        .expect("first bootstrap");
+    tokio::time::timeout(Duration::from_secs(5), shell_entered.notified())
+        .await
+        .expect("the first control branch reaches its network shell read");
+
+    controller
+        .dispatch(AppAction::Bootstrap)
+        .await
+        .expect("second bootstrap");
+    wait_until(&controller, |controller| {
+        let snapshot = shell(controller);
+        !snapshot.loading
+            && snapshot
+                .hosts
+                .iter()
+                .any(|host| host.host_id == "host-second")
+    })
+    .await;
+    let snapshot = shell(&controller);
+    assert!(
+        !snapshot.loading,
+        "the surviving load owns and clears the indicator"
+    );
+    assert!(snapshot.error.is_none());
+    assert!(
+        !snapshot
+            .hosts
+            .iter()
+            .any(|host| host.host_id == "host-first"),
+        "the superseded bootstrap never committed its result"
+    );
+    // Release the (already aborted) first branch's barrier for cleanliness.
+    shell_release.notify_one();
+}
+
+#[tokio::test]
+async fn load_sessions_for_sets_the_workspace_filter_and_issues_one_page() {
+    let mut backend = BarrierBackend::new();
+    backend.sessions = Some(cached_page("session-a", "/work/a"));
+    let backend = Arc::new(backend);
+    let controller = AppController::new(Arc::clone(&backend) as Arc<dyn CoreBackend>);
+
+    controller
+        .dispatch(AppAction::LoadSessionsFor {
+            host_id: "host-local".into(),
+            cwd: Some("/work/a".into()),
+        })
+        .await
+        .expect("filtered load");
+    let snapshot = all(&controller).session_list;
+    assert_eq!(snapshot.cwd_filter.as_deref(), Some("/work/a"));
+    assert_eq!(snapshot.rows.len(), 1);
+    assert_eq!(
+        backend
+            .session_page_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the filter and the page-one request share one transition"
+    );
+    assert_eq!(
+        backend
+            .session_page_cwds
+            .lock()
+            .expect("session page cwds")
+            .as_slice(),
+        &[Some("/work/a".to_owned())]
+    );
+
+    // Clearing the filter is also a single filtered request, not a reload of an
+    // unfiltered page first.
+    controller
+        .dispatch(AppAction::LoadSessionsFor {
+            host_id: "host-local".into(),
+            cwd: None,
+        })
+        .await
+        .expect("unfiltered load");
+    assert_eq!(
+        backend
+            .session_page_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2
+    );
+    assert_eq!(
+        backend
+            .session_page_cwds
+            .lock()
+            .expect("session page cwds")
+            .as_slice(),
+        &[Some("/work/a".to_owned()), None]
+    );
+}
+
+#[tokio::test]
+async fn bootstrap_discards_a_cache_projection_superseded_by_an_identity_reset() {
+    let mut backend = BarrierBackend::new();
+    backend.local_shell = Some(crate::app_state::backend::ShellStatus {
+        paired: true,
+        signed_in: true,
+        default_host: Some("host-local".into()),
+        hosts: vec![cached_host("host-local")],
+        ..crate::app_state::backend::ShellStatus::default()
+    });
+    backend.cached_session_rows = Some(vec![cached_summary("session-cached", "/work")]);
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    backend.local_shell_entered = Some(Arc::clone(&entered));
+    backend.local_shell_release = Some(Arc::clone(&release));
+    let backend = Arc::new(backend);
+    let controller = AppController::new(Arc::clone(&backend) as Arc<dyn CoreBackend>);
+
+    // Bootstrap Phase 1 is parked inside its local read.
+    let bootstrap = tokio::spawn({
+        let controller = controller.clone();
+        async move { controller.dispatch(AppAction::Bootstrap).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("Bootstrap reaches its local read");
+
+    // Forgetting the device retires the identity while Phase 1 is in flight.
+    controller
+        .dispatch(AppAction::ForgetDevice)
+        .await
+        .expect("forget");
+    release.notify_one();
+    bootstrap
+        .await
+        .expect("bootstrap task")
+        .expect("a superseded bootstrap returns Ok without publishing");
+
+    // The stale cache projection must not resurrect the forgotten profile.
+    let snapshot = all(&controller);
+    assert!(
+        snapshot.shell.hosts.is_empty(),
+        "a forgotten profile must not reappear from the cache projection"
+    );
+    assert!(snapshot.session_list.rows.is_empty());
+    assert!(snapshot.shell.last_session.is_none());
+}
+
+#[tokio::test]
+async fn bootstrap_skips_the_cloud_directory_for_a_standalone_profile() {
+    let mut backend = BarrierBackend::new();
+    backend.local_shell = Some(paired_host_shell("host-local"));
+    backend.shell_first = Some(paired_host_shell("host-local"));
+    let backend = Arc::new(backend);
+    let controller = AppController::new(Arc::clone(&backend) as Arc<dyn CoreBackend>);
+
+    controller
+        .dispatch(AppAction::Bootstrap)
+        .await
+        .expect("bootstrap");
+    wait_until(&controller, |controller| {
+        !shell(controller).loading && !shell(controller).hosts.is_empty()
+    })
+    .await;
+    assert_eq!(
+        backend
+            .cloud_dir_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "a Standalone profile has no account directory to read"
+    );
+    assert_eq!(shell(&controller).hosts.len(), 1);
+}
+
+#[tokio::test]
+async fn resume_skips_duplicate_work_while_the_bootstrap_data_branch_is_in_flight() {
+    let mut backend = BarrierBackend::new();
+    backend.local_shell = Some(crate::app_state::backend::ShellStatus {
+        paired: true,
+        signed_in: true,
+        default_host: Some("host-local".into()),
+        hosts: vec![cached_host("host-local")],
+        ..crate::app_state::backend::ShellStatus::default()
+    });
+    backend.cached_session_rows = Some(vec![cached_summary("session-cached", "/work")]);
+    backend.sessions = Some(cached_page("session-remote", "/work"));
+    let sessions_entered = Arc::new(tokio::sync::Notify::new());
+    let sessions_release = Arc::new(tokio::sync::Notify::new());
+    backend.sessions_entered = Some(Arc::clone(&sessions_entered));
+    backend.sessions_release = Some(Arc::clone(&sessions_release));
+    let backend = Arc::new(backend);
+    let controller = AppController::new(Arc::clone(&backend) as Arc<dyn CoreBackend>);
+
+    controller
+        .dispatch(AppAction::Bootstrap)
+        .await
+        .expect("bootstrap");
+    // The data branch owns the Host monitor and is parked in its page request.
+    tokio::time::timeout(Duration::from_secs(5), sessions_entered.notified())
+        .await
+        .expect("the data branch reaches its page request");
+
+    // A foreground resume during the cold start must not duplicate that work.
+    controller
+        .dispatch(AppAction::Resume)
+        .await
+        .expect("resume during bootstrap");
+    assert_eq!(
+        backend
+            .start_monitor_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "exactly one monitor start for the Host"
+    );
+    assert_eq!(
+        backend
+            .session_page_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "exactly one page-one query for the Host"
+    );
+
+    sessions_release.notify_one();
+    wait_until(&controller, |controller| {
+        all(controller)
+            .session_list
+            .rows
+            .iter()
+            .any(|row| row.session_id == "session-remote")
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn resume_restarts_the_monitor_and_reloads_the_current_host() {
+    let mut backend = BarrierBackend::new();
+    backend.sessions = Some(cached_page("session-1", "/work"));
+    let backend = Arc::new(backend);
+    let controller = AppController::new(Arc::clone(&backend) as Arc<dyn CoreBackend>);
+    controller.update_state(|state| {
+        state.shell.apply(paired_host_shell("host-local"));
+    });
+
+    controller
+        .dispatch(AppAction::Resume)
+        .await
+        .expect("resume");
+    wait_until(&controller, |controller| {
+        !all(controller).session_list.rows.is_empty()
+    })
+    .await;
+    assert_eq!(
+        backend
+            .reset_reconnect_hosts
+            .lock()
+            .expect("reset reconnect hosts")
+            .as_slice(),
+        &["host-local".to_owned()]
+    );
+    assert_eq!(
+        backend
+            .start_monitor_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    assert_eq!(
+        backend
+            .session_page_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+}
+
+#[tokio::test]
+async fn network_restored_resets_every_known_host_and_is_idempotent() {
+    let backend = Arc::new(BarrierBackend::new());
+    let controller = AppController::new(Arc::clone(&backend) as Arc<dyn CoreBackend>);
+    controller.update_state(|state| {
+        state.shell.apply(crate::app_state::backend::ShellStatus {
+            paired: true,
+            hosts: vec![cached_host("host-a"), cached_host("host-b")],
+            ..crate::app_state::backend::ShellStatus::default()
+        });
+    });
+
+    controller
+        .dispatch(AppAction::NetworkRestored)
+        .await
+        .expect("network restored");
+    assert_eq!(
+        backend
+            .reset_reconnect_hosts
+            .lock()
+            .expect("reset reconnect hosts")
+            .as_slice(),
+        &["host-a".to_owned(), "host-b".to_owned()]
+    );
+    // Repeated dispatch is harmless: the same resets are simply idempotent.
+    controller
+        .dispatch(AppAction::NetworkRestored)
+        .await
+        .expect("repeated network restored");
+    assert_eq!(
+        backend
+            .reset_reconnect_hosts
+            .lock()
+            .expect("reset reconnect hosts")
+            .len(),
+        4
+    );
+    // An empty shell has nothing to reset and is a no-op.
+    controller.update_state(|state| state.reset_identity());
+    controller
+        .dispatch(AppAction::NetworkRestored)
+        .await
+        .expect("empty network restored");
+}
+
+#[tokio::test]
+async fn network_restored_does_not_report_a_network_error_as_a_sign_out() {
+    let mut backend = BarrierBackend::new();
+    backend.reset_reconnect_error = Some("the network path is still down");
+    let backend = Arc::new(backend);
+    let controller = AppController::new(Arc::clone(&backend) as Arc<dyn CoreBackend>);
+    controller.update_state(|state| {
+        state.shell.apply(cloud_local_shell("account-a"));
+    });
+
+    let error = controller
+        .dispatch(AppAction::NetworkRestored)
+        .await
+        .expect_err("a transport failure is reported to the caller");
+    assert_eq!(error.code, ErrorCode::Unavailable);
+    let snapshot = shell(&controller);
+    // A transport failure is not an authentication failure: the account and the
+    // access state are untouched.
+    assert!(
+        snapshot.cloud.account.is_some(),
+        "a transient transport error must not sign the shell out"
+    );
+    assert_ne!(snapshot.access, AccessState::Revoked);
+}
+
+/// A terminal access failure recorded by a background branch must win over an
+/// authoritative shell load that was already in flight when the failure landed.
+///
+/// This is the iOS cold-start ordering: the control branch's shell read starts
+/// first, the data branch's monitor start proves the grant revoked, and only then
+/// does the (older) shell read finish. Last-commit-wins used to clear `Revoked`
+/// here, making revocation detection nondeterministic.
+#[tokio::test]
+async fn bootstrap_revoked_data_branch_wins_over_a_control_load_started_before_it() {
+    let mut backend = BarrierBackend::new();
+    backend.service = crate::api::ClientService::WhaleReinCloud;
+    let local = cloud_local_shell("account-a");
+    let mut healthy = local.clone();
+    healthy.device_access = "ready".into();
+    backend.local_shell = Some(local);
+    backend.shell_first = Some(healthy);
+    backend.cloud_directory = Some(Vec::new());
+    backend.start_monitor_revoked = true;
+    let shell_entered = Arc::new(tokio::sync::Notify::new());
+    let shell_release = Arc::new(tokio::sync::Notify::new());
+    backend.shell_entered = Some(Arc::clone(&shell_entered));
+    backend.shell_release = Some(Arc::clone(&shell_release));
+    let monitor_entered = Arc::new(tokio::sync::Notify::new());
+    let monitor_release = Arc::new(tokio::sync::Notify::new());
+    backend.monitor_entered = Some(Arc::clone(&monitor_entered));
+    backend.monitor_release = Some(Arc::clone(&monitor_release));
+    let backend = Arc::new(backend);
+    let controller = AppController::new(Arc::clone(&backend) as Arc<dyn CoreBackend>);
+
+    controller
+        .dispatch(AppAction::Bootstrap)
+        .await
+        .expect("bootstrap");
+    // The control branch's authoritative load has started and is parked.
+    tokio::time::timeout(Duration::from_secs(5), shell_entered.notified())
+        .await
+        .expect("the control load starts");
+    // The data branch is about to prove the grant revoked.
+    tokio::time::timeout(Duration::from_secs(5), monitor_entered.notified())
+        .await
+        .expect("the data branch reaches the monitor start");
+    monitor_release.notify_one();
+    wait_until(&controller, |controller| {
+        shell(controller).access == AccessState::Revoked
+    })
+    .await;
+
+    // The older load now completes with a healthy-looking status. It started
+    // before the failure, so it is not recovery evidence.
+    shell_release.notify_one();
+    wait_until(&controller, |controller| {
+        !shell(controller).loading && shell(controller).device_access == "ready"
+    })
+    .await;
+    assert_eq!(
+        shell(&controller).access,
+        AccessState::Revoked,
+        "an older authoritative load must not clear a failure it predates"
+    );
+}
+
+/// A later authoritative load, started after the failure, is genuine recovery
+/// evidence and must clear a stale `Revoked` (no permanent revocation).
+#[tokio::test]
+async fn a_later_authoritative_load_recovers_a_recorded_revocation() {
+    let mut backend = BarrierBackend::new();
+    backend.service = crate::api::ClientService::WhaleReinCloud;
+    let mut healthy = cloud_local_shell("account-a");
+    healthy.device_access = "ready".into();
+    backend.shell_first = Some(healthy);
+    let backend = Arc::new(backend);
+    let controller = AppController::new(Arc::clone(&backend) as Arc<dyn CoreBackend>);
+
+    controller.update_state(|state| {
+        state.shell.record_access_failure(AccessState::Revoked);
+    });
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("the later load starts after the failure and may recover it");
+    assert_eq!(shell(&controller).access, AccessState::None);
+}
+
+/// A data-branch revocation that lands after the control branch already applied
+/// a healthy status still owns the generation's final access state.
+#[tokio::test]
+async fn bootstrap_revoked_data_branch_after_a_completed_healthy_control_pass_stays_revoked() {
+    let mut backend = BarrierBackend::new();
+    backend.service = crate::api::ClientService::WhaleReinCloud;
+    let local = cloud_local_shell("account-a");
+    let mut healthy = local.clone();
+    healthy.device_access = "ready".into();
+    backend.local_shell = Some(local);
+    backend.shell_first = Some(healthy);
+    backend.cloud_directory = Some(Vec::new());
+    backend.start_monitor_revoked = true;
+    let monitor_entered = Arc::new(tokio::sync::Notify::new());
+    let monitor_release = Arc::new(tokio::sync::Notify::new());
+    backend.monitor_entered = Some(Arc::clone(&monitor_entered));
+    backend.monitor_release = Some(Arc::clone(&monitor_release));
+    let backend = Arc::new(backend);
+    let controller = AppController::new(Arc::clone(&backend) as Arc<dyn CoreBackend>);
+
+    controller
+        .dispatch(AppAction::Bootstrap)
+        .await
+        .expect("bootstrap");
+    tokio::time::timeout(Duration::from_secs(5), monitor_entered.notified())
+        .await
+        .expect("the data branch reaches the monitor start");
+    // Let the healthy control pass complete first.
+    wait_until(&controller, |controller| {
+        shell(controller).device_access == "ready"
+    })
+    .await;
+    monitor_release.notify_one();
+    wait_until(&controller, |controller| {
+        shell(controller).access == AccessState::Revoked
+    })
+    .await;
+    assert_eq!(shell(&controller).access, AccessState::Revoked);
+}
+
+/// The same Bootstrap generation must never recover a failure recorded after it
+/// started, even when that failure lands *before* the control branch's load
+/// begins (the scheduling window a load-start-only fence would miss). A later,
+/// separate authoritative load still recovers normally.
+#[tokio::test]
+async fn bootstrap_control_pass_cannot_recover_a_failure_recorded_after_its_generation_started() {
+    let mut backend = BarrierBackend::new();
+    backend.service = crate::api::ClientService::WhaleReinCloud;
+    let local = cloud_local_shell("account-a");
+    let mut healthy = local.clone();
+    healthy.device_access = "ready".into();
+    backend.local_shell = Some(local);
+    backend.shell_first = Some(healthy.clone());
+    backend.shell_after = Some(healthy);
+    backend.cloud_directory = Some(Vec::new());
+    let local_entered = Arc::new(tokio::sync::Notify::new());
+    let local_release = Arc::new(tokio::sync::Notify::new());
+    backend.local_shell_entered = Some(Arc::clone(&local_entered));
+    backend.local_shell_release = Some(Arc::clone(&local_release));
+    let backend = Arc::new(backend);
+    let controller = AppController::new(Arc::clone(&backend) as Arc<dyn CoreBackend>);
+
+    // Bootstrap captures its recovery floor, then parks in the Phase-1 local read.
+    let bootstrap = tokio::spawn({
+        let controller = controller.clone();
+        async move { controller.dispatch(AppAction::Bootstrap).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), local_entered.notified())
+        .await
+        .expect("Bootstrap reaches its local read");
+
+    // A concurrent background branch proves the grant revoked inside this very
+    // Bootstrap generation, before its control load ever starts.
+    controller.update_state(|state| {
+        state.shell.record_access_failure(AccessState::Revoked);
+    });
+    local_release.notify_one();
+    bootstrap
+        .await
+        .expect("bootstrap task")
+        .expect("bootstrap dispatch");
+
+    wait_until(&controller, |controller| {
+        !shell(controller).loading && shell(controller).device_access == "ready"
+    })
+    .await;
+    assert_eq!(
+        shell(&controller).access,
+        AccessState::Revoked,
+        "this Bootstrap generation must not recover a failure recorded after it started"
+    );
+
+    // The next authoritative load (a later generation) is genuine recovery evidence.
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("a later authoritative load recovers");
+    assert_eq!(shell(&controller).access, AccessState::None);
 }

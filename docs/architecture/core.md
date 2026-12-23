@@ -402,6 +402,14 @@ installs the channel atomically, so a fresh connect performs no separate
 authority or session-proof POST; an established channel renews its short-lived
 permit through the Access authority relay instead of re-handshaking.
 
+The WebSocket client pings every 15 seconds and ends a connection that receives
+nothing for 30 seconds (a 45-second idle budget at the default ping cadence).
+Reconnect backoff is capped at 30 seconds. A Host whose transport becomes
+usable again wakes a sleeping backoff without resetting its counter, so a
+flapping Host keeps escalating; only a proven handshake or an explicit
+connectivity reset (a platform `NetworkRestored` signal or the cold-start and
+foreground reset for that Host) resets it.
+
 A query deadline covers connection readiness, publication and receipt. Dropping
 the operation releases its correlation entry. A WebSocket credential refusal is
 checked against Access before it is treated as a grant decision. Device-scoped

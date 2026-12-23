@@ -43,6 +43,16 @@ struct ShellIdentity {
     remote_signout_pending: bool,
     device_access: String,
     last_revocation_state: Option<String>,
+    /// Number of authoritative shell loads applied for this identity. Distinguishes
+    /// "a newer authoritative projection landed" from an unrelated revision bump
+    /// (for example a recorded access failure) in the cache-first commit fence.
+    authoritative_loads: u64,
+    /// Monotone count of terminal access failures recorded for this identity.
+    ///
+    /// An authoritative load may only recover a failure when no failure landed
+    /// after the instant its caller observed; see
+    /// [`ShellStore::record_access_failure`].
+    access_failure_seq: u64,
     retained_operations: Vec<AppRetainedOperation>,
     pending_operations: Vec<AppRetainedOperation>,
     cached_message: Option<AppCachedMessageEvidence>,
@@ -108,6 +118,34 @@ impl ShellStore {
     /// recovery, bumping only when there was something to clear.
     pub(crate) fn clear_access(&mut self) {
         self.set_access(AccessState::None);
+    }
+
+    /// Record a terminal access failure.
+    ///
+    /// The failure advances a monotone sequence. An authoritative shell load may
+    /// only *recover* (clear) a retained failure when no failure landed after the
+    /// instant its caller observed: otherwise last-commit-wins would let a shell
+    /// read that predates the evidence erase a revocation proven by a concurrent
+    /// background branch. A load that starts later observes the new sequence and
+    /// recovers normally.
+    pub(crate) fn record_access_failure(&mut self, access: AccessState) {
+        self.set_access(access);
+        self.identity.access_failure_seq = self.identity.access_failure_seq.wrapping_add(1);
+        self.bump();
+    }
+
+    /// Sequence of recorded terminal access failures for this identity.
+    pub(crate) fn access_failure_seq(&self) -> u64 {
+        self.identity.access_failure_seq
+    }
+
+    /// Whether an authoritative load may recover a retained access failure.
+    ///
+    /// `recovery_floor` is the failure sequence observed by the caller before the
+    /// load (or, for a Bootstrap control pass, before that cold start began).
+    /// Recovery is allowed only when no failure has been recorded since.
+    pub(crate) fn access_recovery_allowed(&self, recovery_floor: u64) -> bool {
+        self.identity.access_failure_seq == recovery_floor
     }
 
     pub(crate) fn snapshot(&self) -> ShellSnapshot {
@@ -222,7 +260,13 @@ impl ShellStore {
             return false;
         }
         self.apply(status);
+        self.identity.authoritative_loads = self.identity.authoritative_loads.wrapping_add(1);
         true
+    }
+
+    /// Number of authoritative shell loads applied for this identity.
+    pub(crate) fn authoritative_load_count(&self) -> u64 {
+        self.identity.authoritative_loads
     }
 
     pub(crate) fn load_accepts(&self, token: OpToken) -> bool {
@@ -359,6 +403,30 @@ impl ShellStore {
         self.apply(status);
         self.identity.cloud.replace(cloud);
         self.bump();
+    }
+
+    /// Publish the cache-derived shell projection.
+    ///
+    /// A cold start reads local config, the account store and the Host cache
+    /// before any network read. That projection owns Hosts, auth, provenance,
+    /// the default/active/last-session pointers and connection snapshots, but it
+    /// is never authoritative: it must not touch `access`, `loading`, `error` or
+    /// `device_access`. Routing it through `apply_load` would run
+    /// `AppState::apply_shell_load`'s `recovers_access` rule and silently clear a
+    /// retained `Revoked` state before the control plane has answered.
+    pub(crate) fn apply_cache_first(&mut self, status: ShellStatus) {
+        let access = self.identity.access.clone();
+        let loading = self.identity.loading;
+        let error = self.identity.error.clone();
+        let device_access = std::mem::take(&mut self.identity.device_access);
+        // The Host rows, auth derivation, provenance merge and Cloud account
+        // fields all come from the same shell status; reuse that one merge
+        // path, then restore the fields only an authoritative load may change.
+        self.apply(status);
+        self.identity.access = access;
+        self.identity.loading = loading;
+        self.identity.error = error;
+        self.identity.device_access = device_access;
     }
 
     pub(crate) fn fail(&mut self, error: AppError) {

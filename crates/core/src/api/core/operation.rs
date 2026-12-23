@@ -736,17 +736,91 @@ impl ClientStatus {
     }
 }
 
+/// Internal switches for one status read.
+///
+/// [`Default`] is the authoritative read [`Core::status`] has always
+/// performed: verify the retained Cloud App session against
+/// `GET /api/v1/client/me` and probe the regional Host directory.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StatusOptions {
+    /// Check the retained Cloud App session against `GET /api/v1/client/me`.
+    pub verify_remote_account: bool,
+    /// Probe the regional Host directory (`GET /v1/hosts`).
+    pub probe_hosts: bool,
+}
+
+impl Default for StatusOptions {
+    fn default() -> Self {
+        Self {
+            verify_remote_account: true,
+            probe_hosts: true,
+        }
+    }
+}
+
+/// One status read plus the Host directory observed by the device-access probe.
+///
+/// The probed directory used to be dropped after the `default_host` membership
+/// check, which forced the shell path to issue a second identical `/v1/hosts`
+/// read. Returning it lets the projection layer settle and cache exactly one
+/// read. `None` means the probe did not run (signed-out, unpaired, revoked, or
+/// disabled through [`StatusOptions::probe_hosts`]) or did not succeed.
+pub(crate) struct StatusReport {
+    pub status: ClientStatus,
+    pub probed_hosts: Option<Vec<HostInfo>>,
+}
+
 impl Core {
+    /// Authoritative client status.
+    ///
+    /// Byte-identical to the historical read: remote Cloud account
+    /// verification plus one regional Host probe.
     pub async fn status(&self) -> CoreResult<ClientStatus> {
+        Ok(self.status_report(StatusOptions::default()).await?.status)
+    }
+
+    /// The status read used by the app-state projection layer.
+    ///
+    /// [`StatusOptions`] and [`StatusReport`] live in this crate-private module,
+    /// which `app_state` cannot name, so the live backend passes the two
+    /// decisions explicitly and reads the report's own fields.
+    pub(crate) async fn status_report_for_shell(
+        &self,
+        verify_remote_account: bool,
+        probe_hosts: bool,
+    ) -> CoreResult<StatusReport> {
+        self.status_report(StatusOptions {
+            verify_remote_account,
+            probe_hosts,
+        })
+        .await
+    }
+
+    pub(crate) async fn status_report(&self, options: StatusOptions) -> CoreResult<StatusReport> {
         let client = self.client_config();
         let account_state = match client.service {
             ClientService::Standalone => AccountState::NotApplicable,
             ClientService::WhaleReinCloud if self.account_status()?.is_some() => {
-                let remote = tokio::time::timeout(Duration::from_secs(5), async {
-                    self.account_client(false).await?.status().await
-                })
-                .await;
-                if matches!(remote, Ok(Err(CoreError::AuthenticationRequired))) {
+                let signed_out = if options.verify_remote_account {
+                    let remote = tokio::time::timeout(Duration::from_secs(5), async {
+                        self.account_client(false).await?.status().await
+                    })
+                    .await;
+                    matches!(remote, Ok(Err(CoreError::AuthenticationRequired)))
+                } else {
+                    // Verified trap: this `/client/me` call is the only Cloud
+                    // App-session revocation detector in `status()`. A caller
+                    // that skips it must not read the locally retained session
+                    // as proof of admission. The authoritative revocation
+                    // signal for that cache-first path is the `/client/hosts`
+                    // directory read, which maps 401 to
+                    // `AuthenticationRequired` after discarding the session
+                    // (`account/native.rs:1612-1637`) and which the
+                    // controller's Bootstrap performs. This path deliberately
+                    // adds no replacement detector of its own.
+                    false
+                };
+                if signed_out {
                     self.runtime.disconnect_cloud_session();
                     AccountState::SignedOut
                 } else {
@@ -755,7 +829,12 @@ impl Core {
             }
             ClientService::WhaleReinCloud => AccountState::SignedOut,
         };
-        if matches!(account_state, AccountState::SignedOut) {
+        // A durable remote sign-out is retried only by a network-capable read.
+        // A local read (cache-first Bootstrap Phase 1) must not perform network
+        // I/O before its first publish: it keeps the pending state locally and
+        // reports it through `remote_signout_pending` below, while the
+        // authoritative/control pass owns the retry.
+        if options.verify_remote_account && matches!(account_state, AccountState::SignedOut) {
             if let Ok(client) = self.account_client(false).await {
                 client.retry_remote_signout().await?;
             }
@@ -768,54 +847,72 @@ impl Core {
         } else {
             self.default_host()?
         };
+        let mut probed_hosts = None;
         let device_access = match (signed_out, self.local_revocation_state()?) {
             (true, _) => DeviceAccess::SignInRequired,
             (_, Some("revoked")) => DeviceAccess::Revoked,
             (_, Some("revocation_pending")) => DeviceAccess::RevocationPending,
             _ if !self.is_paired() => DeviceAccess::Unpaired,
-            _ => match tokio::time::timeout(Duration::from_secs(5), self.probe_regional_hosts())
-                .await
-            {
-                Ok(Ok(hosts))
-                    if default_host
-                        .as_ref()
-                        .is_none_or(|target| hosts.iter().any(|host| host.host_id == *target)) =>
+            _ if !options.probe_hosts => {
+                // A probe this caller disabled is reported exactly like an
+                // unavailable one: a caller that disables it already holds
+                // another authorized Host source (the cached directory).
+                DeviceAccess::Unavailable
+            }
+            _ => {
+                match tokio::time::timeout(Duration::from_secs(5), self.probe_regional_hosts())
+                    .await
                 {
-                    DeviceAccess::Ready
-                }
-                Ok(Err(error))
-                    if matches!(account_state, AccountState::NotApplicable)
-                        && (matches!(
-                            error,
-                            CoreError::Revoked | CoreError::RevokedRetentionUnverified
-                        ) || error.device_authorization_lost()) =>
-                {
-                    // A retained local profile means the service rejected
-                    // admission but no Host-confirmed revocation (or explicit
-                    // revoke/forget) has retired this enrollment yet.
-                    if self.is_paired() {
-                        DeviceAccess::RevocationPending
-                    } else {
-                        DeviceAccess::Revoked
+                    Ok(Ok(hosts)) => {
+                        let default_host_present = default_host
+                            .as_ref()
+                            .is_none_or(|target| hosts.iter().any(|host| host.host_id == *target));
+                        // Keep the probe result: the caller may settle and cache
+                        // this exact directory instead of reading Access twice.
+                        probed_hosts = Some(hosts);
+                        if default_host_present {
+                            DeviceAccess::Ready
+                        } else {
+                            DeviceAccess::Unavailable
+                        }
                     }
+                    Ok(Err(error))
+                        if matches!(account_state, AccountState::NotApplicable)
+                            && (matches!(
+                                error,
+                                CoreError::Revoked | CoreError::RevokedRetentionUnverified
+                            ) || error.device_authorization_lost()) =>
+                    {
+                        // A retained local profile means the service rejected
+                        // admission but no Host-confirmed revocation (or explicit
+                        // revoke/forget) has retired this enrollment yet.
+                        if self.is_paired() {
+                            DeviceAccess::RevocationPending
+                        } else {
+                            DeviceAccess::Revoked
+                        }
+                    }
+                    _ => DeviceAccess::Unavailable,
                 }
-                _ => DeviceAccess::Unavailable,
-            },
+            }
         };
-        Ok(ClientStatus {
-            config: self.config_path().to_owned(),
-            data_dir: self.configured_data_dir().to_owned(),
-            service: client.service,
-            testing_environment: match client.cloud_environment {
-                Some(Environment::Local) => Some("local"),
-                Some(Environment::Staging) => Some("staging"),
-                _ => None,
+        Ok(StatusReport {
+            status: ClientStatus {
+                config: self.config_path().to_owned(),
+                data_dir: self.configured_data_dir().to_owned(),
+                service: client.service,
+                testing_environment: match client.cloud_environment {
+                    Some(Environment::Local) => Some("local"),
+                    Some(Environment::Staging) => Some("staging"),
+                    _ => None,
+                },
+                instance_id: self.instance_id()?,
+                account_state,
+                remote_signout_pending,
+                default_host,
+                device_access,
             },
-            instance_id: self.instance_id()?,
-            account_state,
-            remote_signout_pending,
-            default_host,
-            device_access,
+            probed_hosts,
         })
     }
 
@@ -901,7 +998,10 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::{test_support::FakeAccess, MemorySecretStore};
+    use crate::account::native::AccountScopeExt;
+    use crate::api::test_support::{FakeAccess, MockRequest, MockResponse, MockServer};
+    use crate::api::{MemorySecretStore, SignedInAccount};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     async fn paired_instance() -> (
         tempfile::TempDir,
@@ -933,6 +1033,213 @@ mod tests {
         config.host_fingerprint = Some(pin.to_owned());
         core.config_store().save(&config).unwrap();
         *core.config.write().unwrap() = Some(config);
+    }
+
+    fn unix_now() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    /// Which Cloud account state a [`cloud_shell_fixture`] starts from.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum AccountSeed {
+        /// A retained verified session whose `/client/me` check succeeds.
+        SignedIn,
+        /// No retained session and no durable sign-out.
+        SignedOut,
+        /// No retained session, plus one queued remote sign-out to retry.
+        PendingSignOut,
+    }
+
+    /// Outbound account-API requests observed by the fixture's TLS mock.
+    #[derive(Default)]
+    struct AccountCalls {
+        /// `GET /api/v1/client/me` requests.
+        me: AtomicUsize,
+        /// `POST /api/v1/client/sessions/{id}/revoke` retries.
+        sign_out_retries: AtomicUsize,
+    }
+
+    /// A paired Cloud profile whose account API is the only network surface
+    /// under test: `/client/me` and the pending sign-out retry are TLS mocks
+    /// that count calls, and the regional Access directory is the in-process
+    /// fake (paired through a retained regional permit, so no Cloud permission
+    /// call is needed).
+    async fn cloud_shell_fixture(
+        seed: AccountSeed,
+    ) -> (
+        tempfile::TempDir,
+        Core,
+        Arc<AccountCalls>,
+        FakeAccess,
+        MockServer,
+    ) {
+        use serde_json::json;
+
+        let access = FakeAccess::start().await;
+        let calls = Arc::new(AccountCalls::default());
+        let me_counter = Arc::clone(&calls);
+        let sign_out_counter = Arc::clone(&calls);
+        let (account, ca_pem) = MockServer::start_tls(Arc::new(move |request: MockRequest| {
+            if request.path == "/api/v1/client/me" {
+                me_counter.me.fetch_add(1, Ordering::SeqCst);
+                let origin = format!("https://{}", request.headers["host"]);
+                return MockResponse::json(
+                    200,
+                    &json!({
+                        "state": "active",
+                        "sessionId": "fixture-session-1",
+                        "expiresAt": unix_now() + 3600,
+                        "account": {
+                            "id": "account",
+                            "email": "",
+                            "issuer": format!("{origin}/oidc"),
+                            "subject": "fixture-subject",
+                        },
+                        "workspace": {"id": "fixture-workspace"},
+                    }),
+                );
+            }
+            if request.method == "POST"
+                && request.path.starts_with("/api/v1/client/sessions/")
+                && request.path.ends_with("/revoke")
+            {
+                sign_out_counter
+                    .sign_out_retries
+                    .fetch_add(1, Ordering::SeqCst);
+                return MockResponse::json(200, &json!({"state": "revoked"}));
+            }
+            MockResponse::empty(404)
+        }))
+        .await;
+
+        let directory = tempfile::tempdir().unwrap();
+        let container = directory.path().join("container");
+        std::fs::create_dir(&container).unwrap();
+        let path = container.join("cloud.toml");
+        Core::write_config(
+            &path,
+            &ClientConfig::new(ClientService::WhaleReinCloud, "instance"),
+        )
+        .unwrap();
+        let backend = Arc::new(MemorySecretStore::new());
+        let mut instance = Instance::open(&path).unwrap();
+        let issuer = account.url().join("oidc").unwrap().to_string();
+        {
+            let definition = &mut instance.cloud.as_mut().unwrap().definition;
+            definition.api_origin = Some(account.url().to_string());
+            definition.issuer = Some(issuer.clone());
+        }
+        instance.ca_pem = Some(ca_pem);
+        let instance = Arc::new(instance);
+        let secrets = Arc::new(InstanceSecrets {
+            backend,
+            instance: Arc::clone(&instance),
+        });
+        let core = Core::from_parts(
+            CoreOptions {
+                data_dir: instance.runtime_dir(),
+                secrets: secrets.clone(),
+            },
+            None,
+            Some(Arc::clone(&instance)),
+            Arc::default(),
+            None,
+        );
+        core.ensure_instance_state().unwrap();
+        let device_id = core.device_identity().unwrap().device_id.clone();
+        let signed_in = SignedInAccount {
+            account: crate::api::AccountIdentity {
+                id: "account".into(),
+                email: String::new(),
+                issuer: issuer.clone(),
+                subject: "fixture-subject".into(),
+            },
+            workspace: crate::api::AccountWorkspace {
+                id: "fixture-workspace".into(),
+            },
+        };
+        match seed {
+            AccountSeed::SignedIn => {
+                instance.bind_account(&signed_in.scope()).unwrap();
+
+                let access_origin = access.url().as_str().trim_end_matches('/').to_owned();
+                let now = unix_now();
+                let mut permissions = serde_json::Map::new();
+                permissions.insert(
+                    access_origin.clone(),
+                    json!({
+                        "region": "fixture-region",
+                        "revision": 1,
+                        "accessOrigin": access_origin,
+                        "expiresAt": now + 3600,
+                        "permit": "fixture-permit",
+                        "renewAfter": now + 3600,
+                    }),
+                );
+                let state = json!({
+                    "active": {
+                        "id": "fixture-session-1",
+                        "credential": "fixture-credential",
+                        "revocation": "fixture-revocation",
+                        "expires": now + 3600,
+                        "verified": {
+                            "account": {
+                                "id": "account",
+                                "email": "",
+                                "issuer": issuer,
+                                "subject": "fixture-subject",
+                            },
+                            "workspace": {"id": "fixture-workspace"},
+                        },
+                        "regional": {
+                            "id": "fixture-session-1",
+                            "device_id": device_id,
+                            "permissions": permissions,
+                        },
+                        "proof_key": "fixture-proof-key",
+                    },
+                    "attempt": null,
+                    "logouts": [],
+                });
+                secrets
+                    .save("cloud-app-session", &serde_json::to_vec(&state).unwrap())
+                    .unwrap();
+            }
+            AccountSeed::SignedOut => {
+                // No account-state secret at all: the profile is signed out
+                // and has nothing to retry remotely.
+            }
+            AccountSeed::PendingSignOut => {
+                // A locally ended session whose remote revoke has not been
+                // confirmed yet: the durable retry queue is non-empty.
+                let state = json!({
+                    "active": null,
+                    "attempt": null,
+                    "logouts": [{
+                        "id": "fixture-session-pending",
+                        "revocation": "fixture-revocation",
+                    }],
+                });
+                secrets
+                    .save("cloud-app-session", &serde_json::to_vec(&state).unwrap())
+                    .unwrap();
+            }
+        }
+
+        let config = PersistedConfig::new(
+            access.url().to_string(),
+            Some(access.ws_url()),
+            "host-1".into(),
+            device_id,
+        );
+        ConfigStore::for_instance(&instance.runtime_dir())
+            .save(&config)
+            .unwrap();
+        *core.config.write().unwrap() = Some(config);
+        (directory, core, calls, access, account)
     }
 
     #[test]
@@ -1666,6 +1973,302 @@ mod tests {
         assert_eq!(
             recovered.receipt.expect("receipt").status,
             crate::api::OnlineStatus::Succeeded
+        );
+    }
+
+    // The authoritative status read probes `/v1/hosts` once and hands the
+    // directory back instead of dropping it after the default-Host check.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_default_status_read_probes_once_and_returns_the_directory() {
+        let (_directory, core, calls, access, _account) =
+            cloud_shell_fixture(AccountSeed::SignedIn).await;
+        let report = core.status_report(StatusOptions::default()).await.unwrap();
+        assert!(matches!(
+            report.status.account_state,
+            AccountState::SignedIn
+        ));
+        assert!(matches!(
+            report.status.device_access,
+            DeviceAccess::Ready | DeviceAccess::Unavailable
+        ));
+        assert_eq!(
+            calls.me.load(Ordering::SeqCst),
+            1,
+            "the default read still verifies the retained Cloud session"
+        );
+        assert_eq!(
+            access.host.lock().unwrap().hosts_queries,
+            1,
+            "one directory probe serves the whole status read"
+        );
+        let probed = report.probed_hosts.expect("probe result is returned");
+        assert!(
+            probed.iter().any(|host| host.host_id == "host-1"),
+            "the probed directory names the paired Host: {probed:?}"
+        );
+    }
+
+    // A skipped probe is reported exactly like an unavailable one and performs
+    // no `/v1/hosts` read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_disabled_probe_reports_unavailable_without_a_directory_read() {
+        let (_directory, core, calls, access, _account) =
+            cloud_shell_fixture(AccountSeed::SignedIn).await;
+        let report = core
+            .status_report(StatusOptions {
+                verify_remote_account: false,
+                probe_hosts: false,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            report.status.device_access,
+            DeviceAccess::Unavailable
+        ));
+        assert!(report.probed_hosts.is_none());
+        assert_eq!(calls.me.load(Ordering::SeqCst), 0);
+        assert_eq!(access.host.lock().unwrap().hosts_queries, 0);
+    }
+
+    // The cache-first cold-start read removes the `/client/me` round trip while
+    // an explicit remote verification keeps exactly one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cache_first_status_read_skips_client_me_that_explicit_verification_keeps() {
+        let (_directory, core, calls, access, _account) =
+            cloud_shell_fixture(AccountSeed::SignedIn).await;
+        let cache_first = core
+            .status_report(StatusOptions {
+                verify_remote_account: false,
+                probe_hosts: true,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            cache_first.status.account_state,
+            AccountState::SignedIn
+        ));
+        assert_eq!(
+            calls.me.load(Ordering::SeqCst),
+            0,
+            "the cache-first read must not contact /api/v1/client/me"
+        );
+        assert_eq!(
+            access.host.lock().unwrap().hosts_queries,
+            1,
+            "the cache-first read still probes the directory once"
+        );
+        assert!(cache_first.probed_hosts.is_some());
+
+        let verified = core
+            .status_report(StatusOptions {
+                verify_remote_account: true,
+                probe_hosts: false,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            verified.status.account_state,
+            AccountState::SignedIn
+        ));
+        assert_eq!(
+            calls.me.load(Ordering::SeqCst),
+            1,
+            "an explicit remote verification performs exactly one /client/me call"
+        );
+        assert!(verified.probed_hosts.is_none());
+    }
+
+    // `RefreshCloudAccount` is the Cloud session-revocation detector that the
+    // cache-first shell load no longer duplicates, so it must keep calling
+    // `/api/v1/client/me` on every run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn refresh_cloud_account_still_verifies_the_session_against_client_me() {
+        let (_directory, core, calls, _access, _account) =
+            cloud_shell_fixture(AccountSeed::SignedIn).await;
+        let account = core.refresh_account_status().await.unwrap();
+        assert_eq!(account.account.id, "account");
+        assert_eq!(calls.me.load(Ordering::SeqCst), 1);
+        core.refresh_account_status().await.unwrap();
+        assert_eq!(
+            calls.me.load(Ordering::SeqCst),
+            2,
+            "the account refresh never serves a cached verification"
+        );
+    }
+
+    // The probed directory is settled and cached once, so the projection can
+    // read it back with no second `/v1/hosts` request.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_probed_directory_is_persisted_for_the_cache_first_projection() {
+        let (_directory, core, _calls, access, _account) =
+            cloud_shell_fixture(AccountSeed::SignedIn).await;
+        let report = core
+            .status_report(StatusOptions {
+                verify_remote_account: false,
+                probe_hosts: true,
+            })
+            .await
+            .unwrap();
+        let probed = report.probed_hosts.expect("probe result");
+        core.persist_hosts(probed).await.unwrap();
+        assert_eq!(access.host.lock().unwrap().hosts_queries, 1);
+        let cached = core.cached_hosts().await.unwrap();
+        assert!(
+            cached.iter().any(|host| host.host_id == "host-1"),
+            "the persisted directory is readable without another Access call: {cached:?}"
+        );
+        assert_eq!(
+            access.host.lock().unwrap().hosts_queries,
+            1,
+            "cached_hosts performs no network read"
+        );
+    }
+
+    // End to end through the projection layer's live backend: a paired Cloud
+    // profile performs exactly one `/v1/hosts` read per default shell load
+    // (previously two), and the persisted directory then serves the local read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_live_cloud_shell_load_reads_the_host_directory_once() {
+        let (_directory, core, calls, access, _account) =
+            cloud_shell_fixture(AccountSeed::SignedIn).await;
+        let backend = crate::app_state::live_backend(Arc::new(core));
+        let shell = backend
+            .load_shell_with(Default::default())
+            .await
+            .expect("authoritative Cloud shell load");
+        assert_eq!(shell.hosts.len(), 1);
+        assert_eq!(shell.hosts[0].host_id, "host-1");
+        assert!(shell.signed_in);
+        assert_eq!(shell.service, "whalerein_cloud");
+        assert_eq!(shell.device_access, "ready");
+        assert_eq!(
+            access.host.lock().unwrap().hosts_queries,
+            1,
+            "the probe directory is persisted instead of read a second time"
+        );
+        assert_eq!(
+            calls.me.load(Ordering::SeqCst),
+            1,
+            "the authoritative Cloud shell load still verifies /client/me once"
+        );
+
+        // The one persisted directory now serves the projection with no
+        // additional Access call.
+        let cached = backend
+            .cached_hosts()
+            .await
+            .expect("cached hosts")
+            .expect("a paired Cloud profile owns a host cache");
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].host_id, "host-1");
+        assert_eq!(access.host.lock().unwrap().hosts_queries, 1);
+    }
+
+    // The public status API keeps the authoritative shape and performs the one
+    // probe, never the old probe-plus-directory double read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn public_status_keeps_the_authoritative_single_probe() {
+        let (_directory, _path, core, access, _secrets) = paired_instance().await;
+        let status = core.status().await.unwrap();
+        assert!(matches!(status.device_access, DeviceAccess::Ready));
+        assert_eq!(
+            access.host.lock().unwrap().hosts_queries,
+            1,
+            "status() probes the directory exactly once"
+        );
+    }
+
+    // A signed-out Cloud profile performs no network read at all: no
+    // `/client/me` (the session is absent) and no `/v1/hosts` probe.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_signed_out_cloud_shell_load_reads_nothing_over_the_network() {
+        let (_directory, core, calls, access, _account) =
+            cloud_shell_fixture(AccountSeed::SignedOut).await;
+        let backend = crate::app_state::live_backend(Arc::new(core));
+        let shell = backend
+            .load_shell_with(Default::default())
+            .await
+            .expect("signed-out shell load");
+        assert!(!shell.signed_in);
+        assert!(shell.hosts.is_empty());
+        assert_eq!(shell.account_state, "signed_out");
+        assert_eq!(shell.device_access, "sign_in_required");
+        assert_eq!(calls.me.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            access.host.lock().unwrap().hosts_queries,
+            0,
+            "a signed-out profile never probes the Host directory"
+        );
+    }
+
+    // A locally ended session with an unconfirmed remote sign-out is the one
+    // signed-out state that used to make the local (cache-first) status read
+    // perform network I/O. The local read must stay purely local and still
+    // project the pending state; only an authoritative read owns the retry.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_local_status_read_never_retries_a_pending_remote_sign_out() {
+        let (_directory, core, calls, access, _account) =
+            cloud_shell_fixture(AccountSeed::PendingSignOut).await;
+
+        // Purely local read (Bootstrap Phase 1): no request of any kind.
+        let local = core
+            .status_report(StatusOptions {
+                verify_remote_account: false,
+                probe_hosts: false,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            local.status.account_state,
+            AccountState::SignedOut
+        ));
+        assert!(
+            local.status.remote_signout_pending,
+            "the local read still reports the durable pending sign-out"
+        );
+        assert_eq!(
+            calls.sign_out_retries.load(Ordering::SeqCst),
+            0,
+            "a local read must not POST the pending sign-out"
+        );
+        assert_eq!(calls.me.load(Ordering::SeqCst), 0);
+        assert_eq!(access.host.lock().unwrap().hosts_queries, 0);
+
+        // The cache-first cold-start read skips `/client/me` but still probes
+        // the directory; it must remain local for the account too.
+        let cache_first = core
+            .status_report(StatusOptions {
+                verify_remote_account: false,
+                probe_hosts: true,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            cache_first.status.account_state,
+            AccountState::SignedOut
+        ));
+        assert_eq!(
+            calls.sign_out_retries.load(Ordering::SeqCst),
+            0,
+            "cache-first is still a local account read"
+        );
+
+        // The authoritative read owns the retry: exactly one POST, and the
+        // confirmed revoke retires the pending state.
+        let authoritative = core.status_report(StatusOptions::default()).await.unwrap();
+        assert!(matches!(
+            authoritative.status.account_state,
+            AccountState::SignedOut
+        ));
+        assert_eq!(
+            calls.sign_out_retries.load(Ordering::SeqCst),
+            1,
+            "an authoritative read retries the durable sign-out exactly once"
+        );
+        assert_eq!(calls.me.load(Ordering::SeqCst), 0);
+        assert!(
+            !authoritative.status.remote_signout_pending,
+            "a confirmed remote revoke retires the pending state"
         );
     }
 }

@@ -1,20 +1,68 @@
 //! Shell, host connectivity, pairing and cloud-account intents.
 
 use super::*;
+use crate::app_state::backend::ShellLoadOptions;
 use crate::app_state::scope::AccountScope;
 
 /// A refresh loads the shell at most twice: once, plus one retry when the Cloud
 /// account fence moved while the first load was pending.
 const SHELL_LOAD_ATTEMPTS: usize = 2;
 
+/// Options for Bootstrap's authoritative control-plane shell read.
+///
+/// `/client/me` is deliberately skipped: on the Bootstrap path the Cloud
+/// directory read is the authoritative Cloud session-revocation signal, and the
+/// interactive sign-in verification still flows through `RefreshCloudAccount`.
+/// The Host directory is still probed so the published Host list is
+/// authoritative. `RefreshShell` keeps today's full read.
+const BOOTSTRAP_SHELL_OPTIONS: ShellLoadOptions = ShellLoadOptions::cache_first();
+
+/// Options for the cache-first shell read that runs before the first publish.
+///
+/// Both reads are local: no `/client/me` and no `/v1/hosts`. The live backend
+/// serves the Host cache here, so Phase 1 of Bootstrap never awaits a network
+/// read before it publishes.
+const CACHE_FIRST_SHELL_OPTIONS: ShellLoadOptions = ShellLoadOptions::local_only();
+
 impl AppController {
     pub(super) async fn refresh_shell(&self) -> AppResult<()> {
+        self.refresh_shell_with(ShellLoadOptions::default()).await
+    }
+
+    /// Load the shell with explicit read options and own the shell `OpFence`.
+    ///
+    /// `RefreshShell` passes the default (authoritative) options; Bootstrap's
+    /// control branch passes a read that skips `/client/me` while still probing
+    /// the Host directory.
+    async fn refresh_shell_with(&self, options: ShellLoadOptions) -> AppResult<()> {
+        self.refresh_shell_with_floor(options, None).await
+    }
+
+    /// One shell load bound to an explicit recovery floor.
+    ///
+    /// `recovery_floor` is the access-failure sequence observed by the caller.
+    /// `None` captures it in the same transition that starts the load (an ordinary
+    /// foreground refresh). Bootstrap's control branch passes the sequence observed
+    /// before the cold start began, so a grant failure proven by its own data branch
+    /// can never be cleared by the same generation - even when that failure commit
+    /// lands before this load starts.
+    async fn refresh_shell_with_floor(
+        &self,
+        options: ShellLoadOptions,
+        recovery_floor: Option<u64>,
+    ) -> AppResult<()> {
         for attempt in 1..=SHELL_LOAD_ATTEMPTS {
-            let (token, load) = self
-                .shared
-                .mutate_mut(|state| (state.scope(AccountScope::Same), state.shell.begin_load()));
+            let (token, load, started_floor) = self.shared.mutate_mut(|state| {
+                let floor = state.shell.access_failure_seq();
+                (
+                    state.scope(AccountScope::Same),
+                    state.shell.begin_load(),
+                    floor,
+                )
+            });
+            let recovery_floor = recovery_floor.unwrap_or(started_floor);
             let expected = token.account_key().cloned();
-            match self.shared.backend.load_shell().await {
+            match self.shared.backend.load_shell_with(options).await {
                 Ok(status) => {
                     let status_account = status
                         .cloud
@@ -36,7 +84,7 @@ impl AppController {
                         {
                             return;
                         }
-                        state.apply_shell_load(load, status);
+                        state.apply_shell_load(load, recovery_floor, status);
                         applied = true;
                     });
                     if applied {
@@ -187,6 +235,290 @@ impl AppController {
         });
         *self.shared.host_monitor.lock().expect("host monitor") = Some(task);
         Ok(())
+    }
+
+    /// One cold-start entry point.
+    ///
+    /// Phase 1 reads only local state (config, account store, Host cache, the
+    /// last/default Host's cached sessions) and publishes it in one transition,
+    /// so the first snapshot the UI ever sees already carries Hosts and rows and
+    /// no network read has been awaited. Phase 2 refreshes the authoritative
+    /// shell and the Cloud directory on a control branch and starts the Host
+    /// monitor plus the first session page on a data branch; the data branch
+    /// never awaits the control plane. Both branches are fenced by one bootstrap
+    /// generation, so a second `Bootstrap` supersedes the first cleanly.
+    pub(super) async fn bootstrap(&self) -> AppResult<()> {
+        let generation = self.shared.begin_bootstrap();
+        // Fence captured BEFORE the local reads: a forget/revoke or a Cloud
+        // account transition while those reads are in flight must discard this
+        // cache projection instead of letting it resurrect a forgotten profile.
+        let (fence, authoritative_loads, recovery_floor) = {
+            let state = self.shared.state.lock().expect("app state");
+            (
+                state.scope(AccountScope::Same),
+                state.shell.authoritative_load_count(),
+                state.shell.access_failure_seq(),
+            )
+        };
+        let local = match self
+            .shared
+            .backend
+            .load_shell_with(CACHE_FIRST_SHELL_OPTIONS)
+            .await
+        {
+            Ok(status) => status,
+            Err(error) => {
+                // A local shell read failed (unreadable config or cache). There
+                // is nothing to publish cache-first, so surface it as a failed
+                // shell read and stop before spawning branches.
+                let error = AppError::from(error);
+                if self.shared.bootstrap_is_current(generation) {
+                    self.shared.update(|state| state.shell.fail(error.clone()));
+                }
+                return Err(error);
+            }
+        };
+        let target = bootstrap_target(&local);
+        let has_cloud_account = local.cloud.account.is_some();
+        let cached_sessions = match target.as_deref() {
+            Some(host_id) => self
+                .shared
+                .backend
+                .cached_sessions(host_id)
+                .await
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
+        // One publish carries the cache-derived shell projection AND the cached
+        // session page, so the UI never renders an empty list in between. The
+        // commit goes through the fence and the bootstrap generation, so none of
+        // the three things that can move under the local reads can be overwritten
+        // by this older projection: an identity reset, a Cloud account
+        // transition, or a newer Bootstrap / authoritative shell load.
+        let Some(Some((scope, page_token))) = self.shared.commit(&fence, |state| {
+            if !self.shared.bootstrap_is_current(generation) {
+                return None;
+            }
+            // Another authoritative shell already landed while the local reads
+            // were running (a foreground `RefreshShell` that started and finished);
+            // its projection is newer than this cache read, so keep it. An
+            // unrelated revision bump (for example a recorded access failure) must
+            // not discard the cache projection.
+            if state.shell.authoritative_load_count() != authoritative_loads
+                && !state.shell.snapshot().loading
+            {
+                return None;
+            }
+            state.apply_cache_first(local);
+            let page_token = target.as_deref().map(|host_id| {
+                let page_token = state.session_list.begin_load(host_id);
+                state.session_list.apply_cached(
+                    page_token,
+                    host_id,
+                    &cached_sessions,
+                    &std::collections::HashMap::new(),
+                    &[],
+                );
+                page_token
+            });
+            // Captured AFTER the cache projection: the background branches belong
+            // to the identity and account the cache just published, not to the
+            // (possibly signed-out) pre-discovery state.
+            Some((state.scope(AccountScope::Same), page_token))
+        }) else {
+            // Superseded while the local reads ran: publish nothing and start no
+            // branch. The owner that moved (forget/revoke, account transition, a
+            // newer bootstrap, or the authoritative shell) publishes its own
+            // projection.
+            return Ok(());
+        };
+
+        // Phase 2, control plane: authoritative shell + Cloud directory. The
+        // directory read is the authoritative Cloud session-revocation signal on
+        // this path, and it also spawns the gated node-quality probe inside the
+        // live backend, so Bootstrap adds no separate probe scheduling.
+        let shared = Arc::clone(&self.shared);
+        let controller = self.clone();
+        let control_scope = scope.clone();
+        let control = tokio::spawn(async move {
+            if !shared.bootstrap_is_current(generation) {
+                return;
+            }
+            // Standalone and signed-out Cloud profiles have no account directory
+            // to read: skip the guaranteed-failing pre-check and let the
+            // authoritative shell read publish the right auth state.
+            let directory = async {
+                if has_cloud_account {
+                    controller.cloud_directory().await
+                } else {
+                    Ok::<(), AppError>(())
+                }
+            };
+            let (shell, directory) = tokio::join!(
+                controller.refresh_shell_with_floor(BOOTSTRAP_SHELL_OPTIONS, Some(recovery_floor)),
+                directory,
+            );
+            if !shared.bootstrap_is_current(generation) {
+                return;
+            }
+            if let Err(error) = shell {
+                shared.apply_background_access_failure(&control_scope, &error);
+            }
+            if let Err(error) = directory {
+                shared.apply_background_access_failure(&control_scope, &error);
+            }
+        });
+        self.shared
+            .register_bootstrap_branch(generation, control, false, None);
+
+        // Phase 2, data plane: never awaits the control plane. The Host list is
+        // the Phase-1 cache list; route reconciliation still happens inside the
+        // connect path (`Core::host_connection` refreshes a not-running Host's
+        // route before it opens the channel and disconnects a migrated Host), so
+        // no separate controller hook is needed.
+        let shared = Arc::clone(&self.shared);
+        let controller = self.clone();
+        let data_scope = scope;
+        let data_host = target.clone();
+        let data = tokio::spawn(async move {
+            let Some(host_id) = target else {
+                return;
+            };
+            if !shared.bootstrap_is_current(generation) {
+                return;
+            }
+            // A foreground Resume already owns this Host's monitor and first
+            // page; duplicating them would only restart the monitor and issue a
+            // second page-one query.
+            if shared.resume_in_flight(&host_id) {
+                return;
+            }
+            // A cold start is a fresh connectivity epoch for the target Host:
+            // clear its backoff and wake any sleeping reconnect wait.
+            let _ = shared.backend.reset_reconnect(&host_id).await;
+            if !shared.bootstrap_is_current(generation) {
+                return;
+            }
+            if let Err(error) = controller.start_host_monitor(vec![host_id.clone()]).await {
+                // The Phase-1 page token has no owner otherwise: fail it so the
+                // list cannot stay `Loading` behind a monitor that never started.
+                if let Some(token) = page_token {
+                    shared.commit(&data_scope, |state| {
+                        state.session_list.fail(token, error.clone());
+                    });
+                }
+                shared.apply_background_access_failure(&data_scope, &error);
+                return;
+            }
+            if let Err(error) = controller.load_sessions(&host_id).await {
+                shared.apply_background_access_failure(&data_scope, &error);
+            }
+        });
+        self.shared
+            .register_bootstrap_branch(generation, data, true, data_host);
+        Ok(())
+    }
+
+    /// Foreground re-entry.
+    ///
+    /// Publishes nothing and blocks on nothing: it reads the Host list from the
+    /// current snapshot, then restarts Host monitoring and reloads the current
+    /// Host's sessions in the background. Safe when no monitor is running (it
+    /// simply starts one) and when the shell has no Hosts (it is a no-op).
+    pub(super) async fn resume(&self) -> AppResult<()> {
+        let (hosts, target, signed_out_cloud, scope) = {
+            let state = self.shared.state.lock().expect("app state");
+            let snapshot = state.shell.snapshot();
+            let hosts: Vec<String> = snapshot
+                .hosts
+                .iter()
+                .map(|host| host.host_id.clone())
+                .collect();
+            let target = snapshot
+                .default_host
+                .clone()
+                .filter(|host| hosts.contains(host))
+                .or_else(|| {
+                    snapshot
+                        .active_host
+                        .clone()
+                        .filter(|host| hosts.contains(host))
+                })
+                .or_else(|| hosts.first().cloned());
+            // A Cloud shell with no retained session has nothing to resume; a
+            // foreground entry during the cold-start race must not start a
+            // connect the control plane will not authorize.
+            let signed_out_cloud = snapshot.service == "whalerein_cloud"
+                && snapshot.cloud.account.is_none()
+                && snapshot.cloud.current_session_id.is_none();
+            (
+                hosts,
+                target,
+                signed_out_cloud,
+                state.scope(AccountScope::Same),
+            )
+        };
+        if signed_out_cloud || target.is_none() {
+            return Ok(());
+        }
+        let target = target.expect("checked above");
+        // The cold-start data branch is already doing exactly this Host's monitor
+        // start and first page load; duplicating it would restart the monitor and
+        // issue a second page-one query for no new data.
+        if self.shared.bootstrap_data_in_flight(&target) {
+            return Ok(());
+        }
+        let generation = self.shared.begin_resume();
+        let shared = Arc::clone(&self.shared);
+        let controller = self.clone();
+        let attach_host = target.clone();
+        let task = tokio::spawn(async move {
+            if !shared.resume_is_current(generation) {
+                return;
+            }
+            // Clear the Host's backoff and wake a sleeping reconnect wait. No
+            // network I/O; a foreground resume must not wait on the network.
+            let _ = shared.backend.reset_reconnect(&target).await;
+            if !shared.resume_is_current(generation) {
+                return;
+            }
+            if let Err(error) = controller.start_host_monitor(hosts).await {
+                shared.apply_background_access_failure(&scope, &error);
+                return;
+            }
+            // The session load paints cached rows before its page, so a
+            // foreground resume never blanks the list.
+            if let Err(error) = controller.load_sessions(&target).await {
+                shared.apply_background_access_failure(&scope, &error);
+            }
+        });
+        self.shared.register_resume(generation, task, attach_host);
+        Ok(())
+    }
+
+    /// The platform network path came back.
+    ///
+    /// Clears the reconnect backoff of every Host the shell currently knows and
+    /// wakes any reconnect wait sleeping on that backoff. There is deliberately
+    /// no Host argument: a platform connectivity callback is app-global, and a
+    /// shell should not have to track which Hosts are monitored. No network I/O
+    /// is performed, so the callback never blocks, and repeated dispatch is
+    /// idempotent.
+    pub(super) async fn network_restored(&self) -> AppResult<()> {
+        let host_ids = {
+            let state = self.shared.state.lock().expect("app state");
+            state.shell.host_ids()
+        };
+        let mut failure: Option<AppError> = None;
+        for host_id in host_ids {
+            if let Err(error) = self.shared.backend.reset_reconnect(&host_id).await {
+                failure.get_or_insert_with(|| AppError::from(error));
+            }
+        }
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     pub(super) async fn stop_host_monitor(&self) -> AppResult<()> {
@@ -1063,6 +1395,27 @@ fn note_catalog_version(
     } else {
         false
     }
+}
+
+/// Resolve the Host a cold start paints first.
+///
+/// The persisted default Host wins; otherwise the Host of the last opened
+/// session, otherwise the first cached Host. A pointer to a Host that is no
+/// longer in the cache is ignored rather than painted against stale rows.
+fn bootstrap_target(status: &crate::app_state::backend::ShellStatus) -> Option<String> {
+    let known = |host_id: &str| status.hosts.iter().any(|host| host.host_id == host_id);
+    status
+        .default_host
+        .clone()
+        .filter(|host_id| known(host_id))
+        .or_else(|| {
+            status
+                .last_session
+                .as_ref()
+                .map(|session| session.host_id.clone())
+                .filter(|host_id| known(host_id))
+        })
+        .or_else(|| status.hosts.first().map(|host| host.host_id.clone()))
 }
 
 #[cfg(test)]

@@ -83,6 +83,27 @@ impl AppController {
         self.finish_load_sessions(scope, page_token, request).await
     }
 
+    /// Reload one Host's session inventory scoped to one workspace.
+    ///
+    /// The workspace filter and the page-one request are set in the SAME
+    /// transition so exactly one page query is issued with `cwd` applied. The
+    /// filter must be set after `begin_load`, which clears per-Host filters when
+    /// the target Host changes.
+    pub(super) async fn load_sessions_for(
+        &self,
+        host_id: &str,
+        cwd: Option<&str>,
+    ) -> AppResult<()> {
+        let (scope, page_token, request) = self.shared.mutate_mut(|state| {
+            let scope = state.identity_scope();
+            let page_token = state.session_list.begin_load(host_id);
+            state.session_list.set_cwd_filter(cwd);
+            let request = state.session_list.page_request(host_id);
+            (scope, page_token, request)
+        });
+        self.finish_load_sessions(scope, page_token, request).await
+    }
+
     /// Apply one list filter and reload only when the list is still scoped to
     /// the expected Host. The Host check, filter mutation and load start share
     /// one lock so a queued Host switch cannot be reversed between them.

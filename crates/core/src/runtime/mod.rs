@@ -129,6 +129,14 @@ struct RuntimeInner {
 pub struct Runtime {
     inner: Mutex<RuntimeInner>,
     channel_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Per-Host connectivity wake generation.
+    ///
+    /// A reconnect backoff sleep waits on this watch channel instead of only
+    /// on a timer, so a Host whose transport becomes usable again (or a
+    /// platform network-restored callback) can interrupt the sleep without
+    /// touching the backoff counter. The value is a monotonic generation; the
+    /// channel is created lazily per Host.
+    connectivity: Mutex<HashMap<String, tokio::sync::watch::Sender<u64>>>,
 }
 
 impl Default for Runtime {
@@ -150,6 +158,7 @@ impl Runtime {
                 receive_generation: 0,
             }),
             channel_locks: Mutex::new(HashMap::new()),
+            connectivity: Mutex::new(HashMap::new()),
         }
     }
 
@@ -181,29 +190,84 @@ impl Runtime {
     }
 
     pub fn set_state(&self, host_id: &str, next: ConnectionState) -> CoreResult<()> {
-        let mut inner = self.inner.lock().expect("runtime mutex");
-        if inner.revoked && next != ConnectionState::Revoked {
-            return Err(CoreError::Revoked);
+        {
+            let mut inner = self.inner.lock().expect("runtime mutex");
+            if inner.revoked && next != ConnectionState::Revoked {
+                return Err(CoreError::Revoked);
+            }
+            let host = inner.hosts.entry(host_id.to_owned()).or_default();
+            if !host.state.can_transition(next) {
+                return Err(CoreError::Internal(format!(
+                    "invalid connection transition {} -> {}",
+                    host.state.as_str(),
+                    next.as_str()
+                )));
+            }
+            host.state = next;
+            if next == ConnectionState::Revoked {
+                host.channel = None;
+                host.capabilities = None;
+                host.receive = None;
+                host.receive_generation = None;
+                host.routing_version = 0;
+            }
+            let metrics = &inner.metrics;
+            metrics.record_connection(next.as_str());
         }
-        let host = inner.hosts.entry(host_id.to_owned()).or_default();
-        if !host.state.can_transition(next) {
-            return Err(CoreError::Internal(format!(
-                "invalid connection transition {} -> {}",
-                host.state.as_str(),
-                next.as_str()
-            )));
+        // A Host that reports its transport usable again is exactly the signal
+        // a sleeping reconnect backoff waits for. The wake itself never resets
+        // the counter: only a proven handshake (`reset_reconnect`) or an
+        // explicit network-restored notification may do that.
+        if next == ConnectionState::Connected {
+            self.notify_connectivity(host_id);
         }
-        host.state = next;
-        if next == ConnectionState::Revoked {
-            host.channel = None;
-            host.capabilities = None;
-            host.receive = None;
-            host.receive_generation = None;
-            host.routing_version = 0;
-        }
-        let metrics = &inner.metrics;
-        metrics.record_connection(next.as_str());
         Ok(())
+    }
+
+    /// Wake every reconnect backoff sleeping for `host_id`.
+    ///
+    /// The wake only interrupts the sleep so the next attempt starts now; it
+    /// never resets the backoff counter. `reset_reconnect` is what clears the
+    /// counter (on a proven handshake or an explicit network-restored signal).
+    pub fn notify_connectivity(&self, host_id: &str) {
+        let sender = self.connectivity_sender(host_id);
+        sender.send_modify(|generation| {
+            *generation = generation.wrapping_add(1);
+        });
+    }
+
+    /// Subscribe to connectivity wake-ups for one Host.
+    ///
+    /// The current generation is delivered by the initial value; callers wait
+    /// on [`tokio::sync::watch::Receiver::changed`] to observe a wake raised
+    /// after the subscription.
+    pub fn subscribe_connectivity(&self, host_id: &str) -> tokio::sync::watch::Receiver<u64> {
+        self.connectivity_sender(host_id).subscribe()
+    }
+
+    #[cfg(test)]
+    pub fn connectivity_generation(&self, host_id: &str) -> u64 {
+        *self.connectivity_sender(host_id).borrow()
+    }
+
+    /// Drop the per-Host connectivity channels when the Host runtime set is
+    /// cleared. A Host that no longer exists cannot report itself usable, so
+    /// keeping its channel would retain one entry per forgotten Host for the
+    /// life of the process.
+    fn clear_connectivity(&self) {
+        self.connectivity
+            .lock()
+            .expect("connectivity mutex")
+            .clear();
+    }
+
+    fn connectivity_sender(&self, host_id: &str) -> tokio::sync::watch::Sender<u64> {
+        self.connectivity
+            .lock()
+            .expect("connectivity mutex")
+            .entry(host_id.to_owned())
+            .or_insert_with(|| tokio::sync::watch::channel(0u64).0)
+            .clone()
     }
 
     pub fn channel(&self, host_id: &str) -> Option<SecureChannel> {
@@ -390,12 +454,18 @@ impl Runtime {
     }
 
     pub fn reset_reconnect(&self, host_id: &str) {
-        let mut inner = self.inner.lock().expect("runtime mutex");
-        inner
-            .hosts
-            .entry(host_id.to_owned())
-            .or_default()
-            .reconnect_count = 0;
+        {
+            let mut inner = self.inner.lock().expect("runtime mutex");
+            inner
+                .hosts
+                .entry(host_id.to_owned())
+                .or_default()
+                .reconnect_count = 0;
+        }
+        // An explicit network-restored notification must also interrupt a
+        // sleeping backoff: `NetworkRestored` is the one signal allowed to
+        // clear the counter and wake the sleeper in the same step.
+        self.notify_connectivity(host_id);
     }
 
     /// Schedule the next reconnect attempt and return its backoff delay.
@@ -436,6 +506,7 @@ impl Runtime {
         if inner.cloud_session.as_deref() != Some(session) {
             inner.hosts.clear();
             inner.cloud_session = Some(session.to_owned());
+            self.clear_connectivity();
         }
     }
 
@@ -444,6 +515,7 @@ impl Runtime {
         if inner.cloud_session.as_deref() == expected {
             inner.cloud_session = None;
             inner.hosts.clear();
+            self.clear_connectivity();
         }
     }
 
@@ -451,6 +523,7 @@ impl Runtime {
         let mut inner = self.inner.lock().expect("runtime mutex");
         inner.cloud_session = None;
         inner.hosts.clear();
+        self.clear_connectivity();
     }
 
     /// Allow a newly stored pairing to open channels after a revocation.
@@ -458,6 +531,7 @@ impl Runtime {
         let mut inner = self.inner.lock().expect("runtime mutex");
         inner.revoked = false;
         inner.hosts.clear();
+        self.clear_connectivity();
     }
 
     /// Stop all reconnects and discard every channel.
@@ -473,6 +547,7 @@ impl Runtime {
         inner
             .metrics
             .record_connection(ConnectionState::Revoked.as_str());
+        self.clear_connectivity();
     }
 }
 
@@ -574,6 +649,74 @@ mod tests {
         runtime.reset_reconnect("h");
         assert_eq!(runtime.reconnect_count("h"), 0);
         assert_eq!(runtime.reconnect_count("missing"), 0);
+    }
+
+    #[tokio::test]
+    async fn a_connectivity_wake_interrupts_a_sleep_without_resetting_the_counter() {
+        let runtime = std::sync::Arc::new(Runtime::new());
+        // Inflate the counter so a nominal wait is the 30 s cap.
+        for _ in 0..8 {
+            let _ = runtime.next_reconnect_delay("h");
+        }
+        let before = runtime.reconnect_count("h");
+        let mut wake = runtime.subscribe_connectivity("h");
+        let watcher = std::sync::Arc::clone(&runtime);
+        let task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            // A pure wake: it must not touch the backoff counter.
+            watcher.notify_connectivity("h");
+        });
+        let woken = tokio::time::timeout(Duration::from_secs(2), wake.changed())
+            .await
+            .expect("the wake must interrupt the wait");
+        assert!(woken.is_ok(), "the sender stays alive for the runtime");
+        let _ = task.await;
+        assert_eq!(
+            runtime.reconnect_count("h"),
+            before,
+            "a wake interrupts the sleep but never clears backoff"
+        );
+        assert_eq!(runtime.connectivity_generation("h"), 1);
+    }
+
+    #[tokio::test]
+    async fn a_connected_transition_wakes_the_host_and_reset_clears_the_counter() {
+        let runtime = Runtime::new();
+        let mut wake = runtime.subscribe_connectivity("h");
+        runtime
+            .set_state("h", ConnectionState::Connecting)
+            .expect("connecting");
+        runtime
+            .set_state("h", ConnectionState::Connected)
+            .expect("connected");
+        tokio::time::timeout(Duration::from_secs(1), wake.changed())
+            .await
+            .expect("a usable transport wakes the sleeper")
+            .expect("sender alive");
+
+        let _ = runtime.next_reconnect_delay("h");
+        assert_eq!(runtime.reconnect_count("h"), 1);
+        let mut wake = runtime.subscribe_connectivity("h");
+        runtime.reset_reconnect("h");
+        assert_eq!(
+            runtime.reconnect_count("h"),
+            0,
+            "an explicit restore resets the counter"
+        );
+        tokio::time::timeout(Duration::from_secs(1), wake.changed())
+            .await
+            .expect("an explicit restore also wakes the sleeper")
+            .expect("sender alive");
+    }
+
+    #[test]
+    fn connectivity_wakes_are_per_host() {
+        let runtime = Runtime::new();
+        let other = runtime.subscribe_connectivity("other");
+        runtime.notify_connectivity("h");
+        assert_eq!(runtime.connectivity_generation("h"), 1);
+        assert_eq!(runtime.connectivity_generation("other"), 0);
+        assert!(!other.has_changed().expect("sender alive"));
     }
 
     #[test]

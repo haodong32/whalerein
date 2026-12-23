@@ -115,6 +115,33 @@ struct PairingRuntime {
     attempt: Option<PairingAttempt>,
 }
 
+/// Generation-fenced cold-start orchestration.
+///
+/// One `Bootstrap` owns at most one control-plane branch (authoritative shell
+/// read plus Cloud directory) and one data-plane branch (Host monitor plus the
+/// first session page). A second `Bootstrap` advances the generation and aborts
+/// both, so two concurrent dispatches cannot both commit a cache-first
+/// projection, and the shell fence (`ShellStore::begin_load`) is always owned by
+/// the newest control branch.
+#[derive(Default)]
+struct BootstrapRuntime {
+    generation: u64,
+    control: Option<tokio::task::JoinHandle<()>>,
+    data: Option<tokio::task::JoinHandle<()>>,
+    /// Host whose data-plane branch (monitor + first page) is in flight, so a
+    /// foreground `Resume` can skip duplicating exactly that work.
+    data_host: Option<String>,
+}
+
+/// Generation-fenced foreground resume refresh.
+#[derive(Default)]
+struct ResumeRuntime {
+    generation: u64,
+    task: Option<tokio::task::JoinHandle<()>>,
+    /// Host the in-flight resume refresh owns.
+    host: Option<String>,
+}
+
 /// Single-flight session list reconciler state shared across monitor events.
 #[derive(Default)]
 struct SessionListReconcile {
@@ -172,6 +199,8 @@ struct Shared {
     host_monitor: Mutex<Option<tokio::task::JoinHandle<()>>>,
     session_list_reconcile: Mutex<SessionListReconcile>,
     pairing: Mutex<PairingRuntime>,
+    bootstrap: Mutex<BootstrapRuntime>,
+    resume: Mutex<ResumeRuntime>,
     downloads: Mutex<HashMap<(SessionRef, String), Cancellation>>,
     /// Wakes `AttachmentTransfer` waiters on every transfer transition.
     attachment_changed: tokio::sync::Notify,
@@ -469,6 +498,8 @@ impl Shared {
     fn reset_identity_scope(&self) {
         self.scopes.lock().expect("scope tokens").reset_identity();
         self.abort_pairing();
+        self.abort_bootstrap();
+        self.abort_resume();
         self.stop_observation();
         self.stop_host_monitor_task();
         self.abort_session_list_reconcile();
@@ -518,6 +549,158 @@ impl Shared {
         let mut observation = self.observation.lock().expect("observation lock");
         if let Some(observation) = observation.take() {
             observation.task.abort();
+        }
+    }
+
+    /// Supersede any in-flight Bootstrap and abort both of its branches.
+    ///
+    /// Returns the new generation. The caller spawns branches that commit only
+    /// while [`Shared::bootstrap_is_current`] still holds for this generation,
+    /// so a superseded cold start abandons cleanly instead of racing the newer
+    /// one for the shell projection.
+    fn begin_bootstrap(&self) -> u64 {
+        let mut runtime = self.bootstrap.lock().expect("bootstrap");
+        runtime.generation = runtime.generation.wrapping_add(1);
+        if let Some(task) = runtime.control.take() {
+            task.abort();
+        }
+        if let Some(task) = runtime.data.take() {
+            task.abort();
+        }
+        runtime.data_host = None;
+        runtime.generation
+    }
+
+    fn bootstrap_is_current(&self, generation: u64) -> bool {
+        self.bootstrap.lock().expect("bootstrap").generation == generation
+    }
+
+    /// Register one Bootstrap branch handle, aborting it when the generation
+    /// was superseded while the branch was being spawned.
+    fn register_bootstrap_branch(
+        &self,
+        generation: u64,
+        task: tokio::task::JoinHandle<()>,
+        data: bool,
+        host: Option<String>,
+    ) {
+        let mut runtime = self.bootstrap.lock().expect("bootstrap");
+        if runtime.generation != generation {
+            drop(runtime);
+            task.abort();
+            return;
+        }
+        if data {
+            runtime.data = Some(task);
+            runtime.data_host = host;
+        } else {
+            runtime.control = Some(task);
+        }
+    }
+
+    /// True while this Host's Bootstrap data-plane branch (monitor + first page)
+    /// is still running.
+    fn bootstrap_data_in_flight(&self, host_id: &str) -> bool {
+        let runtime = self.bootstrap.lock().expect("bootstrap");
+        runtime.data_host.as_deref() == Some(host_id)
+            && runtime
+                .data
+                .as_ref()
+                .is_some_and(|task| !task.is_finished())
+    }
+
+    /// True while this Host's foreground Resume branch is still running.
+    fn resume_in_flight(&self, host_id: &str) -> bool {
+        let runtime = self.resume.lock().expect("resume");
+        runtime.host.as_deref() == Some(host_id)
+            && runtime
+                .task
+                .as_ref()
+                .is_some_and(|task| !task.is_finished())
+    }
+
+    /// Abandon every Bootstrap branch. Only shutdown and identity resets may do
+    /// this: a superseding Bootstrap owns the shell fence it takes over.
+    fn abort_bootstrap(&self) {
+        let mut runtime = self.bootstrap.lock().expect("bootstrap");
+        runtime.generation = runtime.generation.wrapping_add(1);
+        if let Some(task) = runtime.control.take() {
+            task.abort();
+        }
+        if let Some(task) = runtime.data.take() {
+            task.abort();
+        }
+        runtime.data_host = None;
+    }
+
+    /// Supersede any in-flight foreground resume refresh.
+    fn begin_resume(&self) -> u64 {
+        let mut runtime = self.resume.lock().expect("resume");
+        runtime.generation = runtime.generation.wrapping_add(1);
+        if let Some(task) = runtime.task.take() {
+            task.abort();
+        }
+        runtime.host = None;
+        runtime.generation
+    }
+
+    fn resume_is_current(&self, generation: u64) -> bool {
+        self.resume.lock().expect("resume").generation == generation
+    }
+
+    fn register_resume(&self, generation: u64, task: tokio::task::JoinHandle<()>, host: String) {
+        let mut runtime = self.resume.lock().expect("resume");
+        if runtime.generation != generation {
+            drop(runtime);
+            task.abort();
+            return;
+        }
+        runtime.task = Some(task);
+        runtime.host = Some(host);
+    }
+
+    fn abort_resume(&self) {
+        let mut runtime = self.resume.lock().expect("resume");
+        runtime.generation = runtime.generation.wrapping_add(1);
+        if let Some(task) = runtime.task.take() {
+            task.abort();
+        }
+        runtime.host = None;
+    }
+
+    /// Record an access/auth outcome produced by a background Bootstrap or
+    /// Resume branch, which dispatch's `record_access_failure` never sees.
+    ///
+    /// A revoked device grant becomes [`AccessState::Revoked`] immediately. On
+    /// the Bootstrap path the Cloud directory read is the authoritative
+    /// revocation signal (the shell read deliberately skips `/client/me`), so
+    /// its `AuthenticationRequired` / `AuthorizationExpired` result signs the
+    /// shell out right away instead of waiting for the next foreground action.
+    ///
+    /// The transition is committed through `token`, captured when the branch
+    /// started, so a stale background result can never end a newer account's
+    /// session or overwrite a newer identity's access state.
+    fn apply_background_access_failure(&self, token: &ScopeToken, error: &AppError) {
+        match error.code {
+            ErrorCode::Revoked => {
+                self.commit(token, |state| {
+                    state.shell.record_access_failure(AccessState::Revoked);
+                });
+            }
+            ErrorCode::ProtocolIncompatible => {
+                self.commit(token, |state| {
+                    state
+                        .shell
+                        .record_access_failure(AccessState::UpgradeRequired(error.clone()));
+                });
+            }
+            ErrorCode::AuthenticationRequired | ErrorCode::AuthorizationExpired => {
+                self.commit(token, |state| {
+                    state.mutate_cloud(|cloud| cloud.signed_out(false));
+                    state.shell.clear_non_local_connections();
+                });
+            }
+            _ => {}
         }
     }
 
@@ -628,6 +811,8 @@ impl AppController {
                 host_monitor: Mutex::new(None),
                 session_list_reconcile: Mutex::new(SessionListReconcile::default()),
                 pairing: Mutex::new(PairingRuntime::default()),
+                bootstrap: Mutex::new(BootstrapRuntime::default()),
+                resume: Mutex::new(ResumeRuntime::default()),
                 downloads: Mutex::new(HashMap::new()),
                 attachment_changed: tokio::sync::Notify::new(),
                 wait_task: Mutex::new(None),
@@ -653,6 +838,8 @@ impl AppController {
                 host_monitor: Mutex::new(None),
                 session_list_reconcile: Mutex::new(SessionListReconcile::default()),
                 pairing: Mutex::new(PairingRuntime::default()),
+                bootstrap: Mutex::new(BootstrapRuntime::default()),
+                resume: Mutex::new(ResumeRuntime::default()),
                 downloads: Mutex::new(HashMap::new()),
                 attachment_changed: tokio::sync::Notify::new(),
                 wait_task: Mutex::new(None),
@@ -699,6 +886,8 @@ impl AppController {
 
     /// Stop the active observation. Called by shells when the scene ends.
     pub fn shutdown(&self) {
+        self.shared.abort_bootstrap();
+        self.shared.abort_resume();
         self.shared.stop_observation();
         self.shared.stop_host_monitor_task();
         self.shared.abort_session_list_reconcile();
@@ -846,7 +1035,10 @@ impl AppController {
             ErrorCode::ProtocolIncompatible => AccessState::UpgradeRequired(error.clone()),
             _ => return,
         };
-        self.shared.update(|state| state.shell.set_access(access));
+        // The marker makes the failure win over any authoritative load that was
+        // already in flight when it landed (see `ShellStore::record_access_failure`).
+        self.shared
+            .update(|state| state.shell.record_access_failure(access));
     }
 
     /// Execute one user intent.
@@ -855,6 +1047,9 @@ impl AppController {
             self.session_scope()?;
         }
         let result = match action {
+            AppAction::Bootstrap => self.bootstrap().await,
+            AppAction::Resume => self.resume().await,
+            AppAction::NetworkRestored => self.network_restored().await,
             AppAction::RefreshShell => self.refresh_shell().await,
             AppAction::ConnectHost { host_id } => self.connect_host(&host_id).await,
             AppAction::DisconnectHost { host_id } => {
@@ -911,6 +1106,9 @@ impl AppController {
             AppAction::CloudRemoveHost { host_id } => self.cloud_remove_host(&host_id).await,
             AppAction::ConnectCloud { host_id } => self.connect_cloud(&host_id).await,
             AppAction::LoadSessions { host_id } => self.load_sessions(&host_id).await,
+            AppAction::LoadSessionsFor { host_id, cwd } => {
+                self.load_sessions_for(&host_id, cwd.as_deref()).await
+            }
             AppAction::LoadMoreSessions { host_id } => self.load_more_sessions(&host_id).await,
             AppAction::SetSessionAgentFilter { host_id, agent_id } => {
                 self.reload_sessions_after_change(Some(&host_id), |list| {
