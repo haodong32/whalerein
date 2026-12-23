@@ -61,6 +61,14 @@ impl MockResponse {
     }
 }
 
+/// The one fixture PKCS#8 Ed25519 key used for App-session proofs in tests.
+///
+/// The signed canonical string and this key are the cross-component contract: a
+/// golden signature test in `access::http::session_proof_tests` pins both, and
+/// the fake Host verifies proofs with the matching public key.
+pub(crate) const FIXTURE_SESSION_PROOF_KEY: &str =
+    "MFECAQEwBQYDK2VwBCIEIEBVX8_htq2WRPytz3dGchBV_l5P71a1KpuAcmnIP6ZygSEAXWqO2VXVBSivN9KHeV_rF-5fFt_FgKfvsPPpM7FJKcs";
+
 /// A minimal scripted WebSocket peer for transport recovery tests. It accepts
 /// reconnect cycles, can ignore a fixed number of queries, can delay replies,
 /// and can drop the connection on the next command-lane publish.
@@ -805,6 +813,19 @@ pub struct FakeHost {
     pub last_hello_catalog_changed_events: bool,
     /// Grant identity the device sent in the last authenticated `ChannelHello`.
     pub last_hello_grant_id: String,
+    /// Serialized `ScopedAuthority` the device carried in the last
+    /// authenticated `ChannelHello.scoped_authority` (empty when standalone).
+    pub last_hello_scoped_authority: Vec<u8>,
+    /// Authority staged by the pending message-1 hello, per negotiation id.
+    pending_authorities: HashMap<String, whalerein_proto::ScopedAuthority>,
+    /// Session proof the device carried in the last accepted message 3.
+    pub last_session_proof: Option<whalerein_proto::SessionProof>,
+    /// `POST /v1/hosts/{id}/authority` relay requests Access served.
+    pub authority_relay_calls: usize,
+    /// `POST /v1/sessions/{id}/proof` requests Access served.
+    pub session_proof_posts: usize,
+    /// Raw authority bytes relayed by the last renewal request.
+    pub last_relayed_authority: Option<Vec<u8>>,
     /// Forces a different grant echo in `ChannelReady`, for mismatch tests.
     pub ready_grant_override: Option<String>,
     /// Routed-source contract version advertised in `ChannelReady`. Zero
@@ -1282,6 +1303,12 @@ impl FakeHost {
             last_hello_receive: None,
             last_hello_catalog_changed_events: false,
             last_hello_grant_id: String::new(),
+            last_hello_scoped_authority: Vec::new(),
+            pending_authorities: HashMap::new(),
+            last_session_proof: None,
+            authority_relay_calls: 0,
+            session_proof_posts: 0,
+            last_relayed_authority: None,
             ready_grant_override: None,
             channel_receive: None,
             omit_channel_receive: false,
@@ -1427,6 +1454,83 @@ impl FakeHost {
                 }
             }
             ("POST", ["v1", "pairing", "claims"]) => self.pairing_claim(&request.body),
+            ("POST", ["v1", "enrollments", "devices", "pairing"]) => {
+                // Cloud pairing claim: Central authorized the scope, Access
+                // forwards the claim to this Host, exactly like the standalone
+                // claim path but keyed by the Cloud prologue hash.
+                #[derive(serde::Deserialize)]
+                struct Pairing {
+                    authorization: whalerein_proto::ExternalAuthorization,
+                    claim: PairingClaimRequest,
+                }
+                let Ok(Pairing {
+                    authorization: scope,
+                    claim,
+                }) = serde_json::from_slice(&request.body)
+                else {
+                    return error_response(
+                        400,
+                        ErrorCode::InvalidArgument,
+                        "pairing payload invalid",
+                    );
+                };
+                let host_key = hex::encode(self.identity.public_key());
+                let device_key = hex::encode(
+                    scope
+                        .device_public_keys
+                        .first()
+                        .map(Vec::as_slice)
+                        .unwrap_or_default(),
+                );
+                let fields = [
+                    scope.issuer.as_str(),
+                    &scope.audience,
+                    &scope.workspace_id,
+                    &scope.region_id,
+                    &scope.enrollment_revision,
+                    &scope.host_id,
+                    &scope.device_id,
+                    &scope.operation_id,
+                    &host_key,
+                    &device_key,
+                ];
+                let hash = crate::util::sha256_hex(
+                    format!("whalerein/v1/cloud-pairing\n{}", fields.join("\n")).as_bytes(),
+                );
+                let original_host = std::mem::replace(&mut self.host_id, scope.host_id);
+                let response = self.cloud_pair_claim(claim, &hash);
+                self.host_id = original_host;
+                response
+            }
+            ("GET", ["v1", "external", "hosts", _, "pairings", _operation]) => MockResponse::json(
+                200,
+                &serde_json::json!({"state": "ready", "grantId": self.pair_grant_id}),
+            ),
+            ("POST", ["v1", "hosts", host_id, "authority"]) => {
+                // The handshake no longer relays through Access; only the
+                // background renewal path does. Count it so tests can prove the
+                // cold connect never takes it.
+                if *host_id != self.host_id {
+                    return error_response(404, ErrorCode::NotFound, "not found");
+                }
+                self.authority_relay_calls += 1;
+                let body: serde_json::Value =
+                    serde_json::from_slice(&request.body).unwrap_or_default();
+                self.last_relayed_authority = body["authority"].as_str().and_then(|value| {
+                    use base64::Engine as _;
+                    base64::engine::general_purpose::URL_SAFE_NO_PAD
+                        .decode(value)
+                        .ok()
+                });
+                MockResponse::empty(200)
+            }
+            ("POST", ["v1", "sessions", _, "proof"]) => {
+                // Retired in-band: the session proof now travels inside
+                // SIGMA-I message 3. Count any straggler request so a test can
+                // assert the cold path never posts one.
+                self.session_proof_posts += 1;
+                MockResponse::empty(200)
+            }
             ("GET", ["v1", "hosts"]) => {
                 self.hosts_queries += 1;
                 if self.revoked {
@@ -1968,6 +2072,82 @@ impl FakeHost {
         response
     }
 
+    /// Verify the SIGMA-I message-3 payload against the authority staged by
+    /// message 1, mirroring the production Host rule.
+    ///
+    /// A hello that carried a `ScopedAuthority` requires a `ChannelFinish` whose
+    /// `SessionProof` verifies over the canonical Host contract with the staged
+    /// `session_proof_public_key`. A hello that staged nothing (standalone or
+    /// legacy) requires the empty payload and never gates on a proof. The fake
+    /// host records the accepted proof so tests can assert on it.
+    fn accept_channel_finish(
+        &mut self,
+        request: &HostRequest,
+        payload: &[u8],
+        pre_finish_transcript_hash: &[u8; 32],
+    ) -> Result<(), ErrorCode> {
+        let staged = self.pending_authorities.remove(&request.channel_id);
+        if payload.is_empty() {
+            return if staged.is_none() {
+                Ok(())
+            } else {
+                // The staged permit is only usable behind an in-band proof.
+                Err(ErrorCode::Unauthorized)
+            };
+        }
+        if staged.is_none() {
+            // A proof without a staged authority can never verify.
+            return Err(ErrorCode::Unauthorized);
+        }
+        let finish = whalerein_proto::ChannelFinish::decode(payload)
+            .map_err(|_| ErrorCode::InvalidArgument)?;
+        let proof = whalerein_proto::SessionProof::decode(finish.session_proof.as_slice())
+            .map_err(|_| ErrorCode::InvalidArgument)?;
+        let staged = staged.expect("checked above");
+        if proof.session_id != staged.session_id
+            || proof.host_id != request.host_id
+            || proof.device_id != request.device_id
+            || proof.channel_id != request.channel_id
+            // The proof must bind the handshake's own `h_msg2`. `h_final` and
+            // any other transcript hash are rejected exactly like the Host.
+            || proof.transcript_hash.as_slice() != pre_finish_transcript_hash.as_slice()
+        {
+            return Err(ErrorCode::Unauthorized);
+        }
+        // The signed window must be the Cloud-signed permit window: the proof
+        // can never outlive the authority the Host staged with message 1.
+        if proof.expires_at_unix_ms <= proof.issued_at_unix_ms
+            || proof.issued_at_unix_ms < staged.issued_at_unix_ms
+            || proof.expires_at_unix_ms > staged.expires_at_unix_ms
+            || proof.expires_at_unix_ms <= crate::util::now_unix_ms()
+        {
+            return Err(ErrorCode::Unauthorized);
+        }
+        let transcript_hash: [u8; 32] = proof
+            .transcript_hash
+            .as_slice()
+            .try_into()
+            .map_err(|_| ErrorCode::InvalidArgument)?;
+        let input = crate::access::http::session_proof_input(
+            &proof.session_id,
+            &proof.host_id,
+            &proof.device_id,
+            &proof.channel_id,
+            &transcript_hash,
+            proof.issued_at_unix_ms,
+            proof.expires_at_unix_ms,
+        );
+        let public_key = ring::signature::UnparsedPublicKey::new(
+            &ring::signature::ED25519,
+            staged.session_proof_public_key.as_slice(),
+        );
+        public_key
+            .verify(input.as_bytes(), &proof.signature)
+            .map_err(|_| ErrorCode::Unauthorized)?;
+        self.last_session_proof = Some(proof);
+        Ok(())
+    }
+
     fn handshake(&mut self, request: &HostRequest) -> Result<(OnlineStatus, Vec<u8>), ErrorCode> {
         // An at-least-once retry of the same request must observe the exact
         // response the Host already produced, not re-enter the responder state
@@ -1981,12 +2161,17 @@ impl FakeHost {
         }
         let prologue = channel_prologue(&request.host_id, &request.device_id, &request.channel_id);
         if let Some(mut noise) = self.pending_noise.remove(&request.channel_id) {
+            // The production Host verifies the in-band proof against the hash
+            // it computed itself (`h_msg2`), so the fixture must do the same:
+            // a regression that signs `h_final` or any other hash has to fail
+            // here instead of passing Core CI and failing only in e2e.
+            let pre_finish = noise
+                .pre_finish_transcript_hash()
+                .ok_or(ErrorCode::Internal)?;
             let payload = noise
                 .read(&request.body)
                 .map_err(|_| ErrorCode::InvalidArgument)?;
-            if !payload.is_empty() {
-                return Err(ErrorCode::InvalidArgument);
-            }
+            self.accept_channel_finish(request, &payload, &pre_finish)?;
             let split = noise.split_keys().map_err(|_| ErrorCode::Internal)?;
             self.channel = Some(
                 SecureChannel::from_split(
@@ -2019,6 +2204,24 @@ impl FakeHost {
         self.last_hello_routing_version = hello.routing_version;
         if hello.protocol_version != PROTOCOL_VERSION {
             return Err(ErrorCode::ProtocolVersionIncompatible);
+        }
+        self.last_hello_scoped_authority = hello.scoped_authority.clone();
+        // The Host stages the Cloud-signed authority atomically with message 1.
+        // An empty field is the standalone/legacy case and stages nothing.
+        if !hello.scoped_authority.is_empty() {
+            let authority =
+                whalerein_proto::ScopedAuthority::decode(hello.scoped_authority.as_slice())
+                    .map_err(|_| ErrorCode::InvalidArgument)?;
+            if authority.host_id != request.host_id
+                || authority.device_id != request.device_id
+                || authority.session_id.is_empty()
+                || authority.session_proof_public_key.len() != 32
+                || authority.signature.is_empty()
+            {
+                return Err(ErrorCode::Unauthorized);
+            }
+            self.pending_authorities
+                .insert(request.channel_id.clone(), authority);
         }
         let ready = ChannelReady {
             host_id: request.host_id.clone(),
@@ -3097,6 +3300,15 @@ pub struct FakeWs {
 struct WsShared {
     host: Arc<Mutex<FakeHost>>,
     admitting: tokio::sync::watch::Sender<bool>,
+    /// Artificial delay before the WebSocket upgrade handler starts, so a test
+    /// can make the transport readiness lag the authority fetch.
+    handshake_delay_ms: AtomicU64,
+    /// Holds every WebSocket upgrade until the test releases it, letting a test
+    /// observe that the authority fetch is in flight while the transport is not
+    /// yet ready without relying on wall-clock thresholds.
+    handshake_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    /// Upgrades currently waiting on the gate.
+    pending_handshakes: AtomicUsize,
     state: Mutex<WsState>,
     ready: tokio::sync::Notify,
 }
@@ -3123,6 +3335,9 @@ impl FakeWs {
         let shared = Arc::new(WsShared {
             host,
             admitting: tokio::sync::watch::channel(true).0,
+            handshake_delay_ms: AtomicU64::new(0),
+            handshake_gate: Mutex::new(None),
+            pending_handshakes: AtomicUsize::new(0),
             state: Mutex::new(WsState {
                 next_conn: 1,
                 next_pkid: 1,
@@ -3138,6 +3353,26 @@ impl FakeWs {
                 };
                 let shared = accept.clone();
                 tokio::spawn(async move {
+                    let delay = shared
+                        .handshake_delay_ms
+                        .load(std::sync::atomic::Ordering::Acquire);
+                    if delay > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                    }
+                    shared
+                        .pending_handshakes
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let gate = shared
+                        .handshake_gate
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .clone();
+                    if let Some(gate) = gate {
+                        gate.notified().await;
+                    }
+                    shared
+                        .pending_handshakes
+                        .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
                     serve_ws_connection(shared, stream).await;
                 });
             }
@@ -3151,6 +3386,29 @@ impl FakeWs {
 
     pub fn set_admitting(&self, admitting: bool) {
         self.shared.admitting.send_replace(admitting);
+    }
+
+    /// Hold every subsequent WebSocket upgrade until the returned handle is
+    /// notified, and report how many upgrades are currently waiting.
+    ///
+    /// A test can assert that the authority fetch is already in flight while
+    /// the transport is provably not ready, without any wall-clock threshold.
+    pub fn gate_handshakes(&self) -> Arc<tokio::sync::Notify> {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *self
+            .shared
+            .handshake_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(gate.clone());
+        gate
+    }
+
+    /// Number of WebSocket upgrades waiting on the gate (or, without a gate,
+    /// currently starting).
+    pub fn pending_handshakes(&self) -> usize {
+        self.shared
+            .pending_handshakes
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Wait until one device session has connected.
@@ -4109,6 +4367,13 @@ mod tests {
     }
 
     fn begin_handshake(channel_id: &str) -> (Initiator, Vec<u8>) {
+        begin_handshake_with_authority(channel_id, Vec::new())
+    }
+
+    fn begin_handshake_with_authority(
+        channel_id: &str,
+        scoped_authority: Vec<u8>,
+    ) -> (Initiator, Vec<u8>) {
         let hello = ChannelHello {
             device_id: "device-1".into(),
             host_id: "host-1".into(),
@@ -4117,6 +4382,7 @@ mod tests {
             client_nonce: "device-channel-nonce".into(),
             grant_id: "grant-1".into(),
             routing_version: 0,
+            scoped_authority,
             ..Default::default()
         };
         Initiator::start(
@@ -4133,12 +4399,195 @@ mod tests {
         initiator: Initiator,
         ready: &[u8],
     ) -> Vec<u8> {
+        complete_handshake_with_proof(host, device, initiator, ready, None)
+    }
+
+    /// Complete the handshake, optionally carrying a signed `ChannelFinish`.
+    ///
+    /// `session_proof` is a fixture proof key (PKCS#8) plus the App-session id;
+    /// the fixture signs the canonical Host contract over the pre-finish
+    /// transcript hash, exactly like Core does in production.
+    fn complete_handshake_with_proof(
+        host: &FakeHost,
+        device: &StaticIdentity,
+        initiator: Initiator,
+        ready: &[u8],
+        session_proof: Option<(&str, &[u8])>,
+    ) -> Vec<u8> {
         let authenticated = initiator.receive(ready).expect("authenticate responder");
         let pin = host.identity.signing().public_key().fingerprint();
+        let pre_finish = authenticated.pre_finish_transcript_hash();
+        let payload = match session_proof {
+            None => Vec::new(),
+            Some((session_id, proof_key)) => {
+                // Model the Cloud-signed window the real device receives: the
+                // proof signs the authority window, not a fixed fixture epoch.
+                let issued = crate::util::now_unix_ms();
+                let expires = issued + 60_000;
+                let input = crate::access::http::session_proof_input(
+                    session_id,
+                    "host-1",
+                    "device-1",
+                    "chan-a",
+                    &pre_finish,
+                    issued,
+                    expires,
+                );
+                let pair = ring::signature::Ed25519KeyPair::from_pkcs8(proof_key)
+                    .expect("fixture proof key");
+                whalerein_proto::ChannelFinish {
+                    session_proof: whalerein_proto::SessionProof {
+                        session_id: session_id.into(),
+                        host_id: "host-1".into(),
+                        device_id: "device-1".into(),
+                        channel_id: "chan-a".into(),
+                        transcript_hash: pre_finish.to_vec(),
+                        issued_at_unix_ms: issued,
+                        expires_at_unix_ms: expires,
+                        signature: pair.sign(input.as_bytes()).as_ref().to_vec(),
+                    }
+                    .encode_to_vec(),
+                }
+                .encode_to_vec()
+            }
+        };
         let (_session, msg3) = authenticated
-            .finish(&pin, device.signing(), &[])
+            .finish(&pin, device.signing(), &payload)
             .expect("finish handshake");
         msg3
+    }
+
+    fn staged_authority(session_proof_public_key: Vec<u8>) -> Vec<u8> {
+        let now = crate::util::now_unix_ms();
+        whalerein_proto::ScopedAuthority {
+            auth_version: "whalerein/v1/scoped-authority-v2".into(),
+            authority_id: "authority-fixture".into(),
+            issuer: "https://account.fixture.test".into(),
+            audience: "https://access.fixture.test".into(),
+            environment: "fixture".into(),
+            workspace_id: "workspace".into(),
+            host_id: "host-1".into(),
+            device_id: "device-1".into(),
+            session_id: "session-1".into(),
+            session_proof_public_key,
+            policy_revision: "policy".into(),
+            issued_at_unix_ms: now,
+            expires_at_unix_ms: now + 60_000,
+            key_id: "key".into(),
+            signature: vec![7; 64],
+        }
+        .encode_to_vec()
+    }
+
+    fn finish_with_proof(
+        device: &StaticIdentity,
+        authenticated: whalerein_crypto::AuthenticatedResponder,
+        pin: &str,
+        session_proof: whalerein_proto::SessionProof,
+    ) -> Vec<u8> {
+        let payload = whalerein_proto::ChannelFinish {
+            session_proof: session_proof.encode_to_vec(),
+        }
+        .encode_to_vec();
+        let (_session, msg3) = authenticated
+            .finish(pin, device.signing(), &payload)
+            .expect("finish handshake");
+        msg3
+    }
+
+    #[test]
+    fn a_finish_proof_over_a_wrong_transcript_hash_is_rejected() {
+        use base64::Engine as _;
+        use ring::signature::KeyPair as _;
+        let mut host = FakeHost::new();
+        let device = StaticIdentity::generate();
+        let document = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(FIXTURE_SESSION_PROOF_KEY)
+            .unwrap();
+        let pair = ring::signature::Ed25519KeyPair::from_pkcs8(&document).unwrap();
+        let proof_key = pair.public_key().as_ref().to_vec();
+        let (initiator, msg1) =
+            begin_handshake_with_authority("chan-a", staged_authority(proof_key));
+        let start = handshake_request("req-a-1", "chan-a", msg1);
+        let (_, msg2) = host.handshake(&start).expect("channel start");
+
+        let authenticated = initiator.receive(&msg2).expect("authenticate responder");
+        let pre_finish = authenticated.pre_finish_transcript_hash();
+        // Sign a different transcript hash (what signing `h_final` looks like
+        // to a verifier) and prove the fixture Host rejects it.
+        let wrong_hash = [0xAAu8; 32];
+        assert_ne!(wrong_hash, pre_finish);
+        let now = crate::util::now_unix_ms();
+        let input = crate::access::http::session_proof_input(
+            "session-1",
+            "host-1",
+            "device-1",
+            "chan-a",
+            &wrong_hash,
+            now,
+            now + 60_000,
+        );
+        let proof = whalerein_proto::SessionProof {
+            session_id: "session-1".into(),
+            host_id: "host-1".into(),
+            device_id: "device-1".into(),
+            channel_id: "chan-a".into(),
+            transcript_hash: wrong_hash.to_vec(),
+            issued_at_unix_ms: now,
+            expires_at_unix_ms: now + 60_000,
+            signature: pair.sign(input.as_bytes()).as_ref().to_vec(),
+        };
+        let pin = host.identity.signing().public_key().fingerprint();
+        let msg3 = finish_with_proof(&device, authenticated, &pin, proof);
+        let finish = handshake_request("req-a-2", "chan-a", msg3);
+        assert_eq!(
+            host.handshake(&finish).expect_err("wrong hash is rejected"),
+            ErrorCode::Unauthorized
+        );
+        assert!(host.channel.is_none(), "no channel may be installed");
+    }
+
+    #[test]
+    fn a_finish_proof_without_a_staged_authority_is_rejected() {
+        use base64::Engine as _;
+        let mut host = FakeHost::new();
+        let device = StaticIdentity::generate();
+        let (initiator, msg1) = begin_handshake("chan-a");
+        let start = handshake_request("req-a-1", "chan-a", msg1);
+        let (_, msg2) = host.handshake(&start).expect("channel start");
+        let authenticated = initiator.receive(&msg2).expect("authenticate responder");
+        let pre_finish = authenticated.pre_finish_transcript_hash();
+        let document = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(FIXTURE_SESSION_PROOF_KEY)
+            .unwrap();
+        let pair = ring::signature::Ed25519KeyPair::from_pkcs8(&document).unwrap();
+        let now = crate::util::now_unix_ms();
+        let input = crate::access::http::session_proof_input(
+            "session-1",
+            "host-1",
+            "device-1",
+            "chan-a",
+            &pre_finish,
+            now,
+            now + 60_000,
+        );
+        let proof = whalerein_proto::SessionProof {
+            session_id: "session-1".into(),
+            host_id: "host-1".into(),
+            device_id: "device-1".into(),
+            channel_id: "chan-a".into(),
+            transcript_hash: pre_finish.to_vec(),
+            issued_at_unix_ms: now,
+            expires_at_unix_ms: now + 60_000,
+            signature: pair.sign(input.as_bytes()).as_ref().to_vec(),
+        };
+        let pin = host.identity.signing().public_key().fingerprint();
+        let msg3 = finish_with_proof(&device, authenticated, &pin, proof);
+        let finish = handshake_request("req-a-2", "chan-a", msg3);
+        assert_eq!(
+            host.handshake(&finish).expect_err("proof without a permit"),
+            ErrorCode::Unauthorized
+        );
     }
 
     #[test]

@@ -237,9 +237,17 @@ pub struct Core {
     /// keyed by Host plus its advertised visibility generation; an older
     /// generation can never roll a newer cached view back.
     source_catalogs: Arc<Mutex<std::collections::HashMap<String, SourceCatalog>>>,
-    /// Renewal instants of Cloud-signed authorities already relayed to a Host,
-    /// keyed by App session and Host.
-    authority_deliveries: Arc<Mutex<std::collections::HashMap<String, (u64, i64)>>>,
+    /// Cloud-signed authorities already fetched for a Host, keyed by App session
+    /// and Host. Each entry retains the exact signed bytes and the renewal
+    /// instant so a new channel can carry them in message 1 without another
+    /// Central round trip.
+    authority_deliveries: Arc<Mutex<std::collections::HashMap<String, messaging::CachedAuthority>>>,
+    /// App-session/Host pairs with a background authority renewal in flight.
+    authority_renewals: Arc<Mutex<std::collections::HashSet<String>>>,
+    /// Test-only count of background authority renewal tasks actually spawned,
+    /// so single-flight coalescing is observable rather than inferred.
+    #[cfg(test)]
+    authority_renewal_spawns: Arc<std::sync::atomic::AtomicUsize>,
     /// Per-`(session_id, host_id)` async gate serializing authority mint+relay
     /// so concurrent callers coalesce instead of racing duplicate authorities.
     authority_delivery_locks:

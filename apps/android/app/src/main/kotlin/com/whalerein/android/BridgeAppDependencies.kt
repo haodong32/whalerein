@@ -2,6 +2,7 @@ package com.whalerein.android
 
 import android.content.Context
 import com.whalerein.android.corebridge.AndroidCore
+import com.whalerein.android.corebridge.appstate.AppSignalSink
 import com.whalerein.android.platform.PlatformServices
 import com.whalerein.android.platform.lan.LanAwarePairingPort
 import com.whalerein.android.state.access.CloudAuthPort
@@ -81,6 +82,8 @@ class BridgeAppDependencies(
     override fun conversationController(): ConversationController = core.conversationController()
 
     override fun sessionListFeed(): SessionListFeed = core.sessionListFeed()
+
+    override fun lifecycleSignals(): AppSignalSink = core.lifecycleSignals
 
     override fun sessionToolsController(): SessionToolsController = core.sessionToolsController()
 

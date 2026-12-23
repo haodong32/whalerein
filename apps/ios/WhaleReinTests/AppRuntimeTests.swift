@@ -157,23 +157,24 @@ struct AppRuntimeTests {
         #expect(!runtime.isPaired)
     }
 
-    @Test("scene transitions toggle privacy shield immediately")
-    func scenePhaseTogglesPrivacyShield() async throws {
+    @Test("scene transitions are accepted immediately and track the phase")
+    func scenePhaseTracksAcceptedTransitions() async throws {
         let (runtime, dir) = try makeRuntime()
         defer { try? FileManager.default.removeItem(at: dir) }
 
         await runtime.handleScenePhase(.inactive)
-        #expect(runtime.isPrivacyShieldVisible)
+        #expect(runtime.scene.phase == .inactive)
 
         await runtime.handleScenePhase(.background)
-        #expect(runtime.isPrivacyShieldVisible)
+        #expect(runtime.scene.phase == .background)
+        #expect(runtime.scene.observationSuspended)
 
         await runtime.handleScenePhase(.active)
-        #expect(!runtime.isPrivacyShieldVisible)
+        #expect(runtime.scene.isActiveAndResumed)
     }
 
-    @Test("a foreground return after background keeps the privacy shield up until the resume reconciles")
-    func foregroundReturnKeepsShieldUntilResume() async throws {
+    @Test("a foreground return after background suspends observation until the resume settles")
+    func foregroundReturnSuspendsUntilResume() async throws {
         let (runtime, dir) = try makeRuntime()
         defer { try? FileManager.default.removeItem(at: dir) }
 
@@ -181,20 +182,20 @@ struct AppRuntimeTests {
         #expect(runtime.conversation != nil)
 
         await runtime.handleScenePhase(.background)
-        #expect(runtime.isPrivacyShieldVisible)
+        #expect(runtime.scene.observationSuspended)
 
         let resume = runtime.scenePhaseDidChange(.active)
         #expect(
-            runtime.isPrivacyShieldVisible,
-            "Returning from a real background entry must keep the shield up until Core's watch has reconnected and the view is reconciled"
+            runtime.scene.observationSuspended,
+            "Returning from a real background entry must keep the observation suspended until Core's watch has reconnected"
         )
 
         await resume.value
-        #expect(!runtime.isPrivacyShieldVisible)
+        #expect(runtime.scene.isActiveAndResumed)
     }
 
-    @Test("a brief inactive notification between background and active keeps the shield until resume")
-    func briefInactiveKeepsBackgroundResumeShield() async throws {
+    @Test("a brief inactive notification between background and active keeps the pending resume")
+    func briefInactiveKeepsBackgroundResume() async throws {
         let (runtime, dir) = try makeRuntime()
         defer { try? FileManager.default.removeItem(at: dir) }
 
@@ -203,19 +204,19 @@ struct AppRuntimeTests {
 
         await runtime.handleScenePhase(.background)
         await runtime.handleScenePhase(.inactive)
-        #expect(runtime.isPrivacyShieldVisible)
+        #expect(runtime.scene.observationSuspended)
 
         let resume = runtime.scenePhaseDidChange(.active)
         #expect(
-            runtime.isPrivacyShieldVisible,
+            runtime.scene.observationSuspended,
             "A brief inactive notification must not erase the pending background resume"
         )
 
         await resume.value
-        #expect(!runtime.isPrivacyShieldVisible)
+        #expect(runtime.scene.isActiveAndResumed)
     }
 
-    @Test("duplicate active notifications share one resume and reveal only after it finishes")
+    @Test("duplicate active notifications share one resume that settles the suspension")
     func duplicateActiveNotificationsShareOneResume() async throws {
         let (runtime, dir) = try makeRuntime()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -225,11 +226,11 @@ struct AppRuntimeTests {
 
         let first = runtime.scenePhaseDidChange(.active)
         let duplicate = runtime.scenePhaseDidChange(.active)
-        #expect(runtime.isPrivacyShieldVisible)
+        #expect(runtime.scene.observationSuspended)
 
         await first.value
         await duplicate.value
-        #expect(!runtime.isPrivacyShieldVisible)
+        #expect(runtime.scene.isActiveAndResumed)
     }
 
     @Test("setReasoningVisible persists through AppConfigurationStore")
@@ -337,7 +338,6 @@ struct AppRuntimeTests {
             bridge.openHostId == hostId
                 && bridge.openSessionId == sessionId
                 && bridge.conversation?.availability == .live
-                && bridge.isHostMonitorActive
         }
         #expect(ready)
 
@@ -1312,51 +1312,56 @@ struct AppRuntimeTests {
         #expect(runtime.rootContent == .invitation)
     }
 
-    @Test("bootstrap owns the first session load while the list auto-refresh joins it")
-    func bootstrapOwnsInitialSessionLoad() async throws {
+    @Test("cold start issues one Bootstrap and no separate shell or session load")
+    func coldStartDispatchesSingleBootstrap() async throws {
         let (runtime, dir) = try makeRuntime()
         defer { try? FileManager.default.removeItem(at: dir) }
-        let gate = ForgetGate()
-        var loads: [String] = []
-        runtime.sessionLoadProbe = { hostId in
-            loads.append(hostId)
-            if loads.count == 1 { await gate.wait() }
+        let bridge = try #require(runtime.bridge)
+        var actions: [String] = []
+        bridge.actionObserver = { action in
+            switch action {
+            case .bootstrap: actions.append("bootstrap")
+            case .refreshShell: actions.append("refreshShell")
+            case .loadSessions: actions.append("loadSessions")
+            case .loadSessionsFor: actions.append("loadSessionsFor")
+            case .startHostMonitor: actions.append("startHostMonitor")
+            case .resume: actions.append("resume")
+            default: break
+            }
         }
 
-        let restore = Task { await runtime.launchRestore() }
-        #expect(await waitUntil { loads.count == 1 })
+        await runtime.launchRestore()
 
-        await runtime.refreshSwitcher()
         #expect(
-            loads.count == 1,
-            "the workbench list must not start a session load that supersedes bootstrap's"
+            actions.filter { $0 == "bootstrap" }.count == 1,
+            "the cold start must dispatch exactly one Bootstrap"
         )
-
-        gate.release()
-        await restore.value
-        #expect(runtime.rootState == .ready)
+        #expect(!actions.contains("refreshShell"), "Bootstrap owns the shell refresh")
+        #expect(!actions.contains("loadSessions"), "Bootstrap owns the first session page")
+        #expect(!actions.contains("loadSessionsFor"))
+        #expect(!actions.contains("startHostMonitor"), "Bootstrap starts the Host monitor")
+        #expect(runtime.rootState == .ready || runtime.conversation != nil)
         #expect(!(runtime.bridge?.sessionRows.isEmpty ?? true))
     }
 
-    @Test("a deep link opened while bootstrap awaits sessions is not replaced by default restore")
-    func deepLinkDuringBootstrapIsNotReplacedByDefaultRestore() async throws {
+    @Test("a deep link opened during launch restore is not replaced by the default route")
+    func deepLinkDuringLaunchRestoreIsNotReplaced() async throws {
         let (runtime, dir) = try makeRuntime()
         defer { try? FileManager.default.removeItem(at: dir) }
         let gate = ForgetGate()
-        var loads: [String] = []
-        runtime.sessionLoadProbe = { hostId in
-            loads.append(hostId)
-            if loads.count == 1 { await gate.wait() }
+        var passes = 0
+        runtime.launchRestoreProbe = { _ in
+            passes += 1
+            if passes == 1 { await gate.wait() }
         }
 
         let restore = Task { await runtime.launchRestore() }
-        #expect(await waitUntil { loads.count == 1 })
+        #expect(await waitUntil { passes == 1 })
 
         runtime.handleDeepLink(.openSession(hostId: "host-local", sessionId: "session-b"))
-        #expect(runtime.conversation?.sessionId == "session-b")
-
         gate.release()
         await restore.value
+
         #expect(runtime.conversation?.sessionId == "session-b")
         #expect(runtime.pendingDeepLink == nil)
         #expect(runtime.rootState == .ready)

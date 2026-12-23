@@ -17,6 +17,82 @@ pub(super) struct AuthorityWindow {
     pub expires_at_unix_ms: i64,
 }
 
+/// Renew a staged authority after this share of its signed lifetime.
+pub(super) const AUTHORITY_RENEWAL_PERCENT: i64 = 70;
+
+/// Remaining signed validity below which a renewal must complete before the
+/// channel continues. The Host refuses a `proof_expected` dispatch once the
+/// staged permit expires, so the caller waits instead of racing the deadline.
+pub(super) const AUTHORITY_EXPIRY_MARGIN_MS: i64 = 5_000;
+
+/// The Cloud-signed authority fetched for one channel handshake.
+///
+/// `raw` is the exact serialized `ScopedAuthority` bytes Central signed; they
+/// travel in `ChannelHello.scoped_authority` so the Host can stage the permit
+/// atomically with SIGMA-I message 1 and verify the in-band session proof
+/// against its `session_proof_public_key`. `window` is the signed validity
+/// window mirrored from that same message.
+pub(super) struct HandshakeAuthority {
+    pub raw: Vec<u8>,
+    pub window: AuthorityWindow,
+    /// App-session proof key resolved from the same managed session, before
+    /// message 1. A managed session always carries one; resolving it here is
+    /// what makes "managed" a single decision instead of a race between the
+    /// Core session and the Access client's fallback credential.
+    pub proof_key: crate::access::http::SessionProofKey,
+}
+
+/// A fetched authority retained until its renewal instant.
+#[derive(Clone)]
+pub(super) struct CachedAuthority {
+    /// Access connection generation the Host staged it on (zero before the
+    /// first connection).
+    generation: u64,
+    /// Earliest instant a renewal is due (70% of the signed lifetime).
+    renew_after: i64,
+    issued_at_unix_ms: i64,
+    expires_at_unix_ms: i64,
+    /// The signed bytes to carry in message 1.
+    raw: Vec<u8>,
+}
+
+impl CachedAuthority {
+    fn window(&self) -> AuthorityWindow {
+        AuthorityWindow {
+            issued_at_unix_ms: self.issued_at_unix_ms,
+            expires_at_unix_ms: self.expires_at_unix_ms,
+        }
+    }
+}
+
+/// How a reused channel must treat the authority it staged in message 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AuthorityRenewal {
+    /// Comfortably valid and not yet due.
+    None,
+    /// Past 70% of the signed lifetime: refresh without blocking the caller.
+    Background,
+    /// Expired or inside the expiry margin: wait for the renewal.
+    Blocking,
+}
+
+/// Removes the per `(session, host)` single-flight marker when the background
+/// renewal task ends, however it ends.
+pub(super) struct AuthorityRenewalGuard {
+    renewals: Arc<Mutex<std::collections::HashSet<String>>>,
+    key: String,
+}
+
+impl Drop for AuthorityRenewalGuard {
+    fn drop(&mut self) {
+        let mut renewals = self
+            .renewals
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        renewals.remove(&self.key);
+    }
+}
+
 impl Core {
     pub(super) fn outbound_envelope_bytes(&self, host_id: &str) -> u64 {
         let local = self.transport_budget().envelope_bytes;
@@ -192,7 +268,7 @@ impl Core {
     ///
     /// A Host restart clears its in-memory staging area and advances the
     /// connection generation, so a delivery cached against the previous
-    /// generation must be relayed again. A cache entry recorded before any
+    /// generation must be fetched again. A cache entry recorded before any
     /// connection existed (generation zero) stays valid for the first one.
     pub(super) fn authority_delivery_state(
         cached_generation: u64,
@@ -210,8 +286,9 @@ impl Core {
         }
     }
 
-    /// The instant at which a relayed authority must be refreshed: half of its
-    /// signed lifetime after issuance.
+    /// The instant at which a staged authority must be refreshed: 70% of its
+    /// signed lifetime after issuance. A 60s authority renews at ~42s, which
+    /// leaves a comfortable margin before the Host's own expiry gate.
     pub(super) fn authority_renewal_instant(
         issued_at_unix_ms: i64,
         expires_at_unix_ms: i64,
@@ -223,7 +300,29 @@ impl Core {
             return expires_at_unix_ms;
         }
         let lifetime = expires_at_unix_ms - issued_at_unix_ms;
-        issued_at_unix_ms.saturating_add(lifetime / 2)
+        issued_at_unix_ms.saturating_add(lifetime.saturating_mul(AUTHORITY_RENEWAL_PERCENT) / 100)
+    }
+
+    /// How a reused channel must treat the authority it staged in message 1.
+    ///
+    /// A channel outlives the 60s permit by orders of magnitude, so the cached
+    /// authority, not the channel, decides when a renewal is due.
+    pub(super) fn authority_renewal_decision(
+        window: AuthorityWindow,
+        now: i64,
+    ) -> AuthorityRenewal {
+        // An expired or nearly expired permit cannot authorize the next
+        // `proof_expected` dispatch, so the caller must wait for the renewal.
+        if window.expires_at_unix_ms.saturating_sub(now) <= AUTHORITY_EXPIRY_MARGIN_MS {
+            return AuthorityRenewal::Blocking;
+        }
+        let renew_after =
+            Self::authority_renewal_instant(window.issued_at_unix_ms, window.expires_at_unix_ms);
+        if now >= renew_after {
+            AuthorityRenewal::Background
+        } else {
+            AuthorityRenewal::None
+        }
     }
 
     /// Validate one signed authority window and return its renewal instant.
@@ -260,104 +359,378 @@ impl Core {
             .clone()
     }
 
-    fn authority_delivery_is_fresh(&self, key: &str, generation: u64, now: i64) -> bool {
+    /// The current Access connection generation, or zero before the first one.
+    fn authority_connection_generation(&self, host_id: &str) -> u64 {
+        self.connections
+            .running(host_id)
+            .map_or(0, |connection| connection.generation())
+    }
+
+    /// The cached authority when a new handshake can reuse it: still before its
+    /// renewal instant and comfortably before its signed expiry.
+    fn reusable_authority(
+        &self,
+        key: &str,
+        generation: u64,
+        now: i64,
+    ) -> Option<(Vec<u8>, AuthorityWindow)> {
+        let cached = self.cached_authority(key, generation)?;
+        // A *new* handshake must have enough signed validity left to finish:
+        // the Host re-checks `expires > now` when it verifies message 3, so a
+        // permit that expires mid-handshake would fail a slow but valid connect.
+        // The 70% renewal rule stays for established channels only.
+        let handshake_headroom = Self::authority_handshake_headroom();
+        match Self::authority_delivery_state(cached.generation, cached.renew_after, generation, now)
+        {
+            AuthorityDelivery::Fresh
+                if cached.expires_at_unix_ms.saturating_sub(now) > handshake_headroom =>
+            {
+                let window = cached.window();
+                Some((cached.raw, window))
+            }
+            // Past the renewal instant the next reuse triggers a background
+            // renewal; until then a fresh fetch keeps the new channel honest.
+            AuthorityDelivery::Fresh | AuthorityDelivery::Stale => None,
+            // `cached_authority` already dropped a generation-changed entry.
+            AuthorityDelivery::GenerationChanged => None,
+        }
+    }
+
+    /// Read the cached authority for `key`, dropping it when the Host restarted
+    /// (the staging area is per connection generation).
+    fn cached_authority(&self, key: &str, generation: u64) -> Option<CachedAuthority> {
         let mut deliveries = self
             .authority_deliveries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some((cached_generation, renew_after)) = deliveries.get(key).copied() else {
-            return false;
-        };
-        match Self::authority_delivery_state(cached_generation, renew_after, generation, now) {
-            AuthorityDelivery::Fresh => true,
-            AuthorityDelivery::GenerationChanged => {
-                // The Host restarts with a fresh in-memory staging area;
-                // the cached relay is no longer staged, so re-deliver.
-                deliveries.remove(key);
-                false
-            }
-            AuthorityDelivery::Stale => false,
+        let cached = deliveries.get(key).cloned()?;
+        if cached.generation != 0 && cached.generation != generation {
+            // The Host restarts with a fresh in-memory staging area; a permit
+            // staged on the previous connection is gone.
+            deliveries.remove(key);
+            return None;
         }
+        Some(cached)
     }
 
-    pub(super) async fn deliver_authority_with<F, Fut>(
+    fn store_authority(
+        &self,
+        key: &str,
+        session_id: &str,
+        generation: u64,
+        raw: &[u8],
+        window: AuthorityWindow,
+        now: i64,
+    ) -> CoreResult<()> {
+        let renew_after = Self::validate_authority_window(window, now)?;
+        let cached = CachedAuthority {
+            generation,
+            renew_after,
+            issued_at_unix_ms: window.issued_at_unix_ms,
+            expires_at_unix_ms: window.expires_at_unix_ms,
+            raw: raw.to_vec(),
+        };
+        let mut deliveries = self
+            .authority_deliveries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A new session never reuses another session's cached authority.
+        let prefix = format!("{session_id}|");
+        deliveries.retain(|existing, _| existing.starts_with(&prefix));
+        deliveries.insert(key.to_owned(), cached);
+        Ok(())
+    }
+
+    /// Fetch the signed authority for one handshake, sharing the per
+    /// `(session, host)` single-flight with concurrent callers.
+    pub(super) async fn authority_for_handshake_with<F, Fut>(
         &self,
         session_id: &str,
         host_id: &str,
-        fetch_and_relay: F,
-    ) -> CoreResult<()>
+        fetch: F,
+    ) -> CoreResult<(Vec<u8>, AuthorityWindow)>
     where
         F: FnOnce(i64) -> Fut,
-        Fut: std::future::Future<Output = CoreResult<AuthorityWindow>>,
+        Fut: std::future::Future<Output = CoreResult<(Vec<u8>, AuthorityWindow)>>,
     {
         let key = format!("{session_id}|{host_id}");
-        let generation = self
-            .connections
-            .running(host_id)
-            .map_or(0, |connection| connection.generation());
-        if self.authority_delivery_is_fresh(&key, generation, crate::util::now_unix_ms()) {
-            return Ok(());
+        let now = crate::util::now_unix_ms();
+        let generation = self.authority_connection_generation(host_id);
+        if let Some(cached) = self.reusable_authority(&key, generation, now) {
+            return Ok(cached);
         }
         let delivery_lock = self.authority_delivery_lock(&key, session_id);
         let _guard = delivery_lock.lock().await;
         let now = crate::util::now_unix_ms();
-        let generation = self
-            .connections
-            .running(host_id)
-            .map_or(0, |connection| connection.generation());
-        if self.authority_delivery_is_fresh(&key, generation, now) {
-            return Ok(());
+        let generation = self.authority_connection_generation(host_id);
+        if let Some(cached) = self.reusable_authority(&key, generation, now) {
+            return Ok(cached);
         }
-        let window = fetch_and_relay(now).await?;
-        let renew_after = Self::validate_authority_window(window, now)?;
-        let mut deliveries = self
-            .authority_deliveries
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // A new session never reuses another session's cached delivery.
-        let prefix = format!("{session_id}|");
-        deliveries.retain(|key, _| key.starts_with(&prefix));
-        deliveries.insert(key, (generation, renew_after));
-        Ok(())
+        let (raw, window) = fetch(now).await?;
+        // Malformed/expired windows keep their established error classes
+        // (`ProtocolIncompatible` / `AuthenticationRequired`) before the
+        // headroom rule below can mask them.
+        Self::validate_authority_window(window, now)?;
+        // The freshly fetched permit is subject to the same headroom rule as a
+        // reused one: the Host re-checks `expires > now` when it verifies
+        // message 3, so a short or clock-skewed permit would otherwise be
+        // staged by message 1 and rejected after message 2 as a terminal
+        // `Unauthorized`. Fail closed and retryable before anything is sent.
+        let remaining = window.expires_at_unix_ms.saturating_sub(now);
+        if remaining <= Self::authority_handshake_headroom() {
+            return Err(CoreError::Unavailable(format!(
+                "Host authority expires in {remaining}ms, before the channel handshake can finish"
+            )));
+        }
+        self.store_authority(&key, session_id, generation, &raw, window, now)?;
+        Ok((raw, window))
     }
 
-    /// Fetch the Cloud-signed scoped authority for this Host, relay it through
-    /// Access and cache it until its renewal instant.
+    /// Signed validity a permit needs before a *new* handshake may start it.
     ///
-    /// Only managed Cloud sessions carry one; standalone device tokens keep
-    /// working without an authority because the Host does not gate them.
-    pub(super) async fn deliver_authority(&self, host_id: &str) -> CoreResult<()> {
+    /// The Host verifies message 3 against `expires > now`, and the whole
+    /// handshake budget is [`crate::runtime::channel::HANDSHAKE_TIMEOUT_MS`], so
+    /// a permit with less than that plus the expiry margin left could expire
+    /// mid-handshake even though it is still valid at message 1.
+    fn authority_handshake_headroom() -> i64 {
+        crate::runtime::channel::HANDSHAKE_TIMEOUT_MS + AUTHORITY_EXPIRY_MARGIN_MS
+    }
+
+    /// Fetch the Cloud-signed scoped authority for this Host **without** any
+    /// Access relay, for carriage in SIGMA-I message 1.
+    ///
+    /// The raw `ScopedAuthority` bytes are exactly what Central signed; the Host
+    /// verifies them and stages the permit atomically with the handshake. Only
+    /// managed Cloud sessions carry one; a standalone device token returns
+    /// `Ok(None)` and the handshake sends an empty `scoped_authority`.
+    pub(super) async fn fetch_authority_for_handshake(
+        &self,
+        host_id: &str,
+    ) -> CoreResult<Option<HandshakeAuthority>> {
+        // `Ok(None)` (no authority staged, empty message-1 field) is only
+        // reachable for a standalone profile: `cloud_session_id` returns
+        // `AuthenticationRequired` for a Cloud-service instance with no
+        // retained App session, so a cloud-managed Host can never fall back to
+        // a legacy channel without an App-session proof through this path.
+        // (The Hub's `proof_expected` gate remains the authoritative dispatch
+        // guard for non-Core clients.)
+        let Some(session_id) = self.cloud_session_id()? else {
+            return Ok(None);
+        };
+        // Resolve the proof key first: it is the single source of truth for
+        // "this is a managed session we can prove". If the Access client fell
+        // back to a device token (or the retained key belongs to a superseded
+        // session) the handshake must fail now, before message 1 leaves a
+        // pending handshake on the Host, never after message 2.
+        let access = self.access_client().await?;
+        let proof_key = access
+            .session_proof_key()?
+            .ok_or(CoreError::AuthenticationRequired)?;
+        let session = session_id.clone();
+        let (raw, window) = self
+            .authority_for_handshake_with(&session_id, host_id, move |now| async move {
+                self.fetch_signed_authority(&session, host_id, now).await
+            })
+            .await?;
+        self.diagnostics
+            .record_stage("core", "authority", "staged", "none");
+        Ok(Some(HandshakeAuthority {
+            raw,
+            window,
+            proof_key,
+        }))
+    }
+
+    /// Fetch and validate one signed authority from Central. The window comes
+    /// from the signed message, never from local time.
+    async fn fetch_signed_authority(
+        &self,
+        session_id: &str,
+        host_id: &str,
+        now: i64,
+    ) -> CoreResult<(Vec<u8>, AuthorityWindow)> {
+        let config = self.require_config()?;
+        let account = self.account_client(false).await?;
+        let raw = account
+            .authority_for_host(host_id, &config.device_id)
+            .await?;
+        let authority =
+            <whalerein_proto::ScopedAuthority as prost::Message>::decode(raw.as_slice())
+                .map_err(|_| CoreError::ProtocolIncompatible)?;
+        if authority.session_id != session_id
+            || authority.host_id != host_id
+            || authority.device_id != config.device_id
+        {
+            return Err(CoreError::AuthenticationRequired);
+        }
+        let window = AuthorityWindow {
+            issued_at_unix_ms: authority.issued_at_unix_ms,
+            expires_at_unix_ms: authority.expires_at_unix_ms,
+        };
+        Self::validate_authority_window(window, now)?;
+        Ok((raw, window))
+    }
+
+    /// Fetch a fresh authority from Central and relay it through Access so the
+    /// Host refreshes the permit it staged for an already-installed channel.
+    ///
+    /// This is the renewal path only: a new channel carries the authority in
+    /// message 1 and never relays. The Access relay (`POST
+    /// /v1/hosts/{id}/authority`) remains the in-channel renewal mechanism the
+    /// Host keeps for a live channel that cannot re-handshake on every
+    /// `proof_expected` dispatch.
+    pub(super) async fn renew_authority_for_host(&self, host_id: &str) -> CoreResult<()> {
         let Some(session_id) = self.cloud_session_id()? else {
             return Ok(());
         };
-        let session = session_id.clone();
-        self.deliver_authority_with(&session_id, host_id, move |now| async move {
-            let config = self.require_config()?;
-            let account = self.account_client(false).await?;
-            let raw = account
-                .authority_for_host(host_id, &config.device_id)
-                .await?;
-            let authority =
-                <whalerein_proto::ScopedAuthority as prost::Message>::decode(raw.as_slice())
-                    .map_err(|_| CoreError::ProtocolIncompatible)?;
-            if authority.session_id != session
-                || authority.host_id != host_id
-                || authority.device_id != config.device_id
-            {
-                return Err(CoreError::AuthenticationRequired);
+        let key = format!("{session_id}|{host_id}");
+        // INVARIANT: this per-`(session, host)` delivery lock is what makes the
+        // Host's `issued_at` supersede rule safe. It is held across the whole
+        // mint *and* relay, so two renewals can never mint overlapping windows
+        // whose arrival order at the Host is reversed (the Host rejects a
+        // permit whose `issued_at` is not newer than the staged one as
+        // `authority superseded`). This method is the only caller of
+        // `relay_authority`; the handshake path carries the permit in message 1
+        // and never relays.
+        let delivery_lock = self.authority_delivery_lock(&key, &session_id);
+        let _guard = delivery_lock.lock().await;
+        let now = crate::util::now_unix_ms();
+        let generation = self.authority_connection_generation(host_id);
+        if let Some(cached) = self.cached_authority(&key, generation) {
+            // Another caller (or the background task) already refreshed it: a
+            // renewal is only skipped while the cached entry is before its
+            // renewal instant, not merely while it is unexpired.
+            if now < cached.renew_after {
+                return Ok(());
             }
-            let window = AuthorityWindow {
-                issued_at_unix_ms: authority.issued_at_unix_ms,
-                expires_at_unix_ms: authority.expires_at_unix_ms,
-            };
-            Self::validate_authority_window(window, now)?;
-            let access = self.access_client().await?;
-            access.relay_authority(host_id, &raw).await?;
-            self.diagnostics
-                .record_stage("core", "authority", "staged", "none");
-            Ok(window)
+        }
+        let (raw, window) = self
+            .fetch_signed_authority(&session_id, host_id, now)
+            .await?;
+        let access = self.access_client().await?;
+        // INVARIANT: the relay is issued under the delivery lock acquired
+        // above, and the cache is updated before that guard is dropped, so the
+        // Host observes renewals in mint order and never sees a superseded
+        // permit for this scope.
+        access.relay_authority(host_id, &raw).await?;
+        self.diagnostics
+            .record_stage("core", "authority", "renewed", "none");
+        self.store_authority(&key, &session_id, generation, &raw, window, now)?;
+        Ok(())
+    }
+
+    /// Begin the per `(session, host)` single-flight gate for one background
+    /// renewal. `None` means a renewal for the same Host is already running.
+    fn begin_authority_renewal(&self, key: &str) -> Option<AuthorityRenewalGuard> {
+        let mut renewals = self
+            .authority_renewals
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !renewals.insert(key.to_owned()) {
+            return None;
+        }
+        Some(AuthorityRenewalGuard {
+            renewals: self.authority_renewals.clone(),
+            key: key.to_owned(),
         })
-        .await
+    }
+
+    /// Spawn one non-blocking, single-flight authority renewal.
+    ///
+    /// A synchronous/FFI caller may drive `Core` outside a Tokio runtime;
+    /// `tokio::spawn` would panic there, so the background path is skipped and
+    /// the blocking renewal decision remains the safety net.
+    fn spawn_background_authority_renewal(&self, host_id: &str, key: String) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let Some(guard) = self.begin_authority_renewal(&key) else {
+            return;
+        };
+        #[cfg(test)]
+        self.authority_renewal_spawns
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let core = self.clone();
+        let host_id = host_id.to_owned();
+        tokio::spawn(async move {
+            let _guard = guard;
+            // Background renewal failure must never fail the caller's reuse;
+            // the next renewal decision retries while the permit is valid.
+            let _ = core.renew_authority_for_host(&host_id).await;
+        });
+    }
+
+    /// Keep the authority staged on a reused channel fresh.
+    ///
+    /// A channel is reused without a handshake, so this is the only place that
+    /// can notice the 60s permit decaying under it. Past 70% of the signed
+    /// lifetime the renewal runs in the background (the caller is never
+    /// blocked); only an expired or nearly expired permit is renewed inline,
+    /// because the next `proof_expected` dispatch would otherwise be refused.
+    async fn maintain_authority_for_reuse(&self, host_id: &str) -> CoreResult<()> {
+        let Some(session_id) = self.cloud_session_id()? else {
+            return Ok(());
+        };
+        let key = format!("{session_id}|{host_id}");
+        let now = crate::util::now_unix_ms();
+        let generation = self.authority_connection_generation(host_id);
+        let Some(cached) = self.cached_authority(&key, generation) else {
+            // No permit is tracked for this channel: refresh it in the
+            // background so later `proof_expected` dispatches stay authorized.
+            self.spawn_background_authority_renewal(host_id, key);
+            return Ok(());
+        };
+        match Self::authority_renewal_decision(cached.window(), now) {
+            AuthorityRenewal::None => Ok(()),
+            AuthorityRenewal::Background => {
+                self.spawn_background_authority_renewal(host_id, key);
+                Ok(())
+            }
+            AuthorityRenewal::Blocking => self.renew_authority_for_host(host_id).await,
+        }
+    }
+
+    /// Drop every cached signed authority and any in-flight renewal marker.
+    ///
+    /// Called on identity reset and key rotation so a forgotten or replaced
+    /// profile cannot leave Cloud-issued permits (or the sessions that name
+    /// them) resident in memory. Sign-out and Host revocation clear the same
+    /// state on their own paths.
+    pub(super) fn clear_authority_state(&self) {
+        self.authority_deliveries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.authority_renewals
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+
+    /// Install a synthetic cached authority so a test can place the renewal
+    /// decision at an exact point of its signed lifetime without waiting.
+    #[cfg(test)]
+    pub(super) fn cache_authority_for_test(
+        &self,
+        session_id: &str,
+        host_id: &str,
+        issued_at_unix_ms: i64,
+        expires_at_unix_ms: i64,
+        raw: Vec<u8>,
+    ) -> CoreResult<()> {
+        let generation = self.authority_connection_generation(host_id);
+        let key = format!("{session_id}|{host_id}");
+        self.store_authority(
+            &key,
+            session_id,
+            generation,
+            &raw,
+            AuthorityWindow {
+                issued_at_unix_ms,
+                expires_at_unix_ms,
+            },
+            crate::util::now_unix_ms(),
+        )
     }
 
     pub(crate) async fn ensure_channel(
@@ -383,18 +756,12 @@ impl Core {
         force_new: bool,
         stale_channel_id: Option<&str>,
     ) -> CoreResult<crate::security::SecureChannel> {
-        // A live channel outlives the scoped authority (24h vs 60s), so every
-        // command path refreshes the authority before reusing the channel. The
-        // per-(session,host) cache makes a fresh call a cheap mutex read.
         #[cfg(test)]
         let legacy_http = self
             .legacy_http_queries
             .load(std::sync::atomic::Ordering::Relaxed);
         #[cfg(not(test))]
         let legacy_http = false;
-        if !legacy_http {
-            self.deliver_authority(host_id).await?;
-        }
         if !force_new && stale_channel_id.is_none() && !self.runtime.is_revoked() {
             // The cached channel is only reusable while the transport
             // generation that negotiated it is still current; an Access
@@ -407,6 +774,14 @@ impl Core {
                         .channel(host_id)
                         .filter(|channel| !channel.rotation_required())
                     {
+                        // A live channel outlives the scoped authority (hours vs
+                        // 60s). This is the only point that can notice the
+                        // permit decaying under a reused channel, so keep it
+                        // fresh without re-handshaking. Standalone sessions
+                        // carry no authority at all.
+                        if !legacy_http {
+                            self.maintain_authority_for_reuse(host_id).await?;
+                        }
                         return Ok(channel);
                     }
                 }
@@ -415,10 +790,7 @@ impl Core {
         self.diagnostics
             .record_stage("core", "handshake", "started", "none");
         #[cfg(test)]
-        if self
-            .legacy_http_queries
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
+        if legacy_http {
             let config = self.require_config()?;
             let identity = self.device_identity()?;
             let access = self.access_client().await?;
@@ -436,10 +808,6 @@ impl Core {
             )
             .await;
         }
-        // A managed session needs its Cloud-issued scoped authority staged on
-        // the Host before the session proof and before any command can route.
-        // Fail closed: a missing authority aborts channel establishment.
-        self.deliver_authority(host_id).await?;
         let handshake = async {
             let config = self.require_config()?;
             let identity = self.device_identity()?;
@@ -449,25 +817,39 @@ impl Core {
             // inside the authenticated Noise hello; the Host checks it against
             // its own active snapshot. A legacy profile sends nothing.
             let grant_id = config.host_grant_id_for(host_id).map(str::to_owned);
-            // Ordering: the authorized WebSocket subscription and receive-budget
-            // readiness come first; pinned Noise then travels on the same
-            // connection's query/reply lane.
-            let (connection, ()) = self
-                .ready_host_transport(
-                    host_id,
-                    self.cloud_transport().await?,
-                    &Cancellation::new(),
-                    |_| (),
-                )
-                .await
-                .inspect_err(|error| {
-                    self.diagnostics.record_stage(
-                        error.source_layer(),
-                        "ws_subscription",
-                        "unavailable",
-                        error.code(),
-                    );
-                })?;
+            let regional = self.cloud_transport().await?;
+            // The Cloud-signed authority and the authorized WebSocket
+            // subscription are independent, so a cold connect pays for
+            // `max(authority, ws_ready)` instead of their sum. `join!` is used
+            // deliberately instead of `try_join!`: dropping the losing branch
+            // would cancel a partially-started shared Host connection, so both
+            // futures are allowed to settle and the error precedence is applied
+            // explicitly afterwards. That precedence is the serial order this
+            // replaced (authority first, then transport readiness), so a caller
+            // observes the same `CoreError` a serial run would have produced.
+            let cancellation = Cancellation::new();
+            let (authority, ready) = tokio::join!(
+                self.fetch_authority_for_handshake(host_id),
+                self.ready_host_transport(host_id, regional, &cancellation, |_| ()),
+            );
+            let authority = authority?;
+            let (connection, ()) = ready.inspect_err(|error| {
+                self.diagnostics.record_stage(
+                    error.source_layer(),
+                    "ws_subscription",
+                    "unavailable",
+                    error.code(),
+                );
+            })?;
+            let signed_authority =
+                authority
+                    .as_ref()
+                    .map(|authority| crate::runtime::channel::ChannelAuthority {
+                        raw: authority.raw.as_slice(),
+                        issued_at_unix_ms: authority.window.issued_at_unix_ms,
+                        expires_at_unix_ms: authority.window.expires_at_unix_ms,
+                        proof_key: &authority.proof_key,
+                    });
             if let Some(stale) = stale_channel_id {
                 ensure_channel_after_on(
                     &self.runtime,
@@ -479,6 +861,7 @@ impl Core {
                     stale,
                     Some(&expected),
                     grant_id.as_deref(),
+                    signed_authority,
                 )
                 .await
             } else {
@@ -492,6 +875,7 @@ impl Core {
                     force_new,
                     Some(&expected),
                     grant_id.as_deref(),
+                    signed_authority,
                 )
                 .await
             }

@@ -355,6 +355,40 @@ class SessionListViewModelTest : ConversationTestBase() {
     }
 
     @Test
+    @DisplayName("AC-08.create confirmed session without details still routes by identity")
+    fun ac08CreateWithoutDetails() = runTest(dispatcher) {
+        val h = Harness()
+        h.model.open(h.host)
+        advanceUntilIdle()
+
+        val createdSession = SessionRef(h.host, SessionId("created-1"))
+        // The port contract allows a null details read: the confirmed identity is
+        // the whole create result, so cold-start-sensitive callers can skip the
+        // follow-up round trip.
+        h.port.createOutcome = Outcome.Success(CreatedSession(createdSession, details = null))
+        h.model.createDefault()
+        advanceUntilIdle()
+
+        val created = h.model.state.value.create
+        assertInstanceOf(CreateSessionUiState.Created::class.java, created)
+        assertEquals(createdSession, (created as CreateSessionUiState.Created).session)
+
+        // The identity is added with an identity-only summary and selected.
+        val row = h.model.state.value.sessions.first {
+            it.sessionId == SessionId("created-1")
+        }
+        assertNull(row.title)
+        assertEquals(SessionId("created-1"), h.model.state.value.selectedSessionId)
+
+        // A missing details read stays retryable and never triggers a second create.
+        assertInstanceOf(
+            SessionDetailsUiState.Unavailable::class.java,
+            h.model.state.value.details,
+        )
+        assertEquals(1, h.port.createCalls.size)
+    }
+
+    @Test
     @DisplayName("AC-08.fork latest completed turn displays the confirmed child without execution")
     fun ac08Fork() = runTest(dispatcher) {
         val h = Harness()

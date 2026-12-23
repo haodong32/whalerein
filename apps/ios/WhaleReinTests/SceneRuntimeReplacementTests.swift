@@ -27,7 +27,7 @@ struct SceneRuntimeReplacementTests {
 
         await runtime.launchRestore()
         await runtime.handleScenePhase(.background)
-        #expect(runtime.isPrivacyShieldVisible)
+        #expect(runtime.scene.observationSuspended)
 
         // The OS delivers foreground while the instance switch is about to
         // replace the runtime generation. The resume is queued for the old one.
@@ -37,14 +37,13 @@ struct SceneRuntimeReplacementTests {
 
         #expect(code == nil)
         #expect(
-            !runtime.isPrivacyShieldVisible,
-            "a skipped resume caused by runtime replacement must not leave the privacy shield stuck"
+            runtime.scene.isActiveAndResumed,
+            "a skipped resume caused by runtime replacement must not leave observation suspended"
         )
-        #expect(runtime.scene.isActiveAndResumed)
     }
 
-    @Test("background then instance switch then foreground leaves the shield cleared")
-    func backgroundInstanceSwitchThenActiveReleasesShield() async throws {
+    @Test("background then instance switch then foreground reconciles the suspension")
+    func backgroundInstanceSwitchThenActiveResumesObservation() async throws {
         let (runtime, directory) = try makePatrolRuntime()
         defer { try? FileManager.default.removeItem(at: directory) }
 
@@ -54,7 +53,6 @@ struct SceneRuntimeReplacementTests {
         await runtime.handleScenePhase(.active)
 
         #expect(code == nil)
-        #expect(!runtime.isPrivacyShieldVisible)
         #expect(runtime.scene.isActiveAndResumed)
     }
 
@@ -69,7 +67,6 @@ struct SceneRuntimeReplacementTests {
 
         #expect(code == nil)
         let bridge = try #require(runtime.bridge)
-        #expect(runtime.isPrivacyShieldVisible)
         #expect(runtime.scene.observationSuspended)
         #expect(runtime.conversation != nil)
 
@@ -89,7 +86,6 @@ struct SceneRuntimeReplacementTests {
                 && bridge.conversation?.availability == .live
         }
         #expect(opened, "the foreground resume must open the deferred conversation exactly once")
-        #expect(!runtime.isPrivacyShieldVisible)
         #expect(runtime.scene.isActiveAndResumed)
     }
 
@@ -107,7 +103,6 @@ struct SceneRuntimeReplacementTests {
         await resume.value
 
         #expect(applied)
-        #expect(!runtime.isPrivacyShieldVisible)
         #expect(runtime.scene.isActiveAndResumed)
     }
     #endif

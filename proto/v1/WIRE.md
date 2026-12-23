@@ -414,7 +414,14 @@ carries Msg 1 and returns Msg 2. The second carries Msg 3 and returns an empty
 successful result after admission. The Host rejects empty or mismatching
 `ChannelHello.grant_id` at Msg 1 and snapshots the authorized Device identity.
 Msg 3 proves possession of both keys and the Host rechecks the same grant
-before installing the channel.
+before installing the channel. A brand-new managed Cloud channel also stages
+its `ScopedAuthority` in `ChannelHello.scoped_authority` at Msg 1 and binds its
+`SessionProof` in the `ChannelFinish` payload of Msg 3, so channel
+authentication, authorization and session binding complete in those two calls.
+A fresh channel therefore needs no Authority relay request and no
+post-handshake proof request. An already-established managed channel keeps its
+short-lived permit current through the in-channel Access relay described under
+Authority below; it does not re-handshake for a renewal.
 
 The protocol label is
 `WhaleRein_SIGMA_I_X25519_MLKEM768_Ed25519_MLDSA65_ChaChaPoly_SHA256`.
@@ -427,7 +434,15 @@ component in its listed order. X25519 shared secrets must be nonzero.
    Mix all three fields. HKDF-SHA256 expands the 32-byte ephemeral seed
    under salt `whalerein/v1/ephemeral` with info
    `whalerein/v1/ephemeral/x25519` (32 bytes) and
-   `whalerein/v1/ephemeral/mlkem768` (64 bytes).
+   `whalerein/v1/ephemeral/mlkem768` (64 bytes). A brand-new managed Cloud
+   channel additionally carries the serialized Cloud-signed `ScopedAuthority`
+   in `ChannelHello.scoped_authority`, fetched from Central for this handshake
+   and not relayed by Access. The Host verifies its issuer signature, exact
+   Host/Device/session scope and absolute expiry against the pinned authority
+   key before staging it atomically with the hello; an invalid, superseded or
+   expired authority fails the handshake at Msg 1 and never becomes usable.
+   Standalone sessions, legacy sessions and in-channel renewals leave the
+   field absent.
 2. **Msg 2** begins with the 32-byte Host ephemeral X25519 public key and
    1,088-byte ML-KEM-768 ciphertext. Mix both fields to obtain `h_ke`.
    HKDF-Extract uses `h_ke` as salt and `ss_x25519 || ss_mlkem768` as input.
@@ -446,8 +461,27 @@ ML-DSA-65 signature (3,309 bytes) and payload. Both signatures cover the role
 label (`whalerein/v1/sig/responder` or `whalerein/v1/sig/initiator`), the
 corresponding pre-ciphertext transcript hash, both public keys, and
 `uint32_be(payload_length) || payload`. Core verifies the Host fingerprint
-before sending Msg 3. `ChannelReady` is the Msg 2 payload and Msg 3 has an
-empty application payload for channel establishment.
+before sending Msg 3. `ChannelReady` is the Msg 2 payload and `ChannelFinish`
+is the Msg 3 payload for channel establishment; its `session_proof` field is
+absent when the session has no App-session proof.
+
+`ChannelFinish.session_proof` carries a serialized `SessionProof` whose
+signature covers the pre-finish transcript hash `h_msg2` (`msg1 || msg2`)
+together with the session, Host, Device, channel ID and validity window. The
+responder verifies it against the `session_proof_public_key` bound by the
+`ScopedAuthority` staged with Msg 1 before it installs the channel. The proof
+travels inside the encrypted and Device-signed Msg 3, so it adds no extra
+flight and cannot be stripped, altered or replayed: `h_msg2` is unique per
+handshake and differs from `h_final`, which additionally mixes Msg 3 and
+remains the only transcript input to the traffic-key split.
+
+The former out-of-band proof registration `POST /v1/sessions/{session_id}/proof`
+is deprecated for this release. Core embeds the proof in Msg 3 instead, so the
+route is dead: no supported client calls it, and Access relays a submitted
+proof without verifying or granting a channel from it. It stays registered for
+rolling-upgrade safety and is removed in the next coordinated protocol
+cutover, once every supported Core build carries the proof inside
+`ChannelFinish`.
 
 The Device picks a fresh random channel ID and binds it through the
 prologue. A channel must rotate at 24 hours or at 1,048,576 records in either
@@ -1046,12 +1080,13 @@ POST   /v1/pairing/invitations        host signature (no bearer)
 POST   /v1/pairing/claims              token in body
 GET    /v1/hosts                       device bearer token
 GET    /v1/hosts/{host_id}/authority    device bearer token
-POST   /v1/hosts/{host_id}/authority    device bearer token (Cloud-signed ScopedAuthority relay)
+POST   /v1/hosts/{host_id}/authority    device bearer token (in-channel ScopedAuthority renewal relay)
 GET    /v1/hosts/{host_id}/directory    invitation token (pre-pair display metadata)
 DELETE /v1/devices/{device_id}          device bearer token (self) or admin
 POST   /v1/hosts/{host_id}/devices/{device_id}/revocation  host signature
 POST   /v1/enrollments/hosts           portable authorization + Host proof
 POST   /v1/enrollments/devices/pairing  Cloud authorization and SIGMA-I proof
+POST   /v1/sessions/{session_id}/proof  device bearer token (deprecated; Core carries the proof in SIGMA-I Msg 3)
 GET    /v1/operations/{operation_id}   admin bearer (original-endpoint proof pending)
 POST   /v1/relay/objects               Host authority or Device bearer token
 PUT    /v1/relay/objects/{object_id}   Host authority or Device bearer token
@@ -2229,13 +2264,20 @@ temporary ciphertext.
 - **Authority.** `ScopedAuthority` v2 binds issuer, environment, workspace,
   Host, Device, App session, the immutable App-session proof key, policy
   revision and an absolute expiry that Central clamps to 60 seconds by default
-  (configurable, never above 300 seconds). It is client-delivered: Core fetches it from
-  `POST /api/v1/client/hosts/{host_id}/authority`, relays it to Access at
-  `POST /v1/hosts/{host_id}/authority`, and the Host verifies the signature,
-  scope and expiry before staging it. Access tracks no authority delivery
-  state. A renewal never replaces the proof key or extends beyond the
-  committed maximum, and an authority older than the staged one for the same
-  session is rejected. Cloud's authority relay distinguishes a Host/grant
+  (configurable, never above 300 seconds). It is client-delivered. For a
+  brand-new channel, Core fetches it from
+  `POST /api/v1/client/hosts/{host_id}/authority` and carries the serialized
+  message in `ChannelHello.scoped_authority` on SIGMA-I Msg 1 without an Access
+  relay hop; the Host verifies the signature, scope and expiry and stages it
+  atomically with the hello before it admits Msg 3. An established managed
+  channel renews the permit in-channel: Core re-fetches it from Central and
+  relays the refreshed message through the live Access route
+  `POST /v1/hosts/{host_id}/authority`, Access forwards it as
+  `RequestKind::AUTHORITY`, and the Host stages it for subsequent
+  `proof_expected` dispatches. Access tracks no authority delivery state. A
+  renewal never replaces the proof key or extends beyond the committed
+  maximum, and an authority older than the staged one for the same session is
+  rejected. Cloud's authority relay distinguishes a Host/grant
   refusal (`403 scope_revoked` with `"scope":"host"`), a session-scoped refusal
   for a revoked/expired App session, disabled account or legacy session-scope
   fence (`403 scope_revoked` with `"scope":"session"`), and global Device

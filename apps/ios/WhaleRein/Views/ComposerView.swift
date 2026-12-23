@@ -139,7 +139,6 @@ struct ComposerView: View {
                 sessionId: sessionId,
                 source: .active
             )
-                .privacyShieldFromEnvironment()
         }
         .task(id: "\(hostId)/\(sessionId)/\(isOnlineSynced)") {
             guard isOnlineSynced else { return }

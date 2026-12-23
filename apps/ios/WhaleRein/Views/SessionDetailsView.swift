@@ -68,7 +68,6 @@ struct SessionDetailsView: View {
                         sessionId: sessionId,
                         source: .inspection
                     )
-                        .privacyShieldFromEnvironment()
                 }
             }
         }

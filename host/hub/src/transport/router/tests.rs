@@ -28,6 +28,7 @@ use crate::transport::crypto::{
 use crate::{AuthorityId, DeviceId, Hub, HubConfig, Rights, ServiceMode};
 
 mod attachments;
+mod authority_handshake;
 mod catalog;
 mod pairing;
 mod revocations;
@@ -102,6 +103,15 @@ impl FixtureHandshake {
         self.peer = Some(peer);
         Ok(len)
     }
+
+    /// Transcript hash after Msg 1 and Msg 2, the value a managed session's
+    /// `SessionProof` signs over. Available once the initiator consumed Msg 2.
+    fn pre_finish_transcript_hash(&self) -> [u8; 32] {
+        self.peer
+            .as_ref()
+            .expect("the initiator consumed Msg 2")
+            .pre_finish_transcript_hash()
+    }
 }
 
 struct Device {
@@ -116,6 +126,9 @@ struct Device {
     ready: Option<whalerein_proto::ChannelReady>,
     /// Whether this fixture client advertises `ChannelHello.catalog_changed_events`.
     catalog_changed_events: bool,
+    /// Serialized Cloud-signed `ScopedAuthority` this client puts in
+    /// `ChannelHello.scoped_authority`. Empty keeps standalone/legacy behavior.
+    scoped_authority: Vec<u8>,
     /// Grant generation Access stamps on requests for this device.
     grant_generation: u64,
 }
@@ -140,6 +153,7 @@ impl Device {
             ready: None,
             grant_id: String::new(),
             catalog_changed_events: false,
+            scoped_authority: Vec::new(),
             grant_generation: 0,
         }
     }
@@ -172,6 +186,7 @@ impl Device {
             routing_version,
             grant_id: self.grant_id.clone(),
             catalog_changed_events: self.catalog_changed_events,
+            scoped_authority: self.scoped_authority.clone(),
         };
         let mut message = vec![0u8; 12288];
         let len = self
@@ -448,6 +463,121 @@ async fn establish(router: &HostRouter, device: &mut Device) {
         second.status,
         whalerein_proto::OnlineStatus::Succeeded as i32,
         "{second:?}"
+    );
+}
+
+/// Serialize one Msg 3 application payload. `None` produces an empty
+/// `ChannelFinish` (zero bytes), which is exactly the pre-existing empty Msg 3
+/// payload a standalone/legacy session sends.
+fn channel_finish_payload(proof: Option<&whalerein_proto::SessionProof>) -> Vec<u8> {
+    whalerein_proto::ChannelFinish {
+        session_proof: proof.map(|proof| proof.encode_to_vec()).unwrap_or_default(),
+    }
+    .encode_to_vec()
+}
+
+/// Sign one `SessionProof` over the canonical Core/Access text with the
+/// App-session proof key.
+#[allow(clippy::too_many_arguments)]
+fn session_proof(
+    signing: &ed25519_dalek::SigningKey,
+    session: &str,
+    host: &str,
+    device: &str,
+    channel: &str,
+    transcript_hash: &[u8; 32],
+    issued_at_unix_ms: i64,
+    expires_at_unix_ms: i64,
+) -> whalerein_proto::SessionProof {
+    use ed25519_dalek::Signer as _;
+    let mut proof = whalerein_proto::SessionProof {
+        session_id: session.into(),
+        host_id: host.into(),
+        device_id: device.into(),
+        channel_id: channel.into(),
+        transcript_hash: transcript_hash.to_vec(),
+        issued_at_unix_ms,
+        expires_at_unix_ms,
+        signature: Vec::new(),
+    };
+    let canonical = super::session_proof_canonical(
+        &proof.session_id,
+        &proof.host_id,
+        &proof.device_id,
+        &proof.channel_id,
+        transcript_hash,
+        issued_at_unix_ms,
+        expires_at_unix_ms,
+    );
+    proof.signature = signing.sign(canonical.as_bytes()).to_bytes().to_vec();
+    proof
+}
+
+/// Drive SIGMA-I Msg 1 with `authority` in `ChannelHello.scoped_authority` and
+/// assert the Host accepted it. The returned hash is the pre-finish transcript
+/// hash the Msg 3 proof must sign.
+async fn managed_hello(
+    router: &HostRouter,
+    device: &mut Device,
+    authority: &whalerein_proto::ScopedAuthority,
+) -> [u8; 32] {
+    device.begin(router.host_id());
+    device.scoped_authority = authority.encode_to_vec();
+    let hello = device.hello(router.host_id(), ROUTING_VERSION);
+    let first = router
+        .handle(request("r1", RequestKind::Handshake, device, hello))
+        .await
+        .unwrap();
+    assert_eq!(
+        first.status,
+        whalerein_proto::OnlineStatus::Succeeded as i32,
+        "{first:?}"
+    );
+    device.finish(&first.result_body);
+    device.handshake.pre_finish_transcript_hash()
+}
+
+/// Seal `payload` as Msg 3 and hand it to the Host.
+async fn finish_channel(router: &HostRouter, device: &mut Device, payload: &[u8]) -> HostResult {
+    let mut message = vec![0u8; 12288];
+    let len = device
+        .handshake
+        .write_message(payload, &mut message)
+        .unwrap();
+    message.truncate(len);
+    device.complete();
+    router
+        .handle(request("r2", RequestKind::Handshake, device, message))
+        .await
+        .unwrap()
+}
+
+/// Complete a managed channel exactly as Core does: authority in Msg 1, then a
+/// correctly signed `SessionProof` in `ChannelFinish` as Msg 3.
+async fn establish_managed(
+    router: &HostRouter,
+    device: &mut Device,
+    authority: &whalerein_proto::ScopedAuthority,
+    proof_key: &ed25519_dalek::SigningKey,
+) {
+    let hash = managed_hello(router, device, authority).await;
+    let now = crate::util::now_unix_ms();
+    let proof = session_proof(
+        proof_key,
+        &authority.session_id,
+        router.host_id(),
+        &device.id,
+        &device.channel_id,
+        &hash,
+        now,
+        now + 30_000,
+    );
+    let payload = channel_finish_payload(Some(&proof));
+    let result = finish_channel(router, device, &payload).await;
+    assert_eq!(
+        result.status,
+        whalerein_proto::OnlineStatus::Succeeded as i32,
+        "{result:?}"
     );
 }
 
@@ -8977,22 +9107,61 @@ fn signed_authority(
     workspace: &str,
     session: &str,
 ) -> whalerein_proto::ScopedAuthority {
-    use ed25519_dalek::Signer as _;
     let now = crate::util::now_unix_ms();
+    signed_authority_with_proof_key(route, signing, workspace, session, [3u8; 32], now)
+}
+
+/// A Cloud-signed permit with a caller-chosen immutable App-session proof key
+/// and `issued_at`.
+fn signed_authority_with_proof_key(
+    route: &super::CloudRoute,
+    signing: &ed25519_dalek::SigningKey,
+    workspace: &str,
+    session: &str,
+    proof_public_key: [u8; 32],
+    issued_at_unix_ms: i64,
+) -> whalerein_proto::ScopedAuthority {
+    signed_authority_parts(
+        route,
+        signing,
+        workspace,
+        session,
+        "authority-1",
+        PHONE,
+        proof_public_key,
+        issued_at_unix_ms,
+        issued_at_unix_ms + 30_000,
+    )
+}
+
+/// Fully parameterized permit for idempotency/supersede tests.
+#[allow(clippy::too_many_arguments)]
+fn signed_authority_parts(
+    route: &super::CloudRoute,
+    signing: &ed25519_dalek::SigningKey,
+    workspace: &str,
+    session: &str,
+    authority_id: &str,
+    device: &str,
+    proof_public_key: [u8; 32],
+    issued_at_unix_ms: i64,
+    expires_at_unix_ms: i64,
+) -> whalerein_proto::ScopedAuthority {
+    use ed25519_dalek::Signer as _;
     let mut authority = whalerein_proto::ScopedAuthority {
         auth_version: "whalerein/v1/scoped-authority-v2".into(),
-        authority_id: "authority-1".into(),
+        authority_id: authority_id.into(),
         issuer: route.issuer.clone(),
         audience: route.audience.clone(),
         environment: route.environment.clone(),
         workspace_id: workspace.into(),
         host_id: "host-1".into(),
-        device_id: PHONE.into(),
+        device_id: device.into(),
         session_id: session.into(),
-        session_proof_public_key: vec![3u8; 32],
+        session_proof_public_key: proof_public_key.to_vec(),
         policy_revision: "r1".into(),
-        issued_at_unix_ms: now,
-        expires_at_unix_ms: now + 30_000,
+        issued_at_unix_ms,
+        expires_at_unix_ms,
         key_id: "key-1".into(),
         signature: Vec::new(),
     };

@@ -12,6 +12,20 @@ import (
 
 const devicePresencePrefix = "presence/device/"
 
+// Host request publish bounds. A publish to a Host that is genuinely offline
+// must fail immediately instead of making the client wait out its own timeout,
+// while a short reconnect blip and the warm-up after an Access restart still
+// tolerate the Host reconnecting.
+const (
+	// hostReconnectGraceWindow is how long one Host request publish waits for a
+	// Host that this node observed online and that has just disconnected.
+	hostReconnectGraceWindow = 2 * time.Second
+	// registryStartupGrace covers the window after an Access start in which
+	// every Host is still expected to reconnect, so an unknown Host is not yet
+	// proof that it is offline.
+	registryStartupGrace = 5 * time.Second
+)
+
 // Registry owns live connections, channel subscriptions and presence.
 //
 // It is the whole routing table: Access publishes into it in-process, so there
@@ -23,6 +37,17 @@ type Registry struct {
 	connChannels map[*Conn]map[string]struct{}
 	hosts        map[string]int
 	devices      map[string]int
+	// startedAt is when this registry was created, i.e. when this Access
+	// process started. Hosts are tolerated while they reconnect during
+	// registryStartupGrace.
+	startedAt time.Time
+	// hostDisconnectedAt records, per Host, when its last admitted Host
+	// connection was removed. A Host request publish uses it to tell a short
+	// reconnect blip from a Host that is genuinely offline.
+	hostDisconnectedAt map[string]time.Time
+	// now is the clock of the offline fast-fail decision. It is time.Now in
+	// production and a deterministic clock in tests.
+	now func() time.Time
 	// subChanged is closed and replaced whenever a channel gains a subscriber,
 	// waking any publishHostRequestAcknowledged caller without busy-polling.
 	subChanged chan struct{}
@@ -63,14 +88,17 @@ type presenceSeq struct {
 
 func newRegistry() *Registry {
 	return &Registry{
-		conns:        map[*Conn]struct{}{},
-		channels:     map[string]map[*Conn]struct{}{},
-		connChannels: map[*Conn]map[string]struct{}{},
-		hosts:        map[string]int{},
-		devices:      map[string]int{},
-		fences:       map[string]uint64{},
-		seqs:         map[string]*presenceSeq{},
-		subChanged:   make(chan struct{}),
+		conns:              map[*Conn]struct{}{},
+		channels:           map[string]map[*Conn]struct{}{},
+		connChannels:       map[*Conn]map[string]struct{}{},
+		hosts:              map[string]int{},
+		devices:            map[string]int{},
+		startedAt:          time.Now(),
+		hostDisconnectedAt: map[string]time.Time{},
+		fences:             map[string]uint64{},
+		seqs:               map[string]*presenceSeq{},
+		subChanged:         make(chan struct{}),
+		now:                time.Now,
 	}
 }
 
@@ -106,12 +134,18 @@ func (r *Registry) add(conn *Conn) bool {
 	conn.fence = r.fences[principalKey(conn.principal)]
 	switch conn.principal.Kind {
 	case KindHost:
-		r.hosts[conn.principal.HostID]++
-		if conn.principal.HostID != "" {
+		hostID := conn.principal.HostID
+		// A live Host connection clears the recorded disconnect so a publish
+		// does not treat the Host as offline during the reconnect grace window.
+		if hostID != "" && r.hosts[hostID] == 0 {
+			delete(r.hostDisconnectedAt, hostID)
+		}
+		r.hosts[hostID]++
+		if hostID != "" {
 			// A Host is bound to one fixed HostID at handshake time; auto-subscribe
 			// its fixed inbound channels so it can receive traffic immediately
 			// without an extra SUBSCRIBE/ACK round trip.
-			for _, ch := range hostFixedChannels(conn.principal.HostID) {
+			for _, ch := range hostFixedChannels(hostID) {
 				r.addChannelLocked(conn, ch)
 			}
 			r.notifySubscribersLocked()
@@ -212,11 +246,20 @@ func (r *Registry) remove(conn *Conn) bool {
 	delete(r.connChannels, conn)
 	switch conn.principal.Kind {
 	case KindHost:
-		if r.hosts[conn.principal.HostID] > 0 {
-			r.hosts[conn.principal.HostID]--
-		}
-		if r.hosts[conn.principal.HostID] == 0 {
-			delete(r.hosts, conn.principal.HostID)
+		hostID := conn.principal.HostID
+		if count := r.hosts[hostID]; count > 0 {
+			count--
+			if count == 0 {
+				delete(r.hosts, hostID)
+				// Record when the last admitted Host connection went away so a
+				// Host request publish can tolerate a short reconnect blip and
+				// fail immediately once the grace window has expired.
+				if hostID != "" {
+					r.hostDisconnectedAt[hostID] = nowFrom(r.now)
+				}
+			} else {
+				r.hosts[hostID] = count
+			}
 		}
 	case KindDevice:
 		if r.devices[conn.principal.DeviceID] > 0 {
@@ -329,18 +372,77 @@ func (r *Registry) publishWithCode(channel string, body []byte, correlation stri
 	r.publishFromWithCode(Publisher{}, 0, channel, body, correlation, reliable, deadline, errorCode)
 }
 
+// nowFrom resolves the optional injectable registry clock. A nil clock is the
+// wall clock, which keeps struct-literal registries in tests working.
+func nowFrom(clock func() time.Time) time.Time {
+	if clock != nil {
+		return clock()
+	}
+	return time.Now()
+}
+
+// hostRequestOfflineWait decides how long one Host request publish may keep
+// waiting for a live Host subscriber after it observed that the channel has
+// none. It reports failFast when the Host is genuinely offline on this node, so
+// the caller returns without starting a timer, and bounded=false only for a
+// channel that is not a canonical Host channel, where the caller keeps the
+// legacy wait-until-context behavior.
+func (r *Registry) hostRequestOfflineWait(channel string) (wait time.Duration, bounded, failFast bool) {
+	parsed, err := ParseChannel(channel)
+	if err != nil || parsed.Kind != ChannelHost || parsed.HostID == "" {
+		return 0, false, false
+	}
+	r.mu.RLock()
+	clock := r.now
+	startedAt := r.startedAt
+	disconnectedAt, wasConnected := r.hostDisconnectedAt[parsed.HostID]
+	r.mu.RUnlock()
+	now := nowFrom(clock)
+	if now.Sub(startedAt) < registryStartupGrace {
+		// Access just started: every Host is still expected to reconnect, so an
+		// unknown Host is not proof that it is offline.
+		return hostReconnectGraceWindow, true, false
+	}
+	if !wasConnected {
+		// No connection of this Host was removed since startup, so it is not on
+		// this node: fail without starting any timer.
+		return 0, true, true
+	}
+	elapsed := now.Sub(disconnectedAt)
+	if elapsed < 0 {
+		// A clock correction must not extend the bound past the grace window.
+		elapsed = 0
+	}
+	if elapsed >= hostReconnectGraceWindow {
+		return 0, true, true
+	}
+	return hostReconnectGraceWindow - elapsed, true, false
+}
+
 // publishHostRequestAcknowledged publishes one reliable message on a Host
 // request channel and reports whether the newest live Host connection
 // acknowledged it before ctx ended. A reliable publish with no live receiver is
-// lost; when no live subscriber exists, the caller waits for one to
-// connect/subscribe until ctx ends. A closed socket that has not yet been
-// removed from the routing table is not a receiver: treating it as one made a
+// lost; when no live subscriber exists and the Host is known to be offline, the
+// caller fails immediately instead of waiting out the client's publish timeout.
+// A Host that disconnected after this node saw it online is still tolerated for
+// hostReconnectGraceWindow, and an unknown Host is tolerated for the same
+// window while Access is inside registryStartupGrace because Hosts are still
+// reconnecting after a restart. A closed socket that has not yet been removed
+// from the routing table is not a receiver: treating it as one made a
 // reconnecting Host fail fast instead of waiting for its replacement. A Host
 // may briefly hold two sockets during a reconnect, both auto-subscribed to
 // host/<id>/request; delivery targets the single newest-generation live
 // connection and returns on its first ACK. Non-Host fan-out must use the
 // ordinary publish helpers.
 func (r *Registry) publishHostRequestAcknowledged(ctx context.Context, channel string, body []byte, correlation string, deadline time.Time, errorCode uint32) bool {
+	// reconnectDeadline bounds the whole call after the publish first observes
+	// that no live Host subscriber exists. It is resolved once so repeated
+	// wakeups cannot extend the offline wait.
+	var (
+		reconnectDeadline time.Time
+		reconnectDecided  bool
+		reconnectBounded  bool
+	)
 	for {
 		var subscribers []*Conn
 		var waitCh chan struct{}
@@ -358,12 +460,41 @@ func (r *Registry) publishHostRequestAcknowledged(ctx context.Context, channel s
 			if len(subscribers) > 0 {
 				break
 			}
+			if !reconnectDecided {
+				wait, bounded, failFast := r.hostRequestOfflineWait(channel)
+				if failFast {
+					// The Host is genuinely offline: return without a timer.
+					return false
+				}
+				reconnectDecided, reconnectBounded = true, bounded
+				if bounded {
+					reconnectDeadline = time.Now().Add(wait)
+				}
+			}
+			var timer *time.Timer
+			var timerC <-chan time.Time
+			if reconnectBounded {
+				remaining := time.Until(reconnectDeadline)
+				if remaining <= 0 {
+					return false
+				}
+				timer = time.NewTimer(remaining)
+				timerC = timer.C
+			}
 			// Wait for a live subscriber to connect/subscribe instead of
 			// busy-polling, and never mistake a closed tracked socket for one.
 			select {
 			case <-ctx.Done():
+				if timer != nil {
+					timer.Stop()
+				}
 				return false
 			case <-waitCh:
+				if timer != nil {
+					timer.Stop()
+				}
+			case <-timerC:
+				return false
 			}
 		}
 		subscribers = newestHostSubset(subscribers)

@@ -35,15 +35,7 @@ struct RootView: View {
         // must be dismissed with the identity that opened it.
         let _ = app.presentation.management
         let _ = app.presentation.showsCreate
-        ZStack {
-            content
-            if app.isPrivacyShieldVisible {
-                PrivacyShieldView()
-                    .transition(.opacity)
-                    .zIndex(1)
-            }
-        }
-        .environment(\.privacyShieldVisible, app.isPrivacyShieldVisible)
+        content
         .environment(\.runtimeDisplayContext, RuntimeDisplayContext(
             environment: app.activeInstance?.environment, isFixture: runtime.environment.usesFixtures,
             hidesDeveloperStatus: developerStatusHidden
@@ -114,7 +106,6 @@ struct RootView: View {
             )
             .id(app.activationGeneration)
             .modifier(runtimeContextMarker)
-            .privacyShield(app.isPrivacyShieldVisible)
         }
         .sheet(item: presentation.management) { item in
             ownedDetailsSheet(item)
@@ -127,7 +118,6 @@ struct RootView: View {
         .sheet(isPresented: sheet(.diagnostics), onDismiss: handleModalDismissal) {
             DiagnosticsView(model: app.diagnostics)
                 .modifier(runtimeContextMarker)
-                .privacyShield(app.isPrivacyShieldVisible)
         }
         .sheet(isPresented: sheet(.invitation), onDismiss: handleModalDismissal) {
             NavigationStack {
@@ -138,7 +128,6 @@ struct RootView: View {
                 )
             }
             .modifier(runtimeContextMarker)
-            .privacyShield(app.isPrivacyShieldVisible)
         }
         #if ENABLE_DEV_TOOLS
         .sheet(isPresented: Bindable(runtime.router).showsDeveloperTools, onDismiss: handleModalDismissal) {
@@ -148,7 +137,6 @@ struct RootView: View {
                 onExitFixture: onExitFixture
             )
                 .modifier(runtimeContextMarker)
-                .privacyShield(app.isPrivacyShieldVisible)
         }
         #if DEBUG
         .alert(Text(DeveloperText.fixtureError), isPresented: Bindable(runtime).scenarioTransitionFailed) {

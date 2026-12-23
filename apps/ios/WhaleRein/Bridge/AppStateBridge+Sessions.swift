@@ -223,6 +223,16 @@ extension AppStateBridge {
         await refreshHiddenOpenSessionDetails()
     }
 
+    /// Scope the list to one workspace and request its first page in one
+    /// transition. The project drill-down uses this instead of loading an
+    /// unfiltered page and immediately reloading it filtered.
+    func loadSessionsFor(hostId: String, cwd: String?) async {
+        let normalized = cwd?.isEmpty == true ? nil : cwd
+        await dispatchBestEffort(.loadSessionsFor(hostId: hostId, cwd: normalized))
+        refresh(.sessionList)
+        await refreshHiddenOpenSessionDetails()
+    }
+
     func loadMoreSessions() async {
         guard let list = sessionList, list.hasMore, !list.loadingMore, !list.hostId.isEmpty else {
             return

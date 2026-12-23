@@ -39,7 +39,31 @@ pub const WS_SUBPROTOCOL: &str = "whalerein.v1";
 /// A hard-disconnected device must be observable promptly; the connection
 /// sends a protocol ping on this cadence so a dead peer is detected without
 /// waiting for TCP.
-pub const DEFAULT_PING_INTERVAL: Duration = Duration::from_secs(20);
+///
+/// 15 s keeps half-open detection inside half a minute while leaving the
+/// peer a full interval to answer before the read timeout below fires. The
+/// resulting idle budget is [`idle_timeout`] = 3 x ping = 45 s at the default.
+pub const DEFAULT_PING_INTERVAL: Duration = Duration::from_secs(15);
+/// How long the peer may stay silent before the ping tick treats the channel as
+/// idle. Kept at three ping intervals so a single missed pong does not end a
+/// connection, and used instead of a bare constant so a custom `ping_interval`
+/// scales both the cadence and the idle budget together.
+fn idle_timeout(ping_interval: Duration) -> Duration {
+    ping_interval.saturating_mul(3)
+}
+/// Read deadline for silence from the peer, derived from the ping cadence.
+///
+/// The client pings every `ping_interval`, and every WebSocket peer must answer
+/// a ping with a pong, so a healthy but quiet channel has inbound traffic at most
+/// one interval apart plus one RTT (milliseconds on the same origin). The
+/// deadline is three intervals -- 45 s at the default 15 s cadence: a single lost
+/// or delayed pong leaves a gap of two intervals, still inside the budget, while
+/// three consecutive silent intervals declare the channel half-open. It is
+/// strictly greater than `2 x ping_interval` for every cadence, so one missed
+/// pong can never end a healthy channel.
+fn read_timeout(ping_interval: Duration) -> Duration {
+    ping_interval.saturating_mul(3)
+}
 /// Reauthentication cadence. A permit lives at most five minutes, so a fresh
 /// permit is presented well before it expires.
 pub const DEFAULT_REAUTH_INTERVAL: Duration = Duration::from_secs(120);
@@ -1412,7 +1436,13 @@ impl DeviceWsClient {
             self.settings.ping_interval,
         );
         ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let idle_timeout = self.settings.ping_interval.saturating_mul(3);
+        let idle_timeout = idle_timeout(self.settings.ping_interval);
+        // Ping cadence, read deadline and idle budget all scale together: at the
+        // default 15 s ping this is a 45 s read deadline and a 45 s idle budget.
+        // The deadline is three intervals so a single lost pong (a two-interval
+        // gap) can never disconnect a healthy channel.
+        let read_timeout = read_timeout(self.settings.ping_interval);
+        let mut read_deadline = tokio::time::Instant::now() + read_timeout;
         let mut last_activity = tokio::time::Instant::now();
         let now_secs = crate::util::now_unix_ms() as u64 / 1_000;
         let permit_expiry = self.permit_expiry();
@@ -1510,6 +1540,7 @@ impl DeviceWsClient {
                     match message {
                         WsMessage::Binary(bytes) => {
                             last_activity = tokio::time::Instant::now();
+                            read_deadline = last_activity + read_timeout;
                             let frame = match Frame::decode(&bytes) {
                                 Ok(frame) => frame,
                                 Err(_) => {
@@ -1563,6 +1594,7 @@ impl DeviceWsClient {
                         }
                         WsMessage::Ping(payload) => {
                             last_activity = tokio::time::Instant::now();
+                            read_deadline = last_activity + read_timeout;
                             if write_message(&mut sink, WsMessage::Pong(payload), WRITE_TIMEOUT).await.is_err() {
                                 return disconnected_from(
                                     &AccessError::transport("WebSocket pong failed"),
@@ -1572,6 +1604,7 @@ impl DeviceWsClient {
                         }
                         WsMessage::Pong(_) => {
                             last_activity = tokio::time::Instant::now();
+                            read_deadline = last_activity + read_timeout;
                             saw_healthy = true;
                         }
                         WsMessage::Close(frame) => {
@@ -1582,6 +1615,16 @@ impl DeviceWsClient {
                         }
                         _ => {}
                     }
+                }
+                _ = tokio::time::sleep_until(read_deadline) => {
+                    // No inbound frame for the full read budget: the channel is
+                    // half-open. This is separate from the idle check inside
+                    // the ping tick so a peer that stops reading never keeps a
+                    // dead lane alive just because writes still succeed.
+                    return disconnected_from(
+                        &AccessError::transport("WebSocket read timed out"),
+                        session_is_stable(connected_at, saw_healthy),
+                    );
                 }
                 outbound = out_rx.recv() => {
                     if let Some(frame) = outbound {
@@ -2366,6 +2409,121 @@ mod tests {
         assert!(WsSettings::from_access_url("https://access.example.test:0").is_err());
         assert!(WsSettings::parse("wss://access.example.test/v1/ws").is_ok());
         assert!(WsSettings::from_access_url("https://access.example.test").is_ok());
+    }
+
+    #[test]
+    fn liveness_budgets_only_fire_on_a_half_open_channel() {
+        // The tightened cadence: a ping every 15 s and a 45 s read budget.
+        assert_eq!(DEFAULT_PING_INTERVAL, Duration::from_secs(15));
+        assert_eq!(read_timeout(DEFAULT_PING_INTERVAL), Duration::from_secs(45));
+        // Both budgets derive from the cadence so a custom interval stays
+        // coherent. The read deadline is three intervals: strictly greater than
+        // the two-interval gap one lost pong creates, so a single missed pong
+        // can never end a healthy channel.
+        assert_eq!(idle_timeout(DEFAULT_PING_INTERVAL), Duration::from_secs(45));
+        for interval in [
+            DEFAULT_PING_INTERVAL,
+            Duration::from_millis(100),
+            Duration::from_secs(5),
+        ] {
+            assert_eq!(read_timeout(interval), idle_timeout(interval));
+            assert!(read_timeout(interval) > interval * 2);
+        }
+        // The settings constructors default to the tightened cadence.
+        let settings = WsSettings::parse("wss://access.example.test/v1/ws").expect("settings");
+        assert_eq!(settings.ping_interval, DEFAULT_PING_INTERVAL);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::result_large_err)]
+    async fn one_missed_pong_keeps_the_channel_and_a_dead_peer_is_dropped() {
+        use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let mut ws = tokio_tungstenite::accept_hdr_async(
+                stream,
+                move |_request: &Request, mut response: Response| {
+                    response.headers_mut().insert(
+                        "sec-websocket-protocol",
+                        tokio_tungstenite::tungstenite::http::HeaderValue::from_static(
+                            WS_SUBPROTOCOL,
+                        ),
+                    );
+                    Ok::<Response, ErrorResponse>(response)
+                },
+            )
+            .await
+            .expect("handshake");
+            let started = tokio::time::Instant::now();
+            let mut pings = 0_u32;
+            while let Some(message) = ws.next().await {
+                let Ok(WsMessage::Ping(payload)) = message else {
+                    continue;
+                };
+                pings += 1;
+                // Answer only every second ping while the channel is healthy, so
+                // each inbound gap is two ping intervals (one lost pong). A
+                // 2 x ping deadline would fire at that gap; the 3 x ping deadline
+                // must ride it out.
+                if pings.is_multiple_of(2) && started.elapsed() < Duration::from_millis(500) {
+                    ws.send(WsMessage::Pong(payload)).await.expect("pong");
+                }
+                // After that the peer is dead and answers nothing.
+                if started.elapsed() >= Duration::from_millis(500) {
+                    return;
+                }
+            }
+        });
+
+        let mut settings = WsSettings::parse(&format!("ws://{addr}/v1/ws")).expect("settings");
+        settings.ping_interval = Duration::from_millis(100);
+        let client =
+            DeviceWsClient::with_diagnostics(settings, "host", "device", "token", Arc::default());
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_for_run = Arc::clone(&stop);
+        let (states, mut disconnected) = tokio::sync::mpsc::unbounded_channel();
+        let runner = tokio::spawn(async move {
+            client
+                .run(
+                    move || stop_for_run.load(Ordering::SeqCst),
+                    |_| true,
+                    |_| true,
+                    |_| true,
+                    |_| true,
+                    move |event| {
+                        if event == WsConnectionEvent::Disconnected {
+                            let _ = states.send(());
+                        }
+                    },
+                    None,
+                )
+                .await
+        });
+
+        // Healthy phase: at 100 ms pings a single missed pong leaves a 200 ms
+        // gap, which must not end the channel.
+        let healthy_until = tokio::time::Instant::now() + Duration::from_millis(450);
+        while tokio::time::Instant::now() < healthy_until {
+            if tokio::time::timeout(Duration::from_millis(50), disconnected.recv())
+                .await
+                .is_ok()
+            {
+                panic!("a single missed pong must not end a healthy channel");
+            }
+        }
+        // Dead peer: silence for three intervals drops the channel.
+        tokio::time::timeout(Duration::from_secs(3), disconnected.recv())
+            .await
+            .expect("a peer that stops answering must be dropped")
+            .expect("disconnect notice");
+        stop.store(true, Ordering::SeqCst);
+        let _ = tokio::time::timeout(Duration::from_secs(5), runner).await;
+        let _ = server.await;
     }
 
     #[test]

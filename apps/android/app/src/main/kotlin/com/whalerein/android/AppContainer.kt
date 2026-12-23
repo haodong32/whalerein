@@ -2,8 +2,10 @@ package com.whalerein.android
 
 import android.content.Context
 import com.whalerein.android.corebridge.AndroidCore
+import com.whalerein.android.corebridge.appstate.AppSignalRouter
 import com.whalerein.android.platform.AndroidClock
 import com.whalerein.android.platform.PlatformServices
+import com.whalerein.android.platform.ProcessLifecycleRelay
 import com.whalerein.android.platform.UuidIdGenerator
 import com.whalerein.android.platform.applinks.AppLinkRouter
 import com.whalerein.android.platform.journal.DiagnosticsRuntime
@@ -51,6 +53,17 @@ class AppContainer(
 
     val appLinks: AppLinkRouter = AppLinkRouter(diagnostics.sink)
 
+    /**
+     * Process-wide foreground/connectivity routing for the one AppController.
+     *
+     * The relay is registered before the graph opens so the cold-start
+     * `ON_START` is consumed by the gate rather than dispatched as a `Resume`,
+     * and the sink is bound/unbound with the graph as it opens, fails, switches
+     * profile or closes.
+     */
+    private val signals = AppSignalRouter()
+    private val lifecycleRelay = ProcessLifecycleRelay(appContext, signals).also { it.attach() }
+
     @Synchronized
     fun start() {
         if (started || closed) return
@@ -68,6 +81,7 @@ class AppContainer(
     @Synchronized
     fun restart() {
         if (closed || mutableState.value is AppGraphState.Opening) return
+        signals.bind(null)
         (mutableState.value as? AppGraphState.Ready)?.dependencies?.close()
         open()
     }
@@ -93,18 +107,18 @@ class AppContainer(
         when (opened) {
             is Outcome.Success -> {
                 val facade = opened.value
-                mutableState.value = AppGraphState.Ready(
-                    BridgeAppDependencies(
-                        core = facade,
-                        journal = diagnostics.journal,
-                        journalExporter = platform.journalExporter,
-                        destinationWriter = platform.destinationWriter,
-                        clock = AndroidClock,
-                        ids = UuidIdGenerator,
-                        diagnosticSink = diagnostics.sink,
-                        platform = platform,
-                    ),
+                val dependencies = BridgeAppDependencies(
+                    core = facade,
+                    journal = diagnostics.journal,
+                    journalExporter = platform.journalExporter,
+                    destinationWriter = platform.destinationWriter,
+                    clock = AndroidClock,
+                    ids = UuidIdGenerator,
+                    diagnosticSink = diagnostics.sink,
+                    platform = platform,
                 )
+                signals.bind(dependencies.lifecycleSignals())
+                mutableState.value = AppGraphState.Ready(dependencies)
                 diagnostics.sink.emit(
                     DiagnosticEvent(
                         level = DiagnosticLevel.Info,
@@ -124,6 +138,7 @@ class AppContainer(
     }
 
     private fun fail(failure: CoreFailure) {
+        signals.bind(null)
         mutableState.value = AppGraphState.Failed(failure)
         diagnostics.sink.emit(
             DiagnosticEvent(
@@ -140,6 +155,8 @@ class AppContainer(
     fun close() {
         if (closed) return
         closed = true
+        signals.bind(null)
+        lifecycleRelay.close()
         scope.cancel()
         (mutableState.value as? AppGraphState.Ready)?.dependencies?.close()
         diagnostics.close()

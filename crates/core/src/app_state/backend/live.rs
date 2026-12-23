@@ -19,7 +19,7 @@ use tokio::sync::mpsc;
 use super::{
     AttachmentDescriptor, AttachmentRequest, BoxFuture, CachedAgentLookup, CoreBackend,
     HostMonitorSubscription, RetainedOperation, RetainedOperations, SendFollowResult,
-    SessionSubscription, ShellStatus,
+    SessionSubscription, ShellLoadOptions, ShellStatus,
 };
 use crate::app_state::error::AppError;
 use crate::app_state::policy::{operation_status_name, PAIRING_DECISION_TIMEOUT_MS};
@@ -146,14 +146,36 @@ impl CoreBackend for LiveCoreBackend {
     }
 
     fn load_shell(&self) -> BoxFuture<'_, CoreResult<ShellStatus>> {
+        self.load_shell_with(ShellLoadOptions::default())
+    }
+
+    #[allow(private_interfaces)]
+    fn load_shell_with(&self, options: ShellLoadOptions) -> BoxFuture<'_, CoreResult<ShellStatus>> {
         Box::pin(async move {
-            let status = self.core.status().await?;
+            let report = self
+                .core
+                .status_report_for_shell(options.verify_remote_account, options.probe_hosts)
+                .await?;
+            let status = report.status;
             let paired = self.core.is_paired();
             let current_cloud_session_id = self.core.current_cloud_session_id().ok().flatten();
             let signed_in = current_cloud_session_id.is_some();
             let hosts: Vec<HostInfo> = if status.can_read_hosts() {
-                self.core.hosts().await?
+                match report.probed_hosts {
+                    // Reuse the device-access probe: settle it and cache it
+                    // through the single Host-directory writer instead of
+                    // issuing the second identical `/v1/hosts` read.
+                    Some(probed) => {
+                        self.core.persist_hosts(probed.clone()).await?;
+                        probed
+                    }
+                    None if options.probe_hosts => self.core.hosts().await?,
+                    // Cache-first: no network read, project the last directory.
+                    None => self.core.cached_hosts().await?,
+                }
             } else {
+                // Signed-out, unpaired and revoked profiles never read the
+                // directory; that was true before the dedupe and stays true.
                 Vec::new()
             };
             let connections = hosts
@@ -206,6 +228,25 @@ impl CoreBackend for LiveCoreBackend {
                 device_access,
                 cloud,
             })
+        })
+    }
+
+    fn cached_hosts(&self) -> BoxFuture<'_, CoreResult<Option<Vec<HostInfo>>>> {
+        Box::pin(async move {
+            if !self.core.is_paired() {
+                // An unpaired profile has no Host directory to project and must
+                // not open the cache: absence, not an error.
+                return Ok(None);
+            }
+            self.core.cached_hosts().await.map(Some)
+        })
+    }
+
+    fn reset_reconnect(&self, host_id: &str) -> BoxFuture<'_, CoreResult<()>> {
+        let host_id = host_id.to_owned();
+        Box::pin(async move {
+            self.core.reset_reconnect(&host_id);
+            Ok(())
         })
     }
 
@@ -1430,6 +1471,102 @@ mod tests {
         let shell = shell_reader.load_shell().await.expect("shell");
         assert_eq!(shell.hosts.len(), 1);
         assert_eq!(shell.hosts[0].host_id, reached.host_id);
+    }
+
+    // The whole point of the dedupe: one shell load owns exactly one
+    // `/v1/hosts` read because the device-access probe's directory is persisted
+    // instead of being read again by `Core::hosts`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_live_shell_load_reads_the_host_directory_once() {
+        let (_dir, backend, _key, access) = paired_backend().await;
+        let before = access.host.lock().unwrap().hosts_queries;
+        let shell = backend
+            .load_shell_with(ShellLoadOptions::default())
+            .await
+            .expect("authoritative shell");
+        assert_eq!(shell.hosts.len(), 1);
+        assert_eq!(shell.hosts[0].host_id, "host-1");
+        assert_eq!(
+            access.host.lock().unwrap().hosts_queries - before,
+            1,
+            "the probe result is persisted through the single writer, not re-read"
+        );
+
+        // The persisted directory now feeds the cache-first projection with no
+        // additional network call.
+        let before = access.host.lock().unwrap().hosts_queries;
+        let cached = backend
+            .cached_hosts()
+            .await
+            .expect("cached hosts")
+            .expect("a paired backend owns a host cache");
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].host_id, "host-1");
+        assert_eq!(
+            access.host.lock().unwrap().hosts_queries,
+            before,
+            "cached_hosts never reads Access"
+        );
+    }
+
+    // The deduplicated cold-start options probe once too: the `/v1/hosts`
+    // duplicate is removed regardless of account-verification policy.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cache_first_shell_load_probes_once_and_never_reads_twice() {
+        let (_dir, backend, _key, access) = paired_backend().await;
+        let before = access.host.lock().unwrap().hosts_queries;
+        let shell = backend
+            .load_shell_with(ShellLoadOptions::cache_first())
+            .await
+            .expect("cache-first shell");
+        assert_eq!(shell.hosts.len(), 1);
+        assert_eq!(
+            access.host.lock().unwrap().hosts_queries - before,
+            1,
+            "one probe, no follow-up directory read"
+        );
+    }
+
+    // A purely local shell load projects the last cached directory and makes no
+    // network call at all.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_local_only_shell_load_projects_the_cached_directory() {
+        let (_dir, backend, _key, access) = paired_backend().await;
+        backend
+            .load_shell()
+            .await
+            .expect("seed the directory cache");
+        let before = access.host.lock().unwrap().hosts_queries;
+        let shell = backend
+            .load_shell_with(ShellLoadOptions::local_only())
+            .await
+            .expect("local shell");
+        assert_eq!(shell.hosts.len(), 1);
+        assert_eq!(
+            access.host.lock().unwrap().hosts_queries,
+            before,
+            "a local-only load performs no directory read"
+        );
+    }
+
+    // `NetworkRestored`-style recovery clears only the named Host's backoff.
+    #[tokio::test]
+    async fn the_live_backend_resets_one_hosts_reconnect_backoff() {
+        let (_dir, backend, _key) = fixture();
+        let core = backend.core();
+        let _ = core.runtime().next_reconnect_delay("host-1");
+        let _ = core.runtime().next_reconnect_delay("host-1");
+        assert_eq!(core.runtime().reconnect_count("host-1"), 2);
+        backend
+            .reset_reconnect("host-1")
+            .await
+            .expect("reset reconnect");
+        assert_eq!(core.runtime().reconnect_count("host-1"), 0);
+        assert_eq!(
+            core.runtime().reconnect_count("host-2"),
+            0,
+            "another Host's counter is untouched"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

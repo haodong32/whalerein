@@ -215,6 +215,11 @@ message ChannelHello {
   // capability; absent/false keeps older clients that require a watch-scoped
   // EventPayload untouched.
   bool catalog_changed_events = 9;
+  // Optional serialized ScopedAuthority. Managed Cloud sessions carry it here
+  // so the Host stages channel authorization atomically with SIGMA-I message 1
+  // instead of waiting for a separate relay round trip. Absent for standalone
+  // and legacy sessions, which keep the staged authority they already hold.
+  bytes scoped_authority = 10;
 }
 
 // SIGMA-I payload for handshake message 2 (responder -> initiator).
@@ -230,6 +235,16 @@ message ChannelReady {
   // active Host grant for the authenticated device key.
   string grant_id = 7;
   uint32 routing_version = 8;
+}
+
+// SIGMA-I payload for handshake message 3 (initiator -> responder). The
+// encrypted and signed SIGMA-I frame carries it as the message 3 payload.
+message ChannelFinish {
+  // Optional serialized SessionProof. Its signature covers the pre-finish
+  // transcript hash (msg1 || msg2), and it must verify against the
+  // session_proof_public_key of the ScopedAuthority staged with message 1.
+  // Absent means the session carries no App-session proof.
+  bytes session_proof = 1;
 }
 
 // SIGMA-I payload for pairing message 1.

@@ -135,6 +135,9 @@ impl HostRouter {
                     offline_epoch: self.channel_registry.offline_epoch(&frame.device_id),
                     // Self-status channels are not event channels.
                     catalog_changed_events: false,
+                    // Self-status proves grant possession only; it never carries
+                    // or consumes an App-session authority.
+                    authority: None,
                 },
             );
             response
@@ -225,6 +228,11 @@ impl HostRouter {
                 "handshake expired",
             );
         }
+        // Capture the pre-finish transcript hash (`h_msg2`) before the responder
+        // consumes Msg 3. A managed session's `SessionProof` signs exactly this
+        // value, so the proof is bound to this handshake's `msg1 || msg2` and
+        // cannot be replayed into another channel.
+        let pre_finish_hash = pending.handshake.pre_finish_transcript_hash();
         let (session, payload) = match pending.handshake.finish(&request.body) {
             Ok(result) => result,
             Err(_) => {
@@ -249,16 +257,59 @@ impl HostRouter {
                 );
             }
         };
-        if !payload.is_empty()
-            || session.peer.as_bytes() != &pending.device_key
-            || pending.device_key != peer_key
-        {
+        // The responder's own view of the pre-finish transcript and the value it
+        // captured before verifying Msg 3 must agree; a mismatch is an internal
+        // protocol bug, never a client condition.
+        if session.pre_finish_handshake_hash != pre_finish_hash {
+            return self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::Internal,
+                "handshake transcript binding mismatch",
+            );
+        }
+        if session.peer.as_bytes() != &pending.device_key || pending.device_key != peer_key {
             return self.reply(
                 &request,
                 OnlineStatus::Rejected,
                 ErrorCode::Unauthorized,
                 "device key or payload mismatch",
             );
+        }
+        match pending.authority.as_ref() {
+            // Standalone and legacy sessions carry no Cloud-signed authority, so
+            // Msg 3 keeps its empty application payload and the previous contract
+            // is unchanged.
+            None => {
+                if !payload.is_empty() {
+                    return self.reply(
+                        &request,
+                        OnlineStatus::Rejected,
+                        ErrorCode::Unauthorized,
+                        "device key or payload mismatch",
+                    );
+                }
+            }
+            // A managed session staged its authority in Msg 1 and must now prove
+            // the App-session key over this transcript. The channel is installed
+            // only when the traffic keys, the Device key, the staged authority and
+            // the session binding all verify.
+            Some(binding) => {
+                if let Err((code, detail)) = self.verify_session_proof(
+                    binding,
+                    pending.device.as_str(),
+                    &request,
+                    &payload,
+                    &pre_finish_hash,
+                ) {
+                    self.record_diagnostic(
+                        "session_proof_rejected",
+                        ErrorLayer::Router,
+                        format!("authority {}: {detail}", binding.authority_id),
+                    );
+                    return self.reply(&request, OnlineStatus::Rejected, code, detail);
+                }
+            }
         }
         let channel = Arc::new(SecureChannel::new(request.channel_id.clone(), session.keys));
         let now = crate::util::now_unix_ms();
@@ -306,6 +357,99 @@ impl HostRouter {
         }
         self.persist_device_activity(&request.device_id, now);
         self.reply_empty(&request, OnlineStatus::Succeeded)
+    }
+
+    /// Verify the App-session proof carried by SIGMA-I Msg 3 against the
+    /// Cloud-signed authority staged with Msg 1.
+    ///
+    /// The proof travels inside the AEAD-encrypted, Device-signed Msg 3, so this
+    /// is the only place where the channel traffic keys, the Cloud-issued
+    /// authority and the App-session proof key are checked together. Every
+    /// failure rejects the handshake and leaves no channel installed; there is
+    /// no silent downgrade to an unauthenticated channel.
+    fn verify_session_proof(
+        &self,
+        binding: &StagedAuthority,
+        device_id: &str,
+        request: &HostRequest,
+        payload: &[u8],
+        pre_finish_hash: &[u8; 32],
+    ) -> Result<(), (ErrorCode, &'static str)> {
+        // An empty Msg 3 payload decodes as an empty `ChannelFinish`, which then
+        // fails the non-empty proof requirement below.
+        let finish = ChannelFinish::decode(payload).map_err(|_| {
+            (
+                ErrorCode::InvalidArgument,
+                "handshake finish payload invalid",
+            )
+        })?;
+        if finish.session_proof.is_empty() {
+            return Err((ErrorCode::Unauthorized, "session proof required"));
+        }
+        let proof = SessionProof::decode(finish.session_proof.as_slice())
+            .map_err(|_| (ErrorCode::InvalidArgument, "session proof payload invalid"))?;
+        // The proof must describe exactly the managed session this handshake
+        // staged in Msg 1 and the channel being finished now.
+        if proof.session_id != binding.session_id {
+            return Err((ErrorCode::Unauthorized, "session proof session mismatch"));
+        }
+        if proof.host_id != self.host_id {
+            return Err((ErrorCode::Unauthorized, "session proof host mismatch"));
+        }
+        if proof.device_id != device_id {
+            return Err((ErrorCode::Unauthorized, "session proof device mismatch"));
+        }
+        if proof.channel_id != request.channel_id {
+            return Err((ErrorCode::Unauthorized, "session proof channel mismatch"));
+        }
+        if proof.transcript_hash.as_slice() != pre_finish_hash.as_slice() {
+            return Err((ErrorCode::Unauthorized, "session proof transcript mismatch"));
+        }
+        let now = crate::util::now_unix_ms();
+        // `prune()` may reap the session map entry before Msg 3 arrives, but the
+        // pending handshake keeps the binding, so its signed expiry is re-checked
+        // here rather than trusted from the reap.
+        if binding.expires_at_unix_ms <= now {
+            return Err((ErrorCode::Unauthorized, "session authority expired"));
+        }
+        // The proof's own signed window uses the same admission bounds as the
+        // staged authority: not expired, not issued in the future, not older than
+        // the 300 s admission window.
+        if proof.issued_at_unix_ms <= 0
+            || proof.issued_at_unix_ms > now + 5_000
+            || now.saturating_sub(proof.issued_at_unix_ms) > 300_000
+            || proof.expires_at_unix_ms <= now
+        {
+            return Err((ErrorCode::Unauthorized, "session proof window invalid"));
+        }
+        // Byte-identical canonical text signed by Core/Access, over the
+        // pre-finish transcript hash (`msg1 || msg2`).
+        let canonical = session_proof_canonical(
+            &proof.session_id,
+            &proof.host_id,
+            &proof.device_id,
+            &proof.channel_id,
+            pre_finish_hash,
+            proof.issued_at_unix_ms,
+            proof.expires_at_unix_ms,
+        );
+        let Ok(signature) = <[u8; 64]>::try_from(proof.signature.as_slice()) else {
+            return Err((ErrorCode::Unauthorized, "session proof signature invalid"));
+        };
+        let Ok(key) = ed25519_dalek::VerifyingKey::from_bytes(&binding.session_proof_public_key)
+        else {
+            return Err((ErrorCode::Unauthorized, "session proof signature invalid"));
+        };
+        if key
+            .verify_strict(
+                canonical.as_bytes(),
+                &ed25519_dalek::Signature::from_bytes(&signature),
+            )
+            .is_err()
+        {
+            return Err((ErrorCode::Unauthorized, "session proof signature rejected"));
+        }
+        Ok(())
     }
 
     async fn start_handshake(
@@ -398,6 +542,42 @@ impl HostRouter {
                 "channel grant mismatch",
             );
         }
+        // A managed Cloud session carries its Cloud-signed `ScopedAuthority` in
+        // Msg 1. Verify and stage it with the exact same code the renewal relay
+        // uses, before Msg 2 is produced: the staged permit is bound to this
+        // pending handshake and Msg 3 must then prove the App-session key over
+        // this transcript. An invalid, expired, superseded or foreign-scope
+        // permit fails the handshake here and never creates a pending handshake.
+        let staged_authority = if hello.scoped_authority.is_empty() {
+            None
+        } else {
+            let authority = match self
+                .stage_scoped_authority(hello.device_id.as_str(), &hello.scoped_authority)
+            {
+                Ok(authority) => authority,
+                Err((code, detail)) => {
+                    return self.reply(&request, OnlineStatus::Rejected, code, detail);
+                }
+            };
+            // `stage_scoped_authority` already enforces the immutable 32-byte
+            // proof key through the scope check, so this conversion cannot fail.
+            let Some(session_proof_public_key) =
+                <[u8; 32]>::try_from(authority.session_proof_public_key.as_slice()).ok()
+            else {
+                return self.reply(
+                    &request,
+                    OnlineStatus::Rejected,
+                    ErrorCode::Unauthorized,
+                    "authority signature rejected",
+                );
+            };
+            Some(StagedAuthority {
+                session_id: authority.session_id.clone(),
+                authority_id: authority.authority_id.clone(),
+                session_proof_public_key,
+                expires_at_unix_ms: authority.expires_at_unix_ms,
+            })
+        };
         let ready = ChannelReady {
             host_id: self.host_id.clone(),
             device_id: request.device_id.clone(),
@@ -447,6 +627,7 @@ impl HostRouter {
                         .channel_registry
                         .offline_epoch(request.device_id.as_str()),
                     catalog_changed_events: hello.catalog_changed_events,
+                    authority: staged_authority,
                 },
             );
         let mut result = self.reply_empty(&request, OnlineStatus::Succeeded);

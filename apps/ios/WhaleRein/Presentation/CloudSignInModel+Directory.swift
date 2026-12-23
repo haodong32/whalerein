@@ -7,6 +7,50 @@ import Foundation
 
 @MainActor
 extension CloudSignInModel {
+
+    /// Cold start seeds from Core's cache-first shell publish instead of
+    /// re-reading `/client/me` and the directory: the dispatch that publishes
+    /// the cached Hosts carries the retained account and, once the control
+    /// branch lands, the Cloud directory in the same projection.
+    func applyShellRestore(
+        account: CloudAccount?,
+        logoutPending: Bool,
+        directory hosts: [CloudDirectoryHost],
+        allowAutoRoute: Bool
+    ) async {
+        guard prepareForShellRestore() else { return }
+        let epoch = connectionEpoch
+        apply(.restored(account: account, logoutPending: logoutPending))
+        guard let account else { return }
+        if !hosts.isEmpty {
+            apply(.directoryLoaded(hosts))
+        }
+        guard allowAutoRoute, !hasAttemptedAutoRoute, !hosts.isEmpty else { return }
+        hasAttemptedAutoRoute = true
+        switch Self.landingRoute(for: hosts) {
+        case .openAuthorized(let host):
+            autoOpenedHostId = host.hostId
+            onOpenHost?(host.hostId)
+        case .autoConnect(let host):
+            let token = autoConnectGeneration
+            autoConnectingHostName = host.displayName.isEmpty ? host.hostId : host.displayName
+            await connect(host, autoRouteToken: token)
+            if connectionIsCurrent(epoch: epoch, account: account) {
+                autoConnectingHostName = nil
+            }
+        case .showPicker:
+            break
+        }
+    }
+
+    /// Apply the Cloud directory from a newer shell publish. A user-initiated
+    /// directory read that is already fresh or in flight owns the state.
+    func applyShellDirectory(_ hosts: [CloudDirectoryHost]) {
+        guard !isSigningOut, phase.isSignedIn else { return }
+        guard !hosts.isEmpty, !state.directoryRefreshing, !state.directoryFresh else { return }
+        apply(.directoryLoaded(hosts))
+    }
+
     static func isHostOnline(_ host: CloudDirectoryHost) -> Bool {
         switch host.access {
         case .authorized(let online), .eligible(let online):

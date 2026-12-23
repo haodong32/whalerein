@@ -4,12 +4,17 @@ Product behavior and contracts moved out of [ios.md](ios.md): launch and navigat
 
 ## Launch and navigation
 
-A paired launch is conversation-first through launch restore: the runtime
-restores Cloud sign-in (a Cloud auto-opened Host wins), refreshes the shell,
-loads the authorized Hosts, and selects the remembered last-session Host when it
-is still authorized, otherwise the default Host, first online Host or first
-Host. It loads that Host's sessions from the service or its cached sessions
-while offline. For live profiles, cold start **Policy A** resumes the remembered
+A paired launch is conversation-first through launch restore: the shell dispatches
+Core `Bootstrap`, which publishes the cached shell (Hosts, auth and the last or
+default Host's cached sessions) before any network read and then refreshes the
+authoritative shell, Cloud directory and Host sessions on background branches.
+Launch restore routes from that projection: a Cloud auto-opened Host wins,
+otherwise it selects the remembered last-session Host when it is still
+authorized, otherwise the default Host, first online Host or first Host. It
+shows that Host's sessions from the cached projection while the service refresh
+runs. With no local projection (first launch or a signed-out Cloud install) the
+root keeps the restoring state until the authoritative account read lands, then
+loads the selected Host's first session page. For live profiles, cold start **Policy A** resumes the remembered
 `lastSessionId` only when the remembered Host and session are still present and
 the session is running or waiting for user confirmation; otherwise the Main
 Workbench is shown instead of opening a session. Fixture scenarios open the
@@ -18,6 +23,18 @@ fall back to the most recent session. Deep links and sessions opened while
 bootstrap is in flight win over the default landing. The root shows an explicit
 restoring, no-Host, no-session or error state instead of a Host list; no-session
 and error states offer "Choose session" or retry.
+
+## Foreground and background
+
+Backgrounding flushes the app log inside a bounded background execution
+assertion, pauses the open conversation (draft persistence and Core watch stop)
+and stops the Host monitor. Foregrounding is a silent resume: the last
+authorized frame stays on screen, no blocking overlay is shown, and the shell
+dispatches Core `Resume` so Host monitoring restarts and the current Host's
+sessions reload in the background; the open conversation's watch is reattached
+by its own task. A revoked device short-circuits the resume. A network path
+regain dispatches `NetworkRestored` once the scene is active and resumed, so a
+reconnect sleeping on its backoff starts immediately.
 
 Host and session switching is adaptive. Below 720 pt of available width the app
 keeps the bottom-sheet switcher opened from the conversation toolbar

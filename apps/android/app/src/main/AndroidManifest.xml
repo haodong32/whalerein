@@ -3,6 +3,9 @@
     xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Read-only network availability for the reconnect wake-up signal
+         (`AppAction.NetworkRestored`); no traffic is inspected. -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- Requested only when a Standalone target resolves to a LAN address on
          Android releases that gate local network access. Public Cloud access
          never triggers this request. -->

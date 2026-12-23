@@ -18,10 +18,17 @@ explicitly not a goal.
    it either resolves the exact scope or returns an explicit
    `Denied`/`Unavailable` result. There is no separate relay policy document to
    publish, and no empty-policy ambiguity.
-4. **Authority is client-delivered and stateless at Access.** Core fetches the
-   signed `ScopedAuthority` from Central and relays it to the Host through
-   Access; Access keeps no `pending` / `delivered` / `failed` state, and the
-   Host refuses commands until it has staged and verified the authority.
+4. **Authority is client-delivered, staged with the handshake and stateless at
+   Access.** Core fetches the signed `ScopedAuthority` from Central. A fresh
+   managed channel carries it in `ChannelHello.scoped_authority` on SIGMA-I
+   message 1; the Host verifies the signature, scope and expiry, stages it with
+   that pending handshake, and installs the channel only after the
+   `ChannelFinish.session_proof` of message 3 proves the App-session key over
+   the pre-finish transcript. Access keeps no `pending` / `delivered` / `failed`
+   state. An established channel renews its short-lived permit through the
+   stateless Access relay (`POST /v1/hosts/{host_id}/authority` ->
+   `RequestKind::AUTHORITY`), and the Host refuses `proof_expected` dispatches
+   until it has staged and verified a permit.
 5. **Watch lifecycle has one owner per Device session.** A channel close, a
    process disconnect, or a replacement watch releases the watch permit. A new
    watch for the same Device replaces the superseded watch.
@@ -35,7 +42,7 @@ explicitly not a goal.
 - **Core**: connection snapshots and Host views. It never infers connectivity
   from Cloud directory presence.
 - **Access**: durable Device session, per-frame authorization, stateless
-  authority relay, Host enforcement. Startup validates dependencies.
+  authority renewal relay, Host enforcement. Startup validates dependencies.
 - **Host**: authenticated Host channel, watch registry, receive generation.
   It does not own Device authorization policy.
 - **CLI**: presentation only. `host list` shows directory, route, device

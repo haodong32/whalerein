@@ -42,13 +42,17 @@ final class AccountSettingsModel {
 
     /// Loads typed status first so unavailable/offline sections render even when
     /// the Host listing fails independently.
+    ///
+    /// `instanceStatus()` performs the single authoritative shell read; the Host
+    /// list is then projected from that same snapshot instead of issuing a
+    /// second `/v1/hosts` round trip through another `RefreshShell`.
     func loadOverview() async {
         overviewGeneration &+= 1
         let generation = overviewGeneration
         state.statusKey = nil
         await loadStatus(generation: generation)
         guard generation == overviewGeneration else { return }
-        await loadHosts(generation: generation)
+        await loadHosts(generation: generation, refreshing: false)
     }
 
     func loadStatus() async {
@@ -76,10 +80,10 @@ final class AccountSettingsModel {
 
     func loadHosts() async {
         overviewGeneration &+= 1
-        await loadHosts(generation: overviewGeneration)
+        await loadHosts(generation: overviewGeneration, refreshing: true)
     }
 
-    private func loadHosts(generation: UInt64) async {
+    private func loadHosts(generation: UInt64, refreshing: Bool) async {
         guard generation == overviewGeneration else { return }
         guard let status else { return }
         guard status.accountState != .signedOut,
@@ -96,7 +100,9 @@ final class AccountSettingsModel {
             return
         }
         do {
-            try await bridge.dispatch(.refreshShell)
+            if refreshing {
+                try await bridge.dispatch(.refreshShell)
+            }
             guard generation == overviewGeneration else { return }
             hosts = bridge.shell?.hosts ?? []
             state = AccountReduce.reduce(state, .defaultHostSucceeded)

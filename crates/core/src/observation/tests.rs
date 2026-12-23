@@ -1152,6 +1152,48 @@ async fn session_observation_ac_25_ws_loss_reports_reconnecting() {
     peer.abort();
 }
 
+/// A connectivity wake must end the reconnect sleep early while leaving the
+/// Host backoff counter exactly where the scheduler left it.
+#[tokio::test]
+async fn a_connectivity_wake_ends_the_reconnect_sleep_before_the_nominal_delay() {
+    let (_dir, core, _access, _listener) = setup(false).await;
+    let key = SessionKey::new("host-1", "session-1").unwrap();
+    // Inflate the Host-scoped counter so the nominal wait is the 30 s cap with
+    // up to 25 % downward jitter, i.e. never shorter than 22.5 s.
+    for _ in 0..8 {
+        let _ = core.runtime.next_reconnect_delay(&key.host_id);
+    }
+    let before = core.runtime.reconnect_count(&key.host_id);
+    let waker = core.clone();
+    let host_id = key.host_id.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // A wake, not a reset: no handshake proof and no network-restored
+        // signal, so the counter must survive.
+        waker.runtime.notify_connectivity(&host_id);
+    });
+    let started = tokio::time::Instant::now();
+    // The receiver lives for the whole observation; mark the current generation
+    // seen before the wait, exactly like `run_owner` does before an attempt.
+    let mut connectivity = core.runtime.subscribe_connectivity(&key.host_id);
+    connectivity.borrow_and_update();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        wait_to_reconnect(&core, &key, None, &mut connectivity),
+    )
+    .await
+    .expect("the connectivity wake must interrupt the backoff sleep");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "the next attempt started well before the nominal >= 22.5 s delay"
+    );
+    assert_eq!(
+        core.runtime.reconnect_count(&key.host_id),
+        before + 1,
+        "the wake scheduled no extra attempt and did not reset the counter"
+    );
+}
+
 async fn drain_terminal_error(observation: &mut SessionObservation) -> CoreError {
     let ended = tokio::time::timeout(Duration::from_secs(15), async {
         while observation.next_event().await.is_some() {}

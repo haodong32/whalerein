@@ -16,6 +16,27 @@ use crate::app_state::snapshot::{
 #[serde(tag = "type", rename_all = "snake_case")]
 #[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
 pub enum AppAction {
+    /// One cold-start entry point.
+    ///
+    /// Core publishes the local cache projection first (Hosts, the last or
+    /// default Host's cached sessions, auth and connection state) and only then
+    /// refreshes the shell, the Cloud directory and the Host sessions in the
+    /// background. The dispatch returns once the cache projection is visible;
+    /// it never waits for a network read before the first snapshot.
+    Bootstrap,
+    /// Foreground re-entry.
+    ///
+    /// Restarts Host monitoring and refreshes the current Host's sessions in
+    /// the background without a spinner or a blocking network read. A revoked
+    /// device grant or a signed-out Cloud session detected while doing so is
+    /// pushed to the shell immediately.
+    Resume,
+    /// The platform network path came back.
+    ///
+    /// Resets the reconnect backoff for every monitored Host and wakes any
+    /// reconnect wait that is sleeping on that backoff, so recovery starts
+    /// immediately instead of after the remaining delay.
+    NetworkRestored,
     /// Reload Hosts, auth and recovery signals.
     RefreshShell,
     /// Connect one Host and refresh the shell.
@@ -89,6 +110,16 @@ pub enum AppAction {
 
     /// Reload one Host's session inventory.
     LoadSessions { host_id: String },
+    /// Reload one Host's session inventory scoped to one workspace.
+    ///
+    /// Sets the workspace filter and requests page one in the same transition,
+    /// so a filtered cold start issues exactly one page query instead of
+    /// loading an unfiltered page and immediately reloading it.
+    LoadSessionsFor {
+        host_id: String,
+        #[serde(default)]
+        cwd: Option<String>,
+    },
     /// Load the next page of the current filtered session list.
     LoadMoreSessions { host_id: String },
     /// Filter the session list to one Agent, or every Agent when absent.

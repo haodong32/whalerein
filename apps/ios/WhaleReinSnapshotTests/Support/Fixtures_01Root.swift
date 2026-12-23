@@ -106,4 +106,24 @@ enum RootBucketFixtures {
         runtime.didFinishLaunchRestore = false
         return runtime
     }
+
+    /// Root shell rendered from the cache-first projection while the
+    /// authoritative shell read is still in flight.
+    ///
+    /// The shell's `loading` flag drives the workbench's lightweight connecting
+    /// indicator, so this fixture needs a Core scenario bridge and one
+    /// in-memory snapshot override. It is never started, like
+    /// `restoringRuntime()`.
+    static func connectingRuntime() throws -> AppRuntime {
+        let bridge = try AppStateBridge.scenario("sessions.multi-workspace")
+        let runtime = runtime(bridge: bridge)
+        runtime.rootState = .ready
+        runtime.didFinishLaunchRestore = true
+        if var shell = bridge.shell {
+            shell.revision += 1
+            shell.loading = true
+            bridge.apply(.shell(shell))
+        }
+        return runtime
+    }
 }

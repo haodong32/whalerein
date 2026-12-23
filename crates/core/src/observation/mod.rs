@@ -461,6 +461,10 @@ async fn run_owner(
 ) {
     let mut fresh = false;
     let mut last_watch = None;
+    // One connectivity receiver for the whole observation: a wake raised while an
+    // attempt is running must survive into the retry sleep instead of being lost
+    // between two short-lived subscriptions.
+    let mut connectivity = core.runtime.subscribe_connectivity(&key.host_id);
     let mut conversation = Conversation::default();
     let mut approvals = ApprovalCache::default();
     let mut paged = interests
@@ -487,6 +491,11 @@ async fn run_owner(
             *shared.terminal.lock().expect("observation error mutex") = Some(CoreError::Revoked);
             break;
         }
+        // Anything already visible on the connectivity channel is reflected in
+        // the attempt this iteration is about to make. Only a wake raised while
+        // the attempt runs may shorten the backoff afterwards, so mark the
+        // current generation seen before starting.
+        connectivity.borrow_and_update();
         let connection = run_connection(
             &core,
             &key,
@@ -547,7 +556,12 @@ async fn run_owner(
                 tokio::select! {
                     _ = shared.stop.cancelled() => {}
                     _ = cancellation.cancelled() => {}
-                    _ = wait_to_reconnect(&core, &key, cloud_session.as_deref()) => {}
+                    _ = wait_to_reconnect(
+                        &core,
+                        &key,
+                        cloud_session.as_deref(),
+                        &mut connectivity,
+                    ) => {}
                 }
             }
             Err(error) if !watch_fatal(&error) => {
@@ -567,7 +581,12 @@ async fn run_owner(
                 tokio::select! {
                     _ = shared.stop.cancelled() => {}
                     _ = cancellation.cancelled() => {}
-                    _ = wait_to_reconnect(&core, &key, cloud_session.as_deref()) => {}
+                    _ = wait_to_reconnect(
+                        &core,
+                        &key,
+                        cloud_session.as_deref(),
+                        &mut connectivity,
+                    ) => {}
                 }
             }
             Err(error) => {
@@ -600,10 +619,26 @@ async fn run_owner(
     }
 }
 
-async fn wait_to_reconnect(core: &Core, key: &SessionKey, session: Option<&str>) {
+async fn wait_to_reconnect(
+    core: &Core,
+    key: &SessionKey,
+    session: Option<&str>,
+    connectivity: &mut tokio::sync::watch::Receiver<u64>,
+) {
     let delay = core.runtime.next_reconnect_delay(&key.host_id);
+    // A connectivity wake interrupts the sleep so the next attempt starts as
+    // soon as the Host's transport is usable again (or the platform reported a
+    // network restore). It never resets the backoff counter: `next_reconnect_delay`
+    // above already scheduled this attempt, and only a proven handshake or an
+    // explicit `NetworkRestored` signal may reset the counter. A flapping Host
+    // therefore keeps escalating instead of reconnecting in a tight loop.
+    //
+    // The receiver lives for the whole observation and its generation is marked
+    // seen before each attempt, so a wake raised while an attempt was running is
+    // delivered here (no missed-wake window) without replaying stale wakes.
     tokio::select! {
         () = wait_for_cloud_session_end(session.map(|id| (core, id))) => {}
+        _ = connectivity.changed() => {}
         () = tokio::time::sleep(delay) => {}
     }
 }

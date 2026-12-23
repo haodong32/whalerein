@@ -224,7 +224,7 @@ extension AppStateBridge: CloudAccountService, InstanceStatusService {
         }
     }
 
-    private static func map(account view: CloudAccountProfile) -> CloudAccount {
+    static func map(account view: CloudAccountProfile) -> CloudAccount {
         CloudAccount(
             accountId: view.accountId,
             email: view.email,
@@ -234,7 +234,7 @@ extension AppStateBridge: CloudAccountService, InstanceStatusService {
         )
     }
 
-    private static func map(host view: CloudDirectoryHostEntry) -> CloudDirectoryHost {
+    static func map(host view: CloudDirectoryHostEntry) -> CloudDirectoryHost {
         CloudDirectoryHost(
             hostId: view.hostId,
             displayName: view.displayName,

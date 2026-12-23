@@ -1381,6 +1381,34 @@ async fn epoch5_query_lane_uses_the_shared_ws_connection() {
 }
 
 #[tokio::test]
+async fn a_standalone_channel_sends_an_empty_msg3_and_stages_no_authority() {
+    // Standalone device tokens carry no App session: message 1 must leave
+    // `scoped_authority` empty, message 3 must stay empty, and nothing may be
+    // relayed or POSTed as a proof. The Host accepts the empty finish only in
+    // this case.
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    core.use_ws_queries();
+    core.list_sessions("host-1").await.unwrap();
+
+    let host = access.host.lock().unwrap();
+    assert!(
+        host.last_hello_scoped_authority.is_empty(),
+        "a standalone hello must not carry an authority"
+    );
+    assert!(
+        host.last_session_proof.is_none(),
+        "a standalone channel sends the empty message-3 payload"
+    );
+    assert_eq!(host.authority_relay_calls, 0);
+    assert_eq!(host.session_proof_posts, 0);
+}
+
+#[tokio::test]
 async fn an_unpaired_host_observation_has_no_snapshot_and_keeps_the_probe_code() {
     let dir = tempfile::tempdir().unwrap();
     let (core, _) = core(dir.path());

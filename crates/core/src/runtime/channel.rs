@@ -2,8 +2,8 @@
 
 use prost::Message;
 use whalerein_proto::{
-    request_payload::Payload, Capability, CapabilitySet, ChannelHello, ChannelReady, ErrorCode,
-    HostRequest, RequestKind, RequestPayload,
+    request_payload::Payload, Capability, CapabilitySet, ChannelFinish, ChannelHello, ChannelReady,
+    ErrorCode, HostRequest, RequestKind, RequestPayload,
 };
 
 use super::{HandshakePhase, Runtime};
@@ -18,6 +18,23 @@ use crate::util::{now_unix_ms, random_id};
 use whalerein_crypto::{EphemeralSeed, Initiator};
 
 pub const HANDSHAKE_TIMEOUT_MS: i64 = 30_000;
+
+/// The signed material a managed handshake carries in SIGMA-I messages 1 and 3.
+///
+/// `raw` is the exact serialized `ScopedAuthority` bytes that Central signed and
+/// the Host stages from `ChannelHello.scoped_authority`. The proof window comes
+/// from that same signed message, never from the Device clock: Device and Host
+/// are different machines, so a skewed Device clock must not be able to fail an
+/// otherwise valid handshake. `proof_key` is resolved before message 1, so an
+/// inconsistent managed session fails before the Host holds a pending
+/// handshake.
+#[derive(Clone, Copy)]
+pub(crate) struct ChannelAuthority<'a> {
+    pub raw: &'a [u8],
+    pub issued_at_unix_ms: i64,
+    pub expires_at_unix_ms: i64,
+    pub proof_key: &'a crate::access::http::SessionProofKey,
+}
 
 /// Ensure a channel exists, optionally forcing a fresh handshake.
 ///
@@ -45,6 +62,7 @@ pub async fn ensure_channel(
         force_new,
         expected_fingerprint,
         grant_id,
+        None,
     )
     .await
 }
@@ -67,6 +85,7 @@ pub(crate) async fn ensure_channel_on(
     force_new: bool,
     expected_fingerprint: Option<&str>,
     grant_id: Option<&str>,
+    authority: Option<ChannelAuthority<'_>>,
 ) -> CoreResult<SecureChannel> {
     ensure_channel_with(
         runtime,
@@ -78,6 +97,7 @@ pub(crate) async fn ensure_channel_on(
         force_new,
         expected_fingerprint,
         grant_id,
+        authority,
     )
     .await
 }
@@ -93,6 +113,7 @@ async fn ensure_channel_with(
     force_new: bool,
     expected_fingerprint: Option<&str>,
     grant_id: Option<&str>,
+    authority: Option<ChannelAuthority<'_>>,
 ) -> CoreResult<SecureChannel> {
     let stale = force_new.then(|| {
         runtime
@@ -110,6 +131,7 @@ async fn ensure_channel_with(
         stale,
         expected_fingerprint,
         grant_id,
+        authority,
     )
     .await
 }
@@ -127,6 +149,7 @@ pub(crate) async fn ensure_channel_after_on(
     stale_channel_id: &str,
     expected_fingerprint: Option<&str>,
     grant_id: Option<&str>,
+    authority: Option<ChannelAuthority<'_>>,
 ) -> CoreResult<SecureChannel> {
     ensure_channel_after_with(
         runtime,
@@ -138,6 +161,7 @@ pub(crate) async fn ensure_channel_after_on(
         stale_channel_id,
         expected_fingerprint,
         grant_id,
+        authority,
     )
     .await
 }
@@ -153,6 +177,7 @@ async fn ensure_channel_after_with(
     stale_channel_id: &str,
     expected_fingerprint: Option<&str>,
     grant_id: Option<&str>,
+    authority: Option<ChannelAuthority<'_>>,
 ) -> CoreResult<SecureChannel> {
     ensure_channel_guarded(
         runtime,
@@ -165,6 +190,7 @@ async fn ensure_channel_after_with(
         Some(Some(stale_channel_id.to_owned())),
         expected_fingerprint,
         grant_id,
+        authority,
     )
     .await
 }
@@ -181,6 +207,7 @@ async fn ensure_channel_guarded(
     stale_channel_id: Option<Option<String>>,
     expected_fingerprint: Option<&str>,
     grant_id: Option<&str>,
+    authority: Option<ChannelAuthority<'_>>,
 ) -> CoreResult<SecureChannel> {
     let lock = runtime.channel_lock(host_id);
     let _guard = lock.lock().await;
@@ -222,6 +249,7 @@ async fn ensure_channel_guarded(
         expected_fingerprint,
         receive_generation,
         grant_id,
+        authority,
     )
     .await
     {
@@ -284,6 +312,7 @@ async fn handshake(
     expected_fingerprint: Option<&str>,
     receive_generation: u64,
     grant_id: Option<&str>,
+    authority: Option<ChannelAuthority<'_>>,
 ) -> CoreResult<Established> {
     // The negotiation id is random and bound into the prologue. The derived
     // application channel id is different and is used for encrypted frames.
@@ -314,6 +343,11 @@ async fn handshake(
         // Host never sends them a catalog-only `EventPayload` their reader
         // cannot decode.
         catalog_changed_events: true,
+        // Filled with the fetched Cloud-signed authority for managed sessions
+        // and left empty for standalone/legacy ones.
+        scoped_authority: authority
+            .map(|authority| authority.raw.to_vec())
+            .unwrap_or_default(),
     };
     let (initiator, msg1) = Initiator::start(
         &prologue,
@@ -366,7 +400,39 @@ async fn handshake(
             actual,
         });
     }
-    let (session, msg3) = authenticated.finish(&pin, identity.signing(), &[])?;
+    // The App-session proof signs the pre-finish transcript (`msg1 || msg2`).
+    // The Host recomputes that same hash from its own transcript and verifies
+    // the signature against the `session_proof_public_key` of the
+    // `ScopedAuthority` staged with message 1. It must never use the post-msg3
+    // `handshake_hash`, which is the traffic-key binding instead.
+    let pre_finish = authenticated.pre_finish_transcript_hash();
+    // A managed Cloud session stages an authority in message 1 and must prove
+    // the App session in message 3. A standalone/legacy session stages nothing,
+    // so the Host requires the empty payload and never gates on a proof.
+    //
+    // The signed window is the Cloud-signed authority window, not the Device
+    // clock: the Host compares `issued` against *its* clock, so a skewed Device
+    // would otherwise fail every managed handshake. `expires` also stays inside
+    // the permit the Host staged, so the proof can never outlive it.
+    let finish_payload = match authority {
+        Some(authority) => {
+            let proof = crate::access::http::signed_session_proof(
+                authority.proof_key,
+                host_id,
+                device_id,
+                &negotiation_id,
+                &pre_finish,
+                authority.issued_at_unix_ms,
+                authority.expires_at_unix_ms,
+            )?;
+            ChannelFinish {
+                session_proof: proof.encode_to_vec(),
+            }
+            .encode_to_vec()
+        }
+        None => Vec::new(),
+    };
+    let (session, msg3) = authenticated.finish(&pin, identity.signing(), &finish_payload)?;
     let result = send_handshake(
         access,
         connection,
@@ -382,14 +448,6 @@ async fn handshake(
         ));
     }
 
-    let hash = session.handshake_hash;
-    // The handshake hash stays the public binding for the managed App-session
-    // proof. It is never an application-key input.
-    // Proof failure must not tear down an otherwise authenticated channel:
-    // the Host gate fails closed at dispatch if the proof never arrives.
-    let _ = access
-        .submit_session_proof(host_id, device_id, &negotiation_id, &hash)
-        .await;
     let channel = SecureChannel::from_keys(session.keys, &negotiation_id, host_id, device_id)?;
     access
         .diagnostics

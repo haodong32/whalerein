@@ -617,6 +617,40 @@ pub(crate) fn base64_url_no_pad(bytes: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
+/// Canonical signed text of one App-session proof.
+///
+/// A managed Device signs possession of its App-session proof key over this
+/// exact string, bind it to the finished SIGMA-I transcript and carry it in the
+/// encrypted, Device-signed Msg 3 (`ChannelFinish.session_proof`). The Host must
+/// reproduce the bytes Core and Access produce, so this builder is kept
+/// byte-identical to `crates/core/src/access/http.rs` (`session_proof_input`) and
+/// `services/access/internal/external/host_clients.go` (`sessionProofInput`):
+///
+/// `whalerein/v1/session-proof|{session}|{host}|{device}|{channel}|{b64url(hash)}|{issued}|{expires}`
+///
+/// `transcript_hash` is base64url-encoded without padding. A drift in this
+/// format fails closed at Msg 3; the hub golden-vector test pins it.
+pub(crate) fn session_proof_canonical(
+    session_id: &str,
+    host_id: &str,
+    device_id: &str,
+    channel_id: &str,
+    transcript_hash: &[u8; 32],
+    issued_at_unix_ms: i64,
+    expires_at_unix_ms: i64,
+) -> String {
+    format!(
+        "whalerein/v1/session-proof|{}|{}|{}|{}|{}|{}|{}",
+        session_id,
+        host_id,
+        device_id,
+        channel_id,
+        base64_url_no_pad(transcript_hash),
+        issued_at_unix_ms,
+        expires_at_unix_ms
+    )
+}
+
 pub(crate) const LIVE_DELTA_COALESCE_WINDOW: std::time::Duration =
     std::time::Duration::from_millis(40);
 pub(crate) const LIVE_DELTA_MAX_BYTES: usize = 4096;

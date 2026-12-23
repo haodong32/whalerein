@@ -78,24 +78,26 @@ struct CloudRestoreAndRevocationTests {
         )
     }
 
-    @Test("cold launch keeps the host auto-opened during Cloud restore")
-    func launchRestoreKeepsAutoOpenedHost() async throws {
-        let (runtime, directory) = try makePatrolRuntime()
-        defer { try? FileManager.default.removeItem(at: directory) }
-
+    @Test("a shell-seeded Cloud restore auto-opens the sole authorized computer")
+    func shellSeedRestoreKeepsAutoOpenedHost() async throws {
         let fake = FakeCloudAccountService()
         fake.account = CloudTestFixtures.account
-        fake.hosts = [CloudTestFixtures.host(id: "auto-host", access: "ready")]
+        let host = CloudTestFixtures.host(id: "auto-host", access: "ready")
         let cloud = CloudTestFixtures.model(fake)
-        runtime.cloudSignIn = cloud
-        // Keep bootstrap from re-running; this test isolates launchRestore's
-        // own selection precedence against the paired shell fallback.
-        runtime.didBootstrap = true
 
-        await runtime.launchRestore()
+        // Cold start seeds the account and directory from Core's cache-first
+        // publish; the shell only auto-routes when the seeded projection names a
+        // sole authorized computer.
+        await cloud.applyShellRestore(
+            account: CloudTestFixtures.account,
+            logoutPending: false,
+            directory: [host],
+            allowAutoRoute: true
+        )
 
-        #expect(runtime.selectedHostId == "auto-host")
-        #expect(runtime.bridge?.selectedHostId == "auto-host")
+        #expect(cloud.autoOpenedHostId == "auto-host")
+        #expect(cloud.account?.accountId == CloudTestFixtures.account.accountId)
+        #expect(cloud.directory.hosts.map(\.hostId) == ["auto-host"])
     }
 
     @Test("cold launch without an auto-route uses the paired shell fallback")

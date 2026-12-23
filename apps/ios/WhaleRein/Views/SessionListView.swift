@@ -139,7 +139,6 @@ struct SessionListView: View {
                     lifecycle: createLifecycle,
                     lifecycleIsCurrent: createLifecycleIsCurrent
                 )
-                .privacyShieldFromEnvironment()
             }
     }
 

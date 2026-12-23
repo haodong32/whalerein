@@ -80,6 +80,10 @@ final class AppStateBridge {
     /// session revocation or Host removal ends the paired workbench instead of
     /// leaving a Retry that cannot succeed.
     @ObservationIgnored var onHostAuthorityLost: (() -> Void)?
+    /// Called after every published store snapshot. The shell uses it to
+    /// reconcile the root and the Cloud projection with Core's pushed state
+    /// instead of polling or re-issuing a read.
+    @ObservationIgnored var onProjectionChanged: (() -> Void)?
     @ObservationIgnored private var terminalAuthorityHosts: Set<String> = []
     @ObservationIgnored private var hasTerminalAuthorityBaseline = false
 
@@ -98,6 +102,10 @@ final class AppStateBridge {
     @ObservationIgnored private var pendingDefaultHostSelection: DefaultHostSelectionRequest?
     #if DEBUG
     @ObservationIgnored var forgetDeviceOverride: (() async throws -> Void)?
+    /// Test seam: observe every action forwarded to Core, including the cold
+    /// start's single `Bootstrap` and the absence of separate shell/session
+    /// loads.
+    @ObservationIgnored var actionObserver: ((AppAction) -> Void)?
     /// Test seam: gate or replace a fork dispatch without touching Core.
     @ObservationIgnored var forkSessionOverride: ((String, String) async -> String?)?
     /// Test seams: observe accepted default-Host intents and gate a dispatch
@@ -263,6 +271,9 @@ final class AppStateBridge {
     }
 
     private func dispatchRaw(_ action: AppAction) async throws {
+        #if DEBUG
+        actionObserver?(action)
+        #endif
         let controller = self.controller
         try await Task.detached(priority: .userInitiated) {
             try controller.dispatch(action: action)
@@ -273,6 +284,9 @@ final class AppStateBridge {
         _ action: AppAction,
         in target: ScopedConversationTarget
     ) async throws {
+        #if DEBUG
+        actionObserver?(action)
+        #endif
         #if DEBUG
         if let beforeScopedDispatch {
             try await beforeScopedDispatch(action, target)
@@ -403,6 +417,62 @@ final class AppStateBridge {
         apply(controller.snapshot(scope: scope))
     }
 
+    // MARK: - Cold-start projection
+
+    /// A cache-first projection is available when Core's first publish carries
+    /// local topology: a paired shell, cached Hosts or a remembered last session.
+    /// The shell leaves the blocking restore state on this evidence instead of
+    /// waiting for the authoritative network reads.
+    var hasLocalShellProjection: Bool {
+        guard let shell else { return false }
+        return shell.auth == .paired || !shell.hosts.isEmpty || shell.lastSession != nil
+    }
+
+    /// The retained Cloud account carried by the current shell projection.
+    var shellCloudAccount: CloudAccount? {
+        shell?.cloud.account.map(Self.map(account:))
+    }
+
+    /// The Cloud computer directory carried by the current shell projection.
+    var shellCloudHosts: [CloudDirectoryHost] {
+        (shell?.cloud.directory ?? []).map(Self.map(host:))
+    }
+
+    /// True when both stores have published a projection newer than the given
+    /// revisions and neither is loading a cached placeholder. Used only where
+    /// the shell may block on the deterministic bootstrap branches (fixtures
+    /// and a launch with no local projection at all); the cache-first live path
+    /// never awaits it.
+    func projectionIsSettled(shellRevision: UInt64, sessionRevision: UInt64) -> Bool {
+        guard let shell,
+              shell.revision > shellRevision,
+              !shell.loading,
+              let list = sessionList,
+              list.revision > sessionRevision,
+              list.displayState != .loading,
+              !list.showingCached
+        else { return false }
+        return true
+    }
+
+    /// Bounded wait for the bootstrap branches to settle. Polls only on the
+    /// paths that are allowed to block; the live cache-first path returns before
+    /// this is ever called.
+    func awaitProjectionSettlement(
+        shellRevision: UInt64,
+        sessionRevision: UInt64,
+        timeout: Duration = .seconds(3)
+    ) async -> Bool {
+        let deadline = ContinuousClock.now + timeout
+        while ContinuousClock.now < deadline {
+            if projectionIsSettled(shellRevision: shellRevision, sessionRevision: sessionRevision) {
+                return true
+            }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        return projectionIsSettled(shellRevision: shellRevision, sessionRevision: sessionRevision)
+    }
+
     func readDraft(hostId: String, sessionId: String) throws -> String? {
         try controller.readDraft(hostId: hostId, sessionId: sessionId)
     }
@@ -530,6 +600,7 @@ final class AppStateBridge {
         if let shell {
             resolvePairingWaiters(shell.pairing)
         }
+        onProjectionChanged?()
     }
 
     private func publishAccessIfChanged(_ access: AccessState) {

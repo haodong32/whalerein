@@ -102,7 +102,6 @@ struct QuestionCardView: View {
         .sensoryFeedback(.success, trigger: feedback)
         .sheet(isPresented: $showsSheet) {
             questionSheet
-                .privacyShieldFromEnvironment()
         }
         .onChange(of: batch.guardToken) { _, token in
             draft.reconcile(guardToken: token)

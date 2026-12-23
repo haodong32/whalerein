@@ -72,6 +72,19 @@ impl HandshakeSession {
         }
     }
 
+    /// Transcript hash after messages 1+2 and before message 3 (`h_msg2`).
+    ///
+    /// Fixtures verify the in-band `SessionProof` against this exact value, so
+    /// a device that signed `h_final` (or any other hash) is rejected the same
+    /// way the production Host rejects it. `None` before response 2 is written.
+    pub fn pre_finish_transcript_hash(&self) -> Option<[u8; 32]> {
+        match &self.state {
+            State::AwaitFinish(responder) => Some(responder.pre_finish_transcript_hash()),
+            State::Finished(state) => Some(state.pre_finish_handshake_hash),
+            _ => None,
+        }
+    }
+
     pub fn split_keys(&mut self) -> Result<([u8; 32], [u8; 32]), SecurityError> {
         match &self.state {
             State::Finished(state) => Ok(state.keys.split_for_test()),

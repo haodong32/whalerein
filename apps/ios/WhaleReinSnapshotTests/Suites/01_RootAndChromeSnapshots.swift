@@ -1,6 +1,5 @@
 // Golden snapshots for bucket `01-root`: the root-level blocking screens, the
-// conversation-root placeholder, the privacy shield and the root chrome
-// overlays.
+// conversation-root placeholder and the root chrome overlays.
 //
 // Every snapshot renders a production view. The root surfaces take an
 // `AppRuntime`; `RootBucketFixtures` builds the thin shell from the in-memory
@@ -24,12 +23,11 @@ import XCTest
 
 @MainActor
 final class RootBlockingScreenSnapshots: XCTestCase {
-    /// `RootView` reads `@Environment(\.scenePhase)` and shields its content
-    /// whenever the scene is not active. The offscreen snapshot host is not
-    /// attached to a UIWindowScene, so the environment reports `.inactive` and
-    /// every root render would be covered by `PrivacyShieldView`. Pinning the
-    /// environment to `.active` reproduces the foreground state the root
-    /// screens are designed for; the shield itself has its own snapshots.
+    /// `RootView` hands every `@Environment(\.scenePhase)` change to the runtime
+    /// lifecycle. The offscreen snapshot host is not attached to a
+    /// UIWindowScene, so the environment reports `.inactive`; pinning it to
+    /// `.active` reproduces the foreground state the root screens are designed
+    /// for.
     private func foregroundRoot(_ runtime: AppRuntime) -> some View {
         RootView(runtime: runtime)
             .environment(\.scenePhase, .active)
@@ -257,6 +255,20 @@ final class ConversationRootPlaceholderSnapshots: XCTestCase {
         )
     }
 
+    /// `.ready` while the authoritative shell is still landing: a lightweight
+    /// connecting indicator, never a blocking restore.
+    func test_readyConnecting() throws {
+        let runtime = try RootBucketFixtures.connectingRuntime()
+        assertSnapshotView(
+            placeholderScreen(runtime),
+            bucket: .root,
+            kind: .screen,
+            component: "conversation-root-placeholder",
+            state: "ready-connecting",
+            settle: .none
+        )
+    }
+
     // MARK: Variant samples
 
     func test_emptyNoHostsStandalone_dark() {
@@ -296,33 +308,10 @@ final class ConversationRootPlaceholderSnapshots: XCTestCase {
     }
 }
 
-// MARK: - Privacy shield and root chrome components
+// MARK: - Root chrome components
 
 @MainActor
 final class RootChromeSnapshots: XCTestCase {
-    // MARK: Privacy shield
-
-    func test_privacyShield() {
-        assertSnapshotView(
-            PrivacyShieldView(),
-            bucket: .root,
-            kind: .screen,
-            component: "privacy-shield",
-            state: "visible"
-        )
-    }
-
-    func test_privacyShield_dark() {
-        assertSnapshotView(
-            PrivacyShieldView(),
-            bucket: .root,
-            kind: .screen,
-            component: "privacy-shield",
-            state: "visible",
-            variant: .dark
-        )
-    }
-
     // MARK: Developer environment watermark
 
     private func watermark(_ environment: AppCloudEnvironment) -> some View {
@@ -373,4 +362,3 @@ final class RootChromeSnapshots: XCTestCase {
         )
     }
 }
-

@@ -173,7 +173,7 @@ struct CloudSessionEndedReconciliationTests {
         #expect(runtime.conversation == nil)
     }
 
-    @Test("terminal Host authority loss triggers an authoritative refresh and signs out a revoked Cloud session")
+    @Test("a terminal Host authority loss triggers an authoritative refresh and leaves the paired root")
     func terminalHostAuthorityTriggersReconciliation() async throws {
         let (runtime, directory, bridge, cloud) = try await makePairedCloudRuntime()
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -188,8 +188,13 @@ struct CloudSessionEndedReconciliationTests {
             runtime.rootContent == .cloudSignIn && !runtime.isPaired
         }
         #expect(reconciled, "terminal Host authority loss must re-read the shell and leave the paired root")
-        #expect(cloud.phase == .signedOut)
-        #expect(cloud.account == nil)
+        // Core's `Bootstrap`/`RefreshShell` path uses the Cloud directory read as
+        // its session-revocation signal (it does not call `/client/me`). This
+        // fixture still holds a valid retained account, so the account survives
+        // while the pairing does not: the account root is shown, not a signed-out
+        // welcome.
+        #expect(cloud.phase.isSignedIn, "a valid retained Cloud account survives losing its Host pairing")
+        #expect(cloud.account != nil)
         #expect(await waitUntil { !runtime.authorityRecoveryInFlight })
     }
 

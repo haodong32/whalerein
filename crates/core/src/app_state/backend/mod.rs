@@ -72,6 +72,59 @@ pub struct ShellStatus {
     pub cloud: CloudSnapshot,
 }
 
+/// Switches for one shell read.
+///
+/// [`Default`] is today's authoritative shell load: verify the retained Cloud
+/// App session against `GET /api/v1/client/me` and probe the regional Host
+/// directory. `Default` is implemented by hand rather than derived because the
+/// derived all-`false` value would be [`ShellLoadOptions::local_only`], a new
+/// behaviour, not the existing one.
+///
+/// The deduplicated cold start asks for [`ShellLoadOptions::cache_first`]: it
+/// still probes the directory once (and the probe result is persisted instead
+/// of being read twice) but leaves Cloud App-session verification to
+/// `RefreshCloudAccount` and to the `/client/hosts` directory read, which is
+/// the authoritative revocation signal for that path.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ShellLoadOptions {
+    /// Check the retained Cloud App session against `/api/v1/client/me`.
+    pub verify_remote_account: bool,
+    /// Probe `/v1/hosts`; `false` projects the locally cached directory.
+    pub probe_hosts: bool,
+}
+
+impl Default for ShellLoadOptions {
+    fn default() -> Self {
+        Self::authoritative()
+    }
+}
+
+impl ShellLoadOptions {
+    /// Today's shell load: remote account verification plus a directory probe.
+    pub(crate) const fn authoritative() -> Self {
+        Self {
+            verify_remote_account: true,
+            probe_hosts: true,
+        }
+    }
+
+    /// Deduplicated cold start: one directory probe, no `/client/me` call.
+    pub(crate) const fn cache_first() -> Self {
+        Self {
+            verify_remote_account: false,
+            probe_hosts: true,
+        }
+    }
+
+    /// Purely local projection: no network call at all.
+    pub(crate) const fn local_only() -> Self {
+        Self {
+            verify_remote_account: false,
+            probe_hosts: false,
+        }
+    }
+}
+
 /// One live Host-connection stream owned by the app-state controller.
 pub struct HostMonitorSubscription {
     pub changes: mpsc::Receiver<ConnectionSnapshot>,
@@ -167,6 +220,35 @@ pub struct RetainedOperations {
 /// calls, so a scenario only scripts the operations a journey actually uses.
 pub trait CoreBackend: Send + Sync + 'static {
     fn load_shell(&self) -> BoxFuture<'_, CoreResult<ShellStatus>>;
+    /// Read one shell projection with explicit network switches.
+    ///
+    /// The default keeps read-only, scenario and fake backends
+    /// source-compatible by delegating to [`CoreBackend::load_shell`], i.e. the
+    /// authoritative read.
+    ///
+    /// `ShellLoadOptions` is crate-internal on purpose: this trait is the
+    /// projection layer's Core capability, not an extension point for external
+    /// implementors, so the options type stays out of the public API.
+    #[allow(private_interfaces)]
+    fn load_shell_with(
+        &self,
+        _options: ShellLoadOptions,
+    ) -> BoxFuture<'_, CoreResult<ShellStatus>> {
+        self.load_shell()
+    }
+    /// Project the locally cached Host directory without any network call.
+    ///
+    /// `None` means the backend has no cache (deterministic scenarios and
+    /// read-only fakes); a cache-first caller then keeps its previous list.
+    fn cached_hosts(&self) -> BoxFuture<'_, CoreResult<Option<Vec<HostInfo>>>> {
+        Box::pin(async { Ok(None) })
+    }
+    /// Clear one Host's reconnect backoff counter.
+    ///
+    /// The default keeps read-only and scenario backends source-compatible.
+    fn reset_reconnect(&self, _host_id: &str) -> BoxFuture<'_, CoreResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
     fn connect_host(&self, host_id: &str) -> BoxFuture<'_, CoreResult<ConnectionSnapshot>>;
     fn disconnect_host(&self, host_id: &str);
     /// Start the app-level Host probe and stream its transitions.
@@ -773,6 +855,28 @@ mod tests {
             session_id: "session-1".into(),
         };
         assert_eq!(backend.service(), ClientService::Standalone);
+        // The default shell read stays authoritative: remote account verification
+        // plus a directory probe. The deduplicated options are explicit.
+        let default_load = ShellLoadOptions::default();
+        assert!(default_load.verify_remote_account);
+        assert!(default_load.probe_hosts);
+        assert!(!ShellLoadOptions::cache_first().verify_remote_account);
+        assert!(ShellLoadOptions::cache_first().probe_hosts);
+        assert!(!ShellLoadOptions::local_only().verify_remote_account);
+        assert!(!ShellLoadOptions::local_only().probe_hosts);
+        assert!(matches!(
+            backend.load_shell_with(default_load).await,
+            Err(CoreError::Unsupported)
+        ));
+        assert!(backend
+            .cached_hosts()
+            .await
+            .expect("default cached hosts")
+            .is_none());
+        backend
+            .reset_reconnect("host-1")
+            .await
+            .expect("default reset reconnect");
 
         let mut monitor = backend
             .start_host_monitor(vec!["host-1".into()])

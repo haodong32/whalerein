@@ -101,6 +101,7 @@ class ConversationStateModel(
 
     private var scoped: SessionRef? = null
     private var attached = false
+    private var opened = false
     private var renderedRevision = 0uL
     private var draft: String = ""
     private var follow = FollowMode.ReceiptOnly
@@ -148,6 +149,7 @@ class ConversationStateModel(
         }
         scoped = session
         attached = true
+        opened = false
         draft = ""
         draftLease = null
         submittedDraft = null
@@ -174,11 +176,31 @@ class ConversationStateModel(
                 if (scoped != session) return@withLock
                 try {
                     if (attached) {
-                        controller.dispatch(
-                            AppAction.OpenConversation(session.toAppSessionRef()),
-                        )
+                        if (opened) {
+                            try {
+                                controller.dispatch(AppAction.ReconnectConversation)
+                            } catch (cancel: kotlinx.coroutines.CancellationException) {
+                                throw cancel
+                            } catch (error: Throwable) {
+                                // Only fall back to a full open when Core no
+                                // longer holds the paused conversation (`not_open`).
+                                if (error.toCoreFailure().code != "not_open") {
+                                    throw error
+                                }
+                                controller.dispatch(
+                                    AppAction.OpenConversation(session.toAppSessionRef()),
+                                )
+                            }
+                        } else {
+                            controller.dispatch(
+                                AppAction.OpenConversation(session.toAppSessionRef()),
+                            )
+                            opened = true
+                        }
                     } else {
-                        controller.dispatch(AppAction.CloseConversation)
+                        // Pause keeps Core's retained conversation cursor intact
+                        // so foreground return reconnects without reopening.
+                        controller.dispatch(AppAction.PauseConversation)
                     }
                 } catch (error: Throwable) {
                     if (scoped == session && attached) {

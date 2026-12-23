@@ -412,6 +412,9 @@ impl Core {
         }
         crate::security::device::forget(&self.options.secrets, &self.options.data_dir)?;
         self.clear_cloud_pairing_material()?;
+        // A forgotten profile must not leave Cloud-issued permits (or the App
+        // sessions that name them) resident in memory.
+        self.clear_authority_state();
         // Explicit local forget retires an unconfirmed observation or
         // revocation intent: no local material remains to reconcile, and the
         // user must be able to pair again without manual cleanup. A confirmed
@@ -491,6 +494,9 @@ impl Core {
         self.runtime.revoke();
         self.clear_local_pairing_secrets(&identity.device_id)?;
         self.clear_cloud_pairing_material()?;
+        // The rotation ends every linked App session, so cached authorities and
+        // in-flight renewal markers for the old key must not survive.
+        self.clear_authority_state();
         *self.identity.lock().expect("identity mutex") = None;
         // Retire the replay record only after every local step succeeded so a
         // failure here can still be retried with the same idempotent operation.

@@ -89,31 +89,29 @@ impl HostRouter {
     /// The Host independently verifies the issuer signature and binds it to
     /// this Host before acknowledging it; Access must never treat a rejected
     /// permit as delivered.
-    pub(crate) fn authority(&self, request: HostRequest) -> HostResult {
+    ///
+    /// This is the only staging path: the `AUTHORITY` relay request (the
+    /// in-channel renewal used by an already-established channel) and the
+    /// managed SIGMA-I Msg 1 (`ChannelHello.scoped_authority`) both call it, so
+    /// their verification, scope and supersede rules cannot drift. `device_id`
+    /// is the authenticated Device the permit must be issued for; the Session
+    /// scope is checked against the permit's own `session_id`, exactly as the
+    /// relay path always did.
+    pub(super) fn stage_scoped_authority(
+        &self,
+        device_id: &str,
+        raw: &[u8],
+    ) -> Result<whalerein_proto::ScopedAuthority, (ErrorCode, &'static str)> {
         use whalerein_proto::ScopedAuthority;
-        let authority = match ScopedAuthority::decode(request.body.as_slice()) {
-            Ok(authority) => authority,
-            Err(_) => {
-                return self.reply(
-                    &request,
-                    OnlineStatus::Rejected,
-                    ErrorCode::InvalidArgument,
-                    "authority payload invalid",
-                )
-            }
-        };
+        let authority = ScopedAuthority::decode(raw)
+            .map_err(|_| (ErrorCode::InvalidArgument, "authority payload invalid"))?;
         let route = self
             .cloud_route
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         let Some(route) = route else {
-            return self.reply(
-                &request,
-                OnlineStatus::Rejected,
-                ErrorCode::Unavailable,
-                "cloud route is unavailable",
-            );
+            return Err((ErrorCode::Unavailable, "cloud route is unavailable"));
         };
         // A staged permit may only be used by the exact Host, Device, App
         // session, workspace, service and serving route this process owns.
@@ -124,48 +122,31 @@ impl HostRouter {
             &self.host_id,
             &authority,
             &route,
-            &request.device_id,
+            device_id,
             &authority.session_id,
         ) || authority.expires_at_unix_ms <= now
             || authority.issued_at_unix_ms <= 0
             || authority.issued_at_unix_ms > now + 5_000
             || now.saturating_sub(authority.issued_at_unix_ms) > 300_000
         {
-            return self.reply(
-                &request,
-                OnlineStatus::Rejected,
-                ErrorCode::Unauthorized,
-                "authority scope invalid",
-            );
+            return Err((ErrorCode::Unauthorized, "authority scope invalid"));
         }
         let Some(key) = *self
             .authority_public_key
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
         else {
-            return self.reply(
-                &request,
-                OnlineStatus::Rejected,
+            return Err((
                 ErrorCode::Unavailable,
                 "authority verification key is unavailable",
-            );
+            ));
         };
         let canonical = authority_canonical(&authority);
         let Ok(signature) = <[u8; 64]>::try_from(authority.signature.as_slice()) else {
-            return self.reply(
-                &request,
-                OnlineStatus::Rejected,
-                ErrorCode::Unauthorized,
-                "authority signature invalid",
-            );
+            return Err((ErrorCode::Unauthorized, "authority signature invalid"));
         };
         let Ok(key) = ed25519_dalek::VerifyingKey::from_bytes(&key) else {
-            return self.reply(
-                &request,
-                OnlineStatus::Rejected,
-                ErrorCode::Unavailable,
-                "authority verification key invalid",
-            );
+            return Err((ErrorCode::Unavailable, "authority verification key invalid"));
         };
         if key
             .verify_strict(
@@ -174,38 +155,59 @@ impl HostRouter {
             )
             .is_err()
         {
-            return self.reply(
-                &request,
-                OnlineStatus::Rejected,
-                ErrorCode::Unauthorized,
-                "authority signature rejected",
-            );
+            return Err((ErrorCode::Unauthorized, "authority signature rejected"));
         }
-        {
-            let mut staged = self
-                .session_authorities
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if staged
-                .get(&authority.session_id)
-                .is_some_and(|current| current.issued_at_unix_ms >= authority.issued_at_unix_ms)
-            {
-                return self.reply(
-                    &request,
-                    OnlineStatus::Rejected,
-                    ErrorCode::Unauthorized,
-                    "authority superseded",
-                );
+        let mut staged = self
+            .session_authorities
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(current) = staged.get(&authority.session_id) {
+            // Idempotent re-staging: Access redelivers a request until its reply
+            // is acknowledged, and a retransmitted SIGMA-I Msg 1 carries the
+            // same permit again. A duplicate is a successful no-op, not
+            // "authority superseded". Duplicate identity is the Cloud-minted
+            // `authority_id` when both sides carry one, otherwise byte-identical
+            // canonical content (the signature is not part of the canonical
+            // text, so a re-signed copy is still the same permit).
+            let duplicate = (!authority.authority_id.is_empty()
+                && current.authority_id == authority.authority_id)
+                || authority_canonical(current) == canonical;
+            if duplicate {
+                return Ok(current.clone());
             }
-            staged.insert(authority.session_id.clone(), authority);
+            // Only a genuinely older permit is superseded. An equal `issued_at`
+            // with a different `authority_id` is a legitimate re-issue within the
+            // same clock tick and replaces the entry; a newer permit always does.
+            if current.issued_at_unix_ms > authority.issued_at_unix_ms {
+                return Err((ErrorCode::Unauthorized, "authority superseded"));
+            }
         }
-        self.reply_empty(&request, OnlineStatus::Succeeded)
+        staged.insert(authority.session_id.clone(), authority.clone());
+        Ok(authority)
     }
 
+    /// `POST /v1/hosts/{host_id}/authority` (in-channel renewal).
+    ///
+    /// Kept for one release as the renewal path for an already-established
+    /// channel. Both the verification and the staging live in
+    /// [`Self::stage_scoped_authority`], the same method managed SIGMA-I Msg 1
+    /// uses.
+    pub(crate) fn authority(&self, request: HostRequest) -> HostResult {
+        match self.stage_scoped_authority(&request.device_id, &request.body) {
+            Ok(_) => self.reply_empty(&request, OnlineStatus::Succeeded),
+            Err((code, detail)) => self.reply(&request, OnlineStatus::Rejected, code, detail),
+        }
+    }
+
+    /// Deprecated: `POST /v1/sessions/{session_id}/proof` relay.
+    ///
+    /// Managed sessions now prove the App-session key inside the encrypted,
+    /// Device-signed SIGMA-I Msg 3 (`ChannelFinish.session_proof`), so this
+    /// handler can no longer grant anything. It only keeps acknowledging older
+    /// Access builds that still relay a post-handshake proof, without the Host
+    /// verifying signature, transcript binding or expiry. Remove it once Core
+    /// stops posting the proof.
     pub(crate) fn session_proof(&self, request: HostRequest) -> HostResult {
-        // The proof is only useful to a Host that consumes the managed session;
-        // acknowledge a valid envelope so Access can stop retrying it. It never
-        // grants a channel by itself.
         if whalerein_proto::SessionProof::decode(request.body.as_slice()).is_err() {
             return self.reply(
                 &request,

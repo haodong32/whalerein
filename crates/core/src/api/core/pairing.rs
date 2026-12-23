@@ -452,7 +452,16 @@ impl Core {
     // Snapshot API
     // -----------------------------------------------------------------
 
-    pub async fn hosts(&self) -> CoreResult<Vec<HostInfo>> {
+    /// One regional Host-directory read plus its authorization settlement.
+    ///
+    /// This is the network half of [`Core::hosts`]: it refuses a partial
+    /// listing, settles a service-admission denial against the retained Cloud
+    /// session, and clears a `pending:observe:` revocation marker exactly once
+    /// after the same successful read that used to own it. It performs **no**
+    /// cache write, so a caller that already holds a probed directory (see
+    /// [`Core::status_report`]) can persist it through [`Core::persist_hosts`]
+    /// instead of reading Access a second time.
+    pub(crate) async fn probe_hosts_once(&self) -> CoreResult<Vec<HostInfo>> {
         let access = self.access_client().await?;
         let prior = revoked_commands::marker(&self.options.data_dir)?;
         let listed = access.list_hosts().await.map_err(CoreError::from);
@@ -472,12 +481,21 @@ impl Core {
                 revoked_commands::clear_owned_pending_in(_admission.directory(), id)?;
             }
         }
-        let hosts: Vec<HostInfo> = self
+        Ok(self
             .settle(listed)
             .await?
             .into_iter()
             .map(Into::into)
-            .collect();
+            .collect())
+    }
+
+    /// Persist one authoritative Host directory through the single cache writer.
+    ///
+    /// This is the local half of [`Core::hosts`]: the profile admission lock is
+    /// re-checked under the same lock the cache opens with, so a directory read
+    /// that raced a revocation cannot be cached afterwards. `sync.store_hosts`
+    /// remains the only Host-directory write.
+    pub(crate) async fn persist_hosts(&self, hosts: Vec<HostInfo>) -> CoreResult<()> {
         let sync = self.sync_service();
         #[cfg(all(unix, feature = "protocol-testing"))]
         if let Some(path) = std::env::var_os("WHALEREIN_TEST_HOST_SYNC_BARRIER") {
@@ -509,7 +527,23 @@ impl Core {
             }
             Err(_) => {}
         }
+        Ok(())
+    }
+
+    pub async fn hosts(&self) -> CoreResult<Vec<HostInfo>> {
+        let hosts = self.probe_hosts_once().await?;
+        self.persist_hosts(hosts.clone()).await?;
         Ok(hosts)
+    }
+
+    /// The locally cached Host directory, read without any network call.
+    ///
+    /// This is the `sync.load_hosts` read that `regional_hosts(degrade)`
+    /// already uses as its offline fallback. It never contacts Access, so a
+    /// cache-first shell load can render the last directory while the
+    /// authoritative probe is still in flight.
+    pub async fn cached_hosts(&self) -> CoreResult<Vec<HostInfo>> {
+        self.sync_service()?.load_hosts()
     }
 
     /// Alias kept for the architecture's `listHosts()` shape.
@@ -747,6 +781,16 @@ impl Core {
     /// App-wide stream of connection transitions, independent of any session.
     pub fn subscribe_connections(&self) -> tokio::sync::broadcast::Receiver<ConnectionSnapshot> {
         self.connections.subscribe()
+    }
+
+    /// Clear one Host's reconnect backoff counter.
+    ///
+    /// Reserved for proven liveness or an explicit "the network path came
+    /// back" signal: a single failed attempt, or a connectivity wake, must
+    /// keep the exponential delay so a flapping Host cannot reconnect in a
+    /// tight loop.
+    pub(crate) fn reset_reconnect(&self, host_id: &str) {
+        self.runtime.reset_reconnect(host_id);
     }
 
     /// App-wide stream of Host-authored catalog invalidation hints `(host_id, version)`.

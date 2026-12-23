@@ -21,7 +21,6 @@ extension RootView {
                 }
             }
             .modifier(runtimeContextMarker)
-            .privacyShield(app.isPrivacyShieldVisible)
         }
     }
 
@@ -50,7 +49,6 @@ extension RootView {
                 }
             )
             .modifier(runtimeContextMarker)
-            .privacyShield(app.isPrivacyShieldVisible)
         }
     }
 

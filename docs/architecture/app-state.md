@@ -59,6 +59,62 @@ itself.
 receiver expose the same stream to platforms and to Rust consumers such as the
 CLI.
 
+## Cold start and lifecycle
+
+Three actions cover client startup, foreground re-entry and connectivity
+recovery; both mobile shells dispatch them and the CLI can drive the same
+controller.
+
+- `Bootstrap` is the single cold-start entry point. It first reads only local
+  state — configuration, the account store, the Host cache and the last or
+  default Host's cached sessions — and publishes that projection in one
+  transition. Only then does it start two fenced background branches. The
+  dispatch returns once the local projection is visible; it never waits for a
+  network read before the first snapshot.
+  The control branch loads the authoritative shell and the Cloud directory in
+  parallel. Its shell read uses `ShellLoadOptions::cache_first`: exactly one
+  `/v1/hosts` probe and no `/client/me`, because on this path the Cloud
+  directory read is the authoritative App-session revocation signal. The data
+  branch clears the target Host's reconnect backoff, starts the Host monitor
+  and loads the first session page without waiting for the control plane. A
+  second `Bootstrap` advances the generation and supersedes both branches; a
+  background outcome is committed through the account scope captured at
+  publish time, so a stale result cannot end a newer account's session.
+  Background failures still reach the shell: a revoked grant becomes
+  `AccessState::Revoked`, `AuthenticationRequired` or `AuthorizationExpired`
+  signs the shell out and drops non-local connections, and an incompatible peer
+  becomes `AccessState::UpgradeRequired`.
+- `Resume` is foreground re-entry. It publishes nothing and performs no
+  network I/O before returning: it reads the current Host list, clears the
+  selected Host's backoff, then restarts Host monitoring and reloads the
+  current Host's sessions in the background. It is a no-op for a Cloud shell
+  with no retained session and for a shell with no Hosts, and it never presents
+  a blocking overlay.
+- `NetworkRestored` is the app-global platform network callback. It resets the
+  reconnect backoff of every Host the shell knows and wakes a reconnect wait
+  sleeping on that backoff, so recovery starts immediately. It performs no
+  network I/O and is idempotent.
+
+The same backoff is also woken when a Host's transport reports itself usable
+again. That wake only interrupts the sleep: it never resets the counter, so a
+flapping Host keeps its escalating delay. Only a proven handshake or an explicit
+connectivity reset — `NetworkRestored`, or the cold-start/foreground reset for
+the selected Host — clears it. `Resume` and `NetworkRestored` are the platform
+entry points for foreground re-entry and connectivity regain; a cold launch is
+`Bootstrap`'s job, so a shell must not dispatch `Resume` for the launch's own
+start transition.
+
+Shell reads are explicit: `load_shell` persists the device-access probe's
+`/v1/hosts` result through the single Host-directory writer instead of issuing
+a second identical read, `ShellLoadOptions::cache_first` skips `/client/me`
+while still probing the directory, and `ShellLoadOptions::local_only` performs
+no network call. The default `load_shell`/`RefreshShell` path keeps the fully
+authoritative read, including `/client/me`; only the cold-start reads skip the
+account check. For the session list, `LoadSessionsFor { host_id, cwd }` sets the
+workspace filter and requests page one in one transition, so a filtered cold
+start issues a single page query instead of loading an unfiltered page and
+reloading it.
+
 ## Stores
 
 | Store | Owns | Snapshot highlights |

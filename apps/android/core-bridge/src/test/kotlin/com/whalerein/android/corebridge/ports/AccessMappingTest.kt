@@ -3,6 +3,7 @@ package com.whalerein.android.corebridge.ports
 import com.whalerein.android.state.access.ExternalAuthorization
 import com.whalerein.android.state.access.ExternalTarget
 import com.whalerein.android.state.access.StartupAuthorization
+import com.whalerein.android.corebridge.SessionListDisplayState
 import com.whalerein.android.state.core.HostId
 import com.whalerein.android.state.core.HostRef
 import com.whalerein.android.state.core.InstanceId
@@ -436,6 +437,74 @@ class AccessMappingTest {
         assertFalse(fingerprintMatches("", listOf(canonical)))
         assertFalse(fingerprintMatches("not a fingerprint", listOf(canonical)))
         assertFalse(fingerprintMatches(canonical, listOf("")))
+    }
+
+    @Test
+    @DisplayName("AC-25.bootstrap-inventory-settles-live-cached-and-loading-evidence")
+    fun bootstrapInventorySettlesLiveCachedAndLoadingEvidence() {
+        // A settled live page proves the Host's current inventory.
+        val live = sessionInventoryEvidence(
+            targetHostId = "host-1",
+            snapshotHostId = "host-1",
+            displayState = SessionListDisplayState.CONTENT,
+            showingCached = false,
+            sessionIds = setOf("session-1", "session-2"),
+        )
+        assertEquals(setOf("session-1", "session-2"), live.liveSessionIds)
+        assertEquals(emptySet<String>(), live.cachedSessionIds)
+
+        // An authoritative empty page is settled evidence that the last session
+        // is gone, not an unknown page.
+        val empty = sessionInventoryEvidence(
+            targetHostId = "host-1",
+            snapshotHostId = "host-1",
+            displayState = SessionListDisplayState.EMPTY,
+            showingCached = false,
+            sessionIds = emptySet(),
+        )
+        assertEquals(emptySet<String>(), empty.liveSessionIds)
+        assertEquals(emptySet<String>(), empty.cachedSessionIds)
+
+        // A cached page proves cache availability only.
+        val cached = sessionInventoryEvidence(
+            targetHostId = "host-1",
+            snapshotHostId = "host-1",
+            displayState = SessionListDisplayState.CONTENT,
+            showingCached = true,
+            sessionIds = setOf("session-1"),
+        )
+        assertNull(cached.liveSessionIds)
+        assertEquals(setOf("session-1"), cached.cachedSessionIds)
+
+        // A page still loading is unknown evidence: the cold-launch route must
+        // not report the last session as missing while its page is in flight.
+        for (state in listOf(
+            SessionListDisplayState.LOADING,
+            SessionListDisplayState.FAILED,
+        )) {
+            val pending = sessionInventoryEvidence(
+                targetHostId = "host-1",
+                snapshotHostId = "host-1",
+                displayState = state,
+                showingCached = false,
+                sessionIds = emptySet(),
+            )
+            assertNull(pending.liveSessionIds, "state=$state")
+            assertEquals(emptySet<String>(), pending.cachedSessionIds, "state=$state")
+        }
+
+        // A snapshot scoped to another Host (or none) is never evidence.
+        for (snapshotHost in listOf(null, "host-2")) {
+            val foreign = sessionInventoryEvidence(
+                targetHostId = "host-1",
+                snapshotHostId = snapshotHost,
+                displayState = SessionListDisplayState.CONTENT,
+                showingCached = true,
+                sessionIds = setOf("session-1"),
+            )
+            assertNull(foreign.liveSessionIds, "host=$snapshotHost")
+            assertEquals(emptySet<String>(), foreign.cachedSessionIds, "host=$snapshotHost")
+        }
     }
 
     private fun session(
