@@ -253,6 +253,8 @@ enum OnboardingBucketFixtures {
         HostRow(
             hostId: hostId,
             displayName: hostId,
+            fingerprint: "A4:9F:12:C8:03:E1:7B:44",
+            accessOrigin: nil,
             online: online,
             protocolVersion: 1,
             agentCount: 1,
