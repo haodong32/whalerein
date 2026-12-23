@@ -607,23 +607,19 @@ extension TranscriptCollectionView {
         private func handleKeyboardWillChangeFrame(_ notification: Notification) {
             guard let collectionView,
                   let scrollHost,
-                  let userInfo = notification.userInfo,
-                  let endFrame = userInfo[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect
+                  let payload = KeyboardFramePayload(notification: notification)
             else { return }
             let screenBounds = collectionView.window?.screen.bounds ?? UIScreen.main.bounds
             let shouldFollow = anchor.state == .pinnedToBottom && !scrollHost.isUserInteracting
-            let duration = (userInfo[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double) ?? 0.25
-            let rawCurve = (userInfo[UIResponder.keyboardAnimationCurveUserInfoKey] as? UInt) ?? 7
-            let options = UIView.AnimationOptions(rawValue: rawCurve << 16)
-            collectionView.updateKeyboardFrame(endFrame, screenBounds: screenBounds)
+            collectionView.updateKeyboardFrame(payload.endFrame, screenBounds: screenBounds)
             guard shouldFollow else { return }
             pendingConverge = false
-            if duration > 0 {
+            if payload.duration > 0 {
                 isAnimatingKeyboard = true
                 UIView.animate(
-                    withDuration: duration,
+                    withDuration: payload.duration,
                     delay: 0,
-                    options: [options, .beginFromCurrentState]
+                    options: [payload.animationOptions, .beginFromCurrentState]
                 ) {
                     self.withProgrammaticScroll {
                         scrollHost.layoutNow()

@@ -148,7 +148,6 @@ struct ConversationView: View {
 
     // MARK: - Canvas
 
-    @ViewBuilder
     private var loadingIndicator: some View {
         ProgressView()
             .controlSize(.regular)
@@ -167,36 +166,25 @@ struct ConversationView: View {
         } else {
             ZStack {
                 ConversationTranscriptView(
-                    bridge: bridge,
-                    reasoningVisible: reasoningVisible,
-                    hostId: hostId,
-                    sessionId: sessionId,
+                    bridge: bridge, reasoningVisible: reasoningVisible,
+                    hostId: hostId, sessionId: sessionId,
                     scrollToBottomTrigger: bridge.scrollToBottomNonce + jumpNonce,
                     bottomContentInset: showsComposer ? composerHeight : 0,
-                    isNearBottom: $transcriptNearBottom,
-                    hasUnreadBelow: $hasUnreadBelow,
-                    onInitialLayoutReady: {
-                        guard !transcriptReady else { return }
-                        var transaction = Transaction()
-                        transaction.animation = nil
-                        withTransaction(transaction) {
-                            transcriptReady = true
-                        }
-                    }
+                    isNearBottom: $transcriptNearBottom, hasUnreadBelow: $hasUnreadBelow,
+                    onInitialLayoutReady: markTranscriptReady
                 )
-                if !transcriptReady {
-                    loadingIndicator
-                }
+                if !transcriptReady { loadingIndicator }
             }
-            .onChange(of: "\(hostId)/\(sessionId)") { _, _ in
-                transcriptReady = false
-            }
-            .onChange(of: isEmpty) { _, empty in
-                if empty {
-                    transcriptReady = false
-                }
-            }
+            .onChange(of: "\(hostId)/\(sessionId)") { _, _ in transcriptReady = false }
+            .onChange(of: isEmpty) { _, empty in if empty { transcriptReady = false } }
         }
+    }
+
+    private func markTranscriptReady() {
+        guard !transcriptReady else { return }
+        var transaction = Transaction()
+        transaction.animation = nil
+        withTransaction(transaction) { transcriptReady = true }
     }
 
     private var showsComposer: Bool {

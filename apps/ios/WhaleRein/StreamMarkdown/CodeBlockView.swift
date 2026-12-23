@@ -275,23 +275,15 @@ struct StreamMarkdownCodeBlockView: View {
 
     private var layout: StreamMarkdownCodeLineLayout {
         StreamMarkdownCodeLineLayout.cached(
-            content: content,
-            spans: resolvedSpans,
-            isDiff: isDiff,
-            addTint: theme.diffAddTint,
-            deleteTint: theme.diffDeleteTint,
-            hunkTint: theme.diffHunkTint
+            content: content, spans: resolvedSpans, isDiff: isDiff,
+            addTint: theme.diffAddTint, deleteTint: theme.diffDeleteTint, hunkTint: theme.diffHunkTint
         )
     }
 
     private var gutterWidth: CGFloat { layout.gutterWidth }
 
     private func copyContent() {
-        if let onCopyCode = configuration.onCopyCode {
-            onCopyCode(content)
-        } else {
-            StreamMarkdownPasteboard.copy(content)
-        }
+        if let onCopyCode = configuration.onCopyCode { onCopyCode(content) } else { StreamMarkdownPasteboard.copy(content) }
         didCopy = true
         copyResetTask?.cancel()
         copyResetTask = Task { @MainActor in
