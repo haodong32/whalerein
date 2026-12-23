@@ -20,7 +20,7 @@ and [Hub architecture](architecture/hub.md)).
 | Access device/invitation credentials | Hashes in PostgreSQL/SQLite. |
 | Standalone Host enrollment tokens | 256-bit `crypto/rand` values; only SHA-256 stored (`standalone_host_enrollment_tokens`), single-use or bounded-use atomic redemption, expiry, per-client-IP rate limit. |
 | Standalone Host WebSocket credential (`relayCredential`) | 256-bit per-Host value returned once at enrollment; only its SHA-256 is stored (`hosts.relay_credential_hash`). Revocation (`hosts.disabled_at`) invalidates it immediately. |
-| Standalone admin bearer | Existing `admin_token`, only accepted on the loopback `admin_listen` listener. |
+| Standalone admin bearer | Existing `admin_token`; all `/v1/standalone/*` admin routes are mounted only on the loopback `admin_listen` listener. |
 | Deployment secrets | Configuration outside Git. |
 
 CLI account authentication uses the provider's OAuth device authorization

@@ -121,7 +121,7 @@ pub enum EnrollError {
     ServerMismatch,
     #[error("the enrollment response was not valid")]
     InvalidBody,
-    #[error("the self-hosted server does not use HTTPS but advertised a plaintext WebSocket")]
+    #[error("the self-hosted server uses HTTPS but advertised a plaintext WebSocket")]
     InsecureDowngrade,
     #[error("the self-hosted server failed to complete enrollment")]
     ServerError,

@@ -108,6 +108,9 @@ func runEnrollHostCommand(ctx context.Context, args []string, stdin io.Reader, s
 		request["maxUses"] = *uses
 	}
 	if *ttl != 0 {
+		if *ttl < time.Second {
+			return 2, errors.New("--ttl must be at least 1s")
+		}
 		request["ttlSeconds"] = int(ttl.Seconds())
 	}
 	status, body, err := client.do(ctx, http.MethodPost, "/v1/standalone/host-enrollment-tokens", request)

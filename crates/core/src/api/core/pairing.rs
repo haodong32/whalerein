@@ -260,6 +260,34 @@ impl Core {
                         .to_owned(),
                 });
             }
+            // Refuse a plaintext `ws://` override when the bound Standalone
+            // origin uses HTTPS/WSS.
+            if let Some(ws_raw) = parsed.ws_url.as_deref() {
+                let policy = self.transport_policy();
+                if let (Ok(bound), Ok(attempted_ws)) = (
+                    crate::api::config::persisted_access_url_with_policy(&config.access_url, policy),
+                    whalerein_endpoint::parse_websocket_url_with_policy(ws_raw, policy),
+                ) {
+                    let bound_ws = config
+                        .ws_url
+                        .as_deref()
+                        .and_then(|value| {
+                            whalerein_endpoint::parse_websocket_url_with_policy(value, policy).ok()
+                        })
+                        .unwrap_or_else(|| {
+                            let mut derived = bound.clone();
+                            let _ = derived.set_scheme(if bound.scheme() == "https" {
+                                "wss"
+                            } else {
+                                "ws"
+                            });
+                            derived
+                        });
+                    if whalerein_endpoint::downgrade_conflict(&attempted_ws, &bound_ws) {
+                        return Err(CoreError::InsecureDowngrade);
+                    }
+                }
+            }
             load_or_create_cache_key(&self.options.secrets, &config.device_id)?;
             match self.hosts().await {
                 // A signed invitation on the same Access origin starts a
@@ -570,6 +598,7 @@ impl Core {
             .map(|(id, pin)| (id.clone(), pin.clone()));
         match promoted {
             Some((promoted_id, pin)) => {
+                config.host_fingerprints.remove(&promoted_id);
                 let grant = config.host_grant_ids.remove(&promoted_id);
                 config.host_id = promoted_id;
                 config.host_fingerprint = Some(pin);
@@ -580,6 +609,10 @@ impl Core {
             None => {
                 // Last Host: unpaired but kept. The device identity, cache key
                 // and instance files stay so a later pairing reuses them.
+                let _ = self
+                    .options
+                    .secrets
+                    .delete(&keys::device_token(&config.device_id));
                 self.config_store().delete()?;
                 *self.config.write().expect("config lock") = None;
             }

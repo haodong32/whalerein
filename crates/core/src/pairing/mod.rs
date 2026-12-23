@@ -238,10 +238,14 @@ pub fn invitation_preflight(
                 .to_owned(),
         )
     });
+    let ws_is_plaintext = parsed
+        .ws_url
+        .as_deref()
+        .is_some_and(|value| value.to_ascii_lowercase().starts_with("ws://"));
     Ok(crate::api::InvitationPreflight {
         access_origin: access_origin.as_str().to_owned(),
         host_id: parsed.host_id,
-        is_insecure_http: access_origin.scheme() == "http",
+        is_insecure_http: access_origin.scheme() == "http" || ws_is_plaintext,
         is_local_network: whalerein_endpoint::is_local_network_host(host),
         conflicts_with_bound_origin,
     })

@@ -391,6 +391,26 @@ impl ConfigStore {
         if whalerein_endpoint::downgrade_conflict(&attempted, &bound) {
             return Err(CoreError::InsecureDowngrade);
         }
+        let prev_ws_raw = previous.ws_url.clone().or_else(|| {
+            let mut derived = bound.clone();
+            let _ = derived.set_scheme(if bound.scheme() == "https" { "wss" } else { "ws" });
+            Some(derived.to_string())
+        });
+        let next_ws_raw = next.ws_url.clone().or_else(|| {
+            let mut derived = attempted.clone();
+            let _ = derived.set_scheme(if attempted.scheme() == "https" { "wss" } else { "ws" });
+            Some(derived.to_string())
+        });
+        if let (Some(prev_ws), Some(next_ws)) = (prev_ws_raw, next_ws_raw) {
+            if let (Ok(prev_parsed), Ok(next_parsed)) = (
+                whalerein_endpoint::parse_websocket_url_with_policy(&prev_ws, self.policy),
+                whalerein_endpoint::parse_websocket_url_with_policy(&next_ws, self.policy),
+            ) {
+                if whalerein_endpoint::downgrade_conflict(&next_parsed, &prev_parsed) {
+                    return Err(CoreError::InsecureDowngrade);
+                }
+            }
+        }
         Ok(())
     }
 

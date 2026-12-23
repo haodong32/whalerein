@@ -9,7 +9,6 @@
     INSECURE_HTTP_WARNING,
     composeEnrollUri,
     enrollStepViews,
-    enrollmentFailureHint,
     enrollSucceeded,
     normalizeDisplayName,
     validCaPem
@@ -55,7 +54,10 @@
   );
 
   $effect(() => {
-    if (!open) return;
+    if (!open) {
+      reset();
+      return;
+    }
     reset();
     // A background settings refresh must not reset a half-filled form.
     displayName = untrack(() => defaultDisplayName);

@@ -136,13 +136,20 @@ type EnrollmentDeps struct {
 
 // EnrollmentService mints enrollment tokens and redeems them exactly once.
 type EnrollmentService struct {
-	store       EnrollmentStore
-	origin      string
-	wsURL       string
-	authorityID string
-	now         func() time.Time
-	random      io.Reader
-	limiter     *Limiter
+	store          EnrollmentStore
+	origin         string
+	wsURL          string
+	authorityID    string
+	now            func() time.Time
+	random         io.Reader
+	limiter        *Limiter
+	onHostEnrolled func(hostID string)
+}
+
+// SetOnHostEnrolled installs a post-enrollment hook (used to kick superseded
+// live WebSocket sessions when an existing host_id re-enrolls).
+func (s *EnrollmentService) SetOnHostEnrolled(fn func(hostID string)) {
+	s.onHostEnrolled = fn
 }
 
 // NewEnrollment validates the advertised origin and builds the service.
@@ -329,6 +336,9 @@ func (s *EnrollmentService) Enroll(ctx context.Context, clientKey string, reques
 		At:                  now,
 	}); err != nil {
 		return EnrollResponse{}, fmt.Errorf("enroll host: %w", err)
+	}
+	if s.onHostEnrolled != nil {
+		s.onHostEnrolled(proof.hostID)
 	}
 	return EnrollResponse{
 		HostID:          proof.hostID,

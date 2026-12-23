@@ -153,9 +153,16 @@ pub fn is_local_network_host(host: &str) -> bool {
         .and_then(|value| value.strip_suffix(']'))
         .unwrap_or(host);
     if let Ok(address) = bare.parse::<std::net::Ipv4Addr>() {
-        return address.is_private() || address.is_link_local();
+        let octets = address.octets();
+        let is_cgnat = octets[0] == 100 && (octets[1] & 0xc0) == 64;
+        return address.is_private() || address.is_link_local() || is_cgnat;
     }
     if let Ok(address) = bare.parse::<std::net::Ipv6Addr>() {
+        if let Some(mapped) = address.to_ipv4_mapped() {
+            let octets = mapped.octets();
+            let is_cgnat = octets[0] == 100 && (octets[1] & 0xc0) == 64;
+            return mapped.is_loopback() || mapped.is_private() || mapped.is_link_local() || is_cgnat;
+        }
         return address.is_loopback()
             || address.is_unique_local()
             || address.is_unicast_link_local();
@@ -525,14 +532,18 @@ pub fn same_origin(left: &str, right: &str) -> bool {
 /// Access origin checks this first and refuses with
 /// [`EndpointError::InsecureDowngrade`].
 pub fn downgrade_conflict(attempted: &Url, bound: &Url) -> bool {
-    if bound.scheme() != "https" || attempted.scheme() != "http" {
+    let scheme_downgrade = (bound.scheme() == "https" && attempted.scheme() == "http")
+        || (bound.scheme() == "wss" && attempted.scheme() == "ws");
+    if !scheme_downgrade {
         return false;
     }
     let (Some(bound_host), Some(attempted_host)) = (bound.host_str(), attempted.host_str()) else {
         return false;
     };
-    bound_host.eq_ignore_ascii_case(attempted_host)
-        && bound.port_or_known_default() == attempted.port_or_known_default()
+    let same_or_default_port = bound.port_or_known_default() == attempted.port_or_known_default()
+        || (bound.port_or_known_default() == Some(443)
+            && attempted.port_or_known_default() == Some(80));
+    bound_host.eq_ignore_ascii_case(attempted_host) && same_or_default_port
 }
 
 fn comparable_origin(value: &str) -> Option<Url> {
@@ -1201,9 +1212,13 @@ mod tests {
         assert!(!downgrade_conflict(&other_host, &bound));
         assert!(!downgrade_conflict(&other_port, &bound));
         assert!(!downgrade_conflict(&same_scheme, &bound));
-        // An implicit port is the scheme default, so https 443 and http 80 are
-        // different authorities rather than a downgrade.
-        assert!(!downgrade_conflict(&default_ports.1, &default_ports.0));
+        // An implicit scheme default port (https 443 -> http 80) on the same
+        // host is the standard plaintext downgrade and must be refused.
+        assert!(downgrade_conflict(&default_ports.1, &default_ports.0));
+        // WebSocket wss:// -> ws:// on the same host is also a downgrade.
+        let ws_bound = Url::parse("wss://access.test/v1/ws").unwrap();
+        let ws_downgrade = Url::parse("ws://access.test/v1/ws").unwrap();
+        assert!(downgrade_conflict(&ws_downgrade, &ws_bound));
         // A plaintext bound origin is never "downgraded" again.
         assert!(!downgrade_conflict(&downgrade, &downgrade));
     }

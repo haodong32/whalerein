@@ -341,6 +341,9 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	// all, so a public /v1/standalone/* request is a plain 404.
 	var adminHandler http.Handler
 	if enrollmentService != nil {
+		enrollmentService.SetOnHostEnrolled(func(hostID string) {
+			wsServer.KickHost(hostID)
+		})
 		admin, adminErr := standalone.NewAdminHandler(standalone.AdminDeps{
 			Auth:       authService,
 			Store:      db,

@@ -370,7 +370,7 @@ impl Core {
             .map_err(CoreError::from)
     }
 
-    pub(super) fn current_config(&self) -> Option<PersistedConfig> {
+    pub(crate) fn current_config(&self) -> Option<PersistedConfig> {
         self.config.read().expect("config lock").clone()
     }
 

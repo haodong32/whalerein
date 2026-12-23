@@ -709,7 +709,11 @@ impl AccessClient {
         let started = std::time::Instant::now();
         let response = builder.send().await.map_err(|error| {
             let tls_untrusted = is_certificate_rejection(&error);
-            let network_denied = !tls_untrusted && is_network_denial(&error);
+            let is_local_target = self
+                .base
+                .host_str()
+                .is_some_and(whalerein_endpoint::is_local_network_host);
+            let network_denied = !tls_untrusted && is_local_target && is_network_denial(&error);
             if log_exchange {
                 let code = if tls_untrusted {
                     "tls_untrusted"

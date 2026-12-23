@@ -588,8 +588,18 @@ impl AppState {
         // server before the new transport can become observable.
         self.clear_pending_pairing();
         self.cancel_cloud_sign_in();
+        let previous_ca = selection
+            .config
+            .standalone
+            .as_ref()
+            .and_then(|existing| existing.ca_pem_path.clone());
         if let Some(ca_pem) = ca_pem {
             server.ca_pem_path = Some(service::save_standalone_ca(&selection.data_dir, ca_pem)?);
+        } else {
+            server.ca_pem_path = None;
+            if let Some(path) = previous_ca.filter(|path| path.starts_with(&selection.data_dir)) {
+                service::remove_standalone_ca(&path);
+            }
         }
         selection.config.mode = Mode::Standalone;
         selection.config.standalone = Some(server.clone());
@@ -655,10 +665,8 @@ impl AppState {
         result
     }
 
-    /// Update the owner-visible name of the connected self-hosted server.
-    ///
-    /// Access records the display name once at enrollment and exposes no rename
-    /// route, so this persists the local name that Hub windows and the tray show.
+    /// Update the owner-visible name of the connected self-hosted server and
+    /// propagate it to Access via the next `HostReady` summary.
     pub(crate) async fn update_standalone_display_name<R: tauri::Runtime>(
         &self,
         app: AppHandle<R>,
@@ -1057,18 +1065,23 @@ pub fn initialize<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<(), Box<dyn s
         // authority so a later startup keeps the same mode.
         service::save_config(&selected.data_dir, &selected.config)?;
     }
+    let standalone = match selected.config.profile() {
+        Some(service::ServiceProfile::Standalone(server)) => Some(server),
+        _ => None,
+    };
+    let standalone_authority_key = standalone
+        .as_ref()
+        .map(|server| server.authority_id.as_str())
+        .filter(|id| !id.trim().is_empty())
+        .unwrap_or(&selected.installation_id);
     hub.set_authority(
-        AuthorityId::standalone(&selected.installation_id)?,
+        AuthorityId::standalone(standalone_authority_key)?,
         ServiceMode::Standalone,
     )?;
     let identity = Arc::new(load_host_identity(&selected.data_dir)?);
     state
         .products()
         .set_dsh(register_builtin_adapters(&hub, app));
-    let standalone = match selected.config.profile() {
-        Some(service::ServiceProfile::Standalone(server)) => Some(server),
-        _ => None,
-    };
     let fingerprint = identity.fingerprint();
     let runtime = Runtime::start(
         hub,

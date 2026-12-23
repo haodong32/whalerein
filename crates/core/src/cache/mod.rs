@@ -1105,7 +1105,8 @@ impl Cache {
     /// catalogs, conversation views, history receipts and command journal stay
     /// intact, and the cache file, identity and profile are untouched.
     pub(crate) fn delete_host(&self, host_id: &str) -> Result<(), CacheError> {
-        let conn = self.conn.lock().expect("cache mutex");
+        let mut conn = self.conn.lock().expect("cache mutex");
+        let tx = conn.transaction()?;
         for table in [
             "sessions",
             "drafts",
@@ -1118,12 +1119,13 @@ impl Cache {
             "history_receipts",
             "commands",
         ] {
-            conn.execute(
+            tx.execute(
                 &format!("DELETE FROM {table} WHERE host_id=?1"),
                 params![host_id],
             )?;
         }
-        conn.execute("DELETE FROM hosts WHERE host_id=?1", params![host_id])?;
+        tx.execute("DELETE FROM hosts WHERE host_id=?1", params![host_id])?;
+        tx.commit()?;
         Ok(())
     }
 

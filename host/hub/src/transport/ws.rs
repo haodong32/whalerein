@@ -544,7 +544,8 @@ pub async fn run(
         reported_connection_failure = false;
         router.note_transport_connected();
         router.note_cloud_ready();
-        let (mut last_counts, mut last_presence) = {
+        let (mut last_counts, mut last_directory, mut last_presence) = {
+            let directory = router.host_directory();
             let ready_body = host_ready(&router, false, connection_generation);
             let counts = (ready_body.agent_count, ready_body.connected_clients);
             let now = Some(tokio::time::Instant::now());
@@ -571,7 +572,7 @@ pub async fn run(
             {
                 log_ready_publish_failure(&router);
             }
-            (counts, now)
+            (counts, directory, now)
         };
         loop {
             tokio::select! {
@@ -647,9 +648,11 @@ pub async fn run(
                     router.prune_expired();
                     let now = tokio::time::Instant::now();
                     let counts = router.presence_counts();
-                    if last_presence.is_none_or(|last| summary_due(now.duration_since(last), counts != last_counts)) {
+                    let directory = router.host_directory();
+                    if last_presence.is_none_or(|last| summary_due(now.duration_since(last), counts != last_counts || directory != last_directory)) {
                         let ready_body = host_ready(&router, false, connection_generation);
                         last_counts = (ready_body.agent_count, ready_body.connected_clients);
+                        last_directory = directory;
                         last_presence = Some(now);
                         let body = result_body(&router, ready_body);
                         let message_id = next_message_id;

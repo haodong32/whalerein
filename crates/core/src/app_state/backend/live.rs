@@ -168,7 +168,7 @@ impl CoreBackend for LiveCoreBackend {
             let paired = self.core.is_paired();
             let current_cloud_session_id = self.core.current_cloud_session_id().ok().flatten();
             let signed_in = current_cloud_session_id.is_some();
-            let hosts: Vec<HostInfo> = if status.can_read_hosts() {
+            let mut hosts: Vec<HostInfo> = if status.can_read_hosts() {
                 match report.probed_hosts {
                     // Reuse the device-access probe: settle it and cache it
                     // through the single Host-directory writer instead of
@@ -186,6 +186,19 @@ impl CoreBackend for LiveCoreBackend {
                 // directory; that was true before the dedupe and stays true.
                 Vec::new()
             };
+            // In Standalone mode, a Host removed locally via
+            // `remove_standalone_host` may still exist on Access until revoked
+            // there. Filter the shell projection to locally paired Hosts so
+            // `refresh_shell` never resurrects a removed Host.
+            if matches!(status.service, crate::api::ClientService::Standalone) {
+                if let Some(config) = self.core.current_config() {
+                    hosts.retain(|host| {
+                        host.host_id == config.host_id
+                            || config.host_fingerprints.contains_key(&host.host_id)
+                            || config.host_grant_ids.contains_key(&host.host_id)
+                    });
+                }
+            }
             let connections = hosts
                 .iter()
                 .filter_map(|host| self.core.connection_snapshot(&host.host_id))

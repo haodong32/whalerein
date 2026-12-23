@@ -310,7 +310,12 @@ impl Runtime {
                 ServiceMode::Cloud,
             ),
             None => (
-                AuthorityId::standalone(installation_id),
+                AuthorityId::standalone(
+                    standalone
+                        .map(|server| server.authority_id.as_str())
+                        .filter(|id| !id.trim().is_empty())
+                        .unwrap_or(installation_id),
+                ),
                 ServiceMode::Standalone,
             ),
         };

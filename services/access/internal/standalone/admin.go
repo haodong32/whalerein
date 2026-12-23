@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/whalerein/whalerein/services/access/internal/auth"
 	"github.com/whalerein/whalerein/services/access/internal/identifier"
 	"github.com/whalerein/whalerein/services/access/internal/store"
 )
@@ -250,7 +251,7 @@ func (h *AdminHandler) handleDeleteDevice(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if err := h.deps.Devices.RevokeDevice(r.Context(), deviceID); err != nil {
-		if errors.Is(err, store.ErrNotFound) {
+		if errors.Is(err, auth.ErrNotFound) || errors.Is(err, store.ErrNotFound) {
 			writeAdminError(w, http.StatusNotFound, "not_found", "device not found")
 			return
 		}
