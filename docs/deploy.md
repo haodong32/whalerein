@@ -302,6 +302,191 @@ Postgres side follows the same policy: `backend/internal/migrations/001_init.sql
 is the only Cloud migration, and an existing Cloud database must be rebuilt
 rather than migrated in place (see the Cloud release notes).
 
+## Standalone Host enrollment and admin plane
+
+Standalone Access has no Cloud account plane. An operator mints a one-time
+enrollment URI on the node itself, and a Desktop Hub redeems it once to register
+its Host identity. See [Access architecture](architecture/access.md#standalone-enrollment-and-host-whitelist)
+for the wire contract.
+
+Two listeners with different trust levels are involved:
+
+| Listener | Config key | Routes | Trust |
+|---|---|---|---|
+| Public business port | `listen` (for example `:8080`) | `POST /v1/standalone/hosts/enroll` only | Unauthenticated by design: the enrollment token is the credential. Rate-limited per resolved client IP. |
+| Loopback admin port | `admin_listen` (default `127.0.0.1:8081`) | `POST /v1/standalone/host-enrollment-tokens`, `GET /v1/standalone/hosts`, `POST /v1/standalone/hosts/{host_id}/revoke`, `GET /v1/standalone/devices`, `DELETE /v1/devices/{device_id}` | `Authorization: Bearer <admin_token>` on every route. Never published. |
+
+`admin_listen` must be a loopback address and is validated at startup. It is
+started only in Standalone mode: External account mode opens no admin listener
+and registers no `/v1/standalone/*` route, so the public port answers `404` for
+every admin path. The admin bearer must be kept in a secret store; it can mint
+Host enrollments and revoke Hosts.
+
+First start on an empty `hosts` table logs one line containing `enroll-host`.
+Mint a registration URI on the node:
+
+```bash
+# Credential order: environment -> --env-file -> --admin-token-stdin.
+# There is deliberately no plaintext --admin-token flag.
+export WHALEREIN_ACCESS_ADMIN_URL='http://127.0.0.1:8081'
+export WHALEREIN_ACCESS_ADMIN_TOKEN='<admin token from the secret store>'
+
+whalerein-access enroll-host                  # prints exactly one whalerein://enroll URI line
+whalerein-access enroll-host --uses 2 --ttl 10m
+whalerein-access hosts list
+whalerein-access hosts revoke <host-id>
+whalerein-access devices list --host <host-id>
+whalerein-access devices revoke <device-id>
+```
+
+In the Compose stack the admin listener is loopback inside the container and is
+not published, so run the CLI inside it; the admin token is already in the
+container environment:
+
+```bash
+docker exec whalerein-access whalerein-access enroll-host
+```
+
+Enrollment security properties:
+
+- The URI carries `v=1`, the percent-encoded Access origin and a 256-bit
+  `crypto/rand` token. Access stores only the token's SHA-256.
+- Redemption is one atomic SQL statement, so concurrent submissions of a
+  `--uses 1` token yield exactly one success. A Hub must sign a documented
+  transcript with its hybrid Host identity; Access verifies the signature, the
+  1984-byte public key and its fingerprint before consuming the token.
+- The success response returns a one-time `relayCredential` (32 random bytes).
+  Access stores only its SHA-256 in `hosts.relay_credential_hash`; the value is
+  never logged, never exported by readiness/metrics and never returned by the
+  admin API. The Hub persists it in its `0600` `service.json`.
+- A Standalone Host authenticates `/v1/ws` and every Host-signed request only
+  while its `hosts` row exists, `disabled_at IS NULL`, and the presented
+  credential hashes to the pinned `relay_credential_hash`. There is no
+  auto-creation and no shared-provisioning-token fallback in Standalone mode.
+  `host_provisioning_token` remains a required configuration key for schema
+  compatibility but no longer authenticates a Standalone Host.
+- `hosts revoke` writes `disabled_at`, closes the Host's live WebSocket
+  connections and invalidates both its WS credential and its Host signature
+  key (invitations, grant revocation and readiness proofs) on the next request.
+
+The enrollment token table is additive migration
+`services/access/internal/store/migrations_sqlite/007_standalone_host_enrollment.sql`.
+Migrations `001`-`005` keep their pinned checksums, so an existing node database
+upgrades in place by applying `006` once. The pre-cutover rebuild rule in
+[Node database rebuild](#node-database-rebuild-for-the-websocket-cutover) still
+applies to databases created before the WebSocket cutover.
+
+## Standalone HTTPS templates
+
+Cloud (external account mode) requires HTTPS. Standalone allows `http://` and
+`ws://` for loopback and trusted-network deployments, but a public self-hosted
+server should still terminate TLS. Put `public_url` and `ws.public_url` on the
+public endpoint and keep the Access listeners on loopback where possible.
+
+### Caddy (automatic certificates)
+
+```caddyfile
+access.example.com {
+    reverse_proxy 127.0.0.1:8080
+}
+```
+
+Caddy obtains and renews the certificate, upgrades `/v1/ws` and adds the
+required `Upgrade`/`Connection` headers. Set:
+
+```yaml
+public_url: "https://access.example.com"
+ws:
+  public_url: "wss://access.example.com/v1/ws"
+```
+
+### Nginx
+
+```nginx
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name access.example.com;
+    ssl_certificate     /etc/letsencrypt/live/access.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/access.example.com/privkey.pem;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        # Access trusts this header only from http.client_address.trusted_proxies.
+        proxy_set_header X-Whalerein-Client-IP $remote_addr;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+}
+```
+
+Add the proxy address or network to `http.client_address.trusted_proxies` so
+Access can classify the client address. Do not add a broad CIDR.
+
+### Cloudflare Tunnel
+
+```bash
+cloudflared tunnel --url http://127.0.0.1:8080
+```
+
+Map the tunnel to `https://access.example.com` and set that origin as
+`public_url`. Access only reads the single-valued `X-Whalerein-Client-IP`
+header from a trusted ingress; if client-address logging is required, add a
+Cloudflare Transform Rule that sets `X-Whalerein-Client-IP` from
+`cf-connecting-ip` and trust the tunnel's loopback peer address.
+
+### Tailscale HTTPS
+
+```bash
+tailscale serve --bg https / http://127.0.0.1:8080
+```
+
+The advertised origin is `https://<machine>.<tailnet>.ts.net`; set
+`public_url` (and optionally `ws.public_url`) to it. Clients outside the
+tailnet cannot reach the node, and the certificate is trusted by tailnet
+clients without a CA import.
+
+### Self-signed CA
+
+Terminate TLS at a reverse proxy with a certificate your clients trust, for
+example a local CA created with `mkcert`:
+
+```bash
+mkcert -install
+mkcert -cert-file tls.crt -key-file tls.key access.example.com 127.0.0.1 ::1
+```
+
+Configure the proxy as in the Nginx example to use `tls.crt`/`tls.key`. Import
+the CA certificate (not the key) into the Desktop Hub and the iOS
+self-signed-CA drawer; a certificate failure surfaces as `tls_untrusted`
+instead of silently downgrading. Use the same trust for `ws.public_url`.
+
+### Plaintext HTTP
+
+`http://`/`ws://` is supported for Standalone only, for example a LAN deployment
+or the loopback development stack:
+
+```yaml
+public_url: "http://192.168.1.20:8080"
+ws:
+  public_url: "ws://192.168.1.20:8080/v1/ws"
+```
+
+Clients show an explicit insecure-transport warning; WhaleRein never rewrites
+`https` to `http` or the reverse. Never expose the admin listener over
+plaintext HTTP: it must stay loopback.
+
+## Standalone firewall and port checklist
+
+| Port | Exposure | Purpose |
+|---|---|---|
+| `listen` (`:8080`) | Behind TLS ingress or loopback | Client HTTP and `/v1/ws` data plane plus the public enrollment route |
+| `admin_listen` (`127.0.0.1:8081`) | Loopback only, never published | Enrollment token minting, Host/Device administration |
+| `WHALEREIN_INTERNAL_ADDR` (optional) | Loopback only | Prometheus `/metrics` |
+
 ## Remaining work after this cut
 
 - The durable command lane is WebSocket-only: Core, the Go acceptance harness

@@ -53,7 +53,7 @@ struct RootView: View {
             onRetry: { failure in startFork(hostId: failure.hostId, sessionId: failure.sessionId) },
             onRefresh: { Task { await app.refreshSwitcher() } }
         ))
-        .modifier(StandalonePairingPromptModifier(runtime: runtime))
+        .modifier(StandalonePairingSheetModifier(runtime: runtime))
         .modifier(AppNoticeAlert(runtime: runtime))
         .task {
             #if ENABLE_DEV_TOOLS
@@ -90,6 +90,7 @@ struct RootView: View {
                 cloud: app.cloudSignIn,
                 serviceSelection: serviceSelection,
                 appState: app.bridge,
+                standaloneHosts: app.standaloneHosts,
                 reasoningVisible: app.reasoningVisible,
                 defaultRunningDelivery: app.defaultRunningDelivery,
                 setReasoningVisible: { app.setReasoningVisible($0) },
@@ -118,16 +119,6 @@ struct RootView: View {
         .sheet(isPresented: sheet(.diagnostics), onDismiss: handleModalDismissal) {
             DiagnosticsView(model: app.diagnostics)
                 .modifier(runtimeContextMarker)
-        }
-        .sheet(isPresented: sheet(.invitation), onDismiss: handleModalDismissal) {
-            NavigationStack {
-                InvitationView(
-                    pairing: app.pairing,
-                    isModal: true,
-                    onDismiss: { app.dismissInvitationSheet() }
-                )
-            }
-            .modifier(runtimeContextMarker)
         }
         #if ENABLE_DEV_TOOLS
         .sheet(isPresented: Bindable(runtime.router).showsDeveloperTools, onDismiss: handleModalDismissal) {
@@ -166,7 +157,7 @@ struct RootView: View {
                     serviceSelection: serviceSelection,
                     appState: app.bridge
                 ) {
-                    Task { await app.openStandalonePairing() }
+                    app.openStandalonePairingFlow()
                 } onOpenDeveloperTools: {
                     #if ENABLE_DEV_TOOLS
                     runtime.router.showsDeveloperTools = true
@@ -191,11 +182,8 @@ struct RootView: View {
                 .accessibilityIdentifier("cloud.retry")
             }
             .accessibilityIdentifier("cloud.unavailable")
-        case .invitation:
-            InvitationView(
-                pairing: app.pairing,
-                onDismiss: { app.dismissInvitationSheet() }
-            )
+        case .standalonePairing:
+            StandalonePairingRootView(runtime: runtime)
         }
     }
 

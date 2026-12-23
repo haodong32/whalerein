@@ -78,7 +78,9 @@ func TestCoordinatedCutoverPreservesRetainedState(t *testing.T) {
 	runtime := startRestoredRuntimeFor(t, s, snapshotPath)
 
 	host := &wsClient{}
-	host.connect(t, runtime.wsAddr, "whalerein-host-"+hostID, "host:"+hostID, runtime.hostToken)
+	// The Host credential issued before the cutover is retained with the rest of
+	// the durable state: no re-enrollment is needed for the retained Host.
+	host.connect(t, runtime.wsAddr, "whalerein-host-"+hostID, "host:"+hostID, s.hostToken)
 	t.Cleanup(host.close)
 	if err := host.subscribe(t, hostChannel(hostID, "request")); err != nil {
 		t.Fatalf("cutover host subscribe: %v", err)

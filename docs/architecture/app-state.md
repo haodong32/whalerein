@@ -242,6 +242,20 @@ callback, aborts the attempt and publishes `cancelled`. The same backend
 contract is scripted by deterministic scenarios and fixtures, so prompt,
 approve, reject, cancel and timeout run without a Host.
 
+## Standalone hosts and mode isolation
+
+`HostRow` projects a Host's identity, not just its connection: alongside
+`display_name` and `online` it carries the `fingerprint` and, for a Standalone
+Host, the `access_origin` of the self-hosted server it was paired through. Cloud
+rows leave `access_origin` empty, and no store ever merges the two origins.
+
+`AppAction::RemoveStandaloneHost { host_id }` is the single-host counterpart of
+the Cloud domain's `CloudRemoveHost`. It removes one Host's pin, grant, live
+observation and host-scoped cache rows, promotes another paired Host into the
+primary slot, and leaves the instance installed. Removing the last Host returns
+the instance to the unpaired state so the shell can offer Cloud or a fresh
+self-hosted enrollment.
+
 ## Deterministic scenarios
 
 `AppController::for_scenario(id)` builds a controller over an in-memory backend

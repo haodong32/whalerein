@@ -47,10 +47,13 @@ func freePort(t *testing.T) int {
 type configValues struct {
 	publicPort   int
 	internalPort int
+	adminPort    int
 	databaseURL  string
 	wsURL        string
 	logLevel     string
 	cleanup      string
+	mode         string
+	publicURL    string
 }
 
 func writeConfig(t *testing.T, values configValues) string {
@@ -64,9 +67,19 @@ func writeConfig(t *testing.T, values configValues) string {
 	if values.cleanup == "" {
 		values.cleanup = "20ms"
 	}
+	if values.adminPort == 0 {
+		values.adminPort = freePort(t)
+	}
+	if values.mode == "" {
+		values.mode = "standalone"
+	}
+	if values.publicURL == "" {
+		values.publicURL = "https://access.example.com"
+	}
 	body := fmt.Sprintf(`
 listen: "127.0.0.1:%d"
-public_url: "https://access.example.com"
+public_url: "%s"
+admin_listen: "127.0.0.1:%d"
 database_path: "%s"
 admin_token: "admin-token-value"
 host_provisioning_token: "host-token-value"
@@ -107,7 +120,7 @@ protocol:
   version: 1
 log:
   level: "%s"
-`, values.publicPort, values.databaseURL, values.wsURL, values.cleanup, values.logLevel)
+`, values.publicPort, values.publicURL, values.adminPort, values.databaseURL, values.wsURL, values.cleanup, values.logLevel)
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatal(err)

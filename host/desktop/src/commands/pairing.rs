@@ -26,14 +26,15 @@ pub async fn begin_standalone_pairing<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     state: State<'_, AppState>,
 ) -> Result<PairingView, CommandError> {
-    let access = std::env::var("WHALEREIN_HUB_ACCESS")
-        .ok()
-        .map(|url| url.trim().to_string())
-        .filter(|url| !url.is_empty())
-        .map(|url| (url, std::env::var("WHALEREIN_HUB_HOST_ID").ok()));
-    begin_pairing(app, state, access).await
+    begin_pairing(app, state, None).await
 }
 
+/// Mint one Access-issued Standalone pairing invitation.
+///
+/// The self-hosted server profile is the only source of the Access origin, the
+/// Host id and the deployment CA; no process environment is consulted. `access`
+/// exists only so tests can point the invitation request at a fake Access
+/// server without replacing the persisted profile.
 pub(crate) async fn begin_pairing<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     state: State<'_, AppState>,
@@ -43,31 +44,40 @@ pub(crate) async fn begin_pairing<R: tauri::Runtime>(
     if !state.is_standalone_mode() {
         return Err("Standalone pairing requires Standalone mode".into());
     }
-    // Only Access-issued invitations are redeemable by current devices: their
-    // URI carries the Access, Host and single-use pairing token. The legacy
-    // local ``invitation``/``secret`` link has no client parser and no
-    // production redemption path, so refuse instead of displaying a dead QR.
-    let Some((access_url, host_id)) = access else {
-        return Err(CommandError {
-            code: "unavailable",
-            message: "Standalone pairing requires Access. Start WhaleRein Hub with WHALEREIN_HUB_ACCESS set to your Access URL and configure the relay in Advanced, then try again.".into(),
-        });
-    };
     let runtime = state.runtime()?;
+    // The invitation is only redeemable over the live relay: a Hub whose
+    // transport has not composed yet would show a QR that no device can finish.
     runtime.router().map_err(|_| CommandError {
         code: "unavailable",
-        message: "Standalone pairing requires a configured relay. Set the relay address in Advanced, then try again.".into(),
+        message: "The self-hosted relay is not connected. Check the server address in Settings, then try again.".into(),
     })?;
-    let host_id =
-        crate::runtime::resolve_host_id(host_id, &runtime.installation_id()).ok_or_else(|| {
-            "WHALEREIN_HUB_HOST_ID is missing or not a valid routable Host id for Access pairing"
-                .to_string()
+    let (access_origin, host_override, ca_pem) = match access {
+        // Tests point the request at a fake Access server without replacing the
+        // persisted profile.
+        Some((origin, host)) => (origin, host, None),
+        None => {
+            let Some(server) = state.service_settings().standalone else {
+                return Err(CommandError {
+                    code: "unavailable",
+                    message: "Connect a self-hosted server before pairing a device. Choose Connect self-hosted server in Settings and paste the enrollment code from your server.".into(),
+                });
+            };
+            (
+                server.access_origin,
+                Some(server.host_id),
+                state.standalone_ca()?,
+            )
+        }
+    };
+    let host_id = crate::runtime::resolve_host_id(host_override, &runtime.installation_id())
+        .ok_or_else(|| {
+            "The self-hosted Host id is not a routable Host id for Access pairing".to_string()
         })?;
     let identity = state
         .identity()
         .ok_or_else(|| "the Host identity is unavailable".to_string())?;
     // Bind this mint to the Standalone selection validated above. A mode switch
-    // or relay edit that already cleared the pairing epoch may still be
+    // or server rebind that already cleared the pairing epoch may still be
     // reconfiguring the runtime and updating the selection; installation
     // revalidates this selection under the service-operation guard.
     let Some(selection) = state.pairing_selection() else {
@@ -77,12 +87,12 @@ pub(crate) async fn begin_pairing<R: tauri::Runtime>(
     // can never capture the same epoch and let the older mint overwrite the
     // newer invitation.
     let epoch = state.clear_pending_pairing();
-    let invitation = whalerein_hub::transport::access::AccessClient::new(access_url)
+    let invitation = whalerein_hub::transport::access::AccessClient::with_ca(access_origin, ca_pem)
         .create_pairing_invitation(&host_id, &identity)
         .await
         .map_err(|_| CommandError {
             code: "unavailable",
-            message: "Access could not create the pairing invitation.".into(),
+            message: "Access could not create the pairing invitation. Check that the self-hosted server is online and this computer is enrolled.".into(),
         })?;
     // Capture the claims that already existed when this invitation was minted.
     // The device cannot have scanned the new invitation yet, so any claim

@@ -161,15 +161,15 @@ render_access_config() {
     CFG_UPLOAD_TIMEOUT="${6:-$CFG_UPLOAD_TIMEOUT}"
     CFG_FORCE_PATH_STYLE="${7:-0}"
     python3 - "$REPO_ROOT/services/access/config.example.yaml" "$WORK_DIR/access.yaml" "$WORK_DIR" \
-        "$ACCESS_PORT" "$INTERNAL_PORT" "$WS_PORT" "$COS_PREFIX" "$COS_ENDPOINT" \
+        "$ACCESS_PORT" "$INTERNAL_PORT" "$WS_PORT" "$ADMIN_PORT" "$COS_PREFIX" "$COS_ENDPOINT" \
         "$CFG_BACKEND" "$CFG_RETENTION" "$CFG_CLEANUP" "$CFG_PRESIGN" "$CFG_MAX_OBJECT" \
         "$CFG_UPLOAD_TIMEOUT" "$CFG_FORCE_PATH_STYLE" <<'PYEOF'
 import pathlib
 import sys
 
-(source, destination, work, access_port, internal_port, ws_port, prefix,
- endpoint, backend, retention, cleanup, presign, max_object, upload_timeout,
- force_path_style) = sys.argv[1:]
+(source, destination, work, access_port, internal_port, ws_port, admin_port,
+ prefix, endpoint, backend, retention, cleanup, presign, max_object,
+ upload_timeout, force_path_style) = sys.argv[1:]
 text = pathlib.Path(source).read_text()
 text = text.replace('listen: "127.0.0.1:8080"', f'listen: "127.0.0.1:{access_port}"', 1)
 text = text.replace('public_url: "https://access.example.com"', f'public_url: "http://127.0.0.1:{access_port}"', 1)
@@ -181,6 +181,11 @@ text = text.replace('admin_token: "${WHALEREIN_ADMIN_TOKEN}"', 'admin_token: "${
 text = text.replace('# listen: "127.0.0.1:8082"', f'listen: "127.0.0.1:{ws_port}"', 1)
 for old, new in {
     'backend: "access-http"': f'backend: "{backend}"',
+    'admin_listen: "127.0.0.1:8081"': f'admin_listen: "127.0.0.1:{admin_port}"',
+    # Pairing invitations and the Standalone enrollment response advertise this
+    # endpoint, so it must name the disposable loopback listener; the example's
+    # production placeholder would send clients to an unreachable host.
+    'public_url: "wss://access.example.com/v1/ws"': f'public_url: "ws://127.0.0.1:{ws_port}/v1/ws"',
     'enabled: false': 'enabled: true',
     'root_dir: "/var/lib/whalerein/payloads"': f'root_dir: "{work}/objects"',
     'endpoint: ""': f'endpoint: "{endpoint}"',
@@ -326,7 +331,9 @@ start_access_checked() {
             stop_group "$ACCESS_PID" Access || true
             read -r ACCESS_PORT INTERNAL_PORT < <(allocate_ports 2 | paste -sd ' ' -)
             if [ "$ACCESS_PORT" = "$WS_PORT" ] || [ "$ACCESS_PORT" = "$DSH_PORT" ] ||
-                [ "$INTERNAL_PORT" = "$WS_PORT" ] || [ "$INTERNAL_PORT" = "$DSH_PORT" ]; then
+                [ "$ACCESS_PORT" = "$ADMIN_PORT" ] ||
+                [ "$INTERNAL_PORT" = "$WS_PORT" ] || [ "$INTERNAL_PORT" = "$DSH_PORT" ] ||
+                [ "$INTERNAL_PORT" = "$ADMIN_PORT" ]; then
                 continue
             fi
             assert_ports_free "$ACCESS_PORT" "$INTERNAL_PORT"
@@ -394,7 +401,7 @@ boot_dsh_web() {
             rm -f "$LOG_DIR/dsh.log"
             DSH_PORT=$(pick_port)
             if [ "$DSH_PORT" = "$ACCESS_PORT" ] || [ "$DSH_PORT" = "$INTERNAL_PORT" ] ||
-                [ "$DSH_PORT" = "$WS_PORT" ]; then
+                [ "$DSH_PORT" = "$WS_PORT" ] || [ "$DSH_PORT" = "$ADMIN_PORT" ]; then
                 continue
             fi
             assert_ports_free "$DSH_PORT"
@@ -429,19 +436,40 @@ PY
 
 access_observed_host_ready() {
     local snapshot="$RUN_DIR/access-startup-presence.prom"
+    # `whalerein_access_hosts_online` is the Access-reported online-Host gauge
+    # (the documented `connected_hosts` name was retired with the namespaced
+    # business metrics).
     access_metrics_fetch "$snapshot" &&
-        [ "$(metric_sum "$snapshot" connected_hosts)" = 1 ]
+        [ "$(metric_sum "$snapshot" whalerein_access_hosts_online)" = 1 ]
 }
 
 start_host() {
     local log="$1"
     HOST_LOG="$log"
+    # Mint one single-use enrollment code on the loopback admin listener.
+    # relay_host redeems it with its Host identity and then presents the
+    # per-Host relay credential; the shared provisioning token is not a Host
+    # credential, so a fail-closed Standalone node rejects it. The code is a
+    # credential: it is passed only through the child environment and never
+    # echoed (the stderr capture holds only the CLI's redacted errors).
+    local enroll_uri
+    if ! enroll_uri=$(env \
+        WHALEREIN_ACCESS_ADMIN_URL="http://127.0.0.1:$ADMIN_PORT" \
+        WHALEREIN_ACCESS_ADMIN_TOKEN="$(read_token admin-token)" \
+        "$ACCESS_BIN" enroll-host 2>"$LOG_DIR/enroll-host.log" | tail -1); then
+        die "could not mint a Standalone Host enrollment code (see logs/enroll-host.log)"
+    fi
+    case "$enroll_uri" in
+        "whalerein://enroll?v=1&access="*) ;;
+        *) die "enroll-host did not return a supported whalerein://enroll code" ;;
+    esac
+    e2e_log "HOST_ENROLLMENT=minted"
     local -a envs=(
         "WHALEREIN_HUB_STATE_DIR=$WORK_DIR/hoststate"
         "WHALEREIN_HUB_HOST_ID=$HOST_ID"
         "WHALEREIN_HUB_HOST_KEY_HEX=$(read_token host-key.hex)"
         "WHALEREIN_HUB_WS_URL=ws://127.0.0.1:$WS_PORT/v1/ws"
-        "WHALEREIN_HUB_WS_PASSWORD=$(read_token host-token)"
+        "WHALEREIN_HUB_ENROLL_URI=$enroll_uri"
         "WHALEREIN_HUB_INVITATION_DIR=$RUN_DIR"
         "WHALEREIN_HUB_ACCESS=http://127.0.0.1:$ACCESS_PORT"
         "WHALEREIN_DSH_HOME=$WORK_DIR/dsh-home"

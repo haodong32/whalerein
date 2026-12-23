@@ -257,6 +257,22 @@ final class AppStateBridge {
         }
     }
 
+    /// Side-effect-free facts about one invitation: canonical origin, plaintext
+    /// and local-network flags, and any conflict with the server this instance is
+    /// bound to. Nothing is persisted and no network call happens.
+    func pairingPreflight(uri: String) async throws -> InvitationPreflight {
+        let controller = self.controller
+        do {
+            return try await Task.detached(priority: .userInitiated) {
+                try controller.pairingPreflight(uri: uri)
+            }.value
+        } catch let error as FfiError {
+            throw SessionServiceError(Self.appErrorCode(error.code))
+        } catch {
+            throw error
+        }
+    }
+
     /// Dispatch a best-effort action without changing the surfaced error state.
     /// Late or auxiliary reads must not leak a failure into the active action.
     func dispatchBestEffort(_ action: AppAction) async {
@@ -510,6 +526,14 @@ final class AppStateBridge {
         case .rateLimited: return .quotaExhausted
         case .unknownResult: return .timeout
         case .channelMismatch: return .hostOffline
+        // Standalone transport and invitation outcomes keep their own shell
+        // cases so the pairing flow can give actionable guidance.
+        case .tlsUntrusted: return .tlsUntrusted
+        case .localNetworkDenied: return .localNetworkDenied
+        case .serverMismatch: return .serverMismatch
+        case .invitationExpired: return .invitationExpired
+        case .invitationInvalid: return .invalidInvitation
+        case .insecureDowngrade: return .insecureDowngrade
         case .hostRejected, .internal, .other:
             return .internalError
         }

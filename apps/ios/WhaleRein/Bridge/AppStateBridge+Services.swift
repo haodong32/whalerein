@@ -214,6 +214,16 @@ extension AppStateBridge: CloudAccountService, InstanceStatusService {
         refresh(.shell)
     }
 
+    // MARK: - Standalone hosts
+
+    /// Remove one paired self-hosted computer: its pin, host-scoped cache rows
+    /// and live observation. Core keeps the instance paired and promotes
+    /// another remaining Host when one exists.
+    func removeStandaloneHost(hostId: String) async throws {
+        try await dispatchMapped(.removeStandaloneHost(hostId: hostId))
+        refresh(.shell)
+    }
+
     // MARK: - Helpers
 
     private func dispatchMapped(_ action: AppAction) async throws {

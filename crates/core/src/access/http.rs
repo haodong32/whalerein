@@ -139,6 +139,14 @@ pub enum AccessErrorKind {
     /// The transport is still usable, so callers may retry within the command
     /// budget; a genuine protocol/terminal timeout keeps `Timeout`.
     WaitTimeout,
+    /// The TLS handshake was refused because the peer certificate is not
+    /// trusted. Kept distinct from `NotSent`/`Transport` so a self-hosted
+    /// deployment can offer the CA import path instead of a generic outage.
+    TlsUntrusted,
+    /// The operating system denied the connection to a local-network peer (the
+    /// iOS/Android local-network permission) or reported the network
+    /// unreachable before any HTTP exchange.
+    NetworkDenied,
 }
 
 /// Stable authority reason for a workspace whose traffic quota is used up.
@@ -250,6 +258,34 @@ impl AccessError {
         }
     }
 
+    /// A TLS handshake refusal caused by an untrusted peer certificate.
+    pub fn tls_untrusted() -> Self {
+        Self {
+            kind: AccessErrorKind::TlsUntrusted,
+            status: None,
+            code: None,
+            message: "the TLS certificate presented by Access is not trusted".into(),
+            reason: String::new(),
+            meter: None,
+            reset_at: None,
+            retry_after_ms: None,
+        }
+    }
+
+    /// A local-network connection the platform denied or could not route.
+    pub fn network_denied() -> Self {
+        Self {
+            kind: AccessErrorKind::NetworkDenied,
+            status: None,
+            code: None,
+            message: "the local network denied the Access connection".into(),
+            reason: String::new(),
+            meter: None,
+            reset_at: None,
+            retry_after_ms: None,
+        }
+    }
+
     pub fn is_retryable_transport(&self) -> bool {
         matches!(
             self.kind,
@@ -282,6 +318,71 @@ impl std::fmt::Display for AccessError {
 }
 
 impl std::error::Error for AccessError {}
+
+/// Whether an error chain carries a TLS certificate rejection.
+///
+/// `reqwest` and `tokio-tungstenite` both wrap the rustls failure several
+/// layers deep and expose only a generic connect error at the surface, so the
+/// source chain is inspected instead of matching one concrete wrapper type.
+/// Only an explicit rustls certificate error (or an unambiguous certificate
+/// message) counts; a plain TCP refusal stays an ordinary transport failure.
+pub(crate) fn is_certificate_rejection(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(error);
+    while let Some(source) = current {
+        if let Some(rustls_error) = source.downcast_ref::<rustls::Error>() {
+            if matches!(
+                rustls_error,
+                rustls::Error::InvalidCertificate(_) | rustls::Error::NoCertificatesPresented
+            ) {
+                return true;
+            }
+        }
+        let message = source.to_string().to_ascii_lowercase();
+        if message.contains("certificate")
+            && (message.contains("invalid")
+                || message.contains("unknown")
+                || message.contains("not trusted")
+                || message.contains("untrusted")
+                || message.contains("verify"))
+        {
+            return true;
+        }
+        current = source.source();
+    }
+    false
+}
+
+/// Whether an error chain shows the platform denied or could not route a
+/// local-network connection.
+///
+/// Mobile local-network privacy denials surface as `EPERM`/`EACCES` or as
+/// `ENETUNREACH`/`EHOSTUNREACH` depending on the platform, so both the typed
+/// `io::ErrorKind` and the documented message spellings are accepted.
+pub(crate) fn is_network_denial(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(error);
+    while let Some(source) = current {
+        if let Some(io_error) = source.downcast_ref::<std::io::Error>() {
+            if matches!(
+                io_error.kind(),
+                std::io::ErrorKind::PermissionDenied
+                    | std::io::ErrorKind::NetworkUnreachable
+                    | std::io::ErrorKind::HostUnreachable
+            ) {
+                return true;
+            }
+        }
+        let message = source.to_string().to_ascii_lowercase();
+        if message.contains("operation not permitted")
+            || message.contains("network is unreachable")
+            || message.contains("no route to host")
+            || message.contains("local network")
+        {
+            return true;
+        }
+        current = source.source();
+    }
+    false
+}
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -607,8 +708,18 @@ impl AccessClient {
         self.check_cloud_session()?;
         let started = std::time::Instant::now();
         let response = builder.send().await.map_err(|error| {
+            let tls_untrusted = is_certificate_rejection(&error);
+            let is_local_target = self
+                .base
+                .host_str()
+                .is_some_and(whalerein_endpoint::is_local_network_host);
+            let network_denied = !tls_untrusted && is_local_target && is_network_denial(&error);
             if log_exchange {
-                let code = if error.is_timeout() {
+                let code = if tls_untrusted {
+                    "tls_untrusted"
+                } else if network_denied {
+                    "local_network_denied"
+                } else if error.is_timeout() {
                     "timeout"
                 } else if error.is_connect() {
                     "connection_failed"
@@ -621,7 +732,11 @@ impl AccessClient {
                         elapsed_ms: started.elapsed().as_millis() as u64,
                     });
             }
-            if error.is_connect() || error.is_builder() {
+            if tls_untrusted {
+                AccessError::tls_untrusted()
+            } else if network_denied {
+                AccessError::network_denied()
+            } else if error.is_connect() || error.is_builder() {
                 AccessError::not_sent()
             } else {
                 AccessError::transport("Access request failed")

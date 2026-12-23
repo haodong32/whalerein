@@ -44,6 +44,9 @@ type fakeStore struct {
 	enrollments         map[string]store.ExternalEnrollment
 	enrollmentErr       error
 	revokeGenerationErr error
+	standalone          map[string]store.StandaloneHostCredential
+	standaloneErr       error
+	ensureCalls         int
 }
 
 func newFakeStore() *fakeStore {
@@ -55,12 +58,14 @@ func newFakeStore() *fakeStore {
 		credentials: map[string]store.EnrollmentCredential{},
 		grantGens:   map[string]store.AdmissionGrant{},
 		enrollments: map[string]store.ExternalEnrollment{},
+		standalone:  map[string]store.StandaloneHostCredential{},
 	}
 }
 
 func grantKey(hostID, deviceID string) string { return hostID + "|" + deviceID }
 
 func (f *fakeStore) EnsureHost(_ context.Context, hostID string) (store.Host, error) {
+	f.ensureCalls++
 	if f.ensureErr != nil {
 		return store.Host{}, f.ensureErr
 	}
@@ -70,6 +75,17 @@ func (f *fakeStore) EnsureHost(_ context.Context, hostID string) (store.Host, er
 		f.hosts[hostID] = host
 	}
 	return host, nil
+}
+
+func (f *fakeStore) StandaloneHostCredential(_ context.Context, hostID string) (store.StandaloneHostCredential, error) {
+	if f.standaloneErr != nil {
+		return store.StandaloneHostCredential{}, f.standaloneErr
+	}
+	credential, ok := f.standalone[hostID]
+	if !ok {
+		return store.StandaloneHostCredential{}, store.ErrNotFound
+	}
+	return credential, nil
 }
 
 func (f *fakeStore) GetHost(_ context.Context, hostID string) (store.Host, error) {

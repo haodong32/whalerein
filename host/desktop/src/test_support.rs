@@ -14,7 +14,7 @@ use std::sync::Arc;
 use tauri::Manager;
 
 use crate::runtime::Runtime;
-use crate::service::{Mode, ServiceConfig, ServiceRuntime};
+use crate::service::{Mode, ServiceConfig, ServiceRuntime, StandaloneServerConfig};
 use crate::state::AppState;
 
 /// Serialize tests that mutate process environment variables.
@@ -98,6 +98,53 @@ impl MockApp {
 }
 
 pub(crate) const INSTALLATION: &str = "test-installation";
+
+/// One self-hosted server profile pointing at `ws_url`.
+///
+/// The Access origin is derived from the WebSocket endpoint by swapping the
+/// scheme; the authority id is the exact digest Access derives from that origin.
+/// The relay credential is a fixed test-only value.
+pub(crate) fn standalone_profile(ws_url: &str) -> StandaloneServerConfig {
+    let parsed = whalerein_endpoint::parse_websocket_url_with_policy(
+        ws_url,
+        whalerein_endpoint::TransportSecurityPolicy::StandaloneFlexible,
+    )
+    .expect("valid test WebSocket endpoint");
+    let secure = parsed.scheme() == "wss";
+    let host = parsed.host_str().expect("test endpoint host").to_string();
+    let port = parsed.port();
+    let origin = match (secure, port) {
+        (true, Some(port)) => format!("https://{host}:{port}"),
+        (true, None) => format!("https://{host}"),
+        (false, Some(port)) => format!("http://{host}:{port}"),
+        (false, None) => format!("http://{host}"),
+    };
+    StandaloneServerConfig {
+        access_origin: origin.clone(),
+        ws_url: ws_url.to_string(),
+        host_id: INSTALLATION.to_string(),
+        display_name: "Test Hub".to_string(),
+        authority_id: whalerein_hub::authority::standalone_authority_id(&origin),
+        relay_credential: "test-relay-credential".to_string(),
+        ca_pem_path: None,
+    }
+}
+
+/// The local unreachable profile every transport test used to spell as a relay
+/// address.
+pub(crate) fn local_profile() -> StandaloneServerConfig {
+    standalone_profile("ws://127.0.0.1:1/v1/ws")
+}
+
+/// Persist `profile` and install its transport, as a successful enrollment does.
+pub(crate) async fn connect_profile(
+    app: &MockApp,
+    profile: StandaloneServerConfig,
+) -> Result<(), String> {
+    app.state()
+        .connect_standalone_server(app.handle(), profile, None)
+        .await
+}
 
 /// Start a real Hub runtime and attach it to `app`.
 ///

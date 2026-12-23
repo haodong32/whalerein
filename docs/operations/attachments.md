@@ -95,6 +95,35 @@ fast lifecycle drill: `retention: 5m`, `upload_timeout: 5s`, `presign_ttl: 1m`.
 | `WHALEREIN_HUB_STATE_DIR` | Durable Host state; the attachment cache lives in `host/hub.sqlite`. |
 | `WHALEREIN_HUB_ACCESS` | Access public base URL used for reserve/verify/delete. |
 
+### Standalone Host enrollment
+
+A Standalone Access node authorizes only Hosts it has enrolled. Mint a
+one-time code on the loopback admin plane and give it to the Host exactly once:
+
+```bash
+ENROLL_URI="$(docker exec whalerein-access whalerein-access enroll-host)"
+WHALEREIN_HUB_ENROLL_URI="$ENROLL_URI" \
+  ./target/debug/examples/relay_host --invitations=1   # never log or persist the URI
+```
+
+The Desktop Hub performs the same exchange from its Settings enrollment flow.
+The headless Host fixture `cargo run -p whalerein-hub-dsh --example relay_host`
+reads the code from `WHALEREIN_HUB_ENROLL_URI`.
+
+The Host signs the documented `standalone-host-enroll-v1` transcript with its
+Hybrid Host identity, redeems the code at
+`POST {access_origin}/v1/standalone/hosts/enroll`, and then presents
+`host:<hostId>` plus the returned `relayCredential` to `/v1/ws`. Access stores
+only the SHA-256 of that credential; revoking the Host row in the admin plane
+invalidates it immediately.
+
+`host_provisioning_token` / `WHALEREIN_HUB_WS_PASSWORD` is **legacy**. It
+remains a required configuration key for schema compatibility, but it no
+longer authenticates a Standalone Host: an unenrolled Host, a revoked Host and
+a wrong credential are all rejected before the WebSocket upgrade. A Host that
+has no enrollment code must be enrolled with `whalerein-access enroll-host`
+first.
+
 The Host writes spool files under its process `TMPDIR` and removes them on
 success, failure and drop. Point `TMPDIR` at a volume with headroom for one
 attachment at a time; the Host has no separate spool-directory setting today.

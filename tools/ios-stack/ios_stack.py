@@ -389,6 +389,7 @@ public_url: "http://127.0.0.1:{self.ports['access']}"
 database_path: "{self.directory}/access.db"
 admin_token: "${{WHALEREIN_ADMIN_TOKEN}}"
 host_provisioning_token: "${{WHALEREIN_HOST_PROVISIONING_TOKEN}}"
+admin_listen: "127.0.0.1:{self.ports['admin']}"
 ws:
   listen: "127.0.0.1:{self.ports['ws']}"
   public_url: "ws://127.0.0.1:{self.ports['ws']}/v1/ws"
@@ -420,6 +421,36 @@ log:
             "WHALEREIN_ADMIN_TOKEN": self.secrets["admin-token"],
             "WHALEREIN_HOST_PROVISIONING_TOKEN": self.secrets["host-token"],
         }
+
+    def _mint_enroll_uri(self) -> str:
+        """Mint one one-time Standalone Host enrollment code.
+
+        The admin listener is loopback-only and requires the run's admin bearer.
+        The returned URI embeds a one-time token, so it is only handed to the
+        Host child process environment and is never logged or persisted.
+        """
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.ports['admin']}/v1/standalone/host-enrollment-tokens",
+            data=b"{}",
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {self.secrets['admin-token']}",
+                "Content-Type": "application/json",
+            },
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=ACCESS_READY_TIMEOUT) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+        except (urllib.error.URLError, OSError, ValueError) as error:
+            raise StackError(
+                "enrollment_failed", f"Access admin plane did not mint an enrollment code: {error}"
+            ) from error
+        uri = payload.get("enrollUri")
+        if not uri:
+            raise StackError(
+                "enrollment_failed", "Access admin plane returned no enrollment URI"
+            )
+        return uri
 
     def start_access(self) -> None:
         config = self.directory / "access.yaml"
@@ -488,10 +519,12 @@ log:
                 "WHALEREIN_HUB_HOST_KEY_HEX": self.secrets["host-key"],
                 "WHALEREIN_HUB_DISPLAY_NAME": "WhaleRein iOS fixture",
                 "WHALEREIN_HUB_STATE_DIR": str(self.directory / "plugin"),
-                # relay_host reads these names; the value is the WebSocket
-                # endpoint and the Host's transport credential.
+                # A Standalone Host enrolls once with the one-time code minted on
+                # the loopback admin plane and then presents the per-Host relay
+                # credential. The shared provisioning token is not a Host
+                # credential; the URI is handed over only through this pipe.
+                "WHALEREIN_HUB_ENROLL_URI": self._mint_enroll_uri(),
                 "WHALEREIN_HUB_WS_URL": f"ws://127.0.0.1:{self.ports['ws']}/v1/ws",
-                "WHALEREIN_HUB_WS_PASSWORD": self.secrets["host-token"],
                 "WHALEREIN_HUB_ACCESS": f"http://127.0.0.1:{self.ports['access']}",
                 "WHALEREIN_HUB_INVITATION_DIR": str(self.owner_dir),
                 "WHALEREIN_HUB_FIXTURE_OWNER_DIR": str(self.owner_dir),
@@ -736,6 +769,7 @@ log:
             "access": free_port(),
             "internal": free_port(),
             "ws": free_port(),
+            "admin": free_port(),
         }
         self.control_port = free_port()
         self._access_config()

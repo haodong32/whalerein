@@ -1819,7 +1819,6 @@ impl FakeHost {
         self.pairing_claim_with_hash(claim, &sha256_hex(self.token.as_bytes()))
     }
 
-    #[cfg(test)]
     pub fn cloud_pair_claim(&mut self, claim: PairingClaimRequest, hash: &str) -> MockResponse {
         self.pairing_claim_with_hash(claim, hash)
     }

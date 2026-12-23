@@ -439,8 +439,9 @@ service for tests.
 ### Localization and accessibility
 
 - `WhaleRein/Resources/Localizable.xcstrings` is a String Catalog with `en` and
-  `zh-Hans` entries for all 480 `L10nKey` cases (495 catalog entries; the other
-  15 are format strings or legacy entries outside `L10nKey`). Views use `L10nKey` /
+  `zh-Hans` entries for all `L10nKey` cases (plus format strings and legacy
+  entries outside `L10nKey`). The two Info.plist usage strings live in
+  `Resources/InfoPlist.xcstrings`, not this catalog. Views use `L10nKey` /
   `Text(LocalizedStringKey)`; no user-facing English is hardcoded in views.
   `LocalizationTests` and `LocalizationSourceScanTests` fail when a catalog
   entry misses either language; format-placeholder checks cover the plural,
@@ -452,8 +453,29 @@ service for tests.
     `cloud.host.<hostId>`, `cloud.host.connect.<hostId>`,
     `cloud.host.open.<hostId>`, `invitation.field`, `invitation.paste`,
     `invitation.continue`, `invitation.resume`, `pairing.confirm`,
-    `pairing.decline`, `pairing.fingerprint`, `service.option.<id>`,
+    `pairing.decline`, `pairing.fingerprint`, `pairing.serverOrigin`,
+    `pairing.insecureHttpWarning`, `pairing.cancel`, `service.option.<id>`,
     `service.confirm`, `keychain.locked.*`, `revoked.pair`, `revoked.forget`.
+  - Standalone pairing container: `standalone.back`, `standalone.scanner`,
+    `standalone.scanner.requesting`, `standalone.scanner.denied`,
+    `standalone.scanner.unavailable`, `standalone.scanner.error`,
+    `standalone.clipboardPill`, `standalone.actionBar.link`,
+    `standalone.actionBar.ca`, `standalone.drawer`, `standalone.drawer.close`,
+    `standalone.linkField`, `standalone.continue`, `standalone.paste`,
+    `standalone.ca.status`, `standalone.ca.importFile`, `standalone.ca.paste`,
+    `standalone.ca.pemField`, `standalone.ca.importPEM`, `standalone.ca.remove`,
+    `standalone.ca.working`, `standalone.tlsUntrusted`,
+    `standalone.serverMismatch`, `standalone.localNetwork`,
+    `standalone.flowError`, `standalone.retry`, `standalone.completed`.
+  - Settings self-hosted computers: `settings.addHost`,
+    `settings.standaloneHosts.host.<hostId>`, `settings.standaloneHosts.empty`,
+    `settings.standaloneHosts.caStatus`, `settings.standaloneHosts.caImport`,
+    `settings.standaloneHosts.caRemove`, `settings.standaloneHosts.working`,
+    `settings.standaloneHosts.noPush`, `settings.standaloneHosts.remove`,
+    `settings.standaloneHosts.removeConfirm`,
+    `settings.standaloneHosts.detail.name`,
+    `settings.standaloneHosts.detail.accessOrigin`,
+    `settings.standaloneHosts.detail.fingerprint`.
   - Sessions and switcher: `sessions.hostSwitcher`, `sessions.settings`,
     `sessions.create`, `sessions.addHost`, `sessions.hostStatus`,
     `sessions.modePicker`, `sessions.agentChips`, `sessions.hostMenu.<hostId>`,

@@ -195,6 +195,37 @@ pub(crate) fn validate_ca_pem(bytes: &[u8]) -> Result<(), ConfigurationError> {
     Ok(())
 }
 
+/// Parse one PEM bundle as X.509 certificates and require at least one.
+///
+/// The app-configuration layer owns the size and emptiness rules; this helper
+/// owns the "is it really a certificate" rule. `RootCertStore::add` parses the
+/// DER as a trust anchor with the same webpki parser the TLS stack uses, so a
+/// PEM block whose payload is not a certificate (or whose DER is truncated) is
+/// rejected before the file is staged.
+pub(crate) fn validate_x509_ca_pem(bytes: &[u8]) -> Result<(), ConfigurationError> {
+    let certificates: Vec<_> = rustls_pemfile::certs(&mut &bytes[..])
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| ConfigurationError::InvalidTls {
+            message: "the selected CA file is not a valid PEM certificate bundle".into(),
+        })?;
+    if certificates.is_empty() {
+        return Err(ConfigurationError::InvalidTls {
+            message: "the selected CA file contains no certificates".into(),
+        });
+    }
+    let mut anchors = rustls::RootCertStore::empty();
+    let parsed = certificates
+        .iter()
+        .filter(|certificate| anchors.add((*certificate).clone()).is_ok())
+        .count();
+    if parsed == 0 {
+        return Err(ConfigurationError::InvalidTls {
+            message: "the selected CA file contains no parseable X.509 certificate".into(),
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn read_ca(path: &Path) -> Result<Vec<u8>, ConfigurationError> {
     let bytes = std::fs::read(path).map_err(|error| {
         let message = if error.kind() == std::io::ErrorKind::NotFound {

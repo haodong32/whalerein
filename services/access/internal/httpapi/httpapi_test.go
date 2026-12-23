@@ -18,6 +18,7 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/services/access/internal/pairing"
 	"github.com/whalerein/whalerein/services/access/internal/requests"
+	"github.com/whalerein/whalerein/services/access/internal/standalone"
 	"github.com/whalerein/whalerein/services/access/internal/store"
 	"google.golang.org/protobuf/encoding/protojson"
 )
@@ -130,11 +131,12 @@ func (f *fakePairing) Claim(context.Context, *whalereinv1.PairingClaimRequest) (
 }
 
 type apiFixture struct {
-	server    *Server
-	auth      *fakeAuth
-	pairing   *fakePairing
-	directory *fakeDirectory
-	ready     *diagnostics.Readiness
+	server     *Server
+	auth       *fakeAuth
+	pairing    *fakePairing
+	directory  *fakeDirectory
+	ready      *diagnostics.Readiness
+	standalone *fakeStandalone
 }
 
 func newAPIFixture(t *testing.T) *apiFixture {
@@ -152,8 +154,12 @@ func newAPIFixture(t *testing.T) *apiFixture {
 	readiness := diagnostics.NewReadiness()
 	readiness.Add("database", func(context.Context) error { return nil })
 	fd := &fakeDirectory{directory: &whalereinv1.HostDirectory{HostId: "h1", DisplayName: "Studio Mac", OsFamily: "macos"}}
+	fs := &fakeStandalone{enrollment: standalone.EnrollResponse{
+		HostID: "host-1", AccessOrigin: "https://access.example.com",
+		WSURL: "wss://access.example.com/v1/ws", AuthorityID: "authority-1", RelayCredential: "relay-credential",
+	}}
 	server, err := New(Dependencies{
-		Auth: fa, Pairing: fp, Directory: fd, Readiness: readiness,
+		Auth: fa, Pairing: fp, Directory: fd, Readiness: readiness, Standalone: fs,
 		Metrics: diagnostics.NewMetrics(), Masker: diagnostics.NewMaskerWithKey([]byte("http")),
 		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
 		MaxBodyBytes: 1 << 20,
@@ -161,7 +167,7 @@ func newAPIFixture(t *testing.T) *apiFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &apiFixture{server: server, auth: fa, pairing: fp, directory: fd, ready: readiness}
+	return &apiFixture{server: server, auth: fa, pairing: fp, directory: fd, ready: readiness, standalone: fs}
 }
 
 func doRequest(t *testing.T, handler http.Handler, method, path string, body []byte, headers map[string]string) *httptest.ResponseRecorder {

@@ -19,6 +19,30 @@ pub struct PairingPrompt {
     pub os_family: String,
 }
 
+/// Side-effect-free facts about one pasted or scanned invitation.
+///
+/// A shell calls the preflight before it starts a pairing attempt so it can
+/// show the confirmed Host, warn about plaintext HTTP and block an invitation
+/// for a different self-hosted server without touching the network or the
+/// instance. `conflicts_with_bound_origin` is the canonical origin the
+/// instance is already bound to; an empty value means no conflict.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct InvitationPreflight {
+    /// Canonical `scheme://host[:port]/` origin named by the invitation.
+    pub access_origin: String,
+    /// Host identity the invitation claims. Display-only until the handshake
+    /// confirms it.
+    pub host_id: String,
+    /// True when the invitation names a plaintext `http://` origin.
+    pub is_insecure_http: bool,
+    /// True when the origin is a loopback, RFC 1918, link-local, ULA or
+    /// `.local` host.
+    pub is_local_network: bool,
+    /// Bound origin that conflicts with this invitation, if any.
+    pub conflicts_with_bound_origin: Option<String>,
+}
+
 /// Whether unconfirmed command identities could be durably recorded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

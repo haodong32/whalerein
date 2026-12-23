@@ -450,6 +450,7 @@ proptest! {
             last_session: None,
             connections: Vec::new(),
             service: service.clone(),
+            access_origin: None,
             config_path: config_path.clone(),
             data_dir: "/data".into(),
             testing_environment: None,

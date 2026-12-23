@@ -81,6 +81,14 @@ final class StubAppConfigurationBinding: AppConfigurationBinding {
         return configuration
     }
 
+    func prepare(path: String, id: String) throws -> AppConfiguration {
+        if let saveError { throw saveError }
+        guard configuration.instance(id: id) != nil else {
+            throw SessionServiceError(.configuration)
+        }
+        return configuration
+    }
+
     func remove(path: String, id: String) throws -> AppConfiguration { configuration }
 
     func setReasoningVisible(path: String, visible: Bool) throws -> AppConfiguration {

@@ -84,10 +84,12 @@ struct LocalizationTests {
             Issue.record("localization bundles missing")
             return
         }
-        #expect(value(.invitationTitle, in: zh) == "配对你的 iPhone")
+        #expect(value(.standalonePairingTitle, in: zh) == "连接自建服务器")
         #expect(value(.pairingConfirm, in: zh) == "确认并配对")
-        #expect(value(.invitationTitle, in: en) == "Pair your iPhone")
-        #expect(value(.invitationTitle, in: en) != value(.invitationTitle, in: zh))
+        #expect(value(.standalonePairingTitle, in: en) == "Connect a self-hosted computer")
+        #expect(
+            value(.standalonePairingTitle, in: en) != value(.standalonePairingTitle, in: zh)
+        )
     }
 
     @Test("format strings keep their specifiers in both languages")

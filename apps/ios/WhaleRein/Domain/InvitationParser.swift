@@ -122,7 +122,10 @@ enum InvitationParser {
         var components = URLComponents()
         components.scheme = "whalerein"
         components.host = "pair"
+        // Core's preflight requires the versioned wire format; the iOS parser
+        // accepts it and ignores unknown parameters.
         var items = [
+            URLQueryItem(name: "v", value: "1"),
             URLQueryItem(name: "access", value: accessURL.absoluteString),
             URLQueryItem(name: "token", value: token),
             URLQueryItem(name: "host", value: hostId),

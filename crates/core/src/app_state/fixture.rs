@@ -436,6 +436,11 @@ impl FixtureSpec {
                     "standalone".to_owned()
                 },
                 device_access: "ready".to_owned(),
+                access_origin: if self.cloud_signed_in {
+                    None
+                } else {
+                    Some("https://access.standalone.test/".to_owned())
+                },
                 cloud: if self.cloud_signed_in {
                     CloudSnapshot {
                         account: Some(scenario_cloud_account()),
@@ -995,5 +1000,72 @@ mod pairing_tests {
             .outcome
             .expect("outcome");
         assert_eq!(outcome.code.as_deref(), Some("unavailable"));
+    }
+}
+
+#[cfg(test)]
+mod standalone_host_tests {
+    use super::*;
+    use crate::app_state::snapshot::AuthState;
+    use crate::{AppAction, StoreScope, StoreSnapshot};
+
+    fn fixture() -> String {
+        serde_json::json!({
+            "host_id": "studio-mac",
+            "active_session": "s-001",
+            "sessions": [],
+        })
+        .to_string()
+    }
+
+    fn shell(controller: &AppController) -> crate::app_state::ShellSnapshot {
+        match controller.snapshot(StoreScope::Shell) {
+            StoreSnapshot::Shell(shell) => shell,
+            other => panic!("unexpected snapshot {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn removing_the_only_fixture_host_unpairs_the_projection() {
+        let controller = AppController::for_fixture(&fixture()).unwrap();
+        let before = shell(&controller);
+        assert_eq!(before.hosts.len(), 1);
+        assert_eq!(before.hosts[0].host_id, "studio-mac");
+        assert_eq!(before.hosts[0].fingerprint, "fixture");
+
+        controller
+            .dispatch(AppAction::RemoveStandaloneHost {
+                host_id: "studio-mac".into(),
+            })
+            .await
+            .expect("remove the seeded Host");
+        let after = shell(&controller);
+        assert!(after.hosts.is_empty());
+        assert_eq!(after.auth, AuthState::SignedOut);
+
+        // The fixture backend stays total: an unknown Host is not_found.
+        let error = controller
+            .dispatch(AppAction::RemoveStandaloneHost {
+                host_id: "host-missing".into(),
+            })
+            .await
+            .expect_err("unknown Host must fail");
+        assert_eq!(error.code, ErrorCode::NotFound);
+    }
+
+    #[tokio::test]
+    async fn scenario_preflight_is_total_and_reports_invitation_facts() {
+        let controller = AppController::for_scenario("conversation.idle-ready").expect("scenario");
+        let uri =
+            "whalerein://pair?v=1&access=http%3A%2F%2F192.168.1.20%3A8080&host=host-1&token=t";
+        let preflight = controller
+            .pairing_preflight(uri)
+            .await
+            .expect("scenario preflight");
+        assert_eq!(preflight.access_origin, "http://192.168.1.20:8080/");
+        assert!(preflight.is_insecure_http);
+        assert!(preflight.is_local_network);
+        assert!(preflight.conflicts_with_bound_origin.is_none());
+        assert!(controller.pairing_preflight("not a link").await.is_err());
     }
 }

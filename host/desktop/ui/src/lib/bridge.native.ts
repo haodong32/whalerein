@@ -5,6 +5,8 @@ import type { HubBridge } from './bridge.types';
 import {
   projectCodexConnection,
   projectDiagnosticsEndpoint,
+  projectEnrollResult,
+  projectEnrollUriInfo,
   projectIncarnation,
   projectOwnerSnapshot,
   projectPairingInfo,
@@ -47,6 +49,24 @@ export function createTauriBridge(): HubBridge {
     },
     async setStandaloneRelay(address) {
       await invoke('set_standalone_relay', { address });
+    },
+    async parseStandaloneEnrollUri(raw) {
+      return projectEnrollUriInfo(await invoke<unknown>('parse_standalone_enroll_uri', { raw }));
+    },
+    async enrollStandaloneServer(input) {
+      return projectEnrollResult(
+        await invoke<unknown>('enroll_standalone_server', {
+          enrollUri: input.enrollUri,
+          displayName: input.displayName,
+          caPem: input.caPem
+        })
+      );
+    },
+    async updateStandaloneDisplayName(name) {
+      await invoke('update_standalone_display_name', { name });
+    },
+    async disconnectStandaloneServer() {
+      await invoke('disconnect_standalone_server');
     },
     async beginCloudSignIn() {
       await invoke('begin_cloud_sign_in');

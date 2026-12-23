@@ -146,6 +146,35 @@ through callback completion or lost-response recovery. Cloud binds the public
 key at session creation. A legacy session without a proof key needs fresh
 sign-in and keeps its existing device identity and Host grants.
 
+## Standalone transport policy and invitation preflight
+
+Cloud and Standalone do not share one URL grammar. `endpoint::TransportSecurityPolicy`
+makes the difference explicit: `StrictHttps` keeps Cloud at 100% HTTPS with a
+loopback-only plaintext exception, while `StandaloneFlexible` accepts any
+`http://`/`https://` origin for a self-hosted server. The policy travels with the
+instance service, so persistence, invitation connection and WebSocket URL
+derivation all validate under the same rule. A profile bound to `https://host`
+refuses a later `http://host` submission with `insecure_downgrade`; the scheme is
+never rewritten silently.
+
+`Core::pairing_preflight(uri)` parses a `whalerein://pair` invitation without
+mutating instance state and reports the normalized `access_origin`, `host_id`,
+`is_insecure_http`, `is_local_network` and `conflicts_with_bound_origin`. Shells
+call it before starting a pairing attempt so the confirmation page can show the
+server identity and the plaintext warning, and so a second self-hosted server is
+refused before any connection is dialed. It is exported over UniFFI as
+`MobileAppController::pairing_preflight`.
+
+`AppAction::RemoveStandaloneHost { host_id }` removes exactly one paired Host: its
+pin and grant, its live observation, and the host-scoped cache rows for sessions,
+drafts, model catalogs, conversations, history receipts and commands. Another
+remaining Host is promoted into the primary slot; removing the last Host deletes
+the paired profile document so the instance stays installed but unpaired.
+
+Standalone CA bundles are validated before they are written (non-empty, at most
+256 KiB, at least one parseable X.509 certificate) and are consumed only by the
+`standalone` instance. Cloud never reads the Standalone trust root.
+
 ## Routed source instances
 
 A Host may share several source instances through one authority. Core advertises

@@ -1098,6 +1098,37 @@ impl Cache {
         Ok(())
     }
 
+    /// Delete every locally cached row scoped to one Host.
+    ///
+    /// Used when exactly one Standalone Host is removed from this device. Only
+    /// that Host's rows are touched: the other paired Hosts' sessions, drafts,
+    /// catalogs, conversation views, history receipts and command journal stay
+    /// intact, and the cache file, identity and profile are untouched.
+    pub(crate) fn delete_host(&self, host_id: &str) -> Result<(), CacheError> {
+        let mut conn = self.conn.lock().expect("cache mutex");
+        let tx = conn.transaction()?;
+        for table in [
+            "sessions",
+            "drafts",
+            "model_catalogs",
+            "conversation_views",
+            "conversation_messages",
+            "conversation_stages",
+            "conversation_stage_messages",
+            "conversation_recent",
+            "history_receipts",
+            "commands",
+        ] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE host_id=?1"),
+                params![host_id],
+            )?;
+        }
+        tx.execute("DELETE FROM hosts WHERE host_id=?1", params![host_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     #[cfg(any(not(unix), test))]
     pub fn clear(&self) -> Result<(), CacheError> {
         #[cfg(windows)]

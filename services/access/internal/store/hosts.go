@@ -172,10 +172,14 @@ func (s *Store) SetHostAuthorizationKey(ctx context.Context, hostID string, publ
 func (s *Store) HostAuthorizationKey(ctx context.Context, hostID string) ([]byte, error) {
 	var key []byte
 	// A removed or disabled enrollment must not keep acting through the legacy
-	// Host signature key. Standalone hosts have no external enrollment row.
+	// Host signature key. Standalone hosts have no external enrollment row, so
+	// the Host whitelist is enforced by the hosts.disabled_at column that only
+	// the Standalone admin plane sets; managed rows leave it NULL and keep the
+	// external_enrollments lifecycle check unchanged.
 	err := s.db.QueryRow(ctx, `
 		SELECT h.hybrid_authorization_public_key FROM hosts h
 		WHERE h.host_id = ?1
+		  AND h.disabled_at IS NULL
 		  AND (
 			NOT EXISTS (SELECT 1 FROM external_enrollments e WHERE e.host_id = h.host_id)
 			OR EXISTS (

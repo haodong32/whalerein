@@ -73,6 +73,22 @@ function button(page, name) {
   return page.getByRole('button', { name, exact: true });
 }
 
+// 32 random bytes, base64url without padding: the only token shape the shared
+// enrollment parser accepts. This is a fixture, never a real enrollment code.
+const ENROLL_TOKEN = 'A'.repeat(43);
+const CA_PEM = '-----BEGIN CERTIFICATE-----\nMIIBszCCARygAwIBAgIU\n-----END CERTIFICATE-----\n';
+
+function enrollCode(access) {
+  return `whalerein://enroll?v=1&access=${encodeURIComponent(access)}&token=${ENROLL_TOKEN}`;
+}
+
+async function openEnrollDialog(page) {
+  await button(page, 'Connect self-hosted server…').click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog.getByRole('heading', { name: 'Connect a self-hosted server' })).toBeVisible();
+  return dialog;
+}
+
 for (const colorScheme of ['light', 'dark']) {
   test(`AC-01/03/10 browser sign-in, system appearance and connected account in ${colorScheme}`, async (t) => {
     const page = await windowTest(t, { colorScheme, scenario: 'signed-out' });
@@ -202,7 +218,7 @@ test('AC-06/15/24 sign-out confirms live device impact and completes if disable 
   await waitForCall(page, 'alert_native', { title: 'Host disable unavailable' });
 });
 
-test('AC-07/14/15/20/24 Advanced hot-applies Standalone mode and focuses the unset relay', async (t) => {
+test('AC-07/14/15/20/24 Advanced switches to Standalone and enrolls instead of a relay', async (t) => {
   const page = await windowTest(t, { scenario: 'cloud', owner: 'devices' });
   await expect(button(page, 'Switch to Standalone')).toHaveCount(0);
   await button(page, 'Advanced').click();
@@ -215,37 +231,35 @@ test('AC-07/14/15/20/24 Advanced hot-applies Standalone mode and focuses the uns
   await expect.poll(async () => (await calls(page, 'export_diagnostics')).length).toEqual(1);
   await button(page, 'Open folder').click();
   await expect.poll(async () => (await calls(page, 'open_logs_folder')).length).toEqual(1);
+  // The deprecated host:port relay form is gone from Advanced.
+  await expect(page.getByLabel('Relay address')).toHaveCount(0);
   await page.evaluate(() => window.__whaleReinHubMock.setNativeConfirmation(false));
   await button(page, 'Switch to Standalone').click();
   assert.equal((await calls(page, 'switch_service_mode')).length, 0);
-  await expect(page.getByLabel('Relay address')).toHaveCount(0);
   await page.evaluate(() => window.__whaleReinHubMock.setNativeConfirmation(true));
   await button(page, 'Switch to Standalone').click();
   await waitForCall(page, 'switch_service_mode', {
     mode: 'standalone',
     cloudEnvironment: 'production'
   });
-  const relay = page.getByLabel('Relay address');
-  await expect(relay).toBeFocused();
-  await expect(page.getByText('Relay address unset')).toBeVisible();
-  await relay.fill('invalid');
-  await button(page, 'Apply').click();
-  await expect(page.getByRole('alert')).toContainText('Enter a valid relay address.');
-  await relay.fill('relay.example.test:8443');
-  await button(page, 'Apply').click();
-  await waitForCall(page, 'set_standalone_relay', { address: 'relay.example.test:8443' });
-  await expect(relay).toHaveValue('relay.example.test:8443');
-  await expect(page.getByText('Relay address unset')).toHaveCount(0);
-  await relay.fill('wss://relay.example.test/v1/ws');
-  await button(page, 'Apply').click();
-  await waitForCall(page, 'set_standalone_relay', {
-    address: 'wss://relay.example.test/v1/ws'
+  // A fresh Standalone profile has no server yet, so enrollment opens in place.
+  const dialog = page.getByRole('dialog');
+  await expect(dialog.getByRole('heading', { name: 'Connect a self-hosted server' })).toBeVisible();
+  await page.getByLabel('Host enrollment code').fill(enrollCode('https://access.example.test'));
+  await expect(page.getByText(/Server recognized:/)).toBeVisible();
+  await button(page, 'Connect and verify').click();
+  await waitForCall(page, 'enroll_standalone_server', {
+    displayName: 'Studio Mac',
+    hasCa: false
   });
-  await expect(page.getByRole('alert')).toHaveCount(0);
-  await expect(relay).toHaveValue('wss://relay.example.test/v1/ws');
+  await expect(page.getByText('Self-hosted server connected', { exact: true })).toBeVisible();
+  await button(page, 'Done').click();
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  const connection = page.getByRole('region', { name: 'Connection' });
+  await expect(connection).toContainText('https://access.example.test');
   await button(page, 'Use Cloud').click();
   await waitForCall(page, 'switch_service_mode', { mode: 'cloud', cloudEnvironment: 'production' });
-  await expect(relay).toHaveCount(0);
+  await expect(page.getByRole('region', { name: 'Connection' })).toContainText('WhaleRein Cloud');
 });
 
 test('AC-09 production hides the environment control and debug can switch environments', async (t) => {
@@ -288,48 +302,54 @@ test('AC-15 Standalone device revocation requires a native confirmation', async 
   await expect(page.getByText('iOS · Revoked')).toBeVisible();
 });
 
-test('Standalone Settings reports relay-unset, configured, and failed relay states', async (t) => {
+test('Standalone Settings shows the enrolled server, devices and pending approvals', async (t) => {
   const configured = await windowTest(t, { scenario: 'standalone', owner: 'devices' });
-  await expect(configured.getByRole('heading', { name: 'Standalone Relay' })).toBeVisible();
-  await expect(configured.getByText('Local relay configured', { exact: true })).toBeVisible();
-  await expect(configured.getByText('Relay offline', { exact: true })).toHaveCount(0);
-  await expect(configured.getByText('Relay address unset', { exact: true })).toHaveCount(0);
-  await expect(configured.locator('[aria-labelledby="relay-heading"] .status-dot')).toHaveAttribute(
-    'data-ready',
-    'true'
-  );
-  const pair = button(configured, 'Pair device');
+  await expect(configured.getByRole('heading', { name: 'Self-hosted server' })).toBeVisible();
+  await expect(configured.getByText('Studio Mac · https://access.example.test')).toBeVisible();
+  await expect(configured.getByText(/Fingerprint/)).toBeVisible();
+  const pair = button(configured, 'Pair new device');
   await expect(pair).toBeEnabled();
+  await expect(
+    configured.getByRole('region', { name: 'Devices' }).getByText('Work phone')
+  ).toBeVisible();
+  // Pending device approvals reuse the pairing request cards.
+  await configured.evaluate(() => window.__whaleReinHubMock.finishPairingClaim());
+  const request = configured.getByRole('region', { name: 'Pairing request from New phone' });
+  await expect(request).toBeVisible();
+  await request.getByRole('button', { name: 'Approve', exact: true }).click();
+  await waitForCall(configured, 'decide_pairing', { claimId: 'claim-1', approve: true });
+  await expect(request).toHaveCount(0);
+  // Pairing opens the dedicated window last: the route changes away from Settings.
   await pair.click();
   await waitForCall(configured, 'open_pairing_window', null);
 
   const unset = await windowTest(t, { scenario: 'standalone-unset' });
-  await expect(unset.getByText('Relay address unset', { exact: true })).toBeVisible();
-  await expect(button(unset, 'Pair device')).toBeDisabled();
+  await expect(unset.getByText('No self-hosted server connected', { exact: true })).toBeVisible();
+  await expect(button(unset, 'Pair new device')).toHaveCount(0);
+  await button(unset, 'Connect server…').click();
+  await expect(unset.getByRole('dialog')).toBeVisible();
 
   const failed = await windowTest(t, { scenario: 'standalone-error' });
-  await expect(failed.getByText('Relay offline', { exact: true })).toBeVisible();
-  await expect(failed.getByText('Could not read the configured relay CA.')).toBeVisible();
-  await expect(button(failed, 'Pair device')).toBeDisabled();
+  await expect(failed.getByText('Studio Mac · https://access.example.test')).toBeVisible();
+  await expect(
+    failed.getByText('The self-hosted server configuration could not be read.')
+  ).toBeVisible();
+  await expect(button(failed, 'Pair new device')).toBeDisabled();
+  await expect(failed.getByText('No devices connected.', { exact: true })).toBeVisible();
 });
 
-test('Advanced surfaces the relay configuration error next to the relay settings', async (t) => {
+test('Advanced surfaces the server configuration error in the Connection section', async (t) => {
   const page = await windowTest(t, { route: '/advanced', scenario: 'standalone-error' });
   const connection = page.getByRole('region', { name: 'Connection' });
-  await expect(connection.getByLabel('Relay address')).toHaveValue('relay.example.test:8443');
-  // Settings reports the runtime's relay error as "Relay offline"; the window
-  // where the relay is edited must explain the same failure.
+  await expect(connection).toContainText('https://access.example.test');
+  await expect(connection).toContainText('Custom CA certificate imported');
+  // The window where the server is edited must explain the same failure that
+  // Settings reports.
   await expect(connection.getByRole('alert')).toContainText(
-    'Could not read the configured relay CA.'
+    'The self-hosted server configuration could not be read.'
   );
-  // The saved relay did not change, but retrying re-reads the environment
-  // (for example after the CA file is fixed). The error state must not leave
-  // Apply permanently disabled for the persisted value.
-  const apply = connection.getByRole('button', { name: 'Apply', exact: true });
-  await expect(apply).toBeEnabled();
-  await apply.click();
-  await waitForCall(page, 'set_standalone_relay', { address: 'relay.example.test:8443' });
-  await expect(connection.getByRole('alert')).toHaveCount(0);
+  await expect(connection.getByRole('button', { name: 'Change server or CA…' })).toBeVisible();
+  await expect(page.getByLabel('Relay address')).toHaveCount(0);
 });
 
 test('Settings and Advanced explain a Hub startup failure', async (t) => {
@@ -391,11 +411,13 @@ test('AC-19 Pairing uses a native confirmation and retains the invitation if can
   assert.equal((await calls(page, 'cancel_standalone_pairing')).length, 1);
 });
 
-test('Pairing window refuses to mint an invitation when Access relay provisioning is missing', async (t) => {
+test('Pairing window asks for a self-hosted server before minting an invitation', async (t) => {
   const page = await windowTest(t, { route: '/pairing', scenario: 'standalone-unset' });
   await expect(page.getByText("Standalone pairing couldn't start", { exact: true })).toBeVisible();
-  await expect(page.getByText(/Standalone pairing requires Access/)).toBeVisible();
-  await expect(page.getByText(/WHALEREIN_HUB_ACCESS configured/)).toBeVisible();
+  await expect(page.getByText(/not connected to a self-hosted server/)).toBeVisible();
+  await expect(
+    page.getByText(/Connect this Hub to a self-hosted server in Settings/)
+  ).toBeVisible();
   await expect(page.getByRole('img', { name: 'Pairing QR code' })).toHaveCount(0);
   await expect(button(page, 'Try again')).toBeVisible();
   assert.equal((await calls(page, 'pairing_status')).length, 0);
@@ -1607,87 +1629,402 @@ test('Pairing request errors clear when the request list empties or changes', as
   await expect(page.getByRole('alert')).toHaveCount(0);
 });
 
-test('test_native_browser_settings_persist', async (t) => {
+test('Advanced renames the Hub, keeps the CA state and disconnects the server', async (t) => {
   const page = await windowTest(t, { route: '/advanced', scenario: 'standalone' });
-  const relay = page.getByLabel('Relay address');
-  await relay.fill('relay.example.test:7443');
-  await button(page, 'Apply').click();
-  await waitForCall(page, 'set_standalone_relay', { address: 'relay.example.test:7443' });
-  await expect(button(page, 'Apply')).toBeDisabled();
+  const connection = page.getByRole('region', { name: 'Connection' });
+  await expect(connection).toContainText('https://access.example.test');
+  await expect(connection).toContainText('Uses the system certificate trust store');
+  const name = page.getByLabel('Display name');
+  await expect(name).toHaveValue('Studio Mac');
+  await expect(button(page, 'Save name')).toBeDisabled();
+  await name.fill('');
+  await expect(button(page, 'Save name')).toBeDisabled();
+  await name.fill('Lab Mac');
+  await expect(button(page, 'Save name')).toBeEnabled();
+  await button(page, 'Save name').click();
+  await waitForCall(page, 'update_standalone_display_name', { name: 'Lab Mac' });
+  await expect(connection).toContainText('Display name · Lab Mac');
+  await expect(name).toHaveValue('Lab Mac');
 
-  // Reopen the settings view so it reads the saved value from the bridge.
-  await page.evaluate(() => {
-    window.location.hash = '#/settings';
+  // A failed save keeps the draft and explains itself inline.
+  await page.evaluate(() => window.__whaleReinHubMock.setDisplayNameFailure(true));
+  await name.fill('Broken name');
+  await button(page, 'Save name').click();
+  await expect(connection.getByRole('alert')).toContainText(
+    'The display name could not be saved. Try again.'
+  );
+  await page.evaluate(() => window.__whaleReinHubMock.setDisplayNameFailure(false));
+  await button(page, 'Save name').click();
+  await waitForCall(page, 'update_standalone_display_name', { name: 'Broken name' });
+  await expect(connection.getByRole('alert')).toHaveCount(0);
+
+  // Disconnect confirms, surfaces a failure, then clears the binding.
+  await page.evaluate(() => window.__whaleReinHubMock.setDisconnectFailure(true));
+  await button(page, 'Disconnect server…').click();
+  await waitForCall(page, 'confirm_native', {
+    title: 'Disconnect the self-hosted server?',
+    message: 'This Hub will stop relaying through Broken name.'
   });
-  await button(page, 'Advanced').click();
-  await expect(relay).toHaveValue('relay.example.test:7443');
-  await expect(page.locator('input[type="password"]')).toHaveCount(0);
+  await expect(page.getByText(/could not be disconnected/)).toBeVisible();
+  await page.evaluate(() => window.__whaleReinHubMock.setDisconnectFailure(false));
+  await button(page, 'Disconnect server…').click();
+  await waitForCall(page, 'disconnect_standalone_server', null);
+  await expect(connection.getByText('No self-hosted server connected')).toBeVisible();
 });
 
-test('test_native_browser_bad_draft_is_read_only', async (t) => {
-  const page = await windowTest(t, {
-    route: '/advanced',
-    scenario: 'standalone',
-    owner: 'devices'
-  });
-  const relay = page.getByLabel('Relay address');
-  await expect(relay).toHaveValue('relay.example.test:8443');
-  await relay.fill('invalid relay draft');
-  await button(page, 'Apply').click();
-  await expect(page.getByRole('alert')).toContainText('Enter a valid relay address.');
-  await page.evaluate(() => {
-    window.location.hash = '#/settings';
-  });
-  await expect(page.getByText('Work phone', { exact: true })).toBeVisible();
-  await button(page, 'Advanced').click();
-  await expect(relay).toHaveValue('relay.example.test:8443');
-  assert.equal((await calls(page, 'revoke_device')).length, 0);
+test('A deprecated host:port relay prompts re-enrollment in Settings, Advanced and Pairing', async (t) => {
+  const settings = await windowTest(t, { scenario: 'standalone-legacy' });
+  await expect(settings.getByText('Older relay configuration', { exact: true })).toBeVisible();
+  await expect(settings.getByText(/no longer supported/)).toBeVisible();
+  await expect(settings.getByLabel('Relay address')).toHaveCount(0);
+  await button(settings, 'Re-enroll with a new code').click();
+  await expect(settings.getByRole('dialog')).toBeVisible();
+  await button(settings, 'Cancel').click();
+  await expect(settings.getByRole('dialog')).toHaveCount(0);
+
+  const advanced = await windowTest(t, { route: '/advanced', scenario: 'standalone-legacy' });
+  const connection = advanced.getByRole('region', { name: 'Connection' });
+  await expect(connection.getByText('Older relay configuration', { exact: true })).toBeVisible();
+  await expect(connection.getByRole('button', { name: 'Re-enroll with a new code' })).toBeVisible();
+  await expect(advanced.getByLabel('Relay address')).toHaveCount(0);
+
+  const pairing = await windowTest(t, { route: '/pairing', scenario: 'standalone-legacy' });
+  await expect(pairing.getByText('Older relay configuration', { exact: true })).toBeVisible();
+  await expect(pairing.getByText(/old relay address/)).toBeVisible();
+  await button(pairing, 'Open Advanced settings').click();
+  await waitForCall(pairing, 'open_advanced_window', null);
 });
 
-test('test_native_browser_relay_url_credentials_are_rejected', async (t) => {
-  const page = await windowTest(t, {
-    route: '/advanced',
-    scenario: 'standalone',
-    owner: 'devices'
+test('Self-hosted enrollment runs the three-step diagnostics and pairs the first phone', async (t) => {
+  const page = await windowTest(t, { scenario: 'signed-out' });
+  await openEnrollDialog(page);
+  await expect(page.getByLabel("This computer's display name")).toHaveValue('Studio Mac');
+  await page.getByLabel('Host enrollment code').fill(enrollCode('https://access.example.test'));
+  await expect(page.getByText(/Server recognized:/)).toBeVisible();
+  await button(page, 'Connect and verify').click();
+  await waitForCall(page, 'enroll_standalone_server', {
+    displayName: 'Studio Mac',
+    hasCa: false
   });
-  const relay = page.getByLabel('Relay address');
-  await relay.fill('wss://fixture-user:fixture-password@relay.example.test/v1/ws');
-  await button(page, 'Apply').click();
-  await expect(page.getByRole('alert')).toContainText('Enter a valid relay address.');
-  await page.evaluate(() => {
-    window.location.hash = '#/settings';
-  });
-  await button(page, 'Advanced').click();
-  await expect(relay).toHaveValue('relay.example.test:8443');
+  const diagnostics = page.getByRole('region', { name: 'Enrollment diagnostics' });
+  for (const id of ['transport', 'token', 'ws']) {
+    await expect(diagnostics.locator(`[data-step="${id}"]`)).toHaveAttribute('data-status', 'ok');
+  }
+  await expect(page.getByText('Self-hosted server connected', { exact: true })).toBeVisible();
+  await expect(
+    page.getByText('Reached access.example.test and trusted its certificate.')
+  ).toBeVisible();
+  await button(page, 'Pair the first phone').click();
+  await waitForCall(page, 'open_pairing_window', null);
+  await expect(page).toHaveURL(/#\/pairing$/);
 });
 
-test('test_native_browser_relay_zero_port_is_rejected', async (t) => {
-  const page = await windowTest(t, {
-    route: '/advanced',
-    scenario: 'standalone',
-    owner: 'devices'
+test('A rejected self-signed certificate opens CA import and retries successfully', async (t) => {
+  const page = await windowTest(t, { scenario: 'signed-out' });
+  await page.evaluate(() => window.__whaleReinHubMock.setEnrollOutcome('tls_fail'));
+  await openEnrollDialog(page);
+  await page.getByLabel('Host enrollment code').fill(enrollCode('https://nas.example.test:8443'));
+  await button(page, 'Connect and verify').click();
+  const transport = page.locator('[data-step="transport"]');
+  await expect(transport).toHaveAttribute('data-status', 'failed');
+  await expect(transport).toContainText('not trusted');
+  await expect(page.getByText(/Import the self-signed CA certificate/)).toBeVisible();
+  // A TLS failure opens the collapsible CA section automatically.
+  const caFile = page.getByLabel('CA certificate file');
+  await expect(caFile).toBeVisible();
+  await caFile.setInputFiles({
+    name: 'broken.pem',
+    mimeType: 'application/x-pem-file',
+    buffer: Buffer.from('not a certificate')
   });
-  const relay = page.getByLabel('Relay address');
-  await relay.fill('wss://relay.example.test:0/v1/ws');
-  await button(page, 'Apply').click();
-  await expect(page.getByRole('alert')).toContainText('Enter a valid relay address.');
-  await page.evaluate(() => {
-    window.location.hash = '#/settings';
+  await expect(page.getByText('That file does not contain a PEM certificate.')).toBeVisible();
+  await caFile.setInputFiles({
+    name: 'large.pem',
+    mimeType: 'application/x-pem-file',
+    buffer: Buffer.alloc(300 * 1024, 0x41)
   });
-  await button(page, 'Advanced').click();
-  await expect(relay).toHaveValue('relay.example.test:8443');
+  await expect(page.getByText('The CA certificate file is larger than 256 KiB.')).toBeVisible();
+  await caFile.setInputFiles({
+    name: 'ca.pem',
+    mimeType: 'application/x-pem-file',
+    buffer: Buffer.from(CA_PEM)
+  });
+  await expect(page.getByText('Selected ca.pem')).toBeVisible();
+  await page.evaluate(() => window.__whaleReinHubMock.setEnrollOutcome('ok'));
+  await button(page, 'Connect and verify').click();
+  await waitForCall(page, 'enroll_standalone_server', {
+    displayName: 'Studio Mac',
+    hasCa: true
+  });
+  await expect(page.getByText('Self-hosted server connected', { exact: true })).toBeVisible();
+  await button(page, 'Done').click();
+  await expect(page.getByRole('dialog')).toHaveCount(0);
 });
 
-test('test_native_settings_advanced_fields_and_network_failure_copy', async (t) => {
-  const settings = await windowTest(t, { route: '/advanced', scenario: 'standalone' });
-  await expect(settings.getByLabel('Relay address')).toHaveValue('relay.example.test:8443');
-  await expect(settings.getByRole('region', { name: 'Diagnostics' })).toBeVisible();
-  const pairing = await windowTest(t, { route: '/pairing', scenario: 'network-error' });
-  await expect(pairing.getByText("Standalone pairing couldn't start")).toBeVisible();
-  await expect(pairing.locator('main')).not.toContainText(/Bearer\s+|token=/i);
-  await pairing.evaluate(() => window.__whaleReinHubMock.setNetwork('ok'));
-  await button(pairing, 'Try again').click();
-  await expect(button(pairing, 'Cancel pairing')).toBeVisible();
+test('Enrollment accepts manual URL and token entry and validates pasted CA text', async (t) => {
+  const page = await windowTest(t, { scenario: 'signed-out' });
+  await openEnrollDialog(page);
+  await page.getByLabel('Host enrollment code').fill('not-an-enrollment-code');
+  await expect(page.getByText(/This is not a valid enrollment code/)).toBeVisible();
+  await expect(button(page, 'Connect and verify')).toBeDisabled();
+  await button(page, 'Enter the URL and token manually').click();
+  await page.getByLabel('Server URL').fill('https://access.example.test');
+  await page.getByLabel('Enrollment token').fill(ENROLL_TOKEN);
+  await expect(page.getByText(/Server recognized:/)).toBeVisible();
+
+  // A pasted CA must contain a certificate before the Hub contacts the server.
+  await page.getByRole('button', { name: /Custom CA certificate/ }).click();
+  await button(page, 'Paste PEM text').click();
+  await page.getByLabel('CA certificate PEM').fill('not a pem');
+  await button(page, 'Connect and verify').click();
+  await expect(
+    page.getByText('The CA certificate must be PEM text that contains a certificate.')
+  ).toBeVisible();
+  assert.equal((await calls(page, 'enroll_standalone_server')).length, 0);
+  await page.getByLabel('CA certificate PEM').fill(CA_PEM);
+  await button(page, 'Connect and verify').click();
+  await waitForCall(page, 'enroll_standalone_server', {
+    displayName: 'Studio Mac',
+    hasCa: true
+  });
+  await expect(page.getByText('Self-hosted server connected', { exact: true })).toBeVisible();
+});
+
+test('A reverse proxy that drops the WebSocket upgrade gets a specific hint', async (t) => {
+  const page = await windowTest(t, { scenario: 'signed-out' });
+  await page.evaluate(() => window.__whaleReinHubMock.setEnrollOutcome('ws_fail'));
+  await openEnrollDialog(page);
+  await page.getByLabel('Host enrollment code').fill(enrollCode('https://relay.example.test'));
+  await button(page, 'Connect and verify').click();
+  await expect(page.locator('[data-step="transport"]')).toHaveAttribute('data-status', 'ok');
+  await expect(page.locator('[data-step="token"]')).toHaveAttribute('data-status', 'ok');
+  const ws = page.locator('[data-step="ws"]');
+  await expect(ws).toHaveAttribute('data-status', 'failed');
+  await expect(ws).toContainText('rejected the WebSocket handshake');
+  await expect(page.getByText(/forwards the Upgrade and Connection headers/)).toBeVisible();
+  await expect(page.getByText('Self-hosted server connected', { exact: true })).toHaveCount(0);
+});
+
+test('Expired, used and rate-limited enrollment codes each explain the next step', async (t) => {
+  const cases = [
+    ['expired', 'expired before it was redeemed', 'Generate a new one on the server'],
+    ['used', 'already used by another Host', 'Generate a new one on the server'],
+    ['rate_limited', 'rate limiting requests', 'Wait a minute, then try again.']
+  ];
+  for (const [outcome, message, hint] of cases) {
+    const page = await windowTest(t, { scenario: 'signed-out' });
+    await page.evaluate((value) => window.__whaleReinHubMock.setEnrollOutcome(value), outcome);
+    await openEnrollDialog(page);
+    await page.getByLabel('Host enrollment code').fill(enrollCode('https://access.example.test'));
+    await button(page, 'Connect and verify').click();
+    const token = page.locator('[data-step="token"]');
+    await expect(token).toHaveAttribute('data-status', 'failed');
+    await expect(token).toContainText(message);
+    await expect(
+      page.getByText(new RegExp(hint.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+    ).toBeVisible();
+    await expect(page.locator('[data-step="ws"]')).toHaveAttribute('data-status', 'skipped');
+  }
+});
+
+test('A local-network timeout points at the address and the network', async (t) => {
+  const page = await windowTest(t, { scenario: 'signed-out' });
+  await page.evaluate(() => window.__whaleReinHubMock.setEnrollOutcome('lan_timeout'));
+  await openEnrollDialog(page);
+  await page.getByLabel('Host enrollment code').fill(enrollCode('https://192.168.1.10:8443'));
+  await button(page, 'Connect and verify').click();
+  const transport = page.locator('[data-step="transport"]');
+  await expect(transport).toHaveAttribute('data-status', 'failed');
+  await expect(transport).toContainText('timed out');
+  await expect(page.getByText(/did not answer in time/)).toBeVisible();
+  await expect(page.locator('[data-step="token"]')).toHaveAttribute('data-status', 'skipped');
+});
+
+test('An http:// enrollment code warns before connecting and connects after confirmation', async (t) => {
+  const page = await windowTest(t, { scenario: 'signed-out' });
+  await openEnrollDialog(page);
+  await page.getByLabel('Host enrollment code').fill(enrollCode('http://192.168.1.10:8080'));
+  await expect(page.getByText('Unencrypted HTTP connection', { exact: true })).toBeVisible();
+  await expect(page.getByText(/not protected in transit/)).toBeVisible();
+  await expect(button(page, 'Connect anyway')).toBeEnabled();
+  await button(page, 'Connect anyway').click();
+  await waitForCall(page, 'enroll_standalone_server', {
+    displayName: 'Studio Mac',
+    hasCa: false
+  });
+  await expect(page.getByText('Self-hosted server connected', { exact: true })).toBeVisible();
+  await expect(page.getByText('http://192.168.1.10:8080', { exact: true })).toBeVisible();
+});
+
+test('A failed local enrollment request keeps the form and can be retried', async (t) => {
+  const page = await windowTest(t, { scenario: 'signed-out' });
+  await openEnrollDialog(page);
+  await page.getByLabel('Host enrollment code').fill(enrollCode('https://access.example.test'));
+  await page.evaluate(() => window.__whaleReinHubMock.failNextEnroll());
+  await button(page, 'Connect and verify').click();
+  await expect(page.getByRole('dialog').getByRole('alert')).toContainText(
+    'did not accept the enrollment request'
+  );
+  await expect(button(page, 'Connect and verify')).toBeEnabled();
+  await button(page, 'Connect and verify').click();
+  await expect(page.getByText('Self-hosted server connected', { exact: true })).toBeVisible();
+});
+
+test('Pairing window shows the server origin and copies the invite link', async (t) => {
+  const page = await windowTest(t, { route: '/pairing', scenario: 'standalone', pairing: 'link' });
+  await expect(page.getByRole('img', { name: 'Pairing QR code' })).toBeVisible();
+  await expect(page.getByText('https://access.example.test · no account required')).toBeVisible();
+  await button(page, 'Copy invite link').click();
+  await expect
+    .poll(() => page.evaluate(() => navigator.clipboard.readText()))
+    .toBe(
+      'whalerein://pair?v=1&access=https%3A%2F%2Faccess.example.test&host=host-test-1&token=0123456789abcdef0123456789abcdef&exp=4102444800'
+    );
+  await page.evaluate(() => window.__whaleReinHubMock.finishPairingClaim());
+  await expect(page.getByRole('region', { name: 'Pairing request from New phone' })).toBeVisible();
+  await page.getByRole('button', { name: 'Approve', exact: true }).click();
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'paired');
+});
+
+test('Cloud and Standalone journeys stay isolated at the component boundary', async () => {
+  const root = join(harness.packageRoot, 'src', 'components');
+  const cloud = await readFile(join(root, 'CloudAccountSection.svelte'), 'utf8');
+  for (const reference of [
+    'parseStandaloneEnrollUri',
+    'enrollStandaloneServer',
+    'updateStandaloneDisplayName',
+    'disconnectStandaloneServer',
+    'legacyStandaloneRelay',
+    'StandaloneServerSection',
+    'StandaloneEnrollModal',
+    'lib/standalone'
+  ]) {
+    assert.doesNotMatch(cloud, new RegExp(reference), `Cloud section imports ${reference}`);
+  }
+  for (const file of ['StandaloneServerSection.svelte', 'StandaloneEnrollModal.svelte']) {
+    const source = await readFile(join(root, file), 'utf8');
+    for (const reference of [
+      'beginCloudSignIn',
+      'signOutCloud',
+      'accountEmail',
+      'cloudEnvironment',
+      'switchServiceMode',
+      'CloudAccountSection'
+    ]) {
+      assert.doesNotMatch(source, new RegExp(reference), `${file} imports ${reference}`);
+    }
+  }
+});
+
+test('Standalone bridge projects enrollment results without exposing the token', async (t) => {
+  const page = await fixturePage(t);
+  await page.route('**/standalone-contract', (route) =>
+    route.fulfill({ contentType: 'text/html', body: '' })
+  );
+  await page.goto(harness.baseURL + '/standalone-contract');
+  const result = await page.evaluate(async (moduleUrl) => {
+    const server = {
+      mode: 'standalone',
+      cloudEnvironment: 'production',
+      allowEnvironmentSelection: false,
+      accountEmail: null,
+      standaloneRelay: null,
+      legacyStandaloneRelay: false,
+      standalone: {
+        accessOrigin: 'https://access.example.test',
+        displayName: 'Lab Mac',
+        hostId: 'host-1',
+        authorityId: 'standalone:host-1',
+        caConfigured: true
+      },
+      hostName: 'Lab Mac',
+      hostId: 'host-1',
+      fingerprint: 'A4F29C0188E37B1D'
+    };
+    const replies = {
+      parse_standalone_enroll_uri: {
+        accessOrigin: 'https://access.example.test',
+        hasToken: true,
+        isInsecureHttp: false,
+        isValid: true,
+        // A buggy source must not surface the token through the projection.
+        token: 'SHOULD_NOT_LEAK'
+      },
+      enroll_standalone_server: {
+        steps: [
+          { id: 'transport', status: 'ok', message: 'Reached access.example.test.' },
+          { id: 'bogus', status: 'failed', message: 'ignored step' },
+          { id: 'token', status: 'ok', message: 'token=SECRET123 was rejected' },
+          { id: 'ws', status: 'skipped' }
+        ],
+        server
+      },
+      update_standalone_display_name: null,
+      disconnect_standalone_server: null
+    };
+    const invocations = [];
+    window.__TAURI_INTERNALS__ = {
+      transformCallback() {
+        return 1;
+      },
+      async invoke(command, args) {
+        invocations.push([command, args]);
+        return replies[command];
+      }
+    };
+    const { bridge } = await import(moduleUrl);
+    const parsed = await bridge.parseStandaloneEnrollUri(
+      'whalerein://enroll?v=1&access=https%3A%2F%2Faccess.example.test&token=fixture'
+    );
+    replies.parse_standalone_enroll_uri = {
+      accessOrigin: 'https://access.example.test/path',
+      hasToken: true,
+      isValid: true
+    };
+    const nonOrigin = await bridge.parseStandaloneEnrollUri('whalerein://enroll?v=1');
+    const enrolled = await bridge.enrollStandaloneServer({
+      enrollUri: 'whalerein://enroll?v=1&access=https%3A%2F%2Faccess.example.test&token=fixture',
+      displayName: 'Lab Mac',
+      caPem: '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----'
+    });
+    await bridge.updateStandaloneDisplayName('Lab Mac 2');
+    await bridge.disconnectStandaloneServer();
+    return { parsed, nonOrigin, enrolled, invocations };
+  }, '/' + harness.bridgeModule);
+
+  assert.deepEqual(result.parsed, {
+    accessOrigin: 'https://access.example.test',
+    hasToken: true,
+    isInsecureHttp: false,
+    isValid: true
+  });
+  assert.equal(JSON.stringify(result.parsed).includes('SHOULD_NOT_LEAK'), false);
+  assert.deepEqual(result.nonOrigin, {
+    accessOrigin: '',
+    hasToken: true,
+    isInsecureHttp: false,
+    isValid: false
+  });
+  assert.deepEqual(
+    result.enrolled.steps.map((step) => step.id),
+    ['transport', 'token', 'ws']
+  );
+  assert.equal(result.enrolled.steps[1].message, '[redacted credential] was rejected');
+  assert.equal(result.enrolled.server.standalone.displayName, 'Lab Mac');
+  assert.equal(result.enrolled.server.standalone.caConfigured, true);
+  assert.deepEqual(result.invocations.slice(-4), [
+    ['parse_standalone_enroll_uri', { raw: 'whalerein://enroll?v=1' }],
+    [
+      'enroll_standalone_server',
+      {
+        enrollUri: 'whalerein://enroll?v=1&access=https%3A%2F%2Faccess.example.test&token=fixture',
+        displayName: 'Lab Mac',
+        caPem: '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----'
+      }
+    ],
+    ['update_standalone_display_name', { name: 'Lab Mac 2' }],
+    ['disconnect_standalone_server', {}]
+  ]);
 });
 
 test('test_native_settings_narrow_theme_and_keyboard', async (t) => {

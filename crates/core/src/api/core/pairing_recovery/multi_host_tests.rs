@@ -1,6 +1,17 @@
 use super::*;
-use crate::api::core::test_support::core;
+use crate::api::core::test_support::{authorize_extra_host, core};
 use crate::api::test_support::FakeAccess;
+
+fn urlencoding(value: &str) -> String {
+    url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
+}
+
+fn invitation(access: &str) -> String {
+    format!(
+        "whalerein://pair?v=1&access={}&host=host-1&token=t",
+        urlencoding(access)
+    )
+}
 
 #[tokio::test]
 async fn startup_preserves_new_generation_pending_pairing_after_revocation() {
@@ -1249,4 +1260,188 @@ async fn additional_host_pairing_and_lost_finish_recovery_accept_a_slashless_ori
         Some(&second.fingerprint)
     );
     assert_eq!(config.access_url, slashless_origin);
+}
+
+#[tokio::test]
+async fn preflight_is_side_effect_free_and_reports_invitation_facts() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("standalone.toml");
+    Core::write_config(&file, &ClientConfig::new(ClientService::Standalone, "data")).unwrap();
+    let core = Core::open(&file, Arc::new(crate::api::MemorySecretStore::new())).unwrap();
+    let data_dir = directory.path().join("data");
+    assert!(!data_dir.exists());
+
+    let preflight = core
+        .pairing_preflight(&invitation("http://192.168.1.20:8080"))
+        .unwrap();
+    assert_eq!(preflight.access_origin, "http://192.168.1.20:8080/");
+    assert_eq!(preflight.host_id, "host-1");
+    assert!(preflight.is_insecure_http);
+    assert!(preflight.is_local_network);
+    assert!(preflight.conflicts_with_bound_origin.is_none());
+    // Preflight must not create the instance state a real attempt needs.
+    assert!(!data_dir.exists(), "preflight created instance state");
+    assert!(!core.is_paired());
+
+    assert!(matches!(
+        core.pairing_preflight("whalerein://pair?v=2&access=x&host=h&token=t"),
+        Err(CoreError::InvitationInvalid)
+    ));
+}
+
+#[tokio::test]
+async fn a_bound_origin_names_the_conflict_and_refuses_a_plaintext_downgrade() {
+    let access = FakeAccess::start().await;
+    let directory = tempfile::tempdir().unwrap();
+    let (core, _secrets) = core(directory.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    // Bind the profile to a different HTTPS origin without contacting it.
+    let mut config = core.current_config().unwrap();
+    config.access_url = "https://access.test:8443/".into();
+    core.config_store().save(&config).unwrap();
+    *core.config.write().unwrap() = Some(config);
+
+    // Preflight reports the bound origin for a different server.
+    let conflict = core
+        .pairing_preflight(&invitation("https://other.test"))
+        .unwrap();
+    assert_eq!(
+        conflict.conflicts_with_bound_origin.as_deref(),
+        Some("https://access.test:8443/")
+    );
+
+    // The connect path refuses the same-authority plaintext resubmission before
+    // any Access call.
+    let error = core
+        .connect_standalone(&invitation("http://access.test:8443"), |_| {
+            PairingDecision::approve()
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, CoreError::InsecureDowngrade),
+        "unexpected downgrade classification: {error:?}"
+    );
+
+    // A different server is a mismatch that names the bound origin.
+    let error = core
+        .connect_standalone(&invitation("https://other.test"), |_| {
+            PairingDecision::approve()
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        &error,
+        CoreError::ServerMismatch { bound_origin } if bound_origin == "https://access.test:8443/"
+    ));
+    assert_eq!(error.code(), "server_mismatch");
+}
+
+#[tokio::test]
+async fn removing_one_host_keeps_the_other_host_and_its_cache() {
+    let access = FakeAccess::start().await;
+    let directory = tempfile::tempdir().unwrap();
+    let (core, _secrets) = core(directory.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    authorize_extra_host(&core);
+    core.save_draft("host-1", "s-1", "draft-one").unwrap();
+    core.save_draft("host-2", "s-2", "draft-two").unwrap();
+
+    core.remove_standalone_host("host-2").await.unwrap();
+
+    let config = core.current_config().unwrap();
+    assert_eq!(config.host_id, "host-1");
+    assert!(config.host_fingerprints.is_empty());
+    assert!(config.host_grant_ids.is_empty());
+    assert_eq!(
+        core.load_draft("host-1", "s-1").unwrap().as_deref(),
+        Some("draft-one")
+    );
+    assert_eq!(core.load_draft("host-2", "s-2").unwrap(), None);
+
+    assert!(matches!(
+        core.remove_standalone_host("host-9").await,
+        Err(CoreError::NotFound(_))
+    ));
+    assert!(matches!(
+        core.remove_standalone_host("../escape").await,
+        Err(CoreError::InvalidInput(_))
+    ));
+}
+
+#[tokio::test]
+async fn removing_the_primary_host_promotes_the_remaining_pin() {
+    let access = FakeAccess::start().await;
+    let directory = tempfile::tempdir().unwrap();
+    let (core, _secrets) = core(directory.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    authorize_extra_host(&core);
+    let expected_grant = core
+        .current_config()
+        .unwrap()
+        .host_grant_id_for("host-2")
+        .map(str::to_owned);
+
+    core.remove_standalone_host("host-1").await.unwrap();
+
+    let config = core.current_config().unwrap();
+    assert_eq!(config.host_id, "host-2");
+    assert_eq!(
+        config.host_fingerprint,
+        config
+            .host_fingerprints
+            .values()
+            .next()
+            .cloned()
+            .or(config.host_fingerprint.clone())
+    );
+    assert!(config.host_fingerprint.is_some());
+    assert_eq!(config.host_grant_id, expected_grant);
+    assert!(config.host_grant_ids.is_empty());
+}
+
+#[tokio::test]
+async fn removing_the_last_host_unpairs_but_keeps_the_instance() {
+    let access = FakeAccess::start().await;
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("standalone.toml");
+    Core::write_config(&file, &ClientConfig::new(ClientService::Standalone, "data")).unwrap();
+    let core = Core::open(&file, Arc::new(crate::api::MemorySecretStore::new())).unwrap();
+    let outcome = core
+        .pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    assert!(core.is_paired());
+
+    core.remove_standalone_host(&outcome.host_id).await.unwrap();
+
+    assert!(!core.is_paired());
+    assert!(core.current_config().is_none());
+    assert!(core.config_store().load().unwrap().is_none());
+    // The instance itself survives: the TOML, data directory and identity stay.
+    assert!(file.is_file());
+    assert!(directory.path().join("data").is_dir());
+    assert!(core.device_identity().is_ok());
+}
+
+#[tokio::test]
+async fn host_removal_is_rejected_for_a_cloud_instance() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("cloud.toml");
+    Core::write_config(
+        &file,
+        &ClientConfig::new(ClientService::WhaleReinCloud, "data"),
+    )
+    .unwrap();
+    let core = Core::open(&file, Arc::new(crate::api::MemorySecretStore::new())).unwrap();
+    assert!(matches!(
+        core.remove_standalone_host("host-1").await,
+        Err(CoreError::InvalidInput(_))
+    ));
 }

@@ -18,6 +18,9 @@ and [Hub architecture](architecture/hub.md)).
 | Client identity seed, token, cache key | Core SecretStore; OS keyring by default. |
 | Host identity seed & SQLite store | Private Host state directory (`0600` files, `0600` pre-migration backup and logs). |
 | Access device/invitation credentials | Hashes in PostgreSQL/SQLite. |
+| Standalone Host enrollment tokens | 256-bit `crypto/rand` values; only SHA-256 stored (`standalone_host_enrollment_tokens`), single-use or bounded-use atomic redemption, expiry, per-client-IP rate limit. |
+| Standalone Host WebSocket credential (`relayCredential`) | 256-bit per-Host value returned once at enrollment; only its SHA-256 is stored (`hosts.relay_credential_hash`). Revocation (`hosts.disabled_at`) invalidates it immediately. |
+| Standalone admin bearer | Existing `admin_token`; all `/v1/standalone/*` admin routes are mounted only on the loopback `admin_listen` listener. |
 | Deployment secrets | Configuration outside Git. |
 
 CLI account authentication uses the provider's OAuth device authorization
@@ -181,6 +184,59 @@ Revocation clears client pairing/cache but retains key identity; explicit `forge
 requires no active pairing. Local file deletion does not revoke remote grants.
 For lost credentials, revoke the confirmed old device ID through host/admin
 access. Automatic host-key rotation has no documented procedure.
+
+## Standalone enrollment and admin plane
+
+Standalone Access is joined by an operator-minted enrollment URI, not by a
+deployment-wide shared secret:
+
+```text
+whalerein://enroll?v=1&access=<percent-encoded origin>&token=<base64url 32 bytes>
+```
+
+- The 256-bit token is generated with `crypto/rand`. Access stores only its
+  SHA-256; the URI is the only place the plaintext value exists. The redemption
+  is one atomic SQL statement, so a token cannot be double-spent, and an expired
+  token is rejected (`410 token_expired`, `409 token_used`, `401 token_invalid`
+  are deliberately distinct per the wire contract, which is safe because the
+  token itself is unguessable).
+- The enrolling Hub must prove possession of its hybrid Host identity: Access
+  verifies the hybrid signature over the canonical transcript, checks the
+  public key decodes to exactly 1984 bytes, checks that the submitted
+  fingerprint is the SHA-256 identity fingerprint of that key, and bounds the
+  signed timestamp to a five-minute window. Verification runs before redemption,
+  so a forged submission never consumes a token.
+- The public enrollment route is the only `/v1/standalone/*` path on the public
+  port. It is rate-limited per resolved client IP and its error bodies never
+  echo a token, hash, key or signature fragment.
+- Enrollment returns a one-time `relayCredential` (32 random bytes). Only its
+  SHA-256 is stored. The Hub keeps it in its owner-only `service.json`; Access
+  never logs it, never exports it through readiness or metrics, and the admin
+  Host list has no field for it or its hash.
+
+Host authentication is fail-closed in Standalone mode. A Host may connect to
+`/v1/ws`, create pairing invitations, revoke grants or publish readiness only
+while its `hosts` row exists, `disabled_at IS NULL`, and the presented bearer
+password hashes to the pinned `relay_credential_hash`. There is no auto-created
+Host row and no fallback to the deployment-wide `host_provisioning_token`
+(kept as a required configuration key for schema compatibility only). Unknown,
+disabled and wrong-credential outcomes are indistinguishable `401` responses on
+the public surface.
+
+The management plane is a separate loopback listener (`admin_listen`, default
+`127.0.0.1:8081`) that starts only in Standalone mode and requires the admin
+bearer on every route. External account mode opens no admin listener and
+registers no `/v1/standalone/*` route. Revoking a Host writes `disabled_at` and
+closes its live WebSocket connections; subsequent reconnects, invitations and
+Host-signed requests fail.
+
+The `whalerein-access` admin subcommands have no plaintext `--admin-token`
+flag. The token comes from `WHALEREIN_ACCESS_ADMIN_TOKEN` (or the legacy
+`WHALEREIN_ADMIN_TOKEN`), from `--env-file`, or from `--admin-token-stdin`, in
+that order; the CLI sends it only in the `Authorization` header and never logs
+it. `enroll-host` prints the one-line URI because that URI is the operator's
+deliverable; treat it as a secret and send it over a trusted channel. The
+server-side token and credential hashes cannot be used to reconstruct it.
 
 ## Diagnostics
 

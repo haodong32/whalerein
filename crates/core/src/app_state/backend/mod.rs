@@ -61,6 +61,11 @@ pub struct ShellStatus {
     /// Current device connection per Host.
     pub connections: Vec<ConnectionSnapshot>,
     pub service: String,
+    /// Canonical Standalone Access origin every Host row is bound through.
+    /// `None` for a Cloud instance (and for a Standalone instance that is not
+    /// paired yet), so a Host row cannot advertise a self-hosted origin Cloud
+    /// does not have.
+    pub access_origin: Option<String>,
     pub config_path: String,
     pub data_dir: String,
     pub testing_environment: Option<String>,
@@ -559,6 +564,15 @@ pub trait CoreBackend: Send + Sync + 'static {
         Box::pin(async { Ok("revoked".to_owned()) })
     }
 
+    /// Remove exactly one Standalone Host from this device.
+    ///
+    /// Clears that Host's pin, grant and Host-scoped cache, promotes a remaining
+    /// Host or unpairs the instance when it was the last one. The default keeps
+    /// read-only backends source-compatible.
+    fn remove_standalone_host(&self, _host_id: &str) -> BoxFuture<'_, CoreResult<()>> {
+        Box::pin(async { Err(crate::api::CoreError::Unsupported) })
+    }
+
     /// Pair one Standalone Host from an invitation.
     ///
     /// `prompt` receives the confirmed Host once the Noise handshake reaches
@@ -579,6 +593,19 @@ pub trait CoreBackend: Send + Sync + 'static {
         _prompt: mpsc::UnboundedSender<crate::api::PairingPrompt>,
         _decision: mpsc::UnboundedReceiver<crate::api::PairingDecision>,
     ) -> BoxFuture<'_, CoreResult<crate::api::PairingOutcome>> {
+        Box::pin(async { Err(crate::api::CoreError::Unsupported) })
+    }
+
+    /// Preflight one Standalone invitation without network or instance state.
+    ///
+    /// The projection layer calls this when the user pastes or scans a link so
+    /// the confirmation sheet can show the origin, its plaintext/local-network
+    /// facts and any bound-origin conflict before any pairing side effect. The
+    /// default keeps read-only and scenario backends source-compatible.
+    fn pairing_preflight(
+        &self,
+        _uri: &str,
+    ) -> BoxFuture<'_, CoreResult<crate::api::InvitationPreflight>> {
         Box::pin(async { Err(crate::api::CoreError::Unsupported) })
     }
 

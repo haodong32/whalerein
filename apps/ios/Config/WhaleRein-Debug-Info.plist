@@ -41,6 +41,10 @@
 			</array>
 		</dict>
 	</array>
+	<key>NSCameraUsageDescription</key>
+	<string>WhaleRein uses the camera to scan the pairing QR code shown in WhaleRein Hub on your computer.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>WhaleRein connects to your self-hosted server on the local network to sync your AI coding sessions.</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>UIFileSharingEnabled</key>

@@ -10,6 +10,7 @@
 //! for an existing window, but no command assembles cloud, source, channel,
 //! watch or build status from independent fields.
 
+pub(crate) mod standalone_journey;
 mod supervisor;
 mod transport;
 
@@ -34,6 +35,8 @@ use whalerein_hub::transport::crypto::HostIdentity;
 use whalerein_hub::transport::router::HostRouter;
 use whalerein_hub::transport::ws;
 use whalerein_hub::{AuthorityId, CatalogInstance, Hub, ServiceMode};
+
+use crate::service::StandaloneServerConfig;
 
 use self::supervisor::SourceSupervisor;
 
@@ -107,7 +110,7 @@ impl Runtime {
         identity: Arc<HostIdentity>,
         cloud: Option<RelayCredential>,
         installation_id: &str,
-        standalone_relay: Option<&str>,
+        standalone: Option<&StandaloneServerConfig>,
     ) -> Arc<Self> {
         // One subscriber owns stderr and the daily file for the process
         // lifetime. It must be installed before the runtime emits anything.
@@ -117,7 +120,7 @@ impl Runtime {
             identity,
             cloud,
             installation_id,
-            standalone_relay,
+            standalone,
         ));
         logging::info(LogFields::new("runtime", "started"), "Hub runtime started");
         runtime
@@ -129,7 +132,7 @@ impl Runtime {
         identity: Arc<HostIdentity>,
         cloud: Option<RelayCredential>,
         installation_id: &str,
-        standalone_relay: Option<&str>,
+        standalone: Option<&StandaloneServerConfig>,
     ) -> Arc<Self> {
         let diagnostics = Arc::new(Diagnostics::new());
         let metrics = Arc::new(HubMetrics::new());
@@ -152,7 +155,7 @@ impl Runtime {
             startup_error: Mutex::new(None),
             health: Mutex::new(None),
         });
-        let _ = runtime.start_relay(cloud.as_ref(), standalone_relay, installation_id);
+        let _ = runtime.start_relay(cloud.as_ref(), standalone, installation_id);
 
         // The diagnostic listener is started exactly once, before any window
         // can ask for its address. A failure is reported through the snapshot
@@ -184,16 +187,14 @@ impl Runtime {
     fn compose_relay(
         &self,
         cloud: Option<&RelayCredential>,
-        standalone_relay: Option<&str>,
+        standalone: Option<&StandaloneServerConfig>,
         installation_id: &str,
     ) -> transport::TransportStart {
-        #[cfg(test)]
-        let _transport_env_guard = transport::transport_env_lock();
         transport::start(
             &self.hub,
             &self.identity,
             cloud,
-            standalone_relay,
+            standalone,
             installation_id,
             &self.diagnostics,
             &self.metrics,
@@ -288,10 +289,10 @@ impl Runtime {
     fn start_relay(
         self: &Arc<Self>,
         cloud: Option<&RelayCredential>,
-        standalone_relay: Option<&str>,
+        standalone: Option<&StandaloneServerConfig>,
         installation_id: &str,
     ) -> Result<(), String> {
-        let transport = self.compose_relay(cloud, standalone_relay, installation_id);
+        let transport = self.compose_relay(cloud, standalone, installation_id);
         self.install_relay(transport, cloud, installation_id)
     }
 
@@ -301,7 +302,7 @@ impl Runtime {
         self: &Arc<Self>,
         installation_id: &str,
         cloud: Option<&RelayCredential>,
-        standalone_relay: Option<&str>,
+        standalone: Option<&StandaloneServerConfig>,
     ) -> Result<(), String> {
         let (authority, mode) = match cloud {
             Some(credential) => (
@@ -309,7 +310,12 @@ impl Runtime {
                 ServiceMode::Cloud,
             ),
             None => (
-                AuthorityId::standalone(installation_id),
+                AuthorityId::standalone(
+                    standalone
+                        .map(|server| server.authority_id.as_str())
+                        .filter(|id| !id.trim().is_empty())
+                        .unwrap_or(installation_id),
+                ),
                 ServiceMode::Standalone,
             ),
         };
@@ -343,7 +349,7 @@ impl Runtime {
             .set_authority(authority, mode)
             .map_err(|error| error.to_string())?;
         self.wake_supervisor();
-        self.start_relay(cloud, standalone_relay, installation_id)
+        self.start_relay(cloud, standalone, installation_id)
     }
 
     /// Apply a Cloud route migration without disturbing the live relay when the
@@ -441,6 +447,22 @@ impl Runtime {
 
     pub(crate) fn hub(&self) -> Arc<Hub> {
         Arc::clone(&self.hub)
+    }
+
+    /// Update the Host directory metadata reported on the next `HostReady`.
+    ///
+    /// The relay loop republishes `HostReady` within its bounded summary window,
+    /// so a rename reaches the Access directory without reconnecting.
+    pub(crate) fn set_host_directory(&self, display_name: &str, os_family: &str) {
+        let router = self
+            .relay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .router
+            .clone();
+        if let Some(router) = router {
+            router.set_host_directory(display_name, os_family);
+        }
     }
 
     pub(crate) fn identity(&self) -> Arc<HostIdentity> {
@@ -899,15 +921,6 @@ async fn run_idle_route_monitor_with<I>(
     }
 }
 
-pub(crate) fn validate_relay(value: &str) -> Result<(), String> {
-    let value = value.trim();
-    if value.contains("://") {
-        transport::parse_websocket_endpoint(value, "Standalone").map(|_| ())
-    } else {
-        crate::service::split_relay(value).map(|_| ())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -922,37 +935,6 @@ mod tests {
     use super::*;
 
     type SeenCloudRequests = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
-
-    #[test]
-    fn relay_addresses_use_the_shared_endpoint_vectors() {
-        #[derive(serde::Deserialize)]
-        struct Vectors {
-            relay: Section,
-        }
-
-        #[derive(serde::Deserialize)]
-        struct Section {
-            accepted: Vec<String>,
-            rejected: Vec<String>,
-        }
-
-        let vectors: Vectors = serde_json::from_str(include_str!(
-            "../../../../proto/v1/endpoint_url_vectors.json"
-        ))
-        .unwrap();
-        for value in &vectors.relay.accepted {
-            assert!(
-                validate_relay(value).is_ok(),
-                "shared relay vector was rejected: {value:?}"
-            );
-        }
-        for value in &vectors.relay.rejected {
-            assert!(
-                validate_relay(value).is_err(),
-                "shared relay vector was accepted: {value:?}"
-            );
-        }
-    }
 
     struct TempState(PathBuf);
 
@@ -1222,8 +1204,13 @@ mod tests {
         assert_eq!(hub.authority().unwrap().authority, expected);
         assert_eq!(hub.authority().unwrap().mode, ServiceMode::Cloud);
 
+        let profile = crate::test_support::standalone_profile(&format!(
+            "ws://{}:{}/v1/ws",
+            relay.ip(),
+            relay.port()
+        ));
         runtime
-            .reconfigure("runtime-test", None, Some(&relay.to_string()))
+            .reconfigure("runtime-test", None, Some(&profile))
             .await
             .unwrap();
         let standalone = runtime.router().unwrap();
@@ -1668,7 +1655,13 @@ mod tests {
         let runtime = test_runtime(&state).await;
         runtime.shutdown();
         let error = runtime
-            .reconfigure("runtime-test", None, Some("relay.example:8443"))
+            .reconfigure(
+                "runtime-test",
+                None,
+                Some(&crate::test_support::standalone_profile(
+                    "wss://relay.example.test/v1/ws",
+                )),
+            )
             .await
             .unwrap_err();
         assert_eq!(error, "The Hub is shutting down.");

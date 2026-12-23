@@ -12,12 +12,7 @@ enum L10nKey: String, CaseIterable, Sendable {
     case commonLoading = "common.loading"
     case commonError = "common.error"
     case commonUnknown = "common.unknown"
-    case invitationTitle = "invitation.title"
-    case invitationSubtitle = "invitation.subtitle"
-    case invitationFieldPlaceholder = "invitation.fieldPlaceholder"
     case invitationPaste = "invitation.paste"
-    case invitationContinue = "invitation.continue"
-    case invitationHint = "invitation.hint"
     case invitationEmpty = "invitation.empty"
     case invitationMalformed = "invitation.malformed"
     case invitationUnsupportedScheme = "invitation.unsupportedScheme"
@@ -25,7 +20,6 @@ enum L10nKey: String, CaseIterable, Sendable {
     case invitationInvalidAccessURL = "invitation.invalidAccessURL"
     case invitationExpired = "invitation.expired"
     case invitationPastedNothing = "invitation.pastedNothing"
-    case invitationValidating = "invitation.validating"
     case pairingTitle = "pairing.title"
     case pairingSubtitle = "pairing.subtitle"
     case pairingHostLabel = "pairing.hostLabel"
@@ -504,6 +498,69 @@ enum L10nKey: String, CaseIterable, Sendable {
     case settingsSignOutConfirmTitle = "settings.signOut.confirmTitle"
     case settingsSignOutConfirmMessage = "settings.signOut.confirmMessage"
     case settingsSignOutWorking = "settings.signOut.working"
+
+    // MARK: - Standalone pairing flow
+    case standalonePairingTitle = "standalone.pairing.title"
+    case standalonePairingScanTitle = "standalone.pairing.scanTitle"
+    case standalonePairingScanHint = "standalone.pairing.scanHint"
+    case standalonePairingCameraDeniedTitle = "standalone.pairing.cameraDeniedTitle"
+    case standalonePairingCameraDeniedBody = "standalone.pairing.cameraDeniedBody"
+    case standalonePairingCameraUnavailable = "standalone.pairing.cameraUnavailable"
+    case standalonePairingOpenSettings = "standalone.pairing.openSettings"
+    case standalonePairingUsePaste = "standalone.pairing.usePaste"
+    case standalonePairingClipboardPill = "standalone.pairing.clipboardPill"
+    case standalonePairingClipboardUse = "standalone.pairing.clipboardUse"
+    case standalonePairingClipboardInvalid = "standalone.pairing.clipboardInvalid"
+    case standalonePairingActionPaste = "standalone.pairing.actionPaste"
+    case standalonePairingActionCA = "standalone.pairing.actionCA"
+    case standalonePairingLinkDrawerTitle = "standalone.pairing.linkDrawerTitle"
+    case standalonePairingLinkDrawerField = "standalone.pairing.linkDrawerField"
+    case standalonePairingCollapse = "standalone.pairing.collapse"
+    case standalonePairingContinue = "standalone.pairing.continue"
+    case standalonePairingCADrawerTitle = "standalone.pairing.caDrawerTitle"
+    case standalonePairingCAImportFile = "standalone.pairing.caImportFile"
+    case standalonePairingCAPaste = "standalone.pairing.caPaste"
+    case standalonePairingCARemove = "standalone.pairing.caRemove"
+    case standalonePairingCANotConfigured = "standalone.pairing.caNotConfigured"
+    case standalonePairingCAConfigured = "standalone.pairing.caConfigured"
+    case standalonePairingCANote = "standalone.pairing.caNote"
+    case standalonePairingCAPlaceholder = "standalone.pairing.caPlaceholder"
+    case standalonePairingRetry = "standalone.pairing.retry"
+    case standalonePairingImportCA = "standalone.pairing.importCA"
+    case standalonePairingInsecureHttpTitle = "standalone.pairing.insecureHttpTitle"
+    case standalonePairingInsecureHttpBody = "standalone.pairing.insecureHttpBody"
+    case standalonePairingServerMismatchTitle = "standalone.pairing.serverMismatchTitle"
+    case standalonePairingServerMismatchBody = "standalone.pairing.serverMismatchBody"
+    case standalonePairingLocalNetworkTitle = "standalone.pairing.localNetworkTitle"
+    case standalonePairingLocalNetworkHint = "standalone.pairing.localNetworkHint"
+    case standalonePairingServerOriginLabel = "standalone.pairing.serverOriginLabel"
+    case standalonePairingBack = "standalone.pairing.back"
+    case standalonePairingUseCloud = "standalone.pairing.useCloud"
+    case standalonePairingTlsUntrustedTitle = "standalone.pairing.tlsUntrustedTitle"
+
+    // MARK: - Settings: self-hosted computers
+    case settingsStandaloneHostsTitle = "settings.standaloneHosts.title"
+    case settingsStandaloneHostsDetailTitle = "settings.standaloneHosts.detailTitle"
+    case settingsStandaloneHostsEmpty = "settings.standaloneHosts.empty"
+    case settingsStandaloneHostsName = "settings.standaloneHosts.name"
+    case settingsStandaloneHostsFingerprint = "settings.standaloneHosts.fingerprint"
+    case settingsStandaloneHostsAccessOrigin = "settings.standaloneHosts.accessOrigin"
+    case settingsStandaloneHostsRemove = "settings.standaloneHosts.remove"
+    case settingsStandaloneHostsRemoveConfirmTitle = "settings.standaloneHosts.removeConfirmTitle"
+    case settingsStandaloneHostsRemoveConfirmMessage = "settings.standaloneHosts.removeConfirmMessage"
+    case settingsStandaloneHostsRemoveNote = "settings.standaloneHosts.removeNote"
+    case settingsStandaloneHostsNoPushNote = "settings.standaloneHosts.noPushNote"
+    case settingsStandaloneHostsCASection = "settings.standaloneHosts.caSection"
+    case settingsStandaloneHostsCAImport = "settings.standaloneHosts.caImport"
+    case settingsStandaloneHostsCARemove = "settings.standaloneHosts.caRemove"
+    case settingsStandaloneHostsCANote = "settings.standaloneHosts.caNote"
+    case settingsStandaloneHostsWorking = "settings.standaloneHosts.working"
+
+    // MARK: - Standalone transport and invitation errors
+    case errorTlsUntrusted = "error.tlsUntrusted"
+    case errorLocalNetworkDenied = "error.localNetworkDenied"
+    case errorServerMismatch = "error.serverMismatch"
+    case errorInsecureDowngrade = "error.insecureDowngrade"
 }
 
 extension L10nKey {
@@ -519,6 +576,70 @@ extension L10nKey {
     }
 }
 
+// Standalone pairing and self-hosted host management strings. Kept in an
+// extension so the generated key table above stays readable.
+extension L10n {
+    static let standalonePairingTitle = L10nKey.standalonePairingTitle
+    static let standalonePairingUseCloud = L10nKey.standalonePairingUseCloud
+    static let standalonePairingScanTitle = L10nKey.standalonePairingScanTitle
+    static let standalonePairingScanHint = L10nKey.standalonePairingScanHint
+    static let standalonePairingCameraDeniedTitle = L10nKey.standalonePairingCameraDeniedTitle
+    static let standalonePairingCameraDeniedBody = L10nKey.standalonePairingCameraDeniedBody
+    static let standalonePairingCameraUnavailable = L10nKey.standalonePairingCameraUnavailable
+    static let standalonePairingOpenSettings = L10nKey.standalonePairingOpenSettings
+    static let standalonePairingUsePaste = L10nKey.standalonePairingUsePaste
+    static let standalonePairingClipboardPill = L10nKey.standalonePairingClipboardPill
+    static let standalonePairingClipboardUse = L10nKey.standalonePairingClipboardUse
+    static let standalonePairingClipboardInvalid = L10nKey.standalonePairingClipboardInvalid
+    static let standalonePairingActionPaste = L10nKey.standalonePairingActionPaste
+    static let standalonePairingActionCA = L10nKey.standalonePairingActionCA
+    static let standalonePairingLinkDrawerTitle = L10nKey.standalonePairingLinkDrawerTitle
+    static let standalonePairingLinkDrawerField = L10nKey.standalonePairingLinkDrawerField
+    static let standalonePairingCollapse = L10nKey.standalonePairingCollapse
+    static let standalonePairingContinue = L10nKey.standalonePairingContinue
+    static let standalonePairingCADrawerTitle = L10nKey.standalonePairingCADrawerTitle
+    static let standalonePairingCAImportFile = L10nKey.standalonePairingCAImportFile
+    static let standalonePairingCAPaste = L10nKey.standalonePairingCAPaste
+    static let standalonePairingCARemove = L10nKey.standalonePairingCARemove
+    static let standalonePairingCANotConfigured = L10nKey.standalonePairingCANotConfigured
+    static let standalonePairingCAConfigured = L10nKey.standalonePairingCAConfigured
+    static let standalonePairingCANote = L10nKey.standalonePairingCANote
+    static let standalonePairingCAPlaceholder = L10nKey.standalonePairingCAPlaceholder
+    static let standalonePairingRetry = L10nKey.standalonePairingRetry
+    static let standalonePairingImportCA = L10nKey.standalonePairingImportCA
+    static let standalonePairingInsecureHttpTitle = L10nKey.standalonePairingInsecureHttpTitle
+    static let standalonePairingInsecureHttpBody = L10nKey.standalonePairingInsecureHttpBody
+    static let standalonePairingServerMismatchTitle = L10nKey.standalonePairingServerMismatchTitle
+    static let standalonePairingServerMismatchBody = L10nKey.standalonePairingServerMismatchBody
+    static let standalonePairingLocalNetworkTitle = L10nKey.standalonePairingLocalNetworkTitle
+    static let standalonePairingLocalNetworkHint = L10nKey.standalonePairingLocalNetworkHint
+    static let standalonePairingServerOriginLabel = L10nKey.standalonePairingServerOriginLabel
+    static let standalonePairingBack = L10nKey.standalonePairingBack
+    static let standalonePairingTlsUntrustedTitle = L10nKey.standalonePairingTlsUntrustedTitle
+
+    static let settingsStandaloneHostsTitle = L10nKey.settingsStandaloneHostsTitle
+    static let settingsStandaloneHostsDetailTitle = L10nKey.settingsStandaloneHostsDetailTitle
+    static let settingsStandaloneHostsEmpty = L10nKey.settingsStandaloneHostsEmpty
+    static let settingsStandaloneHostsName = L10nKey.settingsStandaloneHostsName
+    static let settingsStandaloneHostsFingerprint = L10nKey.settingsStandaloneHostsFingerprint
+    static let settingsStandaloneHostsAccessOrigin = L10nKey.settingsStandaloneHostsAccessOrigin
+    static let settingsStandaloneHostsRemove = L10nKey.settingsStandaloneHostsRemove
+    static let settingsStandaloneHostsRemoveConfirmTitle = L10nKey.settingsStandaloneHostsRemoveConfirmTitle
+    static let settingsStandaloneHostsRemoveConfirmMessage = L10nKey.settingsStandaloneHostsRemoveConfirmMessage
+    static let settingsStandaloneHostsRemoveNote = L10nKey.settingsStandaloneHostsRemoveNote
+    static let settingsStandaloneHostsNoPushNote = L10nKey.settingsStandaloneHostsNoPushNote
+    static let settingsStandaloneHostsCASection = L10nKey.settingsStandaloneHostsCASection
+    static let settingsStandaloneHostsCAImport = L10nKey.settingsStandaloneHostsCAImport
+    static let settingsStandaloneHostsCARemove = L10nKey.settingsStandaloneHostsCARemove
+    static let settingsStandaloneHostsCANote = L10nKey.settingsStandaloneHostsCANote
+    static let settingsStandaloneHostsWorking = L10nKey.settingsStandaloneHostsWorking
+
+    static let errorTlsUntrusted = L10nKey.errorTlsUntrusted
+    static let errorLocalNetworkDenied = L10nKey.errorLocalNetworkDenied
+    static let errorServerMismatch = L10nKey.errorServerMismatch
+    static let errorInsecureDowngrade = L10nKey.errorInsecureDowngrade
+}
+
 enum L10n {
     static let appName = L10nKey.appName
     static let commonCancel = L10nKey.commonCancel
@@ -529,12 +650,7 @@ enum L10n {
     static let commonLoading = L10nKey.commonLoading
     static let commonError = L10nKey.commonError
     static let commonUnknown = L10nKey.commonUnknown
-    static let invitationTitle = L10nKey.invitationTitle
-    static let invitationSubtitle = L10nKey.invitationSubtitle
-    static let invitationFieldPlaceholder = L10nKey.invitationFieldPlaceholder
     static let invitationPaste = L10nKey.invitationPaste
-    static let invitationContinue = L10nKey.invitationContinue
-    static let invitationHint = L10nKey.invitationHint
     static let invitationEmpty = L10nKey.invitationEmpty
     static let invitationMalformed = L10nKey.invitationMalformed
     static let invitationUnsupportedScheme = L10nKey.invitationUnsupportedScheme
@@ -542,7 +658,6 @@ enum L10n {
     static let invitationInvalidAccessURL = L10nKey.invitationInvalidAccessURL
     static let invitationExpired = L10nKey.invitationExpired
     static let invitationPastedNothing = L10nKey.invitationPastedNothing
-    static let invitationValidating = L10nKey.invitationValidating
     static let pairingTitle = L10nKey.pairingTitle
     static let pairingSubtitle = L10nKey.pairingSubtitle
     static let pairingHostLabel = L10nKey.pairingHostLabel

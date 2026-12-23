@@ -1,6 +1,4 @@
 <script lang="ts">
-  import darkMark from '../../../../../assets/brand/svg/whalerein-mark-dark.svg';
-  import lightMark from '../../../../../assets/brand/svg/whalerein-mark-light.svg';
   import { onMount, tick } from 'svelte';
   import { Button, Notice, toast } from '@whalerein/ui';
   import {
@@ -15,10 +13,12 @@
     type SignInView,
     type SourceControl
   } from '../lib/bridge';
-  import { mergeAgents, formatFingerprint, type Agent } from '../lib/format';
+  import { mergeAgents, type Agent } from '../lib/format';
+  import CloudAccountSection from '../components/CloudAccountSection.svelte';
   import OwnerConnections from '../components/OwnerConnections.svelte';
-  import PairingRequests from '../components/PairingRequests.svelte';
   import SourceRow from '../components/SourceRow.svelte';
+  import StandaloneEnrollModal from '../components/StandaloneEnrollModal.svelte';
+  import StandaloneServerSection from '../components/StandaloneServerSection.svelte';
   import StatusBar from '../components/StatusBar.svelte';
   import { copyText, liveDeviceImpact } from '../lib/desktop';
 
@@ -33,6 +33,7 @@
   let refreshing = $state(false);
   let pendingSourceId = $state<string | null>(null);
   let sourceErrors = $state<Record<string, string>>({});
+  let enrollOpen = $state(false);
   let codexSetup = $state<{
     id: string;
     plan: Extract<CodexConnection, { state: 'setup' }>;
@@ -51,23 +52,7 @@
   const sessionExpired = $derived(signIn?.state === 'expired');
   const waiting = $derived(signIn?.state === 'waiting');
   const email = $derived(settings?.accountEmail);
-  const relayConfigured = $derived(Boolean(settings?.standaloneRelay));
-  // Standalone always reports CloudState::Disabled; relay configuration and
-  // the runtime's service error are the available Standalone signals.
-  const standaloneReady = $derived(standalone && relayConfigured && !settings?.error);
   const sharingPaused = $derived(sessionExpired || (!standalone && !email));
-  const status = $derived.by(() => {
-    if (standalone) {
-      if (!relayConfigured) return 'Relay address unset';
-      if (settings?.error) return 'Relay offline';
-      return '';
-    }
-    if (connection === 'ready') return '';
-    if (connection === 'connecting') return 'Connecting…';
-    if (connection === 'degraded') return 'Reconnecting…';
-    if (email) return 'Relay offline';
-    return '';
-  });
 
   async function refresh() {
     const request = ++revision;
@@ -120,7 +105,7 @@
             void connectCodex(codexSetup.id);
         }
         // Surface an initial/background read failure without replacing the
-        // account and relay shell that loaded independently. A successful
+        // account and standalone shell that loaded independently. A successful
         // read clears the stale error; periodic refresh and Retry both retry.
         agentsLoadError = loadError;
       }
@@ -139,6 +124,10 @@
     } finally {
       accountBusy = false;
     }
+  }
+
+  function signInWithBrowser() {
+    return accountAction(() => bridge.beginCloudSignIn());
   }
 
   function cancelSignIn() {
@@ -161,19 +150,6 @@
     });
   }
 
-  function useCloud() {
-    return accountAction(async () => {
-      const { clients } = await bridge.ownerSnapshot();
-      if (
-        await bridge.confirmNative(
-          'Use WhaleRein Cloud?',
-          `This computer will stop using the Standalone relay.${liveDeviceImpact(clients.length)}`
-        )
-      )
-        await bridge.switchServiceMode('cloud', settings?.cloudEnvironment ?? 'production');
-    });
-  }
-
   function selectEnvironment(event: Event) {
     const select = event.currentTarget as HTMLSelectElement;
     const value = select.value as CloudEnvironment;
@@ -183,6 +159,21 @@
       // unapplied choice displayed.
       select.value = settings?.cloudEnvironment ?? 'production';
     });
+  }
+
+  function openPairing() {
+    return accountAction(() => bridge.openPairingWindow());
+  }
+
+  function openEnroll() {
+    enrollOpen = true;
+  }
+
+  async function enrolled(server: ServiceSettings) {
+    // Render the persisted profile immediately; the periodic refresh then
+    // reconciles it with the runtime's own projection.
+    settings = server;
+    await refresh();
   }
 
   async function refreshAgents() {
@@ -375,110 +366,35 @@
         </label>
       {/if}
       {#if standalone}
-        <section aria-labelledby="relay-heading">
-          <h2 id="relay-heading" class="group-heading">Standalone Relay</h2>
-          <div class="inset-group">
-            <div class="inset-row">
-              <div class="row-copy">
-                <strong>
-                  <span class="status-dot" data-ready={standaloneReady}></span>
-                  {standaloneReady ? 'Local relay configured' : status || 'Local relay'}
-                </strong>
-                {#if settings.fingerprint}<small>
-                    {formatFingerprint(settings.fingerprint)}
-                  </small>{/if}
-              </div>
-              <div class="row-actions">
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  disabled={!standaloneReady}
-                  onclick={() => accountAction(() => bridge.openPairingWindow())}
-                >
-                  Pair device
-                </Button>
-                <Button size="sm" variant="ghost" disabled={accountBusy} onclick={useCloud}>
-                  Use Cloud
-                </Button>
-              </div>
-            </div>
-          </div>
-        </section>
-        {#if owner}
-          <PairingRequests requests={owner.pairingRequests} onDecision={refresh} />
-        {/if}
-      {:else if waiting}
-        <section class="inset-group sign-in" aria-labelledby="sign-in-heading">
-          <p class="waiting-label" role="status">Waiting for browser…</p>
-          <h2 id="sign-in-heading">Continue in your browser</h2>
-          <p>Hub connects automatically when you finish signing in.</p>
-          {#if signIn?.error}<p class="sign-in-error" role="status">{signIn.error}</p>{/if}
-          <div class="row-actions">
-            {#if signIn?.url}
-              <Button
-                size="sm"
-                variant="secondary"
-                onclick={() => accountAction(() => bridge.openExternalUrl(signIn?.url ?? ''))}
-              >
-                Reopen browser
-              </Button>
-            {/if}
-            <Button size="sm" variant="ghost" disabled={accountBusy} onclick={cancelSignIn}>
-              Cancel
-            </Button>
-          </div>
-        </section>
-      {:else if sessionExpired || email}
-        <section aria-labelledby="account-heading">
-          <h2 id="account-heading" class="group-heading">Account</h2>
-          <div class="inset-group">
-            <div class="inset-row account-row">
-              {#if sessionExpired}
-                <div class="row-copy" role="status">
-                  <strong>
-                    <span class="status-dot status-dot--warning"></span> Session expired
-                  </strong>
-                  <small>Sign in again to resume remote access.</small>
-                </div>
-                <Button
-                  size="sm"
-                  disabled={accountBusy}
-                  onclick={() => accountAction(() => bridge.beginCloudSignIn())}
-                >
-                  Sign in
-                </Button>
-              {:else}
-                <div class="account-address">
-                  <span class="status-dot" data-ready={connection === 'ready'}></span>
-                  <strong title={email ?? undefined}>{email}</strong>
-                </div>
-                <Button size="sm" variant="secondary" disabled={accountBusy} onclick={signOut}>
-                  Sign out
-                </Button>
-              {/if}
-            </div>
-          </div>
-          {#if status && !sessionExpired}<p class="group-detail" role="status">{status}</p>{/if}
-        </section>
+        <StandaloneServerSection
+          {settings}
+          {owner}
+          busy={accountBusy}
+          onPair={openPairing}
+          onEnroll={openEnroll}
+          onOwnerChange={refresh}
+        />
       {:else}
-        <section class="inset-group sign-in" aria-labelledby="sign-in-heading">
-          <picture>
-            <source media="(prefers-color-scheme: dark)" srcset={lightMark} />
-            <img src={darkMark} class="sign-in-mark" alt="" width="26" height="26" />
-          </picture>
-          <h2 id="sign-in-heading">Sign in to WhaleRein</h2>
-          <p>Access local DSH and Codex sessions from your phone or CLI.</p>
-          {#if signIn?.error}<p class="sign-in-error" role="status">{signIn.error}</p>{/if}
-          <Button
-            disabled={accountBusy}
-            onclick={() => accountAction(() => bridge.beginCloudSignIn())}
-          >
-            Sign in with browser
+        <CloudAccountSection
+          {settings}
+          {signIn}
+          {connection}
+          busy={accountBusy}
+          onSignIn={signInWithBrowser}
+          onCancelSignIn={cancelSignIn}
+          onSignOut={signOut}
+          onReopenBrowser={() => accountAction(() => bridge.openExternalUrl(signIn?.url ?? ''))}
+        >
+          <div class="sign-in-divider" aria-hidden="true"></div>
+          <Button variant="secondary" disabled={accountBusy} onclick={openEnroll}>
+            Connect self-hosted server…
           </Button>
-        </section>
+          <p class="sign-in-hint">
+            Self-hosted server? Paste the enrollment code from your own WhaleRein Access server.
+          </p>
+        </CloudAccountSection>
+        {#if settings.error}<Notice tone="danger" live>{settings.error}</Notice>{/if}
       {/if}
-
-      {#if settings.error}<Notice tone="danger" live>{settings.error}</Notice>{/if}
 
       <section aria-labelledby="agents-heading">
         <h2 id="agents-heading" class="group-heading">Agents</h2>
@@ -576,8 +492,8 @@
           </ul>
         {/if}
       </section>
-      {#if owner && (email || standalone)}
-        <OwnerConnections {owner} allowRevoke={standalone} onChange={refresh} />
+      {#if owner && email}
+        <OwnerConnections {owner} allowRevoke={false} onChange={refresh} />
       {/if}
     {/if}
   </div>
@@ -600,3 +516,23 @@
     </Button>
   </StatusBar>
 </main>
+
+<StandaloneEnrollModal
+  bind:open={enrollOpen}
+  defaultDisplayName={settings?.hostName ?? 'WhaleRein Hub'}
+  onEnrolled={enrolled}
+/>
+
+<style>
+  .sign-in-divider {
+    width: 100%;
+    height: 1px;
+    background: var(--hub-hairline);
+  }
+  .sign-in-hint {
+    max-width: 42ch;
+    margin: 0;
+    color: var(--wr-text-muted);
+    font-size: 12px;
+  }
+</style>

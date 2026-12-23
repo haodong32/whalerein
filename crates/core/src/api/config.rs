@@ -6,9 +6,22 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use whalerein_endpoint::LoopbackHttp;
+use whalerein_endpoint::TransportSecurityPolicy;
 
 use super::{CoreError, CoreResult};
+
+/// The transport-security policy one instance service requires.
+///
+/// Cloud is always strict HTTPS; Standalone accepts plaintext on any host
+/// because a self-hosted Access node commonly runs on a LAN. The selected
+/// policy is a compile-time-ish fact of the instance authority, never derived
+/// from user input at the point of validation.
+pub(crate) fn transport_policy_for(service: super::ClientService) -> TransportSecurityPolicy {
+    match service {
+        super::ClientService::Standalone => TransportSecurityPolicy::StandaloneFlexible,
+        super::ClientService::WhaleReinCloud => TransportSecurityPolicy::StrictHttps,
+    }
+}
 
 const REGIONAL_SCHEMA: &str = "whalerein/v1/regional-state";
 #[cfg(test)]
@@ -61,19 +74,40 @@ pub struct PersistedConfig {
 /// only meaningful when an explicit WebSocket endpoint is also configured
 /// because the derived endpoint always uses `/v1/ws`.
 pub(crate) fn persisted_access_url(value: &str) -> CoreResult<url::Url> {
+    persisted_access_url_with_policy(value, TransportSecurityPolicy::StrictHttps)
+}
+
+/// Parse and validate one persisted Access URL under an explicit policy.
+///
+/// The Cloud policy keeps the HTTPS-or-loopback rule. A Standalone instance
+/// accepts plaintext anywhere because a self-hosted Access node commonly runs
+/// on a LAN; replacing a bound HTTPS origin with plaintext HTTP is refused
+/// separately at the commit sites that know the previous value.
+pub(crate) fn persisted_access_url_with_policy(
+    value: &str,
+    policy: TransportSecurityPolicy,
+) -> CoreResult<url::Url> {
     if value.is_empty() || value.len() > 2048 {
         return Err(CoreError::Config("invalid Access URL".into()));
     }
     let parsed = whalerein_endpoint::parse_raw(value)
         .map_err(|_| CoreError::Config("invalid Access URL".into()))?;
-    whalerein_endpoint::validate_origin_url(&parsed, LoopbackHttp::Aliases)
+    whalerein_endpoint::validate_origin_url_with_policy(&parsed, policy)
         .map_err(|_| CoreError::Config("invalid Access URL".into()))?;
     Ok(parsed)
 }
 
 /// Parse one Access origin used by Central route/pairing authority checks.
 pub(crate) fn access_origin(value: &str) -> CoreResult<url::Url> {
-    let parsed = persisted_access_url(value)?;
+    access_origin_with_policy(value, TransportSecurityPolicy::StrictHttps)
+}
+
+/// Parse one Access origin under an explicit transport policy.
+pub(crate) fn access_origin_with_policy(
+    value: &str,
+    policy: TransportSecurityPolicy,
+) -> CoreResult<url::Url> {
+    let parsed = persisted_access_url_with_policy(value, policy)?;
     whalerein_endpoint::require_root_path(&parsed)
         .map_err(|_| CoreError::Config("invalid Access URL".into()))?;
     Ok(whalerein_endpoint::canonical_origin(parsed))
@@ -90,7 +124,15 @@ pub(crate) fn same_access_origin(left: &str, right: &str) -> bool {
 
 /// Canonical WebSocket endpoint form persisted from a route or pairing.
 pub(crate) fn canonical_ws_url(value: &str) -> CoreResult<String> {
-    whalerein_endpoint::normalized_websocket_url(value)
+    canonical_ws_url_with_policy(value, TransportSecurityPolicy::StrictHttps)
+}
+
+/// Canonical WebSocket endpoint form under an explicit transport policy.
+pub(crate) fn canonical_ws_url_with_policy(
+    value: &str,
+    policy: TransportSecurityPolicy,
+) -> CoreResult<String> {
+    whalerein_endpoint::normalized_websocket_url_with_policy(value, policy)
         .map(|endpoint| endpoint.to_string())
         .map_err(|_| CoreError::Config("invalid WebSocket URL".into()))
 }
@@ -149,7 +191,21 @@ impl PersistedConfig {
         }
     }
 
+    /// Validate this profile under the Cloud transport policy.
+    ///
+    /// Retained as the strict default for callers that have no instance
+    /// authority at hand (and for the existing tests); every instance-scoped
+    /// path uses [`PersistedConfig::validate_with_policy`].
+    #[allow(dead_code)]
     pub fn validate(&self) -> CoreResult<()> {
+        self.validate_with_policy(TransportSecurityPolicy::StrictHttps)
+    }
+
+    /// Validate this profile under one explicit transport policy.
+    ///
+    /// The instance authority selects the policy once (Cloud is strict,
+    /// Standalone is flexible); validation itself never rewrites a scheme.
+    pub fn validate_with_policy(&self, policy: TransportSecurityPolicy) -> CoreResult<()> {
         let supported = self.schema == REGIONAL_SCHEMA;
         #[cfg(test)]
         let supported = supported || self.schema == CONFIG_SCHEMA;
@@ -191,12 +247,12 @@ impl PersistedConfig {
                 "invalid additional Host grant identity".into(),
             ));
         }
-        let access = persisted_access_url(&self.access_url)?;
+        let access = persisted_access_url_with_policy(&self.access_url, policy)?;
         if self.ws_url.is_none() && access.path() != "/" {
             return Err(CoreError::Config("invalid Access URL".into()));
         }
         if let Some(ws) = &self.ws_url {
-            let settings = crate::access::WsSettings::parse(ws)
+            let settings = crate::access::WsSettings::parse_with_policy(ws, policy)
                 .map_err(|_| CoreError::Config("invalid WebSocket URL".into()))?;
             // A persisted endpoint is a WebSocket endpoint, never an HTTP
             // URL; a local `ws` endpoint stays valid for development. URL
@@ -219,6 +275,10 @@ impl PersistedConfig {
 pub struct ConfigStore {
     path: PathBuf,
     schema: &'static str,
+    /// Transport policy of the instance that owns this profile. The store
+    /// validates with it because access URLs and WebSocket endpoints have
+    /// different accepted schemes for Cloud and Standalone.
+    policy: TransportSecurityPolicy,
 }
 
 impl ConfigStore {
@@ -227,13 +287,28 @@ impl ConfigStore {
         Self {
             path: data_dir.join(CONFIG_FILE),
             schema: CONFIG_SCHEMA,
+            policy: TransportSecurityPolicy::StrictHttps,
         }
     }
 
-    pub(crate) fn for_instance(data_dir: &Path) -> Self {
+    #[cfg(test)]
+    pub(crate) fn new_with_policy(data_dir: &Path, policy: TransportSecurityPolicy) -> Self {
+        Self {
+            path: data_dir.join(CONFIG_FILE),
+            schema: CONFIG_SCHEMA,
+            policy,
+        }
+    }
+
+    /// One instance-scoped profile store under an explicit transport policy.
+    pub(crate) fn for_instance_with_policy(
+        data_dir: &Path,
+        policy: TransportSecurityPolicy,
+    ) -> Self {
         Self {
             path: data_dir.join(REGIONAL_STATE_FILE),
             schema: REGIONAL_SCHEMA,
+            policy,
         }
     }
 
@@ -272,12 +347,13 @@ impl ConfigStore {
                 "unsupported regional state schema".into(),
             ));
         }
-        config.validate()?;
+        config.validate_with_policy(self.policy)?;
         Ok(Some(config))
     }
 
     pub fn save(&self, config: &PersistedConfig) -> CoreResult<()> {
-        config.validate()?;
+        self.reject_downgrade(config)?;
+        config.validate_with_policy(self.policy)?;
         let mut config = config.clone();
         config.schema = self.schema.into();
         let bytes = serde_json::to_vec_pretty(&config)
@@ -287,6 +363,62 @@ impl ConfigStore {
             return self.save_profile_fixture(&bytes);
         }
         crate::configuration::writer::write_atomically(&self.path, &bytes)?;
+        Ok(())
+    }
+
+    /// Refuse a same-authority `https` -> `http` replacement of a bound
+    /// Standalone Access origin.
+    ///
+    /// Validation is stateless, so the previous profile is read here rather
+    /// than trusting a caller to compare. The rule is Standalone-only: Cloud
+    /// cannot persist a non-loopback plaintext origin in the first place.
+    fn reject_downgrade(&self, next: &PersistedConfig) -> CoreResult<()> {
+        if self.policy != TransportSecurityPolicy::StandaloneFlexible {
+            return Ok(());
+        }
+        let Ok(bytes) = std::fs::read(&self.path) else {
+            return Ok(());
+        };
+        let Ok(previous) = serde_json::from_slice::<PersistedConfig>(&bytes) else {
+            return Ok(());
+        };
+        let Ok(bound) = persisted_access_url_with_policy(&previous.access_url, self.policy) else {
+            return Ok(());
+        };
+        let Ok(attempted) = persisted_access_url_with_policy(&next.access_url, self.policy) else {
+            return Ok(());
+        };
+        if whalerein_endpoint::downgrade_conflict(&attempted, &bound) {
+            return Err(CoreError::InsecureDowngrade);
+        }
+        let prev_ws_raw = previous.ws_url.clone().or_else(|| {
+            let mut derived = bound.clone();
+            let _ = derived.set_scheme(if bound.scheme() == "https" {
+                "wss"
+            } else {
+                "ws"
+            });
+            Some(derived.to_string())
+        });
+        let next_ws_raw = next.ws_url.clone().or_else(|| {
+            let mut derived = attempted.clone();
+            let _ = derived.set_scheme(if attempted.scheme() == "https" {
+                "wss"
+            } else {
+                "ws"
+            });
+            Some(derived.to_string())
+        });
+        if let (Some(prev_ws), Some(next_ws)) = (prev_ws_raw, next_ws_raw) {
+            if let (Ok(prev_parsed), Ok(next_parsed)) = (
+                whalerein_endpoint::parse_websocket_url_with_policy(&prev_ws, self.policy),
+                whalerein_endpoint::parse_websocket_url_with_policy(&next_ws, self.policy),
+            ) {
+                if whalerein_endpoint::downgrade_conflict(&next_parsed, &prev_parsed) {
+                    return Err(CoreError::InsecureDowngrade);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -305,7 +437,12 @@ impl ConfigStore {
         Ok(())
     }
 
-    #[cfg(test)]
+    /// Remove this profile document so the instance is unpaired but kept.
+    ///
+    /// Used when the last Standalone Host is removed. The instance manifest,
+    /// materialized TOML and CA bundle all survive; only the pairing profile
+    /// (access URL, pins, grants and device route) is deleted. A missing file
+    /// is success so an interrupted removal is idempotent.
     pub fn delete(&self) -> CoreResult<()> {
         match std::fs::remove_file(&self.path) {
             Ok(()) => Ok(()),
@@ -608,7 +745,8 @@ mod tests {
     #[test]
     fn a_pre_cutover_regional_state_with_mqtt_url_still_opens() {
         let dir = tempfile::tempdir().unwrap();
-        let store = ConfigStore::for_instance(dir.path());
+        let store =
+            ConfigStore::for_instance_with_policy(dir.path(), TransportSecurityPolicy::StrictHttps);
         let fixture = serde_json::json!({
             "schema": REGIONAL_SCHEMA,
             "access_url": "https://access.test/",
@@ -635,7 +773,8 @@ mod tests {
     #[test]
     fn a_pre_cutover_mqtt_url_that_is_already_a_websocket_override_is_kept() {
         let dir = tempfile::tempdir().unwrap();
-        let store = ConfigStore::for_instance(dir.path());
+        let store =
+            ConfigStore::for_instance_with_policy(dir.path(), TransportSecurityPolicy::StrictHttps);
         let fixture = serde_json::json!({
             "schema": REGIONAL_SCHEMA,
             "access_url": "https://access.test/",
@@ -760,5 +899,117 @@ mod tests {
         if let Some(previous) = previous {
             std::env::set_var("WHALEREIN_DATA_DIR", previous);
         }
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+    use crate::api::ClientService;
+
+    fn profile(access_url: &str, host: &str) -> PersistedConfig {
+        PersistedConfig::new(access_url.into(), None, host.into(), "device".into())
+    }
+
+    #[test]
+    fn instance_service_selects_the_transport_policy() {
+        assert_eq!(
+            transport_policy_for(ClientService::WhaleReinCloud),
+            TransportSecurityPolicy::StrictHttps
+        );
+        assert_eq!(
+            transport_policy_for(ClientService::Standalone),
+            TransportSecurityPolicy::StandaloneFlexible
+        );
+
+        // Cloud rejects a non-loopback plaintext origin even when it is valid
+        // under the Standalone policy.
+        let lan = profile("http://192.168.1.20:8080", "h-1");
+        assert!(matches!(lan.validate(), Err(CoreError::Config(_))));
+        lan.validate_with_policy(TransportSecurityPolicy::StandaloneFlexible)
+            .expect("standalone accepts a LAN plaintext origin");
+        // Loopback plaintext stays valid for both.
+        profile("http://127.0.0.1:8080", "h-1")
+            .validate()
+            .expect("Cloud loopback plaintext");
+    }
+
+    #[test]
+    fn standalone_policy_derives_a_plaintext_websocket_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::for_instance_with_policy(
+            dir.path(),
+            TransportSecurityPolicy::StandaloneFlexible,
+        );
+        let mut config = profile("http://192.168.1.20:8080/", "h-1");
+        config.ws_url = Some("ws://192.168.1.20:8080/v1/ws".into());
+        store.save(&config).unwrap();
+        assert_eq!(
+            store.load().unwrap().unwrap().ws_url.as_deref(),
+            Some("ws://192.168.1.20:8080/v1/ws")
+        );
+        // The Cloud policy refuses the same profile.
+        let strict =
+            ConfigStore::for_instance_with_policy(dir.path(), TransportSecurityPolicy::StrictHttps);
+        assert!(matches!(strict.load(), Err(CoreError::Config(_))));
+        assert_eq!(
+            canonical_ws_url_with_policy(
+                "http://192.168.1.20:8080",
+                TransportSecurityPolicy::StandaloneFlexible
+            )
+            .unwrap(),
+            "ws://192.168.1.20:8080/v1/ws"
+        );
+        assert!(canonical_ws_url("http://192.168.1.20:8080").is_err());
+    }
+
+    #[test]
+    fn saving_a_profile_refuses_a_same_authority_https_downgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::for_instance_with_policy(
+            dir.path(),
+            TransportSecurityPolicy::StandaloneFlexible,
+        );
+        store
+            .save(&profile("https://access.test:8443/", "h-1"))
+            .unwrap();
+        assert!(matches!(
+            store.save(&profile("http://access.test:8443/", "h-1")),
+            Err(CoreError::InsecureDowngrade)
+        ));
+        // The refused value was never installed.
+        assert_eq!(
+            store.load().unwrap().unwrap().access_url,
+            "https://access.test:8443/"
+        );
+        // A different host is a different server rather than a downgrade and is
+        // accepted by the store (the pairing path reports the mismatch).
+        store
+            .save(&profile("http://other.test:8443/", "h-1"))
+            .unwrap();
+        // The Cloud policy is not subject to the downgrade rewrite rule: a
+        // non-loopback plaintext origin cannot be stored at all.
+        let strict =
+            ConfigStore::for_instance_with_policy(dir.path(), TransportSecurityPolicy::StrictHttps);
+        assert!(strict
+            .save(&profile("http://other.test:8443/", "h-1"))
+            .is_err());
+    }
+
+    #[test]
+    fn deleting_the_profile_unpairs_without_touching_the_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::for_instance_with_policy(
+            dir.path(),
+            TransportSecurityPolicy::StandaloneFlexible,
+        );
+        store.save(&profile("https://access.test/", "h-1")).unwrap();
+        assert!(store.load().unwrap().is_some());
+        store.delete().unwrap();
+        assert!(store.load().unwrap().is_none());
+        // Idempotent: an interrupted unpair can repeat the delete.
+        store.delete().unwrap();
+        // The instance directory itself is not part of the profile.
+        assert!(dir.path().is_dir());
     }
 }

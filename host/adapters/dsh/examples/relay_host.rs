@@ -11,9 +11,7 @@
 //! WHALEREIN_HUB_STATE_DIR=/tmp/wr-host \
 //! WHALEREIN_HUB_HOST_ID=hub-local \
 //! WHALEREIN_HUB_HOST_KEY_HEX="$(cat host-key.hex)" \
-//! WHALEREIN_HUB_WS_URL=ws://127.0.0.1:8080/v1/ws \
-//! WHALEREIN_HUB_WS_PASSWORD="$(cat host-relay-token)" \
-//! WHALEREIN_HUB_ACCESS=http://127.0.0.1:8080 \
+//! WHALEREIN_HUB_ENROLL_URI="$(whalerein-access enroll-host)" \
 //! WHALEREIN_HUB_INVITATION_DIR=/tmp/wr-invitations \
 //! WHALEREIN_DSH_HOME=/tmp/wr-dsh-home \
 //! WHALEREIN_DSH_BUNDLE=/path/to/repo/host/plugins/dsh-app-server \
@@ -26,19 +24,36 @@
 //! | --- | --- |
 //! | `WHALEREIN_HUB_STATE_DIR` | Durable Hub state root (created if absent). |
 //! | `WHALEREIN_HUB_HOST_ID` | Host identity used by transport channels and pairing. |
-//! | `WHALEREIN_HUB_WS_URL` | WebSocket endpoint, e.g. `ws://127.0.0.1:8080/v1/ws`. |
-//! | `WHALEREIN_HUB_WS_CA` | PEM bundle for a TLS transport fixture. Optional. |
-//! | `WHALEREIN_HUB_WS_PASSWORD` | Transport credential; empty is allowed by a loopback fixture. |
 //! | `WHALEREIN_DSH_HOME` | Isolated DSH home containing the installed App Server package. |
 //! | `WHALEREIN_DSH_BUNDLE` | Path to `host/plugins/dsh-app-server`. |
-//! | `WHALEREIN_HUB_ACCESS` | Access public base URL, for example `http://127.0.0.1:8080`. |
 //! | `WHALEREIN_HUB_INVITATION_DIR` | Existing private output directory for one-time invitation files. |
+//! | `WHALEREIN_HUB_ENROLL_URI` | One-time `whalerein://enroll?v=1&access=...&token=...` code minted by `whalerein-access enroll-host`. |
+//!
+//! Standalone self-enrollment replaces the shared provisioning token. When
+//! `WHALEREIN_HUB_ENROLL_URI` is set the example signs the documented
+//! `standalone-host-enroll-v1` transcript with its Host identity, redeems the
+//! code at `POST {access_origin}/v1/standalone/hosts/enroll`, and then presents
+//! the returned `host:<hostId>` plus `relayCredential` to `/v1/ws`. The raw
+//! token and the relay credential are never printed or persisted.
+//!
+//! | Variable | Meaning |
+//! | --- | --- |
+//! | `WHALEREIN_HUB_WS_URL` | Explicit WebSocket endpoint override; defaults to the enrolled `wsUrl`. |
+//! | `WHALEREIN_HUB_WS_CA` | PEM bundle trusted for the enrollment request and a TLS transport fixture. Optional. |
+//! | `WHALEREIN_HUB_ACCESS` | Access public base URL for invitations; defaults to the enrolled `accessOrigin`. |
+//! | `WHALEREIN_HUB_DISPLAY_NAME` | Display name submitted at enrollment. Optional. |
+//! | `WHALEREIN_HUB_OS` | OS family submitted at enrollment. Optional; defaults to this platform. |
 //!
 //! Optional environment:
 //!
 //! | Variable | Meaning |
 //! | --- | --- |
 //! | `WHALEREIN_HUB_HOST_KEY_HEX` | 32-byte Host private key as hex; generated when absent. |
+//!
+//! Legacy environment, only used when no enrollment URI is supplied: the Host
+//! presents `WHALEREIN_HUB_WS_URL` and `WHALEREIN_HUB_WS_PASSWORD` directly. A
+//! shared `host_provisioning_token` no longer authenticates a Standalone Host;
+//! Access requires a per-Host credential issued by enrollment.
 //!
 //! Output is deliberately line-oriented for scripts:
 //!
@@ -49,6 +64,8 @@
 //! EXPIRES_AT_0=<unix ms>
 //! RELAY_READY=1
 //! ```
+//! A successful enrollment adds one `ENROLLED=1` line; it never carries the
+//! enrollment token or the relay credential.
 //!
 //! The process runs until SIGINT/SIGTERM. Delete the private invitation
 //! files with the rest of the test stack.
@@ -58,10 +75,15 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use whalerein_hub::observe::metrics::HubMetrics;
 use whalerein_hub::transport::access::AccessClient;
 use whalerein_hub::transport::crypto::HostIdentity;
 use whalerein_hub::transport::router::HostRouter;
+use whalerein_hub::transport::standalone::{
+    StandaloneClient, StandaloneEnrollOutcome, StandaloneEnrollRequest,
+};
 use whalerein_hub::transport::ws::{self, WsConfig};
 use whalerein_hub::{AgentAdapter, AuthorityId, Hub, HubConfig, ServiceMode};
 use whalerein_hub_codex::{CodexAdapter, CodexAdapterConfig, ExternalEndpoint};
@@ -114,6 +136,120 @@ fn host_identity() -> Result<HostIdentity, Box<dyn std::error::Error>> {
             Ok(HostIdentity::from_private(key)?)
         }
     }
+}
+
+/// Decode the percent escapes `whalerein-access enroll-host` applies to the
+/// origin. The token alphabet is unchanged by the encoding, so only `access`
+/// needs it.
+fn percent_decode(value: &str) -> Result<String, Box<dyn std::error::Error>> {
+    fn nibble(byte: u8) -> Result<u8, Box<dyn std::error::Error>> {
+        match byte {
+            b'0'..=b'9' => Ok(byte - b'0'),
+            b'a'..=b'f' => Ok(byte - b'a' + 10),
+            b'A'..=b'F' => Ok(byte - b'A' + 10),
+            _ => Err("WHALEREIN_HUB_ENROLL_URI has an invalid percent escape".into()),
+        }
+    }
+    let mut bytes = Vec::with_capacity(value.len());
+    let mut encoded = value.bytes();
+    while let Some(byte) = encoded.next() {
+        match byte {
+            b'%' => {
+                let high = encoded
+                    .next()
+                    .ok_or("WHALEREIN_HUB_ENROLL_URI has a truncated percent escape")?;
+                let low = encoded
+                    .next()
+                    .ok_or("WHALEREIN_HUB_ENROLL_URI has a truncated percent escape")?;
+                bytes.push((nibble(high)? << 4) | nibble(low)?);
+            }
+            b'+' => bytes.push(b' '),
+            other => bytes.push(other),
+        }
+    }
+    Ok(String::from_utf8(bytes)?)
+}
+
+/// Parse the exact enrollment URI grammar:
+/// `whalerein://enroll?v=1&access=<absolute origin>&token=<base64url 32 bytes>`.
+///
+/// The parser never normalizes a version it does not know and never accepts a
+/// non-`http(s)` origin or a token that is not 32 bytes.
+fn parse_enroll_uri(raw: &str) -> Result<(String, String), Box<dyn std::error::Error>> {
+    let query = raw
+        .trim()
+        .strip_prefix("whalerein://enroll?")
+        .ok_or("WHALEREIN_HUB_ENROLL_URI is not a whalerein://enroll URI")?;
+    let mut version = None;
+    let mut access = None;
+    let mut token = None;
+    for pair in query.split('&') {
+        let (key, value) = pair
+            .split_once('=')
+            .ok_or("WHALEREIN_HUB_ENROLL_URI has a malformed query parameter")?;
+        match key {
+            "v" => version = Some(value.to_string()),
+            "access" => access = Some(percent_decode(value)?),
+            "token" => token = Some(value.to_string()),
+            _ => {}
+        }
+    }
+    if version.as_deref() != Some("1") {
+        return Err("WHALEREIN_HUB_ENROLL_URI version is not supported".into());
+    }
+    let access_origin = access.ok_or("WHALEREIN_HUB_ENROLL_URI has no access origin")?;
+    let rest = access_origin
+        .strip_prefix("http://")
+        .or_else(|| access_origin.strip_prefix("https://"));
+    match rest {
+        Some(host) if !host.is_empty() && !host.contains('/') && !host.contains('?') => {}
+        _ => {
+            return Err("WHALEREIN_HUB_ENROLL_URI access must be an absolute http(s) origin".into())
+        }
+    }
+    let token = token.ok_or("WHALEREIN_HUB_ENROLL_URI has no token")?;
+    let raw_token = URL_SAFE_NO_PAD
+        .decode(token.as_bytes())
+        .map_err(|_| "WHALEREIN_HUB_ENROLL_URI token is not valid")?;
+    if raw_token.len() != 32 {
+        return Err("WHALEREIN_HUB_ENROLL_URI token is not valid".into());
+    }
+    Ok((access_origin, token))
+}
+
+/// Redeem `WHALEREIN_HUB_ENROLL_URI` for this Host.
+///
+/// The proof is the documented `standalone-host-enroll-v1` transcript signed
+/// with the durable Host identity, and the request reuses the Hub's own
+/// CA-aware Standalone client. Nothing here logs the enrollment token, the
+/// response credential, the key bytes or the signature: failures only surface
+/// the typed, display-safe error text.
+async fn enroll_host(
+    raw_uri: &str,
+    host_id: &str,
+    identity: &HostIdentity,
+) -> Result<StandaloneEnrollOutcome, Box<dyn std::error::Error>> {
+    let (access_origin, token) = parse_enroll_uri(raw_uri)?;
+    let ca_pem = optional("WHALEREIN_HUB_WS_CA")
+        .map(std::fs::read)
+        .transpose()?;
+    let client = StandaloneClient::new(access_origin, ca_pem)?;
+    let request = StandaloneEnrollRequest {
+        token,
+        host_id: host_id.to_string(),
+        display_name: optional("WHALEREIN_HUB_DISPLAY_NAME")
+            .unwrap_or_else(|| format!("WhaleRein Host {host_id}")),
+        os_family: optional("WHALEREIN_HUB_OS").unwrap_or_else(|| std::env::consts::OS.to_string()),
+    };
+    let outcome = client.enroll(&request, identity).await?;
+    if outcome.host_id != host_id {
+        return Err(format!(
+            "enrollment registered Host {} instead of {host_id}",
+            outcome.host_id
+        )
+        .into());
+    }
+    Ok(outcome)
 }
 
 /// Parse the transport endpoint. Only `ws` and `wss` are accepted; the path is
@@ -415,10 +551,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = std::env::var("WHALEREIN_HUB_STATE_DIR")
         .unwrap_or_else(|_| "/tmp/whalerein-relay-host".into());
     let host_id = required("WHALEREIN_HUB_HOST_ID")?;
-    let (ws_host, ws_port) = ws_endpoint(&required("WHALEREIN_HUB_WS_URL")?)?;
     let dsh_home = required("WHALEREIN_DSH_HOME")?;
     let bundle = required("WHALEREIN_DSH_BUNDLE")?;
-    let access_url = required("WHALEREIN_HUB_ACCESS")?;
     let invitation_dir = required("WHALEREIN_HUB_INVITATION_DIR")?;
 
     // One Hub owns one authority. A disposable stack is Standalone.
@@ -504,6 +638,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let identity = host_identity()?;
+    // Standalone self-enrollment is optional: a fixture with a real Access
+    // admin plane supplies a one-time code, while a caller that already holds a
+    // Host credential keeps the legacy direct-endpoint path. Enrollment happens
+    // before the relay starts and before the first invitation, because Access
+    // only authorizes a Host that its Host whitelist already knows.
+    let enrollment = match optional("WHALEREIN_HUB_ENROLL_URI") {
+        Some(uri) => Some(enroll_host(&uri, &host_id, &identity).await?),
+        None => None,
+    };
+    let access_url = optional("WHALEREIN_HUB_ACCESS")
+        .or_else(|| {
+            enrollment
+                .as_ref()
+                .map(|outcome| outcome.access_origin.clone())
+        })
+        .ok_or("WHALEREIN_HUB_ACCESS is required when WHALEREIN_HUB_ENROLL_URI is unset")?;
+    let ws_url = optional("WHALEREIN_HUB_WS_URL")
+        .or_else(|| enrollment.as_ref().map(|outcome| outcome.ws_url.clone()))
+        .ok_or("WHALEREIN_HUB_WS_URL is required when WHALEREIN_HUB_ENROLL_URI is unset")?;
+    let (ws_host, ws_port) = ws_endpoint(&ws_url)?;
     let router = Arc::new(HostRouter::new(
         Arc::clone(&hub),
         &host_id,
@@ -527,13 +681,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("HOST_ID={host_id}");
     println!("FINGERPRINT={}", identity.fingerprint());
     println!("ATTACHED_INSTANCE={}", instance.public_id);
+    // One redacted success line: neither the enrollment token nor the relay
+    // credential is printable, but scripts can still wait for enrollment.
+    if enrollment.is_some() {
+        println!("ENROLLED=1");
+    }
 
     let config = WsConfig {
         host: ws_host,
         port: ws_port,
         path: String::new(),
         username: format!("host:{host_id}"),
-        password: std::env::var("WHALEREIN_HUB_WS_PASSWORD").unwrap_or_default(),
+        password: match &enrollment {
+            Some(outcome) => outcome.relay_credential.clone(),
+            None => std::env::var("WHALEREIN_HUB_WS_PASSWORD").unwrap_or_default(),
+        },
         tls: optional("WHALEREIN_HUB_WS_CA")
             .map(std::fs::read)
             .transpose()?

@@ -88,6 +88,15 @@ enum AppErrorCode: String, CaseIterable, Codable, Sendable {
     case invalidInput
     /// No conversation is open for the requested action.
     case notOpen
+    /// The self-hosted server certificate could not be verified. The shell
+    /// offers the self-signed CA drawer and a retry.
+    case tlsUntrusted
+    /// iOS local-network permission (or reachability) refused a LAN server.
+    case localNetworkDenied
+    /// The invitation names a different self-hosted server than the bound one.
+    case serverMismatch
+    /// A bound HTTPS server was re-submitted as plaintext HTTP.
+    case insecureDowngrade
 }
 
 struct SessionServiceError: Error, Equatable, LocalizedError, Sendable {

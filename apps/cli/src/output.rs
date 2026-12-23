@@ -951,7 +951,11 @@ impl CliOutcome {
 /// Wire names use Core's shared `error_code_action`; the local codes that have
 /// no wire code are classified here. `device_quota_exceeded` is a Cloud-only
 /// Core code, so it keeps `CoreError::action()`'s `manage_devices` action
-/// instead of falling through to the generic `retry` default.
+/// instead of falling through to the generic `retry` default. The Standalone
+/// failure codes mirror their wire counterparts: expired invitations retry,
+/// invalid invitations and insecure downgrades fix the input, a server mismatch
+/// re-authenticates, an untrusted certificate fixes the configured trust, and a
+/// denied local-network permission retries after the operator grants it.
 pub fn error_action(code: &str) -> &'static str {
     match code {
         "invalid_configuration" => "fix_input",
@@ -963,6 +967,9 @@ pub fn error_action(code: &str) -> &'static str {
         | "security_error" | "internal" | "operation_failed" => "retry",
         "unknown" | "rejected" => "refresh",
         "revoked" | "not_paired" => "reauth",
+        "tls_untrusted" | "invitation_invalid" | "insecure_downgrade" => "fix_input",
+        "server_mismatch" => "reauth",
+        "local_network_denied" | "invitation_expired" => "retry",
         _ => whalerein_core::api::classify_error_code(code).map_or("retry", |error| error.action),
     }
 }

@@ -13,7 +13,9 @@ use whalerein_hub::{AuthorityId, Hub, HubConfig, ServiceMode};
 
 use crate::auth::{self, Account, AccountClient, SignInState, SignInView};
 use crate::runtime::Runtime;
-use crate::service::{self, CloudEnvironment, Mode, ServiceConfig, ServiceRuntime};
+use crate::service::{
+    self, CloudEnvironment, Mode, ServiceConfig, ServiceRuntime, StandaloneServerConfig,
+};
 
 /// One source the tray has discovered, cached so the UI can attach it later.
 pub struct Discovered {
@@ -61,7 +63,29 @@ pub(crate) struct PendingPairing {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PairingSelection {
     mode: Mode,
-    relay: Option<String>,
+    server: Option<StandaloneServerKey>,
+}
+
+/// The identity-relevant part of one Standalone profile.
+///
+/// The relay credential is deliberately excluded: two selections differ when the
+/// server, endpoint or Host id changes, and a comparison must never copy a bearer
+/// secret around.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StandaloneServerKey {
+    access_origin: String,
+    ws_url: String,
+    host_id: String,
+}
+
+impl StandaloneServerKey {
+    fn of(server: &StandaloneServerConfig) -> Self {
+        Self {
+            access_origin: server.access_origin.clone(),
+            ws_url: server.ws_url.clone(),
+            host_id: server.host_id.clone(),
+        }
+    }
 }
 
 /// Shared tray state. The Hub is absent only when startup failed; the error is
@@ -209,6 +233,31 @@ impl AppState {
         self.service().settings()
     }
 
+    /// The Access origin of the persisted self-hosted binding, regardless of the
+    /// selected mode: a dormant enrollment still guards against a silent
+    /// `https` -> `http` downgrade on the next enrollment.
+    pub(crate) fn bound_standalone_origin(&self) -> Option<String> {
+        self.service()
+            .configured
+            .standalone()
+            .map(|server| server.access_origin.clone())
+    }
+
+    /// The deployment CA bundle of the connected self-hosted server, if any.
+    ///
+    /// Only the Standalone journey and its pairing-invitation client consume it;
+    /// the Cloud path never sees a self-hosted trust anchor.
+    pub(crate) fn standalone_ca(&self) -> Result<Option<Vec<u8>>, String> {
+        let service = self.service();
+        if service.configured.mode != Mode::Standalone {
+            return Ok(None);
+        }
+        match service.configured.standalone() {
+            Some(server) => service::read_standalone_ca(server),
+            None => Ok(None),
+        }
+    }
+
     /// Serialize an owner sharing mutation with mode switches, sign-out,
     /// Cloud credential changes and relay reconfiguration.
     ///
@@ -293,7 +342,7 @@ impl AppState {
             let service = self.service();
             PairingSelection {
                 mode: service.configured.mode,
-                relay: service.configured.relay(),
+                server: service.configured.standalone().map(StandaloneServerKey::of),
             }
         };
         if selection.mode != Mode::Standalone {
@@ -493,11 +542,16 @@ impl AppState {
         } else {
             (None, SignInView::default())
         };
-        let relay = (mode == Mode::Standalone)
-            .then(|| selection.config.relay())
-            .flatten();
+        // Switching to Cloud keeps a Standalone enrollment dormant instead of
+        // deleting a one-time server-issued secret; switching back reuses it.
+        let standalone = match selection.config.profile() {
+            Some(service::ServiceProfile::Standalone(server)) if mode == Mode::Standalone => {
+                Some(server)
+            }
+            _ => None,
+        };
         let result = runtime
-            .reconfigure(&selection.installation_id, None, relay.as_deref())
+            .reconfigure(&selection.installation_id, None, standalone.as_ref())
             .await;
         self.sign_in().view = view;
         {
@@ -513,49 +567,134 @@ impl AppState {
         Ok(self.service_settings())
     }
 
-    pub async fn set_standalone_relay<R: tauri::Runtime>(
+    /// Persist a freshly enrolled self-hosted server and start its journey.
+    ///
+    /// The caller already proved the reachability, redeemed the enrollment token
+    /// and completed the WebSocket handshake; this method only commits the
+    /// profile, switches the Hub authority to Standalone and installs the
+    /// profile-driven transport. A failure to compose the transport keeps the new
+    /// configuration (the enrollment is not repeatable) and reports the error so
+    /// the owner can fix the CA or server name.
+    pub(crate) async fn connect_standalone_server<R: tauri::Runtime>(
         &self,
         app: AppHandle<R>,
-        address: &str,
+        mut server: StandaloneServerConfig,
+        ca_pem: Option<&str>,
     ) -> Result<(), String> {
-        let address = address.trim();
-        if !address.is_empty() {
-            crate::runtime::validate_relay(address)?;
+        let _guard = self.service_ops.lock().await;
+        let mut selection = self.selection()?;
+        let runtime = self.runtime()?;
+        // A rebind invalidates every invitation minted against the previous
+        // server before the new transport can become observable.
+        self.clear_pending_pairing();
+        self.cancel_cloud_sign_in();
+        let previous_ca = selection
+            .config
+            .standalone
+            .as_ref()
+            .and_then(|existing| existing.ca_pem_path.clone());
+        if let Some(ca_pem) = ca_pem {
+            server.ca_pem_path = Some(service::save_standalone_ca(&selection.data_dir, ca_pem)?);
+        } else {
+            server.ca_pem_path = None;
+            if let Some(path) = previous_ca.filter(|path| path.starts_with(&selection.data_dir)) {
+                service::remove_standalone_ca(&path);
+            }
         }
+        selection.config.mode = Mode::Standalone;
+        selection.config.standalone = Some(server.clone());
+        selection.config.legacy_standalone_relay = None;
+        service::save_config(&selection.data_dir, &selection.config)?;
+        let result =
+            crate::runtime::standalone_journey::bind(&runtime, &selection.installation_id, &server)
+                .await;
+        {
+            let mut service = self.service();
+            service.configured = selection.config;
+            service.account = None;
+            service.enrolled = false;
+            service.host_name = Some(server.display_name.clone());
+            service.error = result.as_ref().err().cloned();
+        }
+        self.sign_in().view = SignInView::default();
+        self.cloud_wake.notify_one();
+        changed(&app);
+        result
+    }
+
+    /// Clear the self-hosted binding and stop its WebSocket task.
+    ///
+    /// Standalone stays the selected mode: the Hub is left connected to no server
+    /// and does not silently switch to Cloud. The deployment CA bundle is removed
+    /// because the next enrollment may trust a different one.
+    pub(crate) async fn disconnect_standalone_server<R: tauri::Runtime>(
+        &self,
+        app: AppHandle<R>,
+    ) -> Result<(), String> {
         let _guard = self.service_ops.lock().await;
         let mut selection = self.selection()?;
         if selection.config.mode != Mode::Standalone {
-            return Err("Switch to Standalone before changing the relay.".to_string());
+            return Err(
+                "Switch to Standalone before disconnecting a self-hosted server.".to_string(),
+            );
         }
         let runtime = self.runtime()?;
-        let previous_relay = selection.config.relay();
-        selection.config.standalone_relay = (!address.is_empty()).then(|| address.to_string());
+        self.clear_pending_pairing();
+        let removed_ca = selection
+            .config
+            .standalone
+            .as_ref()
+            .and_then(|server| server.ca_pem_path.clone());
+        selection.config.standalone = None;
+        selection.config.legacy_standalone_relay = None;
         service::save_config(&selection.data_dir, &selection.config)?;
-        let relay = selection.config.relay();
-        // A Standalone invitation is only redeemable while this Hub keeps the
-        // relay it was minted against. Drop the existing attempt and advance
-        // the epoch so an in-flight mint cannot install an invitation for the
-        // previous relay.
-        let relay_changed = relay != previous_relay;
-        if relay_changed {
-            self.clear_pending_pairing();
-        }
-        let result = runtime
-            .reconfigure(&selection.installation_id, None, relay.as_deref())
-            .await;
-        if result.is_err() && !relay_changed {
-            // Reconfiguring the same relay still fences the previous
-            // transport; if no replacement can start, the old invitation is no
-            // longer servable either.
-            self.clear_pending_pairing();
+        let result = crate::runtime::standalone_journey::disconnect(&runtime).await;
+        // Only ever remove a CA file this Hub wrote inside its own private state
+        // directory: a hand-edited `service.json` must not turn a disconnect into
+        // an arbitrary file deletion.
+        if let Some(path) = removed_ca.filter(|path| path.starts_with(&selection.data_dir)) {
+            service::remove_standalone_ca(&path);
         }
         {
             let mut service = self.service();
             service.configured = selection.config;
+            service.enrolled = false;
             service.error = result.as_ref().err().cloned();
         }
         changed(&app);
         result
+    }
+
+    /// Update the owner-visible name of the connected self-hosted server and
+    /// propagate it to Access via the next `HostReady` summary.
+    pub(crate) async fn update_standalone_display_name<R: tauri::Runtime>(
+        &self,
+        app: AppHandle<R>,
+        name: &str,
+    ) -> Result<(), String> {
+        let name = service::normalize_display_name(name)?;
+        let _guard = self.service_ops.lock().await;
+        let mut selection = self.selection()?;
+        if selection.config.mode != Mode::Standalone {
+            return Err("Switch to Standalone before renaming a self-hosted server.".to_string());
+        }
+        let Some(server) = selection.config.standalone.as_mut() else {
+            return Err("No self-hosted server is connected to this Hub.".to_string());
+        };
+        server.display_name = name.clone();
+        service::save_config(&selection.data_dir, &selection.config)?;
+        // Access records the Host directory from `HostReady`; update the live
+        // router so the next summary carries the new name.
+        if let Ok(runtime) = self.runtime() {
+            runtime.set_host_directory(&name, service::os_family());
+        }
+        {
+            let mut service = self.service();
+            service.configured = selection.config;
+            service.host_name = Some(name);
+        }
+        changed(&app);
+        Ok(())
     }
 
     pub async fn retry_cloud<R: tauri::Runtime>(&self, app: AppHandle<R>) -> Result<(), String> {
@@ -926,30 +1065,41 @@ pub fn initialize<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<(), Box<dyn s
         // authority so a later startup keeps the same mode.
         service::save_config(&selected.data_dir, &selected.config)?;
     }
+    let standalone = match selected.config.profile() {
+        Some(service::ServiceProfile::Standalone(server)) => Some(server),
+        _ => None,
+    };
+    let standalone_authority_key = standalone
+        .as_ref()
+        .map(|server| server.authority_id.as_str())
+        .filter(|id| !id.trim().is_empty())
+        .unwrap_or(&selected.installation_id);
     hub.set_authority(
-        AuthorityId::standalone(&selected.installation_id)?,
+        AuthorityId::standalone(standalone_authority_key)?,
         ServiceMode::Standalone,
     )?;
     let identity = Arc::new(load_host_identity(&selected.data_dir)?);
     state
         .products()
         .set_dsh(register_builtin_adapters(&hub, app));
-    let relay = (selected.config.mode == Mode::Standalone)
-        .then(|| selected.config.relay())
-        .flatten();
     let fingerprint = identity.fingerprint();
     let runtime = Runtime::start(
         hub,
         identity,
         None,
         &selected.installation_id,
-        relay.as_deref(),
+        standalone.as_ref(),
     );
     let runtime_error = runtime.startup_error();
     *state.service() = ServiceRuntime {
         data_dir: selected.data_dir,
         installation_id: selected.installation_id,
-        host_name: Some(service::host_name()),
+        host_name: Some(
+            standalone
+                .as_ref()
+                .map(|server| server.display_name.clone())
+                .unwrap_or_else(service::host_name),
+        ),
         fingerprint: Some(fingerprint),
         configured: selected.config,
         account,
@@ -1734,7 +1884,7 @@ mod harness_tests {
             &dir,
             &ServiceConfig {
                 mode: Mode::Standalone,
-                standalone_relay: Some("relay.example:8443".to_string()),
+                legacy_standalone_relay: Some("relay.example:8443".to_string()),
                 ..ServiceConfig::default()
             },
         )
@@ -1750,6 +1900,8 @@ mod harness_tests {
             settings.standalone_relay.as_deref(),
             Some("relay.example:8443")
         );
+        assert!(settings.legacy_standalone_relay);
+        assert_eq!(settings.standalone, None);
         tauri::async_runtime::block_on(state.shutdown_gracefully());
     }
 
@@ -2079,52 +2231,143 @@ mod harness_tests {
     }
 
     #[tokio::test]
-    async fn relay_updates_require_standalone_mode() {
+    async fn the_deprecated_relay_command_is_refused_with_re_enrollment_guidance() {
+        let error =
+            crate::commands::set_standalone_relay("relay.example:8443".to_string()).unwrap_err();
+        assert_eq!(error.code, "unsupported");
+        assert!(error.message.contains("Re-enroll this Hub"));
+        assert!(!error.message.contains("WHALEREIN_HUB_ACCESS"));
+    }
+
+    #[tokio::test]
+    async fn standalone_management_commands_require_a_standalone_selection() {
         let app = MockApp::new();
         app.configure(Mode::Cloud, None);
         let _runtime = crate::test_support::start_runtime(&app).await;
         let state = app.state();
         assert_eq!(
             state
-                .set_standalone_relay(app.handle(), "not-an-address")
+                .update_standalone_display_name(app.handle(), "Lab Mac")
                 .await
                 .unwrap_err(),
-            "Enter a relay address as hostname:port."
+            "Switch to Standalone before renaming a self-hosted server."
         );
         assert_eq!(
             state
-                .set_standalone_relay(app.handle(), "relay.example:8443")
+                .disconnect_standalone_server(app.handle())
                 .await
                 .unwrap_err(),
-            "Switch to Standalone before changing the relay."
+            "Switch to Standalone before disconnecting a self-hosted server."
         );
-
         let (app, _runtime) = standalone_app().await;
         let state = app.state();
-        state
-            .set_standalone_relay(app.handle(), " relay.example:8443 ")
+        assert!(state
+            .update_standalone_display_name(app.handle(), "Lab Mac")
             .await
-            .unwrap();
-        assert_eq!(
-            state.service_settings().standalone_relay.as_deref(),
-            Some("relay.example:8443")
-        );
-        state
-            .set_standalone_relay(app.handle(), "wss://relay.example/v1/ws")
-            .await
-            .unwrap();
-        assert_eq!(
-            state.service_settings().standalone_relay.as_deref(),
-            Some("wss://relay.example/v1/ws")
-        );
-        state.set_standalone_relay(app.handle(), "").await.unwrap();
-        assert_eq!(state.service_settings().standalone_relay, None);
+            .unwrap_err()
+            .contains("No self-hosted server"));
     }
 
     #[tokio::test]
-    async fn relay_edits_clear_a_pending_pairing_invitation() {
+    async fn enrolling_persists_the_profile_and_manages_its_name_and_disconnect() {
         let (app, _runtime) = standalone_app().await;
         let state = app.state();
+        crate::test_support::connect_profile(
+            &app,
+            crate::test_support::standalone_profile("ws://127.0.0.1:1/v1/ws"),
+        )
+        .await
+        .expect("standalone enrollment");
+
+        let settings = state.service_settings();
+        assert_eq!(settings.mode, "standalone");
+        let server = settings.standalone.clone().expect("projected server");
+        assert_eq!(server.access_origin, "http://127.0.0.1:1");
+        assert_eq!(server.display_name, "Test Hub");
+        assert_eq!(server.host_id, crate::test_support::INSTALLATION);
+        assert!(!server.ca_configured);
+        assert!(!settings.legacy_standalone_relay);
+        assert_eq!(settings.standalone_relay, None);
+        assert_eq!(settings.host_name.as_deref(), Some("Test Hub"));
+        assert_eq!(
+            settings.host_id.as_deref(),
+            Some(crate::test_support::INSTALLATION)
+        );
+        let persisted = service::load_config(&app.state_dir()).unwrap().unwrap();
+        assert_eq!(persisted.mode, Mode::Standalone);
+        assert!(persisted.standalone.is_some());
+
+        // Rename normalizes and persists; the projected name follows.
+        state
+            .update_standalone_display_name(app.handle(), "  Lab   Mac ")
+            .await
+            .unwrap();
+        assert_eq!(
+            state
+                .service_settings()
+                .standalone
+                .as_ref()
+                .map(|server| server.display_name.as_str()),
+            Some("Lab Mac")
+        );
+        assert_eq!(
+            state.service_settings().host_name.as_deref(),
+            Some("Lab Mac")
+        );
+        assert!(state
+            .update_standalone_display_name(app.handle(), "   ")
+            .await
+            .is_err());
+
+        // Disconnect stops the relay and leaves Standalone selected but empty.
+        state
+            .disconnect_standalone_server(app.handle())
+            .await
+            .unwrap();
+        let settings = state.service_settings();
+        assert_eq!(settings.mode, "standalone");
+        assert_eq!(settings.standalone, None);
+        assert_eq!(
+            settings.host_id.as_deref(),
+            Some(crate::test_support::INSTALLATION)
+        );
+        assert!(service::load_config(&app.state_dir())
+            .unwrap()
+            .unwrap()
+            .standalone
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn disconnecting_never_removes_a_ca_file_outside_the_state_directory() {
+        let (app, _runtime) = standalone_app().await;
+        let state = app.state();
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        let mut profile = crate::test_support::local_profile();
+        profile.ca_pem_path = Some(outside.path().to_path_buf());
+        {
+            let mut service = state.service();
+            service.configured.mode = Mode::Standalone;
+            service.configured.standalone = Some(profile);
+        }
+        state
+            .disconnect_standalone_server(app.handle())
+            .await
+            .unwrap();
+        assert!(
+            outside.path().exists(),
+            "a CA path outside the state directory must never be deleted"
+        );
+        assert!(state.service_settings().standalone.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_server_rebind_invalidates_a_pending_pairing_invitation() {
+        let (app, _runtime) = standalone_app().await;
+        let state = app.state();
+        crate::test_support::connect_profile(&app, crate::test_support::local_profile())
+            .await
+            .unwrap();
         *state
             .pending_pairing
             .lock()
@@ -2138,14 +2381,16 @@ mod harness_tests {
             "waiting"
         );
 
-        state
-            .set_standalone_relay(app.handle(), "relay.example:8443")
-            .await
-            .unwrap();
+        crate::test_support::connect_profile(
+            &app,
+            crate::test_support::standalone_profile("wss://relay.example.test/v1/ws"),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             crate::commands::pairing_status(state.clone()).state,
             "idle",
-            "changing the relay must invalidate the previous invitation"
+            "changing the server must invalidate the previous invitation"
         );
     }
 

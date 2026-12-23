@@ -346,6 +346,14 @@ impl ShellStore {
             }
         }
         let is_cloud_service = status.service == "whalerein_cloud";
+        // A Standalone Access origin is a property of one instance profile, so
+        // every Host row in that instance shares it. A Cloud instance never
+        // exposes the field even if a stale profile value reached the backend.
+        let access_origin = if is_cloud_service {
+            None
+        } else {
+            status.access_origin.clone()
+        };
         id.hosts = status
             .hosts
             .iter()
@@ -364,7 +372,13 @@ impl ShellStore {
                             || (!account_changed && prev.is_some_and(|p| p.1)),
                     )
                 };
-                host_row(host, fallback, paired_locally, in_cloud_directory)
+                host_row(
+                    host,
+                    fallback,
+                    paired_locally,
+                    in_cloud_directory,
+                    access_origin.as_deref(),
+                )
             })
             .collect::<Vec<HostRow>>();
         id.connections = status
@@ -463,6 +477,36 @@ impl ShellStore {
                 self.identity.default_host_reset_reason = None;
             }
             self.identity.default_host = host_id;
+            self.bump();
+        }
+    }
+
+    /// Drop one Host row and every routing slot that referenced it.
+    ///
+    /// Applied right after a successful per-Host removal so the projection no
+    /// longer shows the Host even while the reload is offline. The next
+    /// authoritative shell load is still applied normally.
+    pub(crate) fn remove_host(&mut self, host_id: &str) {
+        let previous_len = self.identity.hosts.len();
+        self.identity.hosts.retain(|host| host.host_id != host_id);
+        self.identity.connections.remove(host_id);
+        if self.identity.default_host.as_deref() == Some(host_id) {
+            self.identity.default_host = None;
+            self.identity.default_host_reset_reason = Some("host_removed".to_owned());
+        }
+        if self
+            .identity
+            .last_session
+            .as_ref()
+            .is_some_and(|session| session.host_id == host_id)
+        {
+            self.identity.last_session = None;
+        }
+        if self.identity.active_host.as_deref() == Some(host_id) {
+            self.identity.active_host =
+                select_active_host(&self.identity.hosts, self.identity.default_host.as_deref());
+        }
+        if self.identity.hosts.len() != previous_len {
             self.bump();
         }
     }
@@ -724,6 +768,7 @@ fn host_row(
     fallback_name: Option<&str>,
     paired_locally: bool,
     in_cloud_directory: bool,
+    access_origin: Option<&str>,
 ) -> HostRow {
     let display_name = if !host.display_name.trim().is_empty() {
         host.display_name.clone()
@@ -735,6 +780,8 @@ fn host_row(
     HostRow {
         host_id: host.host_id.clone(),
         display_name,
+        fingerprint: host.fingerprint.clone(),
+        access_origin: access_origin.map(str::to_owned),
         online: host.online,
         protocol_version: host.protocol_version,
         agent_count: host.agent_count,

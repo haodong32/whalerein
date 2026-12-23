@@ -64,7 +64,7 @@ file. `whalerein host list` checks authorization and WebSocket-registry presence
 |---|---|
 | Access unreachable | Verify advertised URL, listener and TLS/CA trust; probe `/healthz` and `/readyz`. |
 | Liveness passes, readiness fails | Inspect node-local SQLite storage and Access WebSocket connection/subscription. |
-| Host offline | Check Hub host ID, WebSocket credentials, subscription and HostReady; directory presence is derived from the Access WebSocket registry and recovers on reconnect after an Access restart. |
+| Host offline | Check Hub host ID, WebSocket credentials, subscription and HostReady; directory presence is derived from the Access WebSocket registry and recovers on reconnect after an Access restart. A self-hosted Host is rejected while it is not enrolled or after `whalerein-access hosts revoke`; re-enroll it with a new code. |
 | `protocol_version_incompatible` / upgrade prompt | The peer uses a retired relay epoch (3, 4 or 5) or a retired frame. Deploy the matching epoch-6 Access, plugin, Host, Core and client set; there is no mixed-epoch or fallback path. |
 | Retired HTTP handshake/query path fails | Post-pairing hybrid SIGMA-I and session queries now use the WebSocket query lane. Upgrade the client; do not retry the old HTTPS route. |
 | Query reply times out | Check that the Device is subscribed to its own `host/{host_id}/device/{device_id}/reply`, the reply channel and correlation id match, the connection reference is current, and the original deadline has not elapsed. Access restart drops transient waiters; retry a safe read within the caller deadline. |
@@ -96,13 +96,25 @@ or the selected output directory; see [integration](../tests/integration/README.
 
 `doctor --clear-diagnostics` removes diagnostic history, not pairing.
 
-## Standalone pairing and recovery
+## Self-hosted Standalone enrollment and recovery
 
-Standalone pairing requires both an Access deployment and a relay: start the
-Hub with `WHALEREIN_HUB_ACCESS` set to the Access URL and configure the relay
-in Advanced. When either is missing the Hub refuses to mint an invitation and
-there is no local fallback (`whalerein://pair?invitation=…` is retired), so the
-Pairing window only ever displays an Access-issued invitation.
+A self-hosted Hub is connected from Settings with the one-time code printed by
+`whalerein-access enroll-host`. The Hub runs three diagnostics and only persists
+the server profile when all three pass, so a failure names its cause:
+
+| Step | Code | Meaning / action |
+|---|---|---|
+| transport | `tls_untrusted` | The server certificate is not trusted. Import the server CA (or its PEM bundle) in the enrollment dialog, or use a publicly trusted HTTPS certificate. |
+| transport | `lan_timeout` | A local-network address did not answer. Check that this computer and the server share the network, then retry. |
+| transport | `connect_timeout` | The server did not answer or is unreachable. Check the advertised URL, the listener and DNS. |
+| token | `token_invalid` / `token_expired` / `token_used` | Mint a new code with `whalerein-access enroll-host`. |
+| token | `rate_limited` | Wait for the Retry-After interval, then retry. |
+| token | `server_mismatch` / `insecure_downgrade` | The server answered with a different identity, or an HTTPS binding was replaced with plaintext for the same authority. Re-check the code; never bypass the refusal. |
+| ws | `ws_upgrade_failed` | The server answered HTTP but the WebSocket handshake failed, or an HTTPS origin advertised a plaintext relay. Make the reverse proxy forward `Upgrade` and `Connection`, keep `/v1/ws` on the same TLS listener, then mint a new code. |
+
+A token step consumes the enrollment code even when the WebSocket step then
+fails. The Host may already be registered server-side; mint a new code after
+fixing the proxy or certificate. The Hub never stores the code.
 
 Open the Hub pairing window after the Device confirms the Host fingerprint.
 The request appears after Noise FINISH proves the Device key. Review the
@@ -118,5 +130,11 @@ same result without inferring it from the paired-device list. (F44 residual)
 
 Disconnect a device to close its active connections while keeping its grant.
 Revoke a lost device to stop future connections. The Host applies that change
-locally and retries generation-fenced delivery to Access. Standalone has no
-account recovery. If you reset or lose the Host data, pair every device again.
+locally and retries generation-fenced delivery to Access; the retry runs while
+the standalone relay is connected. Standalone has no account recovery. If you
+reset or lose the Host data, pair every device again.
+
+A pre-redesign `service.json` with a `host:port` relay is surfaced as a
+re-enrollment hint; that configuration is no longer supported. Switching to
+Cloud keeps the standalone enrollment dormant, and switching back reuses it.
+Disconnecting removes the binding and the imported CA.

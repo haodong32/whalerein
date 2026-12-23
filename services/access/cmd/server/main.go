@@ -58,6 +58,12 @@ func parseOptions(args []string, stderr io.Writer) (options, error) {
 }
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	// Admin subcommands run against the loopback management listener and never
+	// load the server configuration. The no-subcommand invocation keeps the
+	// existing server flag surface unchanged.
+	if isAdminSubcommand(args) {
+		return runAdminCLI(ctx, args, os.Stdin, stdout, stderr)
+	}
 	return runWith(ctx, args, stdout, stderr, defaultStartupStoreOps(), runServer)
 }
 
@@ -107,6 +113,9 @@ func runWith(ctx context.Context, args []string, stdout, stderr io.Writer, ops s
 			effective.ResultLimitBytes, effective.HTTPBodyBytes)
 		fmt.Fprintf(stdout, "sync: report_interval=%s fresh_window=%s\n",
 			cfg.External.Sync.ReportInterval.D(), cfg.External.Sync.FreshWindow.D())
+		if cfg.Mode == "standalone" {
+			fmt.Fprintf(stdout, "admin: listen=%s enroll_path=/v1/standalone/hosts/enroll\n", cfg.AdminListen)
+		}
 		return 0
 	}
 

@@ -293,6 +293,7 @@ func TestRouteTableSnapshot(t *testing.T) {
 		"POST /v1/relay/objects/{object_id}/finish",
 		"POST /v1/relay/objects/{object_id}/verify",
 		"POST /v1/sessions/{session_id}/proof",
+		"POST /v1/standalone/hosts/enroll",
 		"PUT /v1/relay/objects/{object_id}",
 	}
 	gotPublic := routeTable(f.server.publicRoutes())

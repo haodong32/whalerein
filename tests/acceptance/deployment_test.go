@@ -169,7 +169,7 @@ func TestGracefulShutdownAndLogRotation(t *testing.T) {
 	if !strings.Contains(logs, "access stopped") {
 		t.Fatalf("shutdown log is missing the graceful stop record:\n%s", logs)
 	}
-	for _, secret := range []string{s.adminToken, s.hostToken, s.tokens[0], s.tokens[1]} {
+	for _, secret := range []string{s.adminToken, s.provisioningToken, s.hostToken, s.tokens[0], s.tokens[1]} {
 		if secret != "" && strings.Contains(logs, secret) {
 			t.Fatal("container log contains a credential")
 		}

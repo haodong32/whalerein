@@ -1,0 +1,525 @@
+<script lang="ts">
+  import { tick, untrack } from 'svelte';
+  import { Badge, Button, Dialog, Input, Notice, Textarea, toast } from '@whalerein/ui';
+  import { bridge, safeDetail } from '../lib/bridge';
+  import type { EnrollResult, EnrollUriInfo, ServiceSettings } from '../lib/bridge.types';
+  import {
+    CA_HINT,
+    CA_PEM_LIMIT_BYTES,
+    INSECURE_HTTP_WARNING,
+    composeEnrollUri,
+    enrollStepViews,
+    enrollSucceeded,
+    normalizeDisplayName,
+    validCaPem
+  } from '../lib/standalone';
+
+  let {
+    open = $bindable(false),
+    defaultDisplayName = 'WhaleRein Hub',
+    onEnrolled
+  }: {
+    open?: boolean;
+    defaultDisplayName?: string;
+    onEnrolled: (server: ServiceSettings) => void | Promise<void>;
+  } = $props();
+
+  let manual = $state(false);
+  let code = $state('');
+  let accessUrl = $state('');
+  let token = $state('');
+  let displayName = $state('');
+  let caOpen = $state(false);
+  let caMode = $state<'file' | 'paste'>('file');
+  let caPem = $state('');
+  let caFileName = $state('');
+  let caError = $state('');
+  let parsed = $state<EnrollUriInfo | null>(null);
+  let busy = $state(false);
+  let result = $state<EnrollResult | null>(null);
+  let error = $state('');
+  let nameError = $state('');
+  let codeInput = $state<HTMLInputElement | null>(null);
+  let nameInput = $state<HTMLInputElement | null>(null);
+  let parseSeq = 0;
+
+  const enrollmentUri = $derived(manual ? composeEnrollUri(accessUrl, token) : code.trim());
+  const steps = $derived(result ? enrollStepViews(result.steps) : []);
+  const succeeded = $derived(result ? enrollSucceeded(result) : false);
+  const insecure = $derived(parsed?.isValid === true && parsed.isInsecureHttp);
+  const parsedOrigin = $derived(parsed?.isValid ? parsed.accessOrigin : '');
+  const showInvalid = $derived(enrollmentUri.length > 0 && parsed !== null && !parsed.isValid);
+  const canSubmit = $derived(
+    !busy && parsed?.isValid === true && normalizeDisplayName(displayName) !== null
+  );
+
+  $effect(() => {
+    if (!open) {
+      reset();
+      return;
+    }
+    reset();
+    // A background settings refresh must not reset a half-filled form.
+    displayName = untrack(() => defaultDisplayName);
+    void tick().then(() => codeInput?.focus());
+  });
+
+  $effect(() => {
+    // Track the fields that build the enrollment code; the token never leaves
+    // this component except as the one-shot URI handed to the bridge.
+    const raw = manual ? composeEnrollUri(accessUrl, token) : code;
+    void refreshParsed(raw);
+  });
+
+  async function refreshParsed(raw: string) {
+    const seq = ++parseSeq;
+    if (!raw.trim()) {
+      parsed = null;
+      return;
+    }
+    try {
+      const info = await bridge.parseStandaloneEnrollUri(raw);
+      if (seq === parseSeq) parsed = info;
+    } catch {
+      if (seq === parseSeq) parsed = null;
+    }
+  }
+
+  function reset() {
+    manual = false;
+    code = '';
+    accessUrl = '';
+    token = '';
+    caOpen = false;
+    caMode = 'file';
+    caPem = '';
+    caFileName = '';
+    caError = '';
+    parsed = null;
+    busy = false;
+    result = null;
+    error = '';
+    nameError = '';
+    parseSeq += 1;
+  }
+
+  function switchCaMode(mode: 'file' | 'paste') {
+    caMode = mode;
+    caPem = '';
+    caFileName = '';
+    caError = '';
+  }
+
+  function clearCa() {
+    caPem = '';
+    caFileName = '';
+    caError = '';
+  }
+
+  async function readCaFile(event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    caError = '';
+    if (!file) {
+      clearCa();
+      return;
+    }
+    if (file.size > CA_PEM_LIMIT_BYTES) {
+      caError = 'The CA certificate file is larger than 256 KiB.';
+      input.value = '';
+      return;
+    }
+    try {
+      const text = await file.text();
+      if (!validCaPem(text)) {
+        caError = 'That file does not contain a PEM certificate.';
+        input.value = '';
+        return;
+      }
+      caPem = text;
+      caFileName = file.name;
+    } catch {
+      caError = 'The CA certificate file could not be read.';
+    } finally {
+      // Allow choosing the same file again after a failed import.
+      input.value = '';
+    }
+  }
+
+  async function submit(event?: SubmitEvent) {
+    event?.preventDefault();
+    if (busy) return;
+    error = '';
+    nameError = '';
+    caError = '';
+    const name = normalizeDisplayName(displayName);
+    if (!name) {
+      nameError = 'Enter a display name of 120 characters or fewer.';
+      nameInput?.focus();
+      return;
+    }
+    if (!parsed?.isValid) return;
+    const ca = caPem.trim();
+    if (ca && !validCaPem(ca)) {
+      caOpen = true;
+      caError = 'The CA certificate must be PEM text that contains a certificate.';
+      return;
+    }
+    busy = true;
+    result = null;
+    try {
+      const enrollment = await bridge.enrollStandaloneServer({
+        enrollUri: enrollmentUri,
+        displayName: name,
+        ...(ca ? { caPem: ca } : {})
+      });
+      result = enrollment;
+      if (enrollment.server) {
+        await onEnrolled(enrollment.server);
+      } else if (enrollment.steps.some((step) => step.code === 'tls_untrusted')) {
+        // A rejected self-signed certificate is fixed by importing its CA.
+        caOpen = true;
+      }
+    } catch (cause) {
+      error = safeDetail(cause);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function pairFirstPhone() {
+    open = false;
+    try {
+      await bridge.openPairingWindow();
+    } catch (cause) {
+      toast.error(safeDetail(cause));
+    }
+  }
+</script>
+
+<Dialog
+  bind:open
+  title="Connect a self-hosted server"
+  description="Paste the one-time enrollment code printed by whalerein-access enroll-host on your server."
+  closeLabel="Close"
+>
+  {#if succeeded}
+    <div class="enroll-success">
+      <Notice tone="success" title="Self-hosted server connected" live>
+        This Hub is enrolled with <strong>{parsedOrigin || 'the server'}</strong> and the relay channel
+        is reachable.
+      </Notice>
+      <section class="enroll-steps" aria-label="Enrollment diagnostics">
+        <h3>Connection check</h3>
+        {#each steps as step (step.id)}
+          <div class="enroll-step" data-step={step.id} data-status={step.status}>
+            <div class="enroll-step-head">
+              <span class="enroll-step-label">{step.label}</span>
+              <Badge tone={step.tone}>{step.statusLabel}</Badge>
+            </div>
+            {#if step.message}<p class="enroll-step-message">{step.message}</p>{/if}
+          </div>
+        {/each}
+      </section>
+      <div class="enroll-actions">
+        <Button onclick={pairFirstPhone}>Pair the first phone</Button>
+        <Button variant="secondary" onclick={() => (open = false)}>Done</Button>
+      </div>
+    </div>
+  {:else}
+    <form class="enroll-form" onsubmit={submit}>
+      {#if manual}
+        <div class="enroll-field">
+          <label for="enroll-access-url">Server URL</label>
+          <Input
+            id="enroll-access-url"
+            bind:value={accessUrl}
+            placeholder="https://access.example.com"
+            autocomplete="off"
+            spellcheck="false"
+            disabled={busy}
+          />
+          <label for="enroll-token">Enrollment token</label>
+          <Input
+            id="enroll-token"
+            type="password"
+            bind:value={token}
+            autocomplete="off"
+            spellcheck="false"
+            disabled={busy}
+          />
+          <p class="enroll-hint">The token is used once and never stored on this computer.</p>
+          <Button size="sm" variant="ghost" type="button" onclick={() => (manual = false)}>
+            Use a single enrollment code
+          </Button>
+        </div>
+      {:else}
+        <div class="enroll-field">
+          <label for="enroll-code">Host enrollment code</label>
+          <Input
+            id="enroll-code"
+            bind:ref={codeInput}
+            bind:value={code}
+            placeholder="whalerein://enroll?v=1&…"
+            autocomplete="off"
+            spellcheck="false"
+            disabled={busy}
+            aria-invalid={showInvalid}
+            aria-describedby={showInvalid ? 'enroll-code-error' : undefined}
+          />
+          <Button size="sm" variant="ghost" type="button" onclick={() => (manual = true)}>
+            Enter the URL and token manually
+          </Button>
+        </div>
+      {/if}
+
+      {#if showInvalid}
+        <p class="enroll-error" id="enroll-code-error" role="alert">
+          This is not a valid enrollment code. Paste the complete code printed by whalerein-access
+          enroll-host.
+        </p>
+      {:else if parsedOrigin}
+        <p class="enroll-hint">
+          Server recognized: <code>{parsedOrigin}</code>
+        </p>
+      {/if}
+
+      {#if insecure}
+        <Notice tone="warning" title="Unencrypted HTTP connection">
+          {INSECURE_HTTP_WARNING}
+        </Notice>
+      {/if}
+
+      <div class="enroll-field">
+        <label for="enroll-display-name">This computer's display name</label>
+        <Input
+          id="enroll-display-name"
+          bind:ref={nameInput}
+          bind:value={displayName}
+          autocomplete="off"
+          disabled={busy}
+          aria-invalid={Boolean(nameError)}
+          aria-describedby={nameError ? 'enroll-name-error' : undefined}
+        />
+        {#if nameError}<p class="enroll-error" id="enroll-name-error" role="alert">
+            {nameError}
+          </p>{/if}
+      </div>
+
+      <div class="enroll-ca">
+        <button
+          type="button"
+          class="enroll-ca-toggle"
+          aria-expanded={caOpen}
+          onclick={() => (caOpen = !caOpen)}
+        >
+          <span>Custom CA certificate (optional)</span>
+          <span class="enroll-ca-state">{caOpen ? 'Collapse' : 'Expand'}</span>
+        </button>
+        {#if caOpen}
+          <div class="enroll-ca-body">
+            <p class="enroll-hint">{CA_HINT}</p>
+            <div class="row-actions">
+              <Button
+                size="sm"
+                type="button"
+                variant={caMode === 'file' ? 'secondary' : 'ghost'}
+                onclick={() => switchCaMode('file')}
+              >
+                Choose a file
+              </Button>
+              <Button
+                size="sm"
+                type="button"
+                variant={caMode === 'paste' ? 'secondary' : 'ghost'}
+                onclick={() => switchCaMode('paste')}
+              >
+                Paste PEM text
+              </Button>
+            </div>
+            {#if caMode === 'file'}
+              <input
+                class="enroll-file"
+                type="file"
+                accept=".pem,.crt,.cer"
+                aria-label="CA certificate file"
+                disabled={busy}
+                onchange={readCaFile}
+              />
+              {#if caFileName}
+                <p class="enroll-hint">
+                  Selected {caFileName}
+                  <Button size="sm" variant="ghost" type="button" onclick={clearCa}>Remove</Button>
+                </p>
+              {/if}
+            {:else}
+              <label for="enroll-ca-pem">CA certificate PEM</label>
+              <Textarea
+                id="enroll-ca-pem"
+                bind:value={caPem}
+                rows={4}
+                placeholder="-----BEGIN CERTIFICATE-----"
+                disabled={busy}
+              ></Textarea>
+            {/if}
+            {#if caError}<p class="enroll-error" role="alert">{caError}</p>{/if}
+          </div>
+        {/if}
+      </div>
+
+      {#if error}<Notice tone="danger" live>{error}</Notice>{/if}
+
+      {#if result && !succeeded}
+        <section class="enroll-steps" aria-label="Enrollment diagnostics">
+          <h3>Connection check</h3>
+          {#each steps as step (step.id)}
+            <div class="enroll-step" data-step={step.id} data-status={step.status}>
+              <div class="enroll-step-head">
+                <span class="enroll-step-label">{step.label}</span>
+                <Badge tone={step.tone}>{step.statusLabel}</Badge>
+              </div>
+              {#if step.message}<p class="enroll-step-message">{step.message}</p>{/if}
+              {#if step.hint}<p class="enroll-step-hint">{step.hint}</p>{/if}
+            </div>
+          {/each}
+        </section>
+      {/if}
+
+      <div class="enroll-actions">
+        <Button type="submit" disabled={!canSubmit}>
+          {busy ? 'Checking…' : insecure ? 'Connect anyway' : 'Connect and verify'}
+        </Button>
+        <Button type="button" variant="ghost" disabled={busy} onclick={() => (open = false)}>
+          Cancel
+        </Button>
+      </div>
+      {#if busy}
+        <Notice loading title="Checking the server" live>
+          The Hub checks the endpoint, redeems the code and tests the WebSocket channel.
+        </Notice>
+      {/if}
+    </form>
+  {/if}
+</Dialog>
+
+<style>
+  .enroll-form,
+  .enroll-success {
+    display: grid;
+    gap: 12px;
+  }
+  .enroll-field {
+    display: grid;
+    gap: 6px;
+    min-width: 0;
+  }
+  .enroll-field label,
+  .enroll-ca-body label {
+    color: var(--wr-text-muted);
+    font-size: 12px;
+    font-weight: 600;
+  }
+  .enroll-hint {
+    margin: 0;
+    color: var(--wr-text-muted);
+    font-size: 12px;
+    overflow-wrap: anywhere;
+  }
+  .enroll-hint code {
+    font-family: var(--hub-mono);
+    font-size: 11.5px;
+  }
+  .enroll-error {
+    margin: 0;
+    color: var(--wr-danger);
+    font-size: 12px;
+  }
+  .enroll-ca {
+    padding: 10px 12px;
+    border: 1px solid var(--hub-rim);
+    border-radius: 10px;
+    background: var(--hub-recessed);
+  }
+  .enroll-ca-toggle {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: inherit;
+    font: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    text-align: start;
+    cursor: pointer;
+  }
+  .enroll-ca-state {
+    color: var(--wr-text-muted);
+    font-weight: 500;
+  }
+  .enroll-ca-body {
+    display: grid;
+    gap: 8px;
+    margin-block-start: 10px;
+    padding-block-start: 10px;
+    border-top: 1px solid var(--hub-hairline);
+  }
+  .enroll-file {
+    font-size: 12px;
+  }
+  .enroll-steps {
+    display: grid;
+    gap: 8px;
+    padding: 10px 12px;
+    border: 1px solid var(--hub-rim);
+    border-radius: 10px;
+    background: var(--hub-recessed);
+  }
+  .enroll-steps h3 {
+    margin: 0;
+    font-size: 12px;
+    font-weight: 650;
+  }
+  .enroll-step {
+    display: grid;
+    gap: 3px;
+    padding-block-end: 8px;
+    border-bottom: 1px solid var(--hub-hairline);
+  }
+  .enroll-step:last-child {
+    padding-block-end: 0;
+    border-bottom: 0;
+  }
+  .enroll-step-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .enroll-step-label {
+    font-size: 12px;
+    font-weight: 600;
+  }
+  .enroll-step-message,
+  .enroll-step-hint {
+    margin: 0;
+    font-size: 11.5px;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+  }
+  .enroll-step-message {
+    color: var(--wr-text-muted);
+  }
+  .enroll-step-hint {
+    color: var(--wr-danger);
+  }
+  .enroll-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+</style>

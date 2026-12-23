@@ -20,6 +20,7 @@ mod diagnostics;
 mod pairing;
 mod snapshots;
 mod sources;
+mod standalone;
 mod views;
 mod windows;
 
@@ -29,6 +30,7 @@ pub(crate) use diagnostics::*;
 pub(crate) use pairing::*;
 pub(crate) use snapshots::*;
 pub(crate) use sources::*;
+pub(crate) use standalone::*;
 pub(crate) use views::*;
 pub(crate) use windows::*;
 
@@ -697,7 +699,11 @@ mod command_tests {
         state
             .runtime()
             .unwrap()
-            .reconfigure(crate::test_support::INSTALLATION, None, Some("127.0.0.1:1"))
+            .reconfigure(
+                crate::test_support::INSTALLATION,
+                None,
+                Some(&crate::test_support::local_profile()),
+            )
             .await
             .unwrap();
         let pairing_uri = "whalerein://pair?v=1&access=http%3A%2F%2F127.0.0.1%3A18080&host=access-host&token=fixture-token";
@@ -728,13 +734,12 @@ mod command_tests {
     }
 
     #[tokio::test]
-    async fn local_pairing_refuses_without_access_and_relay() {
+    async fn pairing_requires_a_connected_self_hosted_server() {
         let (app, _runtime) = crate::test_support::standalone_app().await;
         let state = app.state();
         assert_eq!(super::pairing_status(state.clone()).state, "idle");
 
-        // With Access configured but no relay/router, begin must refuse before
-        // creating any invitation and leave pairing idle.
+        // No relay composed yet: refuse before minting anything.
         let relay_error = super::begin_pairing(
             app.handle(),
             state.clone(),
@@ -745,41 +750,39 @@ mod command_tests {
         .expect_err("relay is required");
         assert_eq!(relay_error.code, "unavailable");
         assert!(
-            relay_error.message.contains("configured relay"),
+            relay_error.message.contains("relay is not connected"),
             "{}",
             relay_error.message
         );
         assert_eq!(super::pairing_status(state.clone()).state, "idle");
 
-        // A local-only attempt must never mint the legacy invitation/link.
-        let access_error = super::begin_pairing(app.handle(), state.clone(), None)
-            .await
-            .map(|_| ())
-            .expect_err("Access is required");
-        assert_eq!(access_error.code, "unavailable");
-        assert!(
-            access_error.message.contains("WHALEREIN_HUB_ACCESS")
-                && access_error.message.contains("relay"),
-            "{}",
-            access_error.message
-        );
-        assert_eq!(super::pairing_status(state.clone()).state, "idle");
-
+        // A composed relay without a persisted server binding still refuses: the
+        // enrollment is the only source of the Access origin and Host id.
         state
             .runtime()
             .unwrap()
-            .reconfigure(crate::test_support::INSTALLATION, None, Some("127.0.0.1:1"))
+            .reconfigure(
+                crate::test_support::INSTALLATION,
+                None,
+                Some(&crate::test_support::local_profile()),
+            )
             .await
             .unwrap();
-        let missing_access = super::begin_pairing(app.handle(), state.clone(), None)
+        let missing_enrollment = super::begin_pairing(app.handle(), state.clone(), None)
             .await
             .map(|_| ())
-            .expect_err("missing WHALEREIN_HUB_ACCESS");
-        assert_eq!(missing_access.code, "unavailable");
+            .expect_err("a self-hosted enrollment is required");
+        assert_eq!(missing_enrollment.code, "unavailable");
         assert!(
-            missing_access.message.contains("WHALEREIN_HUB_ACCESS"),
+            missing_enrollment
+                .message
+                .contains("Connect a self-hosted server"),
             "{}",
-            missing_access.message
+            missing_enrollment.message
+        );
+        assert!(
+            !missing_enrollment.message.contains("WHALEREIN_HUB_ACCESS"),
+            "the retired environment provisioning must not be named"
         );
         assert_eq!(super::pairing_status(state).state, "idle");
     }
@@ -791,11 +794,15 @@ mod command_tests {
         state
             .runtime()
             .unwrap()
-            .reconfigure(crate::test_support::INSTALLATION, None, Some("127.0.0.1:1"))
+            .reconfigure(
+                crate::test_support::INSTALLATION,
+                None,
+                Some(&crate::test_support::local_profile()),
+            )
             .await
             .unwrap();
-        // When WHALEREIN_HUB_HOST_ID is absent or whitespace-only, Access
-        // pairing falls back to the runtime installation id (matching WebSocket
+        // When the host override is absent or whitespace-only, Access pairing
+        // falls back to the runtime installation id (matching WebSocket
         // transport host-id resolution) instead of failing with a missing-id
         // error.
         let (origin, server) = access_server(
@@ -825,7 +832,7 @@ mod command_tests {
         assert_eq!(error.code, "unavailable");
         assert_eq!(
             error.message,
-            "Access could not create the pairing invitation."
+            "Access could not create the pairing invitation. Check that the self-hosted server is online and this computer is enrolled."
         );
         assert_eq!(super::pairing_status(state).state, "idle");
         server.await.unwrap();
@@ -838,7 +845,11 @@ mod command_tests {
         state
             .runtime()
             .unwrap()
-            .reconfigure(crate::test_support::INSTALLATION, None, Some("127.0.0.1:1"))
+            .reconfigure(
+                crate::test_support::INSTALLATION,
+                None,
+                Some(&crate::test_support::local_profile()),
+            )
             .await
             .unwrap();
         let (origin, server) = access_server(
@@ -872,7 +883,11 @@ mod command_tests {
         state
             .runtime()
             .unwrap()
-            .reconfigure(crate::test_support::INSTALLATION, None, Some("127.0.0.1:1"))
+            .reconfigure(
+                crate::test_support::INSTALLATION,
+                None,
+                Some(&crate::test_support::local_profile()),
+            )
             .await
             .unwrap();
         let (origin, server) = access_server(
@@ -925,7 +940,11 @@ mod command_tests {
         state
             .runtime()
             .unwrap()
-            .reconfigure(crate::test_support::INSTALLATION, None, Some("127.0.0.1:1"))
+            .reconfigure(
+                crate::test_support::INSTALLATION,
+                None,
+                Some(&crate::test_support::local_profile()),
+            )
             .await
             .unwrap();
         let (origin, server) = access_server(
@@ -973,7 +992,11 @@ mod command_tests {
         state
             .runtime()
             .unwrap()
-            .reconfigure(crate::test_support::INSTALLATION, None, Some("127.0.0.1:1"))
+            .reconfigure(
+                crate::test_support::INSTALLATION,
+                None,
+                Some(&crate::test_support::local_profile()),
+            )
             .await
             .unwrap();
 
@@ -1035,13 +1058,12 @@ mod command_tests {
     }
 
     #[tokio::test]
-    async fn relay_edit_during_invitation_mint_leaves_pairing_idle() {
+    async fn server_rebind_during_invitation_mint_leaves_pairing_idle() {
         use tokio::io::AsyncWriteExt as _;
 
         let (app, _runtime) = crate::test_support::standalone_app().await;
         let state = app.state();
-        state
-            .set_standalone_relay(app.handle(), "127.0.0.1:1")
+        crate::test_support::connect_profile(&app, crate::test_support::local_profile())
             .await
             .unwrap();
 
@@ -1079,22 +1101,24 @@ mod command_tests {
             .await
         });
         seen.await.expect("Access request started");
-        state
-            .set_standalone_relay(app.handle(), "relay.example:8443")
-            .await
-            .expect("relay edit");
+        crate::test_support::connect_profile(
+            &app,
+            crate::test_support::standalone_profile("wss://relay.example.test/v1/ws"),
+        )
+        .await
+        .expect("server rebind");
         release.notify_one();
         let invitation = begin.await.expect("pairing task");
         server.await.unwrap();
 
         assert!(
             invitation.is_err(),
-            "an invitation minted for the previous relay must not be installed"
+            "an invitation minted for the previous server must not be installed"
         );
         assert_eq!(
             super::pairing_status(state).state,
             "idle",
-            "a relay edit must not leave a stale invitation observable"
+            "a server rebind must not leave a stale invitation observable"
         );
     }
 
@@ -1106,8 +1130,7 @@ mod command_tests {
     async fn mode_switch_inside_invitation_mint_window_keeps_pairing_idle() {
         let (app, runtime) = crate::test_support::standalone_app().await;
         let state = app.state();
-        state
-            .set_standalone_relay(app.handle(), "127.0.0.1:1")
+        crate::test_support::connect_profile(&app, crate::test_support::local_profile())
             .await
             .unwrap();
         let HeldAccessServer {
@@ -1196,11 +1219,10 @@ mod command_tests {
     }
 
     #[tokio::test]
-    async fn relay_edit_inside_invitation_mint_window_keeps_pairing_idle() {
+    async fn server_rebind_inside_invitation_mint_window_keeps_pairing_idle() {
         let (app, runtime) = crate::test_support::standalone_app().await;
         let state = app.state();
-        state
-            .set_standalone_relay(app.handle(), "127.0.0.1:1")
+        crate::test_support::connect_profile(&app, crate::test_support::local_profile())
             .await
             .unwrap();
         let HeldAccessServer {
@@ -1212,17 +1234,16 @@ mod command_tests {
 
         let transition = runtime.hold_transition_for_test().await;
         let switch_handle = app.handle();
+        let switched_profile =
+            crate::test_support::standalone_profile("wss://relay.example.test/v1/ws");
         let switch = tokio::spawn(async move {
             let state = switch_handle.state::<AppState>();
-            super::set_standalone_relay(
-                switch_handle.clone(),
-                state,
-                "relay.example:8443".to_string(),
-            )
-            .await
+            state
+                .connect_standalone_server(switch_handle.clone(), switched_profile, None)
+                .await
         });
-        // Configuring the initial relay consumed epoch 1; the edit to the new
-        // relay is epoch 2 and the in-flight mint clears to epoch 3.
+        // Configuring the initial server consumed epoch 1; the rebind to the new
+        // server is epoch 2 and the in-flight mint clears to epoch 3.
         wait_for_pairing_epoch(state.inner(), 2).await;
 
         let begin_handle = app.handle();
@@ -1239,14 +1260,18 @@ mod command_tests {
         assert_eq!(
             state.pairing_epoch(),
             3,
-            "the mint must own the epoch newer than the relay edit's clear"
+            "the mint must own the epoch newer than the server rebind's clear"
         );
 
         drop(transition);
-        switch.await.expect("switch task").expect("relay edit");
+        switch.await.expect("switch task").expect("server rebind");
         assert_eq!(
-            state.service_settings().standalone_relay.as_deref(),
-            Some("relay.example:8443")
+            state
+                .service_settings()
+                .standalone
+                .as_ref()
+                .map(|server| server.access_origin.as_str()),
+            Some("https://relay.example.test")
         );
 
         release.notify_one();
@@ -1256,14 +1281,14 @@ mod command_tests {
         assert_eq!(
             super::pairing_status(state.clone()).state,
             "idle",
-            "a relay edit must not leave an invitation for the old relay observable"
+            "a server rebind must not leave an invitation for the old server observable"
         );
         assert!(
             invitation.is_err(),
-            "an invitation minted for the previous relay must not be installed"
+            "an invitation minted for the previous server must not be installed"
         );
 
-        // A fresh mint bound to the newly selected relay still installs.
+        // A fresh mint bound to the newly selected server still installs.
         let (fresh_origin, fresh_server) = access_server(
             "200 OK",
             r#"{"token":"fresh","hostId":"access-host","pairingUri":"whalerein://pair?v=1&access=http%3A%2F%2F127.0.0.1%3A18080&host=access-host&token=fresh","expiresAtUnixMs":4102444800000}"#,
@@ -1285,8 +1310,7 @@ mod command_tests {
     async fn cancel_during_invitation_mint_keeps_pairing_idle() {
         let (app, _runtime) = crate::test_support::standalone_app().await;
         let state = app.state();
-        state
-            .set_standalone_relay(app.handle(), "127.0.0.1:1")
+        crate::test_support::connect_profile(&app, crate::test_support::local_profile())
             .await
             .unwrap();
         let HeldAccessServer {
@@ -1335,7 +1359,11 @@ mod command_tests {
         state
             .runtime()
             .unwrap()
-            .reconfigure(crate::test_support::INSTALLATION, None, Some("127.0.0.1:1"))
+            .reconfigure(
+                crate::test_support::INSTALLATION,
+                None,
+                Some(&crate::test_support::local_profile()),
+            )
             .await
             .unwrap();
 
@@ -1543,7 +1571,11 @@ mod command_tests {
         state
             .runtime()
             .unwrap()
-            .reconfigure(crate::test_support::INSTALLATION, None, Some("127.0.0.1:1"))
+            .reconfigure(
+                crate::test_support::INSTALLATION,
+                None,
+                Some(&crate::test_support::local_profile()),
+            )
             .await
             .unwrap();
         let server = pending_access_invitation(&app, &state).await;
@@ -1588,7 +1620,11 @@ mod command_tests {
         state
             .runtime()
             .unwrap()
-            .reconfigure(crate::test_support::INSTALLATION, None, Some("127.0.0.1:1"))
+            .reconfigure(
+                crate::test_support::INSTALLATION,
+                None,
+                Some(&crate::test_support::local_profile()),
+            )
             .await
             .unwrap();
 
@@ -1631,7 +1667,11 @@ mod command_tests {
         state
             .runtime()
             .unwrap()
-            .reconfigure(crate::test_support::INSTALLATION, None, Some("127.0.0.1:1"))
+            .reconfigure(
+                crate::test_support::INSTALLATION,
+                None,
+                Some(&crate::test_support::local_profile()),
+            )
             .await
             .unwrap();
         let server = pending_access_invitation(&app, &state).await;
@@ -1741,7 +1781,11 @@ mod command_tests {
         state
             .runtime()
             .unwrap()
-            .reconfigure(crate::test_support::INSTALLATION, None, Some("127.0.0.1:1"))
+            .reconfigure(
+                crate::test_support::INSTALLATION,
+                None,
+                Some(&crate::test_support::local_profile()),
+            )
             .await
             .unwrap();
         super::disconnect_device(app.handle(), state.clone(), "device".to_string())
@@ -1800,17 +1844,13 @@ mod command_tests {
         let (app, _runtime) = crate::test_support::standalone_app().await;
         let state = app.state();
         assert_eq!(super::service_settings(state.clone()).mode, "standalone");
-        let relay = super::set_standalone_relay(
-            app.handle(),
-            state.clone(),
-            "relay.example:8443".to_string(),
-        )
-        .await
-        .unwrap();
         assert_eq!(
-            relay.standalone_relay.as_deref(),
-            Some("relay.example:8443")
+            super::set_standalone_relay("relay.example:8443".to_string())
+                .unwrap_err()
+                .code,
+            "unsupported"
         );
+        assert_eq!(state.service_settings().standalone_relay, None);
         let cloud = super::switch_service_mode(
             app.handle(),
             state.clone(),
@@ -2364,15 +2404,10 @@ mod command_tests {
             "The Hub service is not initialized."
         );
         assert_eq!(
-            super::set_standalone_relay(
-                app.handle(),
-                state.clone(),
-                "relay.example:8443".to_string(),
-            )
-            .await
-            .unwrap_err()
-            .message,
-            "The Hub service is not initialized."
+            super::set_standalone_relay("relay.example:8443".to_string())
+                .unwrap_err()
+                .message,
+            "Relay addresses are no longer supported. Re-enroll this Hub with a new enrollment code from your self-hosted server."
         );
         assert_eq!(
             super::retry_cloud(app.handle(), state.clone())

@@ -1235,9 +1235,7 @@ mod tests {
             "host-1".into(),
             device_id,
         );
-        ConfigStore::for_instance(&instance.runtime_dir())
-            .save(&config)
-            .unwrap();
+        core.config_store().save(&config).unwrap();
         *core.config.write().unwrap() = Some(config);
         (directory, core, calls, access, account)
     }

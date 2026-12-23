@@ -131,6 +131,20 @@ use anywhere else, so a full-resolution decode cannot return to a cell body.
 - Cross-feature coordination goes through `AppRuntime` events, never through
   feature-to-feature references or shared mutable singletons.
 
+## Standalone pairing container
+
+`AppRuntime+Standalone.swift` owns one optional `StandalonePairingFlowSession`.
+On Cloud it prepares the Standalone instance config and opens a temporary bridge
+without persisting `active_instance`; on Standalone it reuses the active bridge.
+Only `PairingModel.onPaired` (Core's completed pairing) reaches
+`switchInstance`, which materializes before opening the bridge and persists the
+selection only after a usable bridge exists. `Presentation/StandalonePairingFlowModel.swift`
+owns the scan/preflight/confirmation flow and exposes one intent surface; the
+scanner's AVFoundation session sits behind the `QRCodeCapturing` protocol and the
+pure `QRPayloadRecognizer` so recognition and debouncing are testable without
+camera hardware. Identity-loss transitions discard the session with the identity
+that opened it.
+
 ## Scenario workflow
 
 `Scenario` is the single definition of a debuggable state: launch overrides,

@@ -4,8 +4,8 @@
 // activation replacement can dismiss them with the same transition that resets
 // the rest of the identity-scoped runtime state.
 //
-// Router-presented routes (settings, diagnostics, invitation, developer tools)
-// keep their own lifecycle; only surfaces this root opened are owned here.
+// Router-presented routes (settings, diagnostics, developer tools) keep their
+// own lifecycle; only surfaces this root opened are owned here.
 
 import Observation
 
@@ -23,14 +23,31 @@ final class RootPresentation {
     /// they must disappear with the identity/activation that started the fork.
     var forkingSessionId: String?
     var forkFailure: ForkFailure?
+    /// Standalone pairing container (scanner, drawers, fingerprint page). It owns
+    /// an in-memory bridge when the app is on Cloud, so it must disappear with
+    /// the identity that opened it.
+    var showsStandalonePairing = false
+    /// True when the pairing container *is* the root surface (an unpaired
+    /// Standalone instance) instead of a sheet over the Cloud/welcome root. The
+    /// two modes never present at the same time.
+    var standalonePairingIsRoot = false
+
+    /// Hide the pairing container without touching the session it renders.
+    func dismissStandalonePairing() {
+        showsStandalonePairing = false
+        standalonePairingIsRoot = false
+    }
 
     /// Drop every root-owned surface that belongs to the identity being torn
     /// down, including sheets, the fork banner and the fork failure alert.
-    func dismissOwnedSheets() {
+    func dismissOwnedSheets(preservingStandalonePairing: Bool = false) {
         management = nil
         showsCreate = false
         createHostId = nil
         forkingSessionId = nil
         forkFailure = nil
+        if !preservingStandalonePairing {
+            dismissStandalonePairing()
+        }
     }
 }

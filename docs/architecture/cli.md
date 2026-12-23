@@ -193,6 +193,16 @@ guidance an actionable destination. Those rows carry no Host, command or
 content data, and the identities are not recoverable through the profile; they
 are review evidence and must not be reused for a new pairing.
 
+The standalone failure codes added for self-hosted servers keep the existing
+exit bands: `invitation_invalid` and `insecure_downgrade` are input fixes
+(exit 2), `server_mismatch` needs re-authorization against the bound server
+(exit 4), `tls_untrusted` and `local_network_denied` stay retryable
+environment failures (exit 5), and `invitation_expired` is an expired request
+(exit 7). `host_offline` and `timeout` keep their earlier mappings. The
+`whalerein app --json` envelope serializes Core's `StoreSnapshot` directly, so
+new Host projection fields such as `fingerprint` and `access_origin` reach the
+CLI without a second mapping table.
+
 Interactive confirmation prompts and `--stdin`/`--invite-stdin` reads poll raw
 stdin in 100 ms slices under a temporary synchronous handler, so partial lines
 and pipe EOF remain interruptible and a signal returns cancelled exit 2 without

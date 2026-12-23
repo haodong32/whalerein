@@ -415,13 +415,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Unpaired invitation"
+            "value": "Unpaired Standalone pairing"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "未配对邀请"
+            "value": "未配对自建接入"
           }
         }
       }
@@ -432,13 +432,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Fresh fixture instance with no paired device."
+            "value": "Fresh fixture instance on the scan-first Standalone pairing root."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "没有配对设备的全新示例实例。"
+            "value": "停在扫码优先自建配对根页的全新示例实例。"
           }
         }
       }
@@ -732,19 +732,19 @@
         }
       }
     },
-    "scenario.entry.invitation": {
+    "scenario.entry.standalonePairing": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Invitation"
+            "value": "Standalone pairing"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "邀请配对"
+            "value": "自建配对"
           }
         }
       }

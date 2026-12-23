@@ -30,15 +30,17 @@ validation. See [the deployment and identity design](access-evolution.md).
 | `internal/observation/` | Redacted protocol and latency observations. |
 | `internal/payload/` | Node-local temporary ciphertext admission, staged write, hard expiry, reader leases, reconciliation and cleanup. |
 | `internal/relay/`, `internal/s3payload/` | Deployment-fixed object-backend seam: authorization, part manifest, signed S3 upload/download plans, Complete/Abort and bounded cleanup. |
+| `internal/standalone/` | Standalone Host enrollment (token minting and atomic redemption, hybrid proof verification, one-time Host WebSocket credential), the loopback admin HTTP plane and its per-client-IP enrollment limiter. Never mounted in External mode. |
 | `internal/store/` | SQL, transactions, migrations, cleanup. |
 | `internal/clientaddr/` | Ingress client address resolution, windowed pseudonyms, log redaction. |
 | `internal/meter/` | WebSocket byte-sample ingestion, connection-counter deltas, workspace attribution and a periodic per-workspace report (`POST /api/v1/nodes/usage`) carrying a durable monotonic node sequence; host NIC counters for node cost reconciliation; durable workspace block list and Device/session kick. |
 | `internal/config/`, `internal/diagnostics/` | Validated configuration, redacted logs, metrics. |
 
 ```text
-httpapi -> auth, pairing, requests, payload
+httpapi -> auth, pairing, requests, payload, standalone (Standalone enrollment only)
 pairing / requests -> store, ws
 payload -> store, quota directory
+standalone -> store (admin plane and enrollment); cmd/server adapts auth/ws for it
 store -> local SQLite
 ws -> in-process WebSocket registry
 ```
@@ -129,7 +131,8 @@ There is no silent fallback from system verification to custom roots.
 
 | Local SQLite table | Contents |
 |---|---|
-| `hosts` | Host identity, protocol metadata, pinned authorization public key. |
+| `hosts` | Host identity, protocol metadata, pinned hybrid authorization public key, Standalone directory metadata, the Standalone fail-closed `disabled_at` marker and the SHA-256 of the one-time per-Host WebSocket credential (`relay_credential_hash`). |
+| `standalone_host_enrollment_tokens` | Operator-minted Standalone Host enrollment tokens: token id, SHA-256 hash, total/remaining uses, expiry, created/last-used timestamps. |
 | `external_enrollments` | Current generation, keys, transport credential hash, operation and disabled state. |
 | `external_removals` | Generation-scoped removal target, frozen revocations and enforcement receipt. |
 | `external_foreign_host_removals` | `host_removed` targets observed while the Host was served by another node: removal operation, host/workspace, original enrollment operation and revision. Fences a delayed target bootstrap and is retained for audit. |
@@ -147,8 +150,12 @@ There is no silent fallback from system verification to custom roots.
 | `temporary_ciphertext_leases` | Idempotent reader leases that keep capacity charged until close. |
 | `object_download_charges` | Idempotent `(object, Device)` S3 download charge inside the presign TTL; expired rows may be replaced. |
 
-Application tables use one checksummed, apply-once SQLite schema. A changed
-checksum or a database with an unknown newer migration prevents startup. One
+Application tables use one checksummed, apply-once SQLite schema. The
+`standalone_host_enrollment_tokens` table and the two additive `hosts` columns
+(`disabled_at`, `relay_credential_hash`) arrive in migration
+`007_standalone_host_enrollment.sql`; `001`-`006` keep their pinned checksums, so
+an existing node upgrades in place by applying `006` once. A changed checksum or
+a database with an unknown newer migration prevents startup. One
 serialized writer, WAL, foreign keys and full synchronous commits keep local
 transactions short. A busy or full disk is a retryable failure. The server
 runs SQLite migrations directly: each migration and its `schema_migrations`
@@ -750,6 +757,71 @@ current WebSocket session. A device-only network loss changes that Device's
 local connection state, not the Host directory status. There is no last-will
 presence fallback.
 
+## Standalone enrollment and Host whitelist
+
+Standalone Access has no account plane, so an operator mints a registration URI
+on the node and a Desktop Hub redeems it once. The wire contract is:
+
+```text
+whalerein://enroll?v=1&access=<percent-encoded origin>&token=<base64url 32 bytes>
+```
+
+The token is `crypto/rand` output; Access stores only its SHA-256 in
+`standalone_host_enrollment_tokens`. `public_url` supplies the origin (its path,
+query and fragment are dropped; credentials are rejected). Minting and
+redemption are exposed as follows:
+
+| Surface | Route | Notes |
+|---|---|---|
+| Admin listener (`admin_listen`, loopback only, Standalone only) | `POST /v1/standalone/host-enrollment-tokens` | Admin bearer. Defaults `maxUses` 1 (cap 20) and `ttlSeconds` 600 (cap 86400). Returns `tokenId`, `token`, `enrollUri`, `accessOrigin`, `maxUses`, `expiresAtUnixMs`. |
+| Admin listener | `GET /v1/standalone/hosts` | Host directory plus `online` (WebSocket registry), `deviceCount` (active grants), `disabledAtUnixMs` and `updatedAtUnixMs`. Never returns credential material. |
+| Admin listener | `POST /v1/standalone/hosts/{host_id}/revoke` | Idempotent `disabled_at` write, then closes the Host's live WebSocket connections. |
+| Admin listener | `GET /v1/standalone/devices?hostId=` | Host-scoped paired devices. Access stores no device display name/platform in Standalone, so those fields are empty; `revoked`/`online` come from the grant row and registry. |
+| Admin listener | `DELETE /v1/devices/{device_id}` | Reuses `auth.Service.RevokeDevice`; answers `204`. |
+| Public port | `POST /v1/standalone/hosts/enroll` | The only public `/v1/standalone/*` route. No bearer; the token is the credential. Per resolved client IP limiter. |
+
+External account mode starts no admin listener and registers no
+`/v1/standalone/*` route on the public handler, so every admin path answers
+`404` there. `internal/standalone.EnrollmentService` owns the business rules;
+`internal/httpapi` maps its typed failures to the contract bodies:
+`401 token_invalid`, `409 token_used`, `410 token_expired`,
+`429 rate_limited` (with `Retry-After`) and `400 invalid_request`.
+
+The enrollment transcript signed by the Hub is exactly (UTF-8, one field per
+line, each following line prefixed with `|`):
+
+```text
+whalerein/v1/standalone-host-enroll-v1
+|{access_origin}
+|{host_id}
+|{fingerprint}
+|{hybrid_public_key_standard_base64}
+|{signed_at_unix_ms}
+```
+
+Access verifies the hybrid signature with `pkg/identity.Verify`, requires the
+public key to decode to exactly 1984 bytes, requires the submitted fingerprint to
+equal `identity.Fingerprint(key)`, and bounds `signedAtUnixMs` to a five-minute
+window. Verification runs before redemption so a forged submission cannot
+consume a token. Redemption is one atomic `UPDATE ... WHERE uses_remaining > 0
+AND expires_at > now RETURNING ...`; only the winner upserts the `hosts` row.
+
+The success response adds a one-time `relayCredential` (32 random bytes,
+base64url). Access stores only its SHA-256 and returns it once; the Hub persists
+it in its owner-only `service.json` and presents it as the WebSocket bearer
+password. The response also carries `hostId`, `accessOrigin`, `wsUrl` and an
+opaque `authorityId` derived from the deployment origin.
+
+The whitelist is fail-closed. `auth.Service.AuthenticateHost` in Standalone mode
+(`RequireHostWhitelist`) reads `hosts.relay_credential_hash` and
+`hosts.disabled_at`, rejects a missing row, a disabled row and a mismatched
+credential with the same `401`, and never calls `EnsureHost` or accepts
+`host_provisioning_token`. `store.HostAuthorizationKey` additionally requires
+`disabled_at IS NULL`, which fails closed every Host-signed request path
+(invitations, grant revocation, readiness) after a revoke; managed rows leave
+the column `NULL`, so External behavior is unchanged. A WS reconnect after a
+revoke is rejected at the handshake.
+
 ## WebSocket listeners and flow control
 
 Every WebSocket connection is authorized in-process: the registry derives the
@@ -775,7 +847,10 @@ normal host's channel permissions or protocol execution.
 
 `/healthz` reports liveness; `/readyz` requires the local SQLite write probe and
 the subscribed WebSocket transport; `/metrics` exposes bounded labels and
-requires the Access admin bearer. Public routes are defined in
+requires the Access admin bearer. In Standalone mode a separate loopback
+`admin_listen` server (default `127.0.0.1:8081`) serves the enrollment/admin
+routes and is shut down with the same budget as the public and metrics
+servers. Public routes are defined in
 [`server.go`](../../services/access/internal/httpapi/server.go); encoding is
 defined by the [wire contract](../../proto/v1/WIRE.md).
 

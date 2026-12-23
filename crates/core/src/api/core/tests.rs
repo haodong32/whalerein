@@ -382,19 +382,41 @@ async fn host_offline_is_reported_without_fabricating_success() {
 }
 
 #[tokio::test]
-async fn pairing_on_a_different_access_origin_is_a_conflict() {
+async fn pairing_on_a_different_access_origin_is_a_server_mismatch() {
     let access = FakeAccess::start().await;
     let dir = tempfile::tempdir().unwrap();
     let (core, _) = core(dir.path());
     core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
         .await
         .unwrap();
+    // The origin of the server this instance is bound to, for the assertion
+    // below. The invitation names the same value percent-encoded.
+    let bound_origin = crate::api::config::access_origin(
+        url::Url::parse(&access.pairing_uri())
+            .unwrap()
+            .query_pairs()
+            .find(|(key, _)| key == "access")
+            .map(|(_, value)| value.into_owned())
+            .unwrap()
+            .as_str(),
+    )
+    .unwrap()
+    .to_string();
     let other_access = FakeAccess::start().await;
     let error = core
         .pair(&other_access.pairing_uri(), |_| PairingDecision::approve())
         .await
         .unwrap_err();
-    assert!(matches!(error, CoreError::Conflict(_)));
+    // A second self-hosted server is named explicitly so the shell can prompt
+    // for a reset instead of presenting an ambiguous conflict.
+    match &error {
+        CoreError::ServerMismatch {
+            bound_origin: reported,
+        } => assert_eq!(reported, &bound_origin),
+        other => panic!("unexpected classification: {other:?}"),
+    }
+    assert_eq!(error.code(), "server_mismatch");
+    assert_eq!(error.exit_code(), 4);
 }
 
 #[tokio::test]

@@ -668,3 +668,54 @@ async fn self_status_step_sends_the_current_relay_epoch_and_protocol() {
         Some(&serde_json::json!(whalerein_proto::PROTOCOL_VERSION))
     );
 }
+
+#[test]
+fn transport_error_chains_classify_tls_trust_and_local_network_denial() {
+    // A rustls certificate rejection wrapped the way the HTTP/WebSocket stacks
+    // wrap it: several layers of io/connect errors around the typed error.
+    let certificate = rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer);
+    let inner = std::io::Error::other(certificate);
+    let wrapped = std::io::Error::new(std::io::ErrorKind::InvalidData, inner);
+    assert!(is_certificate_rejection(&wrapped));
+    assert!(!is_network_denial(&wrapped));
+    // The message fallback also catches a wrapper that erased the typed error.
+    let message_only = std::io::Error::other("invalid peer certificate: unknown issuer");
+    assert!(is_certificate_rejection(&message_only));
+
+    for denied in [
+        std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+        std::io::Error::from(std::io::ErrorKind::NetworkUnreachable),
+        std::io::Error::from(std::io::ErrorKind::HostUnreachable),
+        std::io::Error::other("connect failed: operation not permitted"),
+    ] {
+        assert!(
+            is_network_denial(&denied),
+            "did not classify network denial {denied:?}"
+        );
+        assert!(!is_certificate_rejection(&denied));
+    }
+    // An ordinary refused connection is neither.
+    let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+    assert!(!is_network_denial(&refused));
+    assert!(!is_certificate_rejection(&refused));
+}
+
+#[tokio::test]
+async fn an_untrusted_tls_certificate_is_tls_untrusted_not_a_generic_outage() {
+    // The TLS server presents a self-signed certificate that the platform trust
+    // store rejects, so the HTTPS client must report a trust failure instead of
+    // collapsing it into `not_sent`/`transport`.
+    let (server, _ca_pem) = MockServer::start_tls(Arc::new(|_request| {
+        MockResponse::json(200, &Vec::<String>::new())
+    }))
+    .await;
+    let client = AccessClient::new(server.url(), None).unwrap();
+    let error = client.list_hosts().await.unwrap_err();
+    assert_eq!(
+        error.kind,
+        AccessErrorKind::TlsUntrusted,
+        "unexpected TLS failure classification: {error:?}"
+    );
+    assert!(error.status.is_none());
+    server.stop();
+}

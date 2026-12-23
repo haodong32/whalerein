@@ -112,10 +112,60 @@ export interface ServiceSettings {
   allowEnvironmentSelection: boolean;
   accountEmail: string | null;
   standaloneRelay: string | null;
+  /** `service.json` still holds a deprecated host:port relay and no server. */
+  legacyStandaloneRelay: boolean;
+  /** The self-hosted server this Hub is enrolled with, when Standalone is bound. */
+  standalone: StandaloneServerInfo | null;
   hostName: string | null;
   hostId: string | null;
   fingerprint: string | null;
   error?: string;
+}
+
+/**
+ * Projection of the persisted `StandaloneServerConfig`. The enroll token is
+ * never persisted and therefore never carried here.
+ */
+export interface StandaloneServerInfo {
+  accessOrigin: string;
+  displayName: string;
+  hostId: string;
+  authorityId: string | null;
+  caConfigured: boolean;
+}
+
+/** Result of `parse_standalone_enroll_uri`. The token itself never crosses this boundary. */
+export interface EnrollUriInfo {
+  accessOrigin: string;
+  hasToken: boolean;
+  isInsecureHttp: boolean;
+  isValid: boolean;
+}
+
+export type EnrollStepId = 'transport' | 'token' | 'ws';
+export type EnrollStepStatus = 'ok' | 'failed' | 'skipped';
+
+/** One result card of the three-step enrollment diagnostic. */
+export interface EnrollStep {
+  id: EnrollStepId;
+  status: EnrollStepStatus;
+  code: string | null;
+  message: string;
+}
+
+export interface EnrollServerInput {
+  enrollUri: string;
+  displayName: string;
+  caPem?: string;
+}
+
+/**
+ * `enroll_standalone_server` outcome. `server` is non-null only when all three
+ * steps passed and the Hub persisted the self-hosted server configuration.
+ */
+export interface EnrollResult {
+  steps: EnrollStep[];
+  server: ServiceSettings | null;
 }
 
 export interface SignInView {
@@ -236,7 +286,12 @@ export interface HubBridge {
   diagnosticsEndpoint(): Promise<DiagnosticsEndpoint>;
   serviceSettings(): Promise<ServiceSettings>;
   switchServiceMode(mode: ServiceMode, cloudEnvironment: CloudEnvironment): Promise<void>;
+  /** Retained for downgrade compatibility; the relay form no longer calls it. */
   setStandaloneRelay(address: string): Promise<void>;
+  parseStandaloneEnrollUri(raw: string): Promise<EnrollUriInfo>;
+  enrollStandaloneServer(input: EnrollServerInput): Promise<EnrollResult>;
+  updateStandaloneDisplayName(name: string): Promise<void>;
+  disconnectStandaloneServer(): Promise<void>;
   beginCloudSignIn(): Promise<void>;
   cancelCloudSignIn(): Promise<void>;
   signInStatus(): Promise<SignInView>;

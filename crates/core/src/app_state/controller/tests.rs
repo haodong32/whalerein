@@ -5142,6 +5142,8 @@ struct BarrierBackend {
     cloud_failure: std::sync::Mutex<Option<crate::api::CoreError>>,
     forget_device_conflict: bool,
     stop_host_calls: std::sync::atomic::AtomicUsize,
+    /// Host ids removed through `RemoveStandaloneHost`, in call order.
+    removed_hosts: std::sync::Mutex<Vec<String>>,
     diagnostics_entered: Option<Arc<tokio::sync::Notify>>,
     diagnostics_release: Option<Arc<tokio::sync::Notify>>,
     diagnostics_capture: Option<crate::api::DiagnosticsSnapshot>,
@@ -5310,6 +5312,7 @@ impl BarrierBackend {
             cloud_failure: std::sync::Mutex::new(None),
             forget_device_conflict: false,
             stop_host_calls: std::sync::atomic::AtomicUsize::new(0),
+            removed_hosts: std::sync::Mutex::new(Vec::new()),
             diagnostics_entered: None,
             diagnostics_release: None,
             diagnostics_capture: None,
@@ -5507,6 +5510,26 @@ impl CoreBackend for BarrierBackend {
                 ))
             });
         }
+        Box::pin(async { Ok(()) })
+    }
+    fn remove_standalone_host(
+        &self,
+        host_id: &str,
+    ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<()>> {
+        let host_id = host_id.to_owned();
+        if !self
+            .shell_first
+            .as_ref()
+            .is_some_and(|status| status.hosts.iter().any(|host| host.host_id == host_id))
+        {
+            return Box::pin(async {
+                Err(crate::api::CoreError::NotFound("standalone Host".into()))
+            });
+        }
+        self.removed_hosts
+            .lock()
+            .expect("removed hosts")
+            .push(host_id);
         Box::pin(async { Ok(()) })
     }
     fn connect_host(
@@ -11131,4 +11154,178 @@ async fn bootstrap_control_pass_cannot_recover_a_failure_recorded_after_its_gene
         .await
         .expect("a later authoritative load recovers");
     assert_eq!(shell(&controller).access, AccessState::None);
+}
+
+#[tokio::test]
+async fn removing_a_standalone_host_drops_its_row_and_projects_host_facts() {
+    use crate::app_state::backend::ShellStatus;
+
+    let host = |id: &str| crate::api::HostInfo {
+        host_id: id.to_owned(),
+        display_name: id.to_owned(),
+        online: true,
+        fingerprint: "ab".repeat(32),
+        ..Default::default()
+    };
+    let mut backend = BarrierBackend::new();
+    backend.shell_first = Some(ShellStatus {
+        paired: true,
+        signed_in: false,
+        hosts: vec![host("host-1"), host("host-2")],
+        service: "standalone".to_owned(),
+        access_origin: Some("https://access.standalone.test/".to_owned()),
+        device_access: "ready".to_owned(),
+        ..ShellStatus::default()
+    });
+    backend.shell_after = Some(ShellStatus {
+        paired: true,
+        signed_in: false,
+        hosts: vec![host("host-1")],
+        default_host: Some("host-1".to_owned()),
+        service: "standalone".to_owned(),
+        access_origin: Some("https://access.standalone.test/".to_owned()),
+        device_access: "ready".to_owned(),
+        ..ShellStatus::default()
+    });
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("initial shell");
+
+    let before = shell(&controller);
+    assert_eq!(before.hosts.len(), 2);
+    // The Host projection carries the confirmed fingerprint and the single
+    // Standalone origin every row is bound through.
+    for row in &before.hosts {
+        assert_eq!(row.fingerprint, "ab".repeat(32));
+        assert_eq!(
+            row.access_origin.as_deref(),
+            Some("https://access.standalone.test/")
+        );
+    }
+
+    controller
+        .dispatch(AppAction::RemoveStandaloneHost {
+            host_id: "host-2".into(),
+        })
+        .await
+        .expect("remove one Host");
+    assert_eq!(
+        backend
+            .removed_hosts
+            .lock()
+            .expect("removed hosts")
+            .as_slice(),
+        ["host-2".to_owned()],
+        "the controller must ask Core for exactly the targeted Host"
+    );
+    let after = shell(&controller);
+    assert_eq!(after.hosts.len(), 1);
+    assert_eq!(after.hosts[0].host_id, "host-1");
+
+    // An unknown Host is not silently accepted.
+    let error = controller
+        .dispatch(AppAction::RemoveStandaloneHost {
+            host_id: "host-9".into(),
+        })
+        .await
+        .expect_err("unknown Host must fail");
+    assert_eq!(error.code, ErrorCode::NotFound);
+}
+
+#[tokio::test]
+async fn removing_the_last_standalone_host_unpairs_the_shell() {
+    use crate::app_state::backend::ShellStatus;
+    use crate::app_state::snapshot::AuthState;
+
+    let mut backend = BarrierBackend::new();
+    backend.shell_first = Some(ShellStatus {
+        paired: true,
+        signed_in: false,
+        hosts: vec![crate::api::HostInfo {
+            host_id: "host-1".to_owned(),
+            display_name: "Host One".to_owned(),
+            online: true,
+            fingerprint: "ab".repeat(32),
+            ..Default::default()
+        }],
+        service: "standalone".to_owned(),
+        access_origin: Some("https://access.standalone.test/".to_owned()),
+        default_host: Some("host-1".to_owned()),
+        device_access: "ready".to_owned(),
+        ..ShellStatus::default()
+    });
+    backend.shell_after = Some(ShellStatus {
+        paired: false,
+        signed_in: false,
+        hosts: Vec::new(),
+        service: "standalone".to_owned(),
+        access_origin: None,
+        device_access: "unpaired".to_owned(),
+        ..ShellStatus::default()
+    });
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("initial shell");
+    assert_eq!(shell(&controller).hosts.len(), 1);
+
+    controller
+        .dispatch(AppAction::RemoveStandaloneHost {
+            host_id: "host-1".into(),
+        })
+        .await
+        .expect("remove last Host");
+
+    let after = shell(&controller);
+    assert!(after.hosts.is_empty());
+    assert_eq!(after.auth, AuthState::SignedOut);
+    assert!(after.default_host.is_none());
+    assert!(after.active_host.is_none());
+}
+
+#[tokio::test]
+async fn host_removal_is_rejected_before_the_backend_for_a_cloud_instance() {
+    use crate::app_state::backend::ShellStatus;
+
+    let mut backend = BarrierBackend::new();
+    backend.service = crate::api::ClientService::WhaleReinCloud;
+    backend.shell_first = Some(ShellStatus {
+        paired: true,
+        signed_in: true,
+        hosts: vec![crate::api::HostInfo {
+            host_id: "host-cloud".to_owned(),
+            online: true,
+            ..Default::default()
+        }],
+        service: "whalerein_cloud".to_owned(),
+        device_access: "ready".to_owned(),
+        ..ShellStatus::default()
+    });
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("initial shell");
+
+    let error = controller
+        .dispatch(AppAction::RemoveStandaloneHost {
+            host_id: "host-cloud".into(),
+        })
+        .await
+        .expect_err("Cloud instances cannot use per-Host removal");
+    assert_eq!(error.code, ErrorCode::InvalidInput);
+    assert!(
+        backend
+            .removed_hosts
+            .lock()
+            .expect("removed hosts")
+            .is_empty(),
+        "the backend must not be called for a Cloud instance"
+    );
 }

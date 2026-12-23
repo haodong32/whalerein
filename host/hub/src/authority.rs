@@ -22,6 +22,31 @@ use crate::types::{AuthorityId, ServiceMode};
 
 const NAMESPACE_DOMAIN: &str = "whalerein/hub/authority/v1";
 
+/// Domain separator Access uses to derive a Standalone deployment authority id.
+///
+/// The value is part of the Standalone enrollment contract: Access derives
+/// `sha256(prefix || "\n" || access_origin)` and returns it as `authorityId`.
+/// The Hub re-derives it so an enrollment response cannot bind it to an address
+/// the operator never named.
+const STANDALONE_AUTHORITY_DOMAIN: &str = "whalerein/standalone-authority/v1";
+
+/// The opaque authority id Access derives for one Standalone deployment origin.
+pub fn standalone_authority_id(access_origin: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(STANDALONE_AUTHORITY_DOMAIN.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(access_origin.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+/// Whether an enrollment response's `authorityId` belongs to that origin.
+///
+/// Comparison is exact: the id is hexadecimal and case-sensitive, so a
+/// case-folded or truncated value is rejected.
+pub fn standalone_authority_matches(access_origin: &str, authority_id: &str) -> bool {
+    authority_id == standalone_authority_id(access_origin)
+}
+
 /// A selected service authority and its mode.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthorityBinding {
@@ -180,6 +205,33 @@ mod tests {
         assert!(!rendered.contains("acct"));
         assert!(!rendered.contains("workspace"));
         assert!(cloud.directory.starts_with(dir.path().join("authorities")));
+    }
+
+    #[test]
+    fn standalone_authority_id_is_the_derived_origin_digest() {
+        // Pinned against the Access implementation: sha256 of
+        // "whalerein/standalone-authority/v1\nhttps://access.example.test".
+        assert_eq!(
+            standalone_authority_id("https://access.example.test"),
+            "467f4e390c82b80be7a3846fe6fa72051858c6de17897fc8d04c74c481600539"
+        );
+        assert!(standalone_authority_matches(
+            "https://access.example.test",
+            "467f4e390c82b80be7a3846fe6fa72051858c6de17897fc8d04c74c481600539"
+        ));
+        // A different origin never shares the id, and the comparison is exact.
+        assert_ne!(
+            standalone_authority_id("http://192.168.1.20:8080"),
+            standalone_authority_id("https://access.example.test")
+        );
+        assert!(!standalone_authority_matches(
+            "https://access.example.test",
+            "467F4E390C82B80BE7A3846FE6FA72051858C6DE17897FC8D04C74C481600539"
+        ));
+        assert!(!standalone_authority_matches(
+            "https://access.example.test",
+            ""
+        ));
     }
 
     #[test]

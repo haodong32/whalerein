@@ -7,6 +7,13 @@ database_path: "${WHALEREIN_DATABASE_PATH:-/var/lib/whalerein/data/access.db}"
 admin_token: "${WHALEREIN_ADMIN_TOKEN}"
 host_provisioning_token: "${WHALEREIN_HOST_PROVISIONING_TOKEN}"
 
+# Standalone-only loopback management listener for Host enrollment and
+# Host/Device administration. Compose does not publish it on the host: run the
+# admin CLI inside the container, for example
+#   docker exec whalerein-access whalerein-access enroll-host
+# External mode never starts this listener or registers a /v1/standalone route.
+admin_listen: "127.0.0.1:8081"
+
 ws:
   public_url: "ws://127.0.0.1:8080/v1/ws"
   publish_timeout: 5s

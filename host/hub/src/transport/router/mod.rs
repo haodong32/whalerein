@@ -1022,6 +1022,10 @@ pub struct HostRouter {
     #[cfg(all(feature = "benchmark-trace", target_os = "linux"))]
     preview_trace: std::sync::OnceLock<Arc<preview_trace::Capture>>,
     access: Arc<Mutex<Option<crate::transport::access::AccessClient>>>,
+    /// Host-owned directory metadata reported in `HostReady` (`display_name` and
+    /// `os_family`). Set explicitly by a self-hosted profile; the Cloud path keeps
+    /// its legacy environment fallback.
+    host_directory: Mutex<Option<(String, String)>>,
     attachment_flights: Mutex<HashMap<String, AttachmentFlightEntry>>,
     spool_dir: std::path::PathBuf,
     attachment_ttl_ms: i64,

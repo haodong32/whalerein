@@ -174,8 +174,8 @@ enroll against it.
 
 An authority change stops the previous WebSocket task and fences it before
 starting another. The Hub process, local Agent adapters and SQLite registry
-survive the transition. Standalone uses the relay address configured in
-Advanced, with the process environment supplying its existing fallback.
+survive the transition. Standalone uses the explicit server profile saved by
+enrollment; no relay address and no process environment is involved.
 Sign-out stops Cloud transport before requesting Host disable. When
 disable cannot be confirmed, Hub clears its local credentials and shows
 a native warning.
@@ -248,15 +248,65 @@ with the native clients.
   (`access-http` or `s3` with signed Host fetches);
 - post-`FINISH` standalone pairing approval and generation-fenced revocation.
 
-The tray starts the transport when `WHALEREIN_HUB_HOST_ID` and
-`WHALEREIN_HUB_WS_URL=wss://access.example.com/v1/ws` are set (optional
-`WHALEREIN_HUB_WS_USER`, `WHALEREIN_HUB_WS_PASSWORD`, `WHALEREIN_HUB_WS_CA` for TLS).
-An absent or blank `WHALEREIN_HUB_HOST_ID` falls back to the installation id;
-a non-empty value that is not a routable Host id is reported as a transport
-configuration error instead of silently leaving the relay idle.
-Standalone pairing additionally requires `WHALEREIN_HUB_ACCESS` (the Access base
-URL) and a configured relay; without them the Hub refuses to begin pairing
-instead of minting an unusable local link.
+The transport is composed from one persisted service profile:
+
+- **Cloud** - the enrolled `RelayCredential` supplies the `wss://` endpoint, the
+  Host bearer and the authority public key. The credential file is scoped to the
+  Cloud environment and workspace, and the Cloud journey keeps its 100% HTTPS
+  rule.
+- **Standalone** - `service.json` stores the `StandaloneServerConfig`: the
+  Access origin, the advertised `ws(s)://.../v1/ws` endpoint, the Host id Access
+  registered, the display name, the opaque authority id, the one-time relay
+  credential and an optional CA bundle path. The WebSocket client sends
+  `Authorization: Bearer host:<hostId>:<relayCredential>`. The relay credential is
+  redacted from every projection, log line and diagnostic export; only the
+  owner-only `service.json` (`0600`) holds it.
+- **Un-enrolled Standalone** - Standalone is selected but no server is bound: the
+  relay stays idle and pairing refuses instead of minting a local link.
+
+No `WHALEREIN_HUB_*` value configures the transport. A `service.json` written by
+an older release (a `host:port` `standalone_relay`, optional env fallback) is
+read back as a re-enrollment hint (`legacyStandaloneRelay`); the owner pastes a
+new enrollment code, and the legacy field is dropped when the profile is saved.
+
+## Self-hosted Standalone enrollment
+
+`whalerein-access enroll-host` mints a one-line
+`whalerein://enroll?v=1&access=<origin>&token=<base64url-32-bytes>` code. The
+Hub enrolls in three measured steps so a failure names its cause:
+
+1. **transport** - the absolute origin answers HTTP and its TLS certificate is
+   trusted. A self-signed deployment is reached with the CA bundle the owner
+   imported during enrollment; that bundle extends the platform roots for
+   enrollment, pairing invitations and the relay handshake. Certificate
+   rejection is `tls_untrusted`, a timeout on a local-network address is
+   `lan_timeout` and any other timeout is `connect_timeout`.
+2. **token** - one real `POST /v1/standalone/hosts/enroll` with the hybrid
+   signature over `whalerein/v1/standalone-host-enroll-v1`, the 1984-byte hybrid
+   public key and the fingerprint of that key. Access maps the failure to
+   `token_invalid`, `token_expired`, `token_used`, `rate_limited` or
+   `invalid_request`; the Hub re-derives the response `authorityId` from the
+   origin, checks the echoed Host id and origin, refuses a plaintext WebSocket
+   advertised for an HTTPS origin (`insecure_downgrade`) and validates the
+   one-time relay credential before persisting anything.
+3. **ws** - a real Host WebSocket handshake against the advertised relay with
+   the issued bearer credential. Access rejects an unenrolled or disabled Host
+   at the handshake; a reverse proxy that drops `Upgrade` answers plain HTTP.
+   Both are `ws_upgrade_failed`, distinct from TLS and connection failures.
+
+Only a fully passed run persists the profile and starts the relay. An enrollment
+code is single-use and never persisted: a token step consumes it even when the
+WebSocket check fails, so the operator mints a new code after fixing the proxy
+or certificate. The enrollment modal is the single entry point for a server
+address and a CA certificate; there is no separate CA-only command.
+
+The selected mode is authoritative across the Cloud/Standalone switch. A
+Standalone enrollment is a one-time server-issued secret, so switching to Cloud
+keeps it dormant instead of deleting it, and switching back reuses it without a
+new code. Renaming the Hub updates the persisted display name shown by the Hub
+windows and tray; Access records a display name only at enrollment and exposes
+no rename route. Disconnecting clears the binding, stops the relay and removes
+the deployment CA bundle, leaving Standalone selected but un-enrolled.
 
 ## Presence and Standalone owner actions
 
@@ -288,10 +338,10 @@ The Host persists `agent_count`, `connected_clients`, `summary_at_unix_ms` and
 monotonic across restarts. Access and Central evaluate freshness using their own
 observation clocks.
 
-Standalone pairing invitations are requested from the configured Access relay
-(`WHALEREIN_HUB_ACCESS`); the Hub refuses to begin pairing when that
-provisioning is absent, so it never displays a local invitation that current
-clients cannot redeem. Only a verified Noise `FINISH`
+Standalone pairing invitations are requested from the Access origin of the
+persisted self-hosted profile with the deployment CA; the Hub refuses to begin
+pairing while no server is bound or its relay is not composed, so it never
+displays a local invitation that current clients cannot redeem. Only a verified Noise `FINISH`
 creates a pending request in `standalone_claims` (storing scoped IDs, public
 key, credential/FINISH/invitation hashes, device name/platform, expiry, state,
 grant ID and generation). The owner reviews device-reported name, OS and key

@@ -11,6 +11,8 @@ struct SettingsView: View {
     let cloud: CloudSignInModel?
     let serviceSelection: ServiceSelectionContext
     let appState: AppStateBridge?
+    /// Self-hosted computer list/detail model for the active Standalone instance.
+    let standaloneHosts: StandaloneHostsModel
     let reasoningVisible: Bool
     let defaultRunningDelivery: AppDeliveryChoice
     let setReasoningVisible: (Bool) -> AppErrorCode?
@@ -38,7 +40,11 @@ struct SettingsView: View {
                 computersSection
                 preferencesSection
                 supportSection
-                signOutSection
+                SettingsSignOutSection(
+                    cloud: cloud,
+                    isBusy: settings.isBusy,
+                    confirmSignOut: $confirmSignOut
+                )
             }
             .navigationTitle(L10n.settingsTitle.key)
             .inlineNavigationTitle()
@@ -67,35 +73,47 @@ struct SettingsView: View {
 
     // MARK: - Account
 
+    @ViewBuilder
     private var accountSection: some View {
-        Section(L10n.settingsAccountGroup.key) {
-            if cloud != nil {
-                LabeledContent(L10n.settingsStatusAccount.key) {
-                    Text(verbatim: accountEmail ?? L10n.cloudSignedOut.string)
-                        .foregroundStyle(accountEmail == nil ? .secondary : .primary)
-                        .accessibilityIdentifier("settings.cloudAccount")
-                }
+        if isStandalone {
+            Section {
+                accountSectionRows
             }
-            NavigationLink {
-                SettingsServiceView(serviceSelection: serviceSelection)
-            } label: {
-                LabeledContent(L10n.settingsServiceModeRow.key) {
-                    Text(serviceSelection.activeLabel)
-                        .foregroundStyle(.secondary)
-                }
+        } else {
+            Section(L10n.settingsAccountGroup.key) {
+                accountSectionRows
             }
-            .accessibilityIdentifier("settings.serviceMode")
-            if let statusError = account?.statusError {
-                Text(L10nKey.errorKey(for: statusError).key)
-                    .font(.footnote)
-                    .foregroundStyle(.red)
-                    .accessibilityIdentifier("settings.account.statusError")
+        }
+    }
+
+    @ViewBuilder
+    private var accountSectionRows: some View {
+        if cloud != nil {
+            LabeledContent(L10n.settingsStatusAccount.key) {
+                Text(verbatim: accountEmail ?? L10n.cloudSignedOut.string)
+                    .foregroundStyle(accountEmail == nil ? .secondary : .primary)
+                    .accessibilityIdentifier("settings.cloudAccount")
             }
-            if cloud?.logoutPending == true {
-                Text(L10n.cloudSignOutPending.key)
-                    .font(.footnote)
+        }
+        NavigationLink {
+            SettingsServiceView(serviceSelection: serviceSelection)
+        } label: {
+            LabeledContent(L10n.settingsServiceModeRow.key) {
+                Text(serviceSelection.activeLabel)
                     .foregroundStyle(.secondary)
             }
+        }
+        .accessibilityIdentifier("settings.serviceMode")
+        if let statusError = account?.statusError {
+            Text(L10nKey.errorKey(for: statusError).key)
+                .font(.footnote)
+                .foregroundStyle(.red)
+                .accessibilityIdentifier("settings.account.statusError")
+        }
+        if cloud?.logoutPending == true {
+            Text(L10n.cloudSignOutPending.key)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
         }
     }
 
@@ -150,15 +168,25 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("settings.computers.empty")
             }
-            if let onAddHost {
-                Button {
-                    dismiss()
-                    Task {
-                        try? await Task.sleep(for: .milliseconds(300))
-                        onAddHost()
-                    }
+            if isStandalone {
+                NavigationLink {
+                    SettingsStandaloneHostsView(
+                        model: standaloneHosts,
+                        onAddComputer: {
+                            dismiss()
+                            Task {
+                                try? await Task.sleep(for: .milliseconds(300))
+                                onAddHost?()
+                            }
+                        }
+                    )
                 } label: {
-                    Label(L10n.settingsAddHost.key, systemImage: "plus.circle")
+                    HStack(spacing: 10) {
+                        Image(systemName: "server.rack")
+                            .foregroundStyle(.tint)
+                        Text(L10n.settingsStandaloneHostsTitle.key)
+                            .foregroundStyle(.primary)
+                    }
                 }
                 .accessibilityIdentifier("settings.addHost")
             }
@@ -255,38 +283,6 @@ struct SettingsView: View {
             }
             .accessibilityIdentifier("settings.developer")
             #endif
-        }
-    }
-
-    // MARK: - Sign out
-
-    @ViewBuilder
-    private var signOutSection: some View {
-        if cloud?.account != nil {
-            Section {
-                Button(role: .destructive) {
-                    confirmSignOut = true
-                } label: {
-                    Text(L10n.cloudSignOut.key)
-                }
-                .disabled(settings.isBusy || cloud?.isSigningOut == true)
-                .accessibilityIdentifier("settings.cloudSignOut")
-                if cloud?.isSigningOut == true {
-                    HStack(spacing: 8) {
-                        ProgressView()
-                        Text(L10n.settingsSignOutWorking.key)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-                    .accessibilityIdentifier("settings.cloudSignOut.progress")
-                }
-                if let errorKey = cloud?.signOutErrorKey {
-                    Text(errorKey.key)
-                        .font(.footnote)
-                        .foregroundStyle(.red)
-                        .accessibilityIdentifier("settings.cloudSignOutError")
-                }
-            }
         }
     }
 }

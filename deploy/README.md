@@ -103,8 +103,8 @@ The image is built from `deploy/docker/access.Dockerfile`. Its config is
 | Variable | Purpose |
 |---|---|
 | `WHALEREIN_DATABASE_PATH` | absolute local SQLite path |
-| `WHALEREIN_ADMIN_TOKEN` | Administrator bearer token for invitations |
-| `WHALEREIN_HOST_PROVISIONING_TOKEN` | Pre-shared token a host uses for enrollment auth |
+| `WHALEREIN_ADMIN_TOKEN` | Administrator bearer token: required by the Standalone admin listener and accepted on the retained admin routes |
+| `WHALEREIN_HOST_PROVISIONING_TOKEN` | Legacy pre-shared token, still required by the config schema; a Standalone Host no longer authenticates with it (per-Host enrollment credentials replace it) |
 | `WHALEREIN_CLIENT_REF_KEY` | Optional 256-bit standard base64 key for windowed client-address pseudonyms; empty emits only `client_addr_status` |
 | `WHALEREIN_TRANSPORT_PROFILE` | Packaged transport profile (`default`, `compact` or `roomy`); must match the Host and clients |
 | `WHALEREIN_STORAGE_BACKEND` | Required object transport for this deployment: `access-http` (default) or `s3`, fixed until drained |
@@ -117,6 +117,24 @@ The tracked [`deploy/.env.example`](.env.example) lists these inputs without
 secrets. Copy it to an untracked `deploy/.env` and edit the placeholders before
 sharing the stack. Development defaults remain in
 `deploy/compose/stack.yaml`.
+
+Standalone Host enrollment uses a loopback-only management listener inside the
+container (`admin_listen`, default `127.0.0.1:8081`). Compose does not publish
+that port. Mint the one-time registration URI from inside the container, where
+`WHALEREIN_ADMIN_TOKEN` is already in the environment:
+
+```bash
+docker exec whalerein-access whalerein-access enroll-host
+docker exec whalerein-access whalerein-access hosts list
+docker exec whalerein-access whalerein-access hosts revoke <host-id>
+```
+
+The printed `whalerein://enroll?...` line is a one-time secret: paste it into
+the Desktop Hub and do not log or store it. External account mode starts no
+admin listener and registers no `/v1/standalone/*` route, so the public port
+answers `404` for every admin path. See
+[docs/deploy.md](../docs/deploy.md#standalone-host-enrollment-and-admin-plane)
+for the contract and the recommended HTTPS ingress templates.
 
 ## Smoke tests
 
@@ -589,12 +607,19 @@ service, login key or license server is required. Keep one Access process per
 installation. Official Cloud regions use explicit external account mode with
 the configured account service trust and regional identity.
 
-For a deployment beyond the loopback development stack, create independent random
-administrator and Host provisioning tokens using a secret manager or
-`openssl rand -hex 32`. Store them outside Git, protect the configuration files,
-and configure TLS.
-The Host provisioning credential authorizes first registration in this local
-installation. Confirm the Host's identity fingerprint when pairing each client.
+For a deployment beyond the loopback development stack, create an independent
+random administrator token using a secret manager or `openssl rand -hex 32`.
+Store it outside Git, protect the configuration files, and configure TLS. The
+Host provisioning token remains a required configuration key for compatibility
+but is no longer a Standalone Host credential.
+
+A Desktop Hub joins the installation by redeeming a one-time
+`whalerein://enroll?...` URI minted with `whalerein-access enroll-host` (run
+inside the container with Compose). The URI expires, is single-use or
+bounded-use, and is stored on the node only as a SHA-256 hash. Enrollment
+returns a one-time per-Host WebSocket credential that the Hub keeps in its
+owner-only service configuration; Access stores only its hash. Confirm the
+Host's identity fingerprint when pairing each client.
 
 If a FINISH response is lost, keep the same client data directory and SecretStore
 and run `whalerein operation recover <id>` before `pairing.claim_ttl` expires. This never needs

@@ -170,18 +170,26 @@ pub fn parse_pairing_uri(value: &str) -> Result<PairingUri, PairingError> {
 
     let access_url =
         whalerein_endpoint::parse_raw(&access).map_err(|_| PairingError::InvalidUri)?;
-    // Match the persisted-configuration policy exactly (length and
-    // HTTPS-or-loopback origin, no query/fragment) on the normalized URL that
-    // will be stored. A profile this parser accepted but configuration
-    // validation later refused would fail only after pairing side effects had
-    // begun.
-    let access_url = crate::api::config::persisted_access_url(access_url.as_str())
-        .map_err(|_| PairingError::InvalidUri)?;
+    // Validate with the Standalone transport policy (plaintext allowed on any
+    // host) on the normalized URL that will be stored. Invitation pairing is
+    // Standalone-only, and the Cloud rule would reject a self-hosted LAN
+    // deployment before the preflight could even report its HTTP warning. A
+    // profile this parser accepted but configuration validation later refused
+    // would fail only after pairing side effects had begun, so the same policy
+    // is used at both points.
+    let access_url = crate::api::config::persisted_access_url_with_policy(
+        access_url.as_str(),
+        whalerein_endpoint::TransportSecurityPolicy::StandaloneFlexible,
+    )
+    .map_err(|_| PairingError::InvalidUri)?;
     let ws_url = match ws {
         Some(value) => {
             // An invitation names a WebSocket endpoint, never an HTTP URL.
-            whalerein_endpoint::parse_websocket_url(&value)
-                .map_err(|_| PairingError::InvalidUri)?;
+            whalerein_endpoint::parse_websocket_url_with_policy(
+                &value,
+                whalerein_endpoint::TransportSecurityPolicy::StandaloneFlexible,
+            )
+            .map_err(|_| PairingError::InvalidUri)?;
             Some(value)
         }
         None => None,
@@ -199,6 +207,47 @@ pub fn parse_pairing_uri(value: &str) -> Result<PairingUri, PairingError> {
         host_id,
         token,
         token_hash_hex,
+    })
+}
+
+/// Preflight one invitation without any I/O or instance mutation.
+///
+/// A shell calls this before starting a pairing attempt: it parses the link,
+/// reports the canonical origin and its plaintext/local-network flags, and
+/// compares it with the origin this instance is already bound to. It never
+/// creates instance state, reads a secret or contacts Access.
+pub fn invitation_preflight(
+    uri: &str,
+    bound_access_url: Option<&str>,
+) -> crate::api::CoreResult<crate::api::InvitationPreflight> {
+    let parsed = parse_pairing_uri(uri).map_err(crate::api::CoreError::from_invitation_parse)?;
+    let access_origin = whalerein_endpoint::canonical_origin(parsed.access_url.clone());
+    let host = parsed.access_url.host_str().unwrap_or_default();
+    let conflicts_with_bound_origin = bound_access_url.and_then(|bound| {
+        if crate::api::config::same_access_origin(parsed.access_url.as_str(), bound) {
+            return None;
+        }
+        let bound_url = crate::api::config::persisted_access_url_with_policy(
+            bound,
+            whalerein_endpoint::TransportSecurityPolicy::StandaloneFlexible,
+        )
+        .ok()?;
+        Some(
+            whalerein_endpoint::canonical_origin(bound_url)
+                .as_str()
+                .to_owned(),
+        )
+    });
+    let ws_is_plaintext = parsed
+        .ws_url
+        .as_deref()
+        .is_some_and(|value| value.to_ascii_lowercase().starts_with("ws://"));
+    Ok(crate::api::InvitationPreflight {
+        access_origin: access_origin.as_str().to_owned(),
+        host_id: parsed.host_id,
+        is_insecure_http: access_origin.scheme() == "http" || ws_is_plaintext,
+        is_local_network: whalerein_endpoint::is_local_network_host(host),
+        conflicts_with_bound_origin,
     })
 }
 
@@ -971,21 +1020,18 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_loopback_plain_http_invitation_origins() {
-        let ws = urlencoding("wss://access.example.test/v1/ws");
+    fn cloud_policy_still_rejects_non_loopback_plain_http_origins() {
+        // The Cloud persisted-URL rule is unchanged: plaintext is loopback-only.
+        // Invitations use the Standalone policy (below); this test pins the
+        // shared grammar so a self-hosted allowance can never leak into Cloud.
         for access in [
             "http://access.example.test",
             "http://access.example.test:8080",
-            "http://access.example.test/base",
             "http://192.168.1.20:8080",
         ] {
-            let uri = format!(
-                "whalerein://pair?v=1&access={}&host=h&token=t&ws={ws}",
-                urlencoding(access)
-            );
             assert!(
-                parse_pairing_uri(&uri).is_err(),
-                "accepted non-loopback plain-HTTP invitation origin {access:?}"
+                crate::api::config::persisted_access_url(access).is_err(),
+                "Cloud policy accepted non-loopback plain-HTTP origin {access:?}"
             );
         }
         for access in [
@@ -993,14 +1039,118 @@ mod tests {
             "http://localhost:8080",
             "http://[::1]:8080",
         ] {
+            assert!(
+                crate::api::config::persisted_access_url(access).is_ok(),
+                "Cloud policy rejected loopback HTTP origin {access:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn standalone_invitations_accept_plain_http_and_plaintext_websockets() {
+        for (access, ws) in [
+            (
+                "http://access.example.test",
+                "wss://access.example.test/v1/ws",
+            ),
+            (
+                "http://access.example.test:8080",
+                "wss://access.example.test:8080/v1/ws",
+            ),
+            ("http://192.168.1.20:8080", "ws://192.168.1.20:8080/v1/ws"),
+            (
+                "http://192.168.1.20:8080/base",
+                "ws://192.168.1.20:8080/v1/ws",
+            ),
+            ("http://127.0.0.1:8080", "ws://127.0.0.1:8080/v1/ws"),
+        ] {
             let uri = format!(
-                "whalerein://pair?v=1&access={}&host=h&token=t&ws={ws}",
-                urlencoding(access)
+                "whalerein://pair?v=1&access={}&host=h&token=t&ws={}",
+                urlencoding(access),
+                urlencoding(ws)
             );
             assert!(
                 parse_pairing_uri(&uri).is_ok(),
-                "rejected loopback HTTP invitation origin {access:?}"
+                "Standalone policy rejected {access:?} with ws {ws:?}"
             );
+        }
+        // The Cloud-origin rule still refuses an unrelated non-loopback
+        // plaintext spelling when no self-hosted policy applies.
+        assert!(crate::api::config::persisted_access_url("http://192.168.1.20:8080").is_err());
+    }
+
+    #[test]
+    fn invitation_preflight_reports_origin_flags_without_side_effects() {
+        let invitation = |access: &str| {
+            format!(
+                "whalerein://pair?v=1&access={}&host=host-1&token=t",
+                urlencoding(access)
+            )
+        };
+        let preflight =
+            invitation_preflight(&invitation("http://192.168.1.20:8080"), None).unwrap();
+        assert_eq!(preflight.access_origin, "http://192.168.1.20:8080/");
+        assert_eq!(preflight.host_id, "host-1");
+        assert!(preflight.is_insecure_http);
+        assert!(preflight.is_local_network);
+        assert!(preflight.conflicts_with_bound_origin.is_none());
+
+        let secure =
+            invitation_preflight(&invitation("https://access.example.test"), None).unwrap();
+        assert!(!secure.is_insecure_http);
+        assert!(!secure.is_local_network);
+        assert!(secure.conflicts_with_bound_origin.is_none());
+
+        // A malformed link is an invitation outcome, never a generic input
+        // failure: the shell asks for a fresh QR.
+        for malformed in [
+            "not a link",
+            "whalerein://pair?v=2&access=https%3A%2F%2Fa.test&host=h&token=t",
+            "whalerein://pair?v=1&host=h&token=t",
+            "whalerein://pair?v=1&access=ftp%3A%2F%2Fa.test&host=h&token=t",
+        ] {
+            assert!(
+                matches!(
+                    invitation_preflight(malformed, None),
+                    Err(crate::api::CoreError::InvitationInvalid)
+                ),
+                "did not classify malformed invitation {malformed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn invitation_preflight_names_a_bound_origin_conflict() {
+        let invitation = |access: &str| {
+            format!(
+                "whalerein://pair?v=1&access={}&host=host-1&token=t",
+                urlencoding(access)
+            )
+        };
+        let bound = "https://bound.example.test/";
+        assert!(
+            invitation_preflight(&invitation("https://bound.example.test"), Some(bound))
+                .unwrap()
+                .conflicts_with_bound_origin
+                .is_none()
+        );
+        let conflict =
+            invitation_preflight(&invitation("https://other.example.test"), Some(bound)).unwrap();
+        assert_eq!(
+            conflict.conflicts_with_bound_origin.as_deref(),
+            Some("https://bound.example.test/")
+        );
+        // Host/port differences are a conflict too, and a plaintext HTTP link is
+        // still just a conflict here; `connect_standalone` refuses the
+        // same-authority downgrade explicitly.
+        for access in [
+            "https://bound.example.test:8443",
+            "http://bound.example.test",
+        ] {
+            assert!(invitation_preflight(&invitation(access), Some(bound))
+                .unwrap()
+                .conflicts_with_bound_origin
+                .is_some());
         }
     }
 
@@ -1076,7 +1226,7 @@ mod tests {
     }
 
     #[test]
-    fn invitation_rejects_non_loopback_plaintext_websocket_endpoints() {
+    fn invitation_accepts_plaintext_websockets_under_the_standalone_policy() {
         let invitation = |ws: &str| {
             format!(
                 "whalerein://pair?v=1&access={}&host=h&token=t&ws={}",
@@ -1084,25 +1234,29 @@ mod tests {
                 urlencoding(ws)
             )
         };
+        // An invitation always names a WebSocket scheme, never an HTTP one.
         for ws in [
-            "ws://access.example.test/v1/ws",
-            "ws://192.168.1.20:8080/v1/ws",
             "http://access.example.test:8080",
+            "https://access.example.test",
         ] {
             assert!(
                 parse_pairing_uri(&invitation(ws)).is_err(),
-                "accepted a non-loopback plaintext invitation WebSocket endpoint {ws:?}"
+                "accepted an HTTP spelling as an invitation WebSocket endpoint {ws:?}"
             );
         }
+        // A self-hosted LAN deployment may use plaintext WebSocket; the
+        // confirmation sheet warns about it through the preflight.
         for ws in [
             "wss://access.example.test/v1/ws",
+            "ws://access.example.test/v1/ws",
+            "ws://192.168.1.20:8080/v1/ws",
             "ws://127.0.0.1:8080/v1/ws",
             "ws://127.0.0.2:8080/v1/ws",
             "ws://127.0.0.3:8080/v1/ws",
         ] {
             assert!(
                 parse_pairing_uri(&invitation(ws)).is_ok(),
-                "rejected a valid loopback invitation WebSocket endpoint {ws:?}"
+                "rejected a valid invitation WebSocket endpoint {ws:?}"
             );
         }
     }

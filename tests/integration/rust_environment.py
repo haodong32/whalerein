@@ -95,7 +95,9 @@ class RustScenario(AccessEnvironment):
             "WHALEREIN_HUB_HOST_KEY_HEX": self.host_key,
             "WHALEREIN_HUB_WS_URL": ws_url or self.ws_url,
             "WHALEREIN_HUB_WS_USER": f"host:{self.host}",
-            "WHALEREIN_HUB_WS_PASSWORD": self.env["WHALEREIN_HOST_PROVISIONING_TOKEN"],
+            # A Standalone Host authenticates with the per-Host credential issued
+            # by enrollment; the shared provisioning token no longer works.
+            "WHALEREIN_HUB_ENROLL_URI": self.mint_enroll_uri(),
             "WHALEREIN_HUB_ACCESS": "http://127.0.0.1:18080",
             "WHALEREIN_DSH_HOME": str(self.directory / "source" / "dsh-home"),
             "WHALEREIN_DSH_BUNDLE": str(ROOT / "host/plugins/dsh-app-server"),

@@ -1650,3 +1650,31 @@ fn an_invitation_from_stdin_is_bounded_and_never_empty() {
         .unwrap()
         .contains("invitation exceeds the input limit"));
 }
+
+/// The executable's `app --json` projection must carry the same `HostRow`
+/// document mobile decodes. A deterministic scenario needs no profile, so this
+/// pins the published stdout shape without touching local config or secrets.
+#[test]
+fn app_json_projects_host_identity_for_mobile_parity() {
+    let result = binary()
+        .args([
+            "app",
+            "--scenario",
+            "conversation.idle-ready",
+            "snapshot",
+            "--store",
+            "shell",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let value = outcome(&result, 0);
+    assert_eq!(value["data"]["schema"], "whalerein/app-state/v1");
+    let host = &value["data"]["snapshot"]["state"]["hosts"][0];
+    assert_eq!(host["host_id"], "host-local");
+    assert_eq!(host["fingerprint"], "fingerprint");
+    assert!(
+        host.get("access_origin").is_none(),
+        "Cloud rows carry no Standalone origin: {host}"
+    );
+}

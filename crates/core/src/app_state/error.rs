@@ -71,6 +71,18 @@ pub enum ErrorCode {
     NotOpen,
     /// A scenario identifier is unknown to this build.
     UnknownScenario,
+    /// The peer presented a TLS certificate this client does not trust.
+    TlsUntrusted,
+    /// The platform denied local-network access.
+    LocalNetworkDenied,
+    /// The invitation belongs to a different self-hosted server than the bound one.
+    ServerMismatch,
+    /// The invitation or enrollment token is past its deadline.
+    InvitationExpired,
+    /// The invitation or enrollment token is invalid or already used.
+    InvitationInvalid,
+    /// A bound HTTPS origin would have to become plaintext HTTP.
+    InsecureDowngrade,
     /// A failure code this build does not classify.
     Other,
 }
@@ -109,6 +121,12 @@ impl ErrorCode {
             Self::StaleCatalog => "stale_catalog",
             Self::NotOpen => "not_open",
             Self::UnknownScenario => "unknown_scenario",
+            Self::TlsUntrusted => "tls_untrusted",
+            Self::LocalNetworkDenied => "local_network_denied",
+            Self::ServerMismatch => "server_mismatch",
+            Self::InvitationExpired => "invitation_expired",
+            Self::InvitationInvalid => "invitation_invalid",
+            Self::InsecureDowngrade => "insecure_downgrade",
             Self::Other => "other",
         }
     }
@@ -201,6 +219,12 @@ impl ErrorCode {
             "stale_catalog" => Self::StaleCatalog,
             "not_open" => Self::NotOpen,
             "unknown_scenario" => Self::UnknownScenario,
+            "tls_untrusted" => Self::TlsUntrusted,
+            "local_network_denied" => Self::LocalNetworkDenied,
+            "server_mismatch" => Self::ServerMismatch,
+            "invitation_expired" => Self::InvitationExpired,
+            "invitation_invalid" => Self::InvitationInvalid,
+            "insecure_downgrade" => Self::InsecureDowngrade,
             _ => Self::Other,
         }
     }
@@ -300,6 +324,14 @@ mod tests {
             ErrorCode::PayloadTooLarge => "invalidInput",
             ErrorCode::RateLimited => "quotaExhausted",
             ErrorCode::NotOpen | ErrorCode::UnknownScenario => "invalidInput",
+            // A TLS trust failure is surfaced as a security failure so the shell
+            // offers the guided CA path instead of a generic retry.
+            ErrorCode::TlsUntrusted => "security",
+            ErrorCode::LocalNetworkDenied => "unavailable",
+            ErrorCode::ServerMismatch => "conflict",
+            ErrorCode::InvitationExpired => "invitationExpired",
+            ErrorCode::InvitationInvalid => "invalidInvitation",
+            ErrorCode::InsecureDowngrade => "invalidInput",
         }
     }
 
@@ -419,6 +451,15 @@ mod tests {
         ("node_unavailable", ErrorCode::Unavailable),
         ("channel_replaced", ErrorCode::Unavailable),
         ("approval_rejected", ErrorCode::Cancelled),
+        // Standalone transport and invitation outcomes. Each has an explicit
+        // recovery path in the shell, so none of them degrades into a generic
+        // unavailable/conflict classification.
+        ("tls_untrusted", ErrorCode::TlsUntrusted),
+        ("local_network_denied", ErrorCode::LocalNetworkDenied),
+        ("server_mismatch", ErrorCode::ServerMismatch),
+        ("invitation_expired", ErrorCode::InvitationExpired),
+        ("invitation_invalid", ErrorCode::InvitationInvalid),
+        ("insecure_downgrade", ErrorCode::InsecureDowngrade),
     ];
 
     #[test]
@@ -458,7 +499,7 @@ mod tests {
         );
     }
 
-    const ALL: [ErrorCode; 29] = [
+    const ALL: [ErrorCode; 35] = [
         ErrorCode::InvalidInput,
         ErrorCode::NotFound,
         ErrorCode::Unauthorized,
@@ -488,6 +529,12 @@ mod tests {
         ErrorCode::StaleCatalog,
         ErrorCode::NotOpen,
         ErrorCode::UnknownScenario,
+        ErrorCode::TlsUntrusted,
+        ErrorCode::LocalNetworkDenied,
+        ErrorCode::ServerMismatch,
+        ErrorCode::InvitationExpired,
+        ErrorCode::InvitationInvalid,
+        ErrorCode::InsecureDowngrade,
     ];
 
     #[test]

@@ -7,7 +7,6 @@ import Observation
 enum AppRoute: Equatable, Sendable {
     case settings
     case diagnostics
-    case invitation
     case serviceSelection
     case conversation
 }

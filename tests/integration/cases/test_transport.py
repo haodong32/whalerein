@@ -19,8 +19,15 @@ PEER = ROOT / "tests/integration/drivers/transport/ws-peer.mjs"
 HOST_ID = "host-fixture"
 
 
-def _device_credential(scenario):
-    """Seed one standalone Device credential in the case database."""
+def _seed_credentials(scenario):
+    """Seed one granted Device and the Host whitelist row for the raw peer.
+
+    A Standalone Host must be enrolled and present its per-Host credential; the
+    shared provisioning token no longer authenticates. The Node peer cannot sign
+    the hybrid enrollment proof, so the fixture writes the same active Host row
+    the enrollment endpoint writes, then the production gate runs unchanged.
+    """
+    host_credential = scenario.enroll_synthetic_host(HOST_ID)
     device_id = "device-" + uuid.uuid4().hex[:16]
     token = uuid.uuid4().hex + uuid.uuid4().hex
     digest = hashlib.sha256(token.encode()).hexdigest()
@@ -32,16 +39,14 @@ def _device_credential(scenario):
         "INSERT INTO grants(host_id,device_id) VALUES ('%s','%s');"
         % (device_id, digest, device_id, HOST_ID, device_id)
     )
-    return device_id, token
+    return device_id, token, host_credential
 
 
-def _run_peer(scenario, mode, *arguments):
+def _run_peer(scenario, mode, *arguments, host_credential):
     settings = {
         **os.environ,
         "WHALEREIN_TEST_WS_URL": scenario.ws_url,
-        "WHALEREIN_TEST_HOST_CREDENTIAL": scenario.env.get(
-            "WHALEREIN_HOST_PROVISIONING_TOKEN", ""
-        ),
+        "WHALEREIN_TEST_HOST_CREDENTIAL": host_credential,
     }
     if getattr(scenario, "ws_ca", None):
         settings["WHALEREIN_TEST_WS_CA"] = str(scenario.ws_ca)
@@ -61,8 +66,11 @@ def _run_peer(scenario, mode, *arguments):
 )
 def test_transport_roundtrip_delivers_and_acknowledges(access_scenario):
     access_scenario.start_access()
-    device_id, token = _device_credential(access_scenario)
-    result = _run_peer(access_scenario, "roundtrip", device_id, token, HOST_ID)
+    device_id, token, host_credential = _seed_credentials(access_scenario)
+    result = _run_peer(
+        access_scenario, "roundtrip", device_id, token, HOST_ID,
+        host_credential=host_credential,
+    )
     assert result.returncode == 0 and "ws-roundtrip-ok" in result.stdout, (
         "roundtrip failed: " + (result.stderr or result.stdout)[-400:]
     )
@@ -73,8 +81,11 @@ def test_transport_roundtrip_delivers_and_acknowledges(access_scenario):
 )
 def test_transport_refuses_foreign_channels(access_scenario):
     access_scenario.start_access()
-    device_id, token = _device_credential(access_scenario)
-    result = _run_peer(access_scenario, "deny", device_id, token, HOST_ID)
+    device_id, token, host_credential = _seed_credentials(access_scenario)
+    result = _run_peer(
+        access_scenario, "deny", device_id, token, HOST_ID,
+        host_credential=host_credential,
+    )
     assert result.returncode == 0 and "ws-deny-ok" in result.stdout, (
         "foreign channel denial failed: " + (result.stderr or result.stdout)[-400:]
     )
@@ -85,8 +96,11 @@ def test_transport_refuses_foreign_channels(access_scenario):
 )
 def test_transport_rejects_unknown_credentials(access_scenario):
     access_scenario.start_access()
-    device_id, _ = _device_credential(access_scenario)
-    result = _run_peer(access_scenario, "bad-token", device_id, "not-a-credential")
+    device_id, _, host_credential = _seed_credentials(access_scenario)
+    result = _run_peer(
+        access_scenario, "bad-token", device_id, "not-a-credential",
+        host_credential=host_credential,
+    )
     assert result.returncode == 0 and "ws-reject-ok" in result.stdout, (
         "credential rejection failed: " + (result.stderr or result.stdout)[-400:]
     )
@@ -101,8 +115,11 @@ def test_transport_tls_roundtrip(access_scenario, tmp_path):
     material = certificate("server")
     access_scenario.configure_tls(material["cert"], material["key"], material["ca"])
     access_scenario.start_access()
-    device_id, token = _device_credential(access_scenario)
-    result = _run_peer(access_scenario, "roundtrip", device_id, token, HOST_ID)
+    device_id, token, host_credential = _seed_credentials(access_scenario)
+    result = _run_peer(
+        access_scenario, "roundtrip", device_id, token, HOST_ID,
+        host_credential=host_credential,
+    )
     assert result.returncode == 0 and "ws-roundtrip-ok" in result.stdout, (
         "TLS roundtrip failed: " + (result.stderr or result.stdout)[-400:]
     )
