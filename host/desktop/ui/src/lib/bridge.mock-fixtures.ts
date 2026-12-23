@@ -37,6 +37,7 @@ export type Scenario =
   | 'standalone-unset'
   | 'standalone'
   | 'standalone-error'
+  | 'standalone-legacy'
   | 'startup-error'
   | 'discovery-error'
   | 'runtime-error'
@@ -75,6 +76,7 @@ export const SCENARIOS = new Set<Scenario>([
   'standalone-unset',
   'standalone',
   'standalone-error',
+  'standalone-legacy',
   'startup-error',
   'discovery-error',
   'runtime-error',
@@ -539,7 +541,10 @@ export function demoAgents(scenario: Scenario): MockAgent[] {
 
 export function initialServiceSettings(scenario: Scenario, debug: boolean): ServiceSettings {
   const standalone =
-    scenario === 'standalone' || scenario === 'standalone-unset' || scenario === 'standalone-error';
+    scenario === 'standalone' ||
+    scenario === 'standalone-unset' ||
+    scenario === 'standalone-error' ||
+    scenario === 'standalone-legacy';
   // Only the explicit sign-in/expiry/error scenarios are signed out; agent
   // and diagnostic scenarios represent an owner with an active Cloud session.
   const signedOut = [
@@ -557,15 +562,30 @@ export function initialServiceSettings(scenario: Scenario, debug: boolean): Serv
     allowEnvironmentSelection: debug,
     accountEmail: signedIn ? 'operator@example.test' : null,
     standaloneRelay:
-      scenario === 'standalone' || scenario === 'standalone-error'
+      scenario === 'standalone' ||
+      scenario === 'standalone-error' ||
+      scenario === 'standalone-legacy'
         ? 'relay.example.test:8443'
+        : null,
+    // The deprecated host:port relay is still in service.json, but the new
+    // self-hosted profile was never enrolled.
+    legacyStandaloneRelay: scenario === 'standalone-legacy',
+    standalone:
+      scenario === 'standalone' || scenario === 'standalone-error'
+        ? {
+            accessOrigin: 'https://access.example.test',
+            displayName: 'Studio Mac',
+            hostId: 'host-test-1',
+            authorityId: 'standalone:host-test-1',
+            caConfigured: scenario === 'standalone-error'
+          }
         : null,
     hostName: 'Studio Mac',
     hostId: 'host-test-1',
     fingerprint: 'A4F29C0188E37B1D',
     error:
       scenario === 'standalone-error'
-        ? 'Could not read the configured relay CA.'
+        ? 'The self-hosted server configuration could not be read.'
         : scenario === 'startup-error'
           ? STARTUP_FAILURE_DETAIL
           : undefined
@@ -633,7 +653,8 @@ export function initialCloud(scenario: Scenario): MockCloud {
   if (
     scenario === 'standalone-unset' ||
     scenario === 'standalone' ||
-    scenario === 'standalone-error'
+    scenario === 'standalone-error' ||
+    scenario === 'standalone-legacy'
   ) {
     // Standalone mode reports CloudState::Disabled even with a configured or
     // active standalone relay.

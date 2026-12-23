@@ -3,6 +3,8 @@ import {
   count,
   isRelayAddress,
   projectDiagnosticsEndpoint,
+  projectEnrollResult,
+  projectEnrollUriInfo,
   projectIncarnation,
   projectOwnerSnapshot,
   projectRuntimeSnapshot,
@@ -42,6 +44,12 @@ interface BridgeCall {
 /** Browser-only controls used by the Playwright acceptance suite. */
 interface HubMockControl {
   readonly calls: BridgeCall[];
+  /** Choose the outcome of the next three-step enrollment diagnostic. */
+  setEnrollOutcome(outcome: EnrollOutcome): void;
+  /** Reject the next `enroll_standalone_server` call without a diagnostic result. */
+  failNextEnroll(): void;
+  setDisplayNameFailure(enabled: boolean): void;
+  setDisconnectFailure(enabled: boolean): void;
   setPairingState(state: PairingState, detail?: string | null): void;
   finishPairingClaim(): void;
   /** Approve or reject the pending claim from another owner surface (tray/Settings). */
@@ -87,6 +95,9 @@ interface HubMockControl {
   resetCalls(): void;
 }
 
+export type EnrollOutcome =
+  'ok' | 'tls_fail' | 'ws_fail' | 'expired' | 'used' | 'rate_limited' | 'lan_timeout';
+
 declare global {
   interface Window {
     __whaleReinHubMock?: HubMockControl;
@@ -105,6 +116,148 @@ interface BridgeHold {
 const MOCK_DIAGNOSTICS_ENDPOINT = '127.0.0.1:39471';
 const MOCK_PAIRING_URI =
   'whalerein://pair?v=1&access=https%3A%2F%2Faccess.example.test&host=host-test-1&token=0123456789abcdef0123456789abcdef&exp=4102444800';
+const ENROLL_URI_PATTERN = /^whalerein:\/\/enroll\?([^#]*)$/i;
+
+/** Mirror the shared enrollment parser. The token is validated, never returned. */
+function parseEnrollUri(raw: string): {
+  accessOrigin: string;
+  hasToken: boolean;
+  isInsecureHttp: boolean;
+  isValid: boolean;
+} {
+  const match = ENROLL_URI_PATTERN.exec(raw.trim());
+  if (!match) return { accessOrigin: '', hasToken: false, isInsecureHttp: false, isValid: false };
+  const params = new URLSearchParams(match[1]);
+  let accessOrigin = '';
+  const access = params.get('access') ?? '';
+  if (access && !/[\s\u0000-\u001f\u007f]/.test(access)) {
+    try {
+      const url = new URL(access);
+      if (
+        (url.protocol === 'http:' || url.protocol === 'https:') &&
+        !url.username &&
+        !url.password &&
+        (url.pathname === '' || url.pathname === '/') &&
+        !url.search &&
+        !url.hash
+      )
+        accessOrigin = `${url.protocol}//${url.host}`;
+    } catch {
+      // A malformed Access URL is rejected below like the Rust parser does.
+    }
+  }
+  const token = params.get('token') ?? '';
+  const hasToken = /^[A-Za-z0-9_-]{43}$/.test(token);
+  return {
+    accessOrigin,
+    hasToken,
+    isInsecureHttp: accessOrigin.startsWith('http://'),
+    isValid: params.get('v') === '1' && accessOrigin !== '' && hasToken
+  };
+}
+
+function originLabel(origin: string): string {
+  try {
+    return new URL(origin).host;
+  } catch {
+    return origin;
+  }
+}
+
+function enrollStepWire(outcome: EnrollOutcome, origin: string): Array<Record<string, unknown>> {
+  const label = originLabel(origin);
+  const transportOk = {
+    id: 'transport',
+    status: 'ok',
+    message: `Reached ${label} and trusted its certificate.`
+  };
+  const tokenOk = {
+    id: 'token',
+    status: 'ok',
+    message: 'The enrollment code was redeemed and this Host is now trusted.'
+  };
+  const wsOk = {
+    id: 'ws',
+    status: 'ok',
+    message: `The WebSocket relay at ${label} answered the handshake.`
+  };
+  const skipped = (id: 'token' | 'ws', reason: string) => ({
+    id,
+    status: 'skipped',
+    message: `Not run because ${reason}.`
+  });
+  switch (outcome) {
+    case 'tls_fail':
+      return [
+        {
+          id: 'transport',
+          status: 'failed',
+          code: 'tls_untrusted',
+          message: `The TLS certificate for ${label} is not trusted by this computer.`
+        },
+        skipped('token', 'the server address could not be checked'),
+        skipped('ws', 'the server address could not be checked')
+      ];
+    case 'lan_timeout':
+      return [
+        {
+          id: 'transport',
+          status: 'failed',
+          code: 'lan_timeout',
+          message: `The connection to ${label} timed out.`
+        },
+        skipped('token', 'the server address could not be checked'),
+        skipped('ws', 'the server address could not be checked')
+      ];
+    case 'expired':
+      return [
+        transportOk,
+        {
+          id: 'token',
+          status: 'failed',
+          code: 'token_expired',
+          message: 'This enrollment code expired before it was redeemed.'
+        },
+        skipped('ws', 'the enrollment code was rejected')
+      ];
+    case 'used':
+      return [
+        transportOk,
+        {
+          id: 'token',
+          status: 'failed',
+          code: 'token_used',
+          message: 'This enrollment code was already used by another Host.'
+        },
+        skipped('ws', 'the enrollment code was rejected')
+      ];
+    case 'rate_limited':
+      return [
+        transportOk,
+        {
+          id: 'token',
+          status: 'failed',
+          code: 'rate_limited',
+          message:
+            'Too many enrollment attempts from this address; the server is rate limiting requests.'
+        },
+        skipped('ws', 'the enrollment code was rejected')
+      ];
+    case 'ws_fail':
+      return [
+        transportOk,
+        tokenOk,
+        {
+          id: 'ws',
+          status: 'failed',
+          code: 'ws_upgrade_failed',
+          message: `${label} answered HTTP but rejected the WebSocket handshake.`
+        }
+      ];
+    default:
+      return [transportOk, tokenOk, wsOk];
+  }
+}
 
 export function createMockBridge(): HubBridge {
   const params = new URLSearchParams(window.location.search);
@@ -141,6 +294,10 @@ export function createMockBridge(): HubBridge {
   let nativeConfirmation = true;
   let remoteDisableUnavailable = false;
   let failNextPairingCancel = false;
+  let enrollOutcome: EnrollOutcome = 'ok';
+  let rejectNextEnroll = false;
+  let displayNameFailure = false;
+  let disconnectFailure = false;
 
   function notify() {
     window.dispatchEvent(new Event(HUB_STATE_CHANGED));
@@ -434,13 +591,16 @@ export function createMockBridge(): HubBridge {
       service.mode = mode;
       service.cloudEnvironment = cloudEnvironment;
       service.error = undefined;
-      cloud = initialCloud(
-        mode === 'standalone' && service.standaloneRelay
-          ? 'standalone'
-          : mode === 'cloud' && service.accountEmail
-            ? 'cloud'
-            : 'signed-out'
-      );
+      if (mode === 'standalone') {
+        // Entering Standalone always starts a new enrollment: the deprecated
+        // relay profile and any previous server binding do not carry over.
+        service.standalone = null;
+        service.legacyStandaloneRelay = false;
+        service.standaloneRelay = null;
+        cloud = initialCloud('standalone-unset');
+      } else {
+        cloud = initialCloud(service.accountEmail ? 'cloud' : 'signed-out');
+      }
       notify();
     },
     async setStandaloneRelay(address) {
@@ -451,6 +611,98 @@ export function createMockBridge(): HubBridge {
       service.standaloneRelay = address || null;
       service.error = undefined;
       cloud = initialCloud(address ? 'standalone' : 'standalone-unset');
+      notify();
+    },
+    async parseStandaloneEnrollUri(raw) {
+      // The raw code carries a one-time token, so the recorded call keeps no
+      // arguments. Only the projected `hasToken` flag ever leaves this method.
+      record('parse_standalone_enroll_uri');
+      await wait();
+      return projectEnrollUriInfo(parseEnrollUri(raw));
+    },
+    async enrollStandaloneServer(input) {
+      // Same rule as the parser: never record the enroll URI or CA contents.
+      record('enroll_standalone_server', {
+        displayName: input.displayName,
+        hasCa: Boolean(input.caPem?.trim())
+      });
+      await wait();
+      ensureNetwork();
+      if (rejectNextEnroll) {
+        rejectNextEnroll = false;
+        throw new HubBridgeError('The local service did not accept the enrollment request.');
+      }
+      const parsed = parseEnrollUri(input.enrollUri);
+      if (!parsed.isValid) {
+        return projectEnrollResult({
+          steps: [
+            {
+              id: 'transport',
+              status: 'failed',
+              code: 'invalid_request',
+              message: 'The enrollment code is not valid.'
+            },
+            {
+              id: 'token',
+              status: 'skipped',
+              message: 'Not run because the server address could not be checked.'
+            },
+            {
+              id: 'ws',
+              status: 'skipped',
+              message: 'Not run because the server address could not be checked.'
+            }
+          ],
+          server: null
+        });
+      }
+      const displayName = input.displayName.trim().slice(0, 120) || 'WhaleRein Hub';
+      const steps = enrollStepWire(enrollOutcome, parsed.accessOrigin);
+      if (enrollOutcome !== 'ok') return projectEnrollResult({ steps, server: null });
+      service.mode = 'standalone';
+      service.accountEmail = null;
+      service.legacyStandaloneRelay = false;
+      service.standaloneRelay = null;
+      service.error = undefined;
+      service.hostName = displayName;
+      service.hostId = 'host-test-1';
+      service.standalone = {
+        accessOrigin: parsed.accessOrigin,
+        displayName,
+        hostId: 'host-test-1',
+        authorityId: 'standalone:host-test-1',
+        caConfigured: Boolean(input.caPem?.trim())
+      };
+      cloud = initialCloud('standalone');
+      notify();
+      return projectEnrollResult({ steps, server: service });
+    },
+    async updateStandaloneDisplayName(name) {
+      record('update_standalone_display_name', { name });
+      await wait();
+      ensureNetwork();
+      if (displayNameFailure)
+        throw new HubBridgeError('The display name could not be saved. Try again.');
+      const trimmed = name.trim();
+      if (!trimmed) throw new HubBridgeError('Enter a display name.');
+      if (!service.standalone)
+        throw new HubBridgeError('No self-hosted server is connected to this Hub.');
+      const displayName = trimmed.slice(0, 120);
+      service.standalone = { ...service.standalone, displayName };
+      service.hostName = displayName;
+      notify();
+    },
+    async disconnectStandaloneServer() {
+      record('disconnect_standalone_server');
+      await wait();
+      ensureNetwork();
+      if (disconnectFailure)
+        throw new HubBridgeError('The self-hosted server could not be disconnected. Try again.');
+      service.standalone = null;
+      service.legacyStandaloneRelay = false;
+      service.standaloneRelay = null;
+      service.error = undefined;
+      cloud = initialCloud('standalone-unset');
       notify();
     },
     async beginCloudSignIn() {
@@ -609,12 +861,17 @@ export function createMockBridge(): HubBridge {
       ensureNetwork();
       if (scenario === 'standalone-unset') {
         throw new HubBridgeError(
-          'Standalone pairing requires Access. Start WhaleRein Hub with WHALEREIN_HUB_ACCESS set to your Access URL and configure the relay in Advanced, then try again.'
+          'This Hub is not connected to a self-hosted server. Connect one from Settings, then try again.'
         );
       }
       if (scenario === 'standalone-error') {
         throw new HubBridgeError(
-          'Standalone pairing requires a configured relay. Set the relay address in Advanced, then try again.'
+          'The self-hosted server configuration could not be read. Re-enroll the server in Advanced, then try again.'
+        );
+      }
+      if (scenario === 'standalone-legacy') {
+        throw new HubBridgeError(
+          'This Hub was configured with an old relay address. Re-enroll it with a new enrollment code, then try again.'
         );
       }
       activePairing = true;
@@ -668,6 +925,18 @@ export function createMockBridge(): HubBridge {
 
   const control: HubMockControl = {
     calls,
+    setEnrollOutcome(outcome) {
+      enrollOutcome = outcome;
+    },
+    failNextEnroll() {
+      rejectNextEnroll = true;
+    },
+    setDisplayNameFailure(enabled) {
+      displayNameFailure = enabled;
+    },
+    setDisconnectFailure(enabled) {
+      disconnectFailure = enabled;
+    },
     finishPairingClaim() {
       ownerClaims = [claimFixture];
       notify();

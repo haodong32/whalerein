@@ -6,9 +6,12 @@
     safeDetail,
     type OwnerPairingRequest,
     type PairingInfo,
-    type PairingStatus
+    type PairingStatus,
+    type ServiceSettings
   } from '../lib/bridge';
   import { formatExpiry, formatFingerprint, invitationDisplay, pairingLabel } from '../lib/format';
+  import { LEGACY_RELAY_HINT, serverOrigin } from '../lib/standalone';
+  import { copyText } from '../lib/desktop';
   import PairingRequests from '../components/PairingRequests.svelte';
   import PairingQr from '../components/PairingQr.svelte';
 
@@ -38,6 +41,10 @@
   // anything, and the next invitation may only start after this is cleared.
   let closing = false;
   let requests = $state<OwnerPairingRequest[]>([]);
+  let service = $state<ServiceSettings | null>(null);
+
+  const legacy = $derived(service?.legacyStandaloneRelay === true);
+  const origin = $derived(service ? serverOrigin(service) : '');
 
   const stateLabel = $derived(
     pairingLabel(
@@ -300,8 +307,24 @@
     else void closeWindow();
   }
 
+  async function openAdvanced() {
+    try {
+      await bridge.openAdvancedWindow();
+    } catch (error) {
+      toast.error(safeDetail(error));
+    }
+  }
+
   onMount(() => {
     void tick().then(() => document.getElementById('window-title')?.focus());
+    // The server origin and the deprecated-relay marker drive copy only; a
+    // failed read leaves the pairing flow untouched.
+    void bridge
+      .serviceSettings()
+      .then((value) => {
+        service = value;
+      })
+      .catch(() => {});
     void begin();
     let unsubscribe: (() => void) | undefined;
     let destroyed = false;
@@ -334,6 +357,13 @@
   <div class="hub-content">
     <h1 id="window-title" class="sr-only" tabindex="-1">Pair a device</h1>
 
+    {#if legacy}
+      <Notice tone="warning" title="Older relay configuration" live>
+        <p>{LEGACY_RELAY_HINT}</p>
+        <Button size="sm" variant="secondary" onclick={openAdvanced}>Open Advanced settings</Button>
+      </Notice>
+    {/if}
+
     {#if phase === 'loading'}
       <Notice loading title="Preparing a Standalone invitation" live>
         Asking the local Hub service for a fresh invitation…
@@ -342,8 +372,7 @@
       <Notice tone="danger" title="Standalone pairing couldn't start" live>
         <p>{errorText}</p>
         <p class="remediation">
-          Check that Standalone is selected and that WhaleRein Hub has a relay and
-          WHALEREIN_HUB_ACCESS configured, then try again.
+          Connect this Hub to a self-hosted server in Settings, then create a new invitation.
         </p>
       </Notice>
       <div class="state-actions">
@@ -360,7 +389,9 @@
           <code class="fingerprint">
             {formatFingerprint(pairing.fingerprint) || 'Not reported'}
           </code>
-          <p class="identity-meta">Standalone mode · no account required</p>
+          <p class="identity-meta">
+            {origin ? `${origin} · no account required` : 'Standalone mode · no account required'}
+          </p>
         </Card>
       {/if}
 
@@ -379,6 +410,15 @@
               <p class="fact-label">{invitation.isLink ? 'Invitation' : 'Invitation code'}</p>
               <code class="invitation" class:link={invitation.isLink}>{invitation.text}</code>
               {#if invitation.isLink}
+                <div class="row-actions">
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onclick={() => copyText(pairing?.invitation ?? '', 'Invite link')}
+                  >
+                    Copy invite link
+                  </Button>
+                </div>
                 <p class="pairing-hint muted">
                   The QR code carries this one-time invitation. It is shown only in this window.
                 </p>
@@ -419,7 +459,7 @@
         <Notice tone="danger" title="Pairing stopped" live>
           <p>{errorText}</p>
           <p class="remediation">
-            Close this window and reopen Standalone pairing from the tray, then try again.
+            Close this window, reconnect the self-hosted server in Settings, then try again.
           </p>
         </Notice>
         <div class="state-actions">

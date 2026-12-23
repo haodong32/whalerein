@@ -384,8 +384,8 @@ body {
   grid-template-columns: var(--qr-columns, repeat(11, 1fr));
   grid-auto-rows: 1fr;
   gap: 0;
-  width: 118px;
-  height: 118px;
+  width: 140px;
+  height: 140px;
   padding: 8px;
   border: 1px solid var(--wr-line);
   border-radius: 8px;

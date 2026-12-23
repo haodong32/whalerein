@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte';
+  import { onMount } from 'svelte';
   import { Button, Input, Notice, toast } from '@whalerein/ui';
   import {
     bridge,
@@ -10,21 +10,34 @@
   } from '../lib/bridge';
   import { formatFingerprint, formatUptime, snapshotUptimeSeconds } from '../lib/format';
   import { copyText, liveDeviceImpact } from '../lib/desktop';
+  import {
+    LEGACY_RELAY_HINT,
+    normalizeDisplayName,
+    serverConfigured,
+    serverDisplayName,
+    serverOrigin
+  } from '../lib/standalone';
+  import StandaloneEnrollModal from '../components/StandaloneEnrollModal.svelte';
   import StatusBar from '../components/StatusBar.svelte';
 
   let settings = $state<ServiceSettings | null>(null);
   let snapshot = $state<RuntimeSnapshot | null>(null);
   let diagnostics = $state<DiagnosticsEndpoint | null>(null);
   let error = $state('');
-  let relayError = $state<string | undefined>(undefined);
-  let relay = $state('');
-  let relayField: HTMLInputElement | null = $state(null);
-  let dirty = $state(false);
+  let nameDraft = $state('');
+  let nameDirty = $state(false);
+  let renameError = $state<string | undefined>(undefined);
+  let enrollOpen = $state(false);
   let busy = $state(false);
   let currentRequest = 0;
   let destroyed = false;
 
   const standalone = $derived(settings?.mode === 'standalone');
+  const legacy = $derived(settings?.legacyStandaloneRelay === true);
+  const configured = $derived(settings ? serverConfigured(settings) : false);
+  const origin = $derived(settings ? serverOrigin(settings) : '');
+  const displayName = $derived(settings ? serverDisplayName(settings) : '');
+  const caConfigured = $derived(settings?.standalone?.caConfigured === true);
 
   async function refresh() {
     const request = ++currentRequest;
@@ -36,7 +49,7 @@
     if (destroyed || currentRequest !== request) return;
     if (service.status === 'fulfilled') {
       settings = service.value;
-      if (!dirty) relay = service.value.standaloneRelay ?? '';
+      if (!nameDirty) nameDraft = service.value.standalone?.displayName ?? '';
       error = '';
     } else {
       error = safeDetail(service.reason);
@@ -53,16 +66,15 @@
       const owner = await bridge.ownerSnapshot();
       const title = standalone ? 'Use WhaleRein Cloud?' : 'Switch to Standalone?';
       const message = standalone
-        ? 'This computer will stop using the Standalone relay.'
-        : 'This computer will use your configured relay instead of WhaleRein Cloud.';
+        ? 'This computer will stop using the self-hosted server.'
+        : 'This computer will use a self-hosted WhaleRein Access server that you enroll next.';
       if (!(await bridge.confirmNative(title, message + liveDeviceImpact(owner.clients.length))))
         return;
       await bridge.switchServiceMode(mode, settings.cloudEnvironment);
-      dirty = false;
-      relayError = undefined;
+      nameDirty = false;
       await refresh();
-      await tick();
-      if (mode === 'standalone' && !settings.standaloneRelay) relayField?.focus();
+      // A fresh Standalone profile has no server yet: offer enrollment right away.
+      if (mode === 'standalone' && !settings?.standalone) enrollOpen = true;
     } catch (cause) {
       toast.error(safeDetail(cause));
     } finally {
@@ -70,20 +82,51 @@
     }
   }
 
-  async function saveRelay(event: SubmitEvent) {
+  async function rename(event: SubmitEvent) {
     event.preventDefault();
     if (busy) return;
+    const name = normalizeDisplayName(nameDraft);
+    if (!name) {
+      renameError = 'Enter a display name of 120 characters or fewer.';
+      return;
+    }
     busy = true;
-    relayError = undefined;
+    renameError = undefined;
     try {
-      await bridge.setStandaloneRelay(relay.trim());
-      dirty = false;
+      await bridge.updateStandaloneDisplayName(name);
+      nameDirty = false;
       await refresh();
     } catch (cause) {
-      relayError = safeDetail(cause);
+      renameError = safeDetail(cause);
     } finally {
       busy = false;
     }
+  }
+
+  async function disconnectServer() {
+    if (busy) return;
+    busy = true;
+    try {
+      const owner = await bridge.ownerSnapshot();
+      if (
+        !(await bridge.confirmNative(
+          'Disconnect the self-hosted server?',
+          `This Hub will stop relaying through ${displayName || 'the self-hosted server'}.${liveDeviceImpact(owner.clients.length)}`
+        ))
+      )
+        return;
+      await bridge.disconnectStandaloneServer();
+      nameDirty = false;
+      await refresh();
+    } catch (cause) {
+      toast.error(safeDetail(cause));
+    } finally {
+      busy = false;
+    }
+  }
+
+  function openEnroll() {
+    enrollOpen = true;
   }
 
   async function exportDiagnostics() {
@@ -135,9 +178,9 @@
         <div class="inset-group">
           <div class="inset-row">
             <div class="row-copy">
-              <strong>{standalone ? 'Standalone' : 'WhaleRein Cloud'}</strong>
+              <strong>{standalone ? 'Self-hosted (Standalone)' : 'WhaleRein Cloud'}</strong>
               {#if !standalone}<small>
-                  Use Standalone only for self-hosted or local relays.
+                  Use Standalone only for a self-hosted WhaleRein Access server.
                 </small>{/if}
             </div>
             <Button size="sm" variant="secondary" disabled={busy} onclick={switchMode}>
@@ -145,35 +188,87 @@
             </Button>
           </div>
           {#if standalone}
-            <form class="inset-row relay-form" onsubmit={saveRelay}>
-              <div class="row-copy">
-                <label for="relay-address">Relay address</label>
-                {#if !settings.standaloneRelay}<small>Relay address unset</small>{/if}
+            {#if legacy}
+              <div class="inset-row">
+                <div class="row-copy">
+                  <strong>
+                    <span class="status-dot status-dot--warning"></span> Older relay configuration
+                  </strong>
+                  <small>{LEGACY_RELAY_HINT}</small>
+                </div>
+                <div class="row-actions">
+                  <Button size="sm" disabled={busy} onclick={openEnroll}>
+                    Re-enroll with a new code
+                  </Button>
+                </div>
               </div>
-              <div class="row-copy relay-field">
-                <Input
-                  id="relay-address"
-                  placeholder="host:port"
-                  autocomplete="off"
-                  bind:ref={relayField}
-                  bind:value={relay}
-                  oninput={() => {
-                    dirty = true;
-                  }}
-                  aria-describedby={relayError ? 'relay-error' : undefined}
-                  aria-invalid={Boolean(relayError)}
-                />
-                {#if relayError}<small id="relay-error" role="alert">{relayError}</small>{/if}
+            {:else if !settings.standalone}
+              <div class="inset-row">
+                <div class="row-copy">
+                  <strong>No self-hosted server connected</strong>
+                  <small>Enroll this Hub with a code from your server to use Standalone.</small>
+                </div>
+                <div class="row-actions">
+                  <Button size="sm" disabled={busy} onclick={openEnroll}>Connect server…</Button>
+                </div>
               </div>
-              <Button
-                size="sm"
-                variant="secondary"
-                type="submit"
-                disabled={busy || (!dirty && !settings.error)}
-              >
-                Apply
-              </Button>
-            </form>
+            {:else}
+              <div class="inset-row">
+                <div class="row-copy">
+                  <strong>
+                    <span class="status-dot" data-ready={configured}></span>
+                    {origin}
+                  </strong>
+                  <small>Display name · {displayName}</small>
+                  <small>
+                    {caConfigured
+                      ? 'Custom CA certificate imported'
+                      : 'Uses the system certificate trust store'}
+                  </small>
+                </div>
+                <div class="row-actions">
+                  <Button size="sm" variant="secondary" disabled={busy} onclick={openEnroll}>
+                    Change server or CA…
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="danger-ghost"
+                    disabled={busy}
+                    onclick={disconnectServer}
+                  >
+                    Disconnect server…
+                  </Button>
+                </div>
+              </div>
+              <form class="inset-row rename-form" onsubmit={rename}>
+                <div class="row-copy">
+                  <label for="display-name">Display name</label>
+                  {#if renameError}<small id="rename-error" role="alert">{renameError}</small>{/if}
+                </div>
+                <div class="row-copy rename-field">
+                  <Input
+                    id="display-name"
+                    bind:value={nameDraft}
+                    autocomplete="off"
+                    maxlength={120}
+                    disabled={busy}
+                    oninput={() => {
+                      nameDirty = true;
+                    }}
+                    aria-describedby={renameError ? 'rename-error' : undefined}
+                    aria-invalid={Boolean(renameError)}
+                  />
+                </div>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  type="submit"
+                  disabled={busy || !nameDirty || !normalizeDisplayName(nameDraft)}
+                >
+                  Save name
+                </Button>
+              </form>
+            {/if}
           {/if}
         </div>
         {#if settings.error}<Notice tone="danger" live>{settings.error}</Notice>{/if}
@@ -264,8 +359,14 @@
   <StatusBar version={snapshot?.build.version} hostname={settings?.hostName} />
 </main>
 
+<StandaloneEnrollModal
+  bind:open={enrollOpen}
+  defaultDisplayName={settings?.hostName ?? 'WhaleRein Hub'}
+  onEnrolled={refresh}
+/>
+
 <style>
-  .relay-field {
+  .rename-field {
     flex: 1 1 8rem;
   }
   .host-facts {

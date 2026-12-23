@@ -9,6 +9,11 @@ import type {
   CodexConnection,
   DiagnosticsEndpoint,
   DshAppServerHealth,
+  EnrollResult,
+  EnrollStep,
+  EnrollStepId,
+  EnrollStepStatus,
+  EnrollUriInfo,
   ErrorLayer,
   OwnerSnapshot,
   PairingInfo,
@@ -25,6 +30,7 @@ import type {
   SnapshotWatch,
   SourceControl,
   SourceControlStatus,
+  StandaloneServerInfo,
   WatchState
 } from './bridge.types';
 
@@ -45,6 +51,26 @@ const SECRET_PATTERNS: Array<[RegExp, string]> = [
   [/(^|[\s("'=])\/(?:[^\s"'<>]+)/g, '$1[redacted path]'],
   [/\b[^\s"'<>]*\.(?:sock|socket|pem|key)\b/gi, '[redacted path]'],
   [/\b(?:localhost|(?:\d{1,3}\.){3}\d{1,3})(?::\d+)?\b/gi, '[redacted endpoint]']
+];
+
+// Diagnostics steps explain transport failures ("certificate for 192.168.1.10
+// is not trusted"), so their display-safe text may name an endpoint. Credential
+// material may still never cross the boundary, so only the secret patterns are
+// applied here; the endpoint/path patterns are deliberately left out.
+const [
+  PEM_SECRET_PATTERN,
+  ,
+  AUTHORIZATION_SECRET_PATTERN,
+  BEARER_SECRET_PATTERN,
+  KEY_VALUE_SECRET_PATTERN,
+  TOKEN_PREFIX_SECRET_PATTERN
+] = SECRET_PATTERNS;
+const DIAGNOSTIC_SECRET_PATTERNS: Array<[RegExp, string]> = [
+  PEM_SECRET_PATTERN,
+  AUTHORIZATION_SECRET_PATTERN,
+  BEARER_SECRET_PATTERN,
+  KEY_VALUE_SECRET_PATTERN,
+  TOKEN_PREFIX_SECRET_PATTERN
 ];
 
 /**
@@ -73,6 +99,19 @@ export function safeDetail(error: unknown): string {
           ? String((error as { message: unknown }).message)
           : '';
   return safeText(raw, 180) || 'The WhaleRein Hub service did not complete the request.';
+}
+
+/**
+ * Display-safe text for one enrollment diagnostic step. Rust supplies
+ * human-readable, endpoint-bearing copy; only credential material is stripped
+ * here so a buggy source cannot surface an enrollment or admin token.
+ */
+export function safeStepMessage(value: unknown, limit = 240): string {
+  if (typeof value !== 'string') return '';
+  let result = value;
+  for (const [pattern, replacement] of DIAGNOSTIC_SECRET_PATTERNS)
+    result = result.replace(pattern, replacement);
+  return result.replace(/\s+/g, ' ').trim().slice(0, limit);
 }
 
 const CLOUD_ENVIRONMENTS = new Set<CloudEnvironment>(['local', 'staging', 'production']);
@@ -127,6 +166,8 @@ const SIGN_IN_STATES = new Set<SignInView['state']>([
   'expired',
   'error'
 ]);
+const ENROLL_STEP_IDS = new Set<EnrollStepId>(['transport', 'token', 'ws']);
+const ENROLL_STEP_STATUSES = new Set<EnrollStepStatus>(['ok', 'failed', 'skipped']);
 const HOST_OR_DEVICE_ID_LIMIT = 200;
 const KEY_ID_LIMIT = 128;
 // Snapshots from the runtime use snake_case. Some bridge producers already
@@ -183,6 +224,29 @@ function safeHttpUrl(raw: unknown): string {
     // An unusable sign-in URL is dropped instead of rendered.
   }
   return '';
+}
+
+/**
+ * A display-safe absolute `http(s)` origin: no credentials, path, query or
+ * fragment. The self-hosted server is named by this value in copy, so it must
+ * round-trip through the same normalization the Rust validator applies.
+ */
+function safeOrigin(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const value = raw.trim();
+  if (!value || value.length > 2048) return '';
+  if (/[\s\u0000-\u001f\u007f]/.test(value)) return '';
+  if (!hasExplicitAuthority(value)) return '';
+  try {
+    const url = new URL(value);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return '';
+    if (url.username || url.password) return '';
+    if (url.pathname !== '' && url.pathname !== '/') return '';
+    if (url.search || url.hash) return '';
+    return `${url.protocol}//${url.host}`;
+  } catch {
+    return '';
+  }
 }
 
 const RELAY_ADDRESS = /^(\[[^\]]+\]|[^:]+):(\d{1,5})$/;
@@ -251,10 +315,65 @@ export function projectServiceSettings(raw: unknown): ServiceSettings {
     allowEnvironmentSelection,
     accountEmail: safeText(value.accountEmail, 254) || null,
     standaloneRelay: typeof relay === 'string' && isRelayAddress(relay) ? relay.trim() : null,
+    legacyStandaloneRelay: value.legacyStandaloneRelay === true,
+    standalone: projectStandaloneServer(value.standalone),
     hostName: safeText(value.hostName, 255) || null,
     hostId: wireId(value.hostId, HOST_OR_DEVICE_ID_LIMIT),
     fingerprint: safeText(value.fingerprint, 128) || null,
     error: safeText(value.error, 200) || undefined
+  };
+}
+
+function projectStandaloneServer(raw: unknown): StandaloneServerInfo | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const value = raw as Record<string, unknown>;
+  const accessOrigin = safeOrigin(value.accessOrigin);
+  const hostId = wireId(value.hostId, HOST_OR_DEVICE_ID_LIMIT);
+  if (!accessOrigin || !hostId) return null;
+  return {
+    accessOrigin,
+    displayName: safeText(value.displayName, 120) || 'WhaleRein Hub',
+    hostId,
+    authorityId: wireId(value.authorityId),
+    caConfigured: value.caConfigured === true
+  };
+}
+
+export function projectEnrollUriInfo(raw: unknown): EnrollUriInfo {
+  const value = (raw ?? {}) as Record<string, unknown>;
+  const accessOrigin = safeOrigin(value.accessOrigin);
+  const hasToken = value.hasToken === true;
+  const isValid = value.isValid === true && hasToken && accessOrigin !== '';
+  return {
+    accessOrigin,
+    hasToken,
+    isInsecureHttp: accessOrigin
+      ? accessOrigin.startsWith('http://')
+      : value.isInsecureHttp === true,
+    isValid
+  };
+}
+
+function projectEnrollStep(raw: unknown): EnrollStep | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const value = raw as Record<string, unknown>;
+  const id = value.id as EnrollStepId;
+  const status = value.status as EnrollStepStatus;
+  if (!ENROLL_STEP_IDS.has(id) || !ENROLL_STEP_STATUSES.has(status)) return null;
+  const code =
+    typeof value.code === 'string' && /^[a-z0-9_]{1,64}$/.test(value.code) ? value.code : null;
+  return { id, status, code, message: safeStepMessage(value.message) };
+}
+
+export function projectEnrollResult(raw: unknown): EnrollResult {
+  const value = (raw ?? {}) as Record<string, unknown>;
+  const steps = projectList(value.steps, projectEnrollStep, 3);
+  const server = value.server ? projectServiceSettings(value.server) : null;
+  return {
+    steps,
+    // A partial success must never be presented as an enrolled Hub: only a
+    // projected Standalone profile proves the configuration was persisted.
+    server: server && server.mode === 'standalone' && server.standalone ? server : null
   };
 }
 
