@@ -13,7 +13,10 @@ def second_native_host(scenario, name, **source_options):
     directory = scenario.directory / name
     with app_server(directory / "source", **source_options) as (start, _, request, model, runtime):
         with closing(RustScenario(directory, start, runtime, request, model)) as other:
-            other.env["WHALEREIN_HOST_PROVISIONING_TOKEN"] = scenario.env["WHALEREIN_HOST_PROVISIONING_TOKEN"]
+            # The second Host enrolls against the primary case's Access admin
+            # plane, so it must use that case's admin bearer and loopback port.
+            other.admin = scenario.admin
+            other.admin_url = scenario.admin_url
             if hasattr(scenario, "tls_url"):
                 other.tls_url, other.tls_ca = scenario.tls_url, scenario.tls_ca
             other.start_source()

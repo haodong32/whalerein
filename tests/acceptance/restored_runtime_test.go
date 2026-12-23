@@ -32,9 +32,11 @@ import (
 // restored scratch database. Access is a local process with unique HTTP and
 // WebSocket listeners. Nothing here touches the running stack.
 type restoredRuntime struct {
-	accessURL string
-	wsAddr    string
-	hostToken string
+	accessURL  string
+	wsAddr     string
+	adminURL   string
+	adminToken string
+	binary     string
 }
 
 func randomSecret(t *testing.T) string {
@@ -64,6 +66,7 @@ public_url: "http://127.0.0.1:%d"
 database_path: "${WHALEREIN_RESTORE_DATABASE_PATH}"
 admin_token: "${WHALEREIN_RESTORE_ADMIN_TOKEN}"
 host_provisioning_token: "${WHALEREIN_RESTORE_HOST_TOKEN}"
+admin_listen: "127.0.0.1:%d"
 
 ws:
   listen: "127.0.0.1:%d"
@@ -123,13 +126,15 @@ func startRestoredRuntimeFor(t *testing.T, s *stack, databasePath string) *resto
 
 	httpPort := freeLoopbackPort(t)
 	wsPort := freeLoopbackPort(t)
+	adminPort := freeLoopbackPort(t)
 	accessURL := fmt.Sprintf("http://127.0.0.1:%d", httpPort)
 	wsAddr := fmt.Sprintf("127.0.0.1:%d", wsPort)
+	adminURL := fmt.Sprintf("http://127.0.0.1:%d", adminPort)
 
 	adminToken := randomSecret(t)
 	hostToken := randomSecret(t)
 	accessConfigPath := filepath.Join(workDir, "access.yaml")
-	config := fmt.Sprintf(restoredAccessConfig, httpPort, httpPort, wsPort)
+	config := fmt.Sprintf(restoredAccessConfig, httpPort, httpPort, adminPort, wsPort)
 	if err := os.WriteFile(accessConfigPath, []byte(config), 0o600); err != nil {
 		t.Fatalf("write restored Access config: %v", err)
 	}
@@ -211,10 +216,22 @@ func startRestoredRuntimeFor(t *testing.T, s *stack, databasePath string) *resto
 		return true
 	})
 	return &restoredRuntime{
-		accessURL: accessURL,
-		wsAddr:    wsAddr,
-		hostToken: hostToken,
+		accessURL:  accessURL,
+		wsAddr:     wsAddr,
+		adminURL:   adminURL,
+		adminToken: adminToken,
+		binary:     binary,
 	}
+}
+
+// enrollHost mints one one-time enrollment code from the restored runtime's
+// loopback admin listener and redeems it over the restored public enrollment
+// endpoint. A restored installation has no Host credential until the operator
+// re-enrolls, so this is the documented post-restore step, not a bypass.
+func (r *restoredRuntime) enrollHost(t *testing.T, hostID string, signingKey ed25519.PrivateKey) string {
+	t.Helper()
+	code := parseEnrollmentURI(t, mintEnrollmentViaLocalRuntime(t, r.binary, r.adminURL, r.adminToken))
+	return redeemEnrollment(t, code, hostID, "WhaleRein restored Host", "linux", signingKey)
 }
 
 func (r *restoredRuntime) request(t *testing.T, method, path, token string, body []byte) (int, []byte) {
@@ -438,8 +455,11 @@ func TestHistoricalRestoreRunsRestoredInstallation(t *testing.T) {
 
 	runtime := startRestoredRuntime(t, s, snapshotPath)
 
+	// A restored installation has no Host credential for the retained Host
+	// until the documented post-restore re-enrollment runs.
+	hostCredential := runtime.enrollHost(t, oldHost, signingKey)
 	host := &wsClient{}
-	host.connect(t, runtime.wsAddr, "whalerein-host-"+oldHost, "host:"+oldHost, runtime.hostToken)
+	host.connect(t, runtime.wsAddr, "whalerein-host-"+oldHost, "host:"+oldHost, hostCredential)
 	t.Cleanup(host.close)
 	if err := host.subscribe(t, hostChannel(oldHost, "request")); err != nil {
 		t.Fatalf("restored host subscribe: %v", err)

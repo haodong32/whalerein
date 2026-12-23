@@ -359,11 +359,14 @@ PY
     ACCESS_PORT=18080
     INTERNAL_PORT=18081
     WS_PORT=18082
+    ADMIN_PORT=18083
     COS_ENDPOINT=""
     render_access_config files 24h 1s 10m 33558528 2m 0
     check client_reference_wired grep -Fq '  client_reference:' "$WORK_DIR/access.yaml"
     check client_reference_key grep -Fq '    key: "${WHALEREIN_CLIENT_REF_KEY:-}"' "$WORK_DIR/access.yaml"
     check client_reference_window grep -Fq '    window: monthly' "$WORK_DIR/access.yaml"
+    check admin_listen grep -Fq "admin_listen: \"127.0.0.1:$ADMIN_PORT\"" "$WORK_DIR/access.yaml"
+    check ws_public_url grep -Fq "  public_url: \"ws://127.0.0.1:$WS_PORT/v1/ws\"" "$WORK_DIR/access.yaml"
 
     trap - EXIT
     rm -rf "$test_dir"
@@ -389,7 +392,7 @@ if [ "$E2E_DRY_RUN" = 1 ]; then
     prepare_work_dir
     require_min_free_disk "$E2E_MIN_FREE_BYTES"
     write_tokens
-    read -r ACCESS_PORT INTERNAL_PORT WS_PORT DSH_PORT HOST_METRICS_PORT < <(allocate_ports 5 | paste -sd ' ' -)
+    read -r ACCESS_PORT INTERNAL_PORT WS_PORT DSH_PORT HOST_METRICS_PORT ADMIN_PORT < <(allocate_ports 6 | paste -sd ' ' -)
     export WHALEREIN_HUB_METRICS_ADDR=${WHALEREIN_HUB_METRICS_ADDR:-127.0.0.1:$HOST_METRICS_PORT}
     render_access_config "$E2E_STORAGE_BACKEND" "$CFG_RETENTION" "$CFG_CLEANUP" "$CFG_PRESIGN" \
         "$CFG_MAX_OBJECT" "$CFG_UPLOAD_TIMEOUT" "$E2E_S3_FORCE_PATH_STYLE"
@@ -406,6 +409,10 @@ if [ "$E2E_DRY_RUN" = 1 ]; then
     grep -Fq '  client_reference:' "$WORK_DIR/access.yaml" || die "rendered config does not enable client_reference"
     grep -Fq '    key: "${WHALEREIN_CLIENT_REF_KEY:-}"' "$WORK_DIR/access.yaml" || die "rendered config does not bind WHALEREIN_CLIENT_REF_KEY"
     grep -Fq '    window: monthly' "$WORK_DIR/access.yaml" || die "rendered config has the wrong client reference window"
+    grep -Fq "admin_listen: \"127.0.0.1:$ADMIN_PORT\"" "$WORK_DIR/access.yaml" ||
+        die "rendered config has the wrong admin listener"
+    grep -Fq "  public_url: \"ws://127.0.0.1:$WS_PORT/v1/ws\"" "$WORK_DIR/access.yaml" ||
+        die "rendered config advertises the wrong WebSocket endpoint"
     [ "$(fixture_meta "$WORK_DIR/dry-small.bin" | awk '{print $1}')" = 4096 ] || die "dry-run fixture size mismatch"
     printf 'DRY_RUN=PASS backend=%s config=%s provenance=%s\n' "$E2E_MODE" \
         "$WORK_DIR/access.yaml" "$RUN_DIR/provenance.json"
@@ -449,10 +456,10 @@ write_tokens
 
 # Ports are checked free immediately before use; each server start retries on a
 # lost bind race with a freshly checked port.
-read -r ACCESS_PORT INTERNAL_PORT WS_PORT DSH_PORT HOST_METRICS_PORT < <(allocate_ports 5 | paste -sd ' ' -)
-assert_ports_free "$ACCESS_PORT" "$INTERNAL_PORT" "$WS_PORT" "$DSH_PORT" "$HOST_METRICS_PORT"
+read -r ACCESS_PORT INTERNAL_PORT WS_PORT DSH_PORT HOST_METRICS_PORT ADMIN_PORT < <(allocate_ports 6 | paste -sd ' ' -)
+assert_ports_free "$ACCESS_PORT" "$INTERNAL_PORT" "$WS_PORT" "$DSH_PORT" "$HOST_METRICS_PORT" "$ADMIN_PORT"
 export WHALEREIN_HUB_METRICS_ADDR=${WHALEREIN_HUB_METRICS_ADDR:-127.0.0.1:$HOST_METRICS_PORT}
-e2e_log "PORTS access=$ACCESS_PORT internal=$INTERNAL_PORT ws=$WS_PORT dsh=$DSH_PORT host_metrics=$WHALEREIN_HUB_METRICS_ADDR"
+e2e_log "PORTS access=$ACCESS_PORT internal=$INTERNAL_PORT ws=$WS_PORT dsh=$DSH_PORT admin=$ADMIN_PORT host_metrics=$WHALEREIN_HUB_METRICS_ADDR"
 
 # Refuse to reuse a COS prefix with existing objects or multipart uploads.
 if [ "$E2E_STORAGE_BACKEND" = s3 ]; then

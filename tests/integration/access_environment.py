@@ -1,7 +1,9 @@
 """Node-local Access infrastructure for isolated integration cases."""
 
+import json
 import time
 import uuid
+import urllib.request
 from pathlib import Path
 
 from environment import (
@@ -32,6 +34,9 @@ class AccessEnvironment:
         # collide with another case even when a warm relay is shared.
         self.host = "host-" + uuid.uuid4().hex[:16]
         self.ws_url = ACCESS_WS_URL
+        # The loopback admin listener is the only way to mint a Standalone Host
+        # enrollment code; it is never published outside the case.
+        self.admin_url = "http://127.0.0.1:18081"
         # Test-only Host attachment policy overrides, injected before start.
         self.attachment_policy = None
         self.env = {
@@ -45,6 +50,7 @@ public_url: "http://127.0.0.1:18080"
 database_path: "${WHALEREIN_DATABASE_PATH}"
 admin_token: "${WHALEREIN_ADMIN_TOKEN}"
 host_provisioning_token: "${WHALEREIN_HOST_PROVISIONING_TOKEN}"
+admin_listen: "127.0.0.1:18081"
 ws:
   listen: "127.0.0.1:18082"
   public_url: "ws://127.0.0.1:18082/v1/ws"
@@ -168,6 +174,55 @@ log:
         # The Relay Host fixture connects to the same endpoint the directory
         # advertises, so fault relays must own the Host transport too.
         self.ws_url = url
+
+    def mint_enroll_uri(self):
+        """Mint one one-time Standalone Host enrollment code.
+
+        The admin listener lives on loopback inside the disposable container and
+        requires the case's admin bearer. The returned URI embeds a one-time
+        token, so callers pass it only through a child process environment and
+        never write or log it.
+        """
+        request = urllib.request.Request(
+            self.admin_url + "/v1/standalone/host-enrollment-tokens",
+            data=b"{}",
+            method="POST",
+            headers={
+                "Authorization": "Bearer " + self.admin,
+                "Content-Type": "application/json",
+            },
+        )
+        with urllib.request.urlopen(request, timeout=FIXTURE_STARTUP_TIMEOUT) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        uri = payload.get("enrollUri")
+        if not uri:
+            raise RuntimeError("Access admin plane returned no enrollment URI")
+        return uri
+
+    def enroll_synthetic_host(self, host_id, *, display_name="WhaleRein integration Host"):
+        """Register a synthetic Host for a raw WebSocket peer.
+
+        A Node peer cannot produce the hybrid proof of possession the public
+        enrollment endpoint requires, so this case writes the same row the
+        endpoint writes: an active `hosts` entry plus the SHA-256 of the
+        credential the peer will present. The production fail-closed gate then
+        runs unchanged against this row; no server behavior is bypassed.
+        """
+        import hashlib
+        import sqlite3
+
+        credential = uuid.uuid4().hex + uuid.uuid4().hex
+        digest = hashlib.sha256(credential.encode()).digest()
+        with sqlite3.connect(self.env["WHALEREIN_DATABASE_PATH"], timeout=30) as connection:
+            connection.execute(
+                "INSERT INTO hosts (host_id, display_name, os_family, relay_credential_hash) "
+                "VALUES (?, ?, 'linux', ?) "
+                "ON CONFLICT(host_id) DO UPDATE SET "
+                "display_name=excluded.display_name, os_family=excluded.os_family, "
+                "disabled_at=NULL, relay_credential_hash=excluded.relay_credential_hash",
+                (host_id, display_name, digest),
+            )
+        return credential
 
     def configure_tls(self, cert_file, key_file, ca_file=None):
         """Serve the WebSocket listener over TLS for this case.

@@ -371,20 +371,21 @@ func deviceChannel(hostID, deviceID, suffix string) string {
 }
 
 type stack struct {
-	root            *testing.T
-	wsAddr          string
-	accessURL       string
-	databasePath    string
-	hostToken       string
-	hostSigningKey  ed25519.PrivateKey
-	adminToken      string
-	hostID          string
-	devices         []string
-	tokens          []string
-	restartAccess   string
-	stopAccess      string
-	startAccess     string
-	accessContainer string
+	root              *testing.T
+	wsAddr            string
+	accessURL         string
+	databasePath      string
+	hostToken         string
+	provisioningToken string
+	hostSigningKey    ed25519.PrivateKey
+	adminToken        string
+	hostID            string
+	devices           []string
+	tokens            []string
+	restartAccess     string
+	stopAccess        string
+	startAccess       string
+	accessContainer   string
 }
 
 // requiredEnv returns a required acceptance setting. A missing restart command
@@ -413,18 +414,21 @@ func newStack(t *testing.T) *stack {
 	unique := fmt.Sprintf("%d", time.Now().UnixNano())
 	hostID := "accept-host-" + unique
 	s := &stack{
-		root:            t,
-		wsAddr:          get("WHALEREIN_ACCEPTANCE_WS", "127.0.0.1:8080"),
-		accessURL:       get("WHALEREIN_ACCEPTANCE_ACCESS", "http://127.0.0.1:8080"),
-		databasePath:    databasePath(t),
-		hostToken:       get("WHALEREIN_HOST_PROVISIONING_TOKEN", "dev-host-token"),
-		hostSigningKey:  newHostSigningKey(t),
-		adminToken:      get("WHALEREIN_ADMIN_TOKEN", "dev-admin-token"),
-		hostID:          hostID,
-		restartAccess:   requiredEnv(t, "WHALEREIN_ACCEPTANCE_RESTART_ACCESS"),
-		stopAccess:      get("WHALEREIN_ACCEPTANCE_STOP_ACCESS", ""),
-		startAccess:     get("WHALEREIN_ACCEPTANCE_START_ACCESS", ""),
-		accessContainer: get("WHALEREIN_ACCEPTANCE_ACCESS_CONTAINER", "whalerein-access"),
+		root:         t,
+		wsAddr:       get("WHALEREIN_ACCEPTANCE_WS", "127.0.0.1:8080"),
+		accessURL:    get("WHALEREIN_ACCEPTANCE_ACCESS", "http://127.0.0.1:8080"),
+		databasePath: databasePath(t),
+		// The shared provisioning token is a required legacy configuration key
+		// but no longer authenticates a Standalone Host. It is kept only so the
+		// log-scan case can prove it never reaches a log.
+		provisioningToken: get("WHALEREIN_HOST_PROVISIONING_TOKEN", "dev-host-token"),
+		hostSigningKey:    newHostSigningKey(t),
+		adminToken:        get("WHALEREIN_ADMIN_TOKEN", "dev-admin-token"),
+		hostID:            hostID,
+		restartAccess:     requiredEnv(t, "WHALEREIN_ACCEPTANCE_RESTART_ACCESS"),
+		stopAccess:        get("WHALEREIN_ACCEPTANCE_STOP_ACCESS", ""),
+		startAccess:       get("WHALEREIN_ACCEPTANCE_START_ACCESS", ""),
+		accessContainer:   get("WHALEREIN_ACCEPTANCE_ACCESS_CONTAINER", "whalerein-access"),
 	}
 	s.devices = []string{"accept-device-a-" + unique, "accept-device-b-" + unique}
 	s.tokens = []string{"acceptance-device-a-" + unique, "acceptance-device-b-" + unique}
@@ -432,6 +436,7 @@ func newStack(t *testing.T) *stack {
 		seedGrant(t, db, hostID, s.devices[0], s.tokens[0])
 		seedGrant(t, db, hostID, s.devices[1], s.tokens[1])
 	})
+	s.enrollHost(t)
 	return s
 }
 
@@ -481,6 +486,20 @@ func (s *stack) hostClient(t *testing.T) *wsClient {
 		t.Fatalf("publish HostReady: %v", err)
 	}
 	return c
+}
+
+// enrollHost mints one one-time enrollment code through the Access container's
+// loopback admin CLI and redeems it over the public enrollment endpoint with the
+// harness Host identity. The returned per-Host relay credential is the only
+// credential Access accepts for a Standalone Host; the shared provisioning token
+// is not. The credential is cached so reconnections reuse it.
+func (s *stack) enrollHost(t *testing.T) {
+	t.Helper()
+	if s.hostToken != "" {
+		return
+	}
+	code := parseEnrollmentURI(t, mintEnrollmentViaContainer(t, s.accessContainer))
+	s.hostToken = redeemEnrollment(t, code, s.hostID, "WhaleRein acceptance Host", "linux", s.hostSigningKey)
 }
 
 func newHostSigningKey(t *testing.T) ed25519.PrivateKey {
