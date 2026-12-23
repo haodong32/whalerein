@@ -259,6 +259,7 @@ enum OnboardingBucketFixtures {
             summaryStale: false,
             connectionState: state,
             connectionCode: code,
+            authorityLost: false,
             connectionSinceUnixMs: UInt64(
                 SnapshotFixtures.fixedNow.timeIntervalSince1970 * 1000
             ),
@@ -447,6 +448,7 @@ enum OnboardingBucketFixtures {
             cloud: cloud,
             host: host,
             hostIdLabel: host.shortHostId,
+            onRequestRemove: { _ in },
             appState: appState
         )
         .padding(.horizontal, 16)
@@ -501,6 +503,14 @@ final class OnboardingStubCloudService: CloudAccountService {
             fingerprint: "fingerprint-fixture"
         )
     }
+
+    func cloudDevices() async throws -> CloudDeviceDirectory {
+        CloudDeviceDirectory(devices: [], limit: 0, activeCount: 0)
+    }
+
+    func revokeCloudDevice(clientId: String) async throws {}
+
+    func removeCloudHost(hostId: String) async throws {}
 }
 
 // MARK: - Async gate for the in-flight confirmation snapshot

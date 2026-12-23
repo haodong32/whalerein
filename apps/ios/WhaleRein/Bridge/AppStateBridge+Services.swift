@@ -17,10 +17,12 @@ extension AppStateBridge: CloudAccountService, InstanceStatusService {
         }
         #endif
         try await dispatchMapped(.forgetDevice)
+        refresh(.shell)
     }
 
     func forgetLocalDevice() async throws {
         try await dispatchMapped(.forgetLocalDevice)
+        refresh(.shell)
     }
 
     func revokeDevice() async throws {

@@ -58,12 +58,18 @@ enum AppErrorCode: String, CaseIterable, Codable, Sendable {
     case invalidInvitation
     case invitationExpired
     case pairingDeclined
+    /// A Cloud Host-pairing authorization expired (409 `authorization_expired`
+    /// from `/hosts/{id}/pairing`). Core keeps the Cloud account signed in for
+    /// this refusal, so it is a recoverable connect failure rather than the
+    /// session loss `.security` describes.
+    case authorizationExpired
     case fingerprintMismatch
     case notPaired
     case revoked
     case hostOffline
     case quotaExhausted
     case deviceQuotaExceeded
+    case removalReviewRequired
     case unavailable
     case conflict
     case timeout

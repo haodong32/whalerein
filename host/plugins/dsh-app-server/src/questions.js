@@ -442,7 +442,8 @@ export function createQuestions(ctx, controller, onChanged) {
   function hasOpen(sessionId) {
     const target = String(sessionId)
     for (const record of open.values()) {
-      if (record.item.session_id === target) return true
+      // Match the remote inventory: only an owned root capture is answerable.
+      if (record.item.session_id === target && owns(record)) return true
     }
     return false
   }

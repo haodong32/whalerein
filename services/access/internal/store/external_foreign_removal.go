@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"time"
@@ -53,6 +54,28 @@ func (s *Store) RecordForeignHostRemoval(
 	if err := lockHostScope(ctx, tx, hostID); err != nil {
 		return err
 	}
+	// A removal operation id names one immutable target across local removals
+	// and foreign tombstones. A local removal row that already bound this
+	// operation to another Host or target is a real divergence: a
+	// superseded-generation tombstone write must not mask it or leave the
+	// operation bound to two different targets.
+	var localHost, localWorkspace, localOperation, localRevision string
+	err = tx.QueryRow(ctx, `
+		SELECT host_id, workspace_id, enrollment_operation_id, enrollment_revision
+		FROM external_removals WHERE removal_operation_id = ?1`,
+		removalOperationID).Scan(&localHost, &localWorkspace, &localOperation, &localRevision)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("load local host removal: %w", err)
+	}
+	if err == nil {
+		// A legacy bodyless removal carries no target to compare; only the Host
+		// must agree. Its tombstone stays fail-closed for every revision.
+		targetKnown := target != nil && (workspaceID != "" || enrollmentOperationID != "" || enrollmentRevision != "")
+		if localHost != hostID || (targetKnown && (localWorkspace != workspaceID ||
+			localOperation != enrollmentOperationID || localRevision != enrollmentRevision)) {
+			return ErrTargetMismatch
+		}
+	}
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO external_foreign_host_removals
 			(removal_operation_id, host_id, workspace_id, enrollment_operation_id,
@@ -100,6 +123,50 @@ func (s *Store) TargetBootstrapRemovalCover(
 		return false, nil
 	}
 	return targetBootstrapRemovalCovered(ctx, s.db, hostID, enrollmentOperationID, enrollmentRevision)
+}
+
+// targetedTargetBootstrapRemovalCovered reports whether an explicit-target
+// removal or foreign tombstone in the candidate workspace fences this regular
+// enrollment bootstrap. Legacy bodyless rows carry no target and are ignored
+// here so a fresh higher-revision Cloud authorization can still re-enable a
+// Host removed under the old unscoped flow; the recovery bootstrap keeps the
+// stricter bodyless fail-closed rule in TargetBootstrapRemovalCover.
+func targetedTargetBootstrapRemovalCovered(
+	ctx context.Context,
+	q rowsQuerier,
+	workspaceID, hostID, enrollmentOperationID, enrollmentRevision string,
+) (bool, error) {
+	if workspaceID == "" || hostID == "" || enrollmentOperationID == "" || enrollmentRevision == "" {
+		return false, nil
+	}
+	rows, err := q.Query(ctx, `
+		SELECT enrollment_operation_id, enrollment_revision
+		FROM external_foreign_host_removals
+		WHERE host_id = ?1 AND workspace_id = ?2
+		  AND enrollment_operation_id <> '' AND enrollment_revision <> ''
+		UNION ALL
+		SELECT enrollment_operation_id, enrollment_revision
+		FROM external_removals
+		WHERE host_id = ?1 AND workspace_id = ?2
+		  AND enrollment_operation_id <> '' AND enrollment_revision <> ''`, hostID, workspaceID)
+	if err != nil {
+		return false, fmt.Errorf("query targeted host removals: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var removedOperation, removedRevision string
+		if err := rows.Scan(&removedOperation, &removedRevision); err != nil {
+			return false, fmt.Errorf("scan targeted host removal: %w", err)
+		}
+		if removalCoversTargetBootstrap(removedOperation, removedRevision,
+			enrollmentOperationID, enrollmentRevision) {
+			return true, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return false, fmt.Errorf("read targeted host removals: %w", err)
+	}
+	return false, nil
 }
 
 func targetBootstrapRemovalCovered(

@@ -145,20 +145,47 @@ func verifyProviderContent(object store.PayloadObject, head providerHead) error 
 	return nil
 }
 
-// confirmObject durably publishes one verified object. A store error after the
-// provider object is complete is pending, never failed: the bytes exist and
-// reconciliation can confirm the row without another provider call.
+// confirmObject durably publishes one verified object. A concurrent Finish,
+// Stager completion or Recover confirmation is idempotent once the stored row
+// is ready and still matches; any other store error after the provider object
+// is complete is pending, never failed: the bytes exist and reconciliation can
+// confirm the row without another provider call.
 func (s *Service) confirmObject(ctx context.Context, object store.PayloadObject, now time.Time) (store.PayloadObject, error) {
 	ready, err := s.store.ConfirmPayloadReady(ctx, object.ObjectID, object.Length, object.Digest, now)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			// A concurrent cancel or expiry fenced publication. Cleanup owns the
-			// provider object from here and the charge stays until it is gone.
+	if err == nil {
+		return ready, nil
+	}
+	if !errors.Is(err, store.ErrNotFound) {
+		return store.PayloadObject{}, fmt.Errorf("%w: ready confirmation unavailable", ErrPending)
+	}
+	// A concurrent Finish, Stager completion or Recover pass can publish the
+	// exact verified object before this confirmation runs. That is an
+	// idempotent success, not an expiry fence: only a ready row that is still
+	// unexpired and matches this object proves publication succeeded. A row
+	// that is absent, expired, deleted or still reserved keeps the old
+	// fail-closed outcome so cleanup owns the provider bytes.
+	current, loadErr := s.store.GetPayload(ctx, object.ObjectID)
+	if loadErr != nil {
+		if errors.Is(loadErr, store.ErrNotFound) {
 			return store.PayloadObject{}, ErrExpired
 		}
 		return store.PayloadObject{}, fmt.Errorf("%w: ready confirmation unavailable", ErrPending)
 	}
-	return ready, nil
+	if current.State == store.PayloadReady {
+		if !current.ExpiresAt.After(now) {
+			return store.PayloadObject{}, ErrExpired
+		}
+		if current.Length == object.Length && bytes.Equal(current.Digest, object.Digest) {
+			return current, nil
+		}
+		return store.PayloadObject{}, fmt.Errorf("%w: ready object does not match the verified content", ErrConflict)
+	}
+	if current.State == store.PayloadReserved && current.ExpiresAt.After(now) {
+		// The row is still admissible but the atomic confirmation did not
+		// apply; leave it reserved and charged for retry or recovery.
+		return store.PayloadObject{}, fmt.Errorf("%w: ready confirmation unavailable", ErrPending)
+	}
+	return store.PayloadObject{}, ErrExpired
 }
 
 func (s *Service) loadObject(ctx context.Context, objectID string) (store.PayloadObject, error) {

@@ -2110,6 +2110,89 @@ mod answer_validation_tests {
     }
 
     #[tokio::test]
+    async fn reconcile_live_catalog_keeps_unobserved_pages_fresh() {
+        use crate::synthetic::{session, InventoryMode, SyntheticInstanceSpec};
+        use crate::types::StoreKind;
+        use crate::SyntheticAdapter;
+
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(HubConfig::new(dir.path())).unwrap();
+        hub.set_authority(
+            crate::AuthorityId::parse("cloud:acct:ws").unwrap(),
+            ServiceMode::Cloud,
+        )
+        .unwrap();
+        let first = session("native-1", "One", true, true, None);
+        let second = session("native-2", "Two", true, true, None);
+        let third = session("native-3", "Three", true, true, None);
+        let mut spec =
+            SyntheticInstanceSpec::new("dsh-a", "DSH · web", "fp-a", StoreKind::Isolated);
+        spec.sessions = vec![first.clone(), second.clone(), third.clone()];
+        // First page holds two sessions, so `native-3` is only on page two.
+        spec.inventory_mode = InventoryMode::Paged(2);
+        let adapter = Arc::new(SyntheticAdapter::new(vec![spec]));
+        hub.register_adapter(adapter.clone()).unwrap();
+        let source = hub.discover().await.unwrap().remove(0);
+        let attached = hub.attach(&source).await.unwrap();
+        hub.set_checked(&attached.public_id, true).unwrap();
+
+        let refresh = hub.refresh_inventory(&attached.public_id).await.unwrap();
+        assert!(refresh.complete && refresh.replaced_membership);
+        let before = hub.owner_sessions(&attached.public_id).unwrap();
+        assert_eq!(
+            before.sessions.len(),
+            3,
+            "the complete crawl sees all pages"
+        );
+        assert!(
+            before.sessions.iter().all(|session| !session.stale),
+            "a complete crawl confirms every page: {:?}",
+            before.sessions
+        );
+
+        let mut catalog_rx = hub.subscribe_catalog_changes();
+
+        // An unchanged first-page poll must not invalidate the catalog. Only
+        // page one was fetched, so the unobserved tail page stays fresh.
+        assert!(
+            !hub.reconcile_live_catalog().await,
+            "an unchanged multi-page inventory must not emit HostCatalogChanged"
+        );
+        assert!(catalog_rx.try_recv().is_err());
+        let after = hub.owner_sessions(&attached.public_id).unwrap();
+        assert_eq!(after.sessions.len(), 3);
+        assert!(
+            after.sessions.iter().all(|session| !session.stale),
+            "an unobserved tail page must not flip stale: {:?}",
+            after.sessions
+        );
+
+        // Repeating the unchanged poll stays quiet instead of alternating the
+        // tail between fresh and stale on every reconciliation tick.
+        assert!(!hub.reconcile_live_catalog().await);
+        assert!(catalog_rx.try_recv().is_err());
+
+        // A real page-one change is still detected and notified.
+        let mut running = first;
+        running.running = true;
+        adapter.set_inventory("dsh-a", vec![running, second, third]);
+        assert!(hub.reconcile_live_catalog().await);
+        assert!(catalog_rx.try_recv().is_ok());
+        let visible = hub.owner_sessions(&attached.public_id).unwrap();
+        let changed = visible
+            .sessions
+            .iter()
+            .find(|session| session.title == "One")
+            .expect("first page session");
+        assert!(changed.running);
+        assert!(
+            visible.sessions.iter().all(|session| !session.stale),
+            "detecting a page-one change must leave the tail fresh: {:?}",
+            visible.sessions
+        );
+    }
+
+    #[tokio::test]
     async fn rejected_cold_first_page_never_promotes_an_unchecked_or_rechecked_instance() {
         use crate::synthetic::{session, InventoryMode, SyntheticInstanceSpec};
         use crate::types::StoreKind;

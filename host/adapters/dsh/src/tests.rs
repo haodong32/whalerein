@@ -284,7 +284,7 @@ async fn serve_client(socket: impl AsyncRead + AsyncWrite + Unpin, hello: Value)
             "ping" => json!({"ok":true,"incarnation_id":hello["incarnation_id"]}),
             "session.list" if params["cursor"] == "next" => json!({"items":[],"complete":true}),
             "session.list" => json!({
-                "items":[{"sessionId":"session","updatedAt":123,"cwd":"/fixture","projections":{"values":{"title":"Fixture"}}}],
+                "items":[{"sessionId":"session","updatedAt":123,"cwd":"/fixture","projections":{"values":{"title":"Fixture"}},"needs_confirmation":true}],
                 "next_cursor":"next","complete":true,
             }),
             "session.wait_state" if params["session_id"] == "reply-native-input" => {
@@ -847,6 +847,10 @@ async fn socket_rpc_round_trip_and_mutation_fences() {
     let session = NativeSessionId("session".into());
     let first = connection.list_sessions(None).await.unwrap();
     assert_eq!(first.sessions[0].title, "Fixture");
+    assert!(
+        first.sessions[0].needs_confirmation,
+        "the adapter must carry native pending confirmation into the inventory"
+    );
     assert_eq!(first.completeness, Completeness::Partial);
     assert_eq!(
         connection

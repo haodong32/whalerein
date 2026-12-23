@@ -42,6 +42,9 @@ pub enum CoreError {
     /// The workspace has reached its maximum number of active client devices.
     #[error("workspace device quota is exhausted")]
     DeviceQuotaExceeded,
+    /// Native Host removal requires reviewing the enrollment target in the Cloud console.
+    #[error("Host removal requires console review: {0}")]
+    RemovalReviewRequired(String),
     #[error(
         "device is revoked; unable to verify whether unconfirmed command or pairing identities were retained"
     )]
@@ -148,6 +151,7 @@ impl CoreError {
             Self::AuthorityClosed(_) => "authority_closed",
             Self::QuotaExhausted { .. } => "quota_exhausted",
             Self::DeviceQuotaExceeded => "device_quota_exceeded",
+            Self::RemovalReviewRequired(_) => "removal_review_required",
             Self::HostOffline => "host_offline",
             Self::HostRejected => "rejected",
             Self::Timeout => "timeout",
@@ -203,7 +207,8 @@ impl CoreError {
             | Self::ApprovalDigestMismatch => "core",
             Self::AuthenticationRequired
             | Self::AuthorizationExpired
-            | Self::DeviceQuotaExceeded => "cloud",
+            | Self::DeviceQuotaExceeded
+            | Self::RemovalReviewRequired(_) => "cloud",
             Self::Revoked | Self::RevokedRetentionUnverified => "access",
             Self::QuotaExhausted { .. } => "access",
             _ => "core",
@@ -231,7 +236,9 @@ impl CoreError {
             | Self::RevokedRetentionUnverified
             | Self::AuthorityClosed(_)
             | Self::NotPaired => 4,
-            Self::QuotaExhausted { .. } | Self::DeviceQuotaExceeded => 8,
+            Self::QuotaExhausted { .. }
+            | Self::DeviceQuotaExceeded
+            | Self::RemovalReviewRequired(_) => 8,
             Self::HostOffline | Self::Unavailable(_) => 5,
             Self::HostRejected => 6,
             Self::Timeout | Self::UnknownResult => 7,
@@ -282,6 +289,7 @@ impl CoreError {
             | Self::NotPaired => "reauth",
             Self::QuotaExhausted { .. } => "retry",
             Self::DeviceQuotaExceeded => "manage_devices",
+            Self::RemovalReviewRequired(_) => "review_in_console",
             Self::HostOffline | Self::Unavailable(_) => "retry",
             Self::HostRejected => "refresh",
             Self::Timeout | Self::UnknownResult => "retry",
@@ -633,6 +641,8 @@ impl CoreError {
                 reset_at: None,
                 retry_after_ms: None,
             },
+            Self::DeviceQuotaExceeded,
+            Self::RemovalReviewRequired(String::new()),
             Self::HostOffline,
             Self::HostRejected,
             Self::Timeout,
@@ -1181,11 +1191,15 @@ mod exhaustive_tests {
             "resync",
             "restart_pairing",
             "review_pairing",
+            "manage_devices",
+            "review_in_console",
         ];
         let errors = [
             CoreError::InvalidInput("x".into()),
             CoreError::NotFound("x".into()),
             CoreError::Unauthorized,
+            CoreError::AuthenticationRequired,
+            CoreError::AuthorizationExpired,
             CoreError::Revoked,
             CoreError::RevokedRetentionUnverified,
             CoreError::QuotaExhausted {
@@ -1193,6 +1207,8 @@ mod exhaustive_tests {
                 reset_at: None,
                 retry_after_ms: None,
             },
+            CoreError::DeviceQuotaExceeded,
+            CoreError::RemovalReviewRequired("x".into()),
             CoreError::HostOffline,
             CoreError::HostRejected,
             CoreError::Timeout,
@@ -1200,6 +1216,13 @@ mod exhaustive_tests {
             CoreError::Conflict("x".into()),
             CoreError::Unsupported,
             CoreError::ProtocolIncompatible,
+            CoreError::SelectionRequired {
+                candidates: "x".into(),
+            },
+            CoreError::InstanceUnavailable {
+                instance_id: "x".into(),
+            },
+            CoreError::ApprovalDigestMismatch,
             CoreError::PairingCancelled,
             CoreError::Cancelled,
             CoreError::PairingFenced,
@@ -1244,6 +1267,15 @@ mod exhaustive_tests {
                 error.action()
             );
         }
+    }
+
+    #[test]
+    fn device_quota_exceeded_is_a_manage_devices_cloud_error() {
+        let error = CoreError::DeviceQuotaExceeded;
+        assert_eq!(error.code(), "device_quota_exceeded");
+        assert_eq!(error.exit_code(), 8);
+        assert_eq!(error.action(), "manage_devices");
+        assert_eq!(error.source_layer(), "cloud");
     }
 
     #[test]

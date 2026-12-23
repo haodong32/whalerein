@@ -191,7 +191,7 @@ Configuration summary:
 | `cleanup.*` | cleanup interval and token retention |
 | `storage.backend` | required, exactly `access-http` or `s3`; one fixed object transport per deployment, changed only after drain and verified cleanup |
 | `storage.*` | `access-http` quota directory: enabled/root, node/owner id, per-object/host/node bytes, object and active-upload counts, free-space reserve, retention cap, cleanup and I/O timeouts |
-| `storage.s3.*` | `s3` provider: bucket, region, optional endpoint and path style, safe prefix, part size, presign TTL and credentials; no credentials are logged |
+| `storage.s3.*` | `s3` provider: bucket, region, optional endpoint and path style, safe prefix, presign TTL and credentials; the client owns the part split and Access enforces the part-count and object limits, so there is no part-size setting; no credentials are logged |
 | `protocol.version` | supported wire version; only version 1 is accepted, and any other value fails startup with the supported range |
 | `http.client_address.trusted_proxies` | CIDRs allowed to set `X-Whalerein-Client-IP`; empty means direct deployment |
 | `http.client_reference.key` / `window` | 256-bit master key (standard base64) and `monthly`/`daily` pseudonym window; the key is a secret and no reference is emitted without it |

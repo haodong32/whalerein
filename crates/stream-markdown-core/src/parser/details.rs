@@ -467,18 +467,97 @@ fn is_void_html_element(name: &str) -> bool {
         .any(|element| name.eq_ignore_ascii_case(element))
 }
 
+/// Start tags that close an open `<p>` in button scope before being inserted
+/// (HTML "in body" rules). The paragraph rule matters for summary detection:
+/// an unclosed `<p>` is closed by the following block tag or by `<summary>`
+/// itself, so the summary can still be the details' direct child.
+fn closes_open_paragraph(name: &str) -> bool {
+    const TAGS: &[&str] = &[
+        "address",
+        "article",
+        "aside",
+        "blockquote",
+        "center",
+        "details",
+        "dialog",
+        "dir",
+        "div",
+        "dl",
+        "dt",
+        "dd",
+        "fieldset",
+        "figcaption",
+        "figure",
+        "footer",
+        "form",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "header",
+        "hgroup",
+        "hr",
+        "li",
+        "listing",
+        "main",
+        "menu",
+        "nav",
+        "ol",
+        "p",
+        "plaintext",
+        "pre",
+        "section",
+        "summary",
+        "table",
+        "ul",
+        "xmp",
+    ];
+    TAGS.iter().any(|tag| tag.eq_ignore_ascii_case(name))
+}
+
+/// Elements that bound `<p>` button scope: a `<summary>` inside one of them
+/// does not close a paragraph opened outside it.
+fn is_button_scope_boundary(name: &str) -> bool {
+    const TAGS: &[&str] = &[
+        "applet", "button", "caption", "html", "marquee", "object", "table", "td", "th", "template",
+    ];
+    TAGS.iter().any(|tag| tag.eq_ignore_ascii_case(name))
+}
+
+/// Stack position of an open `<p>` in button scope, if any.
+fn open_paragraph_in_button_scope(open: &[&str]) -> Option<usize> {
+    for (index, element) in open.iter().enumerate().rev() {
+        if element.eq_ignore_ascii_case("p") {
+            return Some(index);
+        }
+        if is_button_scope_boundary(element) {
+            return None;
+        }
+    }
+    None
+}
+
 /// First direct-child `<summary` opening tag in `inner`, with the offset past
 /// its closing `>`.
 ///
 /// A summary nested inside another raw HTML element is not a disclosure label;
 /// only the direct child found at element depth zero counts. A longer tag name
 /// such as `<summaryfoo>` is not a tag, and tags inside attributes, comments or
-/// protected code are not structure.
+/// protected code are not structure. Block-level start tags close an open `<p>`
+/// in button scope first, matching HTML parsing, so `<details><p>intro
+/// <summary>Label</summary>` still finds its label.
 fn find_summary_open(inner: &str, protected: &[Range<usize>]) -> Option<(usize, usize)> {
     let mut from = 0usize;
     let mut open_elements: Vec<&str> = Vec::new();
     while let Some(tag) = next_html_tag(inner, from, 0, protected) {
         from = tag.end;
+        if !tag.closing && closes_open_paragraph(tag.name) {
+            if let Some(position) = open_paragraph_in_button_scope(&open_elements) {
+                open_elements.truncate(position);
+            }
+        }
         if !tag.closing && tag.name.eq_ignore_ascii_case("summary") && open_elements.is_empty() {
             return Some((tag.start, tag.end));
         }
@@ -514,48 +593,44 @@ fn find_summary_close(
 }
 
 /// Byte ranges that cannot contain structural `<details>` tags: fenced,
-/// indented and raw-HTML-adjacent code lines reported by the shared block
-/// scanner, plus inline code spans in the remaining prose segments.
+/// indented and raw-text HTML blocks reported by the shared block scanner, plus
+/// inline code spans in the remaining prose segments.
+///
+/// A raw-text HTML block protects only through its end marker, so a
+/// `</details>` after a raw-text element that closes mid-line stays structural
+/// even when preceding code lines share the protected run.
 fn protected_ranges(body: &str) -> Vec<Range<usize>> {
     let mut blocks = BlockState::new();
     let mut code_ranges: Vec<Range<usize>> = Vec::new();
-    let mut code_start: Option<usize> = None;
     let mut cursor = 0usize;
     while cursor < body.len() {
         let end = body[cursor..]
             .find('\n')
             .map_or(body.len(), |offset| cursor + offset);
         let line = &body[cursor..end];
-        if blocks.line_is_details_protected(line) {
-            if code_start.is_none() {
-                code_start = Some(cursor);
+        if let Some(protected_end) = blocks.details_protected_end(line) {
+            let protected_end = protected_end.min(line.len());
+            let range_end = if protected_end == line.len() && end < body.len() {
+                end + 1
+            } else {
+                cursor + protected_end
+            };
+            if range_end > cursor {
+                let contiguous = code_ranges.last().is_some_and(|last| last.end == cursor);
+                if contiguous {
+                    if let Some(last) = code_ranges.last_mut() {
+                        last.end = range_end;
+                    }
+                } else {
+                    code_ranges.push(cursor..range_end);
+                }
             }
-        } else if let Some(start) = code_start.take() {
-            code_ranges.push(start..cursor);
         }
         cursor = if end < body.len() {
             end + 1
         } else {
             body.len()
         };
-    }
-    if let Some(start) = code_start {
-        code_ranges.push(start..body.len());
-    }
-    // Raw-text HTML blocks (`<pre>`, comments, declarations, ...) often share
-    // a line with the block's own closing `</details>` (a one-line folded
-    // block, or `<details><pre>...</pre></details>`). The shared scanner marks
-    // the whole line protected; trim the range at the raw-text end marker so
-    // tags after it remain visible as structure.
-    for range in &mut code_ranges {
-        if let Some(marker) = raw_text_html_marker(&body[range.start..range.end]) {
-            if let Some(offset) = find_ci(&body[range.start..range.end], marker) {
-                let end = range.start + offset + marker.len();
-                if end < range.end {
-                    range.end = end;
-                }
-            }
-        }
     }
     code_ranges.retain(|range| range.start < range.end);
     let mut protected = code_ranges.clone();
@@ -566,20 +641,6 @@ fn protected_ranges(body: &str) -> Vec<Range<usize>> {
     }
     push_inline_code_spans(body, prose_start, body.len(), &mut protected);
     merge_ranges(protected)
-}
-
-/// HTML block end marker when `text` starts with a raw-text HTML block
-/// (CommonMark types 1–5). The construct rules come from
-/// [`raw_html_construct_after_lt`]; this wrapper only handles the up-to-three
-/// leading spaces that are still part of a top-level HTML block opener.
-fn raw_text_html_marker(text: &str) -> Option<&'static str> {
-    let line = text.split('\n').next().unwrap_or(text);
-    let indent = line.bytes().take_while(|byte| *byte == b' ').count();
-    if indent > 3 {
-        return None;
-    }
-    let after_lt = line[indent..].strip_prefix('<')?;
-    raw_html_construct_after_lt(after_lt).map(RawHtmlConstruct::end_marker)
 }
 
 fn push_inline_code_spans(body: &str, start: usize, end: usize, protected: &mut Vec<Range<usize>>) {

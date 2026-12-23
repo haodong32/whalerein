@@ -33,7 +33,7 @@ func (s *Service) PrepareUpload(ctx context.Context, req UploadRequest) (UploadT
 			SHA256:          object.Digest,
 			SignedAtUnixMs:  req.SignedAtUnixMs,
 		})
-	}, true, false, false)
+	}, true, false, false, false)
 	if err != nil {
 		return UploadTarget{}, err
 	}
@@ -95,7 +95,7 @@ func (s *Service) Finish(ctx context.Context, req FinishRequest) (Object, error)
 			SHA256:          req.SHA256,
 			SignedAtUnixMs:  req.SignedAtUnixMs,
 		})
-	}, true, false, false)
+	}, true, false, false, false)
 	if err != nil {
 		s.observeRelay("", relayRequestID("", req.ObjectID), req.ObjectID, observation.RelayFinish, observation.OutcomeError, 0)
 		if s.metrics != nil {
@@ -213,7 +213,7 @@ func (s *Service) Verify(ctx context.Context, req ObjectRequest) (err error) {
 			ObjectID:       object.ObjectID,
 			SignedAtUnixMs: req.SignedAtUnixMs,
 		})
-	}, true, true, false)
+	}, true, true, false, false)
 	if err != nil {
 		s.observeRelay("", relayRequestID("", req.ObjectID), req.ObjectID, observation.RelayVerify, observation.OutcomeError, 0)
 		if s.metrics != nil {
@@ -279,7 +279,7 @@ func (s *Service) Fetch(ctx context.Context, req ObjectRequest) (FetchResult, er
 			ObjectID:       object.ObjectID,
 			SignedAtUnixMs: req.SignedAtUnixMs,
 		})
-	}, true, false, false)
+	}, true, false, false, false)
 	if err != nil {
 		s.observeRelay("", relayRequestID("", req.ObjectID), req.ObjectID, observation.RelayFetch, observation.OutcomeError, 0)
 		if s.metrics != nil {
@@ -477,8 +477,10 @@ func (s *Service) normalizePlan(plan *DownloadPlan, object store.PayloadObject) 
 }
 
 // Delete cancels one object. It is idempotent for the same authorized scope and
-// deliberately allowed after grant revocation so a caller can always clean up
-// its own ciphertext.
+// deliberately allowed after grant revocation or an attachment-scope fence so a
+// caller can always clean up its own ciphertext. Deletion returns no object
+// contents; the owner, authentication, object-id, expiry-tolerant and backend
+// checks still apply.
 func (s *Service) Delete(ctx context.Context, req ObjectRequest) (DeleteResult, error) {
 	object, err := s.loadObject(ctx, req, func(object store.PayloadObject) error {
 		return s.verifyHost(ctx, auth.RelayAuthObject, req, auth.RelayFields{
@@ -487,7 +489,7 @@ func (s *Service) Delete(ctx context.Context, req ObjectRequest) (DeleteResult, 
 			ObjectID:       object.ObjectID,
 			SignedAtUnixMs: req.SignedAtUnixMs,
 		})
-	}, false, false, true)
+	}, false, false, true, true)
 	if err != nil {
 		return DeleteResult{}, err
 	}
@@ -524,12 +526,16 @@ func (s *Service) Cleanup(ctx context.Context) error {
 }
 
 // loadObject performs the checks shared by every object route: epoch, owner,
-// object id, authentication, expiry and (optionally) the bound grant
-// revisions. The verify callback runs only for Host-authority callers and
-// builds the operation-specific canonical text. Only Delete sets allowExpired:
-// an expired row is already terminal, so deleting it remains an idempotent
-// no-op while every read, verify, finish and upload still refuses it.
-func (s *Service) loadObject(ctx context.Context, req ObjectRequest, verify func(store.PayloadObject) error, requireGrant, limitVerify, allowExpired bool) (store.PayloadObject, error) {
+// object id, authentication, expiry, attachment fence and (optionally) the bound
+// grant revisions. The verify callback runs only for Host-authority callers and
+// builds the operation-specific canonical text. Only Delete sets allowExpired
+// and allowFenced: an expired row is already terminal, so deleting it remains an
+// idempotent no-op while every read, verify, finish and upload still refuses it;
+// an attachment-scope fence blocks those same reads, verification and
+// publication (upload preparation and finish), but deletion is cleanup-only (no
+// contents are returned and authority is unchanged) so the owner can still
+// release its reservation after a fence.
+func (s *Service) loadObject(ctx context.Context, req ObjectRequest, verify func(store.PayloadObject) error, requireGrant, limitVerify, allowExpired, allowFenced bool) (store.PayloadObject, error) {
 	if !s.Enabled() {
 		return store.PayloadObject{}, ErrDisabled
 	}
@@ -606,8 +612,10 @@ func (s *Service) loadObject(ctx context.Context, req ObjectRequest, verify func
 	if !allowExpired && !object.ExpiresAt.After(s.now()) {
 		return store.PayloadObject{}, ErrExpired
 	}
-	if err := s.checkAttachmentFence(ctx, object); err != nil {
-		return store.PayloadObject{}, err
+	if !allowFenced {
+		if err := s.checkAttachmentFence(ctx, object); err != nil {
+			return store.PayloadObject{}, err
+		}
 	}
 	if requireGrant {
 		if err := s.checkGrant(ctx, object); err != nil {
@@ -625,7 +633,9 @@ func (s *Service) loadObject(ctx context.Context, req ObjectRequest, verify func
 // checkAttachmentFence rejects an attachment object reserved under a Host
 // conversation scope that the Host has since fenced. The comparison is strictly
 // less-than: an object reserved after the fence observed the new generation and
-// stays readable. Objects with no scope are never fenced.
+// stays readable. Objects with no scope are never fenced. Fetch, verify, upload
+// preparation and finish enforce this fence; Delete bypasses it as same-scope
+// cleanup and exposes no contents.
 func (s *Service) checkAttachmentFence(ctx context.Context, object store.PayloadObject) error {
 	if object.AttachmentScope == "" {
 		return nil

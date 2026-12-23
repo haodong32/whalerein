@@ -201,11 +201,27 @@ func (s *Service) publishCommitted(ctx context.Context, object Object) (Object, 
 		_ = s.writeDigestSidecar(object.ObjectID, digest)
 	}
 	ready, err := s.store.ConfirmPayloadReady(ctx, object.ObjectID, length, digest, s.now().UTC())
-	if errors.Is(err, store.ErrNotFound) {
-		return Object{}, ErrExpired
-	}
 	if err != nil {
-		return Object{}, err
+		if !errors.Is(err, store.ErrNotFound) {
+			return Object{}, err
+		}
+		// A concurrent Finish retry or Recover pass can publish the exact file
+		// before this confirmation runs. That is an idempotent success, not an
+		// expiry fence: the ready row must still be unexpired and match the
+		// committed file. Every other reload outcome keeps the previous
+		// fail-closed expiry result so cleanup owns the bytes.
+		current, loadErr := s.store.GetPayload(ctx, object.ObjectID)
+		if loadErr == nil && current.State == store.PayloadReady {
+			if !current.ExpiresAt.After(s.now().UTC()) {
+				return Object{}, ErrExpired
+			}
+			if current.Length == length && bytes.Equal(current.Digest, digest) {
+				s.observe(ctx)
+				return current, nil
+			}
+			return Object{}, ErrDigestMismatch
+		}
+		return Object{}, ErrExpired
 	}
 	s.observe(ctx)
 	return ready, nil

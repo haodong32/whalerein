@@ -150,6 +150,7 @@ func TestEnrollHostCommitsOperationEnrollmentAndCredential(t *testing.T) {
 		EnrollmentRevision: "1", AdmittedAt: &at,
 	}
 	tx := &externalTx{}
+	tx.queryFn = emptyOutcomeRows
 	tx.queryRowFn = func(_ context.Context, sql string, _ ...any) pgx.Row {
 		switch {
 		case strings.Contains(sql, "FOR UPDATE"):

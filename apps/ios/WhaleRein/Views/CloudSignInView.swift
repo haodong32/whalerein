@@ -130,7 +130,7 @@ struct CloudWelcomeView: View {
             }
             .padding(.horizontal, 28)
 
-            if let errorKey = cloud.errorCode.map({ L10nKey.errorKey(for: $0) }) {
+            if let errorKey = cloud.errorCode.map({ L10nKey.errorKey(for: $0, surface: .cloudSignIn) }) {
                 Label {
                     Text(errorKey.key)
                 } icon: {

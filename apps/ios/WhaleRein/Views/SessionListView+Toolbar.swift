@@ -33,7 +33,8 @@ extension SessionListView {
             }
 
             if let cloud {
-                ForEach(eligibleCloudHosts) { candidate in
+                let switcher = cloudSwitcher
+                ForEach(switcher.eligibleHosts) { candidate in
                     let label = candidate.displayName.isEmpty
                         ? candidate.shortHostId
                         : cleanHostName(candidate.displayName)
@@ -41,8 +42,9 @@ extension SessionListView {
                         Task { await cloud.connect(candidate) }
                     } label: {
                         Text(verbatim: label)
-                        Text(L10n.cloudHostOnline.key)
+                        Text(switcher.statusKey(for: candidate).key)
                     }
+                    .disabled(switcher.isSwitchDisabled(for: candidate))
                     .accessibilityIdentifier("sessions.hostMenu.\(candidate.hostId)")
                 }
             }

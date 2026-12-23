@@ -1,0 +1,65 @@
+// Pure presentation decisions for switching Cloud hosts from the paired root's
+// host switcher. The paired root has no directory-level error banner, so a
+// failed switch, a stale directory and an in-flight connect all need explicit
+// feedback; keeping the decisions here makes them unit-testable without
+// rendering.
+
+import Foundation
+
+/// Feedback and switchable hosts for one paired-root Cloud host switcher.
+struct CloudHostSwitcherPresentation: Equatable {
+    /// Error state the paired root renders above the session list.
+    struct Feedback: Equatable {
+        let errorCode: AppErrorCode
+        let errorKey: L10nKey
+        /// Quota failures can be resolved from the devices sheet.
+        let offersManageDevices: Bool
+    }
+
+    let feedback: Feedback?
+    let eligibleHosts: [CloudDirectoryHost]
+    let connectingHostId: String?
+
+    /// True while a Cloud connect is running. The model ignores a second
+    /// connect start, so other switcher rows must not look actionable.
+    var blocksOtherSwitches: Bool { connectingHostId != nil }
+
+    @MainActor
+    init(cloud: CloudSignInModel?, pairedHostIds: Set<String>) {
+        guard let cloud else {
+            feedback = nil
+            eligibleHosts = []
+            connectingHostId = nil
+            return
+        }
+        feedback = cloud.errorCode.map { code in
+            Feedback(
+                errorCode: code,
+                errorKey: L10nKey.errorKey(for: code),
+                offersManageDevices: code == .deviceQuotaExceeded
+            )
+        }
+        connectingHostId = cloud.isConnectingHostId
+        // A stale directory cannot open or connect; offering its rows would
+        // make the tap a silent no-op. The refresh error is surfaced instead.
+        guard cloud.isDirectoryFresh else {
+            eligibleHosts = []
+            return
+        }
+        eligibleHosts = cloud.directory.hosts.filter { candidate in
+            !pairedHostIds.contains(candidate.hostId)
+                && candidate.access == .eligible(online: true)
+        }
+    }
+
+    /// The state label a switcher row shows for an eligible host.
+    func statusKey(for host: CloudDirectoryHost) -> L10nKey {
+        connectingHostId == host.hostId
+            ? .conversationConnectionConnecting
+            : .cloudHostOnline
+    }
+
+    func isSwitchDisabled(for host: CloudDirectoryHost) -> Bool {
+        blocksOtherSwitches
+    }
+}

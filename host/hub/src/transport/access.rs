@@ -360,6 +360,12 @@ impl AccessClient {
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default()
             .to_string();
+        // The reservation is charged at Access as soon as this response is
+        // accepted. From here on every error return or dropped upload future
+        // releases it through the abort guard; a confirmed Finish disarms the
+        // guard so a published object is never deleted.
+        let mut abort =
+            AttachmentObjectAbort::new(self, object_id, host_id, device_id, trace_id, identity);
         let mut completed = Vec::new();
         if let Some(parts) = reservation
             .get("uploadParts")
@@ -514,6 +520,7 @@ impl AccessClient {
                 status: response.status().as_u16(),
             });
         }
+        abort.disarm();
         Ok(whalerein_proto::PayloadReference {
             object_id: object_id.to_string(),
             owner_node_id,
@@ -1356,6 +1363,71 @@ fn invitation_from_json(value: &serde_json::Value) -> Result<Invitation, AccessE
         expires_at_unix_ms,
         pairing_uri: pairing_uri.to_string(),
     })
+}
+
+/// Releases one unreferenced attachment reservation when an upload fails or its
+/// future is dropped before Finish commits.
+///
+/// Access charges reserved ciphertext against the Host/Device quota until the
+/// object expires or its self-heal pass runs. Deleting the reserved object is
+/// idempotent and is the same cleanup the verify self-heal uses; the abort is
+/// best-effort because Access expiry still bounds a failed cleanup request.
+struct AttachmentObjectAbort<'a> {
+    client: &'a AccessClient,
+    object_id: String,
+    host_id: String,
+    device_id: String,
+    trace_id: String,
+    identity: HostIdentity,
+    armed: bool,
+}
+
+impl<'a> AttachmentObjectAbort<'a> {
+    fn new(
+        client: &'a AccessClient,
+        object_id: &str,
+        host_id: &str,
+        device_id: &str,
+        trace_id: &str,
+        identity: &HostIdentity,
+    ) -> Self {
+        Self {
+            client,
+            object_id: object_id.to_string(),
+            host_id: host_id.to_string(),
+            device_id: device_id.to_string(),
+            trace_id: trace_id.to_string(),
+            identity: identity.clone(),
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for AttachmentObjectAbort<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let client = self.client.clone();
+        let object_id = std::mem::take(&mut self.object_id);
+        let host_id = std::mem::take(&mut self.host_id);
+        let device_id = std::mem::take(&mut self.device_id);
+        let trace_id = std::mem::take(&mut self.trace_id);
+        let identity = self.identity.clone();
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::spawn(async move {
+                let _ = client
+                    .delete_attachment_object(
+                        &object_id, &host_id, &device_id, &trace_id, &identity,
+                    )
+                    .await;
+            });
+        }
+    }
 }
 
 #[cfg(test)]

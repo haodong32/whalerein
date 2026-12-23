@@ -23,6 +23,13 @@ Every relay request carries `WhaleRein-Relay-Epoch: 6`.
 | `POST` | `/v1/relay/objects/{id}/verify` | Host (Ed25519-signed) | Prove a cached object still exists at the provider. Returns `204` or `404`; never a plan, URL or body. |
 | `DELETE` | `/v1/relay/objects/{id}` | Host or owning device | Cancel/delete one object; idempotent. |
 
+An attachment object may also bind to a Host conversation scope. A Host scope
+fence makes older objects unreadable (`GET` and verify answer `403`) and prevents
+them from being uploaded or published (access-http upload preparation and finish
+reject with `403`), while same-scope `DELETE` remains allowed so the owner can
+release its reservation after a session is fenced; deletion returns no object
+contents and still requires the same Host or owning-device authority.
+
 The verify route is intentionally separate from `GET` so a Host cache hit does
 not mint a download plan for an object that vanished. On `404` the Host drops
 its durable cache row and re-materializes the attachment. The provider check is

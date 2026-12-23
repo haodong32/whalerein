@@ -1018,6 +1018,7 @@ fn a_cli_outcome_without_human_text_falls_back_to_pretty_json() {
 #[test]
 fn error_action_covers_local_codes_without_a_wire_name() {
     assert_eq!(error_action("invalid_configuration"), "fix_input");
+    assert_eq!(error_action("device_quota_exceeded"), "manage_devices");
     assert_eq!(error_action("revoked"), "reauth");
     assert_eq!(error_action("not_paired"), "reauth");
     assert_eq!(error_action("cancelled"), "retry");

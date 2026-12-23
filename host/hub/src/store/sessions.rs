@@ -379,7 +379,7 @@ impl Store {
         Ok(true)
     }
 
-    /// Insert or refresh the rows of one cold first page.
+    /// Insert or refresh the rows of one first page.
     ///
     /// A cold inventory has no membership to preserve, so a partial first page
     /// must still expose its rows while the remaining pages are backfilled. It
@@ -387,6 +387,11 @@ impl Store {
     /// proves deletion. Rows observed on this live page stay fresh; rows kept
     /// from an older inventory remain stale until a completed page confirms
     /// them.
+    ///
+    /// A warm inventory (active rows already present at this generation) is
+    /// polled by the active-client catalog reconciler with first-page-only
+    /// reads. Such a read cannot confirm rows on later pages, so it must not
+    /// mark the unobserved tail stale; only the observed rows are refreshed.
     pub fn apply_first_inventory_page(
         &self,
         authority: &str,
@@ -409,10 +414,18 @@ impl Store {
             tx.rollback()?;
             return Ok(false);
         }
-        tx.execute(
-            "UPDATE sessions SET stale = 1 WHERE authority = ?1 AND registration = ?2 AND active = 1",
-            params![authority, registration],
+        let warm: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sessions
+             WHERE authority = ?1 AND registration = ?2 AND generation = ?3 AND active = 1)",
+            params![authority, registration, generation as i64],
+            |row| row.get(0),
         )?;
+        if !warm {
+            tx.execute(
+                "UPDATE sessions SET stale = 1 WHERE authority = ?1 AND registration = ?2 AND active = 1",
+                params![authority, registration],
+            )?;
+        }
         for summary in sessions {
             Self::upsert_session_tx(
                 &tx,

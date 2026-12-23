@@ -28,6 +28,7 @@ type hookStore struct {
 	nonceHook         func(context.Context, []byte, string, time.Time) (bool, error)
 	coverHook         func(context.Context, string, string, string) (bool, error)
 	recordForeignHook func(context.Context, string, string, *store.RemovalTarget, time.Time) error
+	disableHook       func(context.Context, string, string, *store.RemovalTarget, time.Time) (store.DisabledEnrollment, error)
 }
 
 func (h *hookStore) Enrollment(ctx context.Context, hostID string) (store.ExternalEnrollment, error) {
@@ -98,6 +99,13 @@ func (h *hookStore) RecordForeignHostRemoval(ctx context.Context, hostID, remova
 		return h.recordForeignHook(ctx, hostID, removalOperationID, target, at)
 	}
 	return h.fakeStore.RecordForeignHostRemoval(ctx, hostID, removalOperationID, target, at)
+}
+
+func (h *hookStore) DisableEnrollmentWithTarget(ctx context.Context, hostID, removalOperationID string, expected *store.RemovalTarget, at time.Time) (store.DisabledEnrollment, error) {
+	if h.disableHook != nil {
+		return h.disableHook(ctx, hostID, removalOperationID, expected, at)
+	}
+	return h.fakeStore.DisableEnrollmentWithTarget(ctx, hostID, removalOperationID, expected, at)
 }
 
 func enrollReadyHost(t *testing.T) harness {
@@ -309,6 +317,7 @@ func TestRefusedStoreErrorSelectsTheWireReason(t *testing.T) {
 	for reason, want := range map[string]error{
 		"duplicate_host":      ErrDuplicateHost,
 		"enrollment_disabled": ErrEnrollmentDisabled,
+		"host_removed":        ErrEnrollmentDisabled,
 		"":                    ErrOperationConflict,
 		"other":               ErrOperationConflict,
 	} {
@@ -489,6 +498,7 @@ func TestEnrollHostReplaysTheRecordedAdmissionOutcome(t *testing.T) {
 		"committed":         {store.OperationCommitted, "", nil},
 		"refused duplicate": {store.OperationRefused, "duplicate_host", ErrDuplicateHost},
 		"refused disabled":  {store.OperationRefused, "enrollment_disabled", ErrEnrollmentDisabled},
+		"refused removed":   {store.OperationRefused, "host_removed", ErrEnrollmentDisabled},
 		"refused conflict":  {store.OperationRefused, "enrollment_revision_stale", ErrOperationConflict},
 		"expired":           {store.OperationExpired, "", ErrAuthorizationExpired},
 		"fenced":            {store.OperationFenced, "", ErrOperationFenced},

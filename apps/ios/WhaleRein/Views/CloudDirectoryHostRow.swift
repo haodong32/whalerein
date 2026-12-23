@@ -8,6 +8,9 @@ struct CloudDirectoryHostRow: View {
     let host: CloudDirectoryHost
     let hostIdLabel: String
     var showDisambiguator: Bool = false
+    /// Removal is destructive and remote, so the directory owns the
+    /// confirmation prompt; the row only requests it.
+    let onRequestRemove: (CloudDirectoryHost) -> Void
     let appState: AppStateBridge?
     @State private var showsHostID = false
 
@@ -31,7 +34,7 @@ struct CloudDirectoryHostRow: View {
             }
             if !isOnline {
                 Button(role: .destructive) {
-                    Task { await cloud.removeHost(host) }
+                    onRequestRemove(host)
                 } label: {
                     Label(L10n.cloudHostRemove.key, systemImage: "trash")
                 }

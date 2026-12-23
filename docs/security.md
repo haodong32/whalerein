@@ -153,17 +153,15 @@ sessions until the first (immediate) poll completes. An unknown revocation kind
 is logged and skipped rather than wedging the cursor and expiring freshness
 fleet-wide.
 
-Known cross-repo limitation on client-key rotation: `device_cleared` carries
-only workspace, Host and Device ids. An old-key pairing intent whose HELLO
-captured its revocation generations before the clear can still commit its
-FINISH after the clear and write a stale-key grant when the authorizing Cloud
-session remains active; Access has no key-generation or fingerprint signal to
-distinguish the old key from the intended replacement. Rotation is therefore
-not a complete key-revocation fence until Cloud binds the pairing authorization
-or clear payload to key generation/fingerprint and Access persists a
-cleared-key fence that rejects the old key while admitting the new one. Overlap
-replay no longer accidentally revokes such a stale grant, so this Cloud-side
-signal is required for a complete rotation boundary.
+Client-key rotation boundary: when Cloud rotates a client key to generation
+`N`, it emits `device_cleared` with `min_revision = N` and signs every
+subsequent `PurposeDevicePairing` authorization with `expected_revision = N`.
+Access persists a monotonic workspace-scoped `min_key_generation` fence in
+`external_device_key_fences` atomically with clearing the Host-scoped device
+revocation tombstone, and `verifyCloudPairing` rejects any pairing commit whose
+signed key generation is below that fence. Both in-flight pre-rotation FINISH
+commits and post-clear replays of stale authorizations are therefore refused
+while generation `N` pairs cleanly.
 
 Object transport is fixed per deployment to `access-http` or `s3`, with no
 client selector and no runtime fallback. In `access-http` mode Access streams

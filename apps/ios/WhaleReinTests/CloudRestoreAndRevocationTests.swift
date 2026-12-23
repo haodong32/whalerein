@@ -547,13 +547,25 @@ struct CloudRestoreAndRevocationTests {
 
         #expect(cloud.phase.isSignedIn)
         #expect(cloud.signOutErrorCode == .timeout)
-        #expect(cloud.signOutErrorKey == L10nKey.errorKey(for: .timeout))
+        #expect(
+            cloud.signOutErrorKey == .cloudUnavailable,
+            "a Cloud sign-out timeout must not blame a Host"
+        )
         #expect(!cloud.isSigningOut)
+
+        // A service-unavailable sign-out failure is also Cloud reachability,
+        // not the generic "feature is not available yet" copy.
+        fake.signOutError = SessionServiceError(.unavailable)
+        await cloud.signOut()
+        #expect(cloud.phase.isSignedIn)
+        #expect(cloud.signOutErrorCode == .unavailable)
+        #expect(cloud.signOutErrorKey == .cloudUnavailable)
 
         fake.signOutError = nil
         fake.signOutGateEnabled = true
         let task = Task { await cloud.signOut() }
-        await fake.waitForSignOutStart(count: 2)
+        // Requests: timeout, unavailable, then this gated attempt.
+        await fake.waitForSignOutStart(count: 3)
         #expect(cloud.isSigningOut)
         #expect(cloud.signOutErrorCode == nil)
 
@@ -965,5 +977,17 @@ private final class ConfirmedHostOverrideService: CloudAccountService {
             deviceId: confirmed.deviceId,
             fingerprint: confirmed.fingerprint
         )
+    }
+
+    func cloudDevices() async throws -> CloudDeviceDirectory {
+        try await base.cloudDevices()
+    }
+
+    func revokeCloudDevice(clientId: String) async throws {
+        try await base.revokeCloudDevice(clientId: clientId)
+    }
+
+    func removeCloudHost(hostId: String) async throws {
+        try await base.removeCloudHost(hostId: hostId)
     }
 }

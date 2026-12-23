@@ -18,6 +18,7 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/services/access/internal/pairing"
 	"github.com/whalerein/whalerein/services/access/internal/requests"
+	"github.com/whalerein/whalerein/services/access/internal/store"
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
@@ -233,6 +234,26 @@ func TestPublicInvitationAuthenticatesAndReturnsInvitation(t *testing.T) {
 	}
 }
 
+// A local storage outage that escapes a service must not be reported as an
+// unexpected internal bug. Hosts retry only the retryable 503 classification,
+// and an invitation that never reached storage must not look like a server
+// fault to the caller.
+func TestInvitationStorageOutageIsRetryableUnavailable(t *testing.T) {
+	body := []byte(`{"hostId":"h1","signedAtUnixMs":"1700000000000","signature":"` + testEdSignature + `","pqSignature":"` + testPqSignature + `"}`)
+	for name, storeErr := range map[string]error{
+		"busy":      store.ErrUnavailable,
+		"disk full": store.ErrStorageFull,
+		"corrupt":   store.ErrCorrupt,
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newAPIFixture(t)
+			f.pairing.inviteErr = errors.Join(errors.New("create pairing token"), storeErr)
+			recorder := doRequest(t, f.server.PublicHandler(), http.MethodPost, "/v1/pairing/invitations", body, nil)
+			assertError(t, recorder, http.StatusServiceUnavailable, whalereinv1.ErrorCode_unavailable)
+		})
+	}
+}
+
 func TestPublicClaimRoutesPairingPhasesAndErrors(t *testing.T) {
 	f := newAPIFixture(t)
 	body := []byte(`{"token":"tok","claimId":"c1","phase":"PAIRING_PHASE_HELLO","noiseMessage":"bXNn","deviceId":"d1","protocolVersion":1}`)
@@ -407,6 +428,9 @@ func TestClassifyErrorsMapsProtocolAndServiceFailures(t *testing.T) {
 		{"pairing_ErrHostUnavailable_maps_ServiceUnavailable", pairing.ErrHostUnavailable, http.StatusServiceUnavailable, whalereinv1.ErrorCode_unavailable},
 		{"auth_ErrUnavailable_maps_ServiceUnavailable", auth.ErrUnavailable, http.StatusServiceUnavailable, whalereinv1.ErrorCode_unavailable},
 		{"requests_ErrUnavailable_maps_ServiceUnavailable", requests.ErrUnavailable, http.StatusServiceUnavailable, whalereinv1.ErrorCode_unavailable},
+		{"store_ErrUnavailable_maps_ServiceUnavailable", store.ErrUnavailable, http.StatusServiceUnavailable, whalereinv1.ErrorCode_unavailable},
+		{"store_ErrStorageFull_maps_ServiceUnavailable", store.ErrStorageFull, http.StatusServiceUnavailable, whalereinv1.ErrorCode_unavailable},
+		{"store_ErrCorrupt_maps_ServiceUnavailable", store.ErrCorrupt, http.StatusServiceUnavailable, whalereinv1.ErrorCode_unavailable},
 		{"pairing_ErrClaimRequired_maps_Conflict", pairing.ErrClaimRequired, http.StatusConflict, whalereinv1.ErrorCode_conflict},
 		{"pairing_ErrProtocolVersion_maps_BadRequest", pairing.ErrProtocolVersion, http.StatusBadRequest, whalereinv1.ErrorCode_protocol_version_incompatible},
 		{"requests_ErrProtocolVersion_maps_BadRequest", requests.ErrProtocolVersion, http.StatusBadRequest, whalereinv1.ErrorCode_protocol_version_incompatible},

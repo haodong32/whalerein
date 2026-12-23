@@ -145,7 +145,7 @@ func TestClearDeviceRevocationFromLogClearsRealTombstone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := service.ClearDeviceRevocationFromLog(ctx, workspace, host, device); err != nil {
+	if err := service.ClearDeviceRevocationFromLog(ctx, workspace, host, device, 2); err != nil {
 		t.Fatalf("clear through service: %v", err)
 	}
 	if _, err := data.CloudDeviceGrantStatus(ctx, workspace, host, device); !errors.Is(err, store.ErrCloudGrantMissing) {

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -24,7 +25,7 @@ type DevicePairing interface {
 type DeviceGrantStore interface {
 	BeginCloudDeviceRevocation(context.Context, string, string, string, time.Time) (store.CloudDeviceRevocation, error)
 	CompleteCloudDeviceRevocationAt(context.Context, string, string, int64, *store.ConnectionRef, time.Time) error
-	ClearCloudDeviceRevocation(context.Context, string, string, string) error
+	ClearCloudDeviceRevocation(context.Context, string, string, string, int64) error
 }
 
 // DeviceGrantEnforcer applies one frozen grant revocation scope to live
@@ -101,13 +102,22 @@ func (s *Service) PairDevice(ctx context.Context, authorization *whalereinv1.Ext
 	if host.EnrollmentRevision != a.EnrollmentRevision {
 		return nil, ErrStaleRevision
 	}
+	var keyGeneration int64
+	if a.ExpectedRevision != "" {
+		parsed, err := strconv.ParseInt(a.ExpectedRevision, 10, 64)
+		if err != nil || parsed <= 0 {
+			return nil, ErrAuthorizationMismatch
+		}
+		keyGeneration = parsed
+	}
 	if permission.ID != "" {
 		ctx = store.WithDeviceSessionAuthority(ctx, s.trust.SessionAuthorityRevision)
 	}
 	response, err := s.devicePairing.ClaimCloud(ctx, claim, pairing.CloudScope{
 		Issuer: a.Issuer, Audience: a.Audience, WorkspaceID: a.WorkspaceId, RegionID: a.RegionId,
 		Revision: a.EnrollmentRevision, HostID: a.HostId, DeviceID: a.DeviceId,
-		OperationID: a.OperationId, SessionID: permission.ID, HostKey: identity.PublicKey(host.HostSigningPublicKey, host.HostPqPublicKey), DeviceKey: a.DevicePublicKeys[0],
+		OperationID: a.OperationId, SessionID: permission.ID, KeyGeneration: keyGeneration,
+		HostKey: identity.PublicKey(host.HostSigningPublicKey, host.HostPqPublicKey), DeviceKey: a.DevicePublicKeys[0],
 		ExpiresAt: time.UnixMilli(a.ExpiresAtUnixMs),
 	})
 	return response, mapStoreError(err)

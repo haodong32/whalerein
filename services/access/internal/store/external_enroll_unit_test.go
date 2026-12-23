@@ -25,6 +25,7 @@ func enrollmentOperation() ExternalOperation {
 func scriptedEnrollTx(t *testing.T, admitted ExternalOperation) *externalTx {
 	t.Helper()
 	tx := &externalTx{}
+	tx.queryFn = emptyOutcomeRows
 	tx.queryRowFn = func(_ context.Context, sql string, _ ...any) pgx.Row {
 		switch {
 		case strings.Contains(sql, "FOR UPDATE"):

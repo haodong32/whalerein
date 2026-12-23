@@ -451,7 +451,7 @@ final class AppStateBridgeTests: XCTestCase {
     func testAuthErrorCodesMapToSecurity() {
         XCTAssertEqual(AppStateBridge.appErrorCode(.unauthorized), .security)
         XCTAssertEqual(AppStateBridge.appErrorCode(.authenticationRequired), .security)
-        XCTAssertEqual(AppStateBridge.appErrorCode(.authorizationExpired), .security)
+        XCTAssertEqual(AppStateBridge.appErrorCode(.authorizationExpired), .authorizationExpired)
     }
 
     func testCloseConversationClearsDraftText() async throws {

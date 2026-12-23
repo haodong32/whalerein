@@ -99,7 +99,7 @@ type Applier interface {
 type CommandApplier interface {
 	RemoveHostFromLog(ctx context.Context, hostID, operationID string, targetJSON json.RawMessage) error
 	RevokeDeviceFromLog(ctx context.Context, workspaceID, hostID, deviceID string) error
-	ClearDeviceRevocationFromLog(ctx context.Context, workspaceID, hostID, deviceID string) error
+	ClearDeviceRevocationFromLog(ctx context.Context, workspaceID, hostID, deviceID string, minKeyGeneration int64) error
 }
 
 // Config wires the client.
@@ -351,7 +351,7 @@ func (c *Client) Sync(ctx context.Context) error {
 				if err := json.Unmarshal(entry.Payload, &payload); err != nil {
 					return fmt.Errorf("revocations: invalid device_cleared payload at seq %d: %w", entry.Seq, err)
 				}
-				if err := c.commandApplier.ClearDeviceRevocationFromLog(ctx, payload.WorkspaceID, payload.HostID, payload.DeviceID); err != nil {
+				if err := c.commandApplier.ClearDeviceRevocationFromLog(ctx, payload.WorkspaceID, payload.HostID, payload.DeviceID, entry.MinRevision); err != nil {
 					return fmt.Errorf("revocations: clear device revocation: %w", err)
 				}
 				if err := c.fence.MarkCommandSequence(ctx, entry.Seq); err != nil {

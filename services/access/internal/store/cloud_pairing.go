@@ -51,7 +51,9 @@ func verifyCloudPairing(ctx context.Context, tx pgx.Tx, op *PairingOperation, ho
 			WHERE host_id=?1 AND workspace_id=?3 AND enrollment_revision=?4 AND state='enrollment_ready' AND disabled_at IS NULL)
 		AND NOT EXISTS(SELECT 1 FROM external_device_revocations r
 			WHERE r.host_id=?1 AND r.device_id=?2
-			  AND (r.generation = 0 OR r.generation = (SELECT generation FROM external_enrollments WHERE host_id=?1)))`
+			  AND (r.generation = 0 OR r.generation = (SELECT generation FROM external_enrollments WHERE host_id=?1)))
+		AND NOT EXISTS(SELECT 1 FROM external_device_key_fences f
+			WHERE f.workspace_id=?3 AND f.host_id=?1 AND f.device_id=?2 AND ?5 < f.min_key_generation)`
 	if op.CloudSessionID == "" {
 		eligibility += ` AND NOT EXISTS(SELECT 1 FROM grants WHERE host_id=?1 AND device_id=?2)`
 	} else {
@@ -65,10 +67,10 @@ func verifyCloudPairing(ctx context.Context, tx pgx.Tx, op *PairingOperation, ho
 				WHERE o.host_id=g.host_id AND o.device_id=g.device_id AND o.grant_generation=g.grant_generation
 				  AND NOT (o.host_confirmed AND o.host_confirmation_verified AND o.commit_binding_verified)
 				  AND (prior.revoked OR p.expires_at<=(unixepoch()*1000) OR prior.authority_revision<>p.authority_revision
-				       OR p.authority_revision<>(SELECT authority_revision FROM device_sessions WHERE session_id=?5))
+				       OR p.authority_revision<>(SELECT authority_revision FROM device_sessions WHERE session_id=?6))
 			)))`
 	}
-	args := []any{hostID, deviceID, op.CloudWorkspaceID, op.CloudEnrollmentRevision}
+	args := []any{hostID, deviceID, op.CloudWorkspaceID, op.CloudEnrollmentRevision, op.CloudDeviceKeyGeneration}
 	if op.CloudSessionID != "" {
 		args = append(args, op.CloudSessionID)
 	}
@@ -358,14 +360,10 @@ func (s *Store) CompleteCloudDeviceRevocationAt(ctx context.Context, hostID, dev
 }
 
 // ClearCloudDeviceRevocation removes the Host-scoped Device tombstone for one
-// rotation-listed Host and Device. It shares the Host lock with pairing commit,
-// disable and revocation so a clear and a concurrent pair cannot interleave. A
-// Host enrolled under a different workspace is left untouched; otherwise every
-// generation for the pair is removed, including generation-0 foreign
-// tombstones, which is the same fence pairing and grant reads consult. A
-// missing row is an idempotent success. The caller only advances the revocation
-// cursor after this returns nil.
-func (s *Store) ClearCloudDeviceRevocation(ctx context.Context, workspaceID, hostID, deviceID string) error {
+// rotation-listed Host and Device and, when minKeyGeneration > 0, records a
+// monotonic key-generation fence so stale pre-rotation pairing authorizations
+// and in-flight FINISH commits for older keys are rejected.
+func (s *Store) ClearCloudDeviceRevocation(ctx context.Context, workspaceID, hostID, deviceID string, minKeyGeneration int64) error {
 	if workspaceID == "" || hostID == "" || deviceID == "" {
 		return errors.New("store: clear cloud device revocation requires workspace, host and device ids")
 	}
@@ -392,6 +390,17 @@ func (s *Store) ClearCloudDeviceRevocation(ctx context.Context, workspaceID, hos
 	}
 	if _, err := tx.Exec(ctx, `DELETE FROM external_device_revocations WHERE host_id=?1 AND device_id=?2`, hostID, deviceID); err != nil {
 		return fmt.Errorf("clear cloud device revocation: %w", err)
+	}
+	if minKeyGeneration > 0 {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO external_device_key_fences (workspace_id, host_id, device_id, min_key_generation, updated_at)
+			VALUES (?1, ?2, ?3, ?4, ?5)
+			ON CONFLICT(workspace_id, host_id, device_id) DO UPDATE SET
+				min_key_generation = MAX(external_device_key_fences.min_key_generation, excluded.min_key_generation),
+				updated_at = excluded.updated_at`,
+			workspaceID, hostID, deviceID, minKeyGeneration, time.Now().UTC()); err != nil {
+			return fmt.Errorf("record device key generation fence: %w", err)
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("commit cloud device clear: %w", err)

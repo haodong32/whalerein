@@ -118,6 +118,22 @@ impl QuestionReconciler {
             .map(|accepted| QuestionView::current(accepted.stamp.clone(), accepted.batches.clone()))
     }
 
+    /// Whether an in-progress stage or accepted collection already covers
+    /// `target` in the same epoch at its revision or newer. Target mode may
+    /// advance a stage past the descriptor when its first page samples newer
+    /// inventory, so a stale descriptor refresh must neither restart nor
+    /// downgrade that work.
+    fn covers_target(&self, target: &QuestionStamp) -> bool {
+        let stage = self
+            .stage
+            .as_ref()
+            .and_then(|collection| collection.stamp.as_ref());
+        let accepted = self.accepted.as_ref().map(|accepted| &accepted.stamp);
+        [stage, accepted].into_iter().flatten().any(|known| {
+            known.observation_epoch == target.observation_epoch && known.revision >= target.revision
+        })
+    }
+
     /// Apply an authoritative descriptor update.
     pub(crate) fn observe_descriptor(&mut self, descriptor: &QuestionDescriptor) -> Step {
         match descriptor_state(descriptor) {
@@ -137,13 +153,9 @@ impl QuestionReconciler {
                 Step::Emit(QuestionView::unavailable(stamp, batches, code))
             }
             DescriptorState::Available(stamp) => {
+                let covered = self.covers_target(&stamp);
                 self.descriptor = Some(DescriptorState::Available(stamp.clone()));
-                if !self.force
-                    && self
-                        .accepted
-                        .as_ref()
-                        .is_some_and(|accepted| accepted.stamp == stamp)
-                {
+                if !self.force && covered {
                     Step::Idle
                 } else {
                     Step::Reconcile
@@ -497,6 +509,85 @@ mod tests {
             Step::Idle
         );
         assert_eq!(reconciler.read_cursor(), None);
+    }
+
+    #[test]
+    fn a_duplicate_descriptor_does_not_restart_an_in_progress_collection() {
+        let mut reconciler = QuestionReconciler::new();
+        assert_eq!(
+            reconciler.observe_descriptor(&descriptor("epoch-1", 1)),
+            Step::Reconcile
+        );
+        assert_eq!(reconciler.begin().unwrap(), Some(String::new()));
+        assert_eq!(
+            reconciler.accept_page(page(Some(stamp("epoch-1", 1)), "cursor-1", false, vec![],)),
+            PageStep::Read
+        );
+        // A periodic refresh of the same authoritative target must not throw
+        // away the in-progress cursor and reset the page-count bound.
+        assert_eq!(
+            reconciler.observe_descriptor(&descriptor("epoch-1", 1)),
+            Step::Idle
+        );
+        assert_eq!(reconciler.read_cursor().as_deref(), Some("cursor-1"));
+        // A newer target still discards the stage and starts from authority.
+        assert_eq!(
+            reconciler.observe_descriptor(&descriptor("epoch-1", 2)),
+            Step::Reconcile
+        );
+    }
+
+    #[test]
+    fn a_stale_descriptor_does_not_restart_or_regress_an_advanced_collection() {
+        let mut reconciler = QuestionReconciler::new();
+        assert_eq!(
+            reconciler.observe_descriptor(&descriptor("epoch-1", 1)),
+            Step::Reconcile
+        );
+        assert_eq!(reconciler.begin().unwrap(), Some(String::new()));
+        // The first page sampled inventory newer than the descriptor, so the
+        // target mode advances the stage target to revision 2.
+        assert_eq!(
+            reconciler.accept_page(page(
+                Some(stamp("epoch-1", 2)),
+                "cursor-1",
+                false,
+                vec![batch("b1")],
+            )),
+            PageStep::Read
+        );
+        // A periodic descriptor still repeating the older target must neither
+        // restart the advanced stage nor reset its cursor/page bound.
+        assert_eq!(
+            reconciler.observe_descriptor(&descriptor("epoch-1", 1)),
+            Step::Idle
+        );
+        assert_eq!(reconciler.read_cursor().as_deref(), Some("cursor-1"));
+        assert_eq!(
+            reconciler.observe_descriptor(&descriptor("epoch-1", 2)),
+            Step::Idle
+        );
+        let view = match reconciler.accept_page(page(
+            Some(stamp("epoch-1", 2)),
+            "",
+            true,
+            vec![batch("b2")],
+        )) {
+            PageStep::Installed(view) => view,
+            other => panic!("expected install, got {other:?}"),
+        };
+        assert_eq!(view.stamp, Some(stamp("epoch-1", 2)));
+        // The same stale refresh after completion cannot regress the accepted
+        // target either.
+        assert_eq!(
+            reconciler.observe_descriptor(&descriptor("epoch-1", 1)),
+            Step::Idle
+        );
+        // A genuinely newer target still reconciles.
+        assert_eq!(
+            reconciler.observe_descriptor(&descriptor("epoch-1", 3)),
+            Step::Reconcile
+        );
     }
 
     #[test]

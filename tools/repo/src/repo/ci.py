@@ -36,9 +36,11 @@ ANDROID_DEVICE_INPUTS = (
     ".github/workflows/full-ci.yml",
 )
 
-# Inputs that can change the iOS application or the lane that verifies it. A
-# pull request touching them runs the unit plan, which compiles the prod
-# Release configuration, scans the surface and runs the channel contract.
+# Inputs that can change the iOS application or the lane that verifies it.
+# Ordinary PR pushes skip the heavy macOS jobs; on a full event (run-full-ci,
+# merge_group, main, nightly or dispatch) these inputs select the full matrix,
+# whose Unit lane compiles the prod Release configuration, scans the surface and
+# runs the channel contract.
 IOS_APP_INPUTS = (
     "apps/ios/",
     "tools/repo/",
@@ -47,11 +49,11 @@ IOS_APP_INPUTS = (
     ".github/actions/select-ios-simulator/",
 )
 
-# Inputs that only feed the XCFramework. A pull request touching them rebuilds
-# the simulator bindings instead of the app plan: a Rust, protocol or
-# dependency change cannot introduce a Release-only Swift break, and the full
-# matrix still runs on main, the merge queue, nightly and dispatch. The
-# application path set above stays authoritative for the heavier plan.
+# Inputs that only feed the XCFramework. On a full event these inputs also select
+# the full matrix, whose Unit lane rebuilds the simulator bindings: a Rust,
+# protocol or dependency change cannot introduce a Release-only Swift break,
+# while the merge queue and main keep the app plan authoritative. Ordinary PR
+# pushes skip both path sets.
 IOS_BINDING_INPUTS = (
     "contracts/client-environment/",
     "proto/",
@@ -198,40 +200,27 @@ def android_device_changes(
     return False
 
 
-IOS_TEST_ONLY_INPUTS = (
-    "apps/ios/WhaleReinTests/",
-    "apps/ios/WhaleReinUITests/",
-    "apps/ios/WhaleReinIntegrationTests/",
-)
-
-
 def ios_build_selected(root: Path, paths: list[str]) -> bool:
     """Whether an iOS path set changes the application or the lane itself."""
     return any(not path.endswith(".md") and _matches(path, IOS_APP_INPUTS) for path in paths)
 
 
 def ios_bindings_selected(root: Path, paths: list[str]) -> bool:
-    """Whether an iOS path set only needs the simulator XCFramework rebuilt."""
+    """Whether an iOS path set changes the XCFramework inputs.
+
+    On a full event these inputs also select the native matrix, whose Unit lane
+    rebuilds the simulator bindings.
+    """
     inputs = IOS_BINDING_INPUTS + _mobile_project_inputs(root)
     return any(not path.endswith(".md") and _matches(path, inputs) for path in paths)
 
 
-def ios_release_scan_selected(paths: list[str]) -> bool:
-    """Whether a PR's iOS changes can affect the Release-configured app binary."""
-    relevant = [
-        path for path in paths if not path.endswith(".md") and _matches(path, IOS_APP_INPUTS)
-    ]
-    if not relevant:
-        return True
-    return any(not _matches(path, IOS_TEST_ONLY_INPUTS) for path in relevant)
-
-
 def ios_light(event: str, action: str, label: str) -> bool:
-    """Whether the event takes the pull-request matrix.
+    """Whether the event is an ordinary pull-request push.
 
-    A pull request keeps the unit plan, which also builds the Release
-    configuration for the surface scan; a ``run-full-ci`` label event asks for
-    the full suite instead.
+    Ordinary PR pushes skip the heavy macOS native and bindings builds and emit
+    an empty matrix. Only a ``run-full-ci`` label event, the merge queue, main,
+    nightly or dispatch runs them.
     """
     return event == "pull_request" and (action != "labeled" or label != "run-full-ci")
 
@@ -245,34 +234,29 @@ IOS_PRIMARY = {"runner": "xcode-27", "xcode": "27.2", "ios_major": "27"}
 IOS_BASELINE = {"runner": "macos-15", "xcode": "16.4", "ios_major": "18"}
 
 
-def _ios_job(
-    name: str, target: str, lane: dict[str, str], shard: str = "", release_scan: bool = False
-) -> dict:
+def _ios_job(name: str, target: str, lane: dict[str, str], shard: str = "") -> dict:
     return {
         "name": name,
         "target": target,
         "shard": shard,
-        "release_scan": release_scan,
         **lane,
     }
 
 
-def ios_matrix(suite: str = "", light: bool = False, release_scan: bool = True) -> dict:
-    """The native iOS job matrix for a workflow dispatch suite or pull request.
+def ios_matrix(suite: str = "") -> dict:
+    """The native iOS job matrix for a full event or workflow dispatch suite.
 
-    The light matrix keeps the unit plan only. That plan compiles the Release
-    configuration for the surface scan, which no Debug-only run ever compiles.
-    The stack integration plan has its own job and runner, so it is never part
-    of the native unit/UI matrix.
+    A full matrix's Unit lane compiles the Release configuration for the surface
+    scan and builds the simulator bindings, which no Debug-only run ever
+    compiles. The stack integration plan has its own job and runner, so it is
+    never part of the native unit/UI matrix.
 
     Every lane is explicit so the workflow cannot fall back to an image that
     lacks the Xcode or the simulator runtime a plan needs.
     """
     if suite == "integration":
         return {"include": []}
-    jobs = [_ios_job("unit", "ios-unit", IOS_PRIMARY, release_scan=release_scan)]
-    if light:
-        return {"include": jobs}
+    jobs = [_ios_job("unit", "ios-unit", IOS_PRIMARY)]
     if suite == "smoke":
         jobs.append(_ios_job("smoke", "ios-ui-smoke", IOS_PRIMARY))
     elif suite != "unit":
@@ -284,16 +268,19 @@ def ios_matrix(suite: str = "", light: bool = False, release_scan: bool = True) 
 
 def ios_changes(
     root: Path, event: str, action: str, label: str, suite: str, paths: list[str]
-) -> tuple[bool, bool, bool]:
-    """Return ``(build, bindings, integration)`` for the iOS workflow event.
+) -> tuple[bool, bool]:
+    """Return ``(build, integration)`` for the iOS workflow event.
 
     Ordinary pull-request pushes skip heavy macOS native/bindings builds so
     default PR CI stays fast on Linux (with the iOS architecture gate still
     enforced). Heavy native verification runs on ``run-full-ci``, the merge
-    queue, ``main``, nightly, or manual dispatch.
+    queue, ``main``, nightly, or manual dispatch. A pull-request or merge-queue
+    revision selects the native matrix when it changes the application/lane
+    inputs or the XCFramework inputs; in the latter case the Unit lane builds
+    the bindings.
     """
     if ios_light(event, action, label):
-        return False, False, False
+        return False, False
     if event in ("pull_request", "merge_group"):
         build = ios_build_selected(root, paths) or ios_bindings_selected(root, paths)
     elif event in ("workflow_dispatch", "schedule", "push"):
@@ -301,7 +288,7 @@ def ios_changes(
     else:
         build = False
     integration = event == "schedule" or (event == "workflow_dispatch" and suite == "integration")
-    return build, False, integration
+    return build, integration
 
 
 def run_projects(root: Path, projects: list[str]) -> None:
@@ -437,18 +424,11 @@ def main() -> None:
             if args.event in ("pull_request", "merge_group")
             else []
         )
-        build, bindings, integration = ios_changes(
+        build, integration = ios_changes(
             root, args.event, args.action, args.label, args.suite, paths
         )
-        light = ios_light(args.event, args.action, args.label)
-        release_scan = ios_release_scan_selected(paths) if light else True
-        matrix = (
-            ios_matrix(args.suite, light=light, release_scan=release_scan)
-            if build
-            else {"include": []}
-        )
+        matrix = ios_matrix(args.suite) if build else {"include": []}
         print("build=" + str(build).lower())
-        print("bindings=" + str(bindings).lower())
         print("integration=" + str(integration).lower())
         print("matrix=" + json.dumps(matrix, separators=(",", ":")))
     elif args.operation in ("plan", "native-plan"):

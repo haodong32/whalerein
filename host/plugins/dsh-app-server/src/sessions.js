@@ -93,8 +93,16 @@ function sessionSummary(row, state, archived = false, needsConfirmation = false)
     running: Boolean(state?.running ?? row.running),
     queued_prompts: Array.isArray(state?.queue) ? state.queue.length : 0,
     archived: Boolean(archived),
-    needs_confirmation: Boolean(needsConfirmation),
+    // Native pending input is authoritative too: a question or approval owned
+    // outside the App Server broker (for example a continued question or a
+    // delegated approval) still requires user confirmation.
+    needs_confirmation: Boolean(needsConfirmation) || pendingConfirmation(state),
   }
+}
+
+function pendingConfirmation(state) {
+  return Array.isArray(state?.pendingInput) &&
+    state.pendingInput.some(kind => kind === 'question' || kind === 'approval')
 }
 
 function directoryRows(items) {

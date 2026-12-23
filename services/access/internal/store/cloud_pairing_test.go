@@ -175,7 +175,7 @@ func TestCloudPairingCommitScopeRejectsRevokedOrSupersededIntent(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			tx := &scriptedTx{
 				queryRowFn: func(_ context.Context, _ string, args ...any) pgx.Row {
-					if !slices.Equal(args, []any{"host", "device", "workspace", "revision"}) {
+					if !slices.Equal(args, []any{"host", "device", "workspace", "revision", int64(2)}) {
 						t.Fatal("commit query lost scope")
 					}
 					return syntheticRow{err: tc.database, fill: func(dest ...any) {
@@ -183,7 +183,7 @@ func TestCloudPairingCommitScopeRejectsRevokedOrSupersededIntent(t *testing.T) {
 					}}
 				},
 			}
-			op := &PairingOperation{CloudWorkspaceID: "workspace", CloudEnrollmentRevision: "revision"}
+			op := &PairingOperation{CloudWorkspaceID: "workspace", CloudEnrollmentRevision: "revision", CloudDeviceKeyGeneration: 2}
 			if err := verifyCloudPairing(context.Background(), tx, op, "host", "device"); !errors.Is(err, tc.expected) {
 				t.Fatalf("pairing eligibility error %v, want %v", err, tc.expected)
 			}

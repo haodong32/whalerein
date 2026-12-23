@@ -610,7 +610,12 @@ func normalizeArg(value any) any {
 //go:embed migrations_sqlite/*.sql
 var sqliteMigrationFS embed.FS
 
-// MigrateSQLite applies the node-local schema and its checksummed ledger.
+// MigrateSQLite applies the node-local schema and its checksummed ledger. Each
+// migration runs in one SQLite transaction together with its schema_migrations
+// row, so a crash or statement failure can never leave the schema ahead of the
+// ledger or a multi-statement migration partially applied. Released migrations
+// that an older node may have applied partially before recording the ledger
+// are completed idempotently by their legacy repair entry.
 func (s *Store) MigrateSQLite(ctx context.Context) error {
 	if s == nil || !s.sqlite {
 		return errors.New("store: SQLite migration requires node-local storage")
@@ -625,6 +630,38 @@ func (s *Store) MigrateSQLite(ctx context.Context) error {
 	entries, err := sqliteMigrationFS.ReadDir("migrations_sqlite")
 	if err != nil {
 		return fmt.Errorf("read migrations: %w", err)
+	}
+	// Refuse a database that a newer Access binary migrated in place: an older
+	// binary cannot know the schema changes or checksums of migrations it does
+	// not embed, so starting would run old code against a newer schema.
+	known := make(map[string]bool, len(entries))
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".sql") {
+			known[entry.Name()] = true
+		}
+	}
+	appliedRows, err := s.db.Query(ctx, `SELECT name FROM schema_migrations ORDER BY name`)
+	if err != nil {
+		return fmt.Errorf("list applied migrations: %w", err)
+	}
+	var unknown []string
+	for appliedRows.Next() {
+		var name string
+		if err := appliedRows.Scan(&name); err != nil {
+			appliedRows.Close()
+			return fmt.Errorf("scan applied migration: %w", err)
+		}
+		if !known[name] {
+			unknown = append(unknown, name)
+		}
+	}
+	appliedRows.Close()
+	if err := appliedRows.Err(); err != nil {
+		return fmt.Errorf("list applied migrations: %w", err)
+	}
+	if len(unknown) > 0 {
+		return fmt.Errorf("database has unknown newer migration %s: upgrade Access or rebuild the node database; see docs/deploy.md",
+			strings.Join(unknown, ", "))
 	}
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".sql") {
@@ -646,14 +683,90 @@ func (s *Store) MigrateSQLite(ctx context.Context) error {
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
-		if _, err := s.db.Exec(ctx, string(raw)); err != nil {
-			return fmt.Errorf("apply migration %s: %w", entry.Name(), err)
-		}
-		if _, err := s.db.Exec(ctx, `INSERT INTO schema_migrations(name,checksum) VALUES (?1,?2)`, entry.Name(), checksum[:]); err != nil {
-			return fmt.Errorf("record migration %s: %w", entry.Name(), err)
+		if err := s.applySQLiteMigration(ctx, entry.Name(), string(raw), checksum[:]); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// applySQLiteMigration applies one migration and records its ledger row in the
+// same transaction. A failure at any statement or at the ledger insert rolls
+// the migration back, so a restart replays it from the previous clean state.
+func (s *Store) applySQLiteMigration(ctx context.Context, name, raw string, checksum []byte) error {
+	// Only the baseline schema carries a connection PRAGMA preamble, and SQLite
+	// forbids changing synchronous inside a transaction. Open's DSN already
+	// applies the same settings, so run the preamble first and keep the file
+	// bytes (and therefore the checksum) unchanged.
+	pragmas, body := splitMigrationPreamble(raw)
+	if pragmas != "" {
+		if _, err := s.db.Exec(ctx, pragmas); err != nil {
+			return fmt.Errorf("apply migration %s pragmas: %w", name, err)
+		}
+	}
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin migration %s: %w", name, err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, body); err != nil {
+		return fmt.Errorf("apply migration %s: %w", name, err)
+	}
+	if err := recordSQLiteMigration(ctx, tx, name, checksum); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit migration %s: %w", name, err)
+	}
+	return nil
+}
+
+func recordSQLiteMigration(ctx context.Context, tx pgx.Tx, name string, checksum []byte) error {
+	if _, err := tx.Exec(ctx,
+		`INSERT INTO schema_migrations(name,checksum) VALUES (?1,?2)`, name, checksum); err != nil {
+		return fmt.Errorf("record migration %s: %w", name, err)
+	}
+	return nil
+}
+
+// splitMigrationPreamble separates leading connection PRAGMAs from the
+// transactional SQL body of one migration. Pragmas are executed before Begin;
+// everything else (including all schema objects) stays inside the transaction.
+func splitMigrationPreamble(raw string) (pragmas, body string) {
+	rest := raw
+	for {
+		trimmed := strings.TrimLeft(rest, " \t\r\n")
+		for strings.HasPrefix(trimmed, "--") {
+			newline := strings.IndexByte(trimmed, '\n')
+			if newline < 0 {
+				return pragmas, ""
+			}
+			trimmed = strings.TrimLeft(trimmed[newline+1:], " \t\r\n")
+		}
+		if !startsWithPragma(trimmed) {
+			return pragmas, rest
+		}
+		end := strings.IndexByte(trimmed, ';')
+		if end < 0 {
+			return pragmas, rest
+		}
+		pragmas += trimmed[:end+1] + "\n"
+		rest = trimmed[end+1:]
+	}
+}
+
+func startsWithPragma(sql string) bool {
+	const keyword = "PRAGMA"
+	if len(sql) <= len(keyword) || !strings.EqualFold(sql[:len(keyword)], keyword) {
+		return false
+	}
+	switch sql[len(keyword)] {
+	case ' ', '\t', '\r', '\n':
+		return true
+	default:
+		return false
+	}
 }
 
 var _ database = (*sqliteDatabase)(nil)

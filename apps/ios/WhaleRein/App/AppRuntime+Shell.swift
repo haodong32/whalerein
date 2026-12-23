@@ -125,6 +125,7 @@ extension AppRuntime {
             }
             if isAccessBlocked { return }
             refreshPairedState()
+            clearUnownedIdentityFilesIfNeeded()
             let shell = bridge.shell
             applySelectedHost(
                 AppRuntime.launchHostSelection(
@@ -751,6 +752,70 @@ extension AppRuntime {
         }
     }
 
+    /// Reconcile the app when Core's authoritative shell reports that the
+    /// Cloud session or Host pairing ended outside an explicit local action.
+    ///
+    /// A 401 discovered by any shell refresh (account disable, revoked or
+    /// expired session, removed installation) and a remote forget can change
+    /// Core's auth without the Cloud model or runtime taking part, for example
+    /// the Settings overview refresh or a pull-to-refresh. Leaving the paired
+    /// root in place would strand the user on a workbench whose Hosts are
+    /// already gone, so end the local session and route back to the account
+    /// root. Explicit transitions (sign-out, Settings device actions, Forget
+    /// on the revoked screen, launch restore) own their own reset and are
+    /// guarded out here.
+    private var canReconcileShellChange: Bool {
+        didFinishLaunchRestore
+            && !isRevoked
+            && !isAccessBlocked
+            && !isSwitchingInstance
+    }
+
+    func shellAuthDidChange(_ auth: AuthState) {
+        guard canReconcileShellChange, !settings.isBusy else { return }
+        if let cloud = cloudSignIn {
+            guard !cloud.isSigningOut else { return }
+            switch auth {
+            case .signedOut:
+                guard isPaired || cloud.phase.isSignedIn else { return }
+                cloud.markSignedOutLocally(
+                    pending: bridge?.shell?.cloud.logoutPending ?? false
+                )
+                cloudDidSignOut()
+            case .signedIn:
+                // The account survives, but this installation no longer has a
+                // paired Host (for example another generation removed it).
+                guard isPaired else { return }
+                cloudDidSignOut()
+                Task { [weak self] in await self?.cloudSignIn?.refreshDirectory() }
+            case .paired, .unknown:
+                break
+            @unknown default:
+                break
+            }
+            return
+        }
+        if isPaired, auth == .signedOut, activeInstance?.isStandalone == true {
+            // The Standalone pairing ended remotely; route to invitation.
+            deviceDidReset()
+        }
+    }
+
+    /// A paired Host lost its authority (session revocation, Host or grant
+    /// removal, or device revocation). Re-read the authoritative shell so a
+    /// revoked Cloud session ends in the account root (or revoked screen)
+    /// instead of leaving a Host retry that cannot succeed.
+    func hostAuthorityDidEnd() {
+        guard canReconcileShellChange, isPaired else { return }
+        guard !authorityRecoveryInFlight else { return }
+        authorityRecoveryInFlight = true
+        Task { [weak self] in
+            guard let self else { return }
+            await self.refreshSwitcher()
+            self.authorityRecoveryInFlight = false
+        }
+    }
+
     /// Present a result the user must still decide on after the originating
     /// surface is gone. One notice is live at a time; a newer result replaces
     /// the older one.
@@ -793,11 +858,28 @@ extension AppRuntime {
             deviceDidReset()
             return
         }
+        let isStandalone = activeInstance?.isStandalone == true
         do {
-            try await bridge.forgetDevice()
+            // A revoked Cloud installation keeps its Cloud account: only the
+            // local pairing and revoked block are cleared so the user returns
+            // to the signed-in directory. Standalone still forgets the remote
+            // pairing so the Host releases this device.
+            if isStandalone {
+                try await bridge.forgetDevice()
+            } else {
+                try await bridge.forgetLocalDevice()
+            }
             guard generation == activationGeneration else { return }
             revocationForgetError = nil
             deviceDidReset()
+            if !isStandalone {
+                // Core keeps the signed-in Cloud account after a local
+                // identity reset. Restore it from that authoritative state so
+                // Forget returns to the directory instead of a welcome screen
+                // carrying the stale revoked error, and so stale directory
+                // rows cannot outlive the pairing they described.
+                await cloudSignIn?.resumeAfterDeviceReset()
+            }
         } catch {
             guard generation == activationGeneration else { return }
             revocationForgetError = error.appErrorCode
@@ -1416,6 +1498,26 @@ extension AppRuntime {
             try? FileManager.default.removeItem(at: downloads)
         }
         ImagePipeline.shared.purge()
+    }
+
+    /// A cold launch with no signed-in Cloud account or paired Host cannot own
+    /// attachment staging from an earlier identity (an account disabled or a
+    /// session revoked while the app was not running, or a remote forget).
+    /// Left in place, those staged files would outlive the identity that
+    /// fetched them and be readable to a later identity on the same instance.
+    /// Called after the authoritative shell refresh so `isPaired` reflects it.
+    private func clearUnownedIdentityFilesIfNeeded() {
+        guard let shell = bridge?.shell else { return }
+        let ownsIdentity: Bool
+        if shell.service == "whalerein_cloud" {
+            // `signedIn`/`paired` requires a retained app session; a retained
+            // account also owns its files even if the shell is between states.
+            ownsIdentity = shell.auth != .signedOut || shell.cloud.account != nil
+        } else {
+            ownsIdentity = shell.auth != .signedOut
+        }
+        guard !ownsIdentity else { return }
+        clearIdentityScopedFiles()
     }
 
     private func clearActivationScopedPresentation() {

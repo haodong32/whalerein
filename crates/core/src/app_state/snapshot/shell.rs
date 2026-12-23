@@ -152,8 +152,8 @@ pub struct CloudSnapshot {
     pub last_revocation_state: Option<String>,
     /// Last Cloud failure, scoped by [`CloudSnapshot::error_scope`].
     pub error: Option<AppError>,
-    /// `auth`, `account`, `signout`, `sessions`, `revoke`, `directory` or
-    /// `connect`.
+    /// `auth`, `account`, `signout`, `sessions`, `revoke`, `directory`,
+    /// `devices` or `connect`.
     pub error_scope: String,
 }
 
@@ -216,6 +216,11 @@ pub struct HostRow {
     pub connection_state: Option<String>,
     /// Terminal failure code, when Core reported one.
     pub connection_code: Option<String>,
+    /// Whether the Host connection reported a terminal authority-loss failure
+    /// (session revocation, Host/grant removal, or device revocation). Shells
+    /// read this directly instead of parsing `connection_code` strings.
+    #[serde(default)]
+    pub authority_lost: bool,
     /// When the connection entered its current state.
     pub connection_since_unix_ms: u64,
     /// Whether this Host is paired locally on this device (survives Cloud

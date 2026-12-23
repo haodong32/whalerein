@@ -52,6 +52,33 @@ extension SessionListView {
         }
     }
 
+    /// Cloud-only feedback for a host switch started from the switcher menu.
+    /// The paired root has no directory-level error banner, so a failed
+    /// connect would otherwise be silent; a quota error still reaches the
+    /// device sheet through the same model state the directory uses. The
+    /// error/quota decision itself is unit-tested on
+    /// `CloudHostSwitcherPresentation`; this is the thin renderer.
+    @ViewBuilder
+    var cloudFeedbackSection: some View {
+        if let cloud, let feedback = cloudSwitcher.feedback {
+            Section {
+                VStack(alignment: .leading, spacing: 10) {
+                    Label(feedback.errorKey.key, systemImage: "exclamationmark.triangle.fill")
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                        .accessibilityIdentifier("sessions.cloudError")
+                    if feedback.offersManageDevices {
+                        Button(L10n.cloudManageDevices.key) {
+                            cloud.openDevicesSheet()
+                        }
+                        .font(.footnote.weight(.medium))
+                        .accessibilityIdentifier("sessions.cloudError.manageDevices")
+                    }
+                }
+            }
+        }
+    }
+
     // MARK: - Mode & Agent filters
 
     private var modePicker: some View {

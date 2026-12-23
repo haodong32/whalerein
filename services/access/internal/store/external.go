@@ -169,6 +169,24 @@ func (s *Store) EnrollHost(
 		}
 		return ExternalEnrollment{}, "", false, ErrAuthorizationExpired
 	}
+	// A future-target host_removed tombstone fences both a fresh insert and a
+	// disabled->pending re-enable before either can commit. Only explicit-target
+	// rows in the candidate workspace count; legacy bodyless removals keep the
+	// documented fresh-higher-revision re-enable behavior.
+	covered, err := targetedTargetBootstrapRemovalCovered(ctx, tx, admitted.WorkspaceID,
+		enrollment.HostID, admitted.OperationID, admitted.EnrollmentRevision)
+	if err != nil {
+		return ExternalEnrollment{}, "", false, fmt.Errorf("check enrollment tombstone: %w", err)
+	}
+	if covered {
+		if err := markOperationOutcome(ctx, tx, admitted.OperationID, OperationRefused, "host_removed"); err != nil {
+			return ExternalEnrollment{}, "", false, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return ExternalEnrollment{}, "", false, fmt.Errorf("commit enrollment refusal: %w", err)
+		}
+		return ExternalEnrollment{}, "", false, ErrEnrollmentDisabled
+	}
 
 	credential, err := newCredential()
 	if err != nil {
@@ -204,9 +222,11 @@ func (s *Store) EnrollHost(
 		}
 		// A removed enrollment is terminal for its generation, not for the
 		// Host identity. A fresh Cloud authorization with a strictly higher
-		// revision starts the next generation and re-enables the same Host id.
-		// The workspace and both Host keys must be identical: a different key
-		// for a leaked host id is a takeover, not a re-enable.
+		// revision starts the next generation and re-enables the same Host id,
+		// unless an explicit-target host_removed tombstone still fences that
+		// generation (checked before this update and on fresh inserts). The
+		// workspace and both Host keys must be identical: a different key for a
+		// leaked host id is a takeover, not a re-enable.
 		if existing.WorkspaceID != admitted.WorkspaceID ||
 			!bytes.Equal(existing.HostSigningPublicKey, enrollment.HostSigningPublicKey) ||
 			!bytes.Equal(existing.HostPqPublicKey, enrollment.HostPqPublicKey) ||
@@ -950,7 +970,7 @@ func refusedOperationError(operation ExternalOperation) error {
 		switch operation.Reason {
 		case "duplicate_host":
 			return ErrDuplicateHost
-		case "enrollment_disabled":
+		case "enrollment_disabled", "host_removed":
 			return ErrEnrollmentDisabled
 		}
 		return ErrOperationRefused

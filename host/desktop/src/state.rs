@@ -628,7 +628,12 @@ impl AppState {
         }
         if rejected {
             self.service().enrolled = false;
-            service::remove_credential(&selection.data_dir, selection.config.environment)?;
+            if let Err(error) =
+                service::remove_credential(&selection.data_dir, selection.config.environment)
+            {
+                self.set_service_error(notify, Some(error.clone()));
+                return Err(error);
+            }
         }
         let cached = service::read_credential(
             &selection.data_dir,
@@ -639,11 +644,17 @@ impl AppState {
         let credential = match cached {
             Some(credential) => credential,
             None => {
-                let host = service::enrollment_client(
+                let host = match service::enrollment_client(
                     selection.config.environment,
                     &selection.installation_id,
                     (*runtime.identity()).clone(),
-                )?;
+                ) {
+                    Ok(host) => host,
+                    Err(error) => {
+                        self.set_service_error(notify, Some(error.clone()));
+                        return Err(error);
+                    }
+                };
                 let probes = match host.fetch_candidates_with_bearer(account.bearer()).await {
                     Ok(candidates) if !candidates.is_empty() => {
                         host.probe_candidates(&candidates).await
@@ -664,11 +675,14 @@ impl AppState {
                         return Err(error);
                     }
                 };
-                service::save_credential(
+                if let Err(error) = service::save_credential(
                     &selection.data_dir,
                     selection.config.environment,
                     &credential,
-                )?;
+                ) {
+                    self.set_service_error(notify, Some(error.clone()));
+                    return Err(error);
+                }
                 credential
             }
         };
@@ -2294,6 +2308,82 @@ mod harness_tests {
         assert_eq!(result, Ok(()), "cached credential repair");
         assert!(state.service_settings().enrolled);
         assert!(state.service_settings().error.is_none());
+        assert!(server.await.unwrap().starts_with("GET /api/v1/client/me "));
+    }
+
+    #[tokio::test]
+    async fn cloud_repair_surfaces_enrollment_setup_errors() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut reader = tokio::io::BufReader::new(&mut stream);
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).await.unwrap();
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let session = serde_json::to_value(crate::auth::test_account("owner@example.test"))
+                .unwrap()["session"]
+                .clone()
+                .to_string();
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{session}",
+                        session.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            request_line
+        });
+
+        let app = MockApp::new();
+        app.configure(Mode::Cloud, None);
+        let _runtime = crate::test_support::start_runtime(&app).await;
+        let state = app.state();
+        state.set_service_runtime(ServiceRuntime {
+            data_dir: app.state_dir(),
+            // A corrupted installation id cannot be enrolled; the repair must
+            // explain the setup failure instead of only showing "Relay offline".
+            installation_id: "invalid/host-id".to_string(),
+            configured: ServiceConfig {
+                mode: Mode::Cloud,
+                ..ServiceConfig::default()
+            },
+            account: Some(crate::auth::test_account("owner@example.test")),
+            enrolled: false,
+            ..ServiceRuntime::default()
+        });
+        let client = AccountClient::new(CloudEnvironment::Production, "invalid/host-id")
+            .with_api_origin(origin)
+            .with_secret_store(std::sync::Arc::new(
+                whalerein_cloud_account::secrets::MemorySecretStore::new(),
+            ));
+        let result = state
+            .sync_cloud_with_client(&|| {}, false, true, &client)
+            .await;
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|error| error.contains("Host id is invalid")),
+            "enrollment setup failure: {result:?}"
+        );
+        assert_eq!(
+            state.service_settings().error.as_deref(),
+            Some("Host id is invalid"),
+            "the repair failure must reach the Settings error surface"
+        );
+        assert!(!state.service_settings().enrolled);
         assert!(server.await.unwrap().starts_with("GET /api/v1/client/me "));
     }
 

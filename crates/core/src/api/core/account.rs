@@ -2,6 +2,33 @@
 
 use super::*;
 
+/// In-flight client-key rotation persisted before the Cloud request. Replaying
+/// the exact operation and key lets an idempotent Cloud rotation be recovered
+/// after a lost response or a local commit failure.
+#[derive(serde::Serialize, serde::Deserialize, zeroize::ZeroizeOnDrop)]
+#[serde(rename_all = "camelCase")]
+struct PendingRotation {
+    device_id: String,
+    operation_id: String,
+    identity_seed: [u8; 32],
+}
+
+/// Whether a rotation rejection can never converge by replaying the saved
+/// operation/key. Transport/timeout and authentication failures stay
+/// replayable; definitive rejections retire the pending record so a later
+/// rotation starts fresh instead of looping on a dead operation.
+fn rotation_rejection_is_terminal(error: &CoreError) -> bool {
+    matches!(
+        error,
+        CoreError::Conflict(_)
+            | CoreError::InvalidInput(_)
+            | CoreError::NotFound(_)
+            | CoreError::Revoked
+            | CoreError::ProtocolIncompatible
+            | CoreError::AuthorizationExpired
+    )
+}
+
 impl Core {
     pub(super) fn refresh_regional_state(&self) -> CoreResult<()> {
         if self.instance.is_some() {
@@ -378,6 +405,9 @@ impl Core {
             self.options
                 .secrets
                 .delete(&keys::device_private_key(&config.device_id))?;
+            self.options
+                .secrets
+                .delete(&keys::pending_rotation(&config.device_id))?;
             self.clear_local_pairing_credentials(&config.device_id, _guard.directory(), None)?;
         }
         crate::security::device::forget(&self.options.secrets, &self.options.data_dir)?;
@@ -400,6 +430,15 @@ impl Core {
     /// One atomic Cloud rotation ends every linked App session except this
     /// caller's, revokes every Host grant, replaces the key and clears the
     /// Device revocation fences; re-pair every Host afterwards.
+    ///
+    /// The new key and operation id are persisted before the request so a
+    /// lost or timed-out response can be replayed with the same idempotent
+    /// operation. Ambiguous transport/timeout and authentication failures keep
+    /// that record for replay; terminal rejections (`Conflict`,
+    /// `InvalidInput`, `NotFound`, `Revoked`, `ProtocolIncompatible`,
+    /// `AuthorizationExpired`) or a non-active success state retire it so a
+    /// later rotation starts a fresh operation/key instead of replaying one
+    /// that cannot converge.
     pub async fn rotate_device(&self) -> CoreResult<()> {
         if self.instance.is_some() && !self.options.data_dir.is_dir() {
             return Ok(());
@@ -408,12 +447,44 @@ impl Core {
         self.refresh_regional_state()?;
         let identity = self.device_identity_locked(&_guard)?;
         let account = self.account_client(false).await?;
-        let key = crate::security::identity::StaticIdentity::generate();
-        let rotate_id = crate::util::random_id(16);
-        let state = account
+        let pending_key = keys::pending_rotation(&identity.device_id);
+        let (key, rotate_id) = match self.load_pending_rotation(&identity.device_id)? {
+            Some((operation_id, key)) => (key, operation_id),
+            None => {
+                let key = crate::security::identity::StaticIdentity::generate();
+                let rotate_id = crate::util::random_id(16);
+                let pending = PendingRotation {
+                    device_id: identity.device_id.clone(),
+                    operation_id: rotate_id.clone(),
+                    identity_seed: *key.private_key(),
+                };
+                let bytes = serde_json::to_vec(&pending).map_err(|_| {
+                    CoreError::Internal("pending rotation state could not be encoded".into())
+                })?;
+                self.options
+                    .secrets
+                    .save(&pending_key, &zeroize::Zeroizing::new(bytes))?;
+                (key, rotate_id)
+            }
+        };
+        let state = match account
             .rotate_client_installation(&identity.device_id, &rotate_id, key.public_key())
-            .await?;
+            .await
+        {
+            Ok(state) => state,
+            Err(error) => {
+                if rotation_rejection_is_terminal(&error) {
+                    // A definitive rejection cannot be repaired by replaying
+                    // the same operation; a later attempt starts fresh.
+                    let _ = self.options.secrets.delete(&pending_key);
+                }
+                return Err(error);
+            }
+        };
         if state != "active" {
+            // A 2xx answer with an unknown/terminal state cannot converge by
+            // replaying the same operation/key; the next attempt starts fresh.
+            let _ = self.options.secrets.delete(&pending_key);
             return Err(CoreError::ProtocolIncompatible);
         }
         crate::security::device::replace_key(&self.options.secrets, &self.options.data_dir, &key)?;
@@ -421,7 +492,36 @@ impl Core {
         self.clear_local_pairing_secrets(&identity.device_id)?;
         self.clear_cloud_pairing_material()?;
         *self.identity.lock().expect("identity mutex") = None;
+        // Retire the replay record only after every local step succeeded so a
+        // failure here can still be retried with the same idempotent operation.
+        self.options.secrets.delete(&pending_key)?;
         Ok(())
+    }
+
+    /// Load a rotation record persisted before a previous attempt. A record
+    /// for another local identity cannot be replayed and is retired.
+    fn load_pending_rotation(
+        &self,
+        device_id: &str,
+    ) -> CoreResult<Option<(String, crate::security::identity::StaticIdentity)>> {
+        let key = keys::pending_rotation(device_id);
+        let Some(bytes) = self.options.secrets.load(&key)? else {
+            return Ok(None);
+        };
+        let mut stored: PendingRotation = serde_json::from_slice(&zeroize::Zeroizing::new(bytes))
+            .map_err(|_| {
+            CoreError::Security("pending client rotation state is invalid".into())
+        })?;
+        if stored.device_id != device_id {
+            self.options.secrets.delete(&key)?;
+            return Ok(None);
+        }
+        let identity =
+            crate::security::identity::StaticIdentity::from_private_key(&stored.identity_seed)
+                .map_err(|_| {
+                    CoreError::Security("pending client rotation key is invalid".into())
+                })?;
+        Ok(Some((std::mem::take(&mut stored.operation_id), identity)))
     }
 
     #[cfg(any(unix, windows))]

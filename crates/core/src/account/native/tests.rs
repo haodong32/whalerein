@@ -28,7 +28,10 @@ async fn scoped_device_rejections_keep_stable_client_outcomes() {
             | "/host_ineligible"
             | "/device_quota_exceeded"
             | "/authority_not_ready"
-            | "/challenge_expired" => 409,
+            | "/challenge_expired"
+            | "/target_verification_required"
+            | "/binding_mismatch"
+            | "/target_mismatch" => 409,
             "/missing" => 404,
             "/invalid" => 400,
             "/authority_too_long" => 400,
@@ -72,6 +75,9 @@ async fn scoped_device_rejections_keep_stable_client_outcomes() {
         ("intent_conflict", "conflict"),
         ("host_ineligible", "conflict"),
         ("device_quota_exceeded", "device_quota_exceeded"),
+        ("target_verification_required", "removal_review_required"),
+        ("binding_mismatch", "removal_review_required"),
+        ("target_mismatch", "removal_review_required"),
         ("missing", "not_found"),
         ("invalid", "invalid_argument"),
         ("forbidden", "unauthorized"),
@@ -138,6 +144,17 @@ async fn scoped_device_rejections_keep_stable_client_outcomes() {
             "challenge_expired" => {
                 assert_eq!(error.action(), "refresh");
                 assert_eq!(error.exit_code(), 8);
+            }
+            "target_verification_required" | "binding_mismatch" | "target_mismatch" => {
+                // A Host target that cannot be verified can never become
+                // verifiable by retrying the removal request.
+                assert_eq!(error.action(), "review_in_console");
+                assert_eq!(error.exit_code(), 8);
+                assert!(!error.is_retryable_transport());
+                assert!(
+                    error.to_string().contains("console"),
+                    "the refusal must name the only native remedy: {error}"
+                );
             }
             _ => {}
         }
@@ -2942,6 +2959,48 @@ async fn account_wide_signout_and_host_listing_reject_foreign_authority() {
         client.hosts_for_device(Some("device-1")).await,
         Err(CoreError::Unauthorized)
     ));
+}
+
+/// A 401 from the account-wide sign-out endpoint means Cloud no longer accepts
+/// the retained App session (expired, revoked, or the account was disabled).
+/// Keeping that dead session locally would make every retry replay the same
+/// refusal; retire it and keep the remote sign-out journal for reconciliation.
+#[tokio::test]
+async fn account_wide_signout_authentication_loss_retires_the_active_session() {
+    let server = MockServer::start(Arc::new(|request| match request.path.as_str() {
+        "/api/v1/client/session-revocations" => {
+            MockResponse::json(401, &json!({"code":"unauthenticated"}))
+        }
+        "/api/v1/client/sessions/current-session/revoke" => {
+            MockResponse::json(401, &json!({"code":"unauthenticated"}))
+        }
+        _ => MockResponse::empty(404),
+    }))
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let (instance, secrets, _) = native_test_instance(directory.path());
+    let client = native_test_client(&instance, &secrets, &server, true).await;
+    client
+        .save(&AccountState {
+            active: Some(seed_session(&client, "current-session")),
+            ..AccountState::default()
+        })
+        .unwrap();
+
+    let error = client.revoke_all_sessions().await.unwrap_err();
+    assert_eq!(error.code(), "authentication_required");
+    assert!(
+        AccountClient::local_session_id(&instance, &secrets)
+            .unwrap()
+            .is_none(),
+        "a 401 must retire the locally active session"
+    );
+    assert!(
+        AccountClient::local_logout_pending(&secrets).unwrap(),
+        "the revoked session remains in the sign-out journal until reconciled"
+    );
+    client.retry_remote_signout().await.unwrap();
+    assert!(!AccountClient::local_logout_pending(&secrets).unwrap());
 }
 
 fn login_prompt(expires_at: u64) -> LoginPrompt {

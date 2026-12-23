@@ -605,6 +605,7 @@ fn exit_code(code: ErrorCode) -> u8 {
         ErrorCode::Conflict
         | ErrorCode::QuotaExhausted
         | ErrorCode::DeviceQuotaExceeded
+        | ErrorCode::RemovalReviewRequired
         | ErrorCode::InstanceUnavailable
         | ErrorCode::ApprovalDigestMismatch
         | ErrorCode::ChannelMismatch
@@ -1273,6 +1274,8 @@ mod tests {
             ErrorCode::AuthorizationExpired,
             ErrorCode::Revoked,
             ErrorCode::QuotaExhausted,
+            ErrorCode::DeviceQuotaExceeded,
+            ErrorCode::RemovalReviewRequired,
             ErrorCode::HostOffline,
             ErrorCode::HostRejected,
             ErrorCode::Timeout,
@@ -1322,6 +1325,8 @@ mod tests {
             (ErrorCode::Unavailable, 5),
             (ErrorCode::PayloadTooLarge, 5),
             (ErrorCode::QuotaExhausted, 8),
+            (ErrorCode::DeviceQuotaExceeded, 8),
+            (ErrorCode::RemovalReviewRequired, 8),
             (ErrorCode::InstanceUnavailable, 8),
             (ErrorCode::ApprovalDigestMismatch, 8),
             (ErrorCode::ChannelMismatch, 8),

@@ -85,9 +85,12 @@ pub struct FileSecretStore {
 #[cfg(any(unix, test))]
 impl FileSecretStore {
     pub fn new(directory: impl Into<std::path::PathBuf>) -> Self {
-        Self {
-            directory: directory.into(),
-        }
+        // Normalize the path lexically so a trailing separator or `.` segment
+        // cannot make `symlink_metadata` follow a final symlink. Without this,
+        // `link/` is accepted while `link` is rejected, writing secrets through
+        // the symlink target.
+        let directory = directory.into().components().collect();
+        Self { directory }
     }
 
     fn path(&self, key: &str) -> std::path::PathBuf {
@@ -280,6 +283,10 @@ pub mod keys {
     pub fn pending_pairing(device_id: &str) -> String {
         format!("whalerein:pq-v1:pending-pairing:{device_id}")
     }
+    /// Persisted new key and operation for an in-flight client-key rotation.
+    pub fn pending_rotation(device_id: &str) -> String {
+        format!("whalerein:v1:pending-rotation:{device_id}")
+    }
     pub fn device_private_key(device_id: &str) -> String {
         format!("whalerein:pq-v1:identity-seed:{device_id}")
     }
@@ -425,6 +432,40 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_trailing_separator_or_dot_cannot_turn_a_symlinked_directory_into_a_store() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let temp = tempfile::tempdir().unwrap();
+        let private = temp.path().join("private");
+        std::fs::create_dir(&private).unwrap();
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link = temp.path().join("link");
+        symlink(&private, &link).unwrap();
+
+        for spelling in [
+            format!("{}/", link.display()),
+            format!("{}/.", link.display()),
+            format!("{}//", link.display()),
+        ] {
+            let store = FileSecretStore::new(&spelling);
+            assert!(
+                store.save("key", b"fixture").is_err(),
+                "wrote a secret through a symlinked directory using {spelling:?}"
+            );
+            assert!(
+                store.load("key").is_err(),
+                "read a secret through a symlinked directory using {spelling:?}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_dir(&private).unwrap().count(),
+            0,
+            "a rejected store must not create files in the symlink target"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn file_secret_store_rejects_shared_directories_and_symlinked_secrets() {
         use std::os::unix::fs::{symlink, PermissionsExt};
 
@@ -528,6 +569,10 @@ mod tests {
         assert_eq!(
             keys::pending_pairing("dev"),
             "whalerein:pq-v1:pending-pairing:dev"
+        );
+        assert_eq!(
+            keys::pending_rotation("dev"),
+            "whalerein:v1:pending-rotation:dev"
         );
         assert!(keys::diagnostic_salt("dev").contains("diagnostic-salt"));
     }

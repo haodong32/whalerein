@@ -359,7 +359,7 @@ func (f *fakeCommandApplier) RevokeDeviceFromLog(_ context.Context, _, _, device
 	return nil
 }
 
-func (f *fakeCommandApplier) ClearDeviceRevocationFromLog(_ context.Context, _, _, deviceID string) error {
+func (f *fakeCommandApplier) ClearDeviceRevocationFromLog(_ context.Context, _, _, deviceID string, _ int64) error {
 	f.cleared = append(f.cleared, deviceID)
 	f.events = append(f.events, "cleared:"+deviceID)
 	delete(f.fenced, deviceID)

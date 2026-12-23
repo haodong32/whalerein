@@ -75,7 +75,6 @@ def test_ios_pull_request_skips_heavy_native_for_ios_changes(tmp_path):
     assert code == 0
     assert outputs == {
         "build": "false",
-        "bindings": "false",
         "integration": "false",
         "matrix": '{"include":[]}',
     }
@@ -100,14 +99,13 @@ def test_ios_pull_request_skips_native_for_unrelated_changes(tmp_path, action, l
     assert code == 0
     assert outputs == {
         "build": "false",
-        "bindings": "false",
         "integration": "false",
         "matrix": '{"include":[]}',
     }
 
 
-def test_ios_pull_request_skips_bindings_for_shared_inputs_by_default(tmp_path):
-    """Ordinary PR pushes skip macOS bindings builds; run-full-ci / merge_group cover them."""
+def test_ios_pull_request_skips_heavy_native_for_shared_inputs_by_default(tmp_path):
+    """Ordinary PR pushes skip macOS native builds; run-full-ci / merge_group cover them."""
     git = tmp_path / "git"
     git.write_text("#!/bin/sh\nprintf 'crates/core/src/lib.rs\\n'\n")
     git.chmod(0o755)
@@ -125,7 +123,6 @@ def test_ios_pull_request_skips_bindings_for_shared_inputs_by_default(tmp_path):
     assert code == 0
     assert outputs == {
         "build": "false",
-        "bindings": "false",
         "integration": "false",
         "matrix": '{"include":[]}',
     }
@@ -148,7 +145,7 @@ def test_requested_ios_detects_core_without_requiring_swift_changes(tmp_path):
     )
     assert code == 0
     assert outputs["build"] == "true"
-    assert outputs["bindings"] == "false"
+    assert set(outputs) == {"build", "integration", "matrix"}
     jobs = json.loads(outputs["matrix"])["include"]
     assert [(job["target"], job["shard"]) for job in jobs] == [
         ("ios-unit", ""),
@@ -169,6 +166,34 @@ def test_requested_ios_detects_core_without_requiring_swift_changes(tmp_path):
     )
     assert len({job["name"] for job in jobs}) == len(jobs)
     assert outputs["integration"] == "false"
+
+
+def test_ios_merge_group_shared_inputs_select_the_native_matrix(tmp_path):
+    git = tmp_path / "git"
+    git.write_text("#!/bin/sh\nprintf 'crates/core/src/lib.rs\\n'\n")
+    git.chmod(0o755)
+    code, outputs = execute(
+        tmp_path,
+        "ios.yml",
+        "Compare the tested revision",
+        EVENT="merge_group",
+        BASE_SHA="base",
+        HEAD_SHA="head",
+        PATH=str(tmp_path) + os.pathsep + os.environ["PATH"],
+    )
+    assert code == 0
+    assert outputs["build"] == "true"
+    assert outputs["integration"] == "false"
+    assert set(outputs) == {"build", "integration", "matrix"}
+    jobs = json.loads(outputs["matrix"])["include"]
+    assert [job["target"] for job in jobs] == [
+        "ios-unit",
+        "ios-unit",
+        "ios-ui",
+        "ios-ui",
+        "ios-ui",
+        "ios-ui",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -217,8 +242,6 @@ def test_ios_gate_requires_selected_stack_integration(tmp_path, result):
         CHANGES_RESULT="success",
         NATIVE_REQUIRED="false",
         NATIVE_RESULT="skipped",
-        BINDINGS_REQUIRED="false",
-        BINDINGS_RESULT="skipped",
         INTEGRATION_REQUIRED="true",
         INTEGRATION_RESULT=result,
         INTEGRATION_RUNNER="self-hosted-macos",
@@ -236,8 +259,6 @@ def test_ios_gate_records_a_missing_stack_runner_as_skipped(tmp_path, result):
         CHANGES_RESULT="success",
         NATIVE_REQUIRED="false",
         NATIVE_RESULT="skipped",
-        BINDINGS_REQUIRED="false",
-        BINDINGS_RESULT="skipped",
         INTEGRATION_REQUIRED="true",
         INTEGRATION_RESULT=result,
         INTEGRATION_RUNNER="",
@@ -276,8 +297,6 @@ def test_ios_gate_requires_successful_selection_even_when_build_is_skipped(tmp_p
         CHANGES_RESULT=changes,
         NATIVE_REQUIRED="false",
         NATIVE_RESULT="skipped",
-        BINDINGS_REQUIRED="false",
-        BINDINGS_RESULT="skipped",
         INTEGRATION_REQUIRED="false",
         INTEGRATION_RESULT="skipped",
         ARCHITECTURE_RESULT="success",
@@ -294,26 +313,6 @@ def test_requested_ios_full_ui_failure_blocks_gate(tmp_path, result):
         CHANGES_RESULT="success",
         NATIVE_REQUIRED="true",
         NATIVE_RESULT=result,
-        BINDINGS_REQUIRED="false",
-        BINDINGS_RESULT="skipped",
-        INTEGRATION_REQUIRED="false",
-        INTEGRATION_RESULT="skipped",
-        ARCHITECTURE_RESULT="success",
-    )
-    assert (code == 0) == (result == "success")
-
-
-@pytest.mark.parametrize("result", ["failure", "cancelled", "skipped", "success"])
-def test_ios_gate_requires_the_selected_bindings_build(tmp_path, result):
-    code, _ = execute(
-        tmp_path,
-        "ios.yml",
-        "Check required results",
-        CHANGES_RESULT="success",
-        NATIVE_REQUIRED="false",
-        NATIVE_RESULT="skipped",
-        BINDINGS_REQUIRED="true",
-        BINDINGS_RESULT=result,
         INTEGRATION_REQUIRED="false",
         INTEGRATION_RESULT="skipped",
         ARCHITECTURE_RESULT="success",
@@ -330,8 +329,6 @@ def test_ios_architecture_gate_blocks_the_gate(tmp_path, result):
         CHANGES_RESULT="success",
         NATIVE_REQUIRED="false",
         NATIVE_RESULT="skipped",
-        BINDINGS_REQUIRED="false",
-        BINDINGS_RESULT="skipped",
         INTEGRATION_REQUIRED="false",
         INTEGRATION_RESULT="skipped",
         ARCHITECTURE_RESULT=result,

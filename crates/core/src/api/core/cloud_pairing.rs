@@ -222,6 +222,38 @@ impl Core {
         Ok(())
     }
 
+    /// Retire exactly the pending operation the caller observed, never a newer
+    /// attempt that replaced it for the same Host.
+    fn clear_pending_cloud_pairing_if_current(&self, operation: &CloudPairing) -> CoreResult<()> {
+        let _identity = self.identity_lock()?;
+        let mut index = self.ensure_cloud_pairing_index()?;
+        if index
+            .get(&operation.host)
+            .is_some_and(|id| id == &operation.id)
+        {
+            index.remove(&operation.host);
+            self.write_cloud_pairing_index(&index)?;
+        }
+        self.options
+            .secrets
+            .delete(&pending_pairing_secret(&operation.id))?;
+        Ok(())
+    }
+
+    /// Retire a saved operation that never reached an authorized route after a
+    /// terminal Cloud refusal or authentication loss. Route-saved operations
+    /// still recover through reconciliation after a later sign-in.
+    fn retire_unrouted_pairing_on_failure(
+        &self,
+        operation: &CloudPairing,
+        error: &CoreError,
+    ) -> CoreResult<()> {
+        if operation.route.is_some() || !pairing_failure_retires_unrouted(error) {
+            return Ok(());
+        }
+        self.clear_pending_cloud_pairing_if_current(operation)
+    }
+
     pub fn pending_cloud_pairing(&self) -> CoreResult<Option<(String, String)>> {
         Ok(self.pending_cloud_pairings()?.into_iter().next())
     }
@@ -302,9 +334,21 @@ impl Core {
                 "Host identity is not routable".into(),
             ));
         }
-        self.require_cloud_account()?;
+        if let Err(error) = self.require_cloud_account() {
+            if let Some(operation) = self.load_pending_cloud_pairing(host_id)? {
+                self.retire_unrouted_pairing_on_failure(&operation, &error)?;
+            }
+            return Err(error);
+        }
         self.ensure_instance_state()?;
         let _host = self.cloud_pairing_lock(host_id)?;
+        // Pairing authorizes the Host's current regional target. Follow the
+        // account directory route before pending recovery, grant reuse or a
+        // fresh pairing so a migrated Host (or a Host on another regional
+        // authority) is not rejected against a stale persisted Access URL.
+        // The app backend and the CLI both call this path, so the route is
+        // resolved once here.
+        let _ = self.refresh_cloud_host_route(host_id).await;
         let (identity, existing) = {
             let guard = self.identity_lock()?;
             self.refresh_regional_state()?;
@@ -538,12 +582,23 @@ impl Core {
             )
             .await?;
         if self.current_local_device_id().as_deref() == Some(client_id) {
+            // Cloud ends every App session linked to a revoked installation;
+            // retire the local account session before forgetting the local
+            // device identity so no stale signed-in state survives.
+            let _ = client.end_session_after_installation_revocation().await;
             let _ = self.forget_local_device();
         }
         Ok(outcome)
     }
 
     /// Request removal of a computer from the signed-in Cloud workspace.
+    ///
+    /// Cloud accepts the durable intent with `202 removing` before Access
+    /// confirms enforcement, and hides the Host from the native directory
+    /// while the row is removing. Any accepted state therefore retires the
+    /// local Host pairing too: the Host is no longer usable and keeping its
+    /// pin, pending pairing or default/last-session pointer would leave a
+    /// stale local Host after the directory no longer lists it.
     pub async fn remove_cloud_host(&self, host_id: &str) -> CoreResult<String> {
         if validate_id(IdKind::Host, host_id).is_err() {
             return Err(CoreError::InvalidInput(
@@ -551,6 +606,7 @@ impl Core {
             ));
         }
         self.require_cloud_account()?;
+        let _host = self.cloud_pairing_lock(host_id)?;
         let client = self.account_client(false).await?;
         #[derive(Serialize)]
         struct Empty {}
@@ -562,10 +618,75 @@ impl Core {
         let response: RemovalResponse = client
             .post_scoped(&["hosts", host_id, "removal"], &Empty {})
             .await?;
+        if !matches!(response.state.as_str(), "removed" | "removing") {
+            return Err(CoreError::ProtocolIncompatible);
+        }
         let _ = self
             .runtime
             .set_state(host_id, ConnectionState::Disconnected);
+        self.retire_removed_cloud_host(host_id)?;
         Ok(response.state)
+    }
+
+    /// Drop the local pairing state for a Host that Cloud accepted for removal
+    /// while retaining the signed-in account and device identity. A sibling
+    /// Host is promoted when possible; removing the last Host clears pairing
+    /// credentials, cache and token but not the Cloud account, so another
+    /// Host can be paired without signing in again.
+    fn retire_removed_cloud_host(&self, host_id: &str) -> CoreResult<()> {
+        let _identity = self.identity_lock()?;
+        self.clear_pending_cloud_pairing(host_id)?;
+        if self.default_host()?.as_deref() == Some(host_id) {
+            self.clear_default_host()?;
+        }
+        if self
+            .last_session()?
+            .is_some_and(|session| session.host_id == host_id)
+        {
+            self.clear_last_session()?;
+        }
+        let Some(mut config) = self.config_store().load()? else {
+            return Ok(());
+        };
+        let primary = config.host_id == host_id;
+        let additional = config.host_fingerprints.contains_key(host_id)
+            || config.host_grant_ids.contains_key(host_id);
+        if !primary && !additional {
+            return Ok(());
+        }
+        if primary {
+            let next = config
+                .host_fingerprints
+                .keys()
+                .chain(config.host_grant_ids.keys())
+                .find(|candidate| candidate.as_str() != host_id)
+                .cloned();
+            if let Some(next) = next {
+                let pin = config.host_fingerprints.remove(&next);
+                let grant = config.host_grant_ids.remove(&next);
+                config.host_fingerprints.remove(host_id);
+                config.host_grant_ids.remove(host_id);
+                config.host_id = next;
+                config.host_fingerprint = pin;
+                config.host_grant_id = grant;
+                self.config_store().save(&config)?;
+                *self.config.write().expect("config lock") = Some(config);
+                return Ok(());
+            }
+            let admission =
+                crate::security::device::ProfileLock::acquire_admission_waiting(self.data_dir())
+                    .map_err(pairing_recovery::pairing_admission_error)?;
+            return self.clear_local_pairing_credentials(
+                &config.device_id,
+                admission.directory(),
+                None,
+            );
+        }
+        config.host_fingerprints.remove(host_id);
+        config.host_grant_ids.remove(host_id);
+        self.config_store().save(&config)?;
+        *self.config.write().expect("config lock") = Some(config);
+        Ok(())
     }
 
     pub(super) fn current_local_device_id(&self) -> Option<String> {
@@ -783,16 +904,30 @@ impl Core {
             return Ok(outcome);
         }
 
-        let current_session = self.cloud_session_id()?;
+        let current_session = match self.cloud_session_id() {
+            Ok(session) => session,
+            Err(error) => {
+                self.retire_unrouted_pairing_on_failure(&operation, &error)?;
+                return Err(error);
+            }
+        };
         if operation.session_id != current_session {
             return self
                 .reconcile_cloud_pairing(client, identity, &operation)
                 .await;
         }
 
-        let region = client.regional_session(identity).await?;
+        let region = match client.regional_session(identity).await {
+            Ok(region) => region,
+            Err(error) => {
+                self.retire_unrouted_pairing_on_failure(&operation, &error)?;
+                return Err(error);
+            }
+        };
         if operation.session_id.as_deref() != Some(region.id.as_str()) {
-            return Err(CoreError::AuthenticationRequired);
+            let error = CoreError::AuthenticationRequired;
+            self.retire_unrouted_pairing_on_failure(&operation, &error)?;
+            return Err(error);
         }
         let device_name = default_client_device_name();
         let authorization: AuthorizedPairing = match client
@@ -811,23 +946,35 @@ impl Core {
         {
             Ok(authorization) => authorization,
             Err(error) => {
-                if matches!(error, CoreError::NotFound(_))
-                    || operation.route.is_none()
-                        && matches!(
-                            error,
-                            CoreError::Unauthorized
-                                | CoreError::AuthenticationRequired
-                                | CoreError::Revoked
-                                | CoreError::NotFound(_)
-                                | CoreError::InvalidInput(_)
-                                | CoreError::Conflict(_)
-                                | CoreError::DeviceQuotaExceeded
-                        )
-                {
-                    // An explicit denial before any regional request cannot have
-                    // created a grant. It must not block an unrelated selection.
-                    let _identity = self.identity_lock()?;
-                    self.clear_pending_cloud_pairing(&operation.host)?;
+                // A Cloud pairing-authorization refusal that can never succeed
+                // for this operation id must invalidate the retained pending
+                // operation even when an authorized route was already saved.
+                // Retrying the same id after the Host's regional target moved
+                // (409 intent_conflict / HostIneligible), after its
+                // authorization expired, or after its grant was revoked would
+                // otherwise return the same refusal forever and block every
+                // fresh pairing attempt.
+                let terminal = matches!(
+                    error,
+                    CoreError::NotFound(_)
+                        | CoreError::InvalidInput(_)
+                        | CoreError::Conflict(_)
+                        | CoreError::AuthorizationExpired
+                        | CoreError::HostRejected
+                        | CoreError::DeviceQuotaExceeded
+                        | CoreError::Revoked
+                );
+                // An authorization failure before any regional request cannot
+                // have created a grant either; it must not block an unrelated
+                // selection. Once a route is saved, authentication failures
+                // stay recoverable through reconcile after a later login.
+                let auth_failure_before_route = operation.route.is_none()
+                    && matches!(
+                        error,
+                        CoreError::Unauthorized | CoreError::AuthenticationRequired
+                    );
+                if terminal || auth_failure_before_route {
+                    self.clear_pending_cloud_pairing_if_current(&operation)?;
                 }
                 return Err(error);
             }
@@ -837,9 +984,16 @@ impl Core {
         // is a security conflict: Cloud authorized an origin this session
         // holds no usable permit for, and another origin's credential must
         // never stand in for it.
-        let region = client
+        let region = match client
             .regional_session_for_origin(identity, Some(route.access.as_str()))
-            .await?;
+            .await
+        {
+            Ok(region) => region,
+            Err(error) => {
+                self.retire_unrouted_pairing_on_failure(&operation, &error)?;
+                return Err(error);
+            }
+        };
         if region
             .permission_for(route.access.as_str())
             .is_none_or(|permit| permit.region != authorization.route.region)
@@ -1253,6 +1407,24 @@ fn pending_pairing_secret(operation_id: &str) -> String {
 
 fn pairing_receipt(operation_id: &str) -> String {
     format!("cloud-pairing-v1-receipt:{operation_id}")
+}
+
+/// A refusal that can never converge for this operation id. Authentication
+/// loss before any route is saved also retires an unrouted operation: no grant
+/// can exist yet, and a later sign-in starts a fresh attempt.
+fn pairing_failure_retires_unrouted(error: &CoreError) -> bool {
+    matches!(
+        error,
+        CoreError::Unauthorized
+            | CoreError::AuthenticationRequired
+            | CoreError::Revoked
+            | CoreError::AuthorizationExpired
+            | CoreError::NotFound(_)
+            | CoreError::InvalidInput(_)
+            | CoreError::Conflict(_)
+            | CoreError::HostRejected
+            | CoreError::DeviceQuotaExceeded
+    )
 }
 
 pub(super) fn valid_operation_id(operation_id: &str) -> bool {

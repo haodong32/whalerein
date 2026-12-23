@@ -191,18 +191,18 @@ func (s *Service) AuthenticateRelayRequest(ctx context.Context, purpose string, 
 		if errors.Is(err, store.ErrNotFound) {
 			return ErrUnauthorized
 		}
-		return fmt.Errorf("authenticate relay request: %w", err)
+		return fmt.Errorf("authenticate relay request: %w", mapStoreError(err))
 	}
 	if !identity.Verify(publicKey, message, signature) {
 		return ErrUnauthorized
 	}
-	return s.rememberSignatureOnce(ctx, HostProof{
+	return mapStoreError(s.rememberSignatureOnce(ctx, HostProof{
 		Purpose:        relayReplayPurpose(purpose),
 		HostID:         fields.HostID,
 		DeviceID:       relayReplayBinding(purpose, fields),
 		SignedAtUnixMs: fields.SignedAtUnixMs,
 		Signature:      signature,
-	})
+	}))
 }
 
 // ReleaseRelaySignature forgets one consumed relay signature after a failure

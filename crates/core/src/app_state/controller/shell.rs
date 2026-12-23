@@ -440,7 +440,7 @@ impl AppController {
     fn fail_cloud_account_read(&self, token: &ScopeToken, scope: &str, error: AppError) -> bool {
         self.shared
             .commit(token, |state| {
-                state.mutate_cloud(|cloud| cloud.fail(scope, error));
+                state.mutate_cloud(|cloud| cloud.fail_signed_in(scope, error));
             })
             .is_some()
     }
@@ -655,22 +655,16 @@ impl AppController {
                 let applied = self
                     .shared
                     .commit(&token, |state| {
-                        if matches!(
-                            error.code,
-                            ErrorCode::Unauthorized
-                                | ErrorCode::AuthenticationRequired
-                                | ErrorCode::AuthorizationExpired
-                        ) {
-                            // A revoked or expired session has no retained account; the
-                            // shell must show the sign-in state plus the failure. There
-                            // is no local sign-out left to confirm remotely.
-                            state.mutate_cloud(|cloud| cloud.signed_out(false));
-                        }
                         state.mutate_cloud(|cloud| {
-                            cloud.fail(
+                            if error.code == ErrorCode::AuthorizationExpired {
+                                // On the account-status read itself, an expired
+                                // session has no retained account.
+                                cloud.signed_out(false);
+                            }
+                            cloud.fail_signed_in(
                                 crate::app_state::stores::cloud::SCOPE_ACCOUNT,
                                 error.clone(),
-                            )
+                            );
                         });
                     })
                     .is_some();
@@ -821,7 +815,7 @@ impl AppController {
                             if !cloud.directory_read_applies(read_token) {
                                 return false;
                             }
-                            cloud.fail(
+                            cloud.fail_signed_in(
                                 crate::app_state::stores::cloud::SCOPE_DIRECTORY,
                                 error.clone(),
                             );
@@ -923,6 +917,66 @@ impl AppController {
             }
             Err(error) => {
                 let error = AppError::from(error);
+                self.fail_cloud_account_read(
+                    &token,
+                    crate::app_state::stores::cloud::SCOPE_DEVICES,
+                    error.clone(),
+                );
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) async fn cloud_revoke_device(&self, client_id: &str) -> AppResult<()> {
+        if whalerein_proto::validate_id(whalerein_proto::IdKind::Device, client_id).is_err() {
+            return Err(AppError::new(ErrorCode::InvalidInput));
+        }
+        let (token, current) =
+            self.shared
+                .mutate_mut(|state| -> AppResult<(ScopeToken, bool)> {
+                    if state.shell.cloud_account_key().is_none() {
+                        return Err(AppError::new(ErrorCode::Unauthorized));
+                    }
+                    let current = state.shell.cloud_device_is_current(client_id);
+                    Ok((state.scope(AccountScope::SignedIn), current))
+                })?;
+        if let Err(error) = self.shared.backend.revoke_cloud_device(client_id).await {
+            let error = AppError::from(error);
+            self.fail_cloud_account_read(
+                &token,
+                crate::app_state::stores::cloud::SCOPE_DEVICES,
+                error.clone(),
+            );
+            return Err(error);
+        }
+        if current {
+            // Removing this installation ends its Cloud App sessions and
+            // retires the local identity; no signed-in shell state may remain.
+            self.retire_removed_installation().await;
+            return Ok(());
+        }
+        match self.shared.backend.cloud_devices().await {
+            Ok((devices, limit, active_count)) => {
+                self.shared.commit(&token, |state| {
+                    state.mutate_cloud(|cloud| cloud.devices(devices, limit, active_count));
+                });
+                Ok(())
+            }
+            Err(error) => {
+                let error = AppError::from(error);
+                if matches!(
+                    error.code,
+                    ErrorCode::Unauthorized
+                        | ErrorCode::AuthenticationRequired
+                        | ErrorCode::AuthorizationExpired
+                        | ErrorCode::Revoked
+                ) {
+                    // The revoked installation owned the current App session
+                    // even though the cached device list did not mark it
+                    // current. Reconcile the shell to signed out.
+                    self.retire_removed_installation().await;
+                    return Ok(());
+                }
                 self.shared.commit(&token, |state| {
                     state.mutate_cloud(|cloud| {
                         cloud.fail(
@@ -936,34 +990,15 @@ impl AppController {
         }
     }
 
-    pub(super) async fn cloud_revoke_device(&self, client_id: &str) -> AppResult<()> {
-        if whalerein_proto::validate_id(whalerein_proto::IdKind::Device, client_id).is_err() {
-            return Err(AppError::new(ErrorCode::InvalidInput));
-        }
-        let token = self.shared.mutate_mut(|state| -> AppResult<ScopeToken> {
-            if state.shell.cloud_account_key().is_none() {
-                return Err(AppError::new(ErrorCode::Unauthorized));
-            }
-            Ok(state.scope(AccountScope::SignedIn))
-        })?;
-        if let Err(error) = self.shared.backend.revoke_cloud_device(client_id).await {
-            let error = AppError::from(error);
-            self.shared.commit(&token, |state| {
-                state.mutate_cloud(|cloud| {
-                    cloud.fail(
-                        crate::app_state::stores::cloud::SCOPE_DEVICES,
-                        error.clone(),
-                    )
-                });
-            });
-            return Err(error);
-        }
-        if let Ok((devices, limit, active_count)) = self.shared.backend.cloud_devices().await {
-            self.shared.commit(&token, |state| {
-                state.mutate_cloud(|cloud| cloud.devices(devices, limit, active_count));
-            });
-        }
-        Ok(())
+    /// Retire a removed installation from the shell: its Cloud sessions are
+    /// ended and Core clears the local device identity, so the shell must drop
+    /// the signed-in account and every identity-scoped Host projection.
+    async fn retire_removed_installation(&self) {
+        self.shared.update(|state| {
+            state.mutate_cloud(|cloud| cloud.signed_out(false));
+            state.shell.clear_non_local_connections();
+        });
+        let _ = self.finish_identity_reset().await;
     }
 
     pub(super) async fn cloud_remove_host(&self, host_id: &str) -> AppResult<()> {
@@ -978,14 +1013,11 @@ impl AppController {
         })?;
         if let Err(error) = self.shared.backend.remove_cloud_host(host_id).await {
             let error = AppError::from(error);
-            self.shared.commit(&token, |state| {
-                state.mutate_cloud(|cloud| {
-                    cloud.fail(
-                        crate::app_state::stores::cloud::SCOPE_DIRECTORY,
-                        error.clone(),
-                    )
-                });
-            });
+            self.fail_cloud_account_read(
+                &token,
+                crate::app_state::stores::cloud::SCOPE_DIRECTORY,
+                error.clone(),
+            );
             return Err(error);
         }
         let read_token = self
@@ -1000,12 +1032,18 @@ impl AppController {
                 });
             });
         }
+        // Removal also retires the Host's local pairing (and any default or
+        // last-session pointer). Reload the shell projection now so the
+        // removed Host disappears even when it was locally paired; a failed
+        // reload leaves the accepted removal and directory result intact and
+        // the next refresh repairs the projection.
+        let _ = self.refresh_shell().await;
         Ok(())
     }
 
     pub(super) fn apply_cloud_failure(&self, scope: &str, error: AppError) {
         self.shared.update(|state| {
-            state.mutate_cloud(|cloud| cloud.fail(scope, error));
+            state.mutate_cloud(|cloud| cloud.fail_signed_in(scope, error));
         });
     }
 }

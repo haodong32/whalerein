@@ -12,6 +12,7 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/relay"
 	"github.com/whalerein/whalerein/services/access/internal/requests"
 	"github.com/whalerein/whalerein/services/access/internal/selfstatus"
+	"github.com/whalerein/whalerein/services/access/internal/store"
 )
 
 var (
@@ -186,6 +187,11 @@ func classify(err error) errorInfo {
 		return errorInfo{http.StatusServiceUnavailable, whalereinv1.ErrorCode_unavailable, "request canceled", ""}
 	case errors.Is(err, context.DeadlineExceeded):
 		return errorInfo{http.StatusServiceUnavailable, whalereinv1.ErrorCode_unavailable, "request timed out", ""}
+	case errors.Is(err, store.ErrUnavailable), errors.Is(err, store.ErrStorageFull), errors.Is(err, store.ErrCorrupt):
+		// A busy, full or corrupt local store is retryable infrastructure, not
+		// an unexpected local bug. Keep the raw cause for logs and let callers
+		// retry with the service-unavailable classification.
+		return errorInfo{http.StatusServiceUnavailable, whalereinv1.ErrorCode_unavailable, "storage unavailable", ""}
 	case errors.Is(err, pairing.ErrInternal):
 		return errorInfo{http.StatusInternalServerError, whalereinv1.ErrorCode_internal, "internal error", ""}
 	default:

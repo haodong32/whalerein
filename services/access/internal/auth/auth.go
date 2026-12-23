@@ -402,10 +402,10 @@ func (s *Service) AuthenticateHost(ctx context.Context, hostID, password string)
 			return ErrUnauthorized
 		}
 	default:
-		return fmt.Errorf("authenticate host: %w", err)
+		return fmt.Errorf("authenticate host: %w", mapStoreError(err))
 	}
 	if _, err := s.store.EnsureHost(ctx, hostID); err != nil {
-		return fmt.Errorf("provision host: %w", err)
+		return fmt.Errorf("provision host: %w", mapStoreError(err))
 	}
 	return nil
 }

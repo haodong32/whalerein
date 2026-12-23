@@ -69,6 +69,10 @@ impl ShellStore {
         self.identity.cloud.account_key()
     }
 
+    pub(crate) fn cloud_device_is_current(&self, client_id: &str) -> bool {
+        self.identity.cloud.device_is_current(client_id)
+    }
+
     /// Account identity of the retained signed-out review state, when it
     /// belongs to a specific past account.
     pub(crate) fn cloud_review_account_key(&self) -> Option<(String, String)> {
@@ -120,6 +124,10 @@ impl ShellStore {
                     if let Some(connection) = id.connections.get(&host.host_id) {
                         row.connection_state = Some(connection.state.as_str().to_owned());
                         row.connection_code = connection.code.clone();
+                        row.authority_lost = connection
+                            .code
+                            .as_deref()
+                            .is_some_and(is_terminal_authority_code);
                         row.connection_since_unix_ms = connection.since_unix_ms;
                     }
                     row
@@ -665,10 +673,21 @@ fn host_row(
         summary_stale: host.summary_stale,
         connection_state: None,
         connection_code: None,
+        authority_lost: false,
         connection_since_unix_ms: 0,
         paired_locally,
         in_cloud_directory,
     }
+}
+
+/// Wire codes that prove a Host connection's authority ended permanently for
+/// the current pairing/session (as opposed to retryable disconnects such as
+/// `host_offline`, `unavailable`, or `timeout`).
+pub(crate) fn is_terminal_authority_code(code: &str) -> bool {
+    matches!(
+        code.to_ascii_lowercase().as_str(),
+        "authority_closed" | "unauthorized" | "forbidden" | "revoked" | "not_paired"
+    )
 }
 
 #[cfg(test)]

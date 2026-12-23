@@ -960,10 +960,7 @@ impl CoreBackend for LiveCoreBackend {
 
     fn connect_cloud(&self, host_id: &str) -> BoxFuture<'_, CoreResult<CloudConnectOutcome>> {
         let host_id = host_id.to_owned();
-        Box::pin(async move {
-            let _ = self.core.refresh_cloud_host_route(&host_id).await;
-            self.core.connect_cloud(&host_id).await.map(cloud_connect)
-        })
+        Box::pin(async move { self.core.connect_cloud(&host_id).await.map(cloud_connect) })
     }
 
     fn select_default_host(&self, host_id: &str) -> BoxFuture<'_, CoreResult<()>> {

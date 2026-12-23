@@ -46,7 +46,9 @@ type ReserveRequest struct {
 	PartIntents []PartIntent
 	// AttachmentScope is the optional Host conversation scope that owns an
 	// attachment object. It is stored verbatim and fence-checked on every
-	// fetch, verify and delete; at most 256 bytes.
+	// fetch, verify, finish and upload preparation; same-scope delete remains
+	// allowed as cleanup, and a new reservation records the current fence
+	// generation. At most 256 bytes.
 	AttachmentScope string
 }
 

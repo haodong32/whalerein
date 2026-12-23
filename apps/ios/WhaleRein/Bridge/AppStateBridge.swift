@@ -68,6 +68,20 @@ final class AppStateBridge {
     @ObservationIgnored var onAccessStateChanged: ((AccessState) -> Void)?
     /// Last access state published to the runtime for change detection.
     @ObservationIgnored private var lastAccessState: AccessState = .none
+    /// Called when Core's authoritative shell auth state changes. The runtime
+    /// reconciles so a Cloud session that ended outside an explicit app action
+    /// (a 401 discovered by any refresh, account disable, revoked session, or
+    /// remote forget) leaves the paired workbench instead of stranding it.
+    @ObservationIgnored var onAuthStateChanged: ((AuthState) -> Void)?
+    /// Last auth state published to the runtime for change detection.
+    @ObservationIgnored private var lastAuthState: AuthState?
+    /// Called once when a Host connection enters a terminal authority-loss
+    /// state after having been non-terminal. The runtime re-reads the shell so
+    /// session revocation or Host removal ends the paired workbench instead of
+    /// leaving a Retry that cannot succeed.
+    @ObservationIgnored var onHostAuthorityLost: (() -> Void)?
+    @ObservationIgnored private var terminalAuthorityHosts: Set<String> = []
+    @ObservationIgnored private var hasTerminalAuthorityBaseline = false
 
     /// App-owned root directory for staged attachment downloads on the active instance.
     var dataDirectory: URL = AppStorageLocations.applicationSupportDirectory()
@@ -408,13 +422,16 @@ final class AppStateBridge {
         case .hostOffline: return .hostOffline
         case .quotaExhausted: return .quotaExhausted
         case .deviceQuotaExceeded: return .deviceQuotaExceeded
+        case .removalReviewRequired: return .removalReviewRequired
         case .timeout: return .timeout
         case .cancelled: return .cancelled
         case .conflict, .staleCatalog: return .conflict
         case .unsupported: return .unsupportedCapability
         case .protocolIncompatible: return .protocolVersionIncompatible
-        case .unauthorized, .authenticationRequired, .authorizationExpired:
+        case .unauthorized, .authenticationRequired:
             return .security
+        case .authorizationExpired:
+            return .authorizationExpired
         case .notOpen: return .notOpen
         case .unknownScenario, .selectionRequired: return .invalidInput
         case .instanceUnavailable, .unavailable: return .unavailable
@@ -478,13 +495,18 @@ final class AppStateBridge {
         }
     }
 
+    private func applyShell(_ value: ShellSnapshot) {
+        guard value.revision >= (shell?.revision ?? 0) else { return }
+        shell = value
+        publishAccessIfChanged(value.access)
+        publishAuthIfChanged(value.auth)
+        publishHostAuthorityLossIfNeeded()
+    }
+
     func apply(_ snapshot: StoreSnapshot) {
         switch snapshot {
         case let .shell(value):
-            if value.revision >= (shell?.revision ?? 0) {
-                shell = value
-                publishAccessIfChanged(value.access)
-            }
+            applyShell(value)
         case let .sessionList(value):
             if value.revision >= (sessionList?.revision ?? 0) { sessionList = value }
         case let .conversation(value):
@@ -496,10 +518,7 @@ final class AppStateBridge {
         case let .diagnostics(value):
             if value.revision >= (diagnostics?.revision ?? 0) { diagnostics = value }
         case let .all(value):
-            if value.shell.revision >= (shell?.revision ?? 0) {
-                shell = value.shell
-                publishAccessIfChanged(value.shell.access)
-            }
+            applyShell(value.shell)
             if value.sessionList.revision >= (sessionList?.revision ?? 0) { sessionList = value.sessionList }
             applyConversation(value.conversation)
             if value.sessionManagement.revision >= (sessionManagement?.revision ?? 0) {
@@ -517,6 +536,28 @@ final class AppStateBridge {
         guard access != lastAccessState else { return }
         lastAccessState = access
         onAccessStateChanged?(access)
+    }
+
+    private func publishAuthIfChanged(_ auth: AuthState) {
+        guard let previous = lastAuthState else {
+            lastAuthState = auth
+            return
+        }
+        guard auth != previous else { return }
+        lastAuthState = auth
+        onAuthStateChanged?(auth)
+    }
+
+    private func publishHostAuthorityLossIfNeeded() {
+        let terminal = Set((shell?.hosts ?? []).compactMap { $0.authorityLost ? $0.hostId : nil })
+        defer {
+            terminalAuthorityHosts = terminal
+            hasTerminalAuthorityBaseline = true
+        }
+        guard hasTerminalAuthorityBaseline,
+              !terminal.subtracting(terminalAuthorityHosts).isEmpty
+        else { return }
+        onHostAuthorityLost?()
     }
 
     func resetLivePreview() {

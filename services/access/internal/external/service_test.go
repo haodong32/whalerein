@@ -229,6 +229,9 @@ func (f *fakeStore) DisableEnrollmentWithTarget(_ context.Context, hostID, remov
 		removalOperationID = "legacy:" + hostID
 	}
 	if recorded, ok := f.removals[removalOperationID]; ok {
+		if recorded.HostID != hostID || (expected != nil && !sameRemovalTarget(expected, &recorded.Target)) {
+			return store.DisabledEnrollment{}, store.ErrTargetMismatch
+		}
 		return recorded, nil
 	}
 	enrollment, ok := f.enrollments[hostID]
@@ -236,8 +239,17 @@ func (f *fakeStore) DisableEnrollmentWithTarget(_ context.Context, hostID, remov
 		return store.DisabledEnrollment{}, store.ErrNotFound
 	}
 	target := store.RemovalTarget{WorkspaceID: enrollment.WorkspaceID, EnrollmentOperationID: enrollment.OperationID, EnrollmentRevision: enrollment.EnrollmentRevision}
-	if expected != nil && (expected.WorkspaceID != target.WorkspaceID || expected.EnrollmentOperationID != target.EnrollmentOperationID || expected.EnrollmentRevision != target.EnrollmentRevision) {
-		return store.DisabledEnrollment{}, store.ErrConflict
+	if expected != nil && !sameRemovalTarget(expected, &target) {
+		return store.DisabledEnrollment{}, store.ErrTargetMismatch
+	}
+	// Mirror the store's immutable operation-id guard: a foreign tombstone that
+	// bound this operation to another Host or target refuses the local removal.
+	if foreign, ok := f.foreign[removalOperationID]; ok {
+		foreignTargetKnown := foreign.target != nil &&
+			(foreign.target.WorkspaceID != "" || foreign.target.EnrollmentOperationID != "" || foreign.target.EnrollmentRevision != "")
+		if foreign.hostID != hostID || (foreignTargetKnown && !sameRemovalTarget(foreign.target, &target)) {
+			return store.DisabledEnrollment{}, store.ErrTargetMismatch
+		}
 	}
 	disabledAt, repeated := f.disabled[hostID]
 	if !repeated {

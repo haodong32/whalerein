@@ -4,7 +4,7 @@
 //! pure transition here, so every platform renders the same Cloud state and
 //! error scoping without re-deriving policy.
 
-use crate::app_state::error::AppError;
+use crate::app_state::error::{AppError, ErrorCode};
 use crate::app_state::snapshot::{
     CloudAccountProfile, CloudAccountSessionInfo, CloudAuthAttemptInfo, CloudClientDeviceInfo,
     CloudConnectOutcome, CloudDirectoryHostEntry, CloudSnapshot,
@@ -154,6 +154,18 @@ impl CloudStore {
                 active.account.issuer.clone(),
             )),
             CloudIdentity::Ending(_) | CloudIdentity::SignedOut => None,
+        }
+    }
+
+    /// True when the signed-in workspace's loaded device list marks `client_id`
+    /// as this installation.
+    pub(crate) fn device_is_current(&self, client_id: &str) -> bool {
+        match &self.identity {
+            CloudIdentity::SignedIn(active) => active
+                .devices
+                .iter()
+                .any(|device| device.client_id == client_id && device.is_current),
+            CloudIdentity::Ending(_) | CloudIdentity::SignedOut => false,
         }
     }
 
@@ -530,11 +542,26 @@ impl CloudStore {
         }
     }
 
+    /// Record a failure on a signed-in Cloud operation. If the error proves
+    /// the Cloud account session is no longer valid (`Unauthorized` or
+    /// `AuthenticationRequired`), retire the signed-in shell state atomically.
+    /// `AuthorizationExpired` is excluded because on scoped native routes it
+    /// is a Host pairing refusal that keeps the account signed in.
+    pub(crate) fn fail_signed_in(&mut self, scope: &str, error: AppError) {
+        if matches!(
+            error.code,
+            ErrorCode::Unauthorized | ErrorCode::AuthenticationRequired
+        ) {
+            self.signed_out(false);
+        }
+        self.fail(scope, error);
+    }
+
     pub(crate) fn connect_failed(&mut self, error: AppError) {
         if let CloudIdentity::SignedIn(active) = &mut self.identity {
             active.connecting_host_id = None;
         }
-        self.fail(SCOPE_CONNECT, error);
+        self.fail_signed_in(SCOPE_CONNECT, error);
     }
 
     pub(crate) fn set_last_revocation(&mut self, state: Option<String>) {

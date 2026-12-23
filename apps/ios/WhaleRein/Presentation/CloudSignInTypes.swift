@@ -40,6 +40,16 @@ enum CloudDirectoryState: Equatable, Sendable {
     }
 }
 
+/// Signed-in device sheet presentation states. `unavailable` is a failed read,
+/// never an empty workspace: the quota-recovery sheet must offer an error and a
+/// retry instead of claiming there are no active devices.
+enum CloudDevicesPresentation: Equatable, Sendable {
+    case loading
+    case empty
+    case list
+    case unavailable(AppErrorCode)
+}
+
 /// Automatic landing decision after Cloud directory loads.
 enum CloudLandingRoute: Equatable, Sendable {
     case openAuthorized(CloudDirectoryHost)

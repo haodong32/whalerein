@@ -767,7 +767,9 @@ pub struct CliError {
     pub code: String,
     pub message: String,
     /// Stable client action from the shared `ErrorCode` contract
-    /// (`proto/v1/error_codes.json`). An `upgrade` action is terminal for the
+    /// (`proto/v1/error_codes.json`), plus Core-local actions for codes that
+    /// the protocol does not carry (`manage_devices` for Cloud
+    /// `device_quota_exceeded`). An `upgrade` action is terminal for the
     /// current attempt and must never be presented as a retry.
     pub action: String,
     pub diagnostic_id: Option<String>,
@@ -947,10 +949,16 @@ impl CliOutcome {
 /// Stable client action for a CLI error code.
 ///
 /// Wire names use Core's shared `error_code_action`; the local codes that have
-/// no wire code are classified here.
+/// no wire code are classified here. `device_quota_exceeded` is a Cloud-only
+/// Core code, so it keeps `CoreError::action()`'s `manage_devices` action
+/// instead of falling through to the generic `retry` default.
 pub fn error_action(code: &str) -> &'static str {
     match code {
         "invalid_configuration" => "fix_input",
+        // Core-local action for the Cloud workspace device quota; the
+        // protocol error table does not carry this Cloud-only code.
+        "device_quota_exceeded" => "manage_devices",
+        "removal_review_required" => "review_in_console",
         "cancelled" | "timeout" | "host_offline" | "unavailable" | "cache_error"
         | "security_error" | "internal" | "operation_failed" => "retry",
         "unknown" | "rejected" => "refresh",

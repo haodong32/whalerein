@@ -87,6 +87,9 @@ pub enum InventoryMode {
     StallAfterFirst,
     /// One explicitly complete empty page.
     Empty,
+    /// Fixed-size pages, each returning the next slice and a cursor until the
+    /// final slice. Models sources whose inventory spans multiple pages.
+    Paged(usize),
 }
 
 #[derive(Clone, Debug)]
@@ -772,7 +775,7 @@ impl AgentConnection for SyntheticConnection {
         })
     }
 
-    async fn list_sessions(&self, _cursor: Option<String>) -> Result<SessionPage, AdapterError> {
+    async fn list_sessions(&self, cursor: Option<String>) -> Result<SessionPage, AdapterError> {
         let call = self.runtime.list_calls.fetch_add(1, Ordering::SeqCst);
         let gate = self
             .runtime
@@ -811,6 +814,26 @@ impl AgentConnection for SyntheticConnection {
                         next_cursor: None,
                         completeness: Completeness::Complete,
                     }
+                }
+            }
+            InventoryMode::Paged(size) => {
+                let size = size.max(1);
+                let start = cursor
+                    .as_deref()
+                    .and_then(|value| value.strip_prefix("synthetic-page-"))
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .unwrap_or(0)
+                    .min(sessions.len());
+                let end = start.saturating_add(size).min(sessions.len());
+                let next_cursor = (end < sessions.len()).then(|| format!("synthetic-page-{end}"));
+                SessionPage {
+                    sessions: sessions[start..end].to_vec(),
+                    completeness: if next_cursor.is_some() {
+                        Completeness::Partial
+                    } else {
+                        Completeness::Complete
+                    },
+                    next_cursor,
                 }
             }
         })

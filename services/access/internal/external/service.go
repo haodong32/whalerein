@@ -14,6 +14,18 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/store"
 )
 
+// operationEnrollmentReady is the durable operation outcome recorded when
+// HostReady advances an enrollment to ready. It belongs to the committed
+// lifecycle: enrollment replay and operation status must treat it as
+// committed, while the enrollment state itself carries readiness.
+const operationEnrollmentReady = "enrollment_ready"
+
+// operationEnrollmentDisabled is the durable operation outcome recorded when a
+// Host removal disables an enrollment. It is a refusal of that operation: a
+// replay must answer the disabled refusal, and operation status reports it as
+// refused with reason enrollment_disabled.
+const operationEnrollmentDisabled = "enrollment_disabled"
+
 // Store is the persistence boundary the service needs.
 type Store interface {
 	AdmitOperation(ctx context.Context, operation store.ExternalOperation) (store.ExternalOperation, bool, error)
@@ -261,7 +273,7 @@ func (s *Service) EnrollHost(ctx context.Context, request *whalereinv1.HostEnrol
 	}
 	if !admitted {
 		switch recorded.Outcome {
-		case store.OperationCommitted:
+		case store.OperationCommitted, operationEnrollmentReady:
 			enrollment, loadErr := s.store.Enrollment(ctx, request.GetHostId())
 			if loadErr != nil {
 				return nil, mapStoreError(loadErr)
@@ -276,6 +288,13 @@ func (s *Service) EnrollHost(ctx context.Context, request *whalereinv1.HostEnrol
 			return nil, ErrAuthorizationExpired
 		case store.OperationFenced:
 			return nil, ErrOperationFenced
+		case operationEnrollmentDisabled:
+			return nil, ErrEnrollmentDisabled
+		case store.OperationAdmitted:
+			// Admission committed before a crash or a transient mutation
+			// failure. Fall through to the mutation below: the store re-checks
+			// the admitted row under the host lock and either completes it
+			// (delivering the credential once) or reports the recorded outcome.
 		default:
 			return nil, ErrOperationPending
 		}
@@ -436,7 +455,7 @@ func (s *Service) RecoverCredential(ctx context.Context, hostID string, auth *wh
 	}
 	if !admitted {
 		switch recorded.Outcome {
-		case store.OperationCommitted:
+		case store.OperationCommitted, operationEnrollmentReady:
 			return &CredentialReplacement{
 				OperationID:          recorded.OperationID,
 				CredentialGeneration: recorded.CredentialGeneration,
@@ -450,6 +469,12 @@ func (s *Service) RecoverCredential(ctx context.Context, hostID string, auth *wh
 			return nil, ErrAuthorizationExpired
 		case store.OperationFenced:
 			return nil, ErrOperationFenced
+		case operationEnrollmentDisabled:
+			return nil, ErrEnrollmentDisabled
+		case store.OperationAdmitted:
+			// Admission committed before a crash or a transient mutation
+			// failure. Fall through to the replacement below so the same
+			// authorization can still deliver the one-time credential.
 		default:
 			return nil, ErrOperationPending
 		}
@@ -663,6 +688,15 @@ func operationStatus(operation store.ExternalOperation) *whalereinv1.OperationSt
 		CredentialIssued:      operation.CredentialIssued,
 		CredentialOperationId: operation.CredentialOperationID,
 	}
+	if operation.Outcome == operationEnrollmentReady {
+		status.Outcome = store.OperationCommitted
+	}
+	if operation.Outcome == operationEnrollmentDisabled {
+		status.Outcome = store.OperationRefused
+		if status.Reason == "" {
+			status.Reason = operationEnrollmentDisabled
+		}
+	}
 	if operation.Outcome == "" {
 		// A legacy row before admission outcomes: keep the last known stored
 		// state and report unknown rather than claiming committed.
@@ -679,9 +713,9 @@ func operationStatus(operation store.ExternalOperation) *whalereinv1.OperationSt
 
 func operationState(operation store.ExternalOperation) whalereinv1.OperationState {
 	switch operation.Outcome {
-	case store.OperationCommitted:
+	case store.OperationCommitted, operationEnrollmentReady:
 		return whalereinv1.OperationState_operation_committed
-	case store.OperationRefused, store.OperationExpired, store.OperationFenced:
+	case store.OperationRefused, store.OperationExpired, store.OperationFenced, operationEnrollmentDisabled:
 		return whalereinv1.OperationState_operation_refused
 	default:
 		return whalereinv1.OperationState_operation_pending
@@ -739,7 +773,7 @@ func refusedStoreError(operation store.ExternalOperation) error {
 	switch operation.Reason {
 	case "duplicate_host":
 		return ErrDuplicateHost
-	case "enrollment_disabled":
+	case "enrollment_disabled", "host_removed":
 		return ErrEnrollmentDisabled
 	default:
 		return ErrOperationConflict

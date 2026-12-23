@@ -9,6 +9,30 @@ struct CloudDirectoryView: View {
     let account: CloudAccount
     let appState: AppStateBridge?
 
+    /// One confirmation surface for both destructive directory actions: sign-out
+    /// and removing an offline computer. A single alert state keeps the two
+    /// prompts on one presentation path instead of chaining alert modifiers.
+    private enum DirectoryPrompt: Identifiable {
+        case signOut
+        case removeHost(CloudDirectoryHost)
+
+        var id: String {
+            switch self {
+            case .signOut: return "signOut"
+            case .removeHost(let host): return "removeHost-\(host.hostId)"
+            }
+        }
+
+        var title: String {
+            switch self {
+            case .signOut: return L10n.settingsSignOutConfirmTitle.string
+            case .removeHost: return L10n.cloudHostRemoveConfirmTitle.string
+            }
+        }
+    }
+
+    @State private var prompt: DirectoryPrompt?
+
     var body: some View {
         directoryContent
             .toolbar {
@@ -37,7 +61,7 @@ struct CloudDirectoryView: View {
                         }
                         .accessibilityIdentifier("cloud.manageDevices")
                         Button(role: .destructive) {
-                            Task { await cloud.signOut() }
+                            prompt = .signOut
                         } label: {
                             Label(L10n.cloudSignOut.key, systemImage: "rectangle.portrait.and.arrow.right")
                         }
@@ -49,18 +73,38 @@ struct CloudDirectoryView: View {
                     .accessibilityIdentifier("cloud.account")
                 }
             }
-            .sheet(
+            .cloudDevicesSheet(cloud)
+            .alert(
+                prompt?.title ?? "",
                 isPresented: Binding(
-                    get: { cloud.isPresentingDevicesSheet },
+                    get: { prompt != nil },
                     set: { presented in
-                        cloud.isPresentingDevicesSheet = presented
-                        if !presented {
-                            cloud.pendingConnectHostAfterDeviceRemoval = nil
-                        }
+                        if !presented { prompt = nil }
                     }
-                )
-            ) {
-                CloudDevicesSheet(cloud: cloud)
+                ),
+                presenting: prompt
+            ) { active in
+                switch active {
+                case .signOut:
+                    Button(L10n.commonCancel.key, role: .cancel) { prompt = nil }
+                    Button(L10n.cloudSignOut.key, role: .destructive) {
+                        prompt = nil
+                        Task { await cloud.signOut() }
+                    }
+                case .removeHost(let host):
+                    Button(L10n.commonCancel.key, role: .cancel) { prompt = nil }
+                    Button(L10n.cloudHostRemove.key, role: .destructive) {
+                        prompt = nil
+                        Task { await cloud.removeHost(host) }
+                    }
+                }
+            } message: { active in
+                switch active {
+                case .signOut:
+                    Text(L10n.settingsSignOutConfirmMessage.string)
+                case .removeHost:
+                    Text(L10n.cloudHostRemoveConfirmMessage.string)
+                }
             }
     }
 
@@ -123,7 +167,7 @@ struct CloudDirectoryView: View {
                             .foregroundStyle(.secondary)
                             .accessibilityIdentifier("cloud.logoutPending")
                     }
-                    if let errorKey = cloud.errorCode.map({ L10nKey.errorKey(for: $0) }) {
+                    if let errorKey = cloud.directoryErrorKey {
                         Label(errorKey.key, systemImage: "exclamationmark.triangle.fill")
                             .font(.footnote)
                             .foregroundStyle(.red)
@@ -170,7 +214,7 @@ struct CloudDirectoryView: View {
                 }
             }
 
-            if let errorKey = cloud.errorCode.map({ L10nKey.errorKey(for: $0) }) {
+            if let errorKey = cloud.directoryErrorKey {
                 Section {
                     VStack(alignment: .leading, spacing: 10) {
                         Label(errorKey.key, systemImage: "exclamationmark.triangle.fill")
@@ -197,6 +241,7 @@ struct CloudDirectoryView: View {
                             host: host,
                             hostIdLabel: shortIdCounts[shortId] == 1 ? shortId : host.hostId,
                             showDisambiguator: duplicateNames.contains(host.displayName),
+                            onRequestRemove: { prompt = .removeHost($0) },
                             appState: appState
                         )
                     }
@@ -211,11 +256,12 @@ struct CloudDirectoryView: View {
                             host: host,
                             hostIdLabel: shortIdCounts[shortId] == 1 ? shortId : host.hostId,
                             showDisambiguator: duplicateNames.contains(host.displayName),
+                            onRequestRemove: { prompt = .removeHost($0) },
                             appState: appState
                         )
                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                             Button(role: .destructive) {
-                                Task { await cloud.removeHost(host) }
+                                prompt = .removeHost(host)
                             } label: {
                                 Label(L10n.cloudHostRemove.key, systemImage: "trash")
                             }
