@@ -32,7 +32,7 @@ struct CloudDirectoryHostRow: View {
             } label: {
                 Label(L10n.cloudHostID.key, systemImage: "info.circle")
             }
-            if !isOnline {
+            if !host.online {
                 Button(role: .destructive) {
                     onRequestRemove(host)
                 } label: {
