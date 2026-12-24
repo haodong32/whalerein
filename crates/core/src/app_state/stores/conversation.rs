@@ -2423,6 +2423,54 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_projects_the_work_only_marker_without_folding_the_timeline() {
+        let mut store = opened();
+        let work_only = ConversationMessage {
+            message_id: "work-1".into(),
+            role: MessageRole::Assistant,
+            blocks: vec![crate::conversation::ContentBlock {
+                block_id: "work-1-r".into(),
+                content: Some(content_block::Content::Reasoning(
+                    content_block::ReasoningContent {
+                        text: "checking".into(),
+                    },
+                )),
+            }],
+            authored_at_unix_ms: 2,
+            delivery_id: None,
+        };
+        store.timeline.push(item_from_message(&work_only, None));
+        store.timeline.push(item_from_message(
+            &message("answer-1", "done", MessageRole::Assistant, 3),
+            None,
+        ));
+        store
+            .timeline
+            .push(optimistic_user_item("local-1", "next", 4));
+
+        let snapshot = store.snapshot();
+        let markers: Vec<bool> = snapshot
+            .timeline
+            .iter()
+            .map(|item| item.is_work_only)
+            .collect();
+        assert_eq!(
+            markers,
+            vec![true, false, false],
+            "every snapshot item carries the pure classification"
+        );
+        assert_eq!(
+            snapshot
+                .timeline
+                .iter()
+                .map(|item| item.item_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["work-1", "answer-1", "local-1"],
+            "the snapshot timeline keeps the raw unfolded order"
+        );
+    }
+
+    #[test]
     fn an_unloaded_conversation_does_not_advertise_older_history() {
         let mut store = ConversationStore::default();
         store.open(&session());

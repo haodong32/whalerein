@@ -864,7 +864,8 @@ struct TranscriptCoordinatorAnchoringTests {
             attemptId: nil,
             clientId: nil,
             operationId: nil,
-            turnDurationMs: nil
+            turnDurationMs: nil,
+            isWorkOnly: false
         )
     }
 
@@ -888,7 +889,8 @@ struct TranscriptCoordinatorAnchoringTests {
             attemptId: nil,
             clientId: nil,
             operationId: nil,
-            turnDurationMs: nil
+            turnDurationMs: nil,
+            isWorkOnly: true
         )
     }
 
@@ -1068,7 +1070,8 @@ struct TranscriptCoordinatorAnchoringTests {
             attemptId: nil,
             clientId: nil,
             operationId: nil,
-            turnDurationMs: nil
+            turnDurationMs: nil,
+            isWorkOnly: false
         )
         snapshot.timeline = [answer]
         snapshot.revision += 1
@@ -1116,7 +1119,8 @@ struct TranscriptCoordinatorAnchoringTests {
             attemptId: nil,
             clientId: nil,
             operationId: nil,
-            turnDurationMs: nil
+            turnDurationMs: nil,
+            isWorkOnly: true
         )
         snapshot.timeline = [olderWork, answer]
         snapshot.revision += 1
@@ -1165,7 +1169,8 @@ struct TranscriptCoordinatorAnchoringTests {
             attemptId: nil,
             clientId: nil,
             operationId: nil,
-            turnDurationMs: nil
+            turnDurationMs: nil,
+            isWorkOnly: false
         )
         snapshot.timeline = [answer]
         snapshot.revision += 1

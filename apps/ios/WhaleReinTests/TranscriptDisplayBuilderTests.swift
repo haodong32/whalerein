@@ -24,6 +24,7 @@ struct TranscriptDisplayBuilderTests {
         role: ItemRole,
         state: ItemState = .committed,
         blocks: [TimelineBlock],
+        isWorkOnly: Bool = false,
         at unixMs: Int64? = nil
     ) -> TimelineItem {
         TimelineItem(
@@ -35,7 +36,8 @@ struct TranscriptDisplayBuilderTests {
             attemptId: nil,
             clientId: nil,
             operationId: nil,
-            turnDurationMs: nil
+            turnDurationMs: nil,
+            isWorkOnly: isWorkOnly
         )
     }
 
@@ -63,6 +65,7 @@ struct TranscriptDisplayBuilderTests {
             id,
             role: .assistant,
             blocks: [block("\(id)-reasoning", .reasoning(text: value))],
+            isWorkOnly: true,
             at: unixMs
         )
     }
@@ -84,7 +87,13 @@ struct TranscriptDisplayBuilderTests {
     }
 
     private func toolItem(_ id: String, name: String = "bash", at unixMs: Int64? = nil) -> TimelineItem {
-        item(id, role: .tool, blocks: [toolBlock("\(id)-tool", name: name)], at: unixMs)
+        item(
+            id,
+            role: .tool,
+            blocks: [toolBlock("\(id)-tool", name: name)],
+            isWorkOnly: true,
+            at: unixMs
+        )
     }
 
     private func history(
@@ -237,8 +246,8 @@ struct TranscriptDisplayBuilderTests {
         let reasoning = block("work-1-reasoning", .reasoning(text: "checking files"))
         let tool = toolBlock("work-2-tool")
         let timeline = [
-            item("work-1", role: .assistant, blocks: [reasoning]),
-            item("work-2", role: .tool, blocks: [tool]),
+            item("work-1", role: .assistant, blocks: [reasoning], isWorkOnly: true),
+            item("work-2", role: .tool, blocks: [tool], isWorkOnly: true),
             assistant("answer", "all done"),
         ]
 
@@ -260,8 +269,8 @@ struct TranscriptDisplayBuilderTests {
         let tool = toolBlock("work-2-tool")
         let timeline = [
             user("u1", "hello"),
-            item("work-1", role: .assistant, blocks: [reasoning]),
-            item("work-2", role: .tool, blocks: [tool]),
+            item("work-1", role: .assistant, blocks: [reasoning], isWorkOnly: true),
+            item("work-2", role: .tool, blocks: [tool], isWorkOnly: true),
         ]
 
         let projection = project(timeline, with: &builder, isRunning: false)
@@ -641,7 +650,7 @@ struct TranscriptDisplayBuilderTests {
     @Test("an empty tool item does not render an empty row")
     func emptyToolItemIsNotDisplayed() {
         var builder = TranscriptDisplayBuilder()
-        let emptyTool = item("empty-tool", role: .tool, blocks: [])
+        let emptyTool = item("empty-tool", role: .tool, blocks: [], isWorkOnly: true)
         let answer = assistant("answer", "done")
 
         let alone = project([emptyTool], with: &builder, reasoningVisible: true)

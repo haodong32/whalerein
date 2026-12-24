@@ -196,7 +196,8 @@ final class AppStateBridgeTests: XCTestCase {
             attemptId: "attempt-1",
             clientId: nil,
             operationId: nil,
-            turnDurationMs: nil
+            turnDurationMs: nil,
+            isWorkOnly: true
         )
         bridge.apply(.messageCommitted(session: active, item: committedItem))
         XCTAssertEqual(bridge.live.tools.map(\.callId), ["call-2"])

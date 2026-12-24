@@ -48,7 +48,9 @@ pub(crate) fn item_from_message(
         client_id: None,
         operation_id: None,
         turn_duration_ms: None,
+        is_work_only: false,
     }
+    .with_derived_markers()
 }
 
 /// Build the optimistic user item shown before the Host confirms it.
@@ -73,7 +75,9 @@ pub(crate) fn optimistic_user_item(
         client_id: Some(client_id.to_owned()),
         operation_id: None,
         turn_duration_ms: None,
+        is_work_only: false,
     }
+    .with_derived_markers()
 }
 
 /// Text of the first text block, used only for optimistic reconciliation.
@@ -1137,6 +1141,7 @@ mod tests {
             client_id: None,
             operation_id: None,
             turn_duration_ms: None,
+            is_work_only: false,
         };
         replace_history(
             &mut items,
@@ -1414,6 +1419,194 @@ mod tests {
         ));
     }
 
+    fn classified_message(
+        id: &str,
+        role: MessageRole,
+        blocks: Vec<content_block::Content>,
+    ) -> ConversationMessage {
+        ConversationMessage {
+            message_id: id.into(),
+            role,
+            blocks: blocks
+                .into_iter()
+                .enumerate()
+                .map(|(index, content)| ContentBlock {
+                    block_id: format!("{id}:{index}"),
+                    content: Some(content),
+                })
+                .collect(),
+            authored_at_unix_ms: 1,
+            delivery_id: None,
+        }
+    }
+
+    fn reasoning_content(text: &str) -> content_block::Content {
+        content_block::Content::Reasoning(content_block::ReasoningContent { text: text.into() })
+    }
+
+    fn text_content(text: &str) -> content_block::Content {
+        content_block::Content::Text(content_block::TextContent { text: text.into() })
+    }
+
+    fn tool_content(name: &str) -> content_block::Content {
+        content_block::Content::ToolActivity(crate::conversation::ToolActivity {
+            id: crate::conversation::ToolActivityId {
+                call_id: format!("call-{name}"),
+            },
+            name: name.into(),
+            summary: None,
+            order: 1,
+            state: crate::conversation::ToolState::Succeeded,
+            stages: vec![crate::conversation::ToolStage::Settlement],
+            progress: None,
+            failure_code: None,
+            result: vec![],
+            outcome: crate::conversation::ToolOutcome::Succeeded,
+            attempt: None,
+            call_missing: false,
+            questions: Vec::new(),
+        })
+    }
+
+    fn attachment_content(name: &str) -> content_block::Content {
+        content_block::Content::Attachment(content_block::AttachmentContent {
+            media_type: "application/pdf".into(),
+            name: name.into(),
+            size: 12,
+            available: true,
+            attachment_ref: "att-1".into(),
+        })
+    }
+
+    /// The work-only marker is the single cross-platform classification rule.
+    /// Every role/block combination that shells used to classify themselves is
+    /// pinned here, including the ones that must stay visible rows.
+    #[test]
+    fn work_only_marker_matches_the_shared_classification_rule() {
+        use crate::conversation::{NoticeCategory, NoticeState};
+
+        let assistant = |blocks: Vec<content_block::Content>| {
+            item_from_message(
+                &classified_message("m", MessageRole::Assistant, blocks),
+                None,
+            )
+        };
+        let notice = item_from_message(
+            &classified_message(
+                "notice",
+                MessageRole::Notice,
+                vec![content_block::Content::Notice(
+                    content_block::NoticeContent {
+                        category: NoticeCategory::Retry,
+                        state: NoticeState::Completed,
+                        summary: Some("retried".into()),
+                    },
+                )],
+            ),
+            None,
+        );
+        let cases: Vec<(&str, TimelineItem, bool)> = vec![
+            (
+                "assistant with only reasoning blocks",
+                assistant(vec![reasoning_content("checking")]),
+                true,
+            ),
+            (
+                "assistant with only tool blocks",
+                assistant(vec![tool_content("bash")]),
+                true,
+            ),
+            (
+                "assistant with reasoning and tool blocks",
+                assistant(vec![reasoning_content("checking"), tool_content("bash")]),
+                true,
+            ),
+            (
+                "assistant with text only",
+                assistant(vec![text_content("done")]),
+                false,
+            ),
+            (
+                "assistant with text and tool blocks",
+                assistant(vec![text_content("done"), tool_content("bash")]),
+                false,
+            ),
+            (
+                "assistant with an attachment block",
+                assistant(vec![attachment_content("report.pdf")]),
+                false,
+            ),
+            ("assistant with no blocks", assistant(Vec::new()), false),
+            (
+                "user text",
+                item_from_message(
+                    &classified_message("u", MessageRole::User, vec![text_content("hi")]),
+                    None,
+                ),
+                false,
+            ),
+            (
+                "tool row",
+                item_from_message(
+                    &classified_message("t", MessageRole::Tool, vec![tool_content("bash")]),
+                    None,
+                ),
+                true,
+            ),
+            (
+                "tool row with no blocks",
+                item_from_message(
+                    &classified_message("t-empty", MessageRole::Tool, Vec::new()),
+                    None,
+                ),
+                true,
+            ),
+            ("notice row", notice, false),
+            (
+                "optimistic user item",
+                optimistic_user_item("local-1", "pending", 1),
+                false,
+            ),
+        ];
+
+        for (label, item, expected) in cases {
+            assert_eq!(item.is_work_only, expected, "{label}");
+            assert_eq!(item.classify_work_only(), expected, "{label}");
+        }
+    }
+
+    #[test]
+    fn work_only_marker_is_kept_when_a_duplicate_message_is_replaced() {
+        let mut items = Vec::new();
+        let text = classified_message("m", MessageRole::Assistant, vec![text_content("done")]);
+        insert_committed(&mut items, item_from_message(&text, None));
+        assert!(!items[0].is_work_only);
+
+        let work_only = classified_message(
+            "m",
+            MessageRole::Assistant,
+            vec![reasoning_content("checking"), tool_content("bash")],
+        );
+        insert_committed(&mut items, item_from_message(&work_only, None));
+        assert_eq!(items.len(), 1);
+        assert!(items[0].is_work_only);
+    }
+
+    #[test]
+    fn work_only_marker_is_additive_on_the_json_contract() {
+        let item = item_from_message(&message("m1", "hello", 1), None);
+        let value: serde_json::Value = serde_json::to_value(&item).expect("serialize");
+        assert_eq!(value["is_work_only"], serde_json::json!(false));
+
+        // A document written before the marker existed stays readable and
+        // degrades to the safe visible-row default.
+        let mut legacy = value.as_object().expect("object").clone();
+        legacy.remove("is_work_only");
+        let parsed: TimelineItem =
+            serde_json::from_value(serde_json::Value::Object(legacy)).expect("legacy document");
+        assert!(!parsed.is_work_only);
+    }
+
     #[test]
     fn coalesce_tool_calls_drops_non_terminal_standalone_row_embedded_in_assistant() {
         let mut items = Vec::new();
@@ -1442,6 +1635,7 @@ mod tests {
                 client_id: None,
                 operation_id: None,
                 turn_duration_ms: None,
+                is_work_only: false,
             },
         );
         insert_committed(
@@ -1469,6 +1663,7 @@ mod tests {
                 client_id: None,
                 operation_id: None,
                 turn_duration_ms: None,
+                is_work_only: false,
             },
         );
         assert_eq!(items.len(), 1);
@@ -1503,6 +1698,7 @@ mod tests {
                 client_id: None,
                 operation_id: None,
                 turn_duration_ms: None,
+                is_work_only: false,
             },
         );
         insert_committed(
@@ -1530,6 +1726,7 @@ mod tests {
                 client_id: None,
                 operation_id: None,
                 turn_duration_ms: None,
+                is_work_only: false,
             },
         );
         insert_committed(
@@ -1557,6 +1754,7 @@ mod tests {
                 client_id: None,
                 operation_id: None,
                 turn_duration_ms: None,
+                is_work_only: false,
             },
         );
         insert_committed(
@@ -1584,6 +1782,7 @@ mod tests {
                 client_id: None,
                 operation_id: None,
                 turn_duration_ms: None,
+                is_work_only: false,
             },
         );
 
@@ -1634,6 +1833,7 @@ mod tests {
             client_id: None,
             operation_id: None,
             turn_duration_ms: None,
+            is_work_only: false,
         };
 
         let mut items = Vec::new();
@@ -1698,6 +1898,7 @@ mod tests {
             client_id: None,
             operation_id: None,
             turn_duration_ms: None,
+            is_work_only: false,
         };
 
         let mut items = Vec::new();
@@ -2019,6 +2220,7 @@ mod tests {
                 client_id: None,
                 operation_id: None,
                 turn_duration_ms: None,
+                is_work_only: false,
             },
         );
         insert_committed(
@@ -2049,6 +2251,7 @@ mod tests {
                 client_id: None,
                 operation_id: None,
                 turn_duration_ms: None,
+                is_work_only: false,
             },
         );
         assert_eq!(items.len(), 1);
@@ -2161,6 +2364,7 @@ mod tests {
                 client_id: None,
                 operation_id: None,
                 turn_duration_ms: None,
+                is_work_only: false,
             },
         );
         insert_committed(
@@ -2196,6 +2400,7 @@ mod tests {
                 client_id: None,
                 operation_id: None,
                 turn_duration_ms: None,
+                is_work_only: false,
             },
         );
         assert_eq!(items.len(), 1);

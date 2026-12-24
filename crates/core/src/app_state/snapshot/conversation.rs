@@ -138,6 +138,46 @@ pub struct TimelineItem {
     /// or first work step) to this committed assistant message, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_duration_ms: Option<u64>,
+    /// Pure, UI-independent work-step classification.
+    ///
+    /// True for a tool row, or for an assistant message whose blocks are all
+    /// reasoning/tool steps: such an item carries nothing renderable on its own,
+    /// so shells fold a run of them into one work-step disclosure. Core owns the
+    /// rule so iOS, Android and the CLI share one classification; the raw
+    /// `timeline` stays unfolded. `turn_end` is deliberately not projected here
+    /// (it depends on the folded display sequence and live preview state).
+    #[serde(default)]
+    pub is_work_only: bool,
+}
+
+impl TimelineItem {
+    /// The pure work-only rule behind [`Self::is_work_only`].
+    ///
+    /// A tool row is always a work step, even when it carries no blocks (the
+    /// renderer drops the empty disclosure instead). An assistant message is a
+    /// work step only when it has blocks and every block is reasoning or a tool
+    /// call; messages with any text/notice/attachment block stay visible rows.
+    pub fn classify_work_only(&self) -> bool {
+        match self.role {
+            ItemRole::Tool => true,
+            ItemRole::Assistant => {
+                !self.blocks.is_empty()
+                    && self.blocks.iter().all(|block| {
+                        matches!(
+                            &block.payload,
+                            BlockPayload::Reasoning { .. } | BlockPayload::Tool { .. }
+                        )
+                    })
+            }
+            ItemRole::User | ItemRole::Notice | ItemRole::System => false,
+        }
+    }
+
+    /// Fill the pure display markers on a freshly built item.
+    pub(crate) fn with_derived_markers(mut self) -> Self {
+        self.is_work_only = self.classify_work_only();
+        self
+    }
 }
 
 /// Reachability of the open conversation.

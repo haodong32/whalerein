@@ -223,6 +223,25 @@ are reconciled once per transition like the connection badge, and the store
 granularity is unchanged: each page store still publishes only its own
 snapshot.
 
+## Timeline display markers
+
+`ConversationSnapshot.timeline` stays the raw merged history/live/optimistic
+sequence: Core never folds work steps or reorders rows for a shell, so the CLI
+JSON contract keeps the source order and toggling reasoning visibility needs no
+Core round trip. Core projects the one pure semantic marker the transcript
+needs: `TimelineItem.is_work_only` is true for a tool row, or for an assistant
+message whose blocks are all reasoning/tool steps. That keeps iOS, Android and
+the CLI on one classification rule; iOS folds a run of those items into a
+single work-step disclosure and reads the marker instead of re-deriving it.
+
+`turn_end` is deliberately not projected. It is a property of the folded
+display sequence (a committed assistant row followed by a visible user row) and
+of the live tail (`running` and an empty live preview), and the 5-minute time
+divider baseline is the previous *visible* entry, which depends on the UI-only
+`reasoningVisible` state. Those decisions stay in the shell display builder so
+Core never stores a prefolding that would go stale when reasoning visibility
+changes.
+
 ## Typed classifications
 
 A shell never reconstructs a business classification from a string. The

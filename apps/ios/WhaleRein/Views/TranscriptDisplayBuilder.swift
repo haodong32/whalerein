@@ -426,7 +426,9 @@ struct TranscriptDisplayBuilder {
     /// Folds consecutive work-only items into display entries (Codex style):
     /// while a turn is actively running at the tail, every work-only step stays
     /// its own live row; once a final assistant reply arrives or the turn
-    /// completes, the run collapses into one disclosure on a single row.
+    /// completes, the run collapses into one disclosure on a single row. The
+    /// work-only classification itself is projected by Core as
+    /// `TimelineItem.isWorkOnly`; this builder owns only the display fold.
     private static func displayEntries(
         timeline: [TimelineItem],
         isRunning: Bool,
@@ -436,9 +438,9 @@ struct TranscriptDisplayBuilder {
         entries.reserveCapacity(timeline.count)
         var idx = 0
         while idx < timeline.count {
-            if isWorkOnly(timeline[idx]) {
+            if timeline[idx].isWorkOnly {
                 var end = idx
-                while end < timeline.count && isWorkOnly(timeline[end]) {
+                while end < timeline.count && timeline[end].isWorkOnly {
                     end += 1
                 }
                 if end == timeline.count && isRunning {
@@ -495,17 +497,7 @@ struct TranscriptDisplayBuilder {
         }
         if hasVisibleWork { return true }
         // Non-work rows still own their content blocks and turn footer.
-        return !isWorkOnly(entry.item)
-    }
-
-    /// A work-only item carries nothing renderable on its own: a tool message,
-    /// or an assistant message whose blocks are all reasoning/tool steps.
-    private static func isWorkOnly(_ item: TimelineItem) -> Bool {
-        // A tool item with no blocks is still a work item, not a visible
-        // message row; `shouldDisplay` drops it because it has no visible work.
-        if item.role == .tool { return true }
-        guard item.role == .assistant, !item.blocks.isEmpty else { return false }
-        return item.blocks.allSatisfy(isWorkBlock)
+        return !entry.item.isWorkOnly
     }
 
     /// The reasoning/tool blocks a folded run contributes to its disclosure.
