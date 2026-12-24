@@ -515,22 +515,24 @@ def test_snapshot_gallery_orders_and_labels_variant_bands(tmp_path, monkeypatch)
     assert len(alpha_cards) == 2
 
 
-def test_snapshot_gallery_lightbox_uses_floating_viewer_chrome(gallery):
+def test_snapshot_gallery_lightbox_uses_split_canvas_and_inspector(gallery):
     root, artifacts = gallery
     snapshot_html.render(root)
     page = (artifacts / "index.html").read_text()
     lightbox = page.split('id="lightbox"', 1)[1]
 
     assert 'class="lb-shell"' in lightbox
+    assert 'class="lb-main"' in lightbox
+    assert 'class="lb-inspector"' in lightbox
+    assert 'class="lb-stage-bar"' in lightbox
     assert 'class="lb-bar"' in lightbox
     assert 'class="lb-foot"' in lightbox
     assert 'id="lb-copy-id"' in lightbox
     assert 'id="lb-copy-reproduce"' in lightbox
     assert 'id="lb-zoom"' in lightbox
     assert 'id="lb-prev"' in lightbox and 'id="lb-next"' in lightbox
-    assert "rgba(12,12,14,.94)" in page
-    assert "max-width:min(92vw,1280px)" in page
     assert "actual size" in page.lower()
+    assert "window.location.pathname + window.location.search" in page
     assert "new URLSearchParams(window.location.search).get('theme')" in page
 
 
