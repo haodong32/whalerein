@@ -124,7 +124,7 @@ reloading it.
 | `ConversationStore` | History + live merge, optimistic sends, queue, approvals, questions, the instance-level running-delivery preference | `generation` for the open lifecycle, `TimelineItem[]`, `LivePreview`, composer/delivery (including the effective running/idle modes), `QueueView`, `ApprovalItem[]`, `QuestionsView` |
 | `SessionManagementStore` | Active catalog/model, session-keyed inspection (details/model), Agents, create/fork/select, retained mutation outcome | `ModelCatalogView`, `ModelPickerView`, `EffectiveModelView`, `inspection` details/model projection, session detail/Agents, mutation states, `retained_mutation` |
 | `AttachmentStore` | Verified downloads, export outcome and described metadata | `AttachmentTransfer[]` with progress and verified result, attachment descriptors |
-| `DiagnosticsStore` | Redacted capture and export | exact document text/bytes, Host report, capture id, sizes, export path |
+| `DiagnosticsStore` | Redacted capture and export | exact document text/bytes, the structured summary projected from the same captured facts, Host report, capture id, sizes, export path |
 
 `SessionManagementStore` recomputes the model picker from the catalog and the
 passive session model, so the "default effort is really `high`" class of bug is
