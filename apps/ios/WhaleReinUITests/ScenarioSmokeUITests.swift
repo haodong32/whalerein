@@ -55,4 +55,24 @@ final class ScenarioSmokeUITests: XCTestCase {
             "Expected conversation composer to appear for management.model-picker"
         )
     }
+
+    func testComposerEdgeTapsFocusInput() {
+        launchScenario("conversation.idle-ready")
+        let input = element("composer.input")
+        XCTAssertTrue(
+            input.waitForExistence(timeout: 15),
+            "Expected conversation composer input to appear"
+        )
+
+        // Tap inside the leading inset edge (x ≈ 4pt, vertically centered) and
+        // confirm the text view becomes first responder and accepts typed text.
+        let leadingEdge = input.coordinate(withNormalizedOffset: CGVector(dx: 0.02, dy: 0.5))
+        leadingEdge.tap()
+        input.typeText("edge")
+        let value = input.value as? String ?? ""
+        XCTAssertTrue(
+            value.contains("edge"),
+            "Expected tapping the leading edge of composer.input to focus and accept input, got '\(value)'"
+        )
+    }
 }

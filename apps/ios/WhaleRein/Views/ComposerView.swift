@@ -9,7 +9,7 @@ struct ComposerView: View {
     let sessionId: String
     var isCached: Bool = false
     let defaultRunningDelivery: AppDeliveryChoice
-    @FocusState.Binding var focused: Bool
+    @Binding var focused: Bool
 
     @State private var showsOptions = false
     @State private var queueExpanded = false
@@ -173,10 +173,7 @@ struct ComposerView: View {
 
     private var inputRow: some View {
         HStack(alignment: .bottom, spacing: 8) {
-            TextField(
-                showsOfflinePlaceholder
-                    ? L10n.conversationOfflinePlaceholder.string
-                    : L10n.conversationDraftPlaceholder.string,
+            ComposerTextView(
                 text: Binding(
                     get: { bridge.draftText },
                     set: {
@@ -187,20 +184,29 @@ struct ComposerView: View {
                         bridge.saveDraftDebounced()
                     }
                 ),
-                axis: .vertical
+                placeholder: showsOfflinePlaceholder
+                    ? L10n.conversationOfflinePlaceholder.string
+                    : L10n.conversationDraftPlaceholder.string,
+                isFocused: $focused,
+                accessibilityIdentifier: "composer.input"
             )
-            .lineLimit(1...6)
-            .focused($focused)
-            .textFieldStyle(.plain)
-            .padding(.leading, 14)
-            .padding(.vertical, 9)
-            .accessibilityIdentifier("composer.input")
 
             actionButton
                 .padding(.trailing, 5)
                 .padding(.bottom, 5)
         }
         .frame(minHeight: 44)
+        .background {
+            // Covers the remaining non-text area inside the pill (spacing before
+            // the action button, empty vertical space above the button on
+            // multiline drafts, and outer button margins) without competing with
+            // `ComposerTextView` or enabled action button gestures.
+            Color.clear
+                .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .onTapGesture {
+                    if !focused { focused = true }
+                }
+        }
         .liquidGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous))
     }
 
