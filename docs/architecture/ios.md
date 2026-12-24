@@ -54,6 +54,17 @@ Cross-platform business state lives in `crates/core/src/app_state`.
 `@Observable` properties, and SwiftUI views render those projections without a
 parallel Swift state machine.
 
+The shell is a pure consumer of that push. An action helper forwards the intent
+and returns; it never re-reads a store to see the result, and no consumer polls
+the projection. The snapshot Core publishes during a dispatch is applied before
+that dispatch resumes, so a helper that returns a post-dispatch value reads the
+snapshot directly. A caller that must wait for a projection published later
+waits for that push through a one-shot continuation
+(`waitForPushedProjection`) instead of spinning on
+`Task.yield()`/`Task.sleep`. The only retained synchronous read is the
+open-conversation generation a scoped action captures *before* it dispatches,
+where no push is guaranteed to have landed yet.
+
 Each page snapshot is self-sufficient: a view reads one store snapshot and never
 joins another store for display data. `SessionListSnapshot` carries the pinned
 row flag, the Multi-Agent chips, the project sections, the recent create-sheet

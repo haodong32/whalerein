@@ -45,6 +45,38 @@ enum DefaultHostSelectionResult {
     case superseded
 }
 
+/// One-shot waiter for a pushed projection.
+///
+/// The push that satisfies `predicate` resumes it; so do cancellation and the
+/// bounded timeout, so a caller can never spin and a replaced bridge can never
+/// strand it. Only touched from the main actor.
+@MainActor
+private final class ProjectionWaiter {
+    let predicate: @MainActor () -> Bool
+    private var continuation: CheckedContinuation<Bool, Never>?
+    private(set) var isResumed = false
+    var timeoutTask: Task<Void, Never>?
+
+    init(predicate: @escaping @MainActor () -> Bool) {
+        self.predicate = predicate
+    }
+
+    func install(_ continuation: CheckedContinuation<Bool, Never>) {
+        self.continuation = continuation
+    }
+
+    @discardableResult
+    func resume(_ satisfied: Bool) -> Bool {
+        guard !isResumed, let continuation else { return false }
+        isResumed = true
+        self.continuation = nil
+        timeoutTask?.cancel()
+        timeoutTask = nil
+        continuation.resume(returning: satisfied)
+        return true
+    }
+}
+
 @MainActor
 @Observable
 final class AppStateBridge {
@@ -79,6 +111,10 @@ final class AppStateBridge {
     /// reconcile the root and the Cloud projection with Core's pushed state
     /// instead of polling or re-issuing a read.
     @ObservationIgnored var onProjectionChanged: (() -> Void)?
+    /// One-shot waits resumed by the next pushed projection that satisfies their
+    /// predicate. This is the shell's only post-dispatch synchronization.
+    @ObservationIgnored private var projectionWaiters: [UInt64: ProjectionWaiter] = [:]
+    @ObservationIgnored private var nextProjectionWaiterId: UInt64 = 0
 
     /// Shell-owned per-instance directory (`AppInstance.shellDirectory`) for
     /// staged attachment downloads. It is deliberately outside Core's exclusive
@@ -402,10 +438,14 @@ final class AppStateBridge {
         }
     }
 
-    func refreshAll() {
-        apply(controller.snapshot(scope: .all))
-    }
-
+    /// Synchronous re-read of one Core store.
+    ///
+    /// The shell no longer re-reads after a dispatch: every pushed snapshot is
+    /// applied before the dispatch returns, and callers render the next push.
+    /// This remains only for the open-generation capture a scoped action must
+    /// make before it dispatches, and for the attachment view that still
+    /// re-projects its transfer list (owned by the transcript/attachment
+    /// refactor).
     func refresh(_ scope: StoreScope) {
         apply(controller.snapshot(scope: scope))
     }
@@ -433,9 +473,7 @@ final class AppStateBridge {
 
     /// True when both stores have published a projection newer than the given
     /// revisions and neither is loading a cached placeholder. Used only where
-    /// the shell may block on the deterministic bootstrap branches (fixtures
-    /// and a launch with no local projection at all); the cache-first live path
-    /// never awaits it.
+    /// the shell may block on the deterministic bootstrap branches (fixtures).
     func projectionIsSettled(shellRevision: UInt64, sessionRevision: UInt64) -> Bool {
         guard let shell,
               shell.revision > shellRevision,
@@ -448,22 +486,72 @@ final class AppStateBridge {
         return true
     }
 
-    /// Bounded wait for the bootstrap branches to settle. Polls only on the
-    /// paths that are allowed to block; the live cache-first path returns before
-    /// this is ever called.
-    func awaitProjectionSettlement(
+    /// One-shot wait for a published projection that satisfies `predicate`.
+    ///
+    /// This is the push-driven replacement for re-reading a store: the waiter
+    /// is resumed by the projection push itself, never by a poll. Cancellation
+    /// and `timeout` resolve it with `false`, so a caller whose activation or
+    /// runtime was replaced cannot spin or hang when its bridge stops
+    /// publishing.
+    func waitForPushedProjection(
+        timeout: Duration = .seconds(3),
+        _ predicate: @escaping @MainActor () -> Bool
+    ) async -> Bool {
+        if predicate() { return true }
+        let waiter = ProjectionWaiter(predicate: predicate)
+        let waiterId = nextProjectionWaiterId
+        nextProjectionWaiterId &+= 1
+        projectionWaiters[waiterId] = waiter
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled {
+                    projectionWaiters[waiterId] = nil
+                    continuation.resume(returning: false)
+                    return
+                }
+                waiter.install(continuation)
+                // The timeout owns the waiter strongly: a replaced runtime can
+                // drop the last bridge reference while a caller still waits, so
+                // the wait must settle without the bridge too.
+                waiter.timeoutTask = Task { @MainActor [weak self, waiter] in
+                    try? await Task.sleep(for: timeout)
+                    guard !Task.isCancelled else { return }
+                    self?.projectionWaiters[waiterId] = nil
+                    waiter.resume(false)
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self, waiter] in
+                self?.projectionWaiters[waiterId] = nil
+                waiter.resume(false)
+            }
+        }
+    }
+
+    /// Wait for the bootstrap branches to settle on a pushed projection.
+    func waitForProjectionSettlement(
         shellRevision: UInt64,
         sessionRevision: UInt64,
         timeout: Duration = .seconds(3)
     ) async -> Bool {
-        let deadline = ContinuousClock.now + timeout
-        while ContinuousClock.now < deadline {
-            if projectionIsSettled(shellRevision: shellRevision, sessionRevision: sessionRevision) {
-                return true
-            }
-            try? await Task.sleep(for: .milliseconds(5))
+        await waitForPushedProjection(timeout: timeout) { [weak self] in
+            self?.projectionIsSettled(
+                shellRevision: shellRevision,
+                sessionRevision: sessionRevision
+            ) ?? false
         }
-        return projectionIsSettled(shellRevision: shellRevision, sessionRevision: sessionRevision)
+    }
+
+    /// Resume every waiter whose predicate the newly applied projection
+    /// satisfies. Called after a snapshot is applied, never from a timer.
+    private func resolveProjectionWaiters() {
+        guard !projectionWaiters.isEmpty else { return }
+        let satisfied = projectionWaiters.compactMap { id, waiter in
+            waiter.predicate() ? id : nil
+        }
+        for id in satisfied {
+            projectionWaiters.removeValue(forKey: id)?.resume(true)
+        }
     }
 
     func readDraft(hostId: String, sessionId: String) throws -> String? {
@@ -603,6 +691,7 @@ final class AppStateBridge {
             if value.diagnostics.revision >= (diagnostics?.revision ?? 0) { diagnostics = value.diagnostics }
         }
         onProjectionChanged?()
+        resolveProjectionWaiters()
     }
 
     private func publishAccessIfChanged(_ access: AccessState) {

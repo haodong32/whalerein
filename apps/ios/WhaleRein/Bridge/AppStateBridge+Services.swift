@@ -71,8 +71,6 @@ extension AppStateBridge: CloudAccountService, InstanceStatusService {
 
     func instanceStatus() async throws -> InstanceStatus {
         try await dispatchMapped(.refreshShell)
-        await Task.yield()
-        refreshAll()
         return InstanceStatus(
             service: Self.map(service: shell?.serviceKind ?? .unknown),
             testingEnvironment: shell?.testingEnvironment,
@@ -88,16 +86,13 @@ extension AppStateBridge: CloudAccountService, InstanceStatusService {
 
     func defaultHost() async throws -> String? {
         try await dispatchMapped(.refreshShell)
-        await Task.yield()
-        refreshAll()
         return shell?.defaultHost
     }
 
     func selectDefaultHost(hostId: String) async throws {
         switch await selectDefaultHostCoalesced(hostId) {
         case .success:
-            await Task.yield()
-            refreshAll()
+            break
         case .superseded:
             return
         case .failure(let code):

@@ -96,7 +96,7 @@ extension AppRuntime {
         // projection is already published when `Bootstrap` returns, and the
         // background branches reconcile through the pushed snapshots.
         if environment.usesFixtures {
-            _ = await bridge.awaitProjectionSettlement(
+            _ = await bridge.waitForProjectionSettlement(
                 shellRevision: shellRevision,
                 sessionRevision: sessionRevision
             )

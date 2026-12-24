@@ -59,6 +59,14 @@ itself.
 receiver expose the same stream to platforms and to Rust consumers such as the
 CLI.
 
+Platform shells are pure consumers of that channel: after a dispatch they do
+not re-read a store to observe the result, and they never poll the projection.
+The snapshot Core publishes during a dispatch is applied before that dispatch
+resumes, so a shell decision made right after it already sees the new state. A
+shell that must wait for a projection published later, such as a fenced
+background branch, waits for that push through a one-shot continuation instead
+of spinning.
+
 ## Cold start and lifecycle
 
 Three actions cover client startup, foreground re-entry and connectivity

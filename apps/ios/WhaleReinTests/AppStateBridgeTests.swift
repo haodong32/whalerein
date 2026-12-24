@@ -590,4 +590,44 @@ final class AppStateBridgeTests: XCTestCase {
             "draft behind a lifecycle action"
         )
     }
+
+    func testProjectionWaitResolvesOnThePushedSnapshot() async throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        var shell = try XCTUnwrap(bridge.shell)
+        let baseline = shell.revision
+        let waiter = Task { @MainActor in
+            await bridge.waitForPushedProjection(timeout: .seconds(2)) {
+                (bridge.shell?.revision ?? 0) > baseline
+            }
+        }
+        await Task.yield()
+
+        shell.revision = baseline + 1
+        bridge.apply(.shell(shell))
+
+        let satisfied = await waiter.value
+        XCTAssertTrue(satisfied, "the push itself must resume the one-shot waiter")
+    }
+
+    func testProjectionWaitTimesOutWithoutAPush() async throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        let settled = await bridge.waitForPushedProjection(timeout: .milliseconds(50)) {
+            false
+        }
+        XCTAssertFalse(
+            settled,
+            "a wait that never sees a satisfying push must settle on its bounded timeout"
+        )
+    }
+
+    func testProjectionWaitSettlesWhenCancelled() async throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        let waiter = Task { @MainActor in
+            await bridge.waitForPushedProjection(timeout: .seconds(10)) { false }
+        }
+        await Task.yield()
+        waiter.cancel()
+        let settled = await waiter.value
+        XCTAssertFalse(settled, "cancellation must release the waiter instead of stranding it")
+    }
 }
