@@ -173,7 +173,7 @@ struct RootView: View {
                     systemImage: app.activeInstance?.service == .cloud ? "icloud.slash" : "exclamationmark.triangle"
                 )
             } description: {
-                Text(L10nKey.errorKey(for: code).key)
+                Text(code.errorKey.key)
             } actions: {
                 Button(L10n.commonRetry.key) {
                     Task { _ = await app.retryConfiguration() }

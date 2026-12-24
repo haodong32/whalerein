@@ -58,7 +58,7 @@ extension SessionCreateView {
         guard let sessionId = await performCreate(hostId: hostId, request: request) else {
             guard completionIsCurrent(startedLifecycle), !token.isCancelled else { return }
             errorKey = bridge.lastErrorCode
-                .map { L10nKey.errorKey(for: AppStateBridge.appErrorCode($0)) } ?? .errorInternal
+                .map { L10nKey.errorKey(for: $0) } ?? .errorInternal
             return
         }
         // A confirmation that arrives after the runtime replacement or identity

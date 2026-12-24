@@ -17,8 +17,8 @@ enum RootState: Equatable, Sendable {
     case restoring
     case ready
     case empty(RootEmptyReason)
-    case failed(AppErrorCode)
-    case upgradeRequired(AppErrorCode)
+    case failed(ErrorCode)
+    case upgradeRequired(ErrorCode)
     case revoked
 }
 
@@ -31,7 +31,7 @@ enum RootContent: Equatable, Sendable {
     case paired
     case cloudSignIn
     case keychainLocked
-    case unavailable(AppErrorCode)
+    case unavailable(BootstrapError)
     /// The unpaired Standalone root: the scan-first pairing container itself.
     case standalonePairing
 }
@@ -102,11 +102,11 @@ final class AppRuntime {
     /// Surfaced when the root pairing container cannot open (for example a
     /// materialize or bridge failure), so the root never shows an endless
     /// spinner. Retrying the root entry clears it.
-    var standalonePairingRootError: AppErrorCode?
+    var standalonePairingRootError: BootstrapError?
     /// Surfaced when the activation switch after a completed pairing fails. The
     /// flow has already been dismissed at that point, so the root shows the one
     /// failure alert.
-    var standaloneSwitchError: AppErrorCode?
+    var standaloneSwitchError: BootstrapError?
     var conversation: ActiveConversation?
     /// Shell-owned: a conversation whose watch a runtime replacement deferred
     /// while the scene was suspended. The fresh Core has no paused conversation,
@@ -180,7 +180,7 @@ final class AppRuntime {
     var isAccessBlocked: Bool {
         isRevoked || isUpgradeRequired
     }
-    var revocationForgetError: AppErrorCode?
+    var revocationForgetError: ErrorCode?
     /// A result the user still needs to see after the originating surface left.
     var notice: AppNotice?
     var isOfflineCached: Bool = false
@@ -191,7 +191,7 @@ final class AppRuntime {
     var activationGeneration: UInt64 = 0
     var scene = AppSceneLifecycle()
     @ObservationIgnored var sceneTransitionTask: Task<Void, Never>?
-    var bootstrapError: AppErrorCode?
+    var bootstrapError: BootstrapError?
     var isSwitchingInstance = false
     var launchInterval: OSSignpostIntervalState?
     let fileManager: FileManager
@@ -302,7 +302,7 @@ final class AppRuntime {
         environment: AppEnvironment,
         options: LaunchOptions = LaunchOptions(),
         bridge: AppStateBridge?,
-        bootstrapError: AppErrorCode? = nil,
+        bootstrapError: BootstrapError? = nil,
         router: AppRouter? = nil,
         appLog: AppLog = AppLog.shared,
         fileManager: FileManager = .default
@@ -380,10 +380,10 @@ final class AppRuntime {
         }
         standaloneHosts.configure(
             importCA: { [weak self] pem in
-                await self?.applySettingsCredentialChange(pem: pem) ?? .unavailable
+                await self?.applySettingsCredentialChange(pem: pem) ?? .bridgeUnavailable(.unavailable)
             },
             removeCA: { [weak self] in
-                await self?.applySettingsCredentialChange(pem: nil) ?? .unavailable
+                await self?.applySettingsCredentialChange(pem: nil) ?? .bridgeUnavailable(.unavailable)
             }
         )
     }
@@ -391,7 +391,7 @@ final class AppRuntime {
     /// Settings CA management for the active Standalone instance. Core reads the
     /// trust root when the controller opens, so the activation is rebuilt after
     /// the instance config changes.
-    private func applySettingsCredentialChange(pem: String?) async -> AppErrorCode? {
+    private func applySettingsCredentialChange(pem: String?) async -> BootstrapError? {
         guard let config = environment.configuration,
               let instance = activeInstance,
               instance.isStandalone else { return .configuration }
@@ -401,8 +401,10 @@ final class AppRuntime {
             } else {
                 _ = try config.removeCA(instanceID: instance.id)
             }
+        } catch let error as BootstrapError {
+            return error
         } catch {
-            return error.appErrorCode
+            return .configuration
         }
         return await switchInstance(id: instance.id)
     }
@@ -446,7 +448,7 @@ final class AppRuntime {
                 usesFixtures: true,
                 bridgeFactory: { _ in
                     guard let b = AppComposition.makeScenarioBridge(for: scenario) else {
-                        throw SessionServiceError(.unavailable)
+                        throw BootstrapError.bridgeUnavailable(.unavailable)
                     }
                     return b
                 }
@@ -485,16 +487,17 @@ final class AppRuntime {
         #endif
 
         let config: AppConfigurationStore?
-        var bootstrapError: AppErrorCode?
+        var bootstrapError: BootstrapError?
         do {
             config = try AppComposition.makeConfigurationStore(dataDirectory: rootDir)
         } catch {
-            bootstrapError = error.appErrorCode
+            let failure = (error as? BootstrapError) ?? .configuration
+            bootstrapError = failure
             log.log(
                 .error,
                 .runtime,
                 "app.configuration.failed",
-                fields: ["stage": "bootstrap", "code": error.appErrorCode.rawValue]
+                fields: ["stage": "bootstrap", "code": failure.logToken]
             )
             config = nil
         }
@@ -509,12 +512,13 @@ final class AppRuntime {
                     diagnosticSink: diagnosticSink
                 )
             } catch {
-                bootstrapError = error.appErrorCode
+                let failure = (error as? BootstrapError) ?? .bridgeUnavailable(.internal)
+                bootstrapError = failure
                 log.log(
                     .error,
                     .runtime,
                     "app.bridge.failed",
-                    fields: ["stage": "bootstrap", "code": error.appErrorCode.rawValue]
+                    fields: ["stage": "bootstrap", "code": failure.logToken]
                 )
             }
         }
@@ -553,7 +557,7 @@ final class AppRuntime {
             activeInstance: activeInstance,
             actions: ServiceSelectionActions(
                 switchToService: { [weak self] option in
-                    await self?.switchToService(option) ?? .unavailable
+                    await self?.switchToService(option) ?? .bridgeUnavailable(.unavailable)
                 },
                 enableLocal: { [weak self] pem in
                     await self?.enableLocal(pem: pem)
@@ -591,9 +595,7 @@ extension AppRuntime {
             isUpgradeRequired: isUpgradeRequired,
             bootstrapError: bootstrapError,
             hasBridge: bridge != nil,
-            keychainUnavailable: bridge == nil
-                && (bootstrapError == .keychainUnavailable
-                    || rootState == .failed(.keychainUnavailable)),
+            keychainUnavailable: bridge == nil && bootstrapError == .keychainUnavailable,
             didFinishLaunchRestore: didFinishLaunchRestore,
             isPaired: isPaired,
             hasCloudSignIn: cloudSignIn != nil,
@@ -606,7 +608,7 @@ extension AppRuntime {
         landing: ShellLandingState?,
         isRevoked: Bool,
         isUpgradeRequired: Bool,
-        bootstrapError: AppErrorCode?,
+        bootstrapError: BootstrapError?,
         hasBridge: Bool,
         keychainUnavailable: Bool,
         didFinishLaunchRestore: Bool,

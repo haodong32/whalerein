@@ -3,6 +3,7 @@
 
 import Foundation
 import Observation
+import WhaleReinMobile
 
 // Settings is platform UI state: version facts, one destructive-action phase and
 // an on-demand log export. The transitions live with the model; no cross-platform
@@ -54,7 +55,7 @@ struct SettingsState: Equatable, Sendable {
     var phase: SettingsPhase = .idle
     /// Localized status line after a successful action.
     var statusKey: L10nKey?
-    var errorCode: AppErrorCode?
+    var errorCode: ErrorCode?
     var logExport: LogExportPhase = .idle
 
     var isBusy: Bool {
@@ -69,7 +70,7 @@ struct SettingsState: Equatable, Sendable {
     }
 
     var errorKey: L10nKey? {
-        errorCode.map { L10nKey.errorKey(for: $0) }
+        errorCode.map { $0.errorKey }
     }
 }
 
@@ -256,7 +257,7 @@ final class SettingsModel {
         state.statusKey = nil
         state.errorCode = nil
         do {
-            guard let bridge else { throw SessionServiceError(.integrationUnavailable) }
+            guard let bridge else { throw ShellError(.unavailable) }
             switch action {
             case .forgetDevice:
                 try await bridge.forgetLocalDevice()
@@ -267,7 +268,7 @@ final class SettingsModel {
             state.statusKey = action == .forgetDevice ? .settingsForgotten : .settingsRevoked
             onDeviceReset()
         } catch {
-            let code = (error as? SessionServiceError)?.code ?? .internalError
+            let code = error.coreErrorCode
             state.phase = .idle
             state.errorCode = code
         }

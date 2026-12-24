@@ -127,7 +127,7 @@ struct RootPresentationTests {
         landing: ShellLandingState?,
         isRevoked: Bool = false,
         isUpgradeRequired: Bool = false,
-        bootstrapError: AppErrorCode? = nil,
+        bootstrapError: BootstrapError? = nil,
         hasBridge: Bool = true,
         keychainUnavailable: Bool = false,
         didFinishLaunchRestore: Bool = true,
@@ -273,7 +273,7 @@ struct RootPresentationTests {
         // Mid-session incompatibility: bootstrap already finished and a
         // conversation may be open, so the plain `bootstrapConversation` gate
         // would make the placeholder's only action a no-op.
-        runtime.rootState = .upgradeRequired(.protocolVersionIncompatible)
+        runtime.rootState = .upgradeRequired(.protocolIncompatible)
         runtime.didBootstrap = true
         var loads: [String] = []
         runtime.sessionLoadProbe = { hostId in loads.append(hostId) }
@@ -288,7 +288,7 @@ struct RootPresentationTests {
             "the upgrade retry must re-attempt exactly the selected Host's session load"
         )
         #expect(
-            runtime.rootState != .upgradeRequired(.protocolVersionIncompatible),
+            runtime.rootState != .upgradeRequired(.protocolIncompatible),
             "a successful retry must leave the stuck upgrade root"
         )
         #expect(runtime.didBootstrap)
@@ -397,11 +397,11 @@ struct RootPresentationTests {
         )
         #expect(
             AppRuntime.rootStateAfterHostSwitch(
-                current: .upgradeRequired(.protocolVersionIncompatible),
+                current: .upgradeRequired(.protocolIncompatible),
                 conversationOpen: false,
                 hostsEmpty: false,
                 hostHasSessions: true
-            ) == .upgradeRequired(.protocolVersionIncompatible)
+            ) == .upgradeRequired(.protocolIncompatible)
         )
         #expect(
             AppRuntime.rootStateAfterHostSwitch(

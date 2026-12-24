@@ -128,7 +128,7 @@ struct ConversationView: View {
             guard let error = conversation.error else {
                 return L10nKey.conversationConnectionTerminal.string
             }
-            return L10nKey.errorKey(for: AppStateBridge.appErrorCode(error.code)).string
+            return error.code.errorKey.string
         }
     }
 
@@ -201,7 +201,7 @@ struct ConversationView: View {
     }
 
     private var unavailable: some View {
-        let code = conversation?.error.map { AppStateBridge.appErrorCode($0.code) } ?? .internalError
+        let code = conversation?.error.map { $0.code } ?? .internal
         return ContentUnavailableView {
             Label(L10n.commonError.key, systemImage: "wifi.slash")
         } description: {

@@ -160,7 +160,7 @@ struct ComposerView: View {
             guard let error = conversation.error else {
                 return L10nKey.conversationConnectionTerminal.string
             }
-            return L10nKey.errorKey(for: AppStateBridge.appErrorCode(error.code)).string
+            return error.code.errorKey.string
         default:
             return L10nKey.conversationConnectionOffline.string
         }

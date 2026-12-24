@@ -195,7 +195,7 @@ struct ComposerOptionsView: View {
                 // only the non-stale selection error is surfaced.
                 if picker?.stale != true, let error = selection.error {
                     Section {
-                        Text(L10nKey.errorKey(for: AppStateBridge.appErrorCode(error.code)).key)
+                        Text(error.code.errorKey.key)
                             .foregroundStyle(.red)
                     }
                 }

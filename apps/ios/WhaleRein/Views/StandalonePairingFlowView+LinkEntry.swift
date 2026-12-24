@@ -2,6 +2,7 @@
 // `StandalonePairingFlowView`, split out to stay within the view line budget.
 
 import SwiftUI
+import WhaleReinMobile
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -134,7 +135,7 @@ extension StandalonePairingFlowView {
                     identifier: "standalone.localNetwork"
                 )
             } else {
-                genericFailureCard(failure)
+                genericFailureCard(model.errorKey ?? failure.errorKey)
             }
         } else if let origin = model.serverMismatchOrigin {
             mismatchCard(origin)
@@ -161,10 +162,10 @@ extension StandalonePairingFlowView {
         }
     }
 
-    private func genericFailureCard(_ failure: AppErrorCode) -> some View {
+    private func genericFailureCard(_ key: L10nKey) -> some View {
         HStack(spacing: 8) {
             Label {
-                Text(L10nKey.errorKey(for: failure).key)
+                Text(key.key)
             } icon: {
                 Image(systemName: "exclamationmark.triangle.fill")
             }

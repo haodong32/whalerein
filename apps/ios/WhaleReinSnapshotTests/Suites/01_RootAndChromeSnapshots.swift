@@ -79,7 +79,7 @@ final class RootBlockingScreenSnapshots: XCTestCase {
     /// `.upgradeRequired`: RootView routes this to `ConversationRootPlaceholderView`.
     func test_rootUpgradeRequired() {
         let runtime = RootBucketFixtures.state(
-            .upgradeRequired(.protocolVersionIncompatible)
+            .upgradeRequired(.protocolIncompatible)
         )
         assertSnapshotView(
             foregroundRoot(runtime),

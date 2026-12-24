@@ -6,6 +6,7 @@
 // the root shows a retryable failure instead of an endless spinner.
 
 import SwiftUI
+import WhaleReinMobile
 
 struct StandalonePairingRootView: View {
     let runtime: AppRuntime
@@ -32,14 +33,14 @@ struct StandalonePairingRootView: View {
         }
     }
 
-    private func failure(_ error: AppErrorCode) -> some View {
+    private func failure(_ error: BootstrapError) -> some View {
         ContentUnavailableView {
             Label(
                 L10n.standalonePairingTitle.key,
                 systemImage: "exclamationmark.triangle"
             )
         } description: {
-            Text(L10nKey.errorKey(for: error).key)
+            Text(error.errorKey.key)
         } actions: {
             Button(L10n.commonRetry.key) {
                 Task { await runtime.openStandalonePairingRoot() }

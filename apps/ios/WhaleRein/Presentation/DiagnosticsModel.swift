@@ -119,7 +119,7 @@ final class DiagnosticsModel {
         capture = nil
         localHosts = [:]
         do {
-            guard let bridge else { throw SessionServiceError(.integrationUnavailable) }
+            guard let bridge else { throw ShellError(.unavailable) }
             let fresh = try await bridge.diagnosticsCapture(refresh: refresh, appVersion: appVersion)
             guard generation == state.captureGeneration else { return }
             capture = fresh
@@ -134,7 +134,7 @@ final class DiagnosticsModel {
             localHosts = decoration
         } catch {
             guard generation == state.captureGeneration else { return }
-            let code = (error as? SessionServiceError)?.code ?? .internalError
+            let code = error.coreErrorCode
             capture = nil
             localHosts = [:]
             state = DiagnosticsReduce.reduce(state, .loadFailed(code))
@@ -181,7 +181,7 @@ final class DiagnosticsModel {
             let url = try stage(bytes: capture.bytes)
             state = DiagnosticsReduce.reduce(state, .shareStaged(url))
         } catch {
-            state = DiagnosticsReduce.reduce(state, .shareFailed(.internalError))
+            state = DiagnosticsReduce.reduce(state, .shareFailed(.internal))
         }
     }
 
@@ -280,12 +280,12 @@ struct DiagnosticsState: Equatable, Sendable {
         return false
     }
 
-    var loadError: AppErrorCode? {
+    var loadError: ErrorCode? {
         if case .failed(let code) = load { return code }
         return nil
     }
 
-    var shareError: AppErrorCode? {
+    var shareError: ErrorCode? {
         if case .failed(let code) = share { return code }
         return nil
     }
@@ -295,7 +295,7 @@ enum DiagnosticsLoad: Equatable, Sendable {
     case idle
     case loading
     case loaded
-    case failed(AppErrorCode)
+    case failed(ErrorCode)
 }
 
 enum DiagnosticsShare: Equatable, Sendable {
@@ -306,7 +306,7 @@ enum DiagnosticsShare: Equatable, Sendable {
     case presented(URL)
     /// The sheet ended; `completed` distinguishes a destination from a cancel.
     case finished(completed: Bool)
-    case failed(AppErrorCode)
+    case failed(ErrorCode)
 
     var fileURL: URL? {
         if case .presented(let url) = self { return url }
@@ -330,10 +330,10 @@ enum DiagnosticsShare: Equatable, Sendable {
 enum DiagnosticsEvent: Equatable, Sendable {
     case loadStarted
     case loadSucceeded
-    case loadFailed(AppErrorCode)
+    case loadFailed(ErrorCode)
     case shareStarted
     case shareStaged(URL)
-    case shareFailed(AppErrorCode)
+    case shareFailed(ErrorCode)
     case shareFinished(completed: Bool)
     case shareDismissed
 }

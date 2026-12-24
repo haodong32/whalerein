@@ -72,16 +72,18 @@ enum AppComposition {
                 }
                 let keychain = KeychainSecretStore(service: keychainNamespace)
                 guard keychain.availability() == .available else {
-                    throw SessionServiceError(.keychainUnavailable)
+                    throw BootstrapError.keychainUnavailable
                 }
                 return keychain
             }
             bridge.shellInstanceDirectory = instance.shellDirectory
             return bridge
-        } catch let error as SessionServiceError {
+        } catch let error as BootstrapError {
             throw error
+        } catch let error as ShellError {
+            throw BootstrapError.bridgeUnavailable(error.code)
         } catch {
-            throw SessionServiceError(.internalError)
+            throw BootstrapError.bridgeUnavailable(.internal)
         }
     }
 

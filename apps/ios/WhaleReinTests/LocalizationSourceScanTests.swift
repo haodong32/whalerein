@@ -126,7 +126,7 @@ struct LocalizationSourceScanTests {
         )
         // Option labels and error text resolve through the key space, not literals.
         #expect(service.contains("option.titleKey.key"), "Service-mode rows must localize option titles")
-        #expect(service.contains("L10nKey.errorKey(for:"), "Switch errors must map through L10nKey")
+        #expect(service.contains("code.errorKey"), "Switch errors must map through the generated ErrorCode helper")
         for raw in ["\"Production\"", "\"Staging\"", "\"Local\"", "\"Cloud production\""] {
             #expect(
                 !service.contains(raw),

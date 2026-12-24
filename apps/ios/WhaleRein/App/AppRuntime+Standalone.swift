@@ -82,8 +82,8 @@ extension AppRuntime {
     func beginStandalonePairingFlow(
         initialURL: URL? = nil,
         presentation mode: StandalonePairingPresentation = .sheet
-    ) async -> AppErrorCode? {
-        guard !isRevoked, !isSwitchingInstance else { return .unavailable }
+    ) async -> BootstrapError? {
+        guard !isRevoked, !isSwitchingInstance else { return .bridgeUnavailable(.unavailable) }
         if let existing = standaloneFlowSession {
             existing.mode = mode
             presentation.showsStandalonePairing = true
@@ -115,11 +115,11 @@ extension AppRuntime {
                 hasCA = prepared.hasStandaloneCA
                 bridge = try await environment.makeBridge(for: prepared)
             } catch {
-                return error.appErrorCode
+                return (error as? BootstrapError) ?? .bridgeUnavailable(.internal)
             }
             guard !isRevoked, lifecycleEpoch == startEpoch, standaloneFlowSession == nil else {
                 bridge.stopHostMonitor()
-                return .cancelled
+                return .bridgeUnavailable(.cancelled)
             }
         }
 
@@ -162,7 +162,7 @@ extension AppRuntime {
                 .error,
                 .pairing,
                 "standalone.pairing.rootOpenFailed",
-                fields: ["code": code.rawValue]
+                fields: ["code": code.logToken]
             )
         }
     }
@@ -197,7 +197,7 @@ extension AppRuntime {
                 .error,
                 .pairing,
                 "standalone.pairing.rootCancelFailed",
-                fields: ["code": code.rawValue]
+                fields: ["code": code.logToken]
             )
             // Not locked in: reopen the pairing surface so the user can retry or
             // keep pairing instead of landing on an empty root.
@@ -221,10 +221,10 @@ extension AppRuntime {
     private func makeStandalonePairingActions() -> StandalonePairingFlowActions {
         StandalonePairingFlowActions(
             importCA: { [weak self] pem in
-                await self?.applyStandalonePairingCredentialChange(pem: pem) ?? .unavailable
+                await self?.applyStandalonePairingCredentialChange(pem: pem) ?? .bridgeUnavailable(.unavailable)
             },
             removeCA: { [weak self] in
-                await self?.applyStandalonePairingCredentialChange(pem: nil) ?? .unavailable
+                await self?.applyStandalonePairingCredentialChange(pem: nil) ?? .bridgeUnavailable(.unavailable)
             }
         )
     }
@@ -246,7 +246,7 @@ extension AppRuntime {
     /// that bridge: the temporary bridge is rebuilt and re-handed to the flow;
     /// an already-active Standalone bridge is reloaded through one activation
     /// replacement so Core re-reads the trust root.
-    private func applyStandalonePairingCredentialChange(pem: String?) async -> AppErrorCode? {
+    private func applyStandalonePairingCredentialChange(pem: String?) async -> BootstrapError? {
         guard let session = standaloneFlowSession,
               let config = environment.configuration else { return .configuration }
         do {
@@ -256,7 +256,7 @@ extension AppRuntime {
                 _ = try config.removeCA(instanceID: session.instanceId)
             }
         } catch {
-            return error.appErrorCode
+            return (error as? BootstrapError) ?? .configuration
         }
         let hasCA = config.instances.first(where: { $0.id == session.instanceId })?
             .hasStandaloneCA ?? false
@@ -269,7 +269,7 @@ extension AppRuntime {
             do {
                 newBridge = try await environment.makeBridge(for: prepared)
             } catch {
-                return error.appErrorCode
+                return (error as? BootstrapError) ?? .bridgeUnavailable(.internal)
             }
             session.replaceBridge(newBridge, hasCA: hasCA)
             installPairingBridgeCallback(newBridge)
@@ -283,7 +283,7 @@ extension AppRuntime {
         if let code = await switchInstance(id: session.instanceId, preservingStandaloneFlow: true) {
             return code
         }
-        guard let active = bridge else { return .unavailable }
+        guard let active = bridge else { return .bridgeUnavailable(.unavailable) }
         session.replaceBridge(active, hasCA: hasCA)
         session.epoch = lifecycleEpoch
         presentation.showsStandalonePairing = true
@@ -341,7 +341,7 @@ extension AppRuntime {
                 .error,
                 .pairing,
                 "standalone.pairing.activateFailed",
-                fields: ["code": code.rawValue]
+                fields: ["code": code.logToken]
             )
             return
         }

@@ -265,7 +265,7 @@ struct AppRuntimeTests {
         let runtime = AppRuntime(environment: env, bridge: bridge)
         #expect(!runtime.reasoningVisible)
 
-        binding.reasoningError = SessionServiceError(.configuration)
+        binding.reasoningError = BootstrapError.configuration
         let code = runtime.setReasoningVisible(true)
 
         #expect(code == .configuration)
@@ -1326,7 +1326,7 @@ struct AppRuntimeTests {
 
         bridge.apply(.shell(snapshot))
 
-        #expect(runtime.rootState == .upgradeRequired(.protocolVersionIncompatible))
+        #expect(runtime.rootState == .upgradeRequired(.protocolIncompatible))
     }
 
     @Test("an unpaired upgrade-required retry returns to the invitation root once compatible")
@@ -1337,13 +1337,13 @@ struct AppRuntimeTests {
         // upgrade root but no Core access block; the retry must clear it once
         // the authoritative shell refresh proves the Host is usable again.
         runtime.didFinishLaunchRestore = true
-        runtime.applyUnobservedAccessFailure(.protocolVersionIncompatible)
+        runtime.applyUnobservedAccessFailure(.protocolIncompatible)
         #expect(runtime.rootContent == .upgradeRequired)
 
         await runtime.retryBlockedRoot()
 
         #expect(!runtime.isPaired)
-        #expect(runtime.rootState != .upgradeRequired(.protocolVersionIncompatible))
+        #expect(runtime.rootState != .upgradeRequired(.protocolIncompatible))
         #expect(runtime.rootContent == .standalonePairing)
     }
 
@@ -1448,7 +1448,7 @@ struct AppRuntimeTests {
         runtime.presentation.createHostId = "studio-mac"
         runtime.presentation.showsCreate = true
         runtime.presentNotice(.sessionCreated(hostId: "studio-mac", sessionId: "s-001", title: nil))
-        runtime.standaloneSwitchError = .unavailable
+        runtime.standaloneSwitchError = .bridgeUnavailable(.unavailable)
         runtime.pendingDeepLink = .openSession(hostId: "studio-mac", sessionId: "s-001")
 
         #expect(await runtime.switchInstance(id: "cloud-production") == nil)
@@ -1510,7 +1510,7 @@ struct AppRuntimeTests {
         #expect(runtime.activeInstance == nil)
 
         runtime.presentNotice(.pairingLinkDiscarded)
-        runtime.standaloneSwitchError = .unavailable
+        runtime.standaloneSwitchError = .bridgeUnavailable(.unavailable)
         runtime.pendingDeepLink = .openSession(hostId: "old-host", sessionId: "old-session")
 
         try FileManager.default.removeItem(at: document)

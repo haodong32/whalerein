@@ -15,8 +15,8 @@ struct SettingsView: View {
     let standaloneHosts: StandaloneHostsModel
     let reasoningVisible: Bool
     let defaultRunningDelivery: AppDeliveryChoice
-    let setReasoningVisible: (Bool) -> AppErrorCode?
-    let setDefaultRunningDelivery: (AppDeliveryChoice) -> AppErrorCode?
+    let setReasoningVisible: (Bool) -> BootstrapError?
+    let setDefaultRunningDelivery: (AppDeliveryChoice) -> BootstrapError?
     let onSignOutCloud: () -> Void
     /// True only for a Standalone instance. Cloud never shows invitation
     /// pairing, and its footer explains account-based computer discovery.
@@ -210,7 +210,7 @@ struct SettingsView: View {
                 isOn: Binding(
                     get: { reasoningVisible },
                     set: { visible in
-                        reasoningErrorKey = setReasoningVisible(visible).map { L10nKey.errorKey(for: $0) }
+                        reasoningErrorKey = setReasoningVisible(visible).map { $0.errorKey }
                     }
                 )
             )
@@ -223,7 +223,7 @@ struct SettingsView: View {
                 selection: Binding(
                     get: { defaultRunningDelivery },
                     set: { choice in
-                        deliveryErrorKey = setDefaultRunningDelivery(choice).map { L10nKey.errorKey(for: $0) }
+                        deliveryErrorKey = setDefaultRunningDelivery(choice).map { $0.errorKey }
                     }
                 )
             ) {

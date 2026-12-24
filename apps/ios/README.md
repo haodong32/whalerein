@@ -263,8 +263,9 @@ header row under the title bar.
 
 `AppStateBridge` (`Bridge/AppStateBridge.swift`) is the single seam between
 SwiftUI and Rust Core (`MobileAppController`). It opens the controller off the
-main thread, maps `FfiError` to `AppErrorCode` without forwarding raw Core
-text, stores immutable `StoreSnapshot` projections, applies streaming
+main thread, surfaces Core's generated `ErrorCode` (wrapping it as
+`ShellError`) without forwarding raw Core text, stores immutable
+`StoreSnapshot` projections, applies streaming
 `LiveDelta` updates, and dispatches `AppAction` intents. Pairing, the
 conversation transcript, history, queue, approvals, questions, session
 management, attachments, diagnostics and Host connection rows all come from

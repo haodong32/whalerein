@@ -85,7 +85,7 @@ extension AppRuntime {
             guard generation == activationGeneration else { return }
             if let access = bridge.shell?.access { applyCoreAccess(access) }
             if !isAccessBlocked {
-                rootState = .failed(error.appErrorCode)
+                rootState = .failed(error.coreErrorCode)
             }
             return
         }
@@ -214,7 +214,7 @@ extension AppRuntime {
         }
         if let error = bridge.sessionList?.error,
            bridge.sessionList?.displayState == .failed {
-            rootState = .failed(AppStateBridge.appErrorCode(error.code))
+            rootState = .failed(error.code)
             return
         }
         // A session inherited from Core's projection can be hidden from the
@@ -345,7 +345,7 @@ extension AppRuntime {
         }
 
         if let error = bridge?.sessionList?.error {
-            let code = AppStateBridge.appErrorCode(error.code)
+            let code = error.code
             if bridge?.sessionList?.displayState == .failed {
                 rootState = .failed(code)
                 return
@@ -392,7 +392,7 @@ extension AppRuntime {
               !isAccessBlocked
         else { return }
         if let error = bridge?.sessionList?.error {
-            let code = AppStateBridge.appErrorCode(error.code)
+            let code = error.code
             if bridge?.sessionList?.displayState == .failed {
                 rootState = .failed(code)
                 return
@@ -549,22 +549,22 @@ extension AppRuntime {
                 .error,
                 .runtime,
                 "app.configuration.failed",
-                fields: ["stage": "retry", "code": error.appErrorCode.rawValue]
+                fields: ["stage": "retry", "code": ((error as? BootstrapError) ?? .configuration).logToken]
             )
             return false
         }
         let active = config.activeInstance
         var newBridge: AppStateBridge?
-        var nextBootstrapError: AppErrorCode?
+        var nextBootstrapError: BootstrapError?
         do {
             newBridge = try await environment.makeBridge(for: active)
         } catch {
-            nextBootstrapError = error.appErrorCode
+            nextBootstrapError = (error as? BootstrapError) ?? .bridgeUnavailable(.internal)
             appLog.log(
                 .error,
                 .runtime,
                 "app.bridge.failed",
-                fields: ["stage": "retry", "code": error.appErrorCode.rawValue]
+                fields: ["stage": "retry", "code": ((error as? BootstrapError) ?? .configuration).logToken]
             )
         }
         let options = self.options
@@ -880,7 +880,7 @@ extension AppRuntime {
         case .revoked:
             enterRevoked()
         case .upgradeRequired(let error):
-            rootState = .upgradeRequired(AppStateBridge.appErrorCode(error.code))
+            rootState = .upgradeRequired(error.code)
         case .none:
             break
         }
@@ -888,11 +888,11 @@ extension AppRuntime {
 
     /// One explicit transition for an access failure Core cannot observe as a
     /// dispatch error: the asynchronous Standalone pairing outcome.
-    func applyUnobservedAccessFailure(_ code: AppErrorCode) {
+    func applyUnobservedAccessFailure(_ code: ErrorCode) {
         switch code {
         case .revoked:
             enterRevoked()
-        case .protocolVersionIncompatible:
+        case .protocolIncompatible:
             rootState = .upgradeRequired(code)
         default:
             break
@@ -1021,7 +1021,7 @@ extension AppRuntime {
         case .revoked:
             applyUnobservedAccessFailure(.revoked)
         case .protocolVersionIncompatible:
-            applyUnobservedAccessFailure(.protocolVersionIncompatible)
+            applyUnobservedAccessFailure(.protocolIncompatible)
         default:
             break
         }
@@ -1123,12 +1123,12 @@ extension AppRuntime {
             }
         } catch {
             guard generation == activationGeneration else { return }
-            revocationForgetError = error.appErrorCode
+            revocationForgetError = error.coreErrorCode
         }
     }
 
     @discardableResult
-    func setReasoningVisible(_ visible: Bool) -> AppErrorCode? {
+    func setReasoningVisible(_ visible: Bool) -> BootstrapError? {
         let previous = reasoningVisible
         reasoningVisible = visible
         if let config = environment.configuration {
@@ -1136,14 +1136,14 @@ extension AppRuntime {
                 _ = try config.setReasoningVisible(visible)
             } catch {
                 reasoningVisible = previous
-                return error.appErrorCode
+                return (error as? BootstrapError) ?? .configuration
             }
         }
         return nil
     }
 
     @discardableResult
-    func setDefaultRunningDelivery(_ delivery: AppDeliveryChoice) -> AppErrorCode? {
+    func setDefaultRunningDelivery(_ delivery: AppDeliveryChoice) -> BootstrapError? {
         let previous = defaultRunningDelivery
         defaultRunningDelivery = delivery
         if let config = environment.configuration {
@@ -1151,7 +1151,7 @@ extension AppRuntime {
                 _ = try config.setDefaultRunningDelivery(delivery)
             } catch {
                 defaultRunningDelivery = previous
-                return error.appErrorCode
+                return (error as? BootstrapError) ?? .configuration
             }
         }
         forwardDefaultRunningDelivery()
@@ -1542,17 +1542,17 @@ extension AppRuntime {
 
     // MARK: - Instance CA & Local configuration
 
-    func enableLocal(pem: String) async -> AppErrorCode? {
+    func enableLocal(pem: String) async -> BootstrapError? {
         guard let config = environment.configuration else { return .configuration }
         do {
             _ = try config.enableLocal(pem: pem)
             return await switchInstance(id: "cloud-local")
         } catch {
-            return error.appErrorCode
+            return (error as? BootstrapError) ?? .configuration
         }
     }
 
-    func removeLocalCA() async -> AppErrorCode? {
+    func removeLocalCA() async -> BootstrapError? {
         guard let config = environment.configuration else { return .configuration }
         if activeInstance?.id == "cloud-local" {
             guard let target = config.instances.first(where: { $0.id != "cloud-local" }) else {
@@ -1566,11 +1566,11 @@ extension AppRuntime {
             _ = try config.removeCloudCA(instanceID: "cloud-local")
             return nil
         } catch {
-            return error.appErrorCode
+            return (error as? BootstrapError) ?? .configuration
         }
     }
 
-    func switchToService(_ option: AppServiceOption) async -> AppErrorCode? {
+    func switchToService(_ option: AppServiceOption) async -> BootstrapError? {
         guard let config = environment.configuration else { return .configuration }
         if option.kind == .createStaging {
             do {
@@ -1584,7 +1584,7 @@ extension AppRuntime {
                     )
                 )
             } catch {
-                return error.appErrorCode
+                return (error as? BootstrapError) ?? .configuration
             }
         }
         return await switchInstance(id: option.id)
@@ -1650,11 +1650,11 @@ extension AppRuntime {
     func switchInstance(
         id: String,
         preservingStandaloneFlow: Bool = false
-    ) async -> AppErrorCode? {
+    ) async -> BootstrapError? {
         guard !isSwitchingInstance,
               let config = environment.configuration,
               config.instances.contains(where: { $0.id == id }) else {
-            return .unavailable
+            return .bridgeUnavailable(.unavailable)
         }
         isSwitchingInstance = true
         defer { isSwitchingInstance = false }
@@ -1663,21 +1663,21 @@ extension AppRuntime {
         do {
             target = try config.prepare(instanceID: id)
         } catch {
-            return error.appErrorCode
+            return (error as? BootstrapError) ?? .configuration
         }
         let newBridge: AppStateBridge
         do {
             newBridge = try await environment.makeBridge(for: target)
         } catch {
             // No write happened: the previous active instance is still selected.
-            return error.appErrorCode
+            return (error as? BootstrapError) ?? .bridgeUnavailable(.internal)
         }
-        guard lifecycle == lifecycleEpoch else { return .cancelled }
+        guard lifecycle == lifecycleEpoch else { return .bridgeUnavailable(.cancelled) }
         do {
             _ = try config.activate(id: id)
         } catch {
             // Core's atomic write leaves the previous selection in place.
-            return error.appErrorCode
+            return (error as? BootstrapError) ?? .configuration
         }
         if !preservingStandaloneFlow {
             // A user-initiated activation replacement drops the pairing container
@@ -1752,7 +1752,7 @@ extension AppRuntime {
         let instanceId = instance.id
         let generation = activationGeneration
         return CloudSignInModel(
-            service: bridge,
+            bridge: bridge,
             fence: CloudSignInFence(
                 instanceId: instanceId,
                 activationGeneration: generation

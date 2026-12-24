@@ -140,7 +140,7 @@ final class LiveCase {
             if let prompt = bridge.shell?.pairing.prompt { return prompt }
             try await Task.sleep(for: .milliseconds(20))
         }
-        throw SessionServiceError(.timeout)
+        throw ShellError(.timeout)
     }
 
     private func awaitPairingOutcome() async throws -> AppPairingOutcome {
@@ -148,7 +148,7 @@ final class LiveCase {
             if let outcome = bridge.shell?.pairing.outcome { return outcome }
             try await Task.sleep(for: .milliseconds(20))
         }
-        throw SessionServiceError(.timeout)
+        throw ShellError(.timeout)
     }
 
     func cleanup() {

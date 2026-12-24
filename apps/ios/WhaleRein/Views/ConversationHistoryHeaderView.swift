@@ -20,7 +20,7 @@ struct ConversationHistoryHeaderView: View {
                     .accessibilityIdentifier("conversation.history.loading")
             } else if let error = history.error {
                 VStack(spacing: 6) {
-                    Text(L10nKey.errorKey(for: AppStateBridge.appErrorCode(error.code)).key)
+                    Text(error.code.errorKey.key)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Button(L10n.commonRetry.key) {

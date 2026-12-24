@@ -1,12 +1,13 @@
 // Inputs and intents the client-service selector needs.
 
 import Foundation
+import WhaleReinMobile
 
 /// Intents the selector needs from the shell.
 struct ServiceSelectionActions {
-    var switchToService: (AppServiceOption) async -> AppErrorCode?
-    var enableLocal: (String) async -> AppErrorCode?
-    var removeLocalCA: () async -> AppErrorCode?
+    var switchToService: (AppServiceOption) async -> BootstrapError?
+    var enableLocal: (String) async -> BootstrapError?
+    var removeLocalCA: () async -> BootstrapError?
 }
 
 /// Everything the selector needs, bundled so screens can forward it.

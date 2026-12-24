@@ -71,14 +71,14 @@ struct InstanceSwitchTests {
             activeInstance: config.activeInstance,
             usesFixtures: false,
             bridgeFactory: { instance in
-                if instance.isStandalone { throw SessionServiceError(.unavailable) }
+                if instance.isStandalone { throw BootstrapError.bridgeUnavailable(.unavailable) }
                 return try AppStateBridge.scenario("sessions.multi-workspace")
             }
         )
         let runtime = AppRuntime(environment: environment, bridge: cloudBridge)
         let standalone = try standaloneInstance(runtime)
 
-        #expect(await runtime.switchInstance(id: "standalone") == .unavailable)
+        #expect(await runtime.switchInstance(id: "standalone") == .bridgeUnavailable(.unavailable))
 
         // The target config was materialized (prepare ran), but nothing was
         // persisted and the running activation did not change.

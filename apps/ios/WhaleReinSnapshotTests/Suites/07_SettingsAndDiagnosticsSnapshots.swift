@@ -378,7 +378,7 @@ final class Bucket07SettingsSupportSnapshots: XCTestCase {
 
     func test_exportFailed() async throws {
         let (settings, bridge) = try readyModel()
-        settings.logExportOverride = { throw SessionServiceError(.internalError) }
+        settings.logExportOverride = { throw ShellError(.internal) }
         await settings.prepareLogExport()
         assertSnapshotView(
             SettingsBucketFixtures.supportScreen(settings: settings, bridge: bridge),

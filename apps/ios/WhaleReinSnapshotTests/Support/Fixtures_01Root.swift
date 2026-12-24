@@ -32,7 +32,7 @@ enum RootBucketFixtures {
     static func runtime(
         activeInstance: FixtureInstance = .standalone,
         bridge: AppStateBridge? = nil,
-        bootstrapError: AppErrorCode? = nil
+        bootstrapError: BootstrapError? = nil
     ) -> AppRuntime {
         let directory = fixtureDirectory()
         let configuration = AppConfigurationStore(
@@ -50,7 +50,7 @@ enum RootBucketFixtures {
             configuration: configuration,
             activeInstance: configuration.activeInstance,
             usesFixtures: true,
-            bridgeFactory: { _ in throw SessionServiceError(.configuration) }
+            bridgeFactory: { _ in throw BootstrapError.configuration }
         )
         return AppRuntime(
             environment: environment,
@@ -72,7 +72,7 @@ enum RootBucketFixtures {
     static func state(
         _ rootState: RootState,
         activeInstance: FixtureInstance = .standalone,
-        bootstrapError: AppErrorCode? = nil
+        bootstrapError: BootstrapError? = nil
     ) -> AppRuntime {
         let runtime = runtime(
             activeInstance: activeInstance,
@@ -85,7 +85,7 @@ enum RootBucketFixtures {
     /// Root shell for the revoked screen, optionally with a failed Forget result.
     static func revokedRuntime(
         activeInstance: FixtureInstance = .standalone,
-        forgetError: AppErrorCode? = nil
+        forgetError: ErrorCode? = nil
     ) -> AppRuntime {
         let runtime = state(.revoked, activeInstance: activeInstance)
         runtime.revocationForgetError = forgetError

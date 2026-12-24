@@ -51,11 +51,10 @@ extension ComposerOptionsView {
             }
         } else if let error = management?.catalogError {
             Section {
-                let code = AppStateBridge.appErrorCode(error.code)
                 Text(
-                    code == .unsupportedCapability
+                    error.code == .unsupported
                         ? L10nKey.modelUnavailable.string
-                        : L10nKey.errorKey(for: code).string
+                        : error.code.errorKey.string
                 )
                 .foregroundStyle(.secondary)
                 Button(L10nKey.modelReload.key) { reload() }

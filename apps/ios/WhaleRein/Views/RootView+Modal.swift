@@ -147,7 +147,7 @@ struct StandalonePairingSheetModifier: ViewModifier {
                     runtime.standaloneSwitchError = nil
                 }
             } message: { error in
-                Text(L10nKey.errorKey(for: error).key)
+                Text(error.errorKey.key)
             }
     }
 }

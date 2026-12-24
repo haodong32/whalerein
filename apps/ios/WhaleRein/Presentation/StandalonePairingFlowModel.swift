@@ -25,15 +25,15 @@ enum StandalonePairingDrawer: String, Equatable, Sendable, CaseIterable, Identif
 /// Intents the flow needs from the shell. The runtime owns the temporary bridge,
 /// the configuration document and the activation switch.
 struct StandalonePairingFlowActions {
-    var importCA: (String) async -> AppErrorCode?
-    var removeCA: () async -> AppErrorCode?
+    var importCA: (String) async -> BootstrapError?
+    var removeCA: () async -> BootstrapError?
 }
 
 /// One terminal pairing result the runtime has to reconcile: a confirmed Host
 /// to commit, or an access failure that changes the root lifecycle.
 enum StandalonePairingProjectionEvent: Equatable, Sendable {
     case completed(hostId: String)
-    case failed(AppErrorCode)
+    case failed(ErrorCode)
 }
 
 @MainActor
@@ -42,7 +42,9 @@ final class StandalonePairingFlowModel {
     private(set) var preflight: InvitationPreflight?
     /// Terminal operational failure that keeps the scanner surface (so CA import
     /// and retry stay reachable) instead of replacing the whole flow.
-    private(set) var failureCode: AppErrorCode?
+    private(set) var failureCode: ErrorCode?
+    /// Typed-failure copy the shared error-code map cannot express.
+    private(set) var failureKey: L10nKey?
     /// Inline validation feedback (invitation grammar, server mismatch, clipboard).
     private(set) var flowErrorKey: L10nKey?
     private(set) var serverMismatchOrigin: String?
@@ -131,11 +133,7 @@ final class StandalonePairingFlowModel {
     /// reports it as discarded instead of dropping it silently.
     var hasQueuedLink: Bool { pendingLink != nil }
 
-    var errorKey: L10nKey? {
-        if let flowErrorKey { return flowErrorKey }
-        if let failureCode { return L10nKey.errorKey(for: failureCode) }
-        return nil
-    }
+    var errorKey: L10nKey? { flowErrorKey ?? failureKey ?? failureCode?.errorKey }
 
     /// A timeout or denied local-network permission on a private address is the
     /// actionable local-network case; public servers keep the generic timeout.
@@ -217,14 +215,14 @@ final class StandalonePairingFlowModel {
         guard let prompt, !isCompleted, !isBusy else { return }
         flowErrorKey = nil
         failureCode = nil
+        failureKey = nil
         isAwaitingDecisionResult = true
         await bridge.decidePairing(
             approved: true,
             expectedFingerprint: prompt.fingerprint
         )
-        // The terminal outcome arrives through the projection. A refused decision
-        // means the projection already superseded this prompt (timeout/cancel),
-        // so the busy flag clears with that outcome.
+        // The terminal outcome arrives through the projection; a refused decision
+        // means the projection already superseded this prompt.
     }
 
     func decline() async {
@@ -237,6 +235,7 @@ final class StandalonePairingFlowModel {
         drawer = nil
         flowErrorKey = nil
         failureCode = nil
+        failureKey = nil
         await drainPendingLink()
     }
 
@@ -250,6 +249,7 @@ final class StandalonePairingFlowModel {
         drawer = nil
         flowErrorKey = nil
         failureCode = nil
+        failureKey = nil
         // The whole container is being torn down by an explicit user cancel; the
         // queue goes away with it.
         pendingLink = nil
@@ -259,6 +259,7 @@ final class StandalonePairingFlowModel {
         guard let lastInvitation, !isBusy, prompt == nil, !isCompleted else { return }
         flowErrorKey = nil
         failureCode = nil
+        failureKey = nil
         serverMismatchOrigin = nil
         invitationText = lastInvitation
         await submit(raw: lastInvitation)
@@ -273,12 +274,13 @@ final class StandalonePairingFlowModel {
         let code = await actions.importCA(trimmed)
         isCAWorking = false
         if let code {
-            flowErrorKey = L10nKey.errorKey(for: code)
+            flowErrorKey = code.errorKey
             return
         }
         hasCA = true
         if failureCode == .tlsUntrusted {
             failureCode = nil
+            failureKey = nil
         }
         drawer = nil
         if pendingLink != nil {
@@ -297,7 +299,7 @@ final class StandalonePairingFlowModel {
         let code = await actions.removeCA()
         isCAWorking = false
         if let code {
-            flowErrorKey = L10nKey.errorKey(for: code)
+            flowErrorKey = code.errorKey
             return
         }
         hasCA = false
@@ -329,6 +331,7 @@ final class StandalonePairingFlowModel {
             completedHostId = hostId
             flowErrorKey = nil
             failureCode = nil
+            failureKey = nil
             return .completed(hostId: hostId)
         }
         let code = Self.presentationCode(for: outcome)
@@ -338,10 +341,11 @@ final class StandalonePairingFlowModel {
             if let failure = outcome.failure {
                 flowErrorKey = L10nKey.pairingFailureKey(for: failure)
             } else {
-                flowErrorKey = L10nKey.errorKey(for: code)
+                flowErrorKey = code.errorKey
             }
         } else {
             failureCode = code
+            failureKey = outcome.failure.map(L10nKey.pairingFailureKey(for:))
             applyFailurePresentation(code)
             schedulePendingLinkDrain()
         }
@@ -358,6 +362,7 @@ final class StandalonePairingFlowModel {
         self.hasCA = hasCA
         preflight = nil
         failureCode = nil
+        failureKey = nil
         attemptStarted = false
         isAwaitingDecisionResult = false
         // Keep a queued link across the reload: the runtime hands the new bridge
@@ -383,6 +388,7 @@ final class StandalonePairingFlowModel {
         flowErrorKey = nil
         serverMismatchOrigin = nil
         failureCode = nil
+        failureKey = nil
         // Core preflight is side-effect free: it canonicalizes the origin and
         // reports a server conflict before any pairing traffic starts. A grammar
         // failure is left to `PairingSubmit` so the typed parse result reaches
@@ -437,7 +443,7 @@ final class StandalonePairingFlowModel {
         return try await bridge.pairingPreflight(uri: raw)
     }
 
-    private func applyFailurePresentation(_ code: AppErrorCode) {
+    private func applyFailurePresentation(_ code: ErrorCode) {
         // A certificate-trust failure is actionable: open the CA drawer so the
         // user can import the self-signed root and retry.
         if code == .tlsUntrusted {
@@ -453,21 +459,21 @@ final class StandalonePairingFlowModel {
     /// Two actionable codes survive only in the retained legacy `code` because
     /// the typed enum folds both into `unavailable`: a TLS trust failure (offer
     /// the CA drawer) and a denied local-network path (offer the LAN hint).
-    static func presentationCode(for outcome: AppPairingOutcome) -> AppErrorCode {
+    static func presentationCode(for outcome: AppPairingOutcome) -> ErrorCode {
         switch outcome.code {
         case "tls_untrusted": return .tlsUntrusted
         case "local_network_denied": return .localNetworkDenied
         default: break
         }
-        guard let failure = outcome.failure else { return .internalError }
-        return failure.appErrorCode
+        guard let failure = outcome.failure else { return .internal }
+        return failure.coreCode
     }
 
     /// Invitation-grammar failures are inline input feedback, not operational
     /// attempt failures that keep a retry card on the scanner.
-    private static func isInvitationValidationFailure(_ code: AppErrorCode) -> Bool {
+    private static func isInvitationValidationFailure(_ code: ErrorCode) -> Bool {
         switch code {
-        case .invalidInvitation, .invalidInput, .invitationExpired, .insecureDowngrade:
+        case .invalidInput, .invitationInvalid, .invitationExpired, .insecureDowngrade:
             return true
         default:
             return false
@@ -478,19 +484,17 @@ final class StandalonePairingFlowModel {
     /// outcome must not stop the submission: the grammar belongs to Core, and
     /// access failures (revoked, incompatible protocol, TLS trust) are only
     /// observable through the pairing projection the reconciliation translates.
-    private static func shouldSubmitDespitePreflightFailure(_ code: AppErrorCode) -> Bool {
+    private static func shouldSubmitDespitePreflightFailure(_ code: ErrorCode) -> Bool {
         if isInvitationValidationFailure(code) { return true }
         switch code {
-        case .revoked, .protocolVersionIncompatible, .tlsUntrusted:
+        case .revoked, .protocolIncompatible, .tlsUntrusted:
             return true
         default:
             return false
         }
     }
 
-    private static func map(_ error: Error) -> AppErrorCode {
-        if let service = error as? SessionServiceError { return service.code }
-        if let ffi = error as? FfiError { return AppStateBridge.appErrorCode(ffi.code) }
-        return .internalError
+    private static func map(_ error: Error) -> ErrorCode {
+        error.coreErrorCode
     }
 }

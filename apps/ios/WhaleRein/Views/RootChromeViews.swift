@@ -166,8 +166,6 @@ struct ConversationRootPlaceholderView: View {
                     .buttonStyle(.borderedProminent)
                     .accessibilityIdentifier("conversation.retry")
                 }
-            case .failed(.keychainUnavailable):
-                KeychainLockedView(app: app)
             case .revoked:
                 RevokedDeviceView(app: app)
             case .failed(let code):

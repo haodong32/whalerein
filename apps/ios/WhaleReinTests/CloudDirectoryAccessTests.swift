@@ -61,6 +61,23 @@ struct CloudDirectoryAccessTests {
         #expect(try projection(deviceAccess: "revoked", enrollmentState: "enrolled", enrolled: true)
             .access == .unavailable)
     }
+
+    @MainActor
+    @Test("an unavailable directory row never opens a computer")
+    func unavailableRowsDoNotOpen() {
+        let host = CloudTestFixtures.host(id: "host-a", access: "revoked")
+        let fake = ScriptedCloud()
+        fake.account = CloudTestFixtures.account
+        fake.hosts = [host]
+        fake.directoryFresh = true
+        let cloud = CloudTestFixtures.model(fake)
+        var opened: [String] = []
+        cloud.onOpenHost = { opened.append($0) }
+
+        cloud.openHost(host)
+
+        #expect(opened.isEmpty, "only an authorized row may open a computer")
+    }
 }
 
 /// The landing decision is Core's. These tests script each `CloudLandingAction`

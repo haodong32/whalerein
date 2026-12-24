@@ -112,7 +112,7 @@ extension RootView {
             )
         case .failed:
             let message = fork?.error.map {
-                L10nKey.errorKey(for: AppStateBridge.appErrorCode($0.code)).string
+                L10nKey.errorKey(for: $0.code).string
             } ?? L10nKey.errorInternal.string
             app.presentation.forkFailure = ForkFailure(
                 hostId: hostId,
@@ -121,7 +121,7 @@ extension RootView {
             )
         case .idle, .submitting, .none:
             let message = bridge.lastErrorCode.map {
-                L10nKey.errorKey(for: AppStateBridge.appErrorCode($0)).string
+                L10nKey.errorKey(for: $0).string
             } ?? L10nKey.errorInternal.string
             app.presentation.forkFailure = ForkFailure(
                 hostId: hostId,

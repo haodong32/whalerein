@@ -68,7 +68,7 @@ final class StubAppConfigurationBinding: AppConfigurationBinding {
         activateCalls.append(id)
         if let activateError { throw activateError }
         guard let instance = configuration.instance(id: id) else {
-            throw SessionServiceError(.configuration)
+            throw BootstrapError.configuration
         }
         configuration = AppConfiguration(
             documentURL: configuration.documentURL,
@@ -84,7 +84,7 @@ final class StubAppConfigurationBinding: AppConfigurationBinding {
     func prepare(path: String, id: String) throws -> AppConfiguration {
         if let saveError { throw saveError }
         guard configuration.instance(id: id) != nil else {
-            throw SessionServiceError(.configuration)
+            throw BootstrapError.configuration
         }
         return configuration
     }
@@ -219,8 +219,8 @@ struct AppConfigurationTests {
     @Test("a failed activation keeps the previous committed selection")
     func failedWriteKeepsOldSelection() throws {
         let (store, binding) = try makeStore()
-        binding.activateError = SessionServiceError(.configuration)
-        #expect(throws: SessionServiceError.self) {
+        binding.activateError = BootstrapError.configuration
+        #expect(throws: BootstrapError.self) {
             try store.activate(id: "standalone")
         }
         #expect(store.activeInstance.id == "cloud-production")
@@ -231,8 +231,8 @@ struct AppConfigurationTests {
     func invalidPEMKeepsPriorConfiguration() throws {
         let (store, binding) = try makeStore()
         let before = store.configuration
-        binding.saveError = SessionServiceError(.configuration)
-        #expect(throws: SessionServiceError.self) {
+        binding.saveError = BootstrapError.configuration
+        #expect(throws: BootstrapError.self) {
             try store.importCA(instanceID: "standalone", pem: "not a certificate")
         }
         #expect(store.configuration == before)
@@ -242,12 +242,12 @@ struct AppConfigurationTests {
     @Test("a failed activation still reports the typed error code")
     func failedActivationReturnsCode() throws {
         let (store, binding) = try makeStore()
-        binding.activateError = SessionServiceError(.keychainUnavailable)
+        binding.activateError = BootstrapError.keychainUnavailable
         do {
             _ = try store.activate(id: "standalone")
             Issue.record("activation should have failed")
-        } catch let error as SessionServiceError {
-            #expect(error.code == .keychainUnavailable)
+        } catch let error as BootstrapError {
+            #expect(error == .keychainUnavailable)
         }
         #expect(store.activeInstance.id == "cloud-production")
     }
@@ -292,7 +292,7 @@ struct AppConfigurationTests {
 
         // Invalid PEM is rejected by Core validation and leaves the document
         // and CA reference unchanged.
-        #expect(throws: SessionServiceError.self) {
+        #expect(throws: BootstrapError.self) {
             try store.importCA(instanceID: "standalone", pem: "not a certificate")
         }
         #expect(store.configuration.instance(id: "standalone")?.hasStandaloneCA == false)

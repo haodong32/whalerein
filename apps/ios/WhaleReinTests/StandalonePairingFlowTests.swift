@@ -450,7 +450,7 @@ struct StandalonePairingFlowTests {
 
         await model.submitLink(Self.invitation)
 
-        #expect(await waitUntil { runtime.rootState == .upgradeRequired(.protocolVersionIncompatible) })
+        #expect(await waitUntil { runtime.rootState == .upgradeRequired(.protocolIncompatible) })
     }
 
     // MARK: - Manual-link drawer

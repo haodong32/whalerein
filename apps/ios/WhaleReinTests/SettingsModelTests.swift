@@ -208,14 +208,14 @@ struct SettingsModelTests {
         await model.perform(.revokeDevice)
         #expect(model.state.phase == .idle)
         #expect(model.state.pendingConfirmation == nil)
-        #expect(model.state.errorCode == .integrationUnavailable)
-        #expect(model.errorKey == .errorIntegrationUnavailable)
+        #expect(model.state.errorCode == .unavailable)
+        #expect(model.errorKey == .errorUnavailable)
         #expect(model.state.statusKey == nil)
 
         model.requestConfirmation(.forgetDevice)
         await model.perform(.forgetDevice)
         #expect(model.state.phase == .idle)
-        #expect(model.state.errorCode == .integrationUnavailable)
+        #expect(model.state.errorCode == .unavailable)
         #expect(model.state.statusKey == nil)
         #expect(resetCount == 0, "A failed action must not trigger the device-reset callback")
     }
@@ -228,7 +228,7 @@ struct SettingsModelTests {
 
         model.requestConfirmation(.revokeDevice)
         await model.perform(.revokeDevice)
-        #expect(model.errorKey == .errorIntegrationUnavailable)
+        #expect(model.errorKey == .errorUnavailable)
 
         model.clearOutcome()
         #expect(model.errorKey == nil)
@@ -423,7 +423,7 @@ struct SettingsModelTests {
         defer { environment.cleanup() }
         let model = environment.model
         model.logExportOverride = {
-            throw SessionServiceError(.timeout)
+            throw ShellError(.timeout)
         }
 
         await model.prepareLogExport()

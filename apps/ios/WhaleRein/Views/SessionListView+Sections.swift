@@ -350,7 +350,7 @@ extension SessionListView {
     /// A failed Host load is not an authoritative empty account. Surface the
     /// failure with retry instead of claiming there are no Hosts.
     private var hostsFailureState: some View {
-        let code = bridge.hostsLoadError ?? .internalError
+        let code = bridge.hostsLoadError ?? .internal
         return ContentUnavailableView {
             Label(L10nKey.hostsLoadError.key, systemImage: "exclamationmark.triangle")
         } description: {
@@ -380,12 +380,12 @@ extension SessionListView {
     }
 
     private var isStandaloneShell: Bool {
-        bridge.shell?.service == InstanceServiceKind.standalone.rawValue
+        bridge.shell?.serviceKind == .standalone
     }
 
     private var failureState: some View {
         let code = bridge.sessionList?.error
-            .map { AppStateBridge.appErrorCode($0.code) } ?? .internalError
+            .map { $0.code } ?? .internal
         return ContentUnavailableView {
             Label(L10nKey.commonError.key, systemImage: "exclamationmark.triangle")
         } description: {

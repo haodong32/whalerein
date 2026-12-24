@@ -77,7 +77,7 @@ extension SessionListView {
     nonisolated static func hostsOverlayState(
         hostsEmpty: Bool,
         loadStatus: LoadStatus,
-        loadError: AppErrorCode?
+        loadError: ErrorCode?
     ) -> SessionListHostsPresentation {
         guard hostsEmpty else { return .content }
         switch loadStatus {

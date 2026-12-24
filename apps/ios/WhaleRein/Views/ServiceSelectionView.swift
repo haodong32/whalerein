@@ -189,7 +189,7 @@ struct ServiceSelectionView: View {
         Task {
             let code = await actions.enableLocal(pem)
             if let code {
-                errorKey = L10nKey.errorKey(for: code)
+                errorKey = code.errorKey
             }
             isSwitching = false
         }
@@ -212,7 +212,7 @@ struct ServiceSelectionView: View {
         isSwitching = true
         let code = await actions.removeLocalCA()
         if let code {
-            errorKey = L10nKey.errorKey(for: code)
+            errorKey = code.errorKey
         }
         isSwitching = false
     }
@@ -223,7 +223,7 @@ struct ServiceSelectionView: View {
         errorKey = nil
         let code = await actions.switchToService(option)
         if let code {
-            errorKey = L10nKey.errorKey(for: code)
+            errorKey = code.errorKey
         }
         isSwitching = false
     }

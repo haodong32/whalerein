@@ -179,7 +179,7 @@ struct SessionListView: View {
                 Section {
                     HStack(spacing: 10) {
                         Label(
-                            L10nKey.errorKey(for: AppStateBridge.appErrorCode(error.code)).key,
+                            error.code.errorKey.key,
                             systemImage: "exclamationmark.triangle"
                         )
                         .font(.footnote)
