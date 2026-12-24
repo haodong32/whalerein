@@ -1164,12 +1164,12 @@ impl HostRouter {
         })
     }
 
-    pub(crate) fn get_session(
+    pub(crate) fn lookup_session_summary(
         &self,
         device: &DeviceId,
-        request: whalerein_proto::GetSession,
-    ) -> Result<ResponsePayload, (ErrorCode, String)> {
-        let id = PublicSessionId::from_hex(&request.session_id)
+        session_id: &str,
+    ) -> Result<Option<whalerein_proto::SessionSummary>, (ErrorCode, String)> {
+        let id = PublicSessionId::from_hex(session_id)
             .map_err(|_| (ErrorCode::InvalidArgument, "invalid session id".into()))?;
         let catalog = self.hub.catalog(device).map_err(hub_error)?;
         for instance in catalog.instances {
@@ -1181,16 +1181,27 @@ impl HostRouter {
                 .into_iter()
                 .find(|session| session.session_id == id)
             {
-                return Ok(ResponsePayload {
-                    payload: Some(response_payload::Payload::SessionInfo(proto_session(
-                        &instance.public_id,
-                        &instance.capabilities,
-                        list.availability == crate::Availability::Online,
-                        session,
-                    ))),
-                    ..Default::default()
-                });
+                return Ok(Some(proto_session(
+                    &instance.public_id,
+                    &instance.capabilities,
+                    list.availability == crate::Availability::Online,
+                    session,
+                )));
             }
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn get_session(
+        &self,
+        device: &DeviceId,
+        request: whalerein_proto::GetSession,
+    ) -> Result<ResponsePayload, (ErrorCode, String)> {
+        if let Some(summary) = self.lookup_session_summary(device, &request.session_id)? {
+            return Ok(ResponsePayload {
+                payload: Some(response_payload::Payload::SessionInfo(summary)),
+                ..Default::default()
+            });
         }
         Err((ErrorCode::NotFound, "session not found".into()))
     }
@@ -1978,13 +1989,25 @@ impl HostRouter {
                 }
                 if is_create || is_fork {
                     let operation = if is_fork { "fork" } else { "create" };
-                    return receipt
+                    let mut response = receipt
                         .result
                         .as_ref()
                         .and_then(|result| {
                             lifecycle_response(operation, &receipt.operation_id, result)
                         })
-                        .ok_or((ErrorCode::Internal, "missing lifecycle receipt".into()));
+                        .ok_or((ErrorCode::Internal, "missing lifecycle receipt".into()))?;
+                    if let Some(response_payload::Payload::LifecycleReceipt(ref mut lifecycle)) =
+                        response.payload
+                    {
+                        if !lifecycle.session_id.is_empty() {
+                            if let Ok(summary) =
+                                self.lookup_session_summary(device, &lifecycle.session_id)
+                            {
+                                lifecycle.session = summary;
+                            }
+                        }
+                    }
+                    return Ok(response);
                 }
                 if is_models {
                     let catalog: crate::ModelCatalog = receipt

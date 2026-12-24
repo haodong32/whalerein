@@ -22,6 +22,8 @@ pub(super) fn capabilities(_running: bool) -> SessionCapabilities {
             "STEER".to_owned(),
         ],
         model_selection: true,
+        model_catalog: true,
+        model_read: true,
         pending_queue_read: true,
         pending_queue_edit: true,
         pending_queue_remove: true,
@@ -30,6 +32,7 @@ pub(super) fn capabilities(_running: bool) -> SessionCapabilities {
         questions_answer_open: true,
         questions_answer_continued: true,
         session_fork: true,
+        session_create: true,
     }
 }
 

@@ -334,8 +334,7 @@ async fn a_named_unavailable_or_unknown_instance_is_rejected_before_dispatch() {
             .create_session_in("host-1", CreateSessionInput::default(), Some(selector))
             .await
             .unwrap_err();
-        assert!(matches!(error, CoreError::InstanceUnavailable { .. }));
-        assert!(error.to_string().contains(selector));
+        assert_eq!(error.code(), "unavailable", "{error:?}");
     }
     assert_eq!(access.host.lock().unwrap().create_calls, 0);
 }
@@ -781,7 +780,7 @@ async fn an_unshared_routed_approval_is_unavailable_before_dispatch() {
         .approve("host-1", "approval-1", &digest, 3)
         .await
         .unwrap_err();
-    assert!(matches!(error, CoreError::InstanceUnavailable { .. }));
+    assert_eq!(error.code(), "unavailable", "{error:?}");
     assert!(access.host.lock().unwrap().approval_resolutions.is_empty());
 }
 

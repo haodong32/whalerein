@@ -6,6 +6,7 @@ import WhaleReinMobile
 
 struct WorkingPreviewView: View {
     let bridge: AppStateBridge
+    var onInlineLayoutToggle: (() -> Void)? = nil
     @State private var reasoningExpanded = false
 
     private var live: LiveReplyState { bridge.live }
@@ -59,6 +60,7 @@ struct WorkingPreviewView: View {
             if showsStatusHeader {
                 Button {
                     if !live.reasoning.isEmpty {
+                        onInlineLayoutToggle?()
                         reasoningExpanded.toggle()
                     }
                 } label: {
@@ -100,7 +102,12 @@ struct WorkingPreviewView: View {
 
             if !live.text.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
-                    MarkdownView(text: live.text, messageId: "live", isStreaming: isActivelyStreaming)
+                    MarkdownView(
+                        text: live.text,
+                        messageId: "live",
+                        isStreaming: isActivelyStreaming,
+                        onInlineLayoutToggle: onInlineLayoutToggle
+                    )
                         .transaction { $0.animation = nil }
                     if isActivelyStreaming {
                         HStack(spacing: 6) {

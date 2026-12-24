@@ -16,12 +16,12 @@ import XCTest
 
 // MARK: - Composer bar
 
-/// Wrapper that owns the `@FocusState` binding `ComposerView` requires.
+/// Wrapper that owns the focus binding `ComposerView` requires.
 private struct ComposerHost: View {
     let bridge: AppStateBridge
     let delivery: AppDeliveryChoice
 
-    @FocusState private var focused: Bool
+    @State private var focused = false
 
     var body: some View {
         ComposerView(

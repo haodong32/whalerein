@@ -29,13 +29,6 @@ impl Core {
     }
 
     async fn list_agent_models(&self, host_id: &str, agent_id: String) -> CoreResult<ModelCatalog> {
-        if !self
-            .agent_capabilities(host_id, &agent_id)
-            .await?
-            .model_catalog
-        {
-            return Err(CoreError::Unsupported);
-        }
         let response = self
             .query(
                 host_id,
@@ -45,7 +38,14 @@ impl Core {
                     )),
                 },
             )
-            .await?;
+            .await
+            .map_err(|error| {
+                if error.code() == "unsupported_capability" {
+                    CoreError::Unsupported
+                } else {
+                    error
+                }
+            })?;
         match response.payload {
             Some(whalerein_proto::response_payload::Payload::ModelCatalog(catalog)) => {
                 Ok(catalog.into())
@@ -62,20 +62,9 @@ impl Core {
         Ok(agent_id)
     }
 
-    async fn session_agent_capabilities(
-        &self,
-        key: &SessionKey,
-    ) -> CoreResult<whalerein_proto::HostCapabilities> {
-        let agent_id = self.required_session_agent(key).await?;
-        self.agent_capabilities(&key.host_id, &agent_id).await
-    }
-
     /// Fetch a passive source observation without activating the session.
     pub async fn read_session_model(&self, key: &SessionKey) -> CoreResult<SessionModel> {
         self.authorized_session(key)?;
-        if !self.session_agent_capabilities(key).await?.model_read {
-            return Err(CoreError::Unsupported);
-        }
         let host = key.host_id.as_str();
         let session_id = key.session_id.as_str();
         let response = self
@@ -89,7 +78,14 @@ impl Core {
                     )),
                 },
             )
-            .await?;
+            .await
+            .map_err(|error| {
+                if error.code() == "unsupported_capability" {
+                    CoreError::Unsupported
+                } else {
+                    error
+                }
+            })?;
         match response.payload {
             Some(whalerein_proto::response_payload::Payload::SessionModel(model)) => {
                 Ok(model.into())
@@ -112,8 +108,8 @@ impl Core {
 
     /// Select a session model through one explicit source instance.
     ///
-    /// The existing per-session `model_selection` capability is still checked
-    /// before submission; a catalog capability alone never grants the write.
+    /// Submits `SelectSessionModel` directly in a single round trip; Host Hub
+    /// enforces per-session `model_selection` capability and Agent ownership.
     pub async fn select_session_model_in(
         &self,
         key: &SessionKey,
@@ -129,75 +125,6 @@ impl Core {
             None => None,
         };
         let session_id = key.session_id.as_str();
-        let response = self
-            .query(
-                host,
-                RequestPayload {
-                    payload: Some(whalerein_proto::request_payload::Payload::GetSession(
-                        GetSession {
-                            session_id: session_id.to_owned(),
-                        },
-                    )),
-                },
-            )
-            .await?;
-        let agent_id = match response.payload {
-            Some(whalerein_proto::response_payload::Payload::SessionInfo(session))
-                if session
-                    .source_capabilities
-                    .as_ref()
-                    .is_some_and(|capabilities| capabilities.model_selection) =>
-            {
-                session.instance_id
-            }
-            Some(whalerein_proto::response_payload::Payload::SessionInfo(_)) => {
-                return Err(CoreError::Unsupported);
-            }
-            _ => return Err(CoreError::ProtocolIncompatible),
-        };
-        if agent_id.is_empty() {
-            return Err(CoreError::ProtocolIncompatible);
-        }
-        if explicit_agent
-            .as_ref()
-            .is_some_and(|explicit| *explicit != agent_id)
-        {
-            return Err(CoreError::Conflict(
-                "the selected Agent does not own this session".into(),
-            ));
-        }
-        // Re-selecting the effective next model is a no-op: returning a
-        // synthesized receipt here avoids journaling a second indistinguishable
-        // pending command. A read failure is not proof of a mismatch, so it
-        // falls through to the normal submission path.
-        if let Ok(current) = self.read_session_model(key).await {
-            let same = current.next.as_ref().is_some_and(|next| {
-                next.provider == provider
-                    && next.model == model
-                    && next.effort.as_deref().unwrap_or("") == effort.unwrap_or("")
-            });
-            if same {
-                return Ok(CommandHandle {
-                    // No command identity is invented for a no-op.
-                    request_id: String::new(),
-                    command_id: String::new(),
-                    status: OnlineStatus::Succeeded,
-                    message_id: None,
-                    delivery_id: None,
-                    model_selection: Some(ModelSelectionReceipt {
-                        selected: Some(ModelChoice {
-                            provider: provider.to_owned(),
-                            model: model.to_owned(),
-                            effort: effort.map(str::to_owned),
-                        }),
-                        effect_scope: "session_and_source_default_attempt".into(),
-                        default_persistence: "unconfirmed".into(),
-                    }),
-                    lifecycle_receipt: None,
-                    question_receipt: None,
-                });
-            }
-        }
         let handle = self
             .control(
                 host,
@@ -209,13 +136,20 @@ impl Core {
                                 provider: provider.to_owned(),
                                 model: model.to_owned(),
                                 effort: effort.map(str::to_owned),
-                                instance_id: Some(agent_id),
+                                instance_id: explicit_agent,
                             },
                         ),
                     ),
                 },
             )
-            .await?;
+            .await
+            .map_err(|error| {
+                if error.code() == "unsupported_capability" {
+                    CoreError::Unsupported
+                } else {
+                    error
+                }
+            })?;
         if handle.status != OnlineStatus::HostAccepted {
             return Ok(handle);
         }

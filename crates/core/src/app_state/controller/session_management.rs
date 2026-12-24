@@ -213,7 +213,11 @@ impl AppController {
             return Ok(());
         };
         let key = session.key();
-        match self.shared.backend.load_model_catalog(&key).await {
+        let (catalog_result, model_result) = tokio::join!(
+            self.shared.backend.load_model_catalog(&key),
+            self.shared.backend.read_session_model(&key),
+        );
+        match catalog_result {
             Ok(catalog) => {
                 let apply = self
                     .persist_model_catalog(
@@ -243,7 +247,7 @@ impl AppController {
                 return Err(error);
             }
         }
-        if let Ok(model) = self.shared.backend.read_session_model(&key).await {
+        if let Ok(model) = model_result {
             self.shared.commit(&token, |state| {
                 state
                     .session_management
@@ -408,7 +412,7 @@ impl AppController {
                 self.shared.commit(&token, |state| {
                     state
                         .session_management
-                        .apply_agents(generation, host_id, agents)
+                        .apply_create_agents(generation, host_id, agents)
                 });
                 Ok(())
             }
@@ -417,7 +421,7 @@ impl AppController {
                 self.shared.commit(&token, |state| {
                     state
                         .session_management
-                        .fail_agents(generation, host_id, error.clone())
+                        .fail_create_agents(generation, host_id, error.clone())
                 });
                 Err(error)
             }
@@ -677,9 +681,15 @@ impl AppController {
                     });
                     return Err(error);
                 }
-                // Commit the receipt and open the read-back generation in one
-                // transaction so a passive model read started while the
-                // selection was in flight cannot overwrite the read-back.
+                // Commit the receipt, update the effective session model from
+                // `receipt.selected`, and advance the read-back generation in
+                // one atomic transaction so the UI clears its loading state and
+                // moves the active checkmark in the same snapshot.
+                let has_selected = handle
+                    .model_selection
+                    .as_ref()
+                    .and_then(|receipt| receipt.selected.as_ref())
+                    .is_some();
                 let Some(model_generation) = self
                     .shared
                     .commit(&token, |state| {
@@ -697,18 +707,23 @@ impl AppController {
                 else {
                     return Ok(());
                 };
-                if let Ok(model) = self.shared.backend.read_session_model(&session.key()).await {
-                    self.shared.commit(&token, |state| {
-                        if active {
-                            state
-                                .session_management
-                                .apply_session_model(model_generation, model)
-                        } else {
-                            state
-                                .session_management
-                                .apply_inspection_session_model(model_generation, model)
-                        }
-                    });
+                // Only fall back to a remote read-back when the receipt did not
+                // include the confirmed choice.
+                if !has_selected {
+                    if let Ok(model) = self.shared.backend.read_session_model(&session.key()).await
+                    {
+                        self.shared.commit(&token, |state| {
+                            if active {
+                                state
+                                    .session_management
+                                    .apply_session_model(model_generation, model)
+                            } else {
+                                state
+                                    .session_management
+                                    .apply_inspection_session_model(model_generation, model)
+                            }
+                        });
+                    }
                 }
                 Ok(())
             }
@@ -797,13 +812,34 @@ impl AppController {
         });
         match self.shared.backend.fork_session(&session.key()).await {
             Ok(outcome) => {
+                let inline_child = outcome
+                    .handle
+                    .lifecycle_receipt
+                    .as_ref()
+                    .and_then(|receipt| receipt.session.as_deref())
+                    .cloned();
                 let applied = self
                     .shared
                     .commit(&token, |state| {
-                        state.session_management.apply_fork(generation, &outcome)
+                        let applied = state.session_management.apply_fork(generation, &outcome);
+                        if applied {
+                            if let Some(summary) = inline_child.as_ref() {
+                                let detail = AppSessionDetail::from_summary(
+                                    &session.host_id,
+                                    summary.clone(),
+                                );
+                                state
+                                    .session_list
+                                    .upsert_row(&session.host_id, summary, &[]);
+                                state
+                                    .session_management
+                                    .apply_fork_child(generation, detail);
+                            }
+                        }
+                        applied
                     })
                     .unwrap_or(false);
-                if applied {
+                if applied && inline_child.is_none() {
                     self.insert_forked_row(&session.host_id, session);
                     self.load_fork_child(&token, &session.host_id, generation)
                         .await;

@@ -15,6 +15,7 @@ struct MessageRowView: View {
     var precedingWorkBlocks: [TimelineBlock] = []
     var expandedBlockIds: Set<String>? = nil
     var onToggleExpand: ((String) -> Void)? = nil
+    var onInlineLayoutToggle: (() -> Void)? = nil
     @State private var showsFailure = false
     @State private var showsSelectText = false
     @State private var copyFeedback = CopyFeedback()
@@ -303,7 +304,7 @@ struct MessageRowView: View {
     private func blockView(_ block: TimelineBlock) -> some View {
         switch block.payload {
         case .text(let text):
-            MarkdownView(text: text, messageId: item.itemId)
+            MarkdownView(text: text, messageId: item.itemId, onInlineLayoutToggle: onInlineLayoutToggle)
         case .notice(_, _, let summary):
             if let summary, !summary.isEmpty {
                 Text(verbatim: summary)

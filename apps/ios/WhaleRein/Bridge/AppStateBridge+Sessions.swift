@@ -411,7 +411,6 @@ extension AppStateBridge {
     }
 
     func loadCreateSupport(hostId: String) async {
-        await dispatchBestEffort(.loadSessionCreateSupport(hostId: hostId))
         await dispatchBestEffort(.loadSessionCreateAgents(hostId: hostId))
         refresh(.sessionManagement)
     }
@@ -455,9 +454,12 @@ extension AppStateBridge {
                 || current?.picker?.stale == true
         }
         if includeCatalog, needsCatalog {
-            await dispatchBestEffort(.loadSessionModelCatalog(session: ref))
+            async let catalogLoad: Void = dispatchBestEffort(.loadSessionModelCatalog(session: ref))
+            async let modelLoad: Void = dispatchBestEffort(.loadSessionModel(session: ref))
+            _ = await (catalogLoad, modelLoad)
+        } else {
+            await dispatchBestEffort(.loadSessionModel(session: ref))
         }
-        await dispatchBestEffort(.loadSessionModel(session: ref))
         refresh(.sessionManagement)
     }
 

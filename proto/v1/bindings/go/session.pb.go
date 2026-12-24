@@ -3031,6 +3031,8 @@ type LifecycleReceipt struct {
 	ReconcileKey  string `protobuf:"bytes,11,opt,name=reconcile_key,json=reconcileKey,proto3" json:"reconcile_key,omitempty"`
 	// Bounded, redacted warning text; never contains native error details.
 	WarningDetail *string `protobuf:"bytes,12,opt,name=warning_detail,json=warningDetail,proto3,oneof" json:"warning_detail,omitempty"`
+	// Confirmed child or created session summary, avoiding a post-mutation GetSession RTT.
+	Session       *SessionSummary `protobuf:"bytes,13,opt,name=session,proto3,oneof" json:"session,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3147,6 +3149,13 @@ func (x *LifecycleReceipt) GetWarningDetail() string {
 		return *x.WarningDetail
 	}
 	return ""
+}
+
+func (x *LifecycleReceipt) GetSession() *SessionSummary {
+	if x != nil {
+		return x.Session
+	}
+	return nil
 }
 
 type ListSessions struct {
@@ -5824,6 +5833,8 @@ type SourceCapabilities struct {
 	HistoryExact             bool `protobuf:"varint,12,opt,name=history_exact,json=historyExact,proto3" json:"history_exact,omitempty"`
 	SendFollowup             bool `protobuf:"varint,13,opt,name=send_followup,json=sendFollowup,proto3" json:"send_followup,omitempty"`
 	ModelSelection           bool `protobuf:"varint,200,opt,name=model_selection,json=modelSelection,proto3" json:"model_selection,omitempty"`
+	ModelCatalog             bool `protobuf:"varint,201,opt,name=model_catalog,json=modelCatalog,proto3" json:"model_catalog,omitempty"`
+	ModelRead                bool `protobuf:"varint,202,opt,name=model_read,json=modelRead,proto3" json:"model_read,omitempty"`
 	PendingQueueRead         bool `protobuf:"varint,280,opt,name=pending_queue_read,json=pendingQueueRead,proto3" json:"pending_queue_read,omitempty"`
 	PendingQueueEdit         bool `protobuf:"varint,281,opt,name=pending_queue_edit,json=pendingQueueEdit,proto3" json:"pending_queue_edit,omitempty"`
 	PendingQueueRemove       bool `protobuf:"varint,282,opt,name=pending_queue_remove,json=pendingQueueRemove,proto3" json:"pending_queue_remove,omitempty"`
@@ -5832,6 +5843,7 @@ type SourceCapabilities struct {
 	QuestionsAnswerOpen      bool `protobuf:"varint,261,opt,name=questions_answer_open,json=questionsAnswerOpen,proto3" json:"questions_answer_open,omitempty"`
 	QuestionsAnswerContinued bool `protobuf:"varint,262,opt,name=questions_answer_continued,json=questionsAnswerContinued,proto3" json:"questions_answer_continued,omitempty"`
 	SessionFork              bool `protobuf:"varint,300,opt,name=session_fork,json=sessionFork,proto3" json:"session_fork,omitempty"`
+	SessionCreate            bool `protobuf:"varint,301,opt,name=session_create,json=sessionCreate,proto3" json:"session_create,omitempty"`
 	unknownFields            protoimpl.UnknownFields
 	sizeCache                protoimpl.SizeCache
 }
@@ -5964,6 +5976,20 @@ func (x *SourceCapabilities) GetModelSelection() bool {
 	return false
 }
 
+func (x *SourceCapabilities) GetModelCatalog() bool {
+	if x != nil {
+		return x.ModelCatalog
+	}
+	return false
+}
+
+func (x *SourceCapabilities) GetModelRead() bool {
+	if x != nil {
+		return x.ModelRead
+	}
+	return false
+}
+
 func (x *SourceCapabilities) GetPendingQueueRead() bool {
 	if x != nil {
 		return x.PendingQueueRead
@@ -6016,6 +6042,13 @@ func (x *SourceCapabilities) GetQuestionsAnswerContinued() bool {
 func (x *SourceCapabilities) GetSessionFork() bool {
 	if x != nil {
 		return x.SessionFork
+	}
+	return false
+}
+
+func (x *SourceCapabilities) GetSessionCreate() bool {
+	if x != nil {
+		return x.SessionCreate
 	}
 	return false
 }
@@ -9800,7 +9833,7 @@ const file_session_proto_rawDesc = "" +
 	"\x04_cwdB\x0f\n" +
 	"\r_workspace_idB\x0f\n" +
 	"\r_agent_presetB\x17\n" +
-	"\x15_preferred_session_id\"\xe7\x03\n" +
+	"\x15_preferred_session_id\"\xb0\x04\n" +
 	"\x10LifecycleReceipt\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1c\n" +
@@ -9816,8 +9849,11 @@ const file_session_proto_rawDesc = "" +
 	"\x0ereconcile_mode\x18\n" +
 	" \x01(\tR\rreconcileMode\x12#\n" +
 	"\rreconcile_key\x18\v \x01(\tR\freconcileKey\x12*\n" +
-	"\x0ewarning_detail\x18\f \x01(\tH\x00R\rwarningDetail\x88\x01\x01B\x11\n" +
-	"\x0f_warning_detail\"\x8b\x02\n" +
+	"\x0ewarning_detail\x18\f \x01(\tH\x00R\rwarningDetail\x88\x01\x01\x12;\n" +
+	"\asession\x18\r \x01(\v2\x1c.whalerein.v1.SessionSummaryH\x01R\asession\x88\x01\x01B\x11\n" +
+	"\x0f_warning_detailB\n" +
+	"\n" +
+	"\b_session\"\x8b\x02\n" +
 	"\fListSessions\x12$\n" +
 	"\vinstance_id\x18\x01 \x01(\tH\x00R\n" +
 	"instanceId\x88\x01\x01\x12\x1b\n" +
@@ -10057,7 +10093,7 @@ const file_session_proto_rawDesc = "" +
 	"SessionKey\x12\x17\n" +
 	"\ahost_id\x18\x01 \x01(\tR\x06hostId\x12\x1d\n" +
 	"\n" +
-	"session_id\x18\x02 \x01(\tR\tsessionId\"\xb1\a\n" +
+	"session_id\x18\x02 \x01(\tR\tsessionId\"\x9f\b\n" +
 	"\x12SourceCapabilities\x12\x18\n" +
 	"\ahistory\x18\x01 \x01(\bR\ahistory\x12+\n" +
 	"\x11resumable_history\x18\x02 \x01(\bR\x10resumableHistory\x12\x1b\n" +
@@ -10073,7 +10109,10 @@ const file_session_proto_rawDesc = "" +
 	"\fhistory_page\x18\v \x01(\bR\vhistoryPage\x12#\n" +
 	"\rhistory_exact\x18\f \x01(\bR\fhistoryExact\x12#\n" +
 	"\rsend_followup\x18\r \x01(\bR\fsendFollowup\x12(\n" +
-	"\x0fmodel_selection\x18\xc8\x01 \x01(\bR\x0emodelSelection\x12-\n" +
+	"\x0fmodel_selection\x18\xc8\x01 \x01(\bR\x0emodelSelection\x12$\n" +
+	"\rmodel_catalog\x18\xc9\x01 \x01(\bR\fmodelCatalog\x12\x1e\n" +
+	"\n" +
+	"model_read\x18\xca\x01 \x01(\bR\tmodelRead\x12-\n" +
 	"\x12pending_queue_read\x18\x98\x02 \x01(\bR\x10pendingQueueRead\x12-\n" +
 	"\x12pending_queue_edit\x18\x99\x02 \x01(\bR\x10pendingQueueEdit\x121\n" +
 	"\x14pending_queue_remove\x18\x9a\x02 \x01(\bR\x12pendingQueueRemove\x12/\n" +
@@ -10081,7 +10120,8 @@ const file_session_proto_rawDesc = "" +
 	"\x0equestions_read\x18\x84\x02 \x01(\bR\rquestionsRead\x123\n" +
 	"\x15questions_answer_open\x18\x85\x02 \x01(\bR\x13questionsAnswerOpen\x12=\n" +
 	"\x1aquestions_answer_continued\x18\x86\x02 \x01(\bR\x18questionsAnswerContinued\x12\"\n" +
-	"\fsession_fork\x18\xac\x02 \x01(\bR\vsessionFork\"\x9c\x04\n" +
+	"\fsession_fork\x18\xac\x02 \x01(\bR\vsessionFork\x12&\n" +
+	"\x0esession_create\x18\xad\x02 \x01(\bR\rsessionCreate\"\x9c\x04\n" +
 	"\x0eSourceInstance\x12\x19\n" +
 	"\bagent_id\x18\x01 \x01(\tR\aagentId\x12\x18\n" +
 	"\aproduct\x18\x02 \x01(\tR\aproduct\x12\x12\n" +
@@ -10709,114 +10749,115 @@ var file_session_proto_depIdxs = []int32{
 	24,  // 69: whalerein.v1.SessionModel.next:type_name -> whalerein.v1.ModelChoice
 	24,  // 70: whalerein.v1.ModelSelectionReceipt.selected:type_name -> whalerein.v1.ModelChoice
 	0,   // 71: whalerein.v1.LifecycleReceipt.disposition:type_name -> whalerein.v1.LifecycleDisposition
-	129, // 72: whalerein.v1.QuestionLocalizedText.translations:type_name -> whalerein.v1.QuestionLocalizedText.TranslationsEntry
-	39,  // 73: whalerein.v1.QuestionDisplay.question:type_name -> whalerein.v1.QuestionLocalizedText
-	39,  // 74: whalerein.v1.QuestionDisplay.detail:type_name -> whalerein.v1.QuestionLocalizedText
-	39,  // 75: whalerein.v1.QuestionDisplay.approve:type_name -> whalerein.v1.QuestionLocalizedText
-	40,  // 76: whalerein.v1.QuestionIntent.subject:type_name -> whalerein.v1.QuestionSubject
-	41,  // 77: whalerein.v1.QuestionIntent.display:type_name -> whalerein.v1.QuestionDisplay
-	38,  // 78: whalerein.v1.QuestionItem.options:type_name -> whalerein.v1.QuestionOption
-	42,  // 79: whalerein.v1.QuestionItem.intent:type_name -> whalerein.v1.QuestionIntent
-	131, // 80: whalerein.v1.QuestionDescriptor.availability:type_name -> whalerein.v1.QuestionAvailability
-	45,  // 81: whalerein.v1.QuestionDescriptor.stamp:type_name -> whalerein.v1.QuestionStamp
-	1,   // 82: whalerein.v1.QuestionBatch.phase:type_name -> whalerein.v1.QuestionPhase
-	43,  // 83: whalerein.v1.QuestionBatch.questions:type_name -> whalerein.v1.QuestionItem
-	47,  // 84: whalerein.v1.QuestionPage.batches:type_name -> whalerein.v1.QuestionBatch
-	45,  // 85: whalerein.v1.QuestionPage.stamp:type_name -> whalerein.v1.QuestionStamp
-	1,   // 86: whalerein.v1.AnswerQuestion.expected_phase:type_name -> whalerein.v1.QuestionPhase
-	44,  // 87: whalerein.v1.AnswerQuestion.answers:type_name -> whalerein.v1.QuestionAnswerItem
-	1,   // 88: whalerein.v1.QuestionReceipt.phase:type_name -> whalerein.v1.QuestionPhase
-	71,  // 89: whalerein.v1.ApprovalList.approvals:type_name -> whalerein.v1.Approval
-	3,   // 90: whalerein.v1.SendMessage.delivery_mode:type_name -> whalerein.v1.DeliveryMode
-	62,  // 91: whalerein.v1.SendMessage.images:type_name -> whalerein.v1.ImageInput
-	132, // 92: whalerein.v1.ResolveApproval.decision:type_name -> whalerein.v1.ApprovalDecision
-	76,  // 93: whalerein.v1.SessionSummary.source_capabilities:type_name -> whalerein.v1.SourceCapabilities
-	67,  // 94: whalerein.v1.SessionList.sessions:type_name -> whalerein.v1.SessionSummary
-	37,  // 95: whalerein.v1.SessionList.workspaces:type_name -> whalerein.v1.WorkspaceSummary
-	133, // 96: whalerein.v1.CommandResult.status:type_name -> whalerein.v1.OnlineStatus
-	130, // 97: whalerein.v1.CommandResult.error_code:type_name -> whalerein.v1.ErrorCode
-	134, // 98: whalerein.v1.Approval.state:type_name -> whalerein.v1.ApprovalState
-	132, // 99: whalerein.v1.Approval.decision:type_name -> whalerein.v1.ApprovalDecision
-	135, // 100: whalerein.v1.Approval.review_availability:type_name -> whalerein.v1.ApprovalReviewAvailability
-	111, // 101: whalerein.v1.EventPayload.update:type_name -> whalerein.v1.SessionUpdate
-	74,  // 102: whalerein.v1.EventPayload.watch_closed:type_name -> whalerein.v1.WatchClosed
-	72,  // 103: whalerein.v1.EventPayload.catalog_changed:type_name -> whalerein.v1.HostCatalogChanged
-	75,  // 104: whalerein.v1.WatchClosed.session:type_name -> whalerein.v1.SessionKey
-	3,   // 105: whalerein.v1.SourceCapabilities.delivery_modes:type_name -> whalerein.v1.DeliveryMode
-	2,   // 106: whalerein.v1.SourceInstance.availability:type_name -> whalerein.v1.SourceAvailability
-	76,  // 107: whalerein.v1.SourceInstance.capabilities:type_name -> whalerein.v1.SourceCapabilities
-	77,  // 108: whalerein.v1.SourceCatalog.instances:type_name -> whalerein.v1.SourceInstance
-	7,   // 109: whalerein.v1.LiveBlockDelta.kind:type_name -> whalerein.v1.BlockKind
-	7,   // 110: whalerein.v1.LiveBlockReset.kind:type_name -> whalerein.v1.BlockKind
-	83,  // 111: whalerein.v1.ToolResultPart.text:type_name -> whalerein.v1.TextContent
-	90,  // 112: whalerein.v1.ToolResultPart.attachment:type_name -> whalerein.v1.AttachmentContent
-	8,   // 113: whalerein.v1.ToolActivity.stages:type_name -> whalerein.v1.ToolStage
-	87,  // 114: whalerein.v1.ToolActivity.result:type_name -> whalerein.v1.ToolResultPart
-	9,   // 115: whalerein.v1.ToolActivity.outcome:type_name -> whalerein.v1.ToolOutcome
-	43,  // 116: whalerein.v1.ToolActivity.questions:type_name -> whalerein.v1.QuestionItem
-	10,  // 117: whalerein.v1.NoticeContent.category:type_name -> whalerein.v1.NoticeCategory
-	11,  // 118: whalerein.v1.NoticeContent.state:type_name -> whalerein.v1.NoticeState
-	83,  // 119: whalerein.v1.ContentBlock.text:type_name -> whalerein.v1.TextContent
-	88,  // 120: whalerein.v1.ContentBlock.tool_activity:type_name -> whalerein.v1.ToolActivity
-	89,  // 121: whalerein.v1.ContentBlock.notice:type_name -> whalerein.v1.NoticeContent
-	90,  // 122: whalerein.v1.ContentBlock.attachment:type_name -> whalerein.v1.AttachmentContent
-	84,  // 123: whalerein.v1.ContentBlock.reasoning:type_name -> whalerein.v1.ReasoningContent
-	4,   // 124: whalerein.v1.ConversationMessage.role:type_name -> whalerein.v1.MessageRole
-	91,  // 125: whalerein.v1.ConversationMessage.blocks:type_name -> whalerein.v1.ContentBlock
-	92,  // 126: whalerein.v1.MessageUpsert.message:type_name -> whalerein.v1.ConversationMessage
-	82,  // 127: whalerein.v1.MessageUpsert.origin:type_name -> whalerein.v1.AttemptRef
-	93,  // 128: whalerein.v1.HistoryBatch.changes:type_name -> whalerein.v1.MessageUpsert
-	75,  // 129: whalerein.v1.CommittedMessageRef.session:type_name -> whalerein.v1.SessionKey
-	95,  // 130: whalerein.v1.HistoryRead.page:type_name -> whalerein.v1.HistoryPageSelection
-	96,  // 131: whalerein.v1.HistoryRead.exact:type_name -> whalerein.v1.CommittedMessageRef
-	12,  // 132: whalerein.v1.HistoryRead.source:type_name -> whalerein.v1.HistorySource
-	75,  // 133: whalerein.v1.HistoryPage.session:type_name -> whalerein.v1.SessionKey
-	94,  // 134: whalerein.v1.HistoryPage.batch:type_name -> whalerein.v1.HistoryBatch
-	12,  // 135: whalerein.v1.HistoryPage.source:type_name -> whalerein.v1.HistorySource
-	136, // 136: whalerein.v1.AttachmentObject.object:type_name -> whalerein.v1.PayloadReference
-	75,  // 137: whalerein.v1.AttachmentMetadata.session:type_name -> whalerein.v1.SessionKey
-	99,  // 138: whalerein.v1.AttachmentMetadata.policy:type_name -> whalerein.v1.AttachmentPolicy
-	100, // 139: whalerein.v1.AttachmentMetadata.object:type_name -> whalerein.v1.AttachmentObject
-	75,  // 140: whalerein.v1.OpenAttachment.session:type_name -> whalerein.v1.SessionKey
-	101, // 141: whalerein.v1.OpenAttachmentResult.attachment:type_name -> whalerein.v1.AttachmentMetadata
-	13,  // 142: whalerein.v1.MessageReply.state:type_name -> whalerein.v1.MessageReplyState
-	96,  // 143: whalerein.v1.MessageReply.committed:type_name -> whalerein.v1.CommittedMessageRef
-	15,  // 144: whalerein.v1.MessageReply.pending_input:type_name -> whalerein.v1.InputKind
-	6,   // 145: whalerein.v1.AttemptEnded.outcome:type_name -> whalerein.v1.AttemptOutcome
-	82,  // 146: whalerein.v1.LiveFrame.attempt:type_name -> whalerein.v1.AttemptRef
-	106, // 147: whalerein.v1.LiveFrame.started:type_name -> whalerein.v1.AttemptStarted
-	85,  // 148: whalerein.v1.LiveFrame.delta:type_name -> whalerein.v1.LiveBlockDelta
-	86,  // 149: whalerein.v1.LiveFrame.reset:type_name -> whalerein.v1.LiveBlockReset
-	107, // 150: whalerein.v1.LiveFrame.ended:type_name -> whalerein.v1.AttemptEnded
-	75,  // 151: whalerein.v1.SessionState.session:type_name -> whalerein.v1.SessionKey
-	5,   // 152: whalerein.v1.SessionState.run_phase:type_name -> whalerein.v1.RunPhase
-	46,  // 153: whalerein.v1.SessionState.questions:type_name -> whalerein.v1.QuestionDescriptor
-	75,  // 154: whalerein.v1.SessionUpdate.session:type_name -> whalerein.v1.SessionKey
-	94,  // 155: whalerein.v1.SessionUpdate.history:type_name -> whalerein.v1.HistoryBatch
-	108, // 156: whalerein.v1.SessionUpdate.live:type_name -> whalerein.v1.LiveFrame
-	109, // 157: whalerein.v1.SessionUpdate.state:type_name -> whalerein.v1.SessionState
-	110, // 158: whalerein.v1.SessionUpdate.reset:type_name -> whalerein.v1.HistoryReset
-	46,  // 159: whalerein.v1.SessionUpdate.questions:type_name -> whalerein.v1.QuestionDescriptor
-	112, // 160: whalerein.v1.WatchSession.interests:type_name -> whalerein.v1.ObservationInterests
-	109, // 161: whalerein.v1.WatchReady.state:type_name -> whalerein.v1.SessionState
-	46,  // 162: whalerein.v1.WatchReady.questions:type_name -> whalerein.v1.QuestionDescriptor
-	5,   // 163: whalerein.v1.VersionCheck.run_phase:type_name -> whalerein.v1.RunPhase
-	46,  // 164: whalerein.v1.VersionCheck.questions:type_name -> whalerein.v1.QuestionDescriptor
-	116, // 165: whalerein.v1.VersionChecks.checks:type_name -> whalerein.v1.VersionCheck
-	15,  // 166: whalerein.v1.SessionWaitState.pending_input:type_name -> whalerein.v1.InputKind
-	14,  // 167: whalerein.v1.SessionWaitResult.reason:type_name -> whalerein.v1.WaitReason
-	122, // 168: whalerein.v1.SessionWaitResult.state:type_name -> whalerein.v1.SessionWaitState
-	122, // 169: whalerein.v1.SessionWaitStateResult.state:type_name -> whalerein.v1.SessionWaitState
-	16,  // 170: whalerein.v1.PendingQueueItem.placement:type_name -> whalerein.v1.QueuePlacement
-	91,  // 171: whalerein.v1.PendingQueueItem.blocks:type_name -> whalerein.v1.ContentBlock
-	17,  // 172: whalerein.v1.PendingQueueItem.actions:type_name -> whalerein.v1.QueueAction
-	126, // 173: whalerein.v1.PendingQueue.items:type_name -> whalerein.v1.PendingQueueItem
-	17,  // 174: whalerein.v1.UpdatePendingQueue.action:type_name -> whalerein.v1.QueueAction
-	175, // [175:175] is the sub-list for method output_type
-	175, // [175:175] is the sub-list for method input_type
-	175, // [175:175] is the sub-list for extension type_name
-	175, // [175:175] is the sub-list for extension extendee
-	0,   // [0:175] is the sub-list for field type_name
+	67,  // 72: whalerein.v1.LifecycleReceipt.session:type_name -> whalerein.v1.SessionSummary
+	129, // 73: whalerein.v1.QuestionLocalizedText.translations:type_name -> whalerein.v1.QuestionLocalizedText.TranslationsEntry
+	39,  // 74: whalerein.v1.QuestionDisplay.question:type_name -> whalerein.v1.QuestionLocalizedText
+	39,  // 75: whalerein.v1.QuestionDisplay.detail:type_name -> whalerein.v1.QuestionLocalizedText
+	39,  // 76: whalerein.v1.QuestionDisplay.approve:type_name -> whalerein.v1.QuestionLocalizedText
+	40,  // 77: whalerein.v1.QuestionIntent.subject:type_name -> whalerein.v1.QuestionSubject
+	41,  // 78: whalerein.v1.QuestionIntent.display:type_name -> whalerein.v1.QuestionDisplay
+	38,  // 79: whalerein.v1.QuestionItem.options:type_name -> whalerein.v1.QuestionOption
+	42,  // 80: whalerein.v1.QuestionItem.intent:type_name -> whalerein.v1.QuestionIntent
+	131, // 81: whalerein.v1.QuestionDescriptor.availability:type_name -> whalerein.v1.QuestionAvailability
+	45,  // 82: whalerein.v1.QuestionDescriptor.stamp:type_name -> whalerein.v1.QuestionStamp
+	1,   // 83: whalerein.v1.QuestionBatch.phase:type_name -> whalerein.v1.QuestionPhase
+	43,  // 84: whalerein.v1.QuestionBatch.questions:type_name -> whalerein.v1.QuestionItem
+	47,  // 85: whalerein.v1.QuestionPage.batches:type_name -> whalerein.v1.QuestionBatch
+	45,  // 86: whalerein.v1.QuestionPage.stamp:type_name -> whalerein.v1.QuestionStamp
+	1,   // 87: whalerein.v1.AnswerQuestion.expected_phase:type_name -> whalerein.v1.QuestionPhase
+	44,  // 88: whalerein.v1.AnswerQuestion.answers:type_name -> whalerein.v1.QuestionAnswerItem
+	1,   // 89: whalerein.v1.QuestionReceipt.phase:type_name -> whalerein.v1.QuestionPhase
+	71,  // 90: whalerein.v1.ApprovalList.approvals:type_name -> whalerein.v1.Approval
+	3,   // 91: whalerein.v1.SendMessage.delivery_mode:type_name -> whalerein.v1.DeliveryMode
+	62,  // 92: whalerein.v1.SendMessage.images:type_name -> whalerein.v1.ImageInput
+	132, // 93: whalerein.v1.ResolveApproval.decision:type_name -> whalerein.v1.ApprovalDecision
+	76,  // 94: whalerein.v1.SessionSummary.source_capabilities:type_name -> whalerein.v1.SourceCapabilities
+	67,  // 95: whalerein.v1.SessionList.sessions:type_name -> whalerein.v1.SessionSummary
+	37,  // 96: whalerein.v1.SessionList.workspaces:type_name -> whalerein.v1.WorkspaceSummary
+	133, // 97: whalerein.v1.CommandResult.status:type_name -> whalerein.v1.OnlineStatus
+	130, // 98: whalerein.v1.CommandResult.error_code:type_name -> whalerein.v1.ErrorCode
+	134, // 99: whalerein.v1.Approval.state:type_name -> whalerein.v1.ApprovalState
+	132, // 100: whalerein.v1.Approval.decision:type_name -> whalerein.v1.ApprovalDecision
+	135, // 101: whalerein.v1.Approval.review_availability:type_name -> whalerein.v1.ApprovalReviewAvailability
+	111, // 102: whalerein.v1.EventPayload.update:type_name -> whalerein.v1.SessionUpdate
+	74,  // 103: whalerein.v1.EventPayload.watch_closed:type_name -> whalerein.v1.WatchClosed
+	72,  // 104: whalerein.v1.EventPayload.catalog_changed:type_name -> whalerein.v1.HostCatalogChanged
+	75,  // 105: whalerein.v1.WatchClosed.session:type_name -> whalerein.v1.SessionKey
+	3,   // 106: whalerein.v1.SourceCapabilities.delivery_modes:type_name -> whalerein.v1.DeliveryMode
+	2,   // 107: whalerein.v1.SourceInstance.availability:type_name -> whalerein.v1.SourceAvailability
+	76,  // 108: whalerein.v1.SourceInstance.capabilities:type_name -> whalerein.v1.SourceCapabilities
+	77,  // 109: whalerein.v1.SourceCatalog.instances:type_name -> whalerein.v1.SourceInstance
+	7,   // 110: whalerein.v1.LiveBlockDelta.kind:type_name -> whalerein.v1.BlockKind
+	7,   // 111: whalerein.v1.LiveBlockReset.kind:type_name -> whalerein.v1.BlockKind
+	83,  // 112: whalerein.v1.ToolResultPart.text:type_name -> whalerein.v1.TextContent
+	90,  // 113: whalerein.v1.ToolResultPart.attachment:type_name -> whalerein.v1.AttachmentContent
+	8,   // 114: whalerein.v1.ToolActivity.stages:type_name -> whalerein.v1.ToolStage
+	87,  // 115: whalerein.v1.ToolActivity.result:type_name -> whalerein.v1.ToolResultPart
+	9,   // 116: whalerein.v1.ToolActivity.outcome:type_name -> whalerein.v1.ToolOutcome
+	43,  // 117: whalerein.v1.ToolActivity.questions:type_name -> whalerein.v1.QuestionItem
+	10,  // 118: whalerein.v1.NoticeContent.category:type_name -> whalerein.v1.NoticeCategory
+	11,  // 119: whalerein.v1.NoticeContent.state:type_name -> whalerein.v1.NoticeState
+	83,  // 120: whalerein.v1.ContentBlock.text:type_name -> whalerein.v1.TextContent
+	88,  // 121: whalerein.v1.ContentBlock.tool_activity:type_name -> whalerein.v1.ToolActivity
+	89,  // 122: whalerein.v1.ContentBlock.notice:type_name -> whalerein.v1.NoticeContent
+	90,  // 123: whalerein.v1.ContentBlock.attachment:type_name -> whalerein.v1.AttachmentContent
+	84,  // 124: whalerein.v1.ContentBlock.reasoning:type_name -> whalerein.v1.ReasoningContent
+	4,   // 125: whalerein.v1.ConversationMessage.role:type_name -> whalerein.v1.MessageRole
+	91,  // 126: whalerein.v1.ConversationMessage.blocks:type_name -> whalerein.v1.ContentBlock
+	92,  // 127: whalerein.v1.MessageUpsert.message:type_name -> whalerein.v1.ConversationMessage
+	82,  // 128: whalerein.v1.MessageUpsert.origin:type_name -> whalerein.v1.AttemptRef
+	93,  // 129: whalerein.v1.HistoryBatch.changes:type_name -> whalerein.v1.MessageUpsert
+	75,  // 130: whalerein.v1.CommittedMessageRef.session:type_name -> whalerein.v1.SessionKey
+	95,  // 131: whalerein.v1.HistoryRead.page:type_name -> whalerein.v1.HistoryPageSelection
+	96,  // 132: whalerein.v1.HistoryRead.exact:type_name -> whalerein.v1.CommittedMessageRef
+	12,  // 133: whalerein.v1.HistoryRead.source:type_name -> whalerein.v1.HistorySource
+	75,  // 134: whalerein.v1.HistoryPage.session:type_name -> whalerein.v1.SessionKey
+	94,  // 135: whalerein.v1.HistoryPage.batch:type_name -> whalerein.v1.HistoryBatch
+	12,  // 136: whalerein.v1.HistoryPage.source:type_name -> whalerein.v1.HistorySource
+	136, // 137: whalerein.v1.AttachmentObject.object:type_name -> whalerein.v1.PayloadReference
+	75,  // 138: whalerein.v1.AttachmentMetadata.session:type_name -> whalerein.v1.SessionKey
+	99,  // 139: whalerein.v1.AttachmentMetadata.policy:type_name -> whalerein.v1.AttachmentPolicy
+	100, // 140: whalerein.v1.AttachmentMetadata.object:type_name -> whalerein.v1.AttachmentObject
+	75,  // 141: whalerein.v1.OpenAttachment.session:type_name -> whalerein.v1.SessionKey
+	101, // 142: whalerein.v1.OpenAttachmentResult.attachment:type_name -> whalerein.v1.AttachmentMetadata
+	13,  // 143: whalerein.v1.MessageReply.state:type_name -> whalerein.v1.MessageReplyState
+	96,  // 144: whalerein.v1.MessageReply.committed:type_name -> whalerein.v1.CommittedMessageRef
+	15,  // 145: whalerein.v1.MessageReply.pending_input:type_name -> whalerein.v1.InputKind
+	6,   // 146: whalerein.v1.AttemptEnded.outcome:type_name -> whalerein.v1.AttemptOutcome
+	82,  // 147: whalerein.v1.LiveFrame.attempt:type_name -> whalerein.v1.AttemptRef
+	106, // 148: whalerein.v1.LiveFrame.started:type_name -> whalerein.v1.AttemptStarted
+	85,  // 149: whalerein.v1.LiveFrame.delta:type_name -> whalerein.v1.LiveBlockDelta
+	86,  // 150: whalerein.v1.LiveFrame.reset:type_name -> whalerein.v1.LiveBlockReset
+	107, // 151: whalerein.v1.LiveFrame.ended:type_name -> whalerein.v1.AttemptEnded
+	75,  // 152: whalerein.v1.SessionState.session:type_name -> whalerein.v1.SessionKey
+	5,   // 153: whalerein.v1.SessionState.run_phase:type_name -> whalerein.v1.RunPhase
+	46,  // 154: whalerein.v1.SessionState.questions:type_name -> whalerein.v1.QuestionDescriptor
+	75,  // 155: whalerein.v1.SessionUpdate.session:type_name -> whalerein.v1.SessionKey
+	94,  // 156: whalerein.v1.SessionUpdate.history:type_name -> whalerein.v1.HistoryBatch
+	108, // 157: whalerein.v1.SessionUpdate.live:type_name -> whalerein.v1.LiveFrame
+	109, // 158: whalerein.v1.SessionUpdate.state:type_name -> whalerein.v1.SessionState
+	110, // 159: whalerein.v1.SessionUpdate.reset:type_name -> whalerein.v1.HistoryReset
+	46,  // 160: whalerein.v1.SessionUpdate.questions:type_name -> whalerein.v1.QuestionDescriptor
+	112, // 161: whalerein.v1.WatchSession.interests:type_name -> whalerein.v1.ObservationInterests
+	109, // 162: whalerein.v1.WatchReady.state:type_name -> whalerein.v1.SessionState
+	46,  // 163: whalerein.v1.WatchReady.questions:type_name -> whalerein.v1.QuestionDescriptor
+	5,   // 164: whalerein.v1.VersionCheck.run_phase:type_name -> whalerein.v1.RunPhase
+	46,  // 165: whalerein.v1.VersionCheck.questions:type_name -> whalerein.v1.QuestionDescriptor
+	116, // 166: whalerein.v1.VersionChecks.checks:type_name -> whalerein.v1.VersionCheck
+	15,  // 167: whalerein.v1.SessionWaitState.pending_input:type_name -> whalerein.v1.InputKind
+	14,  // 168: whalerein.v1.SessionWaitResult.reason:type_name -> whalerein.v1.WaitReason
+	122, // 169: whalerein.v1.SessionWaitResult.state:type_name -> whalerein.v1.SessionWaitState
+	122, // 170: whalerein.v1.SessionWaitStateResult.state:type_name -> whalerein.v1.SessionWaitState
+	16,  // 171: whalerein.v1.PendingQueueItem.placement:type_name -> whalerein.v1.QueuePlacement
+	91,  // 172: whalerein.v1.PendingQueueItem.blocks:type_name -> whalerein.v1.ContentBlock
+	17,  // 173: whalerein.v1.PendingQueueItem.actions:type_name -> whalerein.v1.QueueAction
+	126, // 174: whalerein.v1.PendingQueue.items:type_name -> whalerein.v1.PendingQueueItem
+	17,  // 175: whalerein.v1.UpdatePendingQueue.action:type_name -> whalerein.v1.QueueAction
+	176, // [176:176] is the sub-list for method output_type
+	176, // [176:176] is the sub-list for method input_type
+	176, // [176:176] is the sub-list for extension type_name
+	176, // [176:176] is the sub-list for extension extendee
+	0,   // [0:176] is the sub-list for field type_name
 }
 
 func init() { file_session_proto_init() }

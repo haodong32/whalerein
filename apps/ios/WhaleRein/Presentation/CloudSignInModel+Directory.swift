@@ -52,12 +52,7 @@ extension CloudSignInModel {
     }
 
     static func isHostOnline(_ host: CloudDirectoryHost) -> Bool {
-        switch host.access {
-        case .authorized(let online), .eligible(let online):
-            return online
-        case .unavailable:
-            return false
-        }
+        host.online
     }
 
     static func landingRoute(for hosts: [CloudDirectoryHost]) -> CloudLandingRoute {

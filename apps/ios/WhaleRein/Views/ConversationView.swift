@@ -17,7 +17,7 @@ struct ConversationView: View {
     var onShowDetails: () -> Void = {}
     var onFork: () -> Void = {}
 
-    @FocusState private var composerFocused: Bool
+    @State private var composerFocused = false
     @State private var transcriptNearBottom = true
     @State private var hasUnreadBelow = false
     @State private var transcriptReady = false
@@ -64,6 +64,8 @@ struct ConversationView: View {
                         focused: $composerFocused
                     )
                     .modifier(ComposerBackdropModifier())
+                    .opacity(isEmpty || transcriptReady ? 1 : 0)
+                    .allowsHitTesting(isEmpty || transcriptReady)
                     .onGeometryChange(for: CGFloat.self) { proxy in
                         proxy.size.height
                     } action: { height in
@@ -191,7 +193,7 @@ struct ConversationView: View {
         if isEmpty && (conversation.status == .loading || conversation.status == .failed) {
             return false
         }
-        return isEmpty || transcriptReady
+        return true
     }
 
     private var isEmpty: Bool {
