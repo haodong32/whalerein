@@ -169,6 +169,20 @@ falls back to the recent-workspace suggestion, and an explicit "Use Agent
 default" stays distinct from having no memory. Shells render this projection
 instead of keeping a global preference of their own.
 
+The same snapshot carries the whole session-list display projection, so a shell
+never re-groups or re-orders rows: `SessionRow.pinned` marks the pinned active
+section (rows are already sorted active-first), `agent_chips` is the
+Multi-Agent filter row (the synthetic All chip keeps the stable
+`sessions.filter.all` id and leaves its label to shell localization),
+`project_sections` is the Projects-mode section list (`projects.all` for one
+flat section, one section per checked Agent, `projects.other` for workspaces
+whose Agent is not in the catalog), `recent_workspaces` is one deduplicated and
+capped ordering per checked Agent for the create sheet, and
+`connection_presentation` is the single connection badge. The badge is the one
+display field that joins the shell store (Host monitor state), so Core
+reconciles it once per transition after every store applied its change and
+bumps the session-list revision only when the projected badge changes.
+
 `SessionManagementStore` recomputes the model picker from the catalog and the
 passive session model, so the "default effort is really `high`" class of bug is
 decided once.

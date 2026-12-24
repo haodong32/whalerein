@@ -31,7 +31,8 @@ struct SessionListCompositionTests {
             agentOrigin: "dsh",
             workspaceName: workspaceName,
             canFork: false,
-            status: status
+            status: status,
+            pinned: status == .running || status == .needsConfirmation
         )
     }
 

@@ -52,11 +52,30 @@ pub struct SessionRow {
     pub can_fork: bool,
     /// Single Core-owned status badge for the session list.
     pub status: SessionStatus,
+    /// True when the row belongs to the pinned active section
+    /// (`NeedsConfirmation` or `Running`).
+    ///
+    /// `rows` is already ordered active-first, so a shell partitions the single
+    /// row list on this flag instead of re-deriving the pinned status from the
+    /// badge.
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 impl SessionRow {
     pub fn scoped_id(&self) -> String {
         format!("{}/{}", self.host_id, self.session_id)
+    }
+}
+
+impl SessionStatus {
+    /// Whether this status belongs to the pinned active section.
+    ///
+    /// The session switcher renders running turns and rows waiting for the user
+    /// above the Recent section, so Core projects the decision once on every
+    /// row instead of letting each shell re-derive it from the status badge.
+    pub fn is_pinned(self) -> bool {
+        matches!(self, Self::NeedsConfirmation | Self::Running)
     }
 }
 
@@ -116,6 +135,88 @@ pub struct WorkspaceSummaryView {
     pub latest_updated_at_unix_ms: i64,
 }
 
+/// One Projects-mode section Core projects from the Host's workspaces.
+///
+/// The one flat section keeps the stable id `projects.all`. A Multi-Agent Host
+/// with no Agent filter splits the workspaces per checked Agent (the id is the
+/// `agent_id`) and collects workspaces whose Agent is not in the checked
+/// catalog into `projects.other`. Shells render the sections in this order and
+/// never group workspaces themselves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct SessionProjectSectionView {
+    pub id: String,
+    /// Agent header for a per-Agent section; `None` for the flat and "other"
+    /// sections.
+    pub agent: Option<SessionListAgentSummary>,
+    pub projects: Vec<WorkspaceSummaryView>,
+}
+
+/// One Multi-Agent filter chip the switcher renders.
+///
+/// `id` is the `agent_id`, or the stable `sessions.filter.all` id for the
+/// synthetic All chip. The All chip carries no `title` because its label is
+/// shell-localized; every other chip carries the checked Agent's name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct SessionAgentChipView {
+    pub id: String,
+    pub title: Option<String>,
+    pub is_online: bool,
+    /// True when the Agent needs confirmation and the chip is not the selected
+    /// filter (the switcher shows an amber dot).
+    pub needs_attention: bool,
+    pub is_selected: bool,
+    pub is_all: bool,
+}
+
+/// Recent workspaces for one create-sheet ordering.
+///
+/// Core projects one variant per checked Agent plus one unprioritized variant
+/// (`agent_id: None`), each deduplicated by working directory and capped at
+/// [`crate::app_state::policy::RECENT_WORKSPACE_LIMIT`]. The create sheet
+/// selects the variant matching its current Agent instead of reordering rows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct RecentWorkspacesView {
+    /// Agent whose workspaces are ordered first; `None` keeps Core's list order.
+    pub agent_id: Option<String>,
+    pub workspaces: Vec<WorkspaceSummaryView>,
+}
+
+/// Connection badge for the session-list surfaces.
+///
+/// Projected by Core from the Host monitor state, the session-list inventory
+/// (cached versus authoritative) and the failure evidence, so no shell joins
+/// the shell and session-list stores to decide what to render.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
+pub enum SessionConnectionPresentation {
+    Healthy {
+        /// Online Agent count, absent until a live inventory loaded.
+        agent_count: Option<u32>,
+    },
+    Degraded {
+        agent_count: Option<u32>,
+    },
+    #[default]
+    Connecting,
+    Reconnecting,
+    HostOffline {
+        cached: bool,
+    },
+    /// The Host is reachable but every checked Agent is offline.
+    AgentOffline {
+        /// The Agent name when the Host has exactly one checked Agent.
+        name: Option<String>,
+    },
+    Terminal {
+        /// Lowercased terminal failure code reported by Core.
+        code: String,
+    },
+}
+
 /// Session switcher snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
@@ -157,4 +258,20 @@ pub struct SessionListSnapshot {
     /// is what the removed shell-side memory encoded separately.
     #[serde(default)]
     pub create_cwd_explicit_default: bool,
+    /// Multi-Agent filter chips in display order (`[All, Agent…]`). Empty on a
+    /// single-Agent Host.
+    #[serde(default)]
+    pub agent_chips: Vec<SessionAgentChipView>,
+    /// Projects-mode sections in display order. Always carries at least the
+    /// flat `projects.all` section.
+    #[serde(default)]
+    pub project_sections: Vec<SessionProjectSectionView>,
+    /// Recent create-sheet workspaces, one ordering per checked Agent plus the
+    /// unprioritized order.
+    #[serde(default)]
+    pub recent_workspaces: Vec<RecentWorkspacesView>,
+    /// Connection badge for this Host, joined by Core from the Host monitor and
+    /// this list's inventory state.
+    #[serde(default)]
+    pub connection_presentation: SessionConnectionPresentation,
 }

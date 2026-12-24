@@ -26,6 +26,7 @@ fn session_identity_helpers_are_stable() {
             workspace_name: None,
             can_fork: false,
             status: SessionStatus::Idle,
+            pinned: false,
         }
         .scoped_id(),
         "host/session"
@@ -75,6 +76,10 @@ fn a_store_snapshot_reports_its_revision_and_scope() {
             create_agent_id: None,
             create_cwd: Some("/".into()),
             create_cwd_explicit_default: false,
+            agent_chips: Vec::new(),
+            project_sections: Vec::new(),
+            recent_workspaces: Vec::new(),
+            connection_presentation: SessionConnectionPresentation::Connecting,
         },
         conversation: ConversationSnapshot {
             revision: 0,

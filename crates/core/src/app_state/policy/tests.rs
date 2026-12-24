@@ -1,6 +1,9 @@
 use super::model::effective_effort;
 use super::session_list::{
-    common_parent_path, display_name, resolve_create_seed, session_list_empty_reason,
+    common_parent_path, display_name, project_agent_chips, project_project_sections,
+    project_recent_workspaces, resolve_create_seed, session_connection_presentation,
+    session_list_empty_reason, AGENT_CHIP_ALL_ID, PROJECTS_ALL_SECTION_ID,
+    PROJECTS_OTHER_SECTION_ID, RECENT_WORKSPACE_LIMIT,
 };
 use super::*;
 use crate::api::{
@@ -9,8 +12,8 @@ use crate::api::{
 };
 use crate::app_state::snapshot::PairingFailure;
 use crate::app_state::snapshot::{
-    SessionListAgentSummary, SessionListEmptyReason, SessionRow, SessionStatus,
-    WorkspaceSummaryView,
+    HostConnectionState, HostRow, SessionListAgentSummary, SessionListEmptyReason, SessionRow,
+    SessionStatus, WorkspaceSummaryView,
 };
 
 fn capabilities(modes: &[&str], _running: bool) -> SessionCapabilities {
@@ -152,6 +155,7 @@ fn row(id: &str, cwd: &str, updated: i64, archived: bool) -> SessionRow {
         workspace_name: None,
         can_fork: true,
         status: SessionStatus::Idle,
+        pinned: false,
     }
 }
 
@@ -565,6 +569,7 @@ fn session_list_sorts_active_rows_before_recency_and_filters_locally() {
     ];
     let mut active = row("active", "", 1, false);
     active.status = SessionStatus::Running;
+    active.pinned = true;
     rows.push(active);
 
     sort_session_rows(&mut rows);
@@ -1303,4 +1308,401 @@ fn create_seed_has_no_cwd_without_a_remembered_or_suggested_directory() {
     assert_eq!(seed.agent_id.as_deref(), Some("agent-1"));
     assert_eq!(seed.cwd, None);
     assert!(seed.explicit_default);
+}
+
+// ---------------------------------------------------------------------------
+// Session-list display projection (moved out of the iOS shell)
+// ---------------------------------------------------------------------------
+
+fn agent_with(id: &str, online: bool, needs_confirmation: u32) -> SessionListAgentSummary {
+    SessionListAgentSummary {
+        agent_id: id.to_owned(),
+        name: id.to_uppercase(),
+        origin: Some("dsh".to_owned()),
+        is_online: online,
+        needs_confirmation_count: needs_confirmation,
+    }
+}
+
+fn host_row(state: HostConnectionState, code: Option<&str>, online: bool) -> HostRow {
+    HostRow {
+        host_id: "host".to_owned(),
+        display_name: "Host".to_owned(),
+        fingerprint: String::new(),
+        access_origin: None,
+        online,
+        protocol_version: 1,
+        agent_count: 1,
+        summary_stale: false,
+        connection_state: Some(state.as_wire().to_owned()).filter(|wire| !wire.is_empty()),
+        connection: state,
+        connection_code: code.map(str::to_owned),
+        authority_lost: false,
+        connection_since_unix_ms: 0,
+        paired_locally: true,
+        in_cloud_directory: false,
+    }
+}
+
+#[test]
+fn agent_chips_table() {
+    // A single-Agent Host exposes no chip row, and neither does an empty
+    // catalog: there is nothing to filter between.
+    assert!(project_agent_chips(&[agent_with("dsh", true, 2)], None, false).is_empty());
+    assert!(project_agent_chips(&[], None, true).is_empty());
+
+    let agents = [agent_with("dsh", true, 2), agent_with("codex", false, 1)];
+    let chips = project_agent_chips(&agents, None, true);
+    assert_eq!(chips.len(), 3);
+    assert_eq!(chips[0].id, AGENT_CHIP_ALL_ID);
+    assert_eq!(chips[0].title, None);
+    assert!(chips[0].is_all);
+    assert!(chips[0].is_selected);
+    // The All chip reports the Host as online while any Agent is online.
+    assert!(chips[0].is_online);
+    assert!(!chips[0].needs_attention);
+    assert_eq!(chips[1].id, "dsh");
+    assert_eq!(chips[1].title.as_deref(), Some("DSH"));
+    assert!(!chips[1].is_selected);
+    assert!(chips[1].needs_attention);
+    assert_eq!(chips[2].id, "codex");
+    assert!(!chips[2].is_online);
+    assert!(chips[2].needs_attention);
+
+    // An active Agent filter selects its chip, suppresses the All chip's
+    // attention and hides the selected Agent's own pending-confirmation dot.
+    let filtered = project_agent_chips(&agents, Some("dsh"), true);
+    assert!(!filtered[0].is_selected);
+    assert!(filtered[1].is_selected);
+    assert!(!filtered[1].needs_attention);
+    assert!(filtered[2].needs_attention);
+}
+
+fn section_workspace(cwd: &str, instance_id: &str) -> WorkspaceSummaryView {
+    create_workspace(cwd, instance_id)
+}
+
+#[test]
+fn project_sections_table() {
+    use crate::app_state::snapshot::SessionProjectSectionView;
+
+    let workspaces = [
+        section_workspace("/work/a", "dsh"),
+        section_workspace("/work/b", "codex"),
+        section_workspace("/work/c", "dsh"),
+        section_workspace("/work/retired", "agent-retired"),
+    ];
+    let agents = [agent_with("dsh", true, 0), agent_with("codex", false, 0)];
+
+    // Single-Agent Host: one flat section in Core's workspace order.
+    let flat = project_project_sections(&workspaces, &agents, false, None);
+    assert_eq!(
+        flat,
+        vec![SessionProjectSectionView {
+            id: PROJECTS_ALL_SECTION_ID.to_owned(),
+            agent: None,
+            projects: workspaces.to_vec(),
+        }]
+    );
+
+    // An active Agent filter also keeps the flat order.
+    let flat = project_project_sections(&workspaces, &agents, true, Some("dsh"));
+    assert_eq!(flat.len(), 1);
+    assert_eq!(flat[0].id, PROJECTS_ALL_SECTION_ID);
+    assert_eq!(flat[0].projects.len(), workspaces.len());
+
+    // A Multi-Agent Host with no filter groups per checked Agent in Agent order
+    // and collects unknown Agents into the "other" section.
+    let grouped = project_project_sections(&workspaces, &agents, true, None);
+    assert_eq!(
+        grouped
+            .iter()
+            .map(|section| section.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["dsh", "codex", PROJECTS_OTHER_SECTION_ID]
+    );
+    assert_eq!(
+        grouped[0]
+            .projects
+            .iter()
+            .map(|project| project.cwd.as_str())
+            .collect::<Vec<_>>(),
+        vec!["/work/a", "/work/c"]
+    );
+    assert_eq!(
+        grouped[0]
+            .agent
+            .as_ref()
+            .map(|agent| agent.agent_id.as_str()),
+        Some("dsh")
+    );
+    assert!(grouped[2].agent.is_none());
+    assert_eq!(grouped[2].projects[0].cwd, "/work/retired");
+
+    // Agents with no workspace are not rendered as empty sections.
+    let dsh_only = [section_workspace("/work/a", "dsh")];
+    let grouped = project_project_sections(&dsh_only, &agents, true, None);
+    assert_eq!(grouped.len(), 1);
+    assert_eq!(grouped[0].id, "dsh");
+
+    // Without a checked catalog there is nothing to group by.
+    let flat = project_project_sections(&workspaces, &[], true, None);
+    assert_eq!(flat.len(), 1);
+    assert_eq!(flat[0].id, PROJECTS_ALL_SECTION_ID);
+}
+
+#[test]
+fn recent_workspaces_table() {
+    let workspaces = [
+        section_workspace("/work/alpha", "dsh"),
+        section_workspace("/work/beta", "codex"),
+        section_workspace("/work/alpha", "codex"),
+        section_workspace("/work/gamma", "dsh"),
+    ];
+    let agents = [agent_with("dsh", true, 0), agent_with("codex", true, 0)];
+
+    let variants = project_recent_workspaces(&workspaces, &agents);
+    // One unprioritized variant plus one per checked Agent.
+    assert_eq!(
+        variants
+            .iter()
+            .map(|variant| variant.agent_id.as_deref())
+            .collect::<Vec<_>>(),
+        vec![None, Some("dsh"), Some("codex")]
+    );
+    // Core's order is preserved for the unprioritized variant and directories
+    // are deduplicated by cwd.
+    assert_eq!(
+        variants[0]
+            .workspaces
+            .iter()
+            .map(|workspace| workspace.cwd.as_str())
+            .collect::<Vec<_>>(),
+        vec!["/work/alpha", "/work/beta", "/work/gamma"]
+    );
+    // A prioritizing Agent's workspaces come first; the shared directory keeps
+    // that Agent's row.
+    assert_eq!(
+        variants[1]
+            .workspaces
+            .iter()
+            .map(|workspace| (workspace.cwd.as_str(), workspace.instance_id.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("/work/alpha", "dsh"),
+            ("/work/gamma", "dsh"),
+            ("/work/beta", "codex"),
+        ]
+    );
+    assert_eq!(
+        variants[2].workspaces[0].cwd, "/work/beta",
+        "codex's own workspace is ordered first"
+    );
+
+    // A Host without a checked Agent catalog still gets one variant per
+    // workspace instance so the create sheet can prioritize any Agent it knows.
+    let variants = project_recent_workspaces(&workspaces, &[]);
+    assert_eq!(
+        variants
+            .iter()
+            .map(|variant| variant.agent_id.as_deref())
+            .collect::<Vec<_>>(),
+        vec![None, Some("dsh"), Some("codex")]
+    );
+    assert_eq!(variants[0].agent_id, None);
+    assert_eq!(variants[0].workspaces.len(), 3);
+
+    // The list is capped so a long inventory cannot flood the create sheet.
+    let many: Vec<WorkspaceSummaryView> = (0..RECENT_WORKSPACE_LIMIT + 4)
+        .map(|index| section_workspace(&format!("/work/w{index}"), "dsh"))
+        .collect();
+    let variants = project_recent_workspaces(&many, &[agent_with("dsh", true, 0)]);
+    assert_eq!(variants[0].workspaces.len(), RECENT_WORKSPACE_LIMIT);
+    assert_eq!(
+        variants[1].workspaces.len(),
+        RECENT_WORKSPACE_LIMIT,
+        "every Agent ordering is capped"
+    );
+
+    // No workspaces projects one empty unprioritized variant.
+    let variants = project_recent_workspaces(&[], &[]);
+    assert_eq!(variants.len(), 1);
+    assert!(variants[0].workspaces.is_empty());
+}
+
+#[test]
+fn connection_presentation_table() {
+    use crate::app_state::snapshot::HostConnectionState as State;
+    use crate::app_state::snapshot::SessionConnectionPresentation as Badge;
+    use crate::app_state::snapshot::SessionListDisplayState as Display;
+
+    let online = agent_with("dsh", true, 0);
+    let offline = agent_with("codex", false, 0);
+    let connected = host_row(State::Connected, None, true);
+
+    // Without a Host row there is nothing to describe but the opening attempt.
+    assert_eq!(
+        session_connection_presentation(None, false, Display::Loading, false, &[]),
+        Badge::Connecting
+    );
+
+    // Cloud directory says online, but the monitor has not opened a connection
+    // and no live inventory exists yet: show the initial sync.
+    assert_eq!(
+        session_connection_presentation(
+            Some(&host_row(State::NeverOpened, None, true)),
+            false,
+            Display::Loading,
+            false,
+            &[],
+        ),
+        Badge::Connecting
+    );
+
+    // The same Host with a live inventory reports the online Agent count.
+    assert_eq!(
+        session_connection_presentation(
+            Some(&host_row(State::NeverOpened, None, true)),
+            false,
+            Display::Content,
+            false,
+            &[online.clone(), offline.clone()],
+        ),
+        Badge::Healthy {
+            agent_count: Some(1)
+        }
+    );
+
+    // Cached rows are never a live inventory: keep connecting instead of
+    // claiming "Online".
+    assert_eq!(
+        session_connection_presentation(
+            Some(&connected),
+            true,
+            Display::Content,
+            false,
+            std::slice::from_ref(&online),
+        ),
+        Badge::Connecting
+    );
+
+    // A failed refresh over cached rows keeps the Host report, never "0 Agents".
+    assert_eq!(
+        session_connection_presentation(
+            Some(&host_row(State::NeverOpened, None, true)),
+            true,
+            Display::Content,
+            true,
+            &[],
+        ),
+        Badge::Healthy { agent_count: None }
+    );
+
+    // Confirmed offline with cached rows keeps the offline-cached copy.
+    assert_eq!(
+        session_connection_presentation(
+            Some(&host_row(State::Offline, None, false)),
+            true,
+            Display::Content,
+            false,
+            &[],
+        ),
+        Badge::HostOffline { cached: true }
+    );
+    assert_eq!(
+        session_connection_presentation(
+            Some(&host_row(State::Disconnected, None, false)),
+            false,
+            Display::Content,
+            false,
+            &[],
+        ),
+        Badge::HostOffline { cached: false }
+    );
+
+    // Reconnect and the terminal failure code each keep their own tier.
+    assert_eq!(
+        session_connection_presentation(
+            Some(&host_row(State::Reconnecting, None, true)),
+            false,
+            Display::Content,
+            false,
+            &[],
+        ),
+        Badge::Reconnecting
+    );
+    assert_eq!(
+        session_connection_presentation(
+            Some(&host_row(State::Disconnected, Some("REVOKED"), true)),
+            false,
+            Display::Content,
+            false,
+            std::slice::from_ref(&online),
+        ),
+        Badge::Terminal {
+            code: "revoked".to_owned()
+        }
+    );
+    assert_eq!(
+        session_connection_presentation(
+            Some(&host_row(State::Revoked, None, true)),
+            false,
+            Display::Content,
+            false,
+            &[],
+        ),
+        Badge::Terminal {
+            code: "revoked".to_owned()
+        }
+    );
+
+    // A reachable Host whose checked Agents are all offline names the only
+    // Agent, and stays anonymous when several are offline.
+    assert_eq!(
+        session_connection_presentation(
+            Some(&connected),
+            false,
+            Display::Content,
+            false,
+            std::slice::from_ref(&offline),
+        ),
+        Badge::AgentOffline {
+            name: Some("CODEX".to_owned())
+        }
+    );
+    assert_eq!(
+        session_connection_presentation(
+            Some(&connected),
+            false,
+            Display::Content,
+            false,
+            &[offline.clone(), agent_with("other", false, 0)],
+        ),
+        Badge::AgentOffline { name: None }
+    );
+
+    // A loaded inventory with no Agent rows is a real, zero-Agent report.
+    assert_eq!(
+        session_connection_presentation(Some(&connected), false, Display::Empty, false, &[],),
+        Badge::Healthy {
+            agent_count: Some(0)
+        }
+    );
+
+    // A failed initial load is not an authoritative inventory, so the badge
+    // reports the Host only.
+    assert_eq!(
+        session_connection_presentation(
+            Some(&host_row(State::Connecting, None, true)),
+            false,
+            Display::Failed,
+            true,
+            &[],
+        ),
+        Badge::Connecting
+    );
+    assert_eq!(
+        session_connection_presentation(Some(&connected), false, Display::Failed, false, &[],),
+        Badge::Healthy { agent_count: None }
+    );
 }

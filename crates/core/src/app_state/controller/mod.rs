@@ -264,6 +264,9 @@ impl Shared {
         // applied its change, so the shell landing projection carries the same
         // session list state the shell will render.
         state.reconcile_landing();
+        // The session-list connection badge joins the shell's Host monitor with
+        // the list's inventory state; reconcile it at the same single point.
+        state.reconcile_session_list_connection();
         let mut snapshots = Vec::new();
         for (index, scope) in SCOPES.iter().enumerate() {
             if crate::app_state::stores::revision_of(&state, *scope) != before[index] {

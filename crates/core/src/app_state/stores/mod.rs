@@ -200,6 +200,19 @@ impl AppState {
         self.shell.set_landing_session(session);
     }
 
+    /// Reconcile the session-list connection badge from the selected Host's
+    /// current monitor state.
+    ///
+    /// The badge is the one session-list display field that depends on the
+    /// shell store, so it is refreshed once per transition after every store
+    /// applied its change. The projection is a pure join; only a changed badge
+    /// bumps the session-list revision.
+    pub(crate) fn reconcile_session_list_connection(&mut self) {
+        let host_id = self.session_list.host_id().to_owned();
+        let host = self.shell.host_row(&host_id);
+        self.session_list.reconcile_host_connection(host.as_ref());
+    }
+
     /// Drop projections belonging to `removed_hosts` from every store.
     ///
     /// Uses exhaustive destructuring so adding a new store is a compile error
@@ -460,6 +473,85 @@ mod tests {
         );
         assert!(snapshot.error.is_none());
         assert_eq!(snapshot.device_access, "revoked");
+    }
+
+    #[test]
+    fn session_list_badge_joins_the_shell_host_connection() {
+        use crate::app_state::snapshot::{
+            SessionConnectionPresentation, SessionListAgentSummary, SessionStatus,
+        };
+
+        let mut state = AppState::default();
+        state.shell.apply(ShellStatus {
+            paired: true,
+            hosts: vec![HostInfo {
+                host_id: "host".to_owned(),
+                display_name: "Host".to_owned(),
+                online: true,
+                ..HostInfo::default()
+            }],
+            ..ShellStatus::default()
+        });
+        let token = state.session_list.begin_load("host");
+        state.session_list.apply_page(
+            token,
+            "host",
+            &SessionList {
+                sessions: vec![summary("session")],
+                source: "remote".to_owned(),
+                complete: true,
+                next_cursor: None,
+                archived_count: 0,
+                workspaces: Vec::new(),
+            },
+            &std::collections::HashMap::new(),
+            &[SessionListAgentSummary {
+                agent_id: "agent".to_owned(),
+                name: "DSH".to_owned(),
+                origin: Some("dsh".to_owned()),
+                is_online: true,
+                needs_confirmation_count: 0,
+            }],
+            false,
+        );
+        assert_eq!(state.session_list.snapshot().rows.len(), 1);
+        assert_eq!(
+            state.session_list.snapshot().rows[0].status,
+            SessionStatus::Idle
+        );
+
+        // The badge starts as the opening sync until the Host monitor reports
+        // a connected Host with a live inventory.
+        state.reconcile_session_list_connection();
+        let mut snapshot = state.session_list.snapshot();
+        assert_eq!(
+            snapshot.connection_presentation,
+            SessionConnectionPresentation::Healthy {
+                agent_count: Some(1)
+            }
+        );
+
+        // A monitor transition republishes the list with the offline copy even
+        // though the inventory itself did not change.
+        let revision = snapshot.revision;
+        state
+            .shell
+            .apply_connection(crate::api::ConnectionSnapshot {
+                host_id: "host".to_owned(),
+                state: crate::api::ConnectionState::Offline,
+                code: None,
+                since_unix_ms: 2,
+            });
+        state.reconcile_session_list_connection();
+        snapshot = state.session_list.snapshot();
+        assert_eq!(
+            snapshot.connection_presentation,
+            SessionConnectionPresentation::HostOffline { cached: false }
+        );
+        assert!(
+            snapshot.revision > revision,
+            "a changed badge must republish the session list"
+        );
     }
 
     /// Apply one session page with a single row carrying `running` and

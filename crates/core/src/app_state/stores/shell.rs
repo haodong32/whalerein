@@ -174,24 +174,7 @@ impl ShellStore {
             revision: self.revision,
             auth: id.auth,
             access: self.access().clone(),
-            hosts: id
-                .hosts
-                .iter()
-                .map(|host| {
-                    let mut row = host.clone();
-                    if let Some(connection) = id.connections.get(&host.host_id) {
-                        row.connection_state = Some(connection.state.as_str().to_owned());
-                        row.connection = HostConnectionState::from_runtime(connection.state);
-                        row.connection_code = connection.code.clone();
-                        row.authority_lost = connection
-                            .code
-                            .as_deref()
-                            .is_some_and(is_terminal_authority_code);
-                        row.connection_since_unix_ms = connection.since_unix_ms;
-                    }
-                    row
-                })
-                .collect(),
+            hosts: id.hosts.iter().map(|host| self.host_view(host)).collect(),
             active_host: id.active_host.clone(),
             default_host: id.default_host.clone(),
             default_host_reset_reason: id.default_host_reset_reason.clone(),
@@ -219,6 +202,36 @@ impl ShellStore {
             cached_message: id.cached_message.clone(),
             last_read_message: id.last_read_message.clone(),
         }
+    }
+
+    /// Project one Host row with the monitor's current connection overlay.
+    ///
+    /// `snapshot` renders every Host this way; sibling stores that join one
+    /// Host's reachability read the same projection instead of re-applying the
+    /// overlay themselves.
+    fn host_view(&self, host: &HostRow) -> HostRow {
+        let mut row = host.clone();
+        if let Some(connection) = self.identity.connections.get(&host.host_id) {
+            row.connection_state = Some(connection.state.as_str().to_owned());
+            row.connection = HostConnectionState::from_runtime(connection.state);
+            row.connection_code = connection.code.clone();
+            row.authority_lost = connection
+                .code
+                .as_deref()
+                .is_some_and(is_terminal_authority_code);
+            row.connection_since_unix_ms = connection.since_unix_ms;
+        }
+        row
+    }
+
+    /// One Host row with its current connection overlay, for sibling-store
+    /// display joins. `None` when this identity does not know the Host.
+    pub(crate) fn host_row(&self, host_id: &str) -> Option<HostRow> {
+        self.identity
+            .hosts
+            .iter()
+            .find(|host| host.host_id == host_id)
+            .map(|host| self.host_view(host))
     }
 
     /// Core's single answer for the shell root business state.

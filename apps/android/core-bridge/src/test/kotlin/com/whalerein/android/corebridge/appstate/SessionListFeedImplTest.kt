@@ -111,6 +111,11 @@ class SessionListFeedImplTest {
             createAgentId = null,
             createCwd = null,
             createCwdExplicitDefault = false,
+            agentChips = emptyList(),
+            projectSections = emptyList(),
+            recentWorkspaces = emptyList(),
+            connectionPresentation =
+                com.whalerein.android.corebridge.SessionConnectionPresentation.Connecting,
         )
         var loadDispatches = 0
         bridge.dispatchBefore = { action ->

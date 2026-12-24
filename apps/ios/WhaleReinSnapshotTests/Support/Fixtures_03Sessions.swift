@@ -132,6 +132,7 @@ enum SessionBucketFixtures {
         hasMore: Bool = false
     ) {
         let revision = (bridge.sessionList?.revision ?? 0) &+ 1_000
+        let host = bridge.hosts.first { $0.hostId == (hostId ?? self.hostId) }
         bridge.apply(
             .sessionList(
                 SessionListSnapshot(
@@ -156,7 +157,29 @@ enum SessionBucketFixtures {
                     suggestedCreateCwd: "/work",
                     createAgentId: nil,
                     createCwd: nil,
-                    createCwdExplicitDefault: false
+                    createCwdExplicitDefault: false,
+                    agentChips: SessionProjectionFixtures.agentChips(
+                        agents: agents,
+                        agentFilter: agentFilter,
+                        isMultiAgent: isMultiAgent
+                    ),
+                    projectSections: SessionProjectionFixtures.projectSections(
+                        workspaces: workspaces,
+                        agents: agents,
+                        isMultiAgent: isMultiAgent,
+                        agentFilter: agentFilter
+                    ),
+                    recentWorkspaces: SessionProjectionFixtures.recentWorkspaces(
+                        workspaces: workspaces,
+                        agents: agents
+                    ),
+                    connectionPresentation: SessionProjectionFixtures.connectionPresentation(
+                        host: host,
+                        displayState: displayState,
+                        error: error,
+                        showingCached: false,
+                        agents: agents
+                    )
                 )
             )
         )
@@ -195,7 +218,8 @@ enum SessionBucketFixtures {
             agentOrigin: "dsh",
             workspaceName: workspaceName,
             canFork: canFork,
-            status: status
+            status: status,
+            pinned: status == .running || status == .needsConfirmation
         )
     }
 

@@ -213,7 +213,11 @@ struct HostSessionScopeTests {
             suggestedCreateCwd: "",
             createAgentId: nil,
             createCwd: nil,
-            createCwdExplicitDefault: false
+            createCwdExplicitDefault: false,
+            agentChips: [],
+            projectSections: [],
+            recentWorkspaces: [],
+            connectionPresentation: .connecting
         )
     }
 
