@@ -253,12 +253,16 @@ themselves: `InstanceServiceKind`, `InstanceAccountState`,
 function, `CloudHostAccess::classify`; the store projection applies it to every
 row, so iOS, Android and the CLI cannot drift.
 
-This is the Expand phase of Expand & Contract: the legacy string fields
-(`ShellSnapshot.service`/`account_state`/`device_access`,
+This is the Expand phase of Expand & Contract. Both mobile shells now read the
+typed projection only (iOS since ARCH-09, Android's bridge in the same change),
+so no permission or connection decision parses a legacy string. The legacy
+string fields (`ShellSnapshot.service`/`account_state`/`device_access`,
 `HostRow.connection_state`, `CloudDirectoryHostEntry.enrollment_state`/
-`device_access`, and the retained-operation `kind`) stay so Android and the
-CLI remain wire compatible. They are removed in the Contract phase once every
-shell reads the typed field.
+`device_access`, and the retained-operation `kind`) stay in the snapshot
+because `whalerein app --json` exposes them as the versioned CLI contract
+(`whalerein/app-state/v1`); removing them would break that contract. They are
+deprecated for shell reads and may only be dropped together with a CLI schema
+version bump.
 
 ## Policies
 
