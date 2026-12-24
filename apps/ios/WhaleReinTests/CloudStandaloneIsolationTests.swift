@@ -445,7 +445,7 @@ struct CloudStandaloneIsolationTests {
         #expect(runtimeSources.contains("commitTemporaryStandalonePairing"))
         #expect(runtimeSources.contains("switchInstance(id: session.instanceId"))
 
-        let shell = try source("App/AppRuntime+Shell.swift")
+        let shell = try source("App/ActivationSwitchCoordinator.swift")
         let prepare = try #require(shell.range(of: "config.prepare(instanceID: id)"))
         let makeBridge = try #require(shell.range(of: "environment.makeBridge(for: target)"))
         let activate = try #require(shell.range(of: "config.activate(id: id)"))

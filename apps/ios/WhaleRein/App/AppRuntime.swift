@@ -81,6 +81,21 @@ final class AppRuntime {
     var cloudSignIn: CloudSignInModel?
     var accountSettings: AccountSettingsModel?
 
+    // MARK: - Coordinator seams
+
+    /// The runtime's orchestration is split into stateless coordinators that
+    /// take the runtime as an explicit dependency. The observable activation
+    /// state and the factories stay here; each coordinator owns one async flow
+    /// (launch, navigation, Cloud/access, scene, network path, activation
+    /// replacement and presentation) so no extension file has to carry it.
+    @ObservationIgnored lazy var shellLaunch = ShellLaunchCoordinator(runtime: self)
+    @ObservationIgnored lazy var hostSwitch = HostSwitchCoordinator(runtime: self)
+    @ObservationIgnored lazy var cloudRuntime = CloudRuntimeCoordinator(runtime: self)
+    @ObservationIgnored lazy var runtimePresentation = RuntimePresentationCoordinator(runtime: self)
+    @ObservationIgnored lazy var sceneLifecycle = SceneLifecycleCoordinator(runtime: self)
+    @ObservationIgnored lazy var networkPath = NetworkPathCoordinator(runtime: self)
+    @ObservationIgnored lazy var activation = ActivationSwitchCoordinator(runtime: self)
+
     /// Target for notification or URL deep-linking (APNs seam).
     enum SessionFocus: Equatable, Sendable {
         case approval(String)
@@ -409,6 +424,40 @@ final class AppRuntime {
         return await switchInstance(id: instance.id)
     }
 
+    /// Bootstrap owns the activation's first Host and session load. The paired
+    /// workbench appears before bootstrap finishes because
+    /// `didFinishLaunchRestore` is set first, so the list's automatic refresh
+    /// must not start a competing session load (which would supersede
+    /// bootstrap's token and let bootstrap observe an empty in-flight page).
+    var isBootstrapInFlight: Bool {
+        bootstrappingGeneration == activationGeneration
+            && bootstrappingEpoch == bootstrapEpoch
+    }
+
+    /// Build the Cloud sign-in model for one activation. The fence captures the
+    /// activation identity so a late callback from a replaced instance is
+    /// ignored instead of acting on the new activation.
+    func makeCloudSignIn(
+        bridge: AppStateBridge?,
+        instance: AppInstance?
+    ) -> CloudSignInModel? {
+        guard let bridge, let instance, instance.service == .cloud else {
+            return nil
+        }
+        let instanceId = instance.id
+        let generation = activationGeneration
+        return CloudSignInModel(
+            bridge: bridge,
+            fence: CloudSignInFence(
+                instanceId: instanceId,
+                activationGeneration: generation
+            ),
+            fenceIsCurrent: { [weak self] in
+                self?.activationGeneration == generation && self?.activeInstance?.id == instanceId
+            }
+        )
+    }
+
     deinit {
         pathMonitor?.cancel()
     }
@@ -630,6 +679,48 @@ extension AppRuntime {
             return .unavailable(bootstrapError ?? .configuration)
         }
         return .standalonePairing
+    }
+
+    /// Re-project the root placeholder once a Host switch has loaded the new
+    /// Host's session list. The sidebar and the detail column must agree even
+    /// when no conversation is open, so a stale `.empty(.noSessions)` cannot
+    /// outlive the Host that produced it. Blocking or in-flight root states
+    /// keep their own meaning.
+    nonisolated static func rootStateAfterHostSwitch(
+        current: RootState,
+        conversationOpen: Bool,
+        hostsEmpty: Bool,
+        hostHasSessions: Bool
+    ) -> RootState {
+        // An open conversation owns the detail column; its placeholder is not
+        // what the user sees.
+        guard !conversationOpen else { return current }
+        switch current {
+        case .revoked, .upgradeRequired, .restoring:
+            return current
+        case .ready, .empty, .failed:
+            if hostsEmpty { return .empty(.noHosts) }
+            return hostHasSessions ? .ready : .empty(.noSessions)
+        }
+    }
+
+    /// The conversation a cold launch opens directly (Policy A).
+    ///
+    /// Core's landing projects the session only while the retained last session
+    /// belongs to the active Host, its row is present in that Host's session
+    /// list and it is running or awaiting confirmation. The shell only resolves
+    /// the display title; it never re-derives the policy from session rows.
+    nonisolated static func landingConversation(
+        landing: ShellLandingState?,
+        hostId: String,
+        lastSession: LastSessionRef?
+    ) -> (sessionId: String, title: String)? {
+        guard let session = landing?.pairedLandingSession,
+              session.hostId == hostId else { return nil }
+        let title = lastSession.flatMap { ref in
+            ref.hostId == session.hostId && ref.sessionId == session.sessionId ? ref.title : nil
+        } ?? ""
+        return (session.sessionId, title)
     }
 }
 
