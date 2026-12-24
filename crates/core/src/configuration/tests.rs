@@ -187,6 +187,70 @@ fn selected_standalone_trust_reloads_relative_ca_and_rejects_invalid_ca() {
 }
 
 #[test]
+fn atomic_writer_removes_only_stale_temp_siblings_of_its_target() {
+    use crate::api::{ClientConfig, ClientService, Core};
+    use std::time::{Duration, SystemTime};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("selected.toml");
+    Core::write_config(
+        &path,
+        &ClientConfig::new(ClientService::Standalone, "state"),
+    )
+    .unwrap();
+
+    let stale = directory.path().join(".selected.toml.tmp-stale");
+    let fresh = directory.path().join(".selected.toml.tmp-fresh");
+    let other = directory.path().join(".other.toml.tmp-stale");
+    std::fs::write(&stale, b"crash residue").unwrap();
+    std::fs::write(&fresh, b"in-flight write").unwrap();
+    std::fs::write(&other, b"other target").unwrap();
+    let old = SystemTime::now() - Duration::from_secs(2 * 60 * 60);
+    for target in [&stale, &other] {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(target)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(old))
+            .unwrap();
+    }
+
+    Core::write_config(&path, &ClientConfig::new(ClientService::Standalone, "next")).unwrap();
+    assert!(
+        !stale.exists(),
+        "stale crash residue for this target is removed"
+    );
+    assert!(fresh.exists(), "a fresh in-flight temp is never deleted");
+    assert!(
+        other.exists(),
+        "temp residue of another target is untouched"
+    );
+
+    // A writer that stages its temporary beside another directory (the
+    // instance manifest) must clean that staging directory too.
+    let staged_parent = tempfile::tempdir().unwrap();
+    let staged_target = directory.path().join("instance.json");
+    let staged_residue = staged_parent.path().join(".instance.json.tmp-stale");
+    std::fs::write(&staged_residue, b"crash residue").unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&staged_residue)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(old))
+        .unwrap();
+    crate::configuration::writer::write_with_temporary_parent(
+        &staged_target,
+        b"{}",
+        staged_parent.path(),
+    )
+    .unwrap();
+    assert!(
+        !staged_residue.exists(),
+        "stale residue in the staging parent is removed"
+    );
+}
+
+#[test]
 fn selected_writer_keeps_a_complete_document_when_atomic_replacement_fails() {
     use crate::api::{ClientConfig, ClientService, Core, MemorySecretStore};
     let directory = tempfile::tempdir().unwrap();

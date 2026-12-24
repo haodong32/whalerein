@@ -193,13 +193,40 @@ pub fn load_config(data_dir: &Path) -> Result<Option<ServiceConfig>, String> {
     let mut config: ServiceConfig = match std::fs::read(data_dir.join(SERVICE_FILE)) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map_err(|error| format!("service settings are invalid: {error}"))?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // A missing settings file is a fresh installation only when the
+            // state directory holds no other Hub state. A Host identity seed, a
+            // relay credential or a CA bundle proves this Hub existed, so the
+            // selection was lost (for example a rename that did not survive a
+            // crash). Falling back to the default Cloud selection here would
+            // silently enroll the wrong profile instead of reporting the loss.
+            if directory_has_existing_state(data_dir) {
+                return Err(
+                    "service settings are missing although this Hub has existing state".to_string(),
+                );
+            }
+            return Ok(None);
+        }
         Err(error) => return Err(format!("service settings could not be read: {error}")),
     };
     if !allow_environment_selection() {
         config.environment = CloudEnvironment::Production;
     }
     Ok(Some(config))
+}
+
+/// Whether the state directory already holds durable Hub state besides the
+/// optional `service.json` selection.
+fn directory_has_existing_state(data_dir: &Path) -> bool {
+    const HOST_IDENTITY: &str = "host-identity-seed-v1";
+    let Ok(entries) = std::fs::read_dir(data_dir) else {
+        return false;
+    };
+    entries.filter_map(Result::ok).any(|entry| {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        name == HOST_IDENTITY || name == STANDALONE_CA_FILE || name.starts_with("relay-credential-")
+    })
 }
 
 pub fn save_config(data_dir: &Path, config: &ServiceConfig) -> Result<(), String> {
@@ -589,7 +616,8 @@ fn write_and_rename(temporary: &Path, path: &Path, bytes: &[u8]) -> Result<(), S
     file.sync_all()
         .map_err(|error| format!("Hub state file could not be stored: {error}"))?;
     std::fs::rename(temporary, path)
-        .map_err(|error| format!("Hub state file could not be replaced: {error}"))
+        .map_err(|error| format!("Hub state file could not be replaced: {error}"))?;
+    sync_parent_directory(path)
 }
 
 #[cfg(not(unix))]
@@ -597,7 +625,94 @@ fn write_and_rename(temporary: &Path, path: &Path, bytes: &[u8]) -> Result<(), S
     std::fs::write(temporary, bytes)
         .map_err(|error| format!("Hub state file could not be written: {error}"))?;
     std::fs::rename(temporary, path)
-        .map_err(|error| format!("Hub state file could not be replaced: {error}"))
+        .map_err(|error| format!("Hub state file could not be replaced: {error}"))?;
+    sync_parent_directory(path)
+}
+
+/// Flush the directory entry created by the atomic rename.
+///
+/// `rename` replaces a name in the parent directory; without a directory flush
+/// the entry is not guaranteed durable, so a crash could leave the previous
+/// version (or no file), and the next launch would silently fall back to a
+/// default selection. A failure here is a typed save error: a save must never
+/// look successful while it might not survive a crash.
+fn sync_parent_directory(path: &Path) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "Hub state path has no parent".to_string())?;
+    #[cfg(test)]
+    if directory_sync_failure_is_forced(parent) {
+        return Err(
+            "Hub state directory could not be stored: injected directory sync failure".to_string(),
+        );
+    }
+    sync_directory_handle(parent)
+        .map_err(|error| format!("Hub state directory could not be stored: {error}"))
+}
+
+#[cfg(unix)]
+fn sync_directory_handle(directory: &Path) -> std::io::Result<()> {
+    // A read-only directory handle; `sync_all` flushes the directory entry
+    // metadata that the rename created.
+    std::fs::File::open(directory)?.sync_all()
+}
+
+#[cfg(windows)]
+fn sync_directory_handle(directory: &Path) -> std::io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // A directory handle requires FILE_FLAG_BACKUP_SEMANTICS; `File::open` cannot
+    // open a directory on Windows. `sync_all` then flushes the directory entry.
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(directory)?
+        .sync_all()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn sync_directory_handle(_directory: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(test)]
+static FORCED_DIRECTORY_SYNC_FAILURE: std::sync::Mutex<Option<std::path::PathBuf>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn directory_sync_failure_is_forced(directory: &Path) -> bool {
+    FORCED_DIRECTORY_SYNC_FAILURE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_deref()
+        == Some(directory)
+}
+
+/// Test seam: force the post-rename directory flush to fail for one directory
+/// only, so parallel tests saving to other directories are unaffected.
+#[cfg(test)]
+struct ForcedDirectorySyncFailure(std::path::PathBuf);
+
+#[cfg(test)]
+impl ForcedDirectorySyncFailure {
+    fn new(directory: &Path) -> Self {
+        *FORCED_DIRECTORY_SYNC_FAILURE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(directory.to_path_buf());
+        Self(directory.to_path_buf())
+    }
+}
+
+#[cfg(test)]
+impl Drop for ForcedDirectorySyncFailure {
+    fn drop(&mut self) {
+        let mut forced = FORCED_DIRECTORY_SYNC_FAILURE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if forced.as_deref() == Some(self.0.as_path()) {
+            *forced = None;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1086,6 +1201,22 @@ OVHgG+hy6do2uQOy09l48IkmNlv6q9DNXDCkwYx9pPJmuAI3P9Mh7I5c0z4=
     }
 
     #[test]
+    fn missing_settings_with_existing_state_are_reported_not_defaulted() {
+        let dir = tempfile::tempdir().unwrap();
+        // An existing identity/credential proves this is not a fresh install,
+        // so a missing service.json must not silently fall back to Cloud.
+        std::fs::write(dir.path().join("host-identity-seed-v1"), [7u8; 32]).unwrap();
+        let error = load_config(dir.path()).unwrap_err();
+        assert!(
+            error.contains("missing although this Hub has existing state"),
+            "{error}"
+        );
+
+        let fresh = tempfile::tempdir().unwrap();
+        assert_eq!(load_config(fresh.path()).unwrap(), None);
+    }
+
+    #[test]
     fn saving_settings_reports_a_failed_atomic_replace() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join(SERVICE_FILE)).unwrap();
@@ -1098,6 +1229,27 @@ OVHgG+hy6do2uQOy09l48IkmNlv6q9DNXDCkwYx9pPJmuAI3P9Mh7I5c0z4=
             .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn a_failed_post_rename_directory_sync_is_reported_and_a_retry_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = ServiceConfig {
+            mode: Mode::Standalone,
+            ..ServiceConfig::default()
+        };
+        {
+            let _forced = ForcedDirectorySyncFailure::new(dir.path());
+            let error = save_config(dir.path(), &config).unwrap_err();
+            assert!(error.contains("could not be stored"), "{error}");
+            // The atomic rename already happened, so the replacement content is
+            // complete; the failure is the durability guarantee being reported
+            // instead of a save that looks successful and silently vanishes.
+            assert_eq!(load_config(dir.path()).unwrap(), Some(config.clone()));
+        }
+        // Without the injected failure the same save succeeds normally.
+        save_config(dir.path(), &config).unwrap();
+        assert_eq!(load_config(dir.path()).unwrap(), Some(config));
     }
 
     #[test]

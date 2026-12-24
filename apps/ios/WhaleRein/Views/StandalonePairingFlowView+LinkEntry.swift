@@ -148,6 +148,16 @@ extension StandalonePairingFlowView {
             .foregroundStyle(.red)
             .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityIdentifier("standalone.flowError")
+        } else if let queuedLinkKey = model.queuedLinkKey {
+            Label {
+                Text(queuedLinkKey.key)
+            } icon: {
+                Image(systemName: "clock.arrow.circlepath")
+            }
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityIdentifier("standalone.linkQueued")
         }
     }
 

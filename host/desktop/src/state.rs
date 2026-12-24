@@ -559,6 +559,12 @@ impl AppState {
             service.configured = selection.config;
             service.account = account;
             service.enrolled = false;
+            // The mode switch bounds the owner-facing identity: a dormant
+            // self-hosted enrollment keeps its server-issued name in the
+            // persisted profile, but the status of the newly selected mode must
+            // name this machine again (a Standalone selection still projects
+            // the profile name from `configured`).
+            service.host_name = Some(service::host_name());
             service.error = result.as_ref().err().cloned();
         }
         self.cloud_wake.notify_one();
@@ -659,6 +665,10 @@ impl AppState {
             let mut service = self.service();
             service.configured = selection.config;
             service.enrolled = false;
+            // The self-hosted server issued the previous display name. Once no
+            // profile is bound, the owner-facing status must fall back to this
+            // machine instead of keeping the disconnected server's name.
+            service.host_name = Some(service::host_name());
             service.error = result.as_ref().err().cloned();
         }
         changed(&app);
@@ -2231,6 +2241,44 @@ mod harness_tests {
     }
 
     #[tokio::test]
+    async fn switching_to_cloud_restores_the_local_host_name() {
+        let (app, _runtime) = standalone_app().await;
+        let state = app.state();
+        crate::test_support::connect_profile(
+            &app,
+            crate::test_support::standalone_profile("ws://127.0.0.1:1/v1/ws"),
+        )
+        .await
+        .expect("standalone enrollment");
+        assert_eq!(
+            state.service_settings().host_name.as_deref(),
+            Some("Test Hub")
+        );
+
+        state
+            .switch_service_mode(app.handle(), "cloud", "production")
+            .await
+            .unwrap();
+
+        let settings = state.service_settings();
+        assert_eq!(settings.mode, "cloud");
+        assert_eq!(settings.standalone, None);
+        // The dormant self-hosted profile keeps the server-issued name, but the
+        // owner-facing status of a Cloud Hub must name this machine again.
+        assert_eq!(
+            settings.host_name,
+            Some(service::host_name()),
+            "a Cloud Hub must not keep the dormant self-hosted server's display name"
+        );
+        let persisted = service::load_config(&app.state_dir()).unwrap().unwrap();
+        assert_eq!(persisted.mode, Mode::Cloud);
+        assert!(
+            persisted.standalone.is_some(),
+            "the dormant enrollment must survive the mode switch"
+        );
+    }
+
+    #[tokio::test]
     async fn the_deprecated_relay_command_is_refused_with_re_enrollment_guidance() {
         let error =
             crate::commands::set_standalone_relay("relay.example:8443".to_string()).unwrap_err();
@@ -2336,6 +2384,10 @@ mod harness_tests {
             .unwrap()
             .standalone
             .is_none());
+        // An un-enrolled Standalone Hub has no server-issued name: the status
+        // bar must fall back to this machine, not keep the disconnected
+        // server's old display name.
+        assert_eq!(settings.host_name, Some(service::host_name()));
     }
 
     #[tokio::test]

@@ -147,6 +147,9 @@ pub enum AccountError {
     /// Central rejected the credential; the caller must clear it.
     #[error("account credential is no longer accepted")]
     Unauthorized,
+    /// The Cloud session already expired; the user should sign in again.
+    #[error("account session has expired")]
+    SessionExpired,
     /// Central answered with a contract this client cannot use.
     #[error("account service contract is incompatible")]
     Protocol,
@@ -179,8 +182,11 @@ pub fn valid_session_id(value: &str) -> bool {
 
 /// Reject a session that already expired or has an unusable id.
 pub fn validate_session(session_id: &str, expires_at: u64, now: u64) -> Result<(), AccountError> {
-    if expires_at <= now || !valid_session_id(session_id) {
+    if !valid_session_id(session_id) {
         return Err(AccountError::Protocol);
+    }
+    if expires_at <= now {
+        return Err(AccountError::SessionExpired);
     }
     Ok(())
 }
@@ -273,6 +279,15 @@ impl AccountApi {
     }
 
     /// Revoke one App session.
+    ///
+    /// Revocation is idempotent. Central reports `session_not_found` (404) for
+    /// a session row that no longer exists, for example after the retention
+    /// sweep removed an expired session a stale listing still showed. The
+    /// requested end state already holds then, so the call resolves as
+    /// [`AccountSessionState::Revoked`] instead of a retryable service failure;
+    /// a retry could never change that answer. A 404 without the documented
+    /// problem code stays an unavailable service (wrong base path or a proxy
+    /// error page is not a revocation answer).
     pub async fn revoke_session(
         &self,
         token: &str,
@@ -290,6 +305,16 @@ impl AccountApi {
             .send()
             .await
             .map_err(request_error)?;
+        if response.status() == StatusCode::NOT_FOUND {
+            let code = decode::<Problem>(response)
+                .await
+                .ok()
+                .map(|problem| problem.code);
+            if code.as_deref() == Some("session_not_found") {
+                return Ok(AccountSessionState::Revoked);
+            }
+            return Err(AccountError::Unavailable);
+        }
         let status: RevocationStatus = decode_scoped(response).await?;
         Ok(status.state)
     }
@@ -391,7 +416,7 @@ mod tests {
         assert!(validate_session("session_1", 10, 5).is_ok());
         assert!(matches!(
             validate_session("session_1", 5, 5),
-            Err(AccountError::Protocol)
+            Err(AccountError::SessionExpired)
         ));
         assert!(matches!(
             validate_session("../escape", 10, 5),

@@ -99,6 +99,12 @@ impl Projection {
     }
 }
 
+/// JSON `null` for an optional error member means "no error"; only a real
+/// value is a native failure.
+fn native_error_present(data: &Value) -> bool {
+    data.get("error").is_some_and(|error| !error.is_null())
+}
+
 pub(crate) fn is_retry_lifecycle_event(event: &WireSessionEvent) -> bool {
     matches!(
         event.kind.as_str(),
@@ -201,7 +207,11 @@ pub(crate) fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
             let content = message.get("content")?;
             let text = content_text(content);
             let blocks = content_blocks(content);
-            if text.trim().is_empty() && blocks.is_empty() && data.get("interrupted").is_none() {
+            // `interrupted: null` is absence, not an interrupt marker.
+            let interrupted = data
+                .get("interrupted")
+                .is_some_and(|marker| !marker.is_null());
+            if text.trim().is_empty() && blocks.is_empty() && !interrupted {
                 return None;
             }
             Some(HistoryMessage {
@@ -225,14 +235,14 @@ pub(crate) fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
                 .and_then(|message| message.get("isError"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
-                || data.get("error").is_some();
+                || native_error_present(data);
             let content = data_message
                 .and_then(|message| message.get("content"))
                 .map(content_text)
                 .unwrap_or_default();
             let mut result = Vec::new();
+            let mut truncated = false;
             if !content.is_empty() {
-                let mut truncated = false;
                 let bounded = bound_text(&content, Some(4 * 1024), &mut truncated);
                 result.push(whalerein_hub::ToolResultPart::Text { text: bounded });
             }
@@ -263,6 +273,9 @@ pub(crate) fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
                     }
                 }
             }
+            if truncated {
+                blocks.push(truncated_tool_output_notice());
+            }
             Some(HistoryMessage {
                 origin_attempt: None,
                 authored_at_unix_ms: event.created_at_unix_ms.max(0),
@@ -284,11 +297,11 @@ pub(crate) fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let mut result = Vec::new();
+            let mut truncated = false;
             if settlement {
                 if let Some(content) = data.get("content") {
                     let text = content_text(content);
                     if !text.is_empty() {
-                        let mut truncated = false;
                         let bounded = bound_text(&text, Some(4 * 1024), &mut truncated);
                         result.push(whalerein_hub::ToolResultPart::Text { text: bounded });
                     }
@@ -303,38 +316,42 @@ pub(crate) fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
                     }
                 }
             }
+            let mut blocks = vec![whalerein_hub::HistoryBlock::ToolActivity(
+                whalerein_hub::ToolActivity {
+                    call_id: call_id.to_string(),
+                    name: name.to_string(),
+                    summary: if settlement {
+                        None
+                    } else {
+                        whalerein_hub::summarize_tool_arguments(name, data.get("arguments"))
+                    },
+                    progress: None,
+                    stages: vec![if settlement {
+                        whalerein_hub::ToolStage::Settlement
+                    } else {
+                        whalerein_hub::ToolStage::Execution
+                    }],
+                    result,
+                    outcome: if !settlement {
+                        whalerein_hub::ToolOutcome::Unspecified
+                    } else if failed {
+                        whalerein_hub::ToolOutcome::Failed
+                    } else {
+                        whalerein_hub::ToolOutcome::Succeeded
+                    },
+                    failure_code: failed.then(|| "tool_error".into()),
+                    questions: question_prompts_from_tool_call(name, data.get("arguments")),
+                },
+            )];
+            if truncated {
+                blocks.push(truncated_tool_output_notice());
+            }
             Some(HistoryMessage {
                 origin_attempt: None,
                 authored_at_unix_ms: event.created_at_unix_ms.max(0),
                 message_id: format!("tool-ptc-{}", event.seq),
                 role: "tool".into(),
-                blocks: vec![whalerein_hub::HistoryBlock::ToolActivity(
-                    whalerein_hub::ToolActivity {
-                        call_id: call_id.to_string(),
-                        name: name.to_string(),
-                        summary: if settlement {
-                            None
-                        } else {
-                            whalerein_hub::summarize_tool_arguments(name, data.get("arguments"))
-                        },
-                        progress: None,
-                        stages: vec![if settlement {
-                            whalerein_hub::ToolStage::Settlement
-                        } else {
-                            whalerein_hub::ToolStage::Execution
-                        }],
-                        result,
-                        outcome: if !settlement {
-                            whalerein_hub::ToolOutcome::Unspecified
-                        } else if failed {
-                            whalerein_hub::ToolOutcome::Failed
-                        } else {
-                            whalerein_hub::ToolOutcome::Succeeded
-                        },
-                        failure_code: failed.then(|| "tool_error".into()),
-                        questions: question_prompts_from_tool_call(name, data.get("arguments")),
-                    },
-                )],
+                blocks,
                 text: String::new(),
             })
         }
@@ -448,7 +465,7 @@ pub(crate) fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
                     whalerein_hub::NoticeState::Started,
                     "Compaction started",
                 ),
-                _ if data.get("error").is_some() => (
+                _ if native_error_present(data) => (
                     whalerein_hub::NoticeCategory::Compaction,
                     whalerein_hub::NoticeState::Failed,
                     "Compaction failed",
@@ -585,6 +602,19 @@ fn bound_text(text: &str, max_bytes: Option<usize>, truncated: &mut bool) -> Str
         end -= 1;
     }
     text[..end].to_owned()
+}
+
+/// Explicit marker for a tool result that the history page budget shortened.
+///
+/// Canonical content is never rewritten silently: the block-level projection
+/// already appends the same notice when it bounds a content block, so a bounded
+/// tool result must say so instead of looking like the full output.
+fn truncated_tool_output_notice() -> whalerein_hub::HistoryBlock {
+    whalerein_hub::HistoryBlock::Notice(whalerein_hub::NoticeContent {
+        category: whalerein_hub::NoticeCategory::UnsupportedContent,
+        state: whalerein_hub::NoticeState::Completed,
+        summary: Some("Tool output truncated to the history page budget".into()),
+    })
 }
 
 pub(crate) fn content_blocks(content: &Value) -> Vec<whalerein_hub::HistoryBlock> {
@@ -1749,6 +1779,135 @@ mod projection_tests {
             whalerein_hub::HistoryBlock::ToolActivity(activity)
                 if activity.summary.as_deref() == Some("TODO")
         ));
+    }
+
+    #[test]
+    fn null_interrupted_is_absence_for_empty_assistant_messages() {
+        // `interrupted: null` carries no marker: an empty assistant event must
+        // not become a committed empty row, while a real marker still projects.
+        let empty = message_from_event(&event(
+            "assistant/message",
+            serde_json::json!({
+                "interrupted": null,
+                "message": {"id": "a1", "content": []}
+            }),
+        ));
+        assert!(
+            empty.is_none(),
+            "explicit null interrupted must be absence: {empty:?}"
+        );
+        let interrupted = message_from_event(&event(
+            "assistant/message",
+            serde_json::json!({
+                "interrupted": true,
+                "message": {"id": "a2", "content": []}
+            }),
+        ));
+        assert!(
+            interrupted.is_some(),
+            "a real interrupt marker must still project the message"
+        );
+    }
+
+    #[test]
+    fn an_explicit_json_null_error_is_absence_not_a_failed_outcome() {
+        // JSON `null` carries no error: an explicit null member must not turn a
+        // successful native settlement into a failed projection.
+        let result = message_from_event(&event(
+            "tool/result",
+            serde_json::json!({
+                "callId": "c1",
+                "error": null,
+                "message": {"isError": false, "content": [{"type": "text", "text": "ok"}]}
+            }),
+        ))
+        .expect("tool/result");
+        match &result.blocks[0] {
+            whalerein_hub::HistoryBlock::ToolActivity(activity) => {
+                assert_eq!(
+                    activity.outcome,
+                    whalerein_hub::ToolOutcome::Succeeded,
+                    "explicit null error must not mean a failed tool result"
+                );
+                assert_eq!(activity.failure_code, None);
+            }
+            other => panic!("expected tool activity, got {other:?}"),
+        }
+
+        let end = message_from_event(&event("compaction/end", serde_json::json!({"error": null})))
+            .expect("compaction/end");
+        match &end.blocks[0] {
+            whalerein_hub::HistoryBlock::Notice(notice) => assert_eq!(
+                notice.state,
+                whalerein_hub::NoticeState::Completed,
+                "explicit null error must not mean a failed compaction"
+            ),
+            other => panic!("expected notice, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_bounded_tool_result_is_marked_as_truncated() {
+        let output = "x".repeat(5_000);
+        let result = message_from_event(&event(
+            "tool/result",
+            serde_json::json!({
+                "callId": "c1",
+                "message": {"content": [{"type": "text", "text": output}]}
+            }),
+        ))
+        .expect("tool result");
+        let whalerein_hub::HistoryBlock::ToolActivity(activity) = &result.blocks[0] else {
+            panic!("expected tool activity");
+        };
+        let whalerein_hub::ToolResultPart::Text { text } = &activity.result[0] else {
+            panic!("expected text result");
+        };
+        assert_eq!(text.len(), 4 * 1024, "the projected result stays bounded");
+        assert!(
+            result.blocks.iter().any(|block| matches!(
+                block,
+                whalerein_hub::HistoryBlock::Notice(notice)
+                    if notice.summary.as_deref()
+                        == Some("Tool output truncated to the history page budget")
+            )),
+            "a bounded tool result must tell the reader it was truncated"
+        );
+    }
+
+    #[test]
+    fn a_bounded_ptc_settlement_is_marked_as_truncated() {
+        let output = "y".repeat(5_000);
+        let settled = message_from_event(&event(
+            "tool/ptc-dispatch",
+            serde_json::json!({
+                "subCallId": "sub-1",
+                "name": "search",
+                "isError": false,
+                "content": [{"type": "text", "text": output}]
+            }),
+        ))
+        .expect("ptc settlement");
+        let whalerein_hub::HistoryBlock::ToolActivity(activity) = &settled.blocks[0] else {
+            panic!("expected tool activity");
+        };
+        let whalerein_hub::ToolResultPart::Text { text } = &activity.result[0] else {
+            panic!("expected text result");
+        };
+        assert_eq!(
+            text.len(),
+            4 * 1024,
+            "the projected settlement stays bounded"
+        );
+        assert!(
+            settled.blocks.iter().any(|block| matches!(
+                block,
+                whalerein_hub::HistoryBlock::Notice(notice)
+                    if notice.summary.as_deref()
+                        == Some("Tool output truncated to the history page budget")
+            )),
+            "a bounded settlement must tell the reader it was truncated"
+        );
     }
 
     #[test]

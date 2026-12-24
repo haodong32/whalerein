@@ -802,7 +802,8 @@ struct TranscriptCoordinatorAnchoringTests {
         bridge: AppStateBridge,
         host: FakeTranscriptScrollHost,
         isNearBottom: Binding<Bool> = .constant(true),
-        hasUnreadBelow: Binding<Bool> = .constant(false)
+        hasUnreadBelow: Binding<Bool> = .constant(false),
+        onInitialLayoutReady: (() -> Void)? = nil
     ) -> (TranscriptCollectionView.Coordinator, TranscriptUIKitCollectionView) {
         var config = UICollectionLayoutListConfiguration(appearance: .plain)
         config.showsSeparators = false
@@ -816,7 +817,8 @@ struct TranscriptCoordinatorAnchoringTests {
             hostId: "host-local",
             sessionId: "session-idle",
             isNearBottom: isNearBottom,
-            hasUnreadBelow: hasUnreadBelow
+            hasUnreadBelow: hasUnreadBelow,
+            onInitialLayoutReady: onInitialLayoutReady
         )
         coordinator.configure(collectionView: collectionView, scrollHost: host)
         return (coordinator, collectionView)
@@ -1723,6 +1725,38 @@ struct TranscriptCoordinatorAnchoringTests {
                 keyboardEndFrame: keyboardHidden,
                 screenBounds: screen
             ) == 0
+        )
+    }
+
+    @Test("a transcript that projects no rows still reports initial layout ready")
+    func emptyVisibleProjectionStillReportsInitialLayoutReady() async throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        var snapshot = try #require(bridge.conversation)
+        // A completed turn whose only content is reasoning. With Reasoning
+        // hidden the projection filters every block out, but the timeline is
+        // non-empty, so `ConversationView` still renders the transcript and
+        // gates the composer on the initial-layout callback.
+        snapshot.timeline = [reasoningItem("r-1", "weighing the options", at: 1_000)]
+        snapshot.running = false
+        snapshot.revision += 1
+        bridge.apply(.conversation(snapshot))
+
+        let host = FakeTranscriptScrollHost()
+        var ready = false
+        let (coordinator, collectionView) = makeCoordinator(bridge: bridge, host: host) {
+            ready = true
+        }
+        defer { withExtendedLifetime(collectionView) {} }
+        host.viewportHeight = 844
+        update(coordinator, bridge, reasoningVisible: false)
+        coordinator.handleLayoutGeometryChanged()
+        await drainMainQueue()
+
+        let dataSource = try #require(coordinator.dataSource)
+        #expect(dataSource.snapshot().itemIdentifiers.isEmpty)
+        #expect(
+            ready,
+            "the composer gate must open even when the visible projection has no rows"
         )
     }
 }

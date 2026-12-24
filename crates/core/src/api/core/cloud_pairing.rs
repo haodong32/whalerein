@@ -1368,7 +1368,7 @@ impl Core {
             prologue_hash: crate::util::sha256_hex(
                 format!("whalerein/v1/cloud-pairing\n{}", fields.join("\n")).as_bytes(),
             ),
-            host_fingerprint: crate::security::fingerprint(&host_key),
+            host_fingerprint: crate::security::fingerprint(&host_key).map_err(|_| invalid())?,
         };
         if operation
             .route
@@ -1841,7 +1841,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             route.host_fingerprint,
-            crate::security::fingerprint(host_key.public_key())
+            crate::security::fingerprint(host_key.public_key()).expect("fixture Host key")
         );
         // A slashless persisted origin names the same regional authority.
         *core.config.write().expect("config lock") = Some(PersistedConfig::new(

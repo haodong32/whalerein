@@ -910,12 +910,20 @@ impl CodexConnection {
                 Ok(())
             }
             Err(error) => {
-                // A thread with no persisted rollout is readable as empty; it
-                // is not a transport failure.
-                if crate::protocol::reject_code_for(&error.message) == RejectCode::NotFound {
+                let code = crate::protocol::reject_code_for(&error.message);
+                if code != RejectCode::NotFound {
+                    return Err(rpc_reject_to_error(error));
+                }
+                // A thread with no persisted rollout yet (the server can still
+                // materialize it) is readable as empty; it is not a missing
+                // thread. Any other not-found wording proves the id does not
+                // exist, so callers must see a definite not-found instead of a
+                // plausible empty/idle session for a phantom id.
+                let detail = error.message.to_ascii_lowercase();
+                if detail.contains("no rollout found") || detail.contains("materializ") {
                     Ok(())
                 } else {
-                    Err(AdapterError::Protocol(error.message))
+                    Err(AdapterError::Rejected(RejectCode::NotFound))
                 }
             }
         }

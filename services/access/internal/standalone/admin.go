@@ -289,13 +289,30 @@ func decodeAdminJSON(w http.ResponseWriter, r *http.Request, target any) error {
 		if errors.Is(err, io.EOF) {
 			return nil
 		}
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
-			return errors.New("request body too large")
+		return adminBodyDecodeError(err)
+	}
+	// One request carries exactly one JSON document. A second document or any
+	// trailing bytes are malformed input and must not be silently ignored:
+	// without this check the first document would still create a token or
+	// revoke a Host while the rest of the body went unread.
+	var trailing json.RawMessage
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return errors.New("request body is not valid JSON")
 		}
-		return errors.New("request body is not valid JSON")
+		return adminBodyDecodeError(err)
 	}
 	return nil
+}
+
+// adminBodyDecodeError maps a JSON/body-bound decode failure to the stable
+// admin error text.
+func adminBodyDecodeError(err error) error {
+	var maxErr *http.MaxBytesError
+	if errors.As(err, &maxErr) {
+		return errors.New("request body too large")
+	}
+	return errors.New("request body is not valid JSON")
 }
 
 // adminError is the stable admin-plane error body.

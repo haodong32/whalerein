@@ -151,7 +151,7 @@ shell-side restoration is needed.
 | Effective effort | An explicit choice wins; otherwise the model's catalog `default_effort`. |
 | Catalog fingerprint | Stable structural identity; a selection is rejected as `stale_catalog` when the loaded catalog no longer contains it. |
 | Timeline merge | Committed items ordered by authored time; optimistic items stay last; reconciliation prefers the committed `delivery_id`, then identical user text. |
-| History | `Replacement` swaps the committed range but keeps newer live items; `Continuous` prepends older pages and dedupes by message id. |
+| History | `Replacement` swaps the committed range but keeps optimistic items plus committed items that are absent from the page and authored at or after the page's newest timestamp (equal timestamps included); the empty-page authority rule is below. `Continuous` prepends older pages and dedupes by message id. |
 | History authority | Only an online, complete empty replacement clears the committed window; cache, partial and suppressed-only empty pages preserve it. |
 | Attachment commit | The staging commit is the linearization point. A cancel observed before it aborts without a file; a cancel that arrives after it is ignored and the transfer finishes `Completed`. A cancelled transfer keeps its generation fence so a restart fences the old task. |
 | Command lifecycle | Submitted → accepted → settled / uncertain / rejected, with optimistic bubble state kept in sync. |

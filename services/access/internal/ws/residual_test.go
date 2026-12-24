@@ -230,18 +230,27 @@ func TestPresenceDeferredExpiredConnectionDoesNotBlockValidConnection(t *testing
 		t.Fatal("closing the deferred connection published a false offline edge")
 	}
 
-	// Removing valid B goes offline even though deferred A is still registered.
+	// A second deferred connection must not keep the principal online once the
+	// only valid connection closes: presence is derived from presence-effective
+	// sockets, not from a registration. (A transient count must not be asserted
+	// here: a closed socket is removed from the routing table concurrently, so
+	// an intermediate count can be skipped entirely.)
+	deferred := dial(t, url+"?host_id=h", "expired-token")
+	waitConnections(t, server, 2)
 	_ = valid.CloseNow()
-	waitConnections(t, server, 1)
 	deadline = time.Now().Add(2 * time.Second)
 	for registryPresencePublished(server.Registry(), principal) ||
 		registryKeyPresencePublished(server.Registry(), hostKey) {
 		if time.Now().After(deadline) {
-			t.Fatal("presence stayed online after the last valid connection closed")
+			t.Fatal("presence stayed online after the last valid connection closed while only a deferred connection remained")
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	_ = expired.CloseNow()
+	// The deferred connection is still registered while presence is offline; its
+	// own socket is open, so this count is stable (unlike a transient count of a
+	// socket that has already closed).
+	waitConnections(t, server, 1)
+	_ = deferred.CloseNow()
 	waitConnections(t, server, 0)
 }
 

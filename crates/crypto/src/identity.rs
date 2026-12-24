@@ -153,9 +153,14 @@ impl HybridPublicKey {
     }
 
     pub fn verify(&self, message: &[u8], signature: &HybridSignature) -> Result<(), CryptoError> {
+        // A peer-supplied identity that cannot even be parsed is an
+        // authentication failure, not a local key error: the verification path
+        // reports one uniform class so a peer cannot steer a different error
+        // taxonomy (or learn which half failed). `InvalidKey` stays reserved for
+        // parsing/construction at this crate's boundary.
         let ed_key =
             EdKey::from_bytes(self.ed25519().try_into().expect("fixed Ed25519 key length"))
-                .map_err(|_| CryptoError::InvalidKey)?;
+                .map_err(|_| CryptoError::Authentication)?;
         let ed_sig = EdSignature::from_slice(signature.ed25519())
             .map_err(|_| CryptoError::Authentication)?;
         ed_key
@@ -232,6 +237,65 @@ mod tests {
             IdentitySeed::generate().unwrap().as_bytes()
                 != IdentitySeed::generate().unwrap().as_bytes()
         );
+    }
+
+    #[test]
+    fn verify_path_reports_uniform_authentication_errors() {
+        // Parsing/construction keeps `InvalidKey`: only a wrong length is a
+        // construction error, and key material of the right length is accepted
+        // so the caller can fingerprint or pin it before verification.
+        assert_eq!(
+            HybridPublicKey::try_from(vec![0u8; HYBRID_PUBLIC_KEY_LEN - 1].as_slice()).unwrap_err(),
+            CryptoError::InvalidKey
+        );
+
+        let identity = IdentitySeed::try_from([12; 32].as_slice())
+            .unwrap()
+            .signing_identity();
+        let key = identity.public_key();
+        let message = b"AC-08";
+        let signature = identity.sign(message);
+        key.verify(message, &signature).unwrap();
+
+        // A bad signature is an authentication failure.
+        let mut altered = *signature.as_bytes();
+        altered[0] ^= 1;
+        let altered = HybridSignature::try_from(altered.as_slice()).unwrap();
+        assert_eq!(
+            key.verify(message, &altered),
+            Err(CryptoError::Authentication)
+        );
+
+        // A peer key whose Ed25519 half is not a valid point is also an
+        // authentication failure on the verification path: the verifier must
+        // not classify a peer-controlled identity differently from a bad
+        // signature, and must not expose which half failed.
+        let mut bytes = *key.as_bytes();
+        bytes[..ED_PUBLIC_LEN].copy_from_slice(&invalid_ed25519_encoding());
+        let hostile =
+            HybridPublicKey::try_from(bytes.as_slice()).expect("length-valid key constructs");
+        assert_eq!(
+            hostile.verify(message, &signature),
+            Err(CryptoError::Authentication)
+        );
+    }
+
+    /// A deterministic 32-byte encoding that the Ed25519 parser rejects.
+    fn invalid_ed25519_encoding() -> [u8; ED_PUBLIC_LEN] {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        for _ in 0..1_000 {
+            let mut bytes = [0u8; ED_PUBLIC_LEN];
+            for byte in &mut bytes {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                *byte = (state >> 24) as u8;
+            }
+            if EdKey::from_bytes(&bytes).is_err() {
+                return bytes;
+            }
+        }
+        panic!("no invalid Ed25519 encoding found in 1000 deterministic candidates");
     }
 
     #[test]

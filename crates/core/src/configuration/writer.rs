@@ -6,12 +6,20 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use rusqlite::Connection;
 
 use super::ConfigurationError;
 
 pub(crate) const LOCK_TABLE: &str = "whalerein_config_lock";
+
+/// Temp siblings older than this are crash residue, not an in-flight write.
+///
+/// Every writer creates its temporary with a random suffix and finishes in
+/// milliseconds; an hour is far beyond any live write, so removing an older
+/// sibling cannot race another cooperating writer.
+const STALE_TEMP_AGE: Duration = Duration::from_secs(60 * 60);
 
 pub(crate) fn lock_path(config: &Path) -> PathBuf {
     let mut path = config.as_os_str().to_os_string();
@@ -103,6 +111,13 @@ fn write_with_fault(
     let parent = path.parent().ok_or(ConfigurationError::Storage)?;
     std::fs::create_dir_all(parent).map_err(|_| ConfigurationError::Storage)?;
     let name = path.file_name().ok_or(ConfigurationError::Storage)?;
+    remove_stale_temporaries(parent, name);
+    if temporary_parent != parent {
+        // The instance manifest stages beside the data directory so its own
+        // strict directory scan never sees a temporary entry; that staging
+        // directory can hold crash residue too.
+        remove_stale_temporaries(temporary_parent, name);
+    }
     let temporary = temporary_parent.join(format!(
         ".{}.tmp-{}",
         name.to_string_lossy(),
@@ -155,4 +170,39 @@ fn write_with_fault(
         let _ = std::fs::remove_file(&temporary);
     }
     result
+}
+
+/// Remove crash residue for one target: regular temp siblings that have not
+/// been touched for [`STALE_TEMP_AGE`]. In-flight temps are fresh and are left
+/// alone, so concurrent cooperating writers cannot be disturbed.
+fn remove_stale_temporaries(parent: &Path, name: &std::ffi::OsStr) {
+    let prefix = format!(".{}.tmp-", name.to_string_lossy());
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(file_name) = file_name.to_str() else {
+            continue;
+        };
+        if !file_name.starts_with(&prefix) {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        // Only regular files: never follow or delete a directory/symlink here.
+        if !metadata.is_file() {
+            continue;
+        }
+        let stale = metadata
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= STALE_TEMP_AGE);
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }

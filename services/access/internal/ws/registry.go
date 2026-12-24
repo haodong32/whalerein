@@ -386,7 +386,12 @@ func nowFrom(clock func() time.Time) time.Time {
 // none. It reports failFast when the Host is genuinely offline on this node, so
 // the caller returns without starting a timer, and bounded=false only for a
 // channel that is not a canonical Host channel, where the caller keeps the
-// legacy wait-until-context behavior.
+// legacy wait-until-context behavior. A Host whose only tracked connections are
+// closed sockets that have not been removed yet is a reconnect blip, so it is
+// tolerated for the reconnect window while its replacement connects. A Host
+// that still has an open connection which is not a receiver on this lane (for
+// example it unsubscribed from its own request channel) cannot recover by
+// reconnecting, so it keeps the immediate offline decision.
 func (r *Registry) hostRequestOfflineWait(channel string) (wait time.Duration, bounded, failFast bool) {
 	parsed, err := ParseChannel(channel)
 	if err != nil || parsed.Kind != ChannelHost || parsed.HostID == "" {
@@ -395,12 +400,26 @@ func (r *Registry) hostRequestOfflineWait(channel string) (wait time.Duration, b
 	r.mu.RLock()
 	clock := r.now
 	startedAt := r.startedAt
+	tracked, live := r.hostConnectionLivenessLocked(parsed.HostID)
 	disconnectedAt, wasConnected := r.hostDisconnectedAt[parsed.HostID]
 	r.mu.RUnlock()
 	now := nowFrom(clock)
 	if now.Sub(startedAt) < registryStartupGrace {
 		// Access just started: every Host is still expected to reconnect, so an
 		// unknown Host is not proof that it is offline.
+		return hostReconnectGraceWindow, true, false
+	}
+	if live {
+		// An open connection of this Host exists but is not a receiver on this
+		// lane. No reconnect is pending, so waiting cannot deliver the request:
+		// fail fast instead of stalling the caller for the reconnect window.
+		return 0, true, true
+	}
+	if tracked {
+		// Only closed sockets remain tracked: their removal has not run yet. That
+		// is a reconnect blip, not proof that the Host is absent, so wait for its
+		// replacement inside the same window instead of failing the publish for a
+		// Host that is about to reconnect.
 		return hostReconnectGraceWindow, true, false
 	}
 	if !wasConnected {
@@ -417,6 +436,24 @@ func (r *Registry) hostRequestOfflineWait(channel string) (wait time.Duration, b
 		return 0, true, true
 	}
 	return hostReconnectGraceWindow - elapsed, true, false
+}
+
+// hostConnectionLivenessLocked reports whether this Host has any tracked
+// connection and whether at least one of those sockets is still open. A closed
+// socket may linger in the routing table until its read loop finishes teardown,
+// so a tracked count alone does not prove that a receiver exists. The caller
+// must hold r.mu.
+func (r *Registry) hostConnectionLivenessLocked(hostID string) (tracked, live bool) {
+	for conn := range r.conns {
+		if conn.principal.Kind != KindHost || conn.principal.HostID != hostID {
+			continue
+		}
+		tracked = true
+		if !conn.isClosed() {
+			return true, true
+		}
+	}
+	return tracked, false
 }
 
 // publishHostRequestAcknowledged publishes one reliable message on a Host

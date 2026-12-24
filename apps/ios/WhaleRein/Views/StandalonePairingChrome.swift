@@ -144,6 +144,9 @@ struct StandalonePairingCADrawer: View {
     let statusKey: L10nKey
     let hasCA: Bool
     let isWorking: Bool
+    /// CA import failure copy shown inside the sheet; the inline notice behind
+    /// the sheet is not visible while the drawer is open.
+    var errorKey: L10nKey? = nil
     @Binding var showsPEMField: Bool
     @Binding var pemText: String
     let onImportFile: () -> Void
@@ -213,6 +216,21 @@ struct StandalonePairingCADrawer: View {
                             .foregroundStyle(.secondary)
                     }
                     .accessibilityIdentifier("standalone.ca.working")
+                }
+            }
+
+            if let errorKey {
+                Section {
+                    // Pair the tint with an icon and the explicit copy: docs/ios.md
+                    // requires status never to be conveyed by color alone.
+                    Label {
+                        Text(errorKey.key)
+                    } icon: {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                    }
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+                    .accessibilityIdentifier("standalone.ca.error")
                 }
             }
         }

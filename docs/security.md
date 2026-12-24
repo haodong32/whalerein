@@ -81,6 +81,15 @@ receipt. A confirmed pending FINISH is retained in SecretStore and can be
 resumed after restart within its validity window; changed keys, changed requests
 and revoked generations fail.
 
+A pairing invitation URI is a single-use bearer artifact and is trusted whole:
+the Access origin, the claimed Host id and the advertised WebSocket endpoint
+(`ws=`) all come from the invitation. Core does not re-derive the WebSocket
+authority from the Access origin, because Access may legitimately advertise a
+different edge endpoint for a split HTTPS/WebSocket deployment; the
+authenticated transcript binds the Host identity, not the advertised endpoint.
+Treat a modified invitation as a compromised credential and start a fresh
+pairing from a trusted source.
+
 The Device and Host each persist one 32-byte identity seed. HKDF derives
 separate Ed25519 and ML-DSA-65 signing seeds and a Host local-sealing key.
 Pairing pins SHA-256 over `whalerein/fingerprint/v1` followed by the two
@@ -195,8 +204,10 @@ whalerein://enroll?v=1&access=<percent-encoded origin>&token=<base64url 32 bytes
 ```
 
 - The 256-bit token is generated with `crypto/rand`. Access stores only its
-  SHA-256; the URI is the only place the plaintext value exists. The redemption
-  is one atomic SQL statement, so a token cannot be double-spent, and an expired
+  SHA-256; the URI is the only place the plaintext value exists. Redemption
+  commits the token use and the Host row in one transaction, so a token cannot
+  be double-spent and a retryable storage failure leaves the code redeemable,
+  and an expired
   token is rejected (`410 token_expired`, `409 token_used`, `401 token_invalid`
   are deliberately distinct per the wire contract, which is safe because the
   token itself is unguessable).

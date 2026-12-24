@@ -51,6 +51,7 @@ async fn sends_expected_wire_paths_headers_and_bodies() {
                     status: OnlineStatus::Received as i32,
                     command_id: String::new(),
                     expires_at_unix_ms: 1,
+                    error_code: 0,
                 },
             ),
             ("POST", "/v1/requests/00000000000000000000000000000001/heartbeat") => {

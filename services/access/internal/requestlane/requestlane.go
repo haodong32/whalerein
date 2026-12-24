@@ -98,14 +98,19 @@ func (s *Service) Submit(ctx context.Context, message ws.ServerMessage) {
 	if !ok {
 		return
 	}
-	requestID := ""
+	// The body may be refused before it can be decoded. The transport
+	// correlation carries the submission's request identity for command
+	// frames, so it is the only addressable identity for a denial; using it
+	// keeps the documented "a denial returns status=rejected" contract instead
+	// of dropping the frame and leaving the Device to time out.
+	requestID := message.Correlation
 	if body := message.Body; s.deps.MaxBodyBytes > 0 && int64(len(body)) > s.deps.MaxBodyBytes {
-		s.rejectReceipt(ctx, parsed.HostID, parsed.DeviceID, requestID)
+		s.rejectReceipt(ctx, parsed.HostID, parsed.DeviceID, requestID, whalereinv1.ErrorCode_payload_too_large)
 		return
 	}
 	var request whalereinv1.HostRequest
 	if err := proto.Unmarshal(message.Body, &request); err != nil {
-		s.rejectReceipt(ctx, parsed.HostID, parsed.DeviceID, requestID)
+		s.rejectReceipt(ctx, parsed.HostID, parsed.DeviceID, requestID, whalereinv1.ErrorCode_invalid_argument)
 		return
 	}
 	requestID = request.GetRequestId()
@@ -114,15 +119,15 @@ func (s *Service) Submit(ctx context.Context, message ws.ServerMessage) {
 		!validWireIdentifier(request.GetChannelId(), maxChannelIdentifierBytes) ||
 		!validWireIdentifier(request.GetTraceId(), maxTraceIdentifierBytes) ||
 		request.GetKind() != whalereinv1.RequestKind_REQUEST_KIND_COMMAND {
-		s.rejectReceipt(ctx, parsed.HostID, parsed.DeviceID, requestID)
+		s.rejectReceipt(ctx, parsed.HostID, parsed.DeviceID, requestID, whalereinv1.ErrorCode_invalid_argument)
 		return
 	}
 	if request.GetHostId() != "" && request.GetHostId() != parsed.HostID {
-		s.rejectReceipt(ctx, parsed.HostID, parsed.DeviceID, requestID)
+		s.rejectReceipt(ctx, parsed.HostID, parsed.DeviceID, requestID, whalereinv1.ErrorCode_forbidden)
 		return
 	}
 	if request.GetDeviceId() != "" && request.GetDeviceId() != publisher.DeviceID {
-		s.rejectReceipt(ctx, parsed.HostID, parsed.DeviceID, requestID)
+		s.rejectReceipt(ctx, parsed.HostID, parsed.DeviceID, requestID, whalereinv1.ErrorCode_forbidden)
 		return
 	}
 	request.HostId = parsed.HostID
@@ -165,12 +170,15 @@ func (s *Service) Submit(ctx context.Context, message ws.ServerMessage) {
 			// 409, not a retryable infrastructure failure: the caller must
 			// refresh state and submit a new command, never repeat this one.
 			s.publishReceiptError(ctx, parsed.HostID, publisher.DeviceID, requestID, ReplyConflict, ws.ReplyHint{})
-		case errors.Is(err, requests.ErrInvalidRequest), errors.Is(err, requests.ErrProtocolVersion),
-			errors.Is(err, requests.ErrRequestTooLarge):
-			s.rejectReceipt(ctx, parsed.HostID, parsed.DeviceID, requestID)
+		case errors.Is(err, requests.ErrInvalidRequest):
+			s.rejectReceipt(ctx, parsed.HostID, parsed.DeviceID, requestID, whalereinv1.ErrorCode_invalid_argument)
+		case errors.Is(err, requests.ErrProtocolVersion):
+			s.rejectReceipt(ctx, parsed.HostID, parsed.DeviceID, requestID, whalereinv1.ErrorCode_protocol_version_incompatible)
+		case errors.Is(err, requests.ErrRequestTooLarge):
+			s.rejectReceipt(ctx, parsed.HostID, parsed.DeviceID, requestID, whalereinv1.ErrorCode_payload_too_large)
 		case errors.Is(err, requests.ErrForbidden):
 			// A stable authority denial is a terminal request refusal.
-			s.rejectReceipt(ctx, parsed.HostID, parsed.DeviceID, requestID)
+			s.rejectReceipt(ctx, parsed.HostID, parsed.DeviceID, requestID, whalereinv1.ErrorCode_forbidden)
 		default:
 			s.publishReceiptError(ctx, parsed.HostID, publisher.DeviceID, requestID, ReplyUnavailable, ws.ReplyHint{})
 		}
@@ -298,7 +306,13 @@ func (s *Service) rejectSubmit(ctx context.Context, hostID, deviceID, requestID 
 		s.publishReceiptError(ctx, hostID, deviceID, requestID, code, ws.ReplyHint{})
 		return
 	}
-	s.rejectReceipt(ctx, hostID, deviceID, requestID)
+	errorCode := whalereinv1.ErrorCode_forbidden
+	if code == ReplyConflict {
+		errorCode = whalereinv1.ErrorCode_conflict
+	} else if code == ReplyNotFound {
+		errorCode = whalereinv1.ErrorCode_not_found
+	}
+	s.rejectReceipt(ctx, hostID, deviceID, requestID, errorCode)
 }
 
 func (s *Service) publishReceiptError(ctx context.Context, hostID, deviceID, requestID string, code uint32, hint ws.ReplyHint) {
@@ -419,13 +433,14 @@ func (s *Service) retryAfterMs(resetAt time.Time) uint32 {
 // rejectReceipt publishes a typed rejected receipt when the request id is
 // valid, so the client gets a deterministic answer instead of a timeout. A
 // malformed id has no addressable reply and is dropped.
-func (s *Service) rejectReceipt(ctx context.Context, hostID, deviceID, requestID string) {
+func (s *Service) rejectReceipt(ctx context.Context, hostID, deviceID, requestID string, errorCode whalereinv1.ErrorCode) {
 	if !validResourceID(requestID) {
 		return
 	}
 	receipt := &whalereinv1.RequestReceipt{
 		RequestId: requestID,
 		Status:    whalereinv1.OnlineStatus_rejected,
+		ErrorCode: errorCode,
 	}
 	if err := s.deps.Publisher.PublishRequestReceipt(ctx, hostID, deviceID, receipt); err != nil {
 		s.logf("request lane rejection publish failed", err)

@@ -750,9 +750,10 @@ impl Core {
             messages.push(message.clone().into());
         }
         if messages.len() > max_messages as usize {
-            return Err(CoreError::Security(
-                "history page exceeded its bound".into(),
-            ));
+            return Err(CoreError::Api {
+                code: Some(whalerein_proto::ErrorCode::PayloadTooLarge),
+                message: "history page exceeded its bound".into(),
+            });
         }
         let mut activities = ToolActivities::default();
         activities.absorb(

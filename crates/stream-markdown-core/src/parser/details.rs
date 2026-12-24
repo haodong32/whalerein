@@ -92,6 +92,43 @@ pub(crate) fn find_open_tag(line: &str) -> Option<usize> {
     None
 }
 
+/// Precomputed mapping from structural `<details` opener byte offsets to their
+/// matching closing tag byte ranges `(close_start, close_end)`.
+///
+/// Built lazily on the first `<details` candidate in a document so repeated
+/// unclosed openers before a stray `</details>` fail in O(1) instead of
+/// rescanning the remainder of the source once per candidate.
+pub(crate) struct CloseIndex {
+    pairs: std::collections::HashMap<usize, (usize, usize)>,
+}
+
+impl CloseIndex {
+    pub(crate) fn build(source: &str) -> Self {
+        let protected = protected_ranges(source);
+        let mut stack = Vec::new();
+        let mut pairs = std::collections::HashMap::new();
+        let mut cursor = 0usize;
+        while let Some(tag) = next_html_tag(source, cursor, 0, &protected) {
+            cursor = tag.end;
+            if !tag.name.eq_ignore_ascii_case("details") {
+                continue;
+            }
+            if tag.closing {
+                if let Some(open) = stack.pop() {
+                    pairs.insert(open, (tag.start, tag.end));
+                }
+            } else {
+                stack.push(tag.start);
+            }
+        }
+        Self { pairs }
+    }
+
+    pub(crate) fn has_match(&self, start: usize) -> bool {
+        self.pairs.contains_key(&start)
+    }
+}
+
 /// Extract one balanced `<details>...</details>` region starting at `start`.
 ///
 /// Returns the byte offset one past the closing tag and the summary/body
@@ -112,25 +149,23 @@ pub(crate) fn extract(source: &str, start: usize) -> Option<(usize, DetailFragme
     let mut depth = 1usize;
     let mut cursor = 0usize;
     let (close_start, close_end) = loop {
-        let next_open = next_structural_tag(body, cursor, "<details", &protected);
-        let next_close = next_structural_tag(body, cursor, "</details", &protected);
-        match (next_open, next_close) {
-            (Some((open, open_end)), Some((close, _))) if open < close => {
-                depth += 1;
-                cursor = open_end;
+        // One monotone pass over every structural tag: the matching close is
+        // simply the next `details` tag that balances the opener. Searching for
+        // the next opener and the next closer independently would rescan the
+        // rest of the region once per nested tag and make an unclosed run of
+        // `<details>` quadratic in the source size.
+        let tag = next_html_tag(body, cursor, 0, &protected)?;
+        cursor = tag.end;
+        if !tag.name.eq_ignore_ascii_case("details") {
+            continue;
+        }
+        if tag.closing {
+            depth -= 1;
+            if depth == 0 {
+                break (opening_end + tag.start, opening_end + tag.end);
             }
-            (_, Some((close, close_gt))) => {
-                depth -= 1;
-                if depth == 0 {
-                    break (opening_end + close, opening_end + close_gt);
-                }
-                cursor = close_gt;
-            }
-            (Some((_, open_end)), None) => {
-                depth += 1;
-                cursor = open_end;
-            }
-            (None, None) => return None,
+        } else {
+            depth += 1;
         }
     };
     let inner = &source[opening_end..close_start];
@@ -373,8 +408,17 @@ fn next_html_tag<'a>(
     let bytes = text.as_bytes();
     let mut cursor = from;
     while cursor < bytes.len() {
-        let offset = find_ci(&text[cursor..], "<")?;
+        let offset = match find_ci(&text[cursor..], "<") {
+            Some(offset) => offset,
+            None => {
+                #[cfg(test)]
+                math::record_scan_work(bytes.len() - cursor);
+                return None;
+            }
+        };
         let start = cursor + offset;
+        #[cfg(test)]
+        math::record_scan_work(offset + 1);
         // Skip a candidate that sits inside fenced/indented/inline code or a
         // raw-text HTML block.
         let absolute = base + start;
@@ -600,6 +644,8 @@ fn find_summary_close(
 /// `</details>` after a raw-text element that closes mid-line stays structural
 /// even when preceding code lines share the protected run.
 fn protected_ranges(body: &str) -> Vec<Range<usize>> {
+    #[cfg(test)]
+    math::record_scan_work(body.len());
     let mut blocks = BlockState::new();
     let mut code_ranges: Vec<Range<usize>> = Vec::new();
     let mut cursor = 0usize;
@@ -669,29 +715,6 @@ fn merge_ranges(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
         merged.push(range);
     }
     merged
-}
-
-/// Next `<details` or `</details` tag at or after `from` that is not inside a
-/// protected code range. Returns the tag start and the offset past its `>`.
-fn next_structural_tag(
-    body: &str,
-    from: usize,
-    needle: &str,
-    protected: &[Range<usize>],
-) -> Option<(usize, usize)> {
-    // Use the attribute/comment/raw-text-aware scanner instead of a raw
-    // substring search so `</details>` inside a comment, `<pre>`, `<script>`,
-    // CDATA, declaration or processing instruction on the same line as
-    // `<summary>` cannot close the region early.
-    let closing = needle.starts_with("</");
-    let mut cursor = from;
-    while let Some(tag) = next_html_tag(body, cursor, 0, protected) {
-        if tag.closing == closing && tag.name.eq_ignore_ascii_case("details") {
-            return Some((tag.start, tag.end));
-        }
-        cursor = tag.end;
-    }
-    None
 }
 
 #[cfg(test)]

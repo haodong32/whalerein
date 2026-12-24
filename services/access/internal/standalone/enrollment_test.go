@@ -43,21 +43,17 @@ func (f *fakeEnrollmentStore) CreateStandaloneEnrollmentToken(_ context.Context,
 	return f.created, nil
 }
 
-func (f *fakeEnrollmentStore) RedeemStandaloneEnrollmentToken(_ context.Context, tokenHash []byte, at time.Time) (store.StandaloneEnrollmentToken, error) {
+func (f *fakeEnrollmentStore) RedeemStandaloneEnrollmentTokenAndEnrollHost(_ context.Context, tokenHash []byte, at time.Time, enrollment store.StandaloneHostEnrollment) (store.StandaloneEnrollmentToken, error) {
 	f.redeemCalls++
 	if f.redeemErr != nil {
 		return store.StandaloneEnrollmentToken{}, f.redeemErr
 	}
-	return store.StandaloneEnrollmentToken{TokenHash: tokenHash, UsesRemaining: 0, MaxUses: 1, ExpiresAt: at.Add(time.Minute)}, nil
-}
-
-func (f *fakeEnrollmentStore) EnrollStandaloneHost(_ context.Context, enrollment store.StandaloneHostEnrollment) error {
 	f.enrollCalls++
 	if f.enrollErr != nil {
-		return f.enrollErr
+		return store.StandaloneEnrollmentToken{}, f.enrollErr
 	}
 	f.enrolled = append(f.enrolled, enrollment)
-	return nil
+	return store.StandaloneEnrollmentToken{TokenHash: tokenHash, UsesRemaining: 0, MaxUses: 1, ExpiresAt: at.Add(time.Minute)}, nil
 }
 
 // failingReader simulates crypto/rand unavailability.

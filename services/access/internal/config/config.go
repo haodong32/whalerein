@@ -1039,6 +1039,25 @@ func (c Config) validateS3Storage() []string {
 	add(strings.TrimSpace(s3.SecretAccessKey) == "", "storage.s3.secret_access_key is required")
 	add(!safeObjectPrefix(s3.Prefix),
 		`storage.s3.prefix must be printable, must not start with "/" and must not contain ".."`)
+	// Match s3payload.New's startup validation so -check-config refuses the
+	// same values the provider constructor would, before the database is
+	// opened: an absolute URL with a host, https unless it is a loopback test
+	// endpoint, and no credentials embedded in the URL (Access authenticates
+	// with the static access key fields).
+	if endpoint := strings.TrimSpace(s3.Endpoint); endpoint != "" {
+		parsed, err := url.Parse(endpoint)
+		switch {
+		case err != nil || parsed.Host == "":
+			add(true, "storage.s3.endpoint must be an absolute URL")
+		case parsed.User != nil:
+			add(true, "storage.s3.endpoint must not embed credentials (userinfo)")
+		case parsed.Scheme == "https":
+		case parsed.Scheme == "http" && loopbackHost(parsed.Hostname()):
+			// Loopback test endpoints may be plaintext, matching s3payload.
+		default:
+			add(true, "storage.s3.endpoint must use https unless it is loopback")
+		}
+	}
 	add(s3.PresignTTL <= 0, "storage.s3.presign_ttl must be positive")
 	add(s3.PresignTTL.D() > MaxS3PresignTTL, "storage.s3.presign_ttl must not exceed 7 days")
 	add(c.Storage.UploadTimeout <= 0, "storage.upload_timeout must be positive")
@@ -1148,7 +1167,7 @@ func (c Config) Redacted() map[string]any {
 		"storage_fence_max_per_host":          c.Storage.FenceMaxPerHost,
 		"storage_s3_bucket":                   c.Storage.S3.Bucket,
 		"storage_s3_region":                   c.Storage.S3.Region,
-		"storage_s3_endpoint":                 c.Storage.S3.Endpoint,
+		"storage_s3_endpoint":                 sanitizeURL(c.Storage.S3.Endpoint),
 		"storage_s3_prefix":                   c.Storage.S3.Prefix,
 		"storage_s3_presign_ttl":              c.Storage.S3.PresignTTL.D().String(),
 		"external_sync_report_interval":       c.External.Sync.ReportInterval.D().String(),

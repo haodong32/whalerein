@@ -18,7 +18,7 @@
 //! paths or queries are allowed, which schemes an invitation may name) and map
 //! [`EndpointError`] into their own error type.
 
-use url::{Origin, Url};
+use url::Url;
 
 /// Path every Access node serves its authenticated WebSocket endpoint on.
 pub const WS_PATH: &str = "/v1/ws";
@@ -119,6 +119,14 @@ pub enum EndpointError {
 /// Client link) so it can shape the two links independently. A name such as
 /// `127.0.0.1.evil.example` is a domain rather than an address and stays
 /// outside the policy.
+///
+/// An IPv4-mapped IPv6 spelling (`[::ffff:127.0.0.1]`) is deliberately *not*
+/// accepted: the shared vector contract (`proto/v1/endpoint_url_vectors.json`)
+/// names `[::1]` as the only IPv6 loopback alias, and a plaintext transport
+/// policy must not widen without a contract change. The mapped address does
+/// loop back, so this is a fail-closed choice, not a security boundary;
+/// [`is_local_network_host`] still classifies it as a local network for
+/// diagnostics.
 pub fn is_loopback_host(host: &str) -> bool {
     matches!(host, "localhost" | "::1" | "[::1]")
         || host
@@ -510,7 +518,8 @@ fn normalize_websocket_endpoint(mut url: Url, scheme: &str) -> Result<Url, Endpo
 /// Whether two endpoint spellings name the same HTTP(S) origin.
 ///
 /// Scheme, host and port are compared, so a missing trailing slash, a default
-/// port or a different host case is not a different origin. A path-bearing
+/// port, a different host case or a single trailing dot (the RFC 1034 absolute
+/// DNS spelling, `access.test.`) is not a different origin. A path-bearing
 /// Access base stays the same origin as the route that advertises it.
 ///
 /// Both raw values are validated here instead of trusting a caller to have
@@ -520,7 +529,7 @@ fn normalize_websocket_endpoint(mut url: Url, scheme: &str) -> Result<Url, Endpo
 /// equality.
 pub fn same_origin(left: &str, right: &str) -> bool {
     match (comparable_origin(left), comparable_origin(right)) {
-        (Some(left), Some(right)) => same_parsed_origin(&left, &right),
+        (Some(left), Some(right)) => same_authority(&left, &right),
         _ => false,
     }
 }
@@ -530,9 +539,11 @@ pub fn same_origin(left: &str, right: &str) -> bool {
 ///
 /// The comparison is host plus effective port, so `https://access.test:8443`
 /// followed by `http://access.test:8443` is a downgrade, while a different host
-/// or port is a different server (the caller reports a mismatch instead). The
-/// grammar never rewrites a scheme on its own: a caller that replaces a bound
-/// Access origin checks this first and refuses with
+/// or port is a different server (the caller reports a mismatch instead). A
+/// single trailing dot only marks a DNS name absolute, so `access.test.` is
+/// compared as the same authority as `access.test` and cannot bypass the guard.
+/// The grammar never rewrites a scheme on its own: a caller that replaces a
+/// bound Access origin checks this first and refuses with
 /// [`EndpointError::InsecureDowngrade`].
 pub fn downgrade_conflict(attempted: &Url, bound: &Url) -> bool {
     let scheme_downgrade = (bound.scheme() == "https" && attempted.scheme() == "http")
@@ -546,7 +557,35 @@ pub fn downgrade_conflict(attempted: &Url, bound: &Url) -> bool {
     let same_or_default_port = bound.port_or_known_default() == attempted.port_or_known_default()
         || (bound.port_or_known_default() == Some(443)
             && attempted.port_or_known_default() == Some(80));
-    bound_host.eq_ignore_ascii_case(attempted_host) && same_or_default_port
+    same_authority_host(bound_host, attempted_host) && same_or_default_port
+}
+
+/// Whether two URL host spellings name the same authority.
+///
+/// A single trailing dot marks a DNS name absolute (`access.test.`), so it is
+/// the same authority as the dotless spelling: a downgrade guard must not treat
+/// `https://access.test` -> `http://access.test.` as a different server, and an
+/// identity check must not treat a same-server route or invitation as a
+/// different one. IPv4 addresses are already canonicalized by the URL parser,
+/// and the comparison stays ASCII case-insensitive.
+fn same_authority_host(left: &str, right: &str) -> bool {
+    let left = left.strip_suffix('.').unwrap_or(left);
+    let right = right.strip_suffix('.').unwrap_or(right);
+    left.eq_ignore_ascii_case(right)
+}
+
+/// Scheme, authority (DNS-equivalent host plus effective port) identity.
+///
+/// Callers only pass URLs that already passed [`validate_http_url`], so the
+/// host is present and the scheme is HTTP(S) or WebSocket; `port_or_known_default`
+/// therefore compares the effective port rather than the spelling.
+fn same_authority(left: &Url, right: &Url) -> bool {
+    let (Some(left_host), Some(right_host)) = (left.host_str(), right.host_str()) else {
+        return false;
+    };
+    left.scheme() == right.scheme()
+        && same_authority_host(left_host, right_host)
+        && left.port_or_known_default() == right.port_or_known_default()
 }
 
 fn comparable_origin(value: &str) -> Option<Url> {
@@ -586,28 +625,20 @@ fn raw_authority_has_empty_port(value: &str) -> bool {
     }
 }
 
-fn same_parsed_origin(left: &Url, right: &Url) -> bool {
-    let (left_origin, right_origin) = (left.origin(), right.origin());
-    match (&left_origin, &right_origin) {
-        // Opaque origins all compare equal; require a real tuple origin.
-        (Origin::Tuple(..), Origin::Tuple(..)) => left_origin == right_origin,
-        _ => left == right,
-    }
-}
-
 /// Whether two WebSocket endpoint spellings resolve to the same endpoint.
 ///
 /// Both sides are validated and normalized ([`normalized_websocket_url`]) so
 /// `ws`/`http`, `wss`/`https`, a missing default path and a missing port do not
-/// look like different endpoints. Invalid raw inputs (userinfo, backslash
-/// authority, empty or unusable port, non-loopback plaintext) return `false`
-/// instead of falling back to exact string equality.
+/// look like different endpoints. Host comparison is DNS-equivalent (ASCII case
+/// and a single absolute-name trailing dot, like [`same_origin`]). Invalid raw
+/// inputs (userinfo, backslash authority, empty or unusable port, non-loopback
+/// plaintext) return `false` instead of falling back to exact string equality.
 pub fn same_websocket_endpoint(left: &str, right: &str) -> bool {
     match (
         comparable_websocket_endpoint(left),
         comparable_websocket_endpoint(right),
     ) {
-        (Some(left), Some(right)) => left == right,
+        (Some(left), Some(right)) => same_authority(&left, &right),
         _ => false,
     }
 }
@@ -984,6 +1015,59 @@ mod tests {
     }
 
     #[test]
+    fn dns_absolute_name_spelling_is_the_same_authority() {
+        // RFC 1034: one trailing dot marks the name absolute, so `a.test.` and
+        // `a.test` name the same server. Identity comparisons feed the pairing
+        // preflight conflict check and route application, so the two spellings
+        // must not look like different servers.
+        for (left, right) in [
+            ("https://a.test", "https://a.test."),
+            ("https://a.test.", "HTTPS://A.TEST"),
+            ("https://a.test.:8443", "https://a.test:8443"),
+            ("https://a.test.", "https://a.test:443"),
+        ] {
+            assert!(
+                same_origin(left, right),
+                "{left} and {right} name the same authority"
+            );
+        }
+        for (left, right) in [
+            ("wss://access.test", "wss://access.test./v1/ws"),
+            ("wss://ACCESS.test.", "wss://access.test/v1/ws"),
+            ("wss://access.test.:8443/v1/ws", "wss://access.test:8443"),
+            ("wss://access.test:443/v1/ws", "wss://access.test"),
+        ] {
+            assert!(
+                same_websocket_endpoint(left, right),
+                "{left} and {right} name the same endpoint"
+            );
+        }
+        // The canonicalization must not collapse genuinely different hosts.
+        for (left, right) in [
+            ("https://a.test.", "https://a.test.evil"),
+            ("https://a.test.", "https://a.test.."),
+            ("https://a.test.", "https://b.test."),
+            ("https://a.test.", "https://a.test:8443"),
+            ("http://a.test.", "https://a.test"),
+        ] {
+            assert!(
+                !same_origin(left, right),
+                "{left} and {right} must stay different origins"
+            );
+        }
+        for (left, right) in [
+            ("wss://access.test.", "wss://access.test.evil"),
+            ("wss://access.test.", "wss://access.test.."),
+            ("wss://access.test.", "ws://access.test"),
+        ] {
+            assert!(
+                !same_websocket_endpoint(left, right),
+                "{left} and {right} must stay different endpoints"
+            );
+        }
+    }
+
+    #[test]
     fn equality_helpers_reject_invalid_raw_authorities() {
         // Userinfo, backslash-ambiguous authorities, empty ports and unusable
         // ports must not compare equal: a caller may pass an unvalidated value.
@@ -1055,6 +1139,29 @@ mod tests {
         // The desktop opener keeps its narrower 127.0.0.1-only policy.
         assert!(LoopbackHttp::AddressOnly.allows("127.0.0.1"));
         assert!(!LoopbackHttp::AddressOnly.allows("127.0.0.2"));
+    }
+
+    #[test]
+    fn mapped_ipv6_loopback_stays_outside_the_documented_alias_set() {
+        // The shared vector contract names `[::1]` only, so an IPv4-mapped
+        // address is a deliberate fail-closed rejection for plaintext transport
+        // even though the kernel loops it back; widening the policy needs a
+        // contract change. Diagnostics still classify it as local.
+        for host in ["[::ffff:127.0.0.1]", "[::ffff:7f00:1]", "::ffff:127.0.0.1"] {
+            assert!(!is_loopback_host(host), "accepted mapped loopback {host:?}");
+            assert!(!LoopbackHttp::Aliases.allows(host));
+            assert!(
+                is_local_network_host(host),
+                "mapped loopback must stay a local-network diagnostic fact"
+            );
+        }
+        // The plain HTTP policy therefore rejects the mapped spelling while the
+        // documented `[::1]` alias stays accepted.
+        assert_eq!(
+            parse_http_endpoint("http://[::ffff:127.0.0.1]:8080", LoopbackHttp::Aliases),
+            Err(EndpointError::Insecure)
+        );
+        assert!(parse_http_endpoint("http://[::1]:8080", LoopbackHttp::Aliases).is_ok());
     }
 
     #[test]
@@ -1224,6 +1331,37 @@ mod tests {
         assert!(downgrade_conflict(&ws_downgrade, &ws_bound));
         // A plaintext bound origin is never "downgraded" again.
         assert!(!downgrade_conflict(&downgrade, &downgrade));
+    }
+
+    #[test]
+    fn downgrade_conflict_treats_an_absolute_dns_name_as_the_same_authority() {
+        // RFC 1034: a single trailing dot marks the name absolute, so
+        // `access.test.` names the same authority as `access.test`. Refusing
+        // this pair keeps the https -> http guard from being bypassed by a
+        // trailing-dot spelling (the guard must fail closed on a downgrade).
+        for (bound, attempted) in [
+            ("https://access.test", "http://access.test."),
+            ("https://access.test.", "http://access.test"),
+            ("https://access.test.:8443", "http://access.test:8443"),
+            ("https://ACCESS.TEST.", "http://access.test:443"),
+            ("wss://access.test.", "ws://access.test"),
+        ] {
+            assert!(
+                downgrade_conflict(&Url::parse(attempted).unwrap(), &Url::parse(bound).unwrap()),
+                "trailing-dot downgrade {bound} -> {attempted} was not detected"
+            );
+        }
+        // The trailing dot must not collapse genuinely different names.
+        for (bound, attempted) in [
+            ("https://access.test", "http://access.test.evil"),
+            ("https://access.test", "http://other.test."),
+            ("https://access.test:8443", "http://access.test:9443"),
+        ] {
+            assert!(
+                !downgrade_conflict(&Url::parse(attempted).unwrap(), &Url::parse(bound).unwrap()),
+                "different authority {bound} -> {attempted} was called a downgrade"
+            );
+        }
     }
 
     #[test]

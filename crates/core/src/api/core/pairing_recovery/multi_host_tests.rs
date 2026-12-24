@@ -1374,6 +1374,37 @@ async fn removing_one_host_keeps_the_other_host_and_its_cache() {
 }
 
 #[tokio::test]
+async fn removing_the_selected_default_host_retires_the_persisted_default_pointer() {
+    let access = FakeAccess::start().await;
+    let directory = tempfile::tempdir().unwrap();
+    let (core, _secrets) = core(directory.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    authorize_extra_host(&core);
+    access.host.lock().unwrap().extra_host = true;
+    // The user selected the sibling Host as their default computer.
+    core.select_default_host("host-2").await.unwrap();
+    assert_eq!(core.default_host().unwrap().as_deref(), Some("host-2"));
+
+    core.remove_standalone_host("host-2").await.unwrap();
+
+    // The persisted default pointer must not keep naming the removed Host.
+    assert_eq!(
+        core.default_host().unwrap(),
+        None,
+        "a removed Host must not stay the persisted default Host"
+    );
+    // An unqualified operation therefore resolves against the one remaining
+    // authorized Host instead of failing on a stale pointer.
+    assert_eq!(
+        core.resolve_operation_host(None).await.unwrap(),
+        "host-1",
+        "the remaining authorized Host is the only possible target"
+    );
+}
+
+#[tokio::test]
 async fn removing_the_primary_host_promotes_the_remaining_pin() {
     let access = FakeAccess::start().await;
     let directory = tempfile::tempdir().unwrap();
@@ -1381,6 +1412,10 @@ async fn removing_the_primary_host_promotes_the_remaining_pin() {
     core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
         .await
         .unwrap();
+    // This fixture builds Core without an instance file, so pairing does not
+    // persist a default Host. Select the primary explicitly: without it the
+    // post-removal assertion below would pass vacuously on the pre-fix code.
+    core.select_default_host("host-1").await.unwrap();
     authorize_extra_host(&core);
     let expected_grant = core
         .current_config()
@@ -1390,6 +1425,9 @@ async fn removing_the_primary_host_promotes_the_remaining_pin() {
 
     core.remove_standalone_host("host-1").await.unwrap();
 
+    // Pairing had selected host-1; the promoted sibling must not inherit a
+    // default pointer that still names the removed primary Host.
+    assert_eq!(core.default_host().unwrap(), None);
     let config = core.current_config().unwrap();
     assert_eq!(config.host_id, "host-2");
     assert_eq!(
@@ -1421,6 +1459,7 @@ async fn removing_the_last_host_unpairs_but_keeps_the_instance() {
 
     core.remove_standalone_host(&outcome.host_id).await.unwrap();
 
+    assert_eq!(core.default_host().unwrap(), None);
     assert!(!core.is_paired());
     assert!(core.current_config().is_none());
     assert!(core.config_store().load().unwrap().is_none());

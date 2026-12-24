@@ -579,6 +579,12 @@ impl Core {
             }
         }
         // Cold-launch routing must not point at a Host this device no longer has.
+        // Both the last-session pointer and the persisted default-Host pointer
+        // name a target for the next launch / unqualified operation, so both are
+        // retired here. The Cloud removal path already clears the default Host.
+        if self.default_host()?.as_deref() == Some(host_id) {
+            self.clear_default_host()?;
+        }
         if self
             .last_session()?
             .is_some_and(|session| session.host_id == host_id)

@@ -128,4 +128,14 @@ struct StandaloneHostsPresentationTests {
         #expect(model.errorKey == .errorUnavailable)
         #expect(model.hosts.count == 1)
     }
+
+    @Test("a CA file that cannot be read surfaces the configuration error copy")
+    func unreadableCAFileSurfacesError() throws {
+        let (model, _) = try makeModel(hosts: [])
+        #expect(model.errorKey == nil)
+
+        model.reportCAImportFailure()
+
+        #expect(model.errorKey == .errorConfiguration)
+    }
 }

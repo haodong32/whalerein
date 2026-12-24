@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"strconv"
 	"time"
 
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
@@ -187,15 +186,25 @@ func (s *Service) ReleaseHostSignature(ctx context.Context, proof HostProof) err
 		}
 		return nil
 	}
-	key := proof.Purpose + "\n" + proof.HostID + "\n" + proof.DeviceID + "\n" + strconv.FormatInt(proof.SignedAtUnixMs, 10)
+	key := hostSignatureReplayKey(proof.Signature)
 	s.seenMu.Lock()
 	delete(s.seen, key)
 	s.seenMu.Unlock()
 	return nil
 }
 
+// hostSignatureReplayKey namespaces the process-local fallback guard by the
+// signature digest, exactly like the durable guard's signature_hash key. Keying
+// by the signed fields instead would conflate two distinct valid proofs that
+// share a host, device and signed-at millisecond (for example a Host revoking
+// two grants in one batch), which the durable guard accepts independently.
+func hostSignatureReplayKey(signature []byte) string {
+	digest := sha256.Sum256(signature)
+	return string(digest[:])
+}
+
 func (s *Service) rememberSignature(proof HostProof) bool {
-	key := proof.Purpose + "\n" + proof.HostID + "\n" + proof.DeviceID + "\n" + strconv.FormatInt(proof.SignedAtUnixMs, 10)
+	key := hostSignatureReplayKey(proof.Signature)
 	cutoff := s.now().Add(-hostAuthPast).UnixMilli()
 	s.seenMu.Lock()
 	defer s.seenMu.Unlock()

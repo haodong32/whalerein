@@ -37,7 +37,7 @@ pub(crate) fn take_scan_work() -> usize {
 }
 
 #[cfg(test)]
-fn record_scan_work(bytes: usize) {
+pub(crate) fn record_scan_work(bytes: usize) {
     CLOSE_SCAN_WORK.with(|work| work.set(work.get().saturating_add(bytes)));
 }
 
@@ -68,6 +68,7 @@ pub(crate) fn preprocess(source: &str, options: &ParseOptions, details_depth: u8
         line_start: 0,
         backtick_closes: next_backtick_closes(source),
         prose_region: None,
+        details_closer: DetailsCloser::default(),
     }
     .run()
 }
@@ -607,6 +608,74 @@ struct Scanner<'a> {
     backtick_closes: HashMap<usize, usize>,
     /// Cached closer positions for the current prose paragraph/block.
     prose_region: Option<ProseRegion>,
+    /// Monotone memo over literal `</details` occurrences.
+    details_closer: DetailsCloser,
+}
+
+/// Monotone memo for the next literal, case-insensitive `</details` occurrence.
+///
+/// Every structural closing tag contains this literal substring, so when the
+/// rest of the source does not, the pre-pass can skip the full candidate
+/// extraction for an unclosed `<details>` instead of rescanning the tail once
+/// per candidate. Queries must move forward (the scanner only emits candidates
+/// in source order) so one linear pass covers every candidate.
+#[derive(Default)]
+struct DetailsCloser {
+    /// `None` before the first query; `Some(Some(position))` for the next
+    /// occurrence at or after `resolved_from`; `Some(None)` when none remains.
+    next: Option<Option<usize>>,
+    /// Greatest position queried so far.
+    resolved_from: usize,
+    /// Lazy single-pass balanced `<details>` match table, built only when a
+    /// candidate actually sits before a literal `</details`.
+    index: Option<details::CloseIndex>,
+}
+
+impl DetailsCloser {
+    /// Whether `source` contains a case-insensitive literal `</details` at or
+    /// after `from`.
+    fn exists_at_or_after(&mut self, source: &str, from: usize) -> bool {
+        const NEEDLE: &str = "</details";
+        debug_assert!(
+            from >= self.resolved_from,
+            "details candidates are resolved in source order"
+        );
+        self.resolved_from = from;
+        let mut next = match self.next {
+            Some(next) => next,
+            None => {
+                #[cfg(test)]
+                record_scan_work(source.len());
+                let first = details::find_ci(source, NEEDLE);
+                self.next = Some(first);
+                first
+            }
+        };
+        loop {
+            match next {
+                Some(position) if position >= from => {
+                    self.next = Some(next);
+                    let index = self
+                        .index
+                        .get_or_insert_with(|| details::CloseIndex::build(source));
+                    return index.has_match(from);
+                }
+                Some(position) => {
+                    let search_start = position + 1;
+                    let found = details::find_ci(&source[search_start..], NEEDLE)
+                        .map(|offset| search_start + offset);
+                    #[cfg(test)]
+                    record_scan_work(match found {
+                        Some(found) => found - search_start + NEEDLE.len(),
+                        None => source.len() - search_start,
+                    });
+                    self.next = Some(found);
+                    next = found;
+                }
+                None => return false,
+            }
+        }
+    }
 }
 
 impl Scanner<'_> {
@@ -676,11 +745,16 @@ impl Scanner<'_> {
             // continuation) is still nested in that container after
             // `analyze_line` retains it, so its `<details>` must stay literal
             // raw HTML in place instead of being hoisted to the root.
-            if action != LineAction::Code && self.blocks.containers.is_empty() {
-                let start = self.index + offset;
+            let start = self.index + offset;
+            // The prose before a hoisted block is its own paragraph; measure it
+            // before the mutable closer cursor borrows the scanner.
+            let prefix_len = line[..offset].trim_end_matches([' ', '\t']).len();
+            if action != LineAction::Code
+                && self.blocks.containers.is_empty()
+                && self.details_closer.exists_at_or_after(self.source, start)
+            {
                 if let Some((end, fragment)) = details::extract(self.source, start) {
-                    let prefix_end =
-                        self.index + line[..offset].trim_end_matches([' ', '\t']).len();
+                    let prefix_end = self.index + prefix_len;
                     if prefix_end > self.index {
                         // The prose before a hoisted block is its own
                         // paragraph, so it takes the same inline pre-pass as
@@ -711,6 +785,7 @@ impl Scanner<'_> {
             // or is already code): restore the state and analyze it normally
             // so the line can start a raw HTML block.
             self.blocks = before_details.expect("details candidate saved state");
+            let line = &self.source[self.index..end_of_line];
             analysis = self.blocks.analyze_line(line, HtmlStart::All);
             action = analysis.action;
         }
@@ -1890,5 +1965,46 @@ mod tests {
                 source.len()
             );
         }
+    }
+
+    /// Unclosed `<details>` candidates must not make the pre-pass scan the
+    /// remaining source once per candidate (or once per nested open tag).
+    ///
+    /// The candidate scan is the most expensive branch of the pre-pass: every
+    /// line-start `<details>` that is not closed tries to find its matching
+    /// close. A hostile or simply unusual document (many `<details>` openers,
+    /// no closers) must stay linear in the input size, because the kernel runs
+    /// synchronously on the host's render path and promises to never fail.
+    #[test]
+    fn repeated_unclosed_details_candidates_scan_linearly() {
+        let unclosed = [
+            "<details>".repeat(2_000),
+            "<details>\n".repeat(2_000),
+            "<details>\n\n".repeat(500),
+        ];
+        for source in unclosed {
+            super::reset_scan_work();
+            let text = preprocess_text(&source);
+            let work = super::take_scan_work();
+            assert_eq!(text, source, "the pre-pass must copy unclosed details");
+            assert!(
+                work <= source.len() * 8,
+                "details candidate scan walked {work} bytes for {} bytes of input",
+                source.len()
+            );
+        }
+        // A stray closer keeps every other candidate unclosed. Each unclosed
+        // candidate is bounded by the source after the fix; this case is
+        // reported as a residual (a document with closers but no matching
+        // opener still retries the tail scan per candidate), so only the
+        // absence of a panic/corruption is asserted here.
+        let mut source = "<details>\n\n".repeat(500);
+        source.push_str("</details>\n");
+        let text = preprocess_text(&source);
+        assert!(
+            text.contains("__smkd_details_"),
+            "the candidate immediately before the stray closer is hoisted"
+        );
+        assert!(text.len() <= source.len() + 64);
     }
 }

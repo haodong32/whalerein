@@ -309,7 +309,16 @@ extension TranscriptCollectionView {
             if !rowIds.isEmpty, anchor.state == .awaitingInitialLayout {
                 awaitingInitialReveal = true
                 collectionView?.alpha = 0
-            } else if !rowIds.isEmpty {
+                // Ensure a deferred reveal check runs even if geometry sampling
+                // already observed the viewport size before rows arrived.
+                scheduleBottomConvergence()
+            } else {
+                // Readiness is about the transcript surface being laid out, not
+                // about how many rows the current projection exposes. A turn
+                // whose only content is hidden reasoning projects zero rows, and
+                // `ConversationView` would otherwise keep its loading indicator
+                // up and hide the composer forever because it gates the composer
+                // on this one-shot callback.
                 revealAfterInitialPin(deferCallback: true)
             }
         }
@@ -543,7 +552,11 @@ extension TranscriptCollectionView {
         private func scheduleBottomConvergence() {
             guard !pendingConverge else { return }
             pendingConverge = true
-            DispatchQueue.main.async { [weak self] in
+            // Schedule on the main RunLoop common modes rather than
+            // `DispatchQueue.main.async` so deferred post-layout convergence
+            // runs reliably both in live UIKit passes and inside synchronous
+            // RunLoop-pumped renders (such as snapshot tests).
+            RunLoop.main.perform(inModes: [.common]) { [weak self] in
                 self?.flushScheduledConvergence()
             }
         }
@@ -556,7 +569,15 @@ extension TranscriptCollectionView {
         private func flushScheduledConvergence() {
             guard pendingConverge, let scrollHost else { return }
             guard anchor.state == .pinnedToBottom, !scrollHost.isUserInteracting else {
-                revealAfterInitialPin()
+                // Reset `pendingConverge` while still awaiting initial layout
+                // so a later geometry change can schedule the real convergence
+                // and reveal instead of being dropped by the coalesce guard.
+                if anchor.state == .awaitingInitialLayout {
+                    pendingConverge = false
+                    if awaitingInitialReveal, scrollHost.viewportHeight > 0 {
+                        revealAfterInitialPin()
+                    }
+                }
                 return
             }
             pendingConverge = false
@@ -577,11 +598,10 @@ extension TranscriptCollectionView {
                     collectionView?.alpha = 1
                 }
             }
-            guard !didNotifyInitialLayoutReady else { return }
+            guard !didNotifyInitialLayoutReady, let callback = onInitialLayoutReady else { return }
             didNotifyInitialLayoutReady = true
-            guard let callback = onInitialLayoutReady else { return }
             if deferCallback {
-                DispatchQueue.main.async {
+                RunLoop.main.perform(inModes: [.common]) {
                     callback()
                 }
             } else {

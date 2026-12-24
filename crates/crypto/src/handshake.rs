@@ -740,6 +740,81 @@ pub(crate) mod vectors {
     }
 
     #[test]
+    fn role_labels_and_prologues_are_purpose_separated() {
+        // A signature made for one purpose must not verify for another: the
+        // role label, the pre-ciphertext transcript hash and the prologue are
+        // all part of the signed bytes.
+        let host = identity(1);
+        let prologue = channel_prologue("h", "d", "c");
+        let mut transcript = Transcript::new(&prologue).unwrap();
+        transcript.mix(b"fixture").unwrap();
+        let responder_signed =
+            authenticated_payload(b"whalerein/v1/sig/responder", &transcript, &host, PAYLOAD2)
+                .unwrap();
+        assert!(verify_payload(
+            b"whalerein/v1/sig/responder",
+            &transcript,
+            &responder_signed
+        )
+        .is_ok());
+        assert_eq!(
+            verify_payload(
+                b"whalerein/v1/sig/initiator",
+                &transcript,
+                &responder_signed
+            ),
+            Err(CryptoError::Authentication),
+            "a responder-purpose signature verified as an initiator signature"
+        );
+
+        // A different transcript (another channel, another handshake type) must
+        // not accept the same signature.
+        let mut other_channel = Transcript::new(&channel_prologue("h", "d", "other")).unwrap();
+        other_channel.mix(b"fixture").unwrap();
+        assert_eq!(
+            verify_payload(
+                b"whalerein/v1/sig/responder",
+                &other_channel,
+                &responder_signed
+            ),
+            Err(CryptoError::Authentication)
+        );
+        let mut pairing = Transcript::new(&pairing_prologue("h", "token-hash", "claim")).unwrap();
+        pairing.mix(b"fixture").unwrap();
+        assert_eq!(
+            verify_payload(b"whalerein/v1/sig/responder", &pairing, &responder_signed),
+            Err(CryptoError::Authentication),
+            "a channel-purpose signature verified inside a pairing transcript"
+        );
+
+        // The three handshake purposes start with distinct prologue labels, so
+        // even identical identifier fields cannot alias them.
+        let channel = channel_prologue("h", "d", "c");
+        let pairing_same_fields = pairing_prologue("h", "d", "c");
+        let self_status_same_fields = self_status_prologue("h", "d", "c");
+        assert_ne!(channel, pairing_same_fields);
+        assert_ne!(channel, self_status_same_fields);
+        assert_ne!(pairing_same_fields, self_status_same_fields);
+    }
+
+    #[test]
+    fn handshakes_from_other_purposes_cannot_be_replayed() {
+        // A recorded Msg 2 for one handshake type cannot enter another: the
+        // prologue is mixed into the transcript, so the AEAD AAD differs.
+        let host = identity(1);
+        let pairing = pairing_prologue("fixture-host", "token-hash", "claim");
+        let channel = channel_prologue("fixture-host", "fixture-device", "fixture-channel");
+        let (pairing_initiator, msg1) = start(&pairing);
+        let (_, msg2) = respond(&pairing, &msg1, &host);
+        assert!(pairing_initiator.receive(&msg2).is_ok());
+        let (channel_initiator, _) = start(&channel);
+        assert!(
+            channel_initiator.receive(&msg2).is_err(),
+            "pairing Msg 2 was accepted in a channel handshake"
+        );
+    }
+
+    #[test]
     fn authenticated_payload_rejects_modified_identity_signatures_and_body() {
         let host = identity(1);
         let transcript =

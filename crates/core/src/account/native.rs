@@ -528,6 +528,7 @@ impl AccountClient {
     fn account_error(&self, error: AccountError) -> CoreError {
         match error {
             AccountError::Unauthorized => CoreError::AuthenticationRequired,
+            AccountError::SessionExpired => CoreError::AuthenticationRequired,
             AccountError::Protocol => CoreError::ProtocolIncompatible,
             AccountError::Timeout => CoreError::Timeout,
             AccountError::Unavailable => unavailable(),
@@ -1251,21 +1252,43 @@ impl AccountClient {
             }
             Err(other) => return Err(other),
         };
-        self.validate_active(&active)?;
+        if let Err(error) = self.validate_active(&active) {
+            // Cloud created an App Session for this attempt, but it cannot be
+            // installed (invalid id, or already expired at arrival). The
+            // attempt's revocation credential is the only way to sign that
+            // session out, so retire the attempt with a queued revocation
+            // instead of abandoning a live remote session.
+            queue_session_revocation(
+                &mut state,
+                &active.session_id,
+                std::mem::take(&mut attempt.revocation),
+            );
+            if state
+                .attempt
+                .as_ref()
+                .is_some_and(|pending| pending.token == attempt.token)
+            {
+                state.attempt = None;
+            }
+            self.save(&state)?;
+            return Err(error);
+        }
         if !current {
-            state.logouts.push(Logout {
-                id: active.session_id,
-                revocation: std::mem::take(&mut attempt.revocation),
-            });
+            queue_session_revocation(
+                &mut state,
+                &active.session_id,
+                std::mem::take(&mut attempt.revocation),
+            );
             self.save(&state)?;
             return Err(CoreError::Unauthorized);
         }
         if let Err(error) = self.instance.bind_account(&active.account.scope()) {
             state.attempt = None;
-            state.logouts.push(Logout {
-                id: active.session_id,
-                revocation: std::mem::take(&mut attempt.revocation),
-            });
+            queue_session_revocation(
+                &mut state,
+                &active.session_id,
+                std::mem::take(&mut attempt.revocation),
+            );
             self.save(&state)?;
             return Err(error);
         }
@@ -1511,6 +1534,13 @@ impl AccountClient {
     pub(crate) async fn retry_remote_signout(&self) -> CoreResult<()> {
         let logouts = load_state(&self.secrets)?.logouts;
         for logout in logouts {
+            if !valid_session_id(&logout.id) {
+                let _lock = self.lock("account.lock").await?;
+                let mut state = load_state(&self.secrets)?;
+                state.logouts.retain(|pending| pending.id != logout.id);
+                self.save(&state)?;
+                continue;
+            }
             let url = self.endpoint(&format!("sessions/{}/revoke", logout.id))?;
             let response = self
                 .http
@@ -1969,6 +1999,45 @@ fn request_error(error: reqwest::Error) -> CoreError {
 
 fn unavailable() -> CoreError {
     CoreError::Unavailable("account service request failed".into())
+}
+
+/// Queue the remote revocation of an App Session Cloud issued but this client
+/// did not adopt.
+///
+/// Cloud can commit a session even when the local client refuses to install it
+/// (a non-active exchange state, an unverifiable account binding, a session
+/// already expired at arrival, or a concurrent cancellation). The attempt holds
+/// the only revocation credential that can sign that session out, so dropping
+/// the attempt without a journal entry would leak a live App Session until it
+/// expires. Skip ids that cannot be a Cloud session id, that are already
+/// queued, or that are still the active session.
+/// Upper bound for queued remote session revocations stored inside the local
+/// account secret blob (which lives in Keychain/Keystore with tight size limits).
+const MAX_PENDING_LOGOUTS: usize = 32;
+
+fn queue_session_revocation(
+    state: &mut AccountState,
+    session_id: &str,
+    revocation: String,
+) -> bool {
+    if valid_session_id(session_id)
+        && !state.logouts.iter().any(|logout| logout.id == session_id)
+        && state
+            .active
+            .as_ref()
+            .is_none_or(|session| session.id != session_id)
+    {
+        if state.logouts.len() >= MAX_PENDING_LOGOUTS {
+            let overflow = state.logouts.len() - MAX_PENDING_LOGOUTS + 1;
+            state.logouts.drain(..overflow);
+        }
+        state.logouts.push(Logout {
+            id: session_id.to_owned(),
+            revocation,
+        });
+        return true;
+    }
+    false
 }
 
 mod platform;

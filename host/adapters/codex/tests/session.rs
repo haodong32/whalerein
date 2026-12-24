@@ -327,6 +327,42 @@ async fn unknown_thread_is_rejected_without_creating_state() {
 }
 
 #[tokio::test]
+async fn state_for_an_unknown_thread_proves_not_found_instead_of_a_phantom_idle() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = FakeStore::new(directory.path().join("codex-home"));
+    let server = FakeServer::start(Arc::clone(&store)).await;
+    let binary = fake_binary(directory.path());
+    let adapter = external_adapter(&store, &server.socket, &binary);
+    let connection = attach_connection(&adapter, &server.socket).await;
+
+    // The App Server proves the thread does not exist ("invalid thread id").
+    // State must surface that as a definite not-found, matching the history
+    // read, instead of a plausible idle state for a phantom session.
+    let state = connection.read_state(&session("thr-missing")).await;
+    assert!(
+        matches!(
+            state,
+            Err(whalerein_hub_codex::AdapterError::Rejected(
+                RejectCode::NotFound
+            ))
+        ),
+        "unexpected state for an unknown thread: {state:?}"
+    );
+    let history = connection
+        .read_history(&session("thr-missing"), None, 10)
+        .await;
+    assert!(
+        matches!(
+            history,
+            Err(whalerein_hub_codex::AdapterError::Rejected(
+                RejectCode::NotFound
+            ))
+        ),
+        "unexpected history for an unknown thread: {history:?}"
+    );
+}
+
+#[tokio::test]
 async fn transport_loss_after_send_is_unknown_and_never_resent() {
     let directory = tempfile::tempdir().unwrap();
     let store = FakeStore::new(directory.path().join("codex-home"));

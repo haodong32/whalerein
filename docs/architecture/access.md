@@ -154,7 +154,7 @@ Application tables use one checksummed, apply-once SQLite schema. The
 `standalone_host_enrollment_tokens` table and the two additive `hosts` columns
 (`disabled_at`, `relay_credential_hash`) arrive in migration
 `007_standalone_host_enrollment.sql`; `001`-`006` keep their pinned checksums, so
-an existing node upgrades in place by applying `006` once. A changed checksum or
+an existing node upgrades in place by applying `007` once. A changed checksum or
 a database with an unknown newer migration prevents startup. One
 serialized writer, WAL, foreign keys and full synchronous commits keep local
 transactions short. A busy or full disk is a retryable failure. The server

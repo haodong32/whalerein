@@ -185,11 +185,40 @@ pub fn parse_pairing_uri(value: &str) -> Result<PairingUri, PairingError> {
     let ws_url = match ws {
         Some(value) => {
             // An invitation names a WebSocket endpoint, never an HTTP URL.
-            whalerein_endpoint::parse_websocket_url_with_policy(
+            let parsed_ws = whalerein_endpoint::parse_websocket_url_with_policy(
                 &value,
                 whalerein_endpoint::TransportSecurityPolicy::StandaloneFlexible,
             )
             .map_err(|_| PairingError::InvalidUri)?;
+            // Bind `ws=` to the invitation's own Access host (with single
+            // trailing-dot equivalence) and forbid scheme downgrades so an
+            // invitation cannot redirect a device credential to another host.
+            // Loopback endpoints may use distinct ports for local test harnesses.
+            if whalerein_endpoint::downgrade_conflict(&parsed_ws, &access_url) {
+                return Err(PairingError::InvalidUri);
+            }
+            let access_host = access_url
+                .host_str()
+                .map(|h| h.strip_suffix('.').unwrap_or(h).to_ascii_lowercase());
+            let ws_host = parsed_ws
+                .host_str()
+                .map(|h| h.strip_suffix('.').unwrap_or(h).to_ascii_lowercase());
+            if access_host != ws_host || ws_host.is_none() {
+                return Err(PairingError::InvalidUri);
+            }
+            let both_loopback = ws_host
+                .as_deref()
+                .is_some_and(whalerein_endpoint::is_loopback_host);
+            let default_scheme_upgrade = access_url.scheme() == "http"
+                && parsed_ws.scheme() == "wss"
+                && access_url.port().is_none()
+                && parsed_ws.port().is_none();
+            if !both_loopback
+                && !default_scheme_upgrade
+                && parsed_ws.port_or_known_default() != access_url.port_or_known_default()
+            {
+                return Err(PairingError::InvalidUri);
+            }
             Some(value)
         }
         None => None,
@@ -858,7 +887,7 @@ mod tests {
                 host_nonce: random_id(8),
             };
             let handshake_message = self.session.write(&reply.encode_to_vec()).unwrap();
-            let real = fingerprint(self.identity.public_key());
+            let real = fingerprint(self.identity.public_key()).expect("fixture Host key");
             PairingClaimResponse {
                 claim_id: request.claim_id.clone(),
                 host_id: "host-1".into(),
@@ -884,7 +913,7 @@ mod tests {
             assert_eq!(finish.host_id, "host-1");
             assert_eq!(
                 finish.host_fingerprint,
-                fingerprint(self.identity.public_key()),
+                fingerprint(self.identity.public_key()).expect("fixture Host key"),
                 "FINISH must carry the authenticated Host fingerprint"
             );
             assert_eq!(
@@ -927,17 +956,25 @@ mod tests {
     fn parses_optional_ws_override() {
         let encoded = urlencoding(ACCESS);
         let parsed = parse_pairing_uri(&format!(
-            "whalerein://pair?v=1&access={encoded}&host=host-1&token=t&ws=wss%3A%2F%2Faccess.test%2Fv1%2Fws"
+            "whalerein://pair?v=1&access={encoded}&host=host-1&token=t&ws=wss%3A%2F%2Faccess.example.test%2Fv1%2Fws"
         ))
         .unwrap();
-        assert_eq!(parsed.ws_url.as_deref(), Some("wss://access.test/v1/ws"));
+        assert_eq!(
+            parsed.ws_url.as_deref(),
+            Some("wss://access.example.test/v1/ws")
+        );
+        // Cross-authority ws= overrides are rejected so credentials cannot be redirected.
+        assert!(parse_pairing_uri(&format!(
+            "whalerein://pair?v=1&access={encoded}&host=host-1&token=t&ws=wss%3A%2F%2Faccess.test%2Fv1%2Fws"
+        ))
+        .is_err());
         let parsed = parse_pairing_uri(&format!(
-            "whalerein://pair?v=1&access={encoded}&host=host-1&token=t&ws=http%3A%2F%2Faccess.test"
+            "whalerein://pair?v=1&access={encoded}&host=host-1&token=t&ws=http%3A%2F%2Faccess.example.test"
         ));
         assert!(parsed.is_err());
         // A path-bearing public URL is coherent only with an explicit WS endpoint.
         let parsed = parse_pairing_uri(&format!(
-            "whalerein://pair?v=1&access={}&host=host-1&token=t&ws=wss%3A%2F%2Faccess.test%2Fv1%2Fws",
+            "whalerein://pair?v=1&access={}&host=host-1&token=t&ws=wss%3A%2F%2Faccess.example.test%2Fv1%2Fws",
             urlencoding("https://access.example.test/base")
         ))
         .unwrap();
@@ -1244,21 +1281,36 @@ mod tests {
                 "accepted an HTTP spelling as an invitation WebSocket endpoint {ws:?}"
             );
         }
-        // A self-hosted LAN deployment may use plaintext WebSocket; the
-        // confirmation sheet warns about it through the preflight.
-        for ws in [
-            "wss://access.example.test/v1/ws",
-            "ws://access.example.test/v1/ws",
-            "ws://192.168.1.20:8080/v1/ws",
-            "ws://127.0.0.1:8080/v1/ws",
-            "ws://127.0.0.2:8080/v1/ws",
-            "ws://127.0.0.3:8080/v1/ws",
+        // A self-hosted LAN deployment may use plaintext WebSocket when its
+        // Access origin matches; downgrading https:// to ws:// is rejected.
+        for (access, ws) in [
+            (
+                "https://access.example.test",
+                "wss://access.example.test/v1/ws",
+            ),
+            (
+                "http://access.example.test",
+                "ws://access.example.test/v1/ws",
+            ),
+            ("http://192.168.1.20:8080", "ws://192.168.1.20:8080/v1/ws"),
+            ("http://127.0.0.1:8080", "ws://127.0.0.1:8080/v1/ws"),
+            ("http://127.0.0.2:8080", "ws://127.0.0.2:8080/v1/ws"),
+            ("http://127.0.0.3:8080", "ws://127.0.0.3:8080/v1/ws"),
         ] {
+            let uri = format!(
+                "whalerein://pair?v=1&access={}&host=h&token=t&ws={}",
+                urlencoding(access),
+                urlencoding(ws)
+            );
             assert!(
-                parse_pairing_uri(&invitation(ws)).is_ok(),
-                "rejected a valid invitation WebSocket endpoint {ws:?}"
+                parse_pairing_uri(&uri).is_ok(),
+                "rejected a valid invitation WebSocket endpoint {ws:?} for {access:?}"
             );
         }
+        assert!(
+            parse_pairing_uri(&invitation("ws://access.example.test/v1/ws")).is_err(),
+            "accepted a ws:// downgrade for an https:// Access origin"
+        );
     }
 
     #[test]
@@ -1314,11 +1366,11 @@ mod tests {
         assert_eq!(client.state(), PairingState::AwaitingConfirmation);
         assert_eq!(
             confirmation.fingerprint,
-            fingerprint(host.identity.public_key())
+            fingerprint(host.identity.public_key()).expect("fixture Host key")
         );
         assert_eq!(
             confirmation.fingerprint_display,
-            format_fingerprint(&fingerprint(host.identity.public_key()))
+            format_fingerprint(&fingerprint(host.identity.public_key()).expect("fixture Host key"),)
         );
         assert_eq!(confirmation.host_id, "host-1");
 
@@ -1347,7 +1399,7 @@ mod tests {
         // supplies the value bound into FINISH.
         let response = host.hello_response(&hello, true);
         let confirmation = client.accept_hello(&response).unwrap();
-        let authenticated = fingerprint(host.identity.public_key());
+        let authenticated = fingerprint(host.identity.public_key()).expect("fixture Host key");
         assert_eq!(confirmation.fingerprint, authenticated);
         assert_ne!(response.host_fingerprint, authenticated);
         client.confirm(&PairingDecision::approve()).unwrap();

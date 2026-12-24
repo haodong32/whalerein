@@ -76,6 +76,7 @@ async fn respond_once(
 fn error_kind(error: &AccountError) -> &'static str {
     match error {
         AccountError::Unauthorized => "unauthorized",
+        AccountError::SessionExpired => "session_expired",
         AccountError::Protocol => "protocol",
         AccountError::Timeout => "timeout",
         AccountError::Unavailable => "unavailable",
@@ -239,11 +240,11 @@ fn session_validation_rejects_expiry_boundary_and_bad_ids() {
     // Expiring exactly now is already unusable.
     assert!(matches!(
         validate_session("session_1", 5, 5),
-        Err(AccountError::Protocol)
+        Err(AccountError::SessionExpired)
     ));
     assert!(matches!(
         validate_session("session_1", 4, 5),
-        Err(AccountError::Protocol)
+        Err(AccountError::SessionExpired)
     ));
     assert!(matches!(
         validate_session("../escape", 10, 5),
@@ -362,6 +363,53 @@ async fn revoke_session_rejects_an_invalid_identifier_before_connecting() {
             .is_err(),
         "an invalid session identifier must not open a connection"
     );
+}
+
+#[tokio::test]
+async fn revoke_session_resolves_a_not_found_session_as_already_revoked() {
+    // Revocation is idempotent: Central answers `session_not_found` for a
+    // session row that no longer exists (for example after the retention sweep
+    // removed an expired session that a stale listing still showed). The
+    // session is already unusable, so retrying can never change the answer and
+    // the shared client reports the terminal state instead of a retryable
+    // transport failure.
+    let (origin, request) = respond_once(
+        "404 Not Found",
+        "",
+        br#"{"code":"session_not_found"}"#.to_vec(),
+    )
+    .await;
+
+    let state = api(origin)
+        .revoke_session("token-value", "session_1")
+        .await
+        .expect("a session Cloud no longer knows is already revoked");
+    assert_eq!(state, AccountSessionState::Revoked);
+
+    let request = request.recv().unwrap();
+    assert_eq!(
+        request.lines().next().unwrap(),
+        "POST /api/v1/client/sessions/session_1/revoke HTTP/1.1"
+    );
+}
+
+#[tokio::test]
+async fn revoke_session_keeps_an_unlabelled_not_found_retryable() {
+    // Only the documented `session_not_found` answer is a definitive
+    // revocation result. A 404 without that problem code (wrong base path,
+    // proxy error page) must stay a retryable service failure instead of
+    // masquerading as a successful revocation.
+    let (origin, _request) =
+        respond_once("404 Not Found", "", b"<html>not found</html>".to_vec()).await;
+    let error = api(origin)
+        .revoke_session("token-value", "session_1")
+        .await
+        .expect_err("an unlabelled 404 must not resolve a revocation");
+    assert!(
+        matches!(error, AccountError::Unavailable),
+        "unlabelled 404 mapped to {error}"
+    );
+    assert!(error.is_retryable());
 }
 
 #[tokio::test]

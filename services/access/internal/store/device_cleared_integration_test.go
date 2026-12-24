@@ -24,14 +24,14 @@ func TestClearCloudDeviceRevocationRemovesTombstoneAndAdmitsPairing(t *testing.T
 	if committed, err := commitCloudPairingAttempt(t, s, workspace, host, device, revision, "claim-before-clear", now); committed || !errors.Is(err, store.ErrPairingFenced) {
 		t.Fatalf("pairing before clear = %v, err=%v, want ErrPairingFenced", committed, err)
 	}
-	if err := s.ClearCloudDeviceRevocation(ctx, workspace, host, device, 0); err != nil {
+	if err := s.ClearCloudDeviceRevocation(ctx, workspace, host, device, 2); err != nil {
 		t.Fatalf("clear tombstone: %v", err)
 	}
 	// Clearing again is idempotent and never frees or blocks another pair.
-	if err := s.ClearCloudDeviceRevocation(ctx, workspace, host, device, 0); err != nil {
+	if err := s.ClearCloudDeviceRevocation(ctx, workspace, host, device, 2); err != nil {
 		t.Fatalf("repeat clear: %v", err)
 	}
-	if committed, err := commitCloudPairingAttempt(t, s, workspace, host, device, revision, "claim-after-clear", now); err != nil || !committed {
+	if committed, err := commitCloudPairingAttemptWithKeyGeneration(t, s, workspace, host, device, revision, "claim-after-clear", 2, now); err != nil || !committed {
 		t.Fatalf("pairing after clear = %v, err=%v, want committed", committed, err)
 	}
 }
@@ -50,11 +50,11 @@ func TestClearCloudDeviceRevocationClearsGenerationZeroForeignTombstone(t *testi
 	if err := s.RecordForeignDeviceRevocation(ctx, host, device, now); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ClearCloudDeviceRevocation(ctx, workspace, host, device, 0); err != nil {
+	if err := s.ClearCloudDeviceRevocation(ctx, workspace, host, device, 2); err != nil {
 		t.Fatalf("clear foreign tombstone: %v", err)
 	}
 	enrollCloudHost(t, s, workspace, host, revision, "enroll-reenroll", now)
-	if committed, err := commitCloudPairingAttempt(t, s, workspace, host, device, revision, "claim-after-foreign-clear", now); err != nil || !committed {
+	if committed, err := commitCloudPairingAttemptWithKeyGeneration(t, s, workspace, host, device, revision, "claim-after-foreign-clear", 2, now); err != nil || !committed {
 		t.Fatalf("pairing after foreign clear = %v, err=%v, want committed", committed, err)
 	}
 }

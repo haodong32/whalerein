@@ -11,8 +11,9 @@
 pub const MIN_RENEW_LEAD_SECS: u64 = 10;
 /// Largest renewal lead, even for a very long permit TTL.
 pub const MAX_RENEW_LEAD_SECS: u64 = 60;
-/// Below this distance to expiry a permit is no longer usable for new calls;
-/// only a foreground-visible renewal may run.
+/// Hard minimum reserve: at or below this distance to expiry a cached permit is
+/// no longer usable for new calls and only a foreground-visible renewal may run.
+/// [`is_usable`] therefore requires *strictly more* than this lead to remain.
 pub const HARD_RENEW_LEAD_SECS: u64 = 5;
 
 /// Wall-clock instant when background renewal should start.
@@ -47,6 +48,11 @@ pub fn is_fresh(expires_at: u64, renew_after: u64, now: u64, session_expires: u6
 
 /// True while a cached permit can serve foreground calls while a background
 /// renewal refreshes it.
+///
+/// The permit must have more than [`HARD_RENEW_LEAD_SECS`] left, so exactly the
+/// hard lead remaining is already unusable. The one exception is a permit that
+/// expires exactly when the Cloud session does: it cannot outlive the session,
+/// so it stays usable while unexpired.
 pub fn is_usable(expires_at: u64, now: u64, session_expires: u64) -> bool {
     expires_at > now.saturating_add(HARD_RENEW_LEAD_SECS)
         || (expires_at > now && expires_at == session_expires)
@@ -124,9 +130,12 @@ mod tests {
 
     #[test]
     fn usability_requires_the_hard_lead_unless_bound_to_the_session() {
+        // Usable only with strictly more than HARD_RENEW_LEAD_SECS remaining:
+        // 5..=1_000 is usable, exactly 5 seconds left (995) is not.
         assert!(is_usable(1_000, 990, 2_000));
         assert!(is_usable(1_000, 994, 2_000));
         assert!(!is_usable(1_000, 995, 2_000));
+        // A permit bound to the session expiry stays usable while unexpired.
         assert!(is_usable(1_000, 997, 1_000));
         assert!(!is_usable(1_000, 1_000, 1_000));
     }

@@ -157,6 +157,15 @@ derivation all validate under the same rule. A profile bound to `https://host`
 refuses a later `http://host` submission with `insecure_downgrade`; the scheme is
 never rewritten silently.
 
+Same-authority comparisons are DNS-aware: one trailing dot is only the RFC 1034
+absolute spelling of a DNS name, so `https://host` and `https://host.` are the
+same authority for the downgrade refusal, the preflight
+`conflicts_with_bound_origin` decision and route identity; a different host,
+scheme or effective port remains a mismatch. Known gap: the shared fixture
+`proto/v1/endpoint_url_vectors.json` is parse-only (accepted and rejected
+spellings, no equality vectors), so this equivalence is pinned by the Rust
+endpoint tests rather than by cross-language vectors.
+
 `Core::pairing_preflight(uri)` parses a `whalerein://pair` invitation without
 mutating instance state and reports the normalized `access_origin`, `host_id`,
 `is_insecure_http`, `is_local_network` and `conflicts_with_bound_origin`. Shells

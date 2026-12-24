@@ -21,6 +21,8 @@ use rustls::ClientConfig;
 use tokio::sync::{mpsc, watch, Semaphore};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::Connector;
 use whalerein_proto::{HostReady, HostRequest, HostResult, OnlineStatus, RequestKind};
@@ -822,6 +824,32 @@ pub async fn run(
                         }
                         Message::Pong(_) => {
                             last_activity = tokio::time::Instant::now();
+                        }
+                        Message::Text(_) => {
+                            // WIRE (WebSocket transport): "The contract is
+                            // binary-only: a text message is refused with close
+                            // code 1003 (Unsupported Data)." Access enforces the
+                            // same rule for its clients; silently ignoring a
+                            // non-binary frame here would keep a connection that
+                            // no conforming relay can have opened, so refuse it
+                            // and reconnect.
+                            logging::warn(
+                                LogFields::new("transport", "frame_non_binary")
+                                    .with_error_code("transport_frame_non_binary"),
+                                "the relay sent a non-binary frame; refusing the connection",
+                            );
+                            router.record_transport_error(
+                                "transport_frame_non_binary",
+                                "the relay sent a non-binary frame; refusing the connection",
+                            );
+                            log_connection_failure(&router, &mut reported_connection_failure);
+                            let _ = writer_tx
+                                .send(Message::Close(Some(CloseFrame {
+                                    code: CloseCode::Unsupported,
+                                    reason: "binary frames only".into(),
+                                })))
+                                .await;
+                            break;
                         }
                         _ => {}
                     }

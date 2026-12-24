@@ -6,8 +6,10 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -35,7 +37,32 @@ func digestOf(token string) []byte {
 	return sum[:]
 }
 
-// TestStandaloneEnrollmentMigrationApplies pins migration 006: the token table,
+// standaloneEnrollmentFixtureSeq keeps fixture enrollment tokens distinct.
+var standaloneEnrollmentFixtureSeq atomic.Int64
+
+// enrollStandaloneHostFixture enrolls one Host through the production combined
+// transaction. Tests must not compose a token redemption with a separate Host
+// write: the exported two-call seam that allowed that was removed so the A1
+// atomicity defect cannot be reintroduced by composition.
+func enrollStandaloneHostFixture(t *testing.T, s *store.Store, enrollment store.StandaloneHostEnrollment) {
+	t.Helper()
+	ctx := context.Background()
+	at := enrollment.At
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
+	seq := standaloneEnrollmentFixtureSeq.Add(1)
+	tokenID := fmt.Sprintf("fixture-enrollment-%d", seq)
+	hash := sha256.Sum256([]byte(tokenID))
+	if _, err := s.CreateStandaloneEnrollmentToken(ctx, tokenID, hash[:], 1, at.Add(time.Hour), at); err != nil {
+		t.Fatalf("create fixture enrollment token: %v", err)
+	}
+	if _, err := s.RedeemStandaloneEnrollmentTokenAndEnrollHost(ctx, hash[:], at, enrollment); err != nil {
+		t.Fatalf("enroll fixture host: %v", err)
+	}
+}
+
+// TestStandaloneEnrollmentMigrationApplies pins migration 007: the token table,
 // its expiry index and both new hosts columns exist on a fresh database.
 func TestStandaloneEnrollmentMigrationApplies(t *testing.T) {
 	s, db := storetest.NewSQLite(t)
@@ -101,17 +128,20 @@ func TestCreateStandaloneEnrollmentTokenValidatesInput(t *testing.T) {
 	}
 }
 
-// TestRedeemStandaloneEnrollmentTokenDistinguishesStates covers the exact
-// 401/409/410 mapping the public endpoint relies on.
-func TestRedeemStandaloneEnrollmentTokenDistinguishesStates(t *testing.T) {
+// TestRedeemAndEnrollDistinguishesTokenStates covers the exact 401/409/410
+// mapping the public endpoint relies on, through the combined enrollment
+// transaction that production uses.
+func TestRedeemAndEnrollDistinguishesTokenStates(t *testing.T) {
 	s, _ := storetest.NewSQLite(t)
 	ctx := context.Background()
 	now := time.Now().UTC()
+	enrollment := enrollmentFixture(21)
+	enrollment.At = now
 
-	if _, err := s.RedeemStandaloneEnrollmentToken(ctx, digestOf("unknown"), now); !errors.Is(err, store.ErrStandaloneTokenInvalid) {
+	if _, err := s.RedeemStandaloneEnrollmentTokenAndEnrollHost(ctx, digestOf("unknown"), now, enrollment); !errors.Is(err, store.ErrStandaloneTokenInvalid) {
 		t.Fatalf("unknown token = %v", err)
 	}
-	if _, err := s.RedeemStandaloneEnrollmentToken(ctx, []byte{1}, now); !errors.Is(err, store.ErrStandaloneTokenInvalid) {
+	if _, err := s.RedeemStandaloneEnrollmentTokenAndEnrollHost(ctx, []byte{1}, now, enrollment); !errors.Is(err, store.ErrStandaloneTokenInvalid) {
 		t.Fatalf("bad hash length = %v", err)
 	}
 
@@ -119,7 +149,7 @@ func TestRedeemStandaloneEnrollmentTokenDistinguishesStates(t *testing.T) {
 		now.Add(-time.Second), now.Add(-time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.RedeemStandaloneEnrollmentToken(ctx, digestOf("expired"), now); !errors.Is(err, store.ErrStandaloneTokenExpired) {
+	if _, err := s.RedeemStandaloneEnrollmentTokenAndEnrollHost(ctx, digestOf("expired"), now, enrollment); !errors.Is(err, store.ErrStandaloneTokenExpired) {
 		t.Fatalf("expired token = %v", err)
 	}
 
@@ -127,70 +157,23 @@ func TestRedeemStandaloneEnrollmentTokenDistinguishesStates(t *testing.T) {
 		now.Add(time.Minute), now); err != nil {
 		t.Fatal(err)
 	}
-	token, err := s.RedeemStandaloneEnrollmentToken(ctx, digestOf("single"), now)
+	token, err := s.RedeemStandaloneEnrollmentTokenAndEnrollHost(ctx, digestOf("single"), now, enrollment)
 	if err != nil {
 		t.Fatalf("first redeem: %v", err)
 	}
 	if token.UsesRemaining != 0 || token.MaxUses != 1 || token.LastUsedAt == nil {
 		t.Fatalf("redeemed token = %+v", token)
 	}
-	if _, err := s.RedeemStandaloneEnrollmentToken(ctx, digestOf("single"), now); !errors.Is(err, store.ErrStandaloneTokenUsed) {
+	if _, err := s.RedeemStandaloneEnrollmentTokenAndEnrollHost(ctx, digestOf("single"), now, enrollment); !errors.Is(err, store.ErrStandaloneTokenUsed) {
 		t.Fatalf("second redeem = %v", err)
 	}
 }
 
-// TestStandaloneEnrollmentRedemptionIsAtomicUnderConcurrency is the AC-14
-// double-spend proof: ten parallel redemptions of a --uses 1 token produce one
-// success and nine token_used errors.
-func TestStandaloneEnrollmentRedemptionIsAtomicUnderConcurrency(t *testing.T) {
-	s, _ := storetest.NewSQLite(t)
-	ctx := context.Background()
-	now := time.Now().UTC()
-	if _, err := s.CreateStandaloneEnrollmentToken(ctx, "race", digestOf("race"), 1,
-		now.Add(time.Minute), now); err != nil {
-		t.Fatal(err)
-	}
-	const attempts = 10
-	var (
-		wg      sync.WaitGroup
-		mu      sync.Mutex
-		okCount int
-		used    int
-		other   []error
-	)
-	start := make(chan struct{})
-	for index := 0; index < attempts; index++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			<-start
-			_, err := s.RedeemStandaloneEnrollmentToken(ctx, digestOf("race"), now)
-			mu.Lock()
-			defer mu.Unlock()
-			switch {
-			case err == nil:
-				okCount++
-			case errors.Is(err, store.ErrStandaloneTokenUsed):
-				used++
-			default:
-				other = append(other, err)
-			}
-		}()
-	}
-	close(start)
-	wg.Wait()
-	if len(other) > 0 {
-		t.Fatalf("unexpected errors: %v", other)
-	}
-	if okCount != 1 || used != attempts-1 {
-		t.Fatalf("successes=%d used=%d", okCount, used)
-	}
-}
-
-// TestEnrollStandaloneHostUpsertsAndClearsDisabled covers the enrollment write:
+// TestStandaloneEnrollmentUpsertsHostAndClearsDisabled covers the enrollment
+// transaction write:
 // the hybrid key, its classical prefix, the directory metadata, the relay
 // credential hash and the cleared disabled marker all commit together.
-func TestEnrollStandaloneHostUpsertsAndClearsDisabled(t *testing.T) {
+func TestStandaloneEnrollmentUpsertsHostAndClearsDisabled(t *testing.T) {
 	s, _ := storetest.NewSQLite(t)
 	ctx := context.Background()
 	now := time.Now().UTC()
@@ -204,9 +187,7 @@ func TestEnrollStandaloneHostUpsertsAndClearsDisabled(t *testing.T) {
 		RelayCredentialHash: digestOf("relay-one"),
 		At:                  now,
 	}
-	if err := s.EnrollStandaloneHost(ctx, enrollment); err != nil {
-		t.Fatalf("enroll host: %v", err)
-	}
+	enrollStandaloneHostFixture(t, s, enrollment)
 	credential, err := s.StandaloneHostCredential(ctx, "host-enroll")
 	if err != nil {
 		t.Fatalf("read credential: %v", err)
@@ -246,9 +227,7 @@ func TestEnrollStandaloneHostUpsertsAndClearsDisabled(t *testing.T) {
 	enrollment.Fingerprint = identity.Fingerprint(newKey)
 	enrollment.RelayCredentialHash = digestOf("relay-two")
 	enrollment.DisplayName = "Renamed Mac"
-	if err := s.EnrollStandaloneHost(ctx, enrollment); err != nil {
-		t.Fatalf("re-enroll host: %v", err)
-	}
+	enrollStandaloneHostFixture(t, s, enrollment)
 	credential, err = s.StandaloneHostCredential(ctx, "host-enroll")
 	if err != nil || credential.DisabledAt != nil || !bytes.Equal(credential.RelayCredentialHash, digestOf("relay-two")) {
 		t.Fatalf("re-enrolled credential = %+v err=%v", credential, err)
@@ -259,7 +238,7 @@ func TestEnrollStandaloneHostUpsertsAndClearsDisabled(t *testing.T) {
 	}
 }
 
-func TestEnrollStandaloneHostValidatesInput(t *testing.T) {
+func TestStandaloneEnrollmentValidatesHostMetadata(t *testing.T) {
 	s, _ := storetest.NewSQLite(t)
 	ctx := context.Background()
 	now := time.Now().UTC()
@@ -282,7 +261,7 @@ func TestEnrollStandaloneHostValidatesInput(t *testing.T) {
 				RelayCredentialHash: digestOf("relay"), At: now,
 			}
 			tc.mutate(&enrollment)
-			if err := s.EnrollStandaloneHost(ctx, enrollment); err == nil {
+			if _, err := s.RedeemStandaloneEnrollmentTokenAndEnrollHost(ctx, make([]byte, sha256.Size), now, enrollment); err == nil {
 				t.Fatal("invalid enrollment accepted")
 			}
 		})
@@ -300,12 +279,10 @@ func TestDisableStandaloneHostIsIdempotentAndEnableRestores(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC()
 	key := testHybridKey(2)
-	if err := s.EnrollStandaloneHost(ctx, store.StandaloneHostEnrollment{
+	enrollStandaloneHostFixture(t, s, store.StandaloneHostEnrollment{
 		HostID: "host-toggle", Fingerprint: identity.Fingerprint(key), DisplayName: "Mac",
 		OSFamily: "macos", HybridPublicKey: key, RelayCredentialHash: digestOf("relay"), At: now,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	})
 	first, err := s.DisableStandaloneHost(ctx, "host-toggle", now)
 	if err != nil {
 		t.Fatal(err)
@@ -343,12 +320,10 @@ func TestListStandaloneDevicesReportsGrantState(t *testing.T) {
 	now := time.Now().UTC()
 	key := testHybridKey(4)
 	for _, hostID := range []string{"host-a", "host-b"} {
-		if err := s.EnrollStandaloneHost(ctx, store.StandaloneHostEnrollment{
+		enrollStandaloneHostFixture(t, s, store.StandaloneHostEnrollment{
 			HostID: hostID, Fingerprint: identity.Fingerprint(key), DisplayName: hostID,
 			OSFamily: "macos", HybridPublicKey: key, RelayCredentialHash: digestOf("relay-" + hostID), At: now,
-		}); err != nil {
-			t.Fatal(err)
-		}
+		})
 	}
 	raw, err := sql.Open("sqlite", "file:"+db.SQLitePath+"?_pragma=busy_timeout(5000)")
 	if err != nil {
@@ -403,5 +378,177 @@ func TestStandaloneEnrollmentTokenIsStoredOnlyAsAHash(t *testing.T) {
 		if bytes.Contains(content, []byte(rawToken)) {
 			t.Fatalf("raw enrollment token found in the database%s", suffix)
 		}
+	}
+}
+
+// enrollmentFixture builds one valid Host enrollment for the combined
+// redemption-plus-enrollment transaction.
+func enrollmentFixture(fill byte) store.StandaloneHostEnrollment {
+	key := testHybridKey(fill)
+	return store.StandaloneHostEnrollment{
+		HostID:              "host-combined",
+		Fingerprint:         identity.Fingerprint(key),
+		DisplayName:         "Studio Mac",
+		OSFamily:            "macos",
+		HybridPublicKey:     key,
+		RelayCredentialHash: digestOf("relay-combined"),
+	}
+}
+
+// failingHostInsertForStore installs a trigger that aborts every hosts write so
+// the Host half of the enrollment transaction fails after the token use was
+// consumed in the same transaction.
+func failingHostInsertForStore(t *testing.T, dbPath string, install bool) {
+	t.Helper()
+	raw, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = raw.Close() }()
+	statement := `DROP TRIGGER IF EXISTS fail_host_enroll`
+	if install {
+		statement = `CREATE TRIGGER fail_host_enroll BEFORE INSERT ON hosts
+			BEGIN SELECT RAISE(ABORT, 'injected storage failure'); END`
+	}
+	if _, err := raw.ExecContext(context.Background(), statement); err != nil {
+		t.Fatalf("fault injection: %v", err)
+	}
+}
+
+// TestRedeemAndEnrollCommitsTokenAndHostTogether proves the successful combined
+// path: one use is consumed and the Host row with its pinned credential exists
+// after the same call.
+func TestRedeemAndEnrollCommitsTokenAndHostTogether(t *testing.T) {
+	s, _ := storetest.NewSQLite(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	if _, err := s.CreateStandaloneEnrollmentToken(ctx, "combined", digestOf("combined"), 1,
+		now.Add(time.Minute), now); err != nil {
+		t.Fatal(err)
+	}
+	enrollment := enrollmentFixture(3)
+	enrollment.At = now
+	if _, err := s.RedeemStandaloneEnrollmentTokenAndEnrollHost(ctx, digestOf("combined"), now, enrollment); err != nil {
+		t.Fatalf("combined enrollment: %v", err)
+	}
+	if _, err := s.StandaloneHostCredential(ctx, "host-combined"); err != nil {
+		t.Fatalf("enrolled host missing: %v", err)
+	}
+	if _, err := s.RedeemStandaloneEnrollmentTokenAndEnrollHost(ctx, digestOf("combined"), now, enrollment); !errors.Is(err, store.ErrStandaloneTokenUsed) {
+		t.Fatalf("second use = %v, want token_used", err)
+	}
+}
+
+// TestRedeemAndEnrollRollsBackTheTokenWhenTheHostWriteFails is the retryability
+// proof at the store boundary: a failure of the Host write rolls back the token
+// use, so the same operator code still enrolls the Host on the retry.
+func TestRedeemAndEnrollRollsBackTheTokenWhenTheHostWriteFails(t *testing.T) {
+	s, db := storetest.NewSQLite(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	if _, err := s.CreateStandaloneEnrollmentToken(ctx, "rollback", digestOf("rollback"), 1,
+		now.Add(time.Minute), now); err != nil {
+		t.Fatal(err)
+	}
+	enrollment := enrollmentFixture(5)
+	enrollment.At = now
+	failingHostInsertForStore(t, db.SQLitePath, true)
+	_, err := s.RedeemStandaloneEnrollmentTokenAndEnrollHost(ctx, digestOf("rollback"), now, enrollment)
+	if err == nil {
+		t.Fatal("injected Host write failure was ignored")
+	}
+	// The failure is a transient storage error, not a token state: the public
+	// endpoint maps token sentinels to terminal 401/409/410 answers.
+	for _, terminal := range []error{store.ErrStandaloneTokenInvalid, store.ErrStandaloneTokenUsed, store.ErrStandaloneTokenExpired} {
+		if errors.Is(err, terminal) {
+			t.Fatalf("injected Host write failure was classified as %v: %v", terminal, err)
+		}
+	}
+	// The rollback must not leave a partially enrolled Host behind.
+	if _, hostErr := s.StandaloneHostCredential(ctx, "host-combined"); !errors.Is(hostErr, store.ErrNotFound) {
+		t.Fatalf("failed enrollment left a Host row: %v", hostErr)
+	}
+	failingHostInsertForStore(t, db.SQLitePath, false)
+	if _, err := s.RedeemStandaloneEnrollmentTokenAndEnrollHost(ctx, digestOf("rollback"), now, enrollment); err != nil {
+		t.Fatalf("retry after a failed Host write = %v, want the code still redeemable", err)
+	}
+}
+
+// TestRedeemAndEnrollValidatesBeforeSpendingTheToken proves a rejected durable
+// field never consumes the code, matching the public endpoint's 400 contract.
+func TestRedeemAndEnrollValidatesBeforeSpendingTheToken(t *testing.T) {
+	s, _ := storetest.NewSQLite(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	if _, err := s.CreateStandaloneEnrollmentToken(ctx, "validate", digestOf("validate"), 1,
+		now.Add(time.Minute), now); err != nil {
+		t.Fatal(err)
+	}
+	enrollment := enrollmentFixture(7)
+	enrollment.At = now
+	invalid := enrollment
+	invalid.DisplayName = "bad\x00name"
+	if _, err := s.RedeemStandaloneEnrollmentTokenAndEnrollHost(ctx, digestOf("validate"), now, invalid); err == nil {
+		t.Fatal("invalid directory metadata accepted")
+	}
+	if _, err := s.RedeemStandaloneEnrollmentTokenAndEnrollHost(ctx, []byte{1, 2, 3}, now, enrollment); !errors.Is(err, store.ErrStandaloneTokenInvalid) {
+		t.Fatalf("short token hash = %v, want token_invalid", err)
+	}
+	if _, err := s.RedeemStandaloneEnrollmentTokenAndEnrollHost(ctx, digestOf("validate"), now, enrollment); err != nil {
+		t.Fatalf("code spent on a rejected submission: %v", err)
+	}
+}
+
+// TestRedeemAndEnrollIsAtomicUnderConcurrency proves concurrent submissions
+// with a single-use code still produce exactly one Host and one success.
+func TestRedeemAndEnrollIsAtomicUnderConcurrency(t *testing.T) {
+	s, _ := storetest.NewSQLite(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	if _, err := s.CreateStandaloneEnrollmentToken(ctx, "combined-race", digestOf("combined-race"), 1,
+		now.Add(time.Minute), now); err != nil {
+		t.Fatal(err)
+	}
+	const attempts = 8
+	var (
+		wg      sync.WaitGroup
+		mu      sync.Mutex
+		okCount int
+		used    int
+		other   []error
+	)
+	start := make(chan struct{})
+	for index := 0; index < attempts; index++ {
+		wg.Add(1)
+		go func(index int) {
+			defer wg.Done()
+			<-start
+			enrollment := enrollmentFixture(byte(index + 11))
+			enrollment.HostID = "host-race"
+			enrollment.At = now
+			_, err := s.RedeemStandaloneEnrollmentTokenAndEnrollHost(ctx, digestOf("combined-race"), now, enrollment)
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case err == nil:
+				okCount++
+			case errors.Is(err, store.ErrStandaloneTokenUsed):
+				used++
+			default:
+				other = append(other, err)
+			}
+		}(index)
+	}
+	close(start)
+	wg.Wait()
+	if len(other) > 0 {
+		t.Fatalf("unexpected errors: %v", other)
+	}
+	if okCount != 1 || used != attempts-1 {
+		t.Fatalf("successes=%d used=%d", okCount, used)
+	}
+	hosts, err := s.ListStandaloneHosts(ctx)
+	if err != nil || len(hosts) != 1 || hosts[0].HostID != "host-race" {
+		t.Fatalf("hosts = %+v err=%v", hosts, err)
 	}
 }

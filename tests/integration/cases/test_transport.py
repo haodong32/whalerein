@@ -107,6 +107,50 @@ def test_transport_rejects_unknown_credentials(access_scenario):
 
 
 @pytest.mark.description(
+    "A Host WebSocket bearer carrying the enrolled Host id with the wrong secret is rejected with HTTP 401 before the upgrade, while that same Host id with its enrolled credential still completes a handshake."
+)
+def test_transport_rejects_unknown_host_credentials(access_scenario):
+    access_scenario.start_access()
+    device_id, token, host_credential = _seed_credentials(access_scenario)
+    rejected = _run_peer(
+        access_scenario,
+        "bad-host-token",
+        HOST_ID,
+        host_credential="not-the-enrolled-credential",
+    )
+    assert rejected.returncode == 0 and "ws-host-reject-ok" in rejected.stdout, (
+        "wrong Host credential was not rejected: "
+        + (rejected.stderr or rejected.stdout)[-400:]
+    )
+    # The same boundary admits the enrolled credential, so the refusal above is
+    # about the secret and not an unknown Host id or a broken fixture.
+    accepted = _run_peer(
+        access_scenario, "probe", device_id, token, HOST_ID,
+        host_credential=host_credential,
+    )
+    assert accepted.returncode == 0 and "ws-probe-ok" in accepted.stdout, (
+        "enrolled Host credential was not accepted: "
+        + (accepted.stderr or accepted.stdout)[-400:]
+    )
+
+
+@pytest.mark.description(
+    "A Host revoked through the documented loopback admin route is rejected with HTTP 401 on a fresh WebSocket handshake even when it still presents its original enrolled credential."
+)
+def test_transport_rejects_revoked_host_credentials(access_scenario):
+    access_scenario.start_access()
+    _, _, host_credential = _seed_credentials(access_scenario)
+    access_scenario.revoke_synthetic_host(HOST_ID)
+    result = _run_peer(
+        access_scenario, "bad-host-token", HOST_ID, host_credential=host_credential
+    )
+    assert result.returncode == 0 and "ws-host-reject-ok" in result.stdout, (
+        "revoked Host credential was not rejected: "
+        + (result.stderr or result.stdout)[-400:]
+    )
+
+
+@pytest.mark.description(
     "The WebSocket listener completes a real TLS handshake with the case CA and the same round trip succeeds over wss."
 )
 def test_transport_tls_roundtrip(access_scenario, tmp_path):

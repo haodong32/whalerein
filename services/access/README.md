@@ -457,8 +457,10 @@ Access stores only SHA-256 digests: the enrollment token hash and the
 `relayCredential` hash returned once by a successful enrollment. The Hub must
 sign a five-minute-bounded hybrid proof over
 `whalerein/v1/standalone-host-enroll-v1` plus the origin, Host id, fingerprint,
-public key and timestamp. Redemption is one atomic SQL statement, so concurrent
-submissions of a `--uses 1` token yield exactly one success. The enrollment
+public key and timestamp. Redemption and the Host row commit in one transaction,
+so concurrent submissions of a `--uses 1` token yield exactly one success, and a
+retryable storage failure (a busy or full disk) leaves the code redeemable for
+the Hub's retry instead of spending it without admitting the Host. The enrollment
 endpoint answers `401 token_invalid`, `409 token_used`, `410 token_expired`,
 `429 rate_limited` (with `Retry-After`) and `400 invalid_request`.
 
@@ -641,7 +643,7 @@ coverage gates; native Go tools remain available for specialized debugging.
 Database and WebSocket integration tests run in the single Linux test container:
 
 ```bash
-./repo test storage
+./repo test access
 ./repo test transport
 ```
 

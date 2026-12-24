@@ -176,7 +176,6 @@ struct ConversationView: View {
                 if !transcriptReady { loadingIndicator }
             }
             .onChange(of: "\(hostId)/\(sessionId)") { _, _ in transcriptReady = false }
-            .onChange(of: isEmpty) { _, empty in if empty { transcriptReady = false } }
         }
     }
 

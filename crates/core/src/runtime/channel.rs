@@ -748,7 +748,7 @@ mod fake_host_tests {
     fn fixture_authority(access: &FakeAccess) -> (String, String) {
         let host = access.host.lock().unwrap();
         (
-            crate::security::fingerprint(host.identity.public_key()),
+            crate::security::fingerprint(host.identity.public_key()).expect("fixture Host key"),
             host.pair_grant_id.clone(),
         )
     }

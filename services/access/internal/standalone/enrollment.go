@@ -116,8 +116,11 @@ type EnrollResponse struct {
 // implements it against the node-local SQLite database.
 type EnrollmentStore interface {
 	CreateStandaloneEnrollmentToken(ctx context.Context, tokenID string, tokenHash []byte, maxUses int, expiresAt, createdAt time.Time) (store.StandaloneEnrollmentToken, error)
-	RedeemStandaloneEnrollmentToken(ctx context.Context, tokenHash []byte, at time.Time) (store.StandaloneEnrollmentToken, error)
-	EnrollStandaloneHost(ctx context.Context, enrollment store.StandaloneHostEnrollment) error
+	// RedeemStandaloneEnrollmentTokenAndEnrollHost consumes one use of the
+	// token and writes the Host row in one durable transaction. The two writes
+	// must succeed or fail together so a retryable storage failure never spends
+	// the operator's one-time code without admitting the Host.
+	RedeemStandaloneEnrollmentTokenAndEnrollHost(ctx context.Context, tokenHash []byte, at time.Time, enrollment store.StandaloneHostEnrollment) (store.StandaloneEnrollmentToken, error)
 }
 
 // EnrollmentDeps wires the enrollment service.
@@ -298,8 +301,9 @@ func EnrollMessage(accessOrigin, hostID, fingerprint, hybridPublicKey string, si
 
 // Enroll redeems one enrollment token and registers the Host. Verification runs
 // before redemption so a bad proof never consumes a token; the redemption itself
-// is one atomic statement, so concurrent submissions of a --uses 1 token yield
-// exactly one success.
+// commits together with the Host row, so concurrent submissions of a --uses 1
+// token yield exactly one success and a transient storage failure leaves the
+// code redeemable for the Hub's retry.
 func (s *EnrollmentService) Enroll(ctx context.Context, clientKey string, request EnrollRequest) (EnrollResponse, error) {
 	if retryAfter, ok := s.limiter.Allow(clientKey); !ok {
 		return EnrollResponse{}, &RateLimitedError{RetryAfter: retryAfter}
@@ -309,7 +313,23 @@ func (s *EnrollmentService) Enroll(ctx context.Context, clientKey string, reques
 		return EnrollResponse{}, err
 	}
 	now := s.now()
-	if _, err := s.store.RedeemStandaloneEnrollmentToken(ctx, proof.tokenHash, now); err != nil {
+	// Mint the one-time credential before the durable transaction so a random
+	// source failure cannot consume the code either.
+	relayCredential, err := s.issueRelayCredential()
+	if err != nil {
+		return EnrollResponse{}, err
+	}
+	relayHash := sha256.Sum256([]byte(relayCredential))
+	if _, err := s.store.RedeemStandaloneEnrollmentTokenAndEnrollHost(ctx, proof.tokenHash, now,
+		store.StandaloneHostEnrollment{
+			HostID:              proof.hostID,
+			Fingerprint:         proof.fingerprint,
+			DisplayName:         proof.displayName,
+			OSFamily:            proof.osFamily,
+			HybridPublicKey:     proof.publicKey,
+			RelayCredentialHash: relayHash[:],
+			At:                  now,
+		}); err != nil {
 		switch {
 		case errors.Is(err, store.ErrStandaloneTokenInvalid):
 			return EnrollResponse{}, ErrTokenInvalid
@@ -318,24 +338,8 @@ func (s *EnrollmentService) Enroll(ctx context.Context, clientKey string, reques
 		case errors.Is(err, store.ErrStandaloneTokenUsed):
 			return EnrollResponse{}, ErrTokenUsed
 		default:
-			return EnrollResponse{}, fmt.Errorf("redeem enrollment token: %w", err)
+			return EnrollResponse{}, err
 		}
-	}
-	relayCredential, err := s.issueRelayCredential()
-	if err != nil {
-		return EnrollResponse{}, err
-	}
-	relayHash := sha256.Sum256([]byte(relayCredential))
-	if err := s.store.EnrollStandaloneHost(ctx, store.StandaloneHostEnrollment{
-		HostID:              proof.hostID,
-		Fingerprint:         proof.fingerprint,
-		DisplayName:         proof.displayName,
-		OSFamily:            proof.osFamily,
-		HybridPublicKey:     proof.publicKey,
-		RelayCredentialHash: relayHash[:],
-		At:                  now,
-	}); err != nil {
-		return EnrollResponse{}, fmt.Errorf("enroll host: %w", err)
 	}
 	if s.onHostEnrolled != nil {
 		s.onHostEnrolled(proof.hostID)

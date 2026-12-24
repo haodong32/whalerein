@@ -456,6 +456,63 @@ async fn a_fresh_approved_device_flow_succeeds_after_a_denied_attempt() {
 }
 
 #[tokio::test]
+async fn device_login_queues_revocation_when_the_issued_session_cannot_be_installed() {
+    // Cloud created an App Session for the device flow, but the session the
+    // poll returns cannot be installed (expired at arrival, invalid id). The
+    // attempt's revocation credential is the only way to sign it out, so the
+    // attempt must be retired with a queued revocation instead of leaking a
+    // live remote session.
+    let server = MockServer::start(Arc::new(move |request| {
+        let origin = format!("http://{}", request.headers["host"]);
+        match (request.method.as_str(), request.path.as_str()) {
+            ("POST", "/api/v1/client/login") => MockResponse::json(
+                200,
+                &json!({
+                    "verificationUri": format!("{origin}/device"), "userCode": "ABCD",
+                    "expiresAt": unix_now() + 60, "intervalSeconds": 1,
+                }),
+            ),
+            ("POST", "/api/v1/client/login/poll") => MockResponse::json(
+                200,
+                &json!({
+                    "state": "active", "sessionId": "issued-session",
+                    "expiresAt": unix_now().saturating_sub(1),
+                    "account": {"id":"acct","email":"","issuer":"https://login.whalerein.com/oidc","subject":"subject"},
+                    "workspace": {"id":"ws"},
+                }),
+            ),
+            _ => MockResponse::empty(404),
+        }
+    }))
+    .await;
+
+    let root = tempfile::tempdir().unwrap();
+    let (instance, secrets, _) = native_test_instance(root.path());
+    let client = native_test_client(&instance, &secrets, &server, true).await;
+    let error = match client.login(|_| {}).await {
+        Ok(_) => panic!("an expired issued session must not be installed"),
+        Err(error) => error,
+    };
+    assert!(matches!(error, CoreError::ProtocolIncompatible));
+
+    let stored = load_state(&secrets).unwrap();
+    assert!(stored.active.is_none());
+    let logout = stored
+        .logouts
+        .iter()
+        .find(|logout| logout.id == "issued-session")
+        .expect("the session Cloud issued must be queued for revocation");
+    assert!(
+        !logout.revocation.is_empty(),
+        "the queued revocation carries the attempt revocation credential"
+    );
+    assert!(
+        stored.attempt.is_none(),
+        "the consumed attempt is retired after the session was issued"
+    );
+}
+
+#[tokio::test]
 async fn account_device_flow_keeps_separate_credentials_and_retries_signout() {
     let starts = Arc::new(std::sync::Mutex::new(None::<serde_json::Value>));
     let revocations = Arc::new(AtomicUsize::new(0));
@@ -1828,6 +1885,119 @@ async fn native_ios_begin_and_exchange_create_a_session_and_clear_the_attempt() 
     assert!(!serde_json::to_string(&account)
         .unwrap()
         .contains("credential"));
+}
+
+#[tokio::test]
+async fn native_ios_uninstallable_exchange_queues_revocation_of_the_issued_session() {
+    // Cloud committed an App Session for this exchange, but the response is not
+    // an installable session (a non-active state, or an account binding that
+    // does not validate). The attempt holds the only credential that can sign
+    // that session out, so dropping the attempt without queueing a revocation
+    // leaks a live App Session; the sibling failure paths (binding refusal, a
+    // cancelled attempt) all queue it.
+    let server = MockServer::start(Arc::new(move |request| {
+        match (request.method.as_str(), request.path.as_str()) {
+            ("POST", "/api/v1/client/ios/attempts") => {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let attempt_id = body["attemptId"].as_str().unwrap();
+                MockResponse::json(
+                    201,
+                    &json!({
+                        "authorizationUrl": format!(
+                            "{IOS_TEST_ISSUER}/auth?client_id=ios&state=state-{attempt_id}&code_challenge=x"
+                        ),
+                        "expiresAt": unix_now() + 600,
+                    }),
+                )
+            }
+            ("POST", "/api/v1/client/ios/exchange") => {
+                let mut body = ios_active_body();
+                body["state"] = json!("pending");
+                MockResponse::json(200, &body)
+            }
+            _ => MockResponse::empty(404),
+        }
+    }))
+    .await;
+
+    let root = tempfile::tempdir().unwrap();
+    let (instance, secrets, _) = native_test_instance(root.path());
+    let client = native_test_client(&instance, &secrets, &server, true).await;
+    client.auth_start().await.unwrap();
+    let state = load_state(&secrets).unwrap().ios.unwrap().state.clone();
+    let error = match client.auth_complete(&callback_with_state(&state)).await {
+        Ok(_) => panic!("a non-active exchange must not install a session"),
+        Err(error) => error,
+    };
+    assert!(matches!(error, CoreError::ProtocolIncompatible));
+
+    let stored = load_state(&secrets).unwrap();
+    assert!(stored.ios.is_none(), "the unusable attempt is dropped");
+    assert!(
+        stored.active.is_none(),
+        "a non-active exchange establishes no local session"
+    );
+    let logout = stored
+        .logouts
+        .iter()
+        .find(|logout| logout.id == "ios-session")
+        .expect("the session Cloud issued must be queued for revocation");
+    assert!(
+        !logout.revocation.is_empty(),
+        "the queued revocation carries the attempt revocation credential"
+    );
+}
+
+#[tokio::test]
+async fn native_ios_recovery_revokes_a_rejected_issued_session() {
+    // Recovery can find that Cloud issued the session while the payload cannot
+    // be installed (an unverifiable account binding). The attempt is the only
+    // holder of the revocation credential, so recovery must retire it with a
+    // queued revocation instead of keeping or dropping a live App Session.
+    let server = MockServer::start(Arc::new(move |request| {
+        match (request.method.as_str(), request.path.as_str()) {
+            ("POST", "/api/v1/client/ios/attempts") => {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let attempt_id = body["attemptId"].as_str().unwrap();
+                MockResponse::json(
+                    201,
+                    &json!({
+                        "authorizationUrl": format!(
+                            "{IOS_TEST_ISSUER}/auth?client_id=ios&state=state-{attempt_id}&code_challenge=x"
+                        ),
+                        "expiresAt": unix_now() + 600,
+                    }),
+                )
+            }
+            ("GET", "/api/v1/client/me") => {
+                let mut body = ios_active_body();
+                body["account"]["subject"] = json!("");
+                MockResponse::json(200, &body)
+            }
+            _ => MockResponse::empty(404),
+        }
+    }))
+    .await;
+
+    let root = tempfile::tempdir().unwrap();
+    let (instance, secrets, _) = native_test_instance(root.path());
+    let client = native_test_client(&instance, &secrets, &server, true).await;
+    client.auth_start().await.unwrap();
+    let error = match client.auth_recover().await {
+        Ok(_) => panic!("an unverifiable issued session must not be installed"),
+        Err(error) => error,
+    };
+    assert!(matches!(error, CoreError::ProtocolIncompatible));
+
+    let stored = load_state(&secrets).unwrap();
+    assert!(stored.active.is_none());
+    let logout = stored
+        .logouts
+        .iter()
+        .find(|logout| logout.id == "ios-session")
+        .expect("the rejected issued session must be queued for revocation");
+    assert!(!logout.revocation.is_empty());
+    assert!(stored.ios.is_none(), "the unrecoverable attempt is retired");
 }
 
 #[tokio::test]

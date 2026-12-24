@@ -351,8 +351,10 @@ Enrollment security properties:
 
 - The URI carries `v=1`, the percent-encoded Access origin and a 256-bit
   `crypto/rand` token. Access stores only the token's SHA-256.
-- Redemption is one atomic SQL statement, so concurrent submissions of a
-  `--uses 1` token yield exactly one success. A Hub must sign a documented
+- Redemption commits the token use and the enrolled Host row in one
+  transaction, so concurrent submissions of a `--uses 1` token yield exactly
+  one success and a retryable Host-write failure leaves the code redeemable for
+  the Hub's retry. A Hub must sign a documented
   transcript with its hybrid Host identity; Access verifies the signature, the
   1984-byte public key and its fingerprint before consuming the token.
 - The success response returns a one-time `relayCredential` (32 random bytes).
@@ -371,8 +373,8 @@ Enrollment security properties:
 
 The enrollment token table is additive migration
 `services/access/internal/store/migrations_sqlite/007_standalone_host_enrollment.sql`.
-Migrations `001`-`005` keep their pinned checksums, so an existing node database
-upgrades in place by applying `006` once. The pre-cutover rebuild rule in
+Migrations `001`-`006` keep their pinned checksums, so an existing node database
+upgrades in place by applying `007` once. The pre-cutover rebuild rule in
 [Node database rebuild](#node-database-rebuild-for-the-websocket-cutover) still
 applies to databases created before the WebSocket cutover.
 
@@ -486,6 +488,12 @@ plaintext HTTP: it must stay loopback.
 | `listen` (`:8080`) | Behind TLS ingress or loopback | Client HTTP and `/v1/ws` data plane plus the public enrollment route |
 | `admin_listen` (`127.0.0.1:8081`) | Loopback only, never published | Enrollment token minting, Host/Device administration |
 | `WHALEREIN_INTERNAL_ADDR` (optional) | Loopback only | Prometheus `/metrics` |
+
+The one exception to the loopback rule is the exact value `0.0.0.0:9080`: the
+container Compose templates derive it for the Access service and publish the
+host side on a loopback port only (`127.0.0.1:9080`, or `127.0.0.1:9081` /
+`127.0.0.1:9082` for the rollout slots), so `/metrics` is never exposed beyond
+the host. Every other non-loopback address is refused before the listener opens.
 
 ## Remaining work after this cut
 

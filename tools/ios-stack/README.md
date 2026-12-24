@@ -115,7 +115,8 @@ worktrees. If the derived path still exceeds 103 bytes, `up` fails fast with
 | Field | Meaning |
 |---|---|
 | `schema` | `whalerein/ios-stack/v1` |
-| `ready` | Stack reached readiness when the contract was written |
+| `ready` | Proven readiness when the contract was written: owned processes alive, public WebSocket listener open and the Host relay registered (see [Readiness](#readiness)) |
+| `host_online` | Access reports this run's Host WebSocket relay registered when the contract was written |
 | `access_url`, `ws_url` | Loopback HTTP and WebSocket endpoints |
 | `invitation_uri` | Current pairing invitation (one-time token) |
 | `invitation_expires_at_unix_ms` | Invitation expiry |
@@ -130,6 +131,25 @@ worktrees. If the derived path still exceeds 103 bytes, `up` fails fast with
 | `cli.data_dir`, `cli.secret_backend` | Ready CLI profile |
 | `containers`, `ports` | Owned containers (normally none) and allocated ports |
 | `known_limitations` | Machine-readable limitation list |
+
+### Readiness
+
+`ready` is proven end-to-end readiness, not process liveness: the owned Access,
+DSH and Host processes are alive, the public WebSocket listener is open, and the
+loopback admin listener (`GET /v1/standalone/hosts`) reports this run's Host
+relay registered with the Access WebSocket registry. `host_online` carries that
+last probe separately so a consumer can tell a live-but-offline stack from a
+dead one. `status --json` evaluates both fields live; its exit status is `0`
+only when `ready` is true.
+
+`restart access` returns as soon as the replacement Access listener and admin
+plane are up. It never reports the previous run's readiness: `ready` and
+`host_online` are false until the Host relay reconnects with its bounded
+backoff, so poll `status --json` (or the control socket `ping`) instead of
+assuming `restart` waits. A restart also rewrites `state.json` with the same
+proven fields, so a contract read after the restart cannot show a stale
+`ready: true`. The `up` command and its idempotent reuse path likewise require
+the relay to be online.
 
 `contract.env` exports:
 
@@ -155,10 +175,10 @@ files are mode 0600; keep the directory user-owned.
 | Command | Behavior |
 |---|---|
 | `up [--fresh] [--env] [--timeout S]` | Build Access, start Access/fixture, seed history, mint an invitation, write the contract. Prints JSON by default or the shell env contract with `--env`. Bounded waits; a failure prints a code and cleans up containers/processes it started. |
-| `status [--json]` | Supervisor process/container/fixture readiness. Exit 1 when not ready. Never prints the invitation or tokens. |
+| `status [--json]` | Proven readiness (process/container/fixture plus the Host relay registration; see [Readiness](#readiness)). Exit 1 when not ready. Never prints the invitation or tokens. |
 | `invitation [--json] [--refresh]` | Print the current invitation, or mint a fresh one that the Host is online for. |
 | `seed-event KIND` | Drive the native DSH fixture: `output` appends a committed message, `stream` emits preview `x`, holds `WHALEREIN_IOS_STACK_PREVIEW_PAUSE_MS` (default 600 ms), then commits `xy`, `preview` emits the preview `x` only, `final` commits `xy`, `approval` creates a pending approval and marks the session running, `running`/`idle` change runtime state. |
-| `restart access\|ws` | Recovery check: restart Access and wait for readiness. `ws` is an alias because the transport runs inside Access. |
+| `restart access\|ws` | Restart Access (alias `ws`: the transport runs inside Access) and report the proven state without waiting for the Host reconnection, so poll `status` until ready. |
 | `down` | Send supervisor shutdown, bound-wait, remove only the labelled legacy containers whose run identity matches the recorded run, verify no owned processes/containers remain, then remove `current/`. Exit 1 and keep evidence if verification fails. |
 
 All commands accept `--state <state.json|run-dir>` after the subcommand. The
@@ -386,7 +406,7 @@ not apply, but the plaintext limitation still does.
 
 ## Troubleshooting
 
-- `status --json` reports process/container/fixture health and no secrets.
+- `status --json` reports proven process/container/fixture/relay readiness and no secrets.
 - `control_socket_path_too_long` means the user temp directory plus the derived
   socket filename exceeds the macOS `AF_UNIX` limit; set `TMPDIR` to a shorter
   directory before starting the stack.

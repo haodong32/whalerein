@@ -82,6 +82,9 @@ READY_TIMEOUT = 90.0
 ACCESS_READY_TIMEOUT = 60.0
 PLUGIN_READY_TIMEOUT = 45.0
 CONTROL_TIMEOUT = 15.0
+# The Host relay reconnects with bounded backoff, so a restarted Access needs a
+# bounded wait before the run is genuinely ready again.
+HOST_ONLINE_TIMEOUT = 30.0
 # macOS `sockaddr_un.sun_path` is 104 bytes including the terminating NUL.
 UNIX_SOCKET_PATH_MAX_BYTES = 103
 
@@ -666,7 +669,8 @@ log:
         thread.start()
         log_line(self.directory, "http control endpoint started")
 
-    def _contract(self) -> dict:
+    def _contract(self, *, host_online: bool | None = None) -> dict:
+        host_online = self.host_online() if host_online is None else host_online
         state_path = self.directory / "state.json"
         client_config = self.directory / "client.toml"
         if not client_config.exists():
@@ -679,7 +683,8 @@ log:
         ]
         return {
             "schema": SCHEMA,
-            "ready": True,
+            "ready": self.health(host_online=host_online),
+            "host_online": host_online,
             "run_id": self.run_id,
             "state_path": str(state_path),
             "state_dir": str(self.directory),
@@ -722,8 +727,8 @@ log:
             ],
         }
 
-    def write_contract(self) -> None:
-        contract = self._contract()
+    def write_contract(self, *, host_online: bool | None = None) -> None:
+        contract = self._contract(host_online=host_online)
         atomic_write_json(self.directory / "state.json", contract, 0o600)
         lines = [
             f"WHALEREIN_IOS_STACK_STATE={shlex.quote(contract['state_path'])}",
@@ -782,22 +787,71 @@ log:
         self.start_fixture()
         self.start_plugin()
         self.create_invitation()
+        # Process liveness alone is not readiness: the Host's WebSocket relay
+        # must be registered with Access before an XCTest can pair or read.
+        wait_until(
+            "Host relay registration",
+            self.host_online,
+            HOST_ONLINE_TIMEOUT,
+            child=self.plugin.process,
+        )
         self._start_http_control()
         self.ready = True
         self.write_contract()
         self._write_pids()
         log_line(self.directory, f"stack ready run={self.run_id}")
 
-    def health(self) -> bool:
-        return (
+    def host_online(self, timeout: float = 2.0) -> bool:
+        """Whether Access reports this run's Host WebSocket relay registered.
+
+        The loopback admin listener is the authoritative relay-presence view:
+        `GET /v1/standalone/hosts` reports the WebSocket registry's `online`
+        flag. It is independent of process liveness, so a restarted Access
+        reports false until the Host's relay reconnects, and a disabled or
+        rejected Host also reports false.
+        """
+        if not self.ports.get("admin") or not self.secrets.get("admin-token"):
+            return False
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.ports['admin']}/v1/standalone/hosts",
+            headers={"Authorization": f"Bearer {self.secrets['admin-token']}"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+        except (urllib.error.URLError, OSError, ValueError):
+            return False
+        hosts = payload.get("hosts")
+        if not isinstance(hosts, list):
+            return False
+        return any(
+            isinstance(host, dict)
+            and host.get("hostId") == self.host_id
+            and host.get("online") is True
+            for host in hosts
+        )
+
+    def health(self, *, host_online: bool | None = None) -> bool:
+        """Whether the stack is genuinely usable, not just process-alive.
+
+        Readiness requires every owned process alive, the public WebSocket
+        listener open and a proven Host relay registration. A restarted Access
+        must not look ready while the Host is still reconnecting. Callers that
+        already resolved the presence probe pass `host_online` to avoid a
+        second request.
+        """
+        if not (
             self.ready
             and bool(self.access and self.access.alive())
             and bool(self.dsh and self.dsh.alive())
             and bool(self.plugin and self.plugin.alive())
             and port_open(self.ports["ws"])
-        )
+        ):
+            return False
+        return self.host_online() if host_online is None else host_online
 
     def status(self) -> dict:
+        host_online = self.host_online()
         fixture = None
         if self.dsh is not None and self.dsh.alive():
             try:
@@ -820,7 +874,8 @@ log:
                 artifacts["access"] = hashlib.file_digest(binary, "sha256").hexdigest()
         return {
             "schema": SCHEMA,
-            "ready": self.health(),
+            "ready": self.health(host_online=host_online),
+            "host_online": host_online,
             "run_id": self.run_id,
             "state_path": str(self.directory / "state.json"),
             "access_url": f"http://127.0.0.1:{self.ports.get('access')}",
@@ -922,7 +977,17 @@ log:
                 self.access.close()
             self.start_access()
             log_line(self.directory, "access restarted")
-            return {"restarted": "access", "ready": self.ready}
+            # Do not block on the Host reconnect, but never report the previous
+            # run's readiness either: report only what is proven now. The
+            # refreshed contract carries the same fields so a consumer reading
+            # state.json cannot see a stale `ready: true`.
+            host_online = self.host_online()
+            self.write_contract(host_online=host_online)
+            return {
+                "restarted": "access",
+                "ready": self.health(host_online=host_online),
+                "host_online": host_online,
+            }
         if target == "ws":
             # The WebSocket transport lives inside Access, so a transport
             # restart is an Access restart and both recoveries are one path.
@@ -1612,6 +1677,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         print_json(status)
     else:
         print(f"ready: {status['ready']}")
+        print(f"host relay online: {status.get('host_online')}")
         print(f"access: {status['access_url']}")
         print(f"ws: {status['ws_url']}")
         print(f"host: {status['host_id']}")

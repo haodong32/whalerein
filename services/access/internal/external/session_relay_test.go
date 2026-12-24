@@ -274,3 +274,66 @@ func TestSessionRevocationAndPairingStatusUseTheDurableFence(t *testing.T) {
 		t.Fatalf("missing session error = %v", err)
 	}
 }
+
+// TestRelayAuthorityEnforcesTheIssuedAtWindow pins the in-channel renewal
+// envelope bounds: an authority older than five minutes, issued too far in the
+// future, expired, or missing its issue time is refused even when it is
+// otherwise scoped to the live session; the full five-minute window and a small
+// clock-skew future issue are accepted.
+func TestRelayAuthorityEnforcesTheIssuedAtWindow(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0).UTC()
+	trust, signer := relayTestTrust(t, now)
+	token, row := signedSessionPermit(t, signer, trust, signedSessionPermitClaims{
+		SessionID: "session-1", DeviceID: "device-1", Revision: "1",
+		IssuedAt: now.Add(-time.Second), ExpiresAt: now.Add(time.Minute),
+	})
+	sessions := &relaySessionStore{session: row, hosts: map[string]bool{"host-1": true}}
+	probe := &relayProbe{}
+	service := newRelayService(sessions, probe, trust, now)
+	authority := func(issued, expires time.Time) *whalereinv1.ScopedAuthority {
+		return &whalereinv1.ScopedAuthority{
+			HostId: "host-1", DeviceId: "device-1", SessionId: "session-1",
+			SessionProofPublicKey: make([]byte, ed25519.PublicKeySize),
+			IssuedAtUnixMs:        issued.UnixMilli(),
+			ExpiresAtUnixMs:       expires.UnixMilli(),
+		}
+	}
+	cases := []struct {
+		name    string
+		issued  time.Time
+		expires time.Time
+		wantErr bool
+	}{
+		{"inside the window", now.Add(-4 * time.Minute), now.Add(time.Minute), false},
+		{"exactly five minutes old", now.Add(-5 * time.Minute), now.Add(time.Minute), false},
+		{"older than five minutes", now.Add(-5*time.Minute - time.Millisecond), now.Add(time.Minute), true},
+		{"future issue within skew", now.Add(4 * time.Second), now.Add(time.Minute), false},
+		{"future issue beyond skew", now.Add(6 * time.Second), now.Add(time.Minute), true},
+		{"expired", now.Add(-2 * time.Minute), now, true},
+		{"missing issue time", time.Time{}, now.Add(time.Minute), true},
+		{"expiry before issue", now.Add(-time.Minute), now.Add(-2 * time.Minute), true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			before := len(probe.requests)
+			err := service.RelayAuthority(context.Background(), token, authority(tc.issued, tc.expires))
+			if tc.wantErr {
+				if !errors.Is(err, ErrAuthorizationMismatch) {
+					t.Fatalf("error = %v, want ErrAuthorizationMismatch", err)
+				}
+				if len(probe.requests) != before {
+					t.Fatalf("rejected authority was forwarded to the Host: %d -> %d requests",
+						before, len(probe.requests))
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("valid authority error = %v", err)
+			}
+			if len(probe.requests) != before+1 {
+				t.Fatalf("accepted authority forwarded %d requests, want exactly one",
+					len(probe.requests)-before)
+			}
+		})
+	}
+}

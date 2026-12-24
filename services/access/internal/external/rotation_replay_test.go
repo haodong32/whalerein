@@ -45,7 +45,7 @@ func TestRevocationOverlapReplayDoesNotRevokeANewGrantAfterRotationClear(t *test
 			"payload": map[string]any{"workspaceId": workspace, "hostId": host, "deviceId": device},
 		},
 		{
-			"seq": 2, "kind": "device_cleared", "targetId": device,
+			"seq": 2, "kind": "device_cleared", "targetId": device, "minRevision": 2,
 			"payload": map[string]any{"workspaceId": workspace, "hostId": host, "deviceId": device},
 		},
 	}

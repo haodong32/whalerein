@@ -381,6 +381,10 @@ message RequestReceipt {
   OnlineStatus status = 2;
   string command_id = 3;
   int64 expires_at_unix_ms = 4;
+  // Populated on terminal rejection so callers can distinguish payload,
+  // version, and authorization failures instead of mapping every bare
+  // rejected receipt to a generic forbidden error.
+  ErrorCode error_code = 5;
 }
 
 message RequestState {

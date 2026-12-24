@@ -224,6 +224,27 @@ log:
             )
         return credential
 
+    def revoke_synthetic_host(self, host_id):
+        """Revoke one enrolled Host through the documented loopback admin route.
+
+        The route is the production admin plane, so the fail-closed WebSocket
+        gate runs against the same disabled row an operator would create.
+        """
+        request = urllib.request.Request(
+            self.admin_url + f"/v1/standalone/hosts/{host_id}/revoke",
+            data=b"{}",
+            method="POST",
+            headers={
+                "Authorization": "Bearer " + self.admin,
+                "Content-Type": "application/json",
+            },
+        )
+        with urllib.request.urlopen(request, timeout=FIXTURE_STARTUP_TIMEOUT) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        if payload.get("hostId") != host_id or not payload.get("disabledAtUnixMs"):
+            raise RuntimeError("Access admin plane did not revoke the Host")
+        return payload
+
     def configure_tls(self, cert_file, key_file, ca_file=None):
         """Serve the WebSocket listener over TLS for this case.
 

@@ -397,7 +397,7 @@ fn annotate_turn_durations(items: &mut [TimelineItem]) {
 /// user-facing (for example Codex warnings or DSH goal/plan/team changes) and
 /// stay visible together with compaction checkpoints and all non-context
 /// notices (retry, error, omission).
-fn is_suppressed_internal_notice(item: &TimelineItem) -> bool {
+pub(crate) fn is_suppressed_internal_notice(item: &TimelineItem) -> bool {
     if item.role != ItemRole::Notice || item.blocks.is_empty() {
         return false;
     }
@@ -571,16 +571,35 @@ pub(crate) fn merge_tail_history(items: &mut Vec<TimelineItem>, incoming: Vec<Ti
         .iter()
         .position(|item| !is_optimistic(item) && incoming_ids.contains(item.item_id.as_str()))
     {
-        // Preserve already-loaded older history before `first_overlap` and any
-        // optimistic submissions, while letting `incoming` authoritatively
-        // replace the entire tail (sweeping away live work-only intermediates
-        // now subsumed into a turn-aggregated history message).
+        // Preserve already-loaded older history before `first_overlap`, the
+        // optimistic submissions, and any live item that committed after the
+        // Host captured this page. The page cannot prove such an item stale, so
+        // the tail merge keeps it exactly like a full `Replacement` does;
+        // otherwise the latest live turn silently disappears. Live work-only
+        // intermediates subsumed into a turn-aggregated history row are older
+        // than the page's newest row and are still swept away.
+        let cutoff = incoming
+            .iter()
+            .map(|item| item.authored_at_unix_ms)
+            .max()
+            .unwrap_or(i64::MIN);
         let tail = items.split_off(first_overlap);
-        items.extend(tail.into_iter().filter(is_optimistic));
+        let preserved: Vec<TimelineItem> = tail
+            .into_iter()
+            .filter(|item| {
+                is_optimistic(item)
+                    || (!incoming_ids.contains(item.item_id.as_str())
+                        && item.authored_at_unix_ms >= cutoff)
+            })
+            .collect();
+        items.extend(incoming);
+        // Preserved live rows follow the authoritative page rows so an equal
+        // timestamp orders exactly like a full `Replacement`.
+        items.extend(preserved);
     } else {
         items.retain(|item| is_optimistic(item) || !incoming_ids.contains(item.item_id.as_str()));
+        items.extend(incoming);
     }
-    items.extend(incoming);
     resort(items);
     coalesce_tool_calls(items);
 }
@@ -969,6 +988,75 @@ mod tests {
                 .map(|item| item.item_id.as_str())
                 .collect::<Vec<_>>(),
             vec!["h1", "h2", "live", "local-1"]
+        );
+    }
+
+    #[test]
+    fn tail_merge_keeps_newer_live_items_not_in_the_page() {
+        // A live message can commit after the Host captured an overlapping tail
+        // page; the page cannot prove that message stale. A tail merge must keep
+        // it exactly like a full `Replacement` does, otherwise the latest turn
+        // disappears from the transcript.
+        let mut items = vec![
+            committed("old", "old", 10),
+            committed("h2", "h2", 30),
+            committed("live", "live", 50),
+            optimistic_user_item("local-1", "pending", 60),
+        ];
+        merge_tail_history(&mut items, vec![committed("h2", "h2-fresh", 30)]);
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item.item_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["old", "h2", "live", "local-1"],
+            "a live message newer than the page must survive the tail merge"
+        );
+        assert_eq!(text_of(&items[1]), Some("h2-fresh"));
+    }
+
+    #[test]
+    fn tail_merge_keeps_equal_timestamp_live_items_not_in_the_page() {
+        let mut items = vec![
+            committed("h2", "stale-copy", 30),
+            committed("live-same-ms", "arrived at the same millisecond", 30),
+        ];
+        merge_tail_history(&mut items, vec![committed("h2", "h2-fresh", 30)]);
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item.item_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["h2", "live-same-ms"],
+            "the tail merge must keep a live item at the page's newest timestamp"
+        );
+        assert_eq!(text_of(&items[0]), Some("h2-fresh"));
+    }
+
+    #[test]
+    fn tail_merge_still_sweeps_intermediates_subsumed_by_an_aggregate() {
+        // A work-only live assistant row older than the aggregated turn page row
+        // is not a newer live item; the page replaces it.
+        let mut items = vec![
+            committed("u1", "question", 10),
+            committed("a1", "step-1", 20),
+            committed("work-only", "step-2 in progress", 25),
+            committed("turn-agg", "step-1 + step-2", 40),
+        ];
+        merge_tail_history(
+            &mut items,
+            vec![
+                committed("a1", "step-1", 20),
+                committed("turn-agg", "step-1 + step-2", 40),
+            ],
+        );
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item.item_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["u1", "a1", "turn-agg"],
+            "the aggregated turn row must still subsume the older live intermediate"
         );
     }
 

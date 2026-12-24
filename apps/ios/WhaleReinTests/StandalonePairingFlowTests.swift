@@ -30,6 +30,8 @@ struct StandalonePairingFlowTests {
 
     private static let invitation =
         "whalerein://pair?v=1&access=https%3A%2F%2Fstudio-mac.access.whalerein.test&token=fixturetoken1234&host=studio-mac"
+    private static let secondInvitation =
+        "whalerein://pair?v=1&access=https%3A%2F%2Fstudio-mac.access.whalerein.test&token=fixturetoken5678&host=studio-mac"
     private static let malformedInvitation = "whalerein://pair?token=short"
 
     private func makeDirectory() throws -> URL {
@@ -170,6 +172,37 @@ struct StandalonePairingFlowTests {
         #expect(reopened.activeInstance.id == "standalone")
     }
 
+    @Test("a link queued behind the fingerprint prompt is reported as discarded after pairing")
+    func queuedLinkDiscardedAfterCompletedPairing() async throws {
+        let (runtime, directory) = try await makeCloudRuntime()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        #expect(await runtime.beginStandalonePairingFlow() == nil)
+        let model = try #require(runtime.standaloneFlowSession?.model)
+        #if DEBUG
+        let prompt = pairingPrompt
+        model.pairing.pairOverride = { _ in prompt }
+        model.pairing.decideOverride = { _, _ in }
+        #endif
+
+        await model.submitLink(Self.invitation)
+        #expect(model.prompt != nil)
+        // A second link arrives while the confirmation page is shown; it is
+        // queued (IOS-01) and cannot be used after this pairing commits.
+        await model.handleOpenURL(URL(string: Self.secondInvitation)!)
+        #expect(model.queuedLinkKey == .pairingLinkQueued)
+
+        await model.confirm()
+
+        #expect(
+            await waitUntil { runtime.activeInstance?.id == "standalone" },
+            "the completed pairing must activate Standalone"
+        )
+        #expect(
+            await waitUntil { runtime.notice == .pairingLinkDiscarded },
+            "a link that could not be used must be reported, not dropped silently"
+        )
+    }
+
     @Test("cancelling the container destroys the temporary bridge and returns to Cloud")
     func cancelDestroysTemporaryBridge() async throws {
         let (runtime, directory) = try await makeCloudRuntime()
@@ -306,6 +339,164 @@ struct StandalonePairingFlowTests {
         )
     }
 
+    @Test("a pairing link opened while the fingerprint page is shown keeps the confirmation")
+    func linkDuringConfirmationKeepsPrompt() async throws {
+        let model = try makeFlowModel()
+        #if DEBUG
+        let prompt = pairingPrompt
+        var pairCalls = 0
+        model.pairing.pairOverride = { _ in
+            pairCalls += 1
+            if pairCalls == 1 { return prompt }
+            // Core rejects a second `PairingStart` while an attempt is open
+            // (crates/core/src/app_state/controller/shell.rs `pairing_start`).
+            throw SessionServiceError(.conflict)
+        }
+        model.pairing.decideOverride = { _, _ in }
+        #endif
+
+        await model.submitLink(Self.invitation)
+        #expect(model.prompt != nil)
+
+        await model.handleOpenURL(URL(string: Self.secondInvitation)!)
+
+        #expect(
+            model.prompt != nil,
+            "the fingerprint page must stay while another link is queued"
+        )
+        #expect(model.failureCode == nil, "a queued link must not surface a pairing failure")
+        #expect(model.queuedLinkKey == .pairingLinkQueued, "the queued link must stay visible")
+        #if DEBUG
+        #expect(pairCalls == 1, "the queued link must not start a second pairing attempt")
+        #endif
+    }
+
+    @Test("a second submission while preflight is still running is ignored")
+    func secondSubmitDuringPreflightIsIgnored() async throws {
+        let model = try makeFlowModel()
+        let gate = PreflightGate()
+        #if DEBUG
+        let prompt = pairingPrompt
+        var pairCalls = 0
+        model.preflightOverride = { _ in
+            await gate.waitForRelease()
+            return InvitationPreflight(
+                accessOrigin: "https://studio-mac.access.whalerein.test/",
+                hostId: "studio-mac",
+                isInsecureHttp: false,
+                isLocalNetwork: false,
+                conflictsWithBoundOrigin: nil
+            )
+        }
+        model.pairing.pairOverride = { _ in
+            pairCalls += 1
+            if pairCalls == 1 { return prompt }
+            throw SessionServiceError(.conflict)
+        }
+        #endif
+
+        model.updateInvitation(Self.invitation)
+        let first = Task { await model.submit() }
+        #expect(await gate.waitUntilWaiting(), "the preflight seam must be in flight")
+        #expect(model.isBusy, "an in-flight preflight must disable a second submit")
+
+        // With a single-flight flow this returns without starting a second
+        // preflight; it must not suspend on the gate. Bounded so a single-flight
+        // regression fails fast instead of hanging until the global timeout.
+        var secondReturned = false
+        let second = Task {
+            await model.submit()
+            secondReturned = true
+        }
+        let bounded = await waitUntil(timeout: .seconds(3)) { secondReturned }
+        gate.release()
+        await first.value
+        await second.value
+
+        #expect(bounded, "a second submission must return while preflight is in flight")
+        #expect(model.prompt != nil)
+        #expect(model.failureCode == nil)
+        #if DEBUG
+        #expect(pairCalls == 1, "the second tap must not start a second pairing attempt")
+        #endif
+    }
+
+    @Test("the runtime bridge reload keeps a link that is already queued")
+    func replaceBridgePreservesQueuedLink() async throws {
+        let model = try makeFlowModel()
+        #if DEBUG
+        let prompt = pairingPrompt
+        model.pairing.pairOverride = { _ in prompt }
+        model.pairing.decideOverride = { _, _ in }
+        #endif
+        await model.submitLink(Self.invitation)
+        #expect(model.prompt != nil)
+        await model.handleOpenURL(URL(string: Self.secondInvitation)!)
+        #expect(model.queuedLinkKey == .pairingLinkQueued)
+
+        // A CA change reloads the bridge while the link is still queued.
+        model.replaceBridge(try AppStateBridge.scenario("conversation.idle-ready"), hasCA: true)
+
+        #expect(
+            model.queuedLinkKey == .pairingLinkQueued,
+            "a bridge reload must not silently drop the queued link"
+        )
+    }
+
+    @Test("a link queued during a CA change is submitted after the reload, not dropped")
+    func linkQueuedDuringCAChangeIsDrained() async throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        let gate = PreflightGate()
+        var model: StandalonePairingFlowModel?
+        #if DEBUG
+        let prompt = pairingPrompt
+        var pairCalls = 0
+        let pairOverride: (String) async throws -> PairingPrompt = { _ in
+            pairCalls += 1
+            if pairCalls == 1 { return prompt }
+            throw SessionServiceError(.conflict)
+        }
+        #endif
+        let flow = StandalonePairingFlowModel(
+            bridge: bridge,
+            hasCA: false,
+            actions: StandalonePairingFlowActions(
+                importCA: { _ in
+                    await gate.waitForRelease()
+                    // The runtime rewrites the instance config and rebuilds the
+                    // bridge while the CA change is in flight, then hands the new
+                    // bridge back to the flow.
+                    model?.replaceBridge(bridge, hasCA: true)
+                    #if DEBUG
+                    model?.pairing.pairOverride = pairOverride
+                    #endif
+                    return nil
+                },
+                removeCA: { nil },
+                onCompleted: { _ in },
+                onAccessLoss: { _ in }
+            )
+        )
+        model = flow
+        #if DEBUG
+        flow.pairing.pairOverride = pairOverride
+        #endif
+
+        let importTask = Task { await flow.importCA(pem: Self.testCAPEM) }
+        #expect(await waitUntil { flow.isCAWorking }, "the CA change must be in flight")
+        await flow.handleOpenURL(URL(string: Self.secondInvitation)!)
+        #expect(flow.queuedLinkKey == .pairingLinkQueued)
+
+        gate.release()
+        await importTask.value
+
+        #expect(flow.queuedLinkKey == nil, "the queued link must be drained, not dropped")
+        #expect(flow.prompt != nil, "the queued link must start its pairing attempt")
+        #if DEBUG
+        #expect(pairCalls == 1, "the queued link must reach the pairing step once")
+        #endif
+    }
+
     @Test("typing in the manual-link drawer clears the previous validation error")
     func typingClearsFlowValidationError() async throws {
         let model = try makeFlowModel()
@@ -316,6 +507,16 @@ struct StandalonePairingFlowTests {
         model.updateInvitation("")
 
         #expect(model.flowErrorKey == nil)
+    }
+
+    @Test("a CA file that cannot be read surfaces the configuration error copy")
+    func unreadableCAFileSurfacesError() throws {
+        let model = try makeFlowModel()
+        #expect(model.errorKey == nil)
+
+        model.reportCAImportFailure()
+
+        #expect(model.errorKey == .errorConfiguration)
     }
 
     @Test("an invalid pasted clipboard value reports the clipboard hint and typing clears it")
@@ -359,5 +560,38 @@ struct StandalonePairingFlowTests {
     private func source(_ relativePath: String) throws -> String {
         let root = try #require(Self.appSourceRoot(), "app source root not found from #filePath")
         return try String(contentsOf: root.appendingPathComponent(relativePath), encoding: .utf8)
+    }
+}
+
+/// One-shot async gate for the DEBUG preflight seam. Supports several waiters so
+/// a regression that starts a second preflight cannot deadlock the test run.
+@MainActor
+private final class PreflightGate {
+    private var continuations: [CheckedContinuation<Void, Never>] = []
+    private var released = false
+
+    func waitForRelease() async {
+        if released { return }
+        await withCheckedContinuation { continuation in
+            continuations.append(continuation)
+        }
+    }
+
+    func waitUntilWaiting(timeout: Duration = .seconds(5)) async -> Bool {
+        let deadline = ContinuousClock.now + timeout
+        while ContinuousClock.now < deadline {
+            if !continuations.isEmpty { return true }
+            await Task.yield()
+        }
+        return false
+    }
+
+    func release() {
+        released = true
+        let waiting = continuations
+        continuations = []
+        for continuation in waiting {
+            continuation.resume()
+        }
     }
 }

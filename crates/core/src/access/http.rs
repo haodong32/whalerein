@@ -76,6 +76,22 @@ pub(crate) struct SessionProofKey {
     pub proof_key: zeroize::Zeroizing<Vec<u8>>,
 }
 
+impl SessionProofKey {
+    /// Ed25519 public key of this App-session proof key.
+    ///
+    /// The Cloud-signed `ScopedAuthority` binds the same immutable key. Core
+    /// compares the two before staging an authority in message 1 or relaying a
+    /// renewal: a changed key can never verify a Host-side proof, so it must
+    /// fail closed locally instead of poisoning the channel/authority cache.
+    pub(crate) fn public_key(&self) -> CoreResult<Vec<u8>> {
+        let pair = Ed25519KeyPair::from_pkcs8(&self.proof_key)
+            .map_err(|_| CoreError::AuthenticationRequired)?;
+        Ok(ring::signature::KeyPair::public_key(&pair)
+            .as_ref()
+            .to_vec())
+    }
+}
+
 /// Sign and encode the session proof bound to the pre-finish transcript hash.
 ///
 /// The `SessionProof` is carried as `ChannelFinish.session_proof` in SIGMA-I

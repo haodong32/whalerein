@@ -1148,10 +1148,23 @@ impl DeviceWsClient {
             if !receipt.command_id.is_empty() {
                 return Ok(receipt);
             }
+            let (status, code) = match whalerein_proto::ErrorCode::try_from(receipt.error_code) {
+                Ok(whalerein_proto::ErrorCode::PayloadTooLarge) => {
+                    (413, whalerein_proto::ErrorCode::PayloadTooLarge)
+                }
+                Ok(whalerein_proto::ErrorCode::ProtocolVersionIncompatible) => {
+                    (400, whalerein_proto::ErrorCode::ProtocolVersionIncompatible)
+                }
+                Ok(whalerein_proto::ErrorCode::InvalidArgument) => {
+                    (400, whalerein_proto::ErrorCode::InvalidArgument)
+                }
+                Ok(code) if code != whalerein_proto::ErrorCode::Unspecified => (403, code),
+                _ => (403, whalerein_proto::ErrorCode::Forbidden),
+            };
             return Err(AccessError {
                 reason: "Access rejected the command request".to_owned(),
-                status: Some(403),
-                code: Some(whalerein_proto::ErrorCode::Forbidden),
+                status: Some(status),
+                code: Some(code),
                 ..AccessError::protocol("command request was rejected")
             });
         }

@@ -117,6 +117,7 @@ struct StandalonePairingFlowView: View {
             PairingConfirmationView(
                 pairing: model.pairing,
                 preflight: model.preflight,
+                queuedLinkKey: model.queuedLinkKey,
                 onConfirm: { Task { await model.confirm() } },
                 onDecline: { Task { await model.decline() } },
                 onCancel: onCancel
@@ -195,6 +196,7 @@ struct StandalonePairingFlowView: View {
                 statusKey: model.caStatusKey,
                 hasCA: model.hasCA,
                 isWorking: model.isCAWorking,
+                errorKey: model.errorKey,
                 showsPEMField: $showsPEMField,
                 pemText: $pemText,
                 onImportFile: { isImportingCA = true },
@@ -223,13 +225,13 @@ struct StandalonePairingFlowView: View {
     /// Reads one user-selected PEM with security-scoped access. The certificate
     /// body is never logged or displayed.
     private func importSelectedCA(_ result: Result<[URL], Error>) {
-        guard case .success(let urls) = result, let url = urls.first else { return }
-        let access = url.startAccessingSecurityScopedResource()
-        defer {
-            if access { url.stopAccessingSecurityScopedResource() }
+        switch CertificatePEMFile.read(result) {
+        case .pem(let pem):
+            Task { await model.importCA(pem: pem) }
+        case .invalid:
+            model.reportCAImportFailure()
+        case .cancelled:
+            break
         }
-        guard let data = try? Data(contentsOf: url),
-              let pem = String(data: data, encoding: .utf8) else { return }
-        Task { await model.importCA(pem: pem) }
     }
 }

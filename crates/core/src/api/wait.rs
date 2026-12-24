@@ -107,7 +107,7 @@ impl Core {
             .await?;
         let Some(response_payload::Payload::SessionWaitStateResult(result)) = response.payload
         else {
-            return Err(CoreError::Internal("invalid wait state response".into()));
+            return Err(CoreError::ProtocolIncompatible);
         };
         if result.session_id != session_id {
             return Err(CoreError::ChannelMismatch);
@@ -273,7 +273,7 @@ impl Core {
             };
             let Some(response_payload::Payload::SessionWaitResult(result)) = response.payload
             else {
-                return Err(CoreError::Internal("invalid wait response".into()));
+                return Err(CoreError::ProtocolIncompatible);
             };
             if result.session_id != session_id || result.wait_id != wait_id {
                 return Err(CoreError::ChannelMismatch);

@@ -230,6 +230,101 @@ async fn assert_relay_loss_records_disconnect(loss: RelayLoss) {
     relay.abort();
 }
 
+/// WIRE (WebSocket transport): "The contract is binary-only: a text message is
+/// refused with close code 1003 (Unsupported Data)." Access enforces that rule
+/// for its clients; the Host is the other peer of the same contract, so a relay
+/// that sends a text frame must be refused, not silently ignored.
+#[tokio::test]
+async fn a_non_binary_relay_frame_is_refused_with_unsupported_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::open(HubConfig::new(dir.path().join("hub"))).unwrap();
+    hub.set_authority(
+        AuthorityId::cloud("acct", "ws").expect("authority"),
+        ServiceMode::Cloud,
+    )
+    .unwrap();
+    let router = Arc::new(HostRouter::new(
+        Arc::clone(&hub),
+        "host-1",
+        HostIdentity::generate(),
+    ));
+    let diagnostics = Arc::new(Diagnostics::new());
+    router.set_diagnostics(Arc::clone(&diagnostics));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (close_tx, mut close_rx) = mpsc::channel::<Option<u16>>(1);
+
+    let relay = tokio::spawn(async move {
+        let (stream, _request) = listener.accept().await.expect("first accept");
+        let mut socket = accept(stream).await;
+        // Wait for the Host's ready publish so the text frame arrives on an
+        // already established connection.
+        while let Some(Ok(message)) = socket.next().await {
+            if let Message::Binary(bytes) = message {
+                let frame = Frame::decode(bytes.as_ref()).expect("client frame");
+                if frame.kind == TYPE_PUBLISH {
+                    break;
+                }
+            }
+        }
+        let _ = socket.send(Message::Text("{\"type\":1}".into())).await;
+        let code = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(message) = socket.next().await {
+                if let Ok(Message::Close(Some(close))) = message {
+                    return Some(u16::from(close.code));
+                }
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten();
+        let _ = close_tx.send(code).await;
+    });
+
+    let (shutdown, shutdown_rx) = watch::channel(false);
+    let config = WsConfig {
+        host: "127.0.0.1".into(),
+        port,
+        path: String::new(),
+        username: "host:host-1".into(),
+        password: "fixture".into(),
+        tls: None,
+    };
+    let runner = tokio::spawn(ws::run(Arc::clone(&router), config, shutdown_rx));
+
+    let code = tokio::time::timeout(Duration::from_secs(10), close_rx.recv())
+        .await
+        .expect("the Host must refuse the non-binary frame")
+        .expect("close signal");
+    assert_eq!(
+        code,
+        Some(1003),
+        "a text message must be refused with close code 1003 (WIRE)"
+    );
+    let recent = diagnostics.recent();
+    assert!(
+        recent
+            .iter()
+            .any(|error| error.code == "transport_frame_non_binary"),
+        "the refusal must be visible in diagnostics: {recent:?}"
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while router.recent_disconnect_count() == 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        router.recent_disconnect_count(),
+        1,
+        "refusing the connection must count as one disconnect"
+    );
+
+    let _ = shutdown.send(true);
+    runner.abort();
+    relay.abort();
+}
+
 async fn accept(
     stream: tokio::net::TcpStream,
 ) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {

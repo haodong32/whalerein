@@ -455,6 +455,10 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 		trace = meta.traceID
 		requestID = meta.requestID
 	}
+	w.Header().Set("Cache-Control", "no-store")
+	if info.status == http.StatusTooManyRequests && w.Header().Get("Retry-After") == "" {
+		w.Header().Set("Retry-After", "1")
+	}
 	s.writeProto(w, info.status, &whalereinv1.ErrorResponse{
 		Code:      info.code,
 		Message:   info.message,

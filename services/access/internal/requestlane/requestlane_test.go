@@ -906,3 +906,53 @@ func TestQuotaBlockCarriesReasonAndRetryHintOnEveryLane(t *testing.T) {
 		}
 	})
 }
+
+// A command frame that is too large to decode, but still carries the
+// submission's correlation, is a denial: the Device must receive the
+// documented status=rejected receipt instead of a silent drop that looks like
+// an Access timeout (WIRE: "A denial returns status=rejected").
+func TestSubmitRejectsAnOversizeFrameOnItsCorrelation(t *testing.T) {
+	authn := &fakeAuth{}
+	reqs := &fakeRequests{}
+	pub := &fakePublisher{}
+	service, err := New(Dependencies{Auth: authn, Requests: reqs, Publisher: pub, MaxBodyBytes: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	message := commandMessage(t, testDevice, validCommand())
+	message.Correlation = testReq
+	service.Submit(context.Background(), message)
+
+	if reqs.submits != 0 {
+		t.Fatalf("oversize frame reached the request store: submits = %d", reqs.submits)
+	}
+	if len(pub.receipts) != 1 || pub.receipts[0].GetRequestId() != testReq ||
+		pub.receipts[0].GetStatus() != whalereinv1.OnlineStatus_rejected {
+		t.Fatalf("receipts = %+v, want one rejected receipt for %q", pub.receipts, testReq)
+	}
+}
+
+// An undecodable command body is denied on the caller-provided correlation for
+// the same reason: no durable admission happened, and the client needs the
+// deterministic rejection instead of waiting for a receipt that never arrives.
+func TestSubmitRejectsAnUndecodableFrameOnItsCorrelation(t *testing.T) {
+	authn := &fakeAuth{}
+	reqs := &fakeRequests{}
+	pub := &fakePublisher{}
+	service := newService(t, authn, reqs, nil, pub)
+	message := ws.ServerMessage{
+		Channel:     ws.DeviceCommandChannel(testHost, testDevice),
+		Body:        []byte{0xff, 0xfe, 0xfd},
+		Correlation: testReq,
+		Publisher:   ws.Publisher{Kind: "device", DeviceID: testDevice, SessionID: "session-1"},
+	}
+	service.Submit(context.Background(), message)
+
+	if reqs.submits != 0 {
+		t.Fatalf("undecodable frame reached the request store: submits = %d", reqs.submits)
+	}
+	if len(pub.receipts) != 1 || pub.receipts[0].GetRequestId() != testReq ||
+		pub.receipts[0].GetStatus() != whalereinv1.OnlineStatus_rejected {
+		t.Fatalf("receipts = %+v, want one rejected receipt for %q", pub.receipts, testReq)
+	}
+}

@@ -1535,10 +1535,29 @@ impl Hub {
                     .read_history_budgeted(&native, cursor, cut, limit, max_bytes);
                 match tokio::time::timeout(deadline, call).await {
                     Err(_) => NativeCallOutcome::Unknown("deadline exceeded".into()),
-                    Ok(Ok(page)) => NativeCallOutcome::Value(
-                        ReceiptState::Confirmed,
-                        serde_json::to_value(page).unwrap_or(serde_json::Value::Null),
-                    ),
+                    Ok(Ok(page)) => {
+                        // `HistoryRead.max_messages` is a Core security bound:
+                        // Core rejects a page with more messages than it asked
+                        // for ("history page exceeded its bound"). The Host
+                        // must never forward an adapter page above the bound
+                        // it requested, and it must not silently drop rows
+                        // either (that would rewrite committed history and
+                        // break cursor continuity), so it fails the read
+                        // explicitly with the documented `payload_too_large`.
+                        // The bound also covers the paged fallback an exact
+                        // read takes when the adapter cannot answer exactly;
+                        // the exact page is requested wide but still must not
+                        // exceed the bound the Host asked for.
+                        if page.messages.len() > limit {
+                            return NativeCallOutcome::from_read_error(AdapterError::Rejected(
+                                RejectCode::PayloadTooLarge,
+                            ));
+                        }
+                        NativeCallOutcome::Value(
+                            ReceiptState::Confirmed,
+                            serde_json::to_value(page).unwrap_or(serde_json::Value::Null),
+                        )
+                    }
                     Ok(Err(error)) => NativeCallOutcome::from_read_error(error),
                 }
             }

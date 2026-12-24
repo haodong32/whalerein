@@ -102,10 +102,14 @@ struct SettingsStandaloneHostsView: View {
                 .accessibilityIdentifier("settings.standaloneHosts.working")
             }
             if let errorKey = model.errorKey {
-                Text(errorKey.key)
-                    .font(.footnote)
-                    .foregroundStyle(.red)
-                    .accessibilityIdentifier("settings.standaloneHosts.error")
+                Label {
+                    Text(errorKey.key)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                }
+                .font(.footnote)
+                .foregroundStyle(.red)
+                .accessibilityIdentifier("settings.standaloneHosts.error")
             }
         } header: {
             Text(L10n.settingsStandaloneHostsCASection.key)
@@ -136,13 +140,13 @@ struct SettingsStandaloneHostsView: View {
     }
 
     private func importSelectedCA(_ result: Result<[URL], Error>) {
-        guard case .success(let urls) = result, let url = urls.first else { return }
-        let access = url.startAccessingSecurityScopedResource()
-        defer {
-            if access { url.stopAccessingSecurityScopedResource() }
+        switch CertificatePEMFile.read(result) {
+        case .pem(let pem):
+            Task { await model.importCA(pem: pem) }
+        case .invalid:
+            model.reportCAImportFailure()
+        case .cancelled:
+            break
         }
-        guard let data = try? Data(contentsOf: url),
-              let pem = String(data: data, encoding: .utf8) else { return }
-        Task { await model.importCA(pem: pem) }
     }
 }
