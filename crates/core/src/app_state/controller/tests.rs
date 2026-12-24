@@ -3,8 +3,8 @@ use crate::app_state::backend::CoreBackend;
 use crate::app_state::scenario::{scenario_attempt, ScenarioBackend};
 use crate::app_state::snapshot::{
     AccessState, AppExportOutcome, ConversationSnapshot, CreateSessionView, ItemRole, ItemState,
-    LoadStatus, MutationStatus, QueueItemAction, QuotaState, SessionStatus, ShellSnapshot,
-    TransferState,
+    LoadStatus, MutationStatus, PairingFailure, QueueItemAction, QuotaState, SessionStatus,
+    ShellSnapshot, TransferState,
 };
 use crate::conversation::{RunPhase, SessionState, ViewUpdate};
 use std::time::Duration;
@@ -4365,6 +4365,7 @@ async fn pairing_prompt_approve_projects_the_host_and_outcome() {
     let outcome = pairing.outcome.expect("outcome");
     assert_eq!(outcome.host_id.as_deref(), Some(scenario.host_id.as_str()));
     assert!(outcome.code.is_none());
+    assert!(outcome.failure.is_none());
 }
 
 #[tokio::test]
@@ -4677,7 +4678,9 @@ async fn a_confirmed_pairing_clears_the_access_failure() {
         .await
         .expect("approve pairing");
     let pairing = wait_pairing(&controller, |pairing| pairing.outcome.is_some()).await;
-    assert!(pairing.outcome.expect("pairing outcome").code.is_none());
+    let outcome = pairing.outcome.expect("pairing outcome");
+    assert!(outcome.code.is_none());
+    assert!(outcome.failure.is_none());
     assert_eq!(shell(&controller).access, AccessState::None);
 }
 
@@ -4732,6 +4735,7 @@ async fn pairing_reject_reports_cancelled_without_a_host() {
     let outcome = pairing.outcome.expect("outcome");
     assert!(outcome.host_id.is_none());
     assert_eq!(outcome.code.as_deref(), Some("cancelled"));
+    assert_eq!(outcome.failure, Some(PairingFailure::Cancelled));
 }
 
 #[tokio::test]
@@ -4750,10 +4754,9 @@ async fn pairing_cancel_clears_the_prompt_and_allows_a_new_attempt() {
         .expect("cancel");
     let pairing = wait_pairing(&controller, |pairing| pairing.outcome.is_some()).await;
     assert!(pairing.prompt.is_none());
-    assert_eq!(
-        pairing.outcome.and_then(|outcome| outcome.code).as_deref(),
-        Some("cancelled")
-    );
+    let outcome = pairing.outcome.expect("outcome");
+    assert_eq!(outcome.code.as_deref(), Some("cancelled"));
+    assert_eq!(outcome.failure, Some(PairingFailure::Cancelled));
 
     controller
         .dispatch(AppAction::PairingStart {
@@ -4787,6 +4790,7 @@ async fn pairing_decision_timeout_rejects_the_prompt() {
     let outcome = pairing.outcome.expect("outcome");
     assert!(outcome.host_id.is_none());
     assert_eq!(outcome.code.as_deref(), Some("timeout"));
+    assert_eq!(outcome.failure, Some(PairingFailure::Timeout));
 }
 
 #[tokio::test(start_paused = true)]
@@ -4841,6 +4845,7 @@ async fn pairing_approval_is_not_timed_out_while_its_commit_is_in_flight() {
         crate::app_state::scenario::scenario_by_id("conversation.idle-ready").expect("scenario");
     assert_eq!(outcome.host_id.as_deref(), Some(scenario.host_id.as_str()));
     assert!(outcome.code.is_none());
+    assert!(outcome.failure.is_none());
 }
 
 #[tokio::test(start_paused = true)]
@@ -4867,6 +4872,7 @@ async fn pairing_start_timeout_fences_the_attempt_for_a_retry() {
     let pairing = wait_pairing(&controller, |pairing| pairing.outcome.is_some()).await;
     let outcome = pairing.outcome.expect("outcome");
     assert_eq!(outcome.code.as_deref(), Some("timeout"));
+    assert_eq!(outcome.failure, Some(PairingFailure::Timeout));
 
     // A timed-out attempt never delivered a prompt, so a retry must not be
     // refused as a conflict.
@@ -4985,10 +4991,9 @@ async fn pairing_failure_before_the_prompt_is_terminal() {
         .expect("start");
     let pairing = wait_pairing(&controller, |pairing| pairing.outcome.is_some()).await;
     assert!(pairing.prompt.is_none());
-    assert_eq!(
-        pairing.outcome.and_then(|outcome| outcome.code).as_deref(),
-        Some("unavailable")
-    );
+    let outcome = pairing.outcome.expect("outcome");
+    assert_eq!(outcome.code.as_deref(), Some("unavailable"));
+    assert_eq!(outcome.failure, Some(PairingFailure::Unavailable));
 }
 
 #[tokio::test]
@@ -5009,10 +5014,9 @@ async fn pairing_expected_fingerprint_mismatch_is_reported() {
         .await
         .expect("decide");
     let pairing = wait_pairing(&controller, |pairing| pairing.outcome.is_some()).await;
-    assert_eq!(
-        pairing.outcome.and_then(|outcome| outcome.code).as_deref(),
-        Some("host_fingerprint_mismatch")
-    );
+    let outcome = pairing.outcome.expect("outcome");
+    assert_eq!(outcome.code.as_deref(), Some("host_fingerprint_mismatch"));
+    assert_eq!(outcome.failure, Some(PairingFailure::FingerprintMismatch));
 }
 
 #[tokio::test]
@@ -5047,6 +5051,211 @@ async fn pairing_start_rejects_a_cloud_instance_before_any_transition() {
         .await
         .expect_err("no attempt was started");
     assert_eq!(error.code, ErrorCode::Conflict);
+}
+
+/// Invitation that passes the shell-facing grammar (token >= 8 bytes).
+const SUBMITTABLE_INVITATION: &str =
+    "whalerein://pair?v=1&access=https%3A%2F%2Faccess.example&host=host-local&token=fixturetoken1234";
+
+#[tokio::test]
+async fn pairing_submit_starts_the_attempt_and_publishes_loading() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    controller
+        .dispatch(AppAction::PairingSubmit {
+            uri: SUBMITTABLE_INVITATION.to_owned(),
+        })
+        .await
+        .expect("submit");
+    // The attempt is registered before the dispatch returns, so the shell can
+    // render one busy projection without waiting for the prompt.
+    assert!(pairing(&controller).loading);
+    let prompt = wait_pairing(&controller, |pairing| pairing.prompt.is_some())
+        .await
+        .prompt
+        .expect("prompt");
+    assert_eq!(prompt.host_id, "host-local");
+    assert_eq!(prompt.fingerprint, "ab".repeat(32));
+    controller
+        .dispatch(AppAction::PairingCancel)
+        .await
+        .expect("cancel");
+}
+
+#[tokio::test]
+async fn pairing_submit_parses_the_shell_grammar_and_reaches_the_prompt() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    controller
+        .dispatch(AppAction::PairingSubmit {
+            uri: "whalerein://pair?access=https%3A%2F%2Faccess.whalerein.test&token=fixturetoken1234&host=host-local".to_owned(),
+        })
+        .await
+        .expect("submit");
+    let prompt = wait_pairing(&controller, |pairing| pairing.prompt.is_some())
+        .await
+        .prompt
+        .expect("prompt");
+    controller
+        .dispatch(AppAction::PairingDecide {
+            approved: true,
+            expected_fingerprint: Some(prompt.fingerprint),
+        })
+        .await
+        .expect("approve");
+    let outcome = wait_pairing(&controller, |pairing| pairing.outcome.is_some())
+        .await
+        .outcome
+        .expect("outcome");
+    assert_eq!(outcome.host_id.as_deref(), Some("host-local"));
+    assert!(outcome.code.is_none());
+    assert!(outcome.failure.is_none());
+}
+
+#[tokio::test]
+async fn pairing_submit_parse_failure_projects_one_typed_outcome() {
+    for (uri, failure, code) in [
+        ("", PairingFailure::Empty, "invitation_empty"),
+        (
+            "not a link",
+            PairingFailure::Malformed,
+            "invitation_malformed",
+        ),
+        (
+            "ftp://pair?token=abcdefgh123",
+            PairingFailure::UnsupportedScheme,
+            "invitation_unsupported_scheme",
+        ),
+        (
+            "whalerein://pair?access=https%3A%2F%2Fhost.example",
+            PairingFailure::MissingToken,
+            "invitation_missing_token",
+        ),
+        (
+            "whalerein://pair?access=not-a-url&token=abcdefgh123",
+            PairingFailure::InvalidAccessUrl,
+            "invitation_invalid_access_url",
+        ),
+        (
+            "whalerein://pair?access=https%3A%2F%2Fhost.example&token=short",
+            PairingFailure::Malformed,
+            "invitation_malformed",
+        ),
+    ] {
+        let (controller, _) = scenario_controller("conversation.idle-ready");
+        // A parse failure is a projection, never a dispatch error.
+        controller
+            .dispatch(AppAction::PairingSubmit {
+                uri: uri.to_owned(),
+            })
+            .await
+            .expect("a parse failure must not be a dispatch error");
+        let snapshot = pairing(&controller);
+        assert!(
+            !snapshot.loading,
+            "{uri:?} must not leave the attempt loading"
+        );
+        assert!(
+            snapshot.prompt.is_none(),
+            "{uri:?} must not publish a prompt"
+        );
+        let outcome = snapshot.outcome.expect("terminal outcome");
+        assert!(outcome.host_id.is_none(), "{uri:?}");
+        assert_eq!(outcome.code.as_deref(), Some(code), "{uri:?}");
+        assert_eq!(outcome.failure, Some(failure), "{uri:?}");
+        // No attempt was registered: a decision reports the idle conflict.
+        let error = controller
+            .dispatch(AppAction::PairingDecide {
+                approved: true,
+                expected_fingerprint: None,
+            })
+            .await
+            .expect_err("no attempt");
+        assert_eq!(error.code, ErrorCode::Conflict);
+    }
+}
+
+#[tokio::test]
+async fn pairing_submit_projects_an_expired_invitation() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    let now_seconds = controller.now_unix_ms() / 1000;
+    controller
+        .dispatch(AppAction::PairingSubmit {
+            uri: format!(
+                "whalerein://pair?access=https%3A%2F%2Fhost.example&token=abcdefgh12345&exp={}",
+                now_seconds - 1
+            ),
+        })
+        .await
+        .expect("submit");
+    let outcome = pairing(&controller).outcome.expect("outcome");
+    assert_eq!(outcome.failure, Some(PairingFailure::Expired));
+    assert_eq!(outcome.code.as_deref(), Some("invitation_expired"));
+}
+
+#[tokio::test]
+async fn pairing_submit_conflicts_while_an_attempt_is_running() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    controller
+        .dispatch(AppAction::PairingSubmit {
+            uri: SUBMITTABLE_INVITATION.to_owned(),
+        })
+        .await
+        .expect("submit");
+    wait_pairing(&controller, |pairing| pairing.prompt.is_some()).await;
+    let error = controller
+        .dispatch(AppAction::PairingSubmit {
+            uri: SUBMITTABLE_INVITATION.to_owned(),
+        })
+        .await
+        .expect_err("a running attempt owns the projection");
+    assert_eq!(error.code, ErrorCode::Conflict);
+    // The live prompt survives the refused submission.
+    assert!(pairing(&controller).prompt.is_some());
+    controller
+        .dispatch(AppAction::PairingCancel)
+        .await
+        .expect("cancel");
+}
+
+#[tokio::test]
+async fn pairing_submit_rejects_a_cloud_instance_before_any_transition() {
+    let mut backend = BarrierBackend::new();
+    backend.service = crate::api::ClientService::WhaleReinCloud;
+    let controller = AppController::new(Arc::new(backend));
+    let error = controller
+        .dispatch(AppAction::PairingSubmit {
+            uri: SUBMITTABLE_INVITATION.to_owned(),
+        })
+        .await
+        .expect_err("a Cloud instance cannot pair from an invitation");
+    assert_eq!(error.code, ErrorCode::InvalidInput);
+    tokio::task::yield_now().await;
+    let snapshot = pairing(&controller);
+    assert!(!snapshot.loading);
+    assert!(snapshot.prompt.is_none());
+    assert!(snapshot.outcome.is_none());
+}
+
+#[tokio::test]
+async fn pairing_submit_failure_carries_the_typed_classification() {
+    let controller = scenario_controller_with_behavior(
+        "conversation.idle-ready",
+        crate::app_state::scenario::ScenarioBehavior {
+            pairing_fails: true,
+            ..Default::default()
+        },
+    );
+    controller
+        .dispatch(AppAction::PairingSubmit {
+            uri: SUBMITTABLE_INVITATION.to_owned(),
+        })
+        .await
+        .expect("submit");
+    let outcome = wait_pairing(&controller, |pairing| pairing.outcome.is_some())
+        .await
+        .outcome
+        .expect("outcome");
+    assert_eq!(outcome.code.as_deref(), Some("unavailable"));
+    assert_eq!(outcome.failure, Some(PairingFailure::Unavailable));
 }
 
 #[tokio::test]

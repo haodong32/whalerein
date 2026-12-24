@@ -68,9 +68,22 @@ pub enum AppAction {
 
     /// Start a Standalone pairing from one invitation URI.
     ///
-    /// The action returns once the attempt is running; the confirmed Host
-    /// prompt arrives in the shell projection.
+    /// Retained for Android's invitation entry point. Core parses the versioned
+    /// wire format inside the pairing facade; an invalid URI is a dispatch
+    /// error. New shells should submit through [`AppAction::PairingSubmit`],
+    /// which owns the invitation grammar and projects a typed parse failure.
     PairingStart { invitation: String },
+    /// Submit one raw invitation URI to the Standalone pairing flow.
+    ///
+    /// This is the shell-facing entry point. Core owns the invitation grammar
+    /// (application links, web links, token and expiry rules): a parse failure
+    /// is published as a terminal [`PairingSnapshot`](crate::app_state::PairingSnapshot)
+    /// outcome with a typed
+    /// [`PairingFailure`](crate::app_state::PairingFailure), so the shell
+    /// renders one projection instead of localizing a dispatch error. A valid
+    /// URI starts the same fenced attempt as [`AppAction::PairingStart`]; the
+    /// confirmed prompt and the terminal result arrive in the shell projection.
+    PairingSubmit { uri: String },
     /// Answer the pending pairing prompt.
     ///
     /// `expected_fingerprint` is checked by Core against the confirmed Host

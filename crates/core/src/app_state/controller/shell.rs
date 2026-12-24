@@ -601,21 +601,72 @@ impl AppController {
         self.refresh_shell().await
     }
 
-    /// Start one Standalone pairing attempt.
+    /// Start one Standalone pairing attempt from a shell-facing invitation.
     ///
+    /// This is the shell entry point: Core parses the invitation, publishes a
+    /// typed terminal outcome for a parse failure (one projection instead of a
+    /// dispatch error the shell would have to localize itself) and otherwise
+    /// hands the raw URI to the same attempt machinery as [`Self::pairing_start`].
+    pub(super) async fn pairing_submit(&self, uri: &str) -> AppResult<()> {
+        self.reject_non_standalone_pairing()?;
+        // A live attempt owns the projection. Refuse the new submission before
+        // publishing anything so a malformed link cannot clobber the prompt the
+        // user is looking at.
+        if self
+            .shared
+            .pairing
+            .lock()
+            .expect("pairing")
+            .attempt
+            .is_some()
+        {
+            return Err(AppError::new(ErrorCode::Conflict));
+        }
+        let now_unix_ms = self.shared.clock.now_unix_ms();
+        if let Err(failure) = crate::app_state::policy::parse_invitation(uri, now_unix_ms) {
+            self.shared.update(|state| {
+                state
+                    .shell
+                    .finish_pairing(crate::app_state::snapshot::AppPairingOutcome {
+                        host_id: None,
+                        code: Some(failure.as_str().to_owned()),
+                        failure: Some(failure),
+                    })
+            });
+            return Ok(());
+        }
+        self.pairing_start_attempt(uri).await
+    }
+
+    /// Start one Standalone pairing attempt from an invitation URI.
+    ///
+    /// Retained for clients that build the request themselves (Android's
+    /// invitation entry point); new shells submit through
+    /// [`AppAction::PairingSubmit`](crate::app_state::AppAction::PairingSubmit).
     /// Dispatch returns as soon as the attempt is running and publishes the
     /// shell transition; the confirmed prompt arrives later through the shell
     /// projection because Core's decision callback is synchronous.
     pub(super) async fn pairing_start(&self, invitation: &str) -> AppResult<()> {
-        // Invitation pairing is Standalone-only. Reject a Cloud instance before
-        // validating the invitation, arming the prompt supervisor, or spawning
-        // the backend future, so a Cloud shell never observes a pairing
-        // transition. Core's pairing facade keeps the same guard as the second
-        // line of defense.
+        self.reject_non_standalone_pairing()?;
+        crate::app_state::policy::validate_invitation(invitation)?;
+        self.pairing_start_attempt(invitation).await
+    }
+
+    /// Invitation pairing is Standalone-only.
+    ///
+    /// Reject a Cloud instance before validating the invitation, arming the
+    /// prompt supervisor, or spawning the backend future, so a Cloud shell never
+    /// observes a pairing transition. Core's pairing facade keeps the same guard
+    /// as the second line of defense.
+    fn reject_non_standalone_pairing(&self) -> AppResult<()> {
         if self.shared.backend.service() != crate::api::ClientService::Standalone {
             return Err(AppError::new(ErrorCode::InvalidInput));
         }
-        crate::app_state::policy::validate_invitation(invitation)?;
+        Ok(())
+    }
+
+    /// Spawn the generation-fenced attempt for an already validated invitation.
+    async fn pairing_start_attempt(&self, invitation: &str) -> AppResult<()> {
         let invitation = invitation.to_owned();
         let clock = Arc::clone(&self.shared.clock);
         let shared = Arc::clone(&self.shared);
@@ -751,6 +802,7 @@ impl AppController {
                 .finish_pairing(crate::app_state::snapshot::AppPairingOutcome {
                     host_id: None,
                     code: Some(ErrorCode::Cancelled.as_str().to_owned()),
+                    failure: Some(crate::app_state::snapshot::PairingFailure::Cancelled),
                 })
         });
         Ok(())

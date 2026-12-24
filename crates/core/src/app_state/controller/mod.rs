@@ -775,17 +775,43 @@ impl Shared {
             Ok(outcome) => crate::app_state::snapshot::AppPairingOutcome {
                 host_id: Some(outcome.host_id),
                 code: None,
+                failure: None,
             },
-            Err(error) => crate::app_state::snapshot::AppPairingOutcome {
-                host_id: None,
-                code: Some(if timed_out {
+            Err(error) => {
+                let code = if timed_out {
                     ErrorCode::Timeout.as_str().to_owned()
                 } else {
                     error.code().to_owned()
-                }),
-            },
+                };
+                let failure = if timed_out {
+                    crate::app_state::snapshot::PairingFailure::Timeout
+                } else {
+                    pairing_failure(&error)
+                };
+                crate::app_state::snapshot::AppPairingOutcome {
+                    host_id: None,
+                    code: Some(code),
+                    failure: Some(failure),
+                }
+            }
         };
         self.update(|state| state.shell.finish_pairing(outcome));
+    }
+}
+
+/// Classify one backend pairing failure into the shell's typed vocabulary.
+///
+/// [`ErrorCode`] folds the two security variants pairing can produce into
+/// `Conflict`/`Internal`, so the Core error variant is inspected first; every
+/// remaining case goes through the total [`PairingFailure::from_error_code`]
+/// map.
+fn pairing_failure(error: &crate::api::CoreError) -> crate::app_state::snapshot::PairingFailure {
+    use crate::app_state::snapshot::PairingFailure;
+    match error {
+        crate::api::CoreError::FingerprintMismatch { .. } | crate::api::CoreError::Security(_) => {
+            PairingFailure::FingerprintMismatch
+        }
+        other => PairingFailure::from_error_code(ErrorCode::from_wire(other.code())),
     }
 }
 
@@ -1078,6 +1104,7 @@ impl AppController {
                 self.remove_standalone_host(&host_id).await
             }
             AppAction::PairingStart { invitation } => self.pairing_start(&invitation).await,
+            AppAction::PairingSubmit { uri } => self.pairing_submit(&uri).await,
             AppAction::PairingDecide {
                 approved,
                 expected_fingerprint,

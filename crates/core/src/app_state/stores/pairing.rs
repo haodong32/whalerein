@@ -98,6 +98,7 @@ mod tests {
         store.finish(AppPairingOutcome {
             host_id: Some("host-1".to_owned()),
             code: None,
+            failure: None,
         });
         let snapshot = store.snapshot();
         assert!(!snapshot.loading);
@@ -106,5 +107,25 @@ mod tests {
             snapshot.outcome.expect("outcome").host_id.as_deref(),
             Some("host-1")
         );
+    }
+
+    #[test]
+    fn terminal_failure_projects_the_typed_classification() {
+        use crate::app_state::snapshot::PairingFailure;
+
+        let mut store = PairingStore::default();
+        store.begin();
+        store.finish(AppPairingOutcome {
+            host_id: None,
+            code: Some(PairingFailure::Timeout.as_str().to_owned()),
+            failure: Some(PairingFailure::Timeout),
+        });
+        let snapshot = store.snapshot();
+        assert!(!snapshot.loading);
+        assert!(snapshot.prompt.is_none());
+        let outcome = snapshot.outcome.expect("outcome");
+        assert!(outcome.host_id.is_none());
+        assert_eq!(outcome.code.as_deref(), Some("timeout"));
+        assert_eq!(outcome.failure, Some(PairingFailure::Timeout));
     }
 }

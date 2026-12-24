@@ -255,8 +255,8 @@ mod tests;
 #[cfg(test)]
 pub(crate) use model::MAX_INVITATION_BYTES;
 pub use model::{
-    catalog_fingerprint, operation_status_name, pairing_prompt_expiry, resolved_effort_id,
-    resolved_effort_name, validate_invitation, validate_pairing_fingerprint,
+    catalog_fingerprint, operation_status_name, pairing_prompt_expiry, parse_invitation,
+    resolved_effort_id, resolved_effort_name, validate_invitation, validate_pairing_fingerprint,
     PAIRING_DECISION_TIMEOUT_MS, PAIRING_PROMPT_TIMEOUT_MS,
 };
 pub(crate) use model::{catalog_view, effective_model_view, is_choice_contained, picker_view};

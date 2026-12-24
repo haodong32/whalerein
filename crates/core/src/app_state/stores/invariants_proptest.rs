@@ -255,6 +255,7 @@ proptest! {
                 PairingOp::Finish(ok) => store.finish(AppPairingOutcome {
                     host_id: ok.then(|| "host-1".into()),
                     code: (!ok).then(|| "rejected".into()),
+                    failure: (!ok).then_some(crate::app_state::snapshot::PairingFailure::Internal),
                 }),
             }
             let snap = store.snapshot();

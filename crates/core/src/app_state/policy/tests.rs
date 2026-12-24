@@ -5,6 +5,7 @@ use crate::api::{
     ModelCatalog, ModelChoice, ModelEffort, ModelEntry, ModelProvider, ModelProviderFailure,
     SessionCapabilities, SessionModel,
 };
+use crate::app_state::snapshot::PairingFailure;
 use crate::app_state::snapshot::{SessionListEmptyReason, SessionRow, SessionStatus};
 
 fn capabilities(modes: &[&str], _running: bool) -> SessionCapabilities {
@@ -980,4 +981,227 @@ fn empty_reason_reports_a_filter_only_when_no_archived_rows_are_hidden() {
     // No filter and no hidden archive: the Host really has no sessions.
     assert_eq!(session_list_empty_reason(true, 0, false, true, 0), None);
     assert_eq!(session_list_empty_reason(true, 0, false, false, 0), None);
+}
+
+// ---------------------------------------------------------------------------
+// Invitation grammar (ported from the deleted iOS `InvitationParser`)
+// ---------------------------------------------------------------------------
+
+/// Unix milliseconds the invitation tests evaluate against.
+const INVITATION_NOW_MS: i64 = 1_800_000_000_000;
+
+fn app_link(access: &str, token: &str, host: &str) -> String {
+    format!("whalerein://pair?access={access}&token={token}&host={host}")
+}
+
+#[test]
+fn parses_an_application_invitation_link() {
+    let invitation = parse_invitation(
+        "whalerein://pair?access=https%3A%2F%2Fstudio-mac.access.whalerein.test&token=fixturetoken1234&host=studio-mac",
+        INVITATION_NOW_MS,
+    )
+    .expect("valid application link");
+    assert_eq!(invitation.token, "fixturetoken1234");
+    assert_eq!(invitation.host_hint.as_deref(), Some("studio-mac"));
+    assert_eq!(
+        invitation.access_url,
+        "https://studio-mac.access.whalerein.test/"
+    );
+}
+
+#[test]
+fn decodes_a_percent_encoded_access_url() {
+    let invitation = parse_invitation(
+        "whalerein://pair?access=https%3A%2F%2Fhost.example%2Fbase&token=abcdefgh12345&host=office",
+        INVITATION_NOW_MS,
+    )
+    .expect("valid application link");
+    assert_eq!(invitation.access_url, "https://host.example/base");
+    assert_eq!(invitation.host_hint.as_deref(), Some("office"));
+}
+
+#[test]
+fn parses_a_web_invitation_link() {
+    let invitation = parse_invitation(
+        "https://access.example/pair/start?token=abcdefgh12345&host=web-host",
+        INVITATION_NOW_MS,
+    )
+    .expect("valid web link");
+    assert_eq!(invitation.access_url, "https://access.example/pair/start");
+    assert_eq!(invitation.host_hint.as_deref(), Some("web-host"));
+    assert_eq!(invitation.token, "abcdefgh12345");
+}
+
+#[test]
+fn trims_surrounding_whitespace() {
+    let raw = "  \nwhalerein://pair?access=https%3A%2F%2Fstudio-mac.access.whalerein.test&token=fixturetoken1234&host=studio-mac\n ";
+    assert!(parse_invitation(raw, INVITATION_NOW_MS).is_ok());
+}
+
+#[test]
+fn rejects_an_empty_invitation() {
+    assert_eq!(
+        parse_invitation("   \n", INVITATION_NOW_MS),
+        Err(PairingFailure::Empty)
+    );
+}
+
+#[test]
+fn rejects_a_non_url_string() {
+    assert_eq!(
+        parse_invitation("not a link", INVITATION_NOW_MS),
+        Err(PairingFailure::Malformed)
+    );
+}
+
+#[test]
+fn rejects_an_unsupported_scheme() {
+    assert_eq!(
+        parse_invitation("ftp://pair?token=abcdefgh123", INVITATION_NOW_MS),
+        Err(PairingFailure::UnsupportedScheme)
+    );
+}
+
+#[test]
+fn rejects_a_missing_token() {
+    assert_eq!(
+        parse_invitation(
+            "whalerein://pair?access=https%3A%2F%2Fhost.example",
+            INVITATION_NOW_MS
+        ),
+        Err(PairingFailure::MissingToken)
+    );
+    assert_eq!(
+        parse_invitation("https://access.example/pair", INVITATION_NOW_MS),
+        Err(PairingFailure::MissingToken)
+    );
+}
+
+#[test]
+fn rejects_an_invalid_access_url() {
+    assert_eq!(
+        parse_invitation(
+            "whalerein://pair?access=not-a-url&token=abcdefgh123",
+            INVITATION_NOW_MS
+        ),
+        Err(PairingFailure::InvalidAccessUrl)
+    );
+    assert_eq!(
+        parse_invitation(
+            "whalerein://pair?access=ftp%3A%2F%2Fhost.example&token=abcdefgh123",
+            INVITATION_NOW_MS
+        ),
+        Err(PairingFailure::InvalidAccessUrl)
+    );
+}
+
+#[test]
+fn rejects_an_expired_invitation() {
+    let link = format!(
+        "whalerein://pair?access=https%3A%2F%2Fhost.example&token=abcdefgh12345&exp={}",
+        (INVITATION_NOW_MS / 1000) - 60
+    );
+    assert_eq!(
+        parse_invitation(&link, INVITATION_NOW_MS),
+        Err(PairingFailure::Expired)
+    );
+}
+
+#[test]
+fn rejects_an_implausibly_short_token() {
+    assert_eq!(
+        parse_invitation(
+            "whalerein://pair?access=https%3A%2F%2Fhost.example&token=short",
+            INVITATION_NOW_MS
+        ),
+        Err(PairingFailure::Malformed)
+    );
+}
+
+#[test]
+fn rejects_a_token_outside_the_allowed_charset() {
+    for token in ["abcdefgh+123", "abcdefgh 123", "abcdefgh/123", "abcdefghé"] {
+        assert_eq!(
+            parse_invitation(
+                &app_link("https%3A%2F%2Fhost.example", token, "h"),
+                INVITATION_NOW_MS
+            ),
+            Err(PairingFailure::Malformed),
+            "token {token:?} must be rejected"
+        );
+    }
+    // Every allowed punctuation byte is accepted.
+    assert!(parse_invitation(
+        &app_link("https%3A%2F%2Fhost.example", "abc-._~12", "h"),
+        INVITATION_NOW_MS
+    )
+    .is_ok());
+}
+
+#[test]
+fn round_trips_the_invitation_expiry() {
+    let expiry_seconds = 1_900_000_000_i64;
+    let link = format!(
+        "whalerein://pair?access=https%3A%2F%2Fhost.example%2Faccess&token=abcdefgh12345&host=studio-mac&exp={expiry_seconds}"
+    );
+    let invitation = parse_invitation(&link, INVITATION_NOW_MS).expect("unexpired invitation");
+    assert_eq!(invitation.expires_at_unix_ms, Some(expiry_seconds * 1000));
+    assert_eq!(invitation.host_hint.as_deref(), Some("studio-mac"));
+}
+
+#[test]
+fn rejects_an_unparseable_expiry() {
+    assert_eq!(
+        parse_invitation(
+            "whalerein://pair?access=https%3A%2F%2Fhost.example&token=abcdefgh12345&exp=soon",
+            INVITATION_NOW_MS
+        ),
+        Err(PairingFailure::Malformed)
+    );
+}
+
+#[test]
+fn query_lookup_is_first_wins() {
+    let invitation = parse_invitation(
+        "whalerein://pair?access=https%3A%2F%2Ffirst.example&access=https%3A%2F%2Fsecond.example&token=firsttoken123&token=secondtoken456&host=first-host&host=second-host",
+        INVITATION_NOW_MS,
+    )
+    .expect("valid link");
+    assert_eq!(invitation.access_url, "https://first.example/");
+    assert_eq!(invitation.token, "firsttoken123");
+    assert_eq!(invitation.host_hint.as_deref(), Some("first-host"));
+}
+
+#[test]
+fn an_empty_host_hint_is_absent() {
+    let invitation = parse_invitation(
+        "whalerein://pair?access=https%3A%2F%2Fhost.example&token=abcdefgh12345&host=",
+        INVITATION_NOW_MS,
+    )
+    .expect("valid link");
+    assert!(invitation.host_hint.is_none());
+}
+
+#[test]
+fn rejects_an_oversized_invitation_before_parsing() {
+    let oversized = format!(
+        "whalerein://pair?access=https%3A%2F%2Fhost.example&token={}",
+        "a".repeat(MAX_INVITATION_BYTES)
+    );
+    assert_eq!(
+        parse_invitation(&oversized, INVITATION_NOW_MS),
+        Err(PairingFailure::InvalidInput)
+    );
+}
+
+#[test]
+fn invitation_debug_output_never_prints_the_token() {
+    let invitation = parse_invitation(
+        "whalerein://pair?access=https%3A%2F%2Fhost.example&token=supersecrettoken",
+        INVITATION_NOW_MS,
+    )
+    .expect("valid link");
+    let debug = format!("{invitation:?}");
+    assert!(!debug.contains("supersecrettoken"), "{debug}");
+    assert!(debug.contains("<redacted>"), "{debug}");
 }

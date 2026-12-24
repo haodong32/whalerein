@@ -249,11 +249,23 @@ Pairing is a section of the shell projection rather than a seventh store:
 `ShellSnapshot.pairing` carries the pending prompt (`AppPairingPrompt` with the
 normalized fingerprint, the advisory directory preview and the 120 s decision
 deadline) and the terminal `AppPairingOutcome` (confirmed Host or stable
-failure code). Three actions own the flow: `PairingStart`, `PairingDecide` and
-`PairingCancel`.
+failure code). `AppPairingOutcome.failure` is the typed `PairingFailure`
+classification shells render; `code` stays as the legacy stable token for
+clients that still classify it. Four actions own the flow: `PairingSubmit`
+(shell-facing; Core owns the invitation grammar), `PairingStart` (retained for
+Android's invitation entry point), `PairingDecide` and `PairingCancel`.
+
+`PairingSubmit { uri }` parses the invitation grammar — `whalerein:` links,
+`https`/`http` links whose path names the pairing route, the `access`/`token`
+query parameters, the token charset and length, and the optional `exp`
+deadline — and publishes a parse failure as a terminal outcome with a typed
+failure instead of returning a dispatch error. A valid URI starts the same
+generation-fenced attempt as `PairingStart`; a submission while an attempt is
+open reports `conflict`. Parsing is side-effect free and does not replace the
+strict versioned wire parser inside the pairing facade.
 
 Core's `connect_standalone` takes a synchronous decision callback, so dispatch
-cannot run it inline. `PairingStart` starts a generation-fenced attempt task
+cannot run it inline. `PairingStart`/`PairingSubmit` start a generation-fenced attempt task
 that hands the confirmed prompt to the shell through a channel, and
 `PairingDecide` answers that prompt through a second channel. Dispatch returns
 before the callback runs, and the task applies the prompt and terminal outcome

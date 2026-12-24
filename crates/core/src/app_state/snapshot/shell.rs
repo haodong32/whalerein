@@ -7,7 +7,7 @@ use super::{
     CloudHostAccess, HostConnectionState, InstanceAccountState, InstanceDeviceAccess,
     InstanceServiceKind, RetainedOperationKind, TimelineItem,
 };
-use crate::app_state::error::AppError;
+use crate::app_state::error::{AppError, ErrorCode};
 
 // ---------------------------------------------------------------------------
 // Shell
@@ -194,7 +194,180 @@ pub struct AppPairingOutcome {
     /// Confirmed Host on success.
     pub host_id: Option<String>,
     /// Stable failure code; `None` on success.
+    ///
+    /// Retained for compatibility with clients that still classify the legacy
+    /// token; new shells render [`AppPairingOutcome::failure`] instead.
     pub code: Option<String>,
+    /// Typed failure classification; `None` on success.
+    ///
+    /// A projection may carry a legacy `code` from a Core path that predates
+    /// the typed enum, so shells treat a missing `failure` as "unclassified".
+    #[serde(default)]
+    pub failure: Option<PairingFailure>,
+}
+
+/// Typed terminal failure of a Standalone pairing attempt.
+///
+/// This is the single vocabulary every shell renders. A dispatch error is not a
+/// pairing failure (the shell must fix its request); terminal attempt outcomes
+/// arrive as a [`PairingSnapshot::outcome`] carrying one of these variants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
+pub enum PairingFailure {
+    /// The submitted invitation was empty after trimming.
+    Empty,
+    /// The invitation was not a URL, or its pairing route was malformed.
+    Malformed,
+    /// The invitation used a scheme other than `whalerein`, `https` or `http`.
+    UnsupportedScheme,
+    /// The `access` parameter was missing, empty or not an HTTP(S) origin.
+    InvalidAccessUrl,
+    /// The invitation carried no token.
+    MissingToken,
+    /// The invitation, or its prompt window, expired before it was answered.
+    Expired,
+    /// The attempt produced no prompt or decision inside its documented window.
+    Timeout,
+    /// The user rejected the prompt or aborted the attempt.
+    Cancelled,
+    /// The confirmed Host fingerprint did not match the pinned or expected one.
+    FingerprintMismatch,
+    /// The submitted invitation failed local input validation.
+    InvalidInput,
+    /// The Host was not reachable.
+    HostOffline,
+    /// The device grant was revoked, or the pairing was fenced by a revocation.
+    Revoked,
+    /// The Host speaks an incompatible protocol version.
+    ProtocolVersionIncompatible,
+    /// Two authoritative pairing facts conflicted (for example a stale route).
+    Conflict,
+    /// A dependency the attempt needs was temporarily unavailable.
+    Unavailable,
+    /// The attempt needs a committed pairing this client does not have.
+    NotPaired,
+    /// An internal invariant or unclassified failure ended the attempt.
+    Internal,
+}
+
+impl PairingFailure {
+    /// Stable legacy token for this failure.
+    ///
+    /// The string mirrors the Core/ErrorCode vocabulary where one exists so the
+    /// retained [`AppPairingOutcome::code`] stays comparable across clients.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Empty => "invitation_empty",
+            Self::Malformed => "invitation_malformed",
+            Self::UnsupportedScheme => "invitation_unsupported_scheme",
+            Self::InvalidAccessUrl => "invitation_invalid_access_url",
+            Self::MissingToken => "invitation_missing_token",
+            Self::Expired => "invitation_expired",
+            Self::Timeout => "timeout",
+            Self::Cancelled => "cancelled",
+            Self::FingerprintMismatch => "host_fingerprint_mismatch",
+            Self::InvalidInput => "invalid_argument",
+            Self::HostOffline => "host_offline",
+            Self::Revoked => "revoked",
+            Self::ProtocolVersionIncompatible => "protocol_version_incompatible",
+            Self::Conflict => "conflict",
+            Self::Unavailable => "unavailable",
+            Self::NotPaired => "not_paired",
+            Self::Internal => "internal",
+        }
+    }
+
+    /// Classify one stable failure token, total over the legacy vocabulary.
+    ///
+    /// The mapping matches the classification the iOS shell used to apply to
+    /// `AppPairingOutcome.code`, so a client can reinterpret an older projection
+    /// without a second policy table. Unknown tokens are `Internal`.
+    pub fn from_wire(code: &str) -> Self {
+        match code {
+            "invitation_empty" => Self::Empty,
+            "invitation_malformed" => Self::Malformed,
+            "invitation_unsupported_scheme" => Self::UnsupportedScheme,
+            "invitation_invalid_access_url" => Self::InvalidAccessUrl,
+            "invitation_missing_token" => Self::MissingToken,
+            "invitation_expired" | "expired" => Self::Expired,
+            "timeout" => Self::Timeout,
+            "cancelled" | "pairing_fenced" => Self::Cancelled,
+            "host_fingerprint_mismatch" | "security_error" => Self::FingerprintMismatch,
+            "invalid_argument"
+            | "invalid_input"
+            | "invalid_configuration"
+            | "invalid_url"
+            | "invalid_syntax"
+            | "invalid_tls"
+            | "invalid_mode"
+            | "invalid_mode_fields"
+            | "server_mismatch"
+            | "insecure_downgrade"
+            | "not_open" => Self::InvalidInput,
+            "host_offline" | "observation_interrupted" | "channel_mismatch" => Self::HostOffline,
+            "revoked" | "authority_closed" => Self::Revoked,
+            "protocol_version_incompatible" => Self::ProtocolVersionIncompatible,
+            "conflict" | "payload_digest_mismatch" => Self::Conflict,
+            "unavailable"
+            | "pairing_committed_unavailable"
+            | "pairing_committed_unconfirmed"
+            | "instance_unavailable"
+            | "cache_error"
+            | "rate_limited"
+            | "quota_exhausted"
+            | "device_quota_exceeded"
+            | "removal_review_required"
+            | "tls_untrusted"
+            | "local_network_denied" => Self::Unavailable,
+            "not_paired" => Self::NotPaired,
+            _ => Self::Internal,
+        }
+    }
+
+    /// Classify one [`ErrorCode`], total over the shared error vocabulary.
+    ///
+    /// Codes that carry a finer legacy distinction (fingerprint mismatch, TLS
+    /// trust) are classified by [`PairingFailure::from_wire`] where the caller
+    /// still has the stable Core token; this mapping is the fallback for a
+    /// typed boundary that only exposes [`ErrorCode`].
+    pub fn from_error_code(code: ErrorCode) -> Self {
+        match code {
+            ErrorCode::InvalidInput
+            | ErrorCode::NotOpen
+            | ErrorCode::UnknownScenario
+            | ErrorCode::InsecureDowngrade
+            | ErrorCode::ServerMismatch => Self::InvalidInput,
+            ErrorCode::NotFound | ErrorCode::Unavailable | ErrorCode::InstanceUnavailable => {
+                Self::Unavailable
+            }
+            ErrorCode::Revoked => Self::Revoked,
+            ErrorCode::QuotaExhausted
+            | ErrorCode::DeviceQuotaExceeded
+            | ErrorCode::RemovalReviewRequired
+            | ErrorCode::RateLimited
+            | ErrorCode::TlsUntrusted
+            | ErrorCode::LocalNetworkDenied => Self::Unavailable,
+            ErrorCode::HostOffline | ErrorCode::ChannelMismatch => Self::HostOffline,
+            ErrorCode::Timeout | ErrorCode::UnknownResult => Self::Timeout,
+            ErrorCode::Conflict | ErrorCode::ApprovalDigestMismatch => Self::Conflict,
+            ErrorCode::ProtocolIncompatible => Self::ProtocolVersionIncompatible,
+            ErrorCode::Cancelled => Self::Cancelled,
+            ErrorCode::NotPaired => Self::NotPaired,
+            ErrorCode::PayloadTooLarge => Self::InvalidInput,
+            ErrorCode::InvitationExpired => Self::Expired,
+            ErrorCode::InvitationInvalid => Self::Malformed,
+            ErrorCode::Unauthorized
+            | ErrorCode::AuthenticationRequired
+            | ErrorCode::AuthorizationExpired
+            | ErrorCode::HostRejected
+            | ErrorCode::Unsupported
+            | ErrorCode::SelectionRequired
+            | ErrorCode::Internal
+            | ErrorCode::StaleCatalog
+            | ErrorCode::Other => Self::Internal,
+        }
+    }
 }
 
 /// Pairing section of the shell projection.

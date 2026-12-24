@@ -1031,6 +1031,10 @@ mod pairing_tests {
             .outcome
             .expect("outcome");
         assert_eq!(outcome.code.as_deref(), Some("unavailable"));
+        assert_eq!(
+            outcome.failure,
+            Some(crate::app_state::snapshot::PairingFailure::Unavailable)
+        );
     }
 }
 

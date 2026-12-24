@@ -1,4 +1,5 @@
 use super::*;
+use crate::app_state::error::ErrorCode;
 
 #[test]
 fn session_identity_helpers_are_stable() {
@@ -236,4 +237,165 @@ fn a_session_agent_keeps_its_legacy_string_and_typed_availability() {
         assert_eq!(agent.availability, wire);
         assert_eq!(agent.availability_kind, expected);
     }
+}
+// ---------------------------------------------------------------------------
+// Pairing failure vocabulary
+// ---------------------------------------------------------------------------
+
+/// Every typed pairing failure with its stable legacy token.
+const PAIRING_FAILURES: &[(PairingFailure, &str)] = &[
+    (PairingFailure::Empty, "invitation_empty"),
+    (PairingFailure::Malformed, "invitation_malformed"),
+    (
+        PairingFailure::UnsupportedScheme,
+        "invitation_unsupported_scheme",
+    ),
+    (
+        PairingFailure::InvalidAccessUrl,
+        "invitation_invalid_access_url",
+    ),
+    (PairingFailure::MissingToken, "invitation_missing_token"),
+    (PairingFailure::Expired, "invitation_expired"),
+    (PairingFailure::Timeout, "timeout"),
+    (PairingFailure::Cancelled, "cancelled"),
+    (
+        PairingFailure::FingerprintMismatch,
+        "host_fingerprint_mismatch",
+    ),
+    (PairingFailure::InvalidInput, "invalid_argument"),
+    (PairingFailure::HostOffline, "host_offline"),
+    (PairingFailure::Revoked, "revoked"),
+    (
+        PairingFailure::ProtocolVersionIncompatible,
+        "protocol_version_incompatible",
+    ),
+    (PairingFailure::Conflict, "conflict"),
+    (PairingFailure::Unavailable, "unavailable"),
+    (PairingFailure::NotPaired, "not_paired"),
+    (PairingFailure::Internal, "internal"),
+];
+
+#[test]
+fn every_pairing_failure_round_trips_its_legacy_token() {
+    for (failure, token) in PAIRING_FAILURES {
+        assert_eq!(failure.as_str(), *token);
+        assert_eq!(PairingFailure::from_wire(token), *failure);
+    }
+}
+
+#[test]
+fn pairing_failure_from_wire_keeps_the_legacy_ios_classification() {
+    // The deleted iOS shell classified these exact wire tokens; a projection
+    // produced by an older Core still renders identically.
+    assert_eq!(
+        PairingFailure::from_wire("host_fingerprint_mismatch"),
+        PairingFailure::FingerprintMismatch
+    );
+    assert_eq!(
+        PairingFailure::from_wire("security_error"),
+        PairingFailure::FingerprintMismatch
+    );
+    assert_eq!(
+        PairingFailure::from_wire("invalid_input"),
+        PairingFailure::InvalidInput
+    );
+    assert_eq!(
+        PairingFailure::from_wire("pairing_fenced"),
+        PairingFailure::Cancelled
+    );
+    assert_eq!(
+        PairingFailure::from_wire("pairing_committed_unconfirmed"),
+        PairingFailure::Unavailable
+    );
+    assert_eq!(
+        PairingFailure::from_wire("a-token-this-build-does-not-know"),
+        PairingFailure::Internal
+    );
+    assert_eq!(PairingFailure::from_wire(""), PairingFailure::Internal);
+}
+
+#[test]
+fn pairing_failure_classifies_every_error_code() {
+    // Total mapping: every `ErrorCode` variant must classify without a panic.
+    let codes = [
+        ErrorCode::InvalidInput,
+        ErrorCode::NotFound,
+        ErrorCode::Unauthorized,
+        ErrorCode::AuthenticationRequired,
+        ErrorCode::AuthorizationExpired,
+        ErrorCode::Revoked,
+        ErrorCode::QuotaExhausted,
+        ErrorCode::DeviceQuotaExceeded,
+        ErrorCode::RemovalReviewRequired,
+        ErrorCode::HostOffline,
+        ErrorCode::HostRejected,
+        ErrorCode::Timeout,
+        ErrorCode::UnknownResult,
+        ErrorCode::Conflict,
+        ErrorCode::Unsupported,
+        ErrorCode::ProtocolIncompatible,
+        ErrorCode::SelectionRequired,
+        ErrorCode::InstanceUnavailable,
+        ErrorCode::ApprovalDigestMismatch,
+        ErrorCode::Cancelled,
+        ErrorCode::NotPaired,
+        ErrorCode::ChannelMismatch,
+        ErrorCode::PayloadTooLarge,
+        ErrorCode::RateLimited,
+        ErrorCode::Unavailable,
+        ErrorCode::Internal,
+        ErrorCode::StaleCatalog,
+        ErrorCode::NotOpen,
+        ErrorCode::UnknownScenario,
+        ErrorCode::TlsUntrusted,
+        ErrorCode::LocalNetworkDenied,
+        ErrorCode::ServerMismatch,
+        ErrorCode::InvitationExpired,
+        ErrorCode::InvitationInvalid,
+        ErrorCode::InsecureDowngrade,
+        ErrorCode::Other,
+    ];
+    for code in codes {
+        // Every variant must produce a stable token and map back to a variant
+        // that does not lose the token identity.
+        let failure = PairingFailure::from_error_code(code);
+        let token = failure.as_str();
+        assert_eq!(
+            PairingFailure::from_wire(token),
+            failure,
+            "ErrorCode::{code:?} classified as {failure:?} with token {token}"
+        );
+    }
+    assert_eq!(
+        PairingFailure::from_error_code(ErrorCode::InvitationExpired),
+        PairingFailure::Expired
+    );
+    assert_eq!(
+        PairingFailure::from_error_code(ErrorCode::Revoked),
+        PairingFailure::Revoked
+    );
+    assert_eq!(
+        PairingFailure::from_error_code(ErrorCode::ProtocolIncompatible),
+        PairingFailure::ProtocolVersionIncompatible
+    );
+}
+
+#[test]
+fn pairing_outcome_serializes_the_typed_failure_additively() {
+    let outcome = AppPairingOutcome {
+        host_id: None,
+        code: Some("invitation_empty".to_owned()),
+        failure: Some(PairingFailure::Empty),
+    };
+    let value = serde_json::to_value(&outcome).expect("json");
+    assert_eq!(value["code"], "invitation_empty");
+    assert_eq!(value["failure"], "empty");
+
+    // A projection from an older Core still deserializes: the typed field
+    // defaults to `None` instead of failing the whole shell snapshot.
+    let legacy: AppPairingOutcome =
+        serde_json::from_value(serde_json::json!({"host_id": null, "code": "timeout"}))
+            .expect("legacy outcome");
+    assert_eq!(legacy.code.as_deref(), Some("timeout"));
+    assert!(legacy.failure.is_none());
 }
