@@ -36,6 +36,8 @@ extension SessionListView {
     var workbenchHeaderSection: some View {
         if host != nil {
             Section {
+                EmptyView()
+            } header: {
                 VStack(alignment: .leading, spacing: 10) {
                     hostStatusStrip
                     if bridge.isMultiAgent, effectiveDisplayState == .content, !isSearching {
@@ -45,9 +47,8 @@ extension SessionListView {
                         modePicker
                     }
                 }
+                .textCase(nil)
                 .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 6, trailing: 0))
-                .listRowBackground(Color.clear)
-                .listRowSeparator(.hidden)
             }
         }
     }

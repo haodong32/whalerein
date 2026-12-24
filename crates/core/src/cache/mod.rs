@@ -456,6 +456,7 @@ impl Cache {
                  host_id TEXT PRIMARY KEY,
                  protocol_version INTEGER NOT NULL,
                  fingerprint TEXT NOT NULL,
+                 display_name TEXT NOT NULL DEFAULT '',
                  updated_at_unix_ms INTEGER NOT NULL
              );
              CREATE TABLE IF NOT EXISTS sessions (
@@ -524,6 +525,15 @@ impl Cache {
                     "ALTER TABLE commands ADD COLUMN {column} TEXT NOT NULL DEFAULT '';"
                 ))?;
             }
+        }
+        let host_columns: Vec<String> = conn
+            .prepare("PRAGMA table_info(hosts)")?
+            .query_map([], |row| row.get(1))?
+            .collect::<Result<_, _>>()?;
+        if !host_columns.iter().any(|name| name == "display_name") {
+            conn.execute_batch(
+                "ALTER TABLE hosts ADD COLUMN display_name TEXT NOT NULL DEFAULT '';",
+            )?;
         }
         let session_columns: Vec<String> = conn
             .prepare("PRAGMA table_info(sessions)")?
@@ -598,18 +608,64 @@ impl Cache {
     pub fn put_hosts(&self, hosts: &[HostInfo]) -> Result<(), CacheError> {
         let mut conn = self.conn.lock().expect("cache mutex");
         let tx = conn.transaction()?;
+        // Access `/v1/hosts` in Cloud mode does not carry human display names;
+        // preserve any cached Cloud directory name when the incoming row is blank.
+        let mut existing_names = std::collections::HashMap::<String, String>::new();
+        {
+            let mut stmt =
+                tx.prepare("SELECT host_id, display_name FROM hosts WHERE display_name <> ''")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (host_id, display_name) = row?;
+                if !display_name.trim().is_empty() {
+                    existing_names.insert(host_id, display_name);
+                }
+            }
+        }
         tx.execute("DELETE FROM hosts", [])?;
         for host in hosts {
+            let display_name = if !host.display_name.trim().is_empty() {
+                host.display_name.as_str()
+            } else {
+                existing_names
+                    .get(&host.host_id)
+                    .map(String::as_str)
+                    .unwrap_or("")
+            };
             // `online` is connection state and lives only in runtime memory.
             tx.execute(
-                "INSERT INTO hosts(host_id, protocol_version, fingerprint, updated_at_unix_ms)
-                 VALUES(?1, ?2, ?3, ?4)",
+                "INSERT INTO hosts(host_id, protocol_version, fingerprint, display_name, updated_at_unix_ms)
+                 VALUES(?1, ?2, ?3, ?4, ?5)",
                 params![
                     host.host_id,
                     host.protocol_version,
                     host.fingerprint,
+                    display_name,
                     crate::util::now_unix_ms()
                 ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Persist authoritative display names (e.g. from the Cloud directory) onto
+    /// already-cached Host rows so cold starts render real names on frame one.
+    pub fn update_host_display_names(&self, names: &[(String, String)]) -> Result<(), CacheError> {
+        if names.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().expect("cache mutex");
+        let tx = conn.transaction()?;
+        for (host_id, display_name) in names {
+            if host_id.trim().is_empty() || display_name.trim().is_empty() {
+                continue;
+            }
+            tx.execute(
+                "UPDATE hosts SET display_name = ?1 WHERE host_id = ?2",
+                params![display_name, host_id],
             )?;
         }
         tx.commit()?;
@@ -620,8 +676,9 @@ impl Cache {
     /// present a cached row as connected.
     pub fn load_hosts(&self) -> Result<Vec<HostInfo>, CacheError> {
         let conn = self.conn.lock().expect("cache mutex");
-        let mut statement = conn
-            .prepare("SELECT host_id, protocol_version, fingerprint FROM hosts ORDER BY host_id")?;
+        let mut statement = conn.prepare(
+            "SELECT host_id, protocol_version, fingerprint, display_name FROM hosts ORDER BY host_id",
+        )?;
         let rows = statement.query_map([], |row| {
             Ok(HostInfo {
                 host_id: row.get(0)?,
@@ -629,6 +686,7 @@ impl Cache {
                 online: false,
                 protocol_version: row.get(1)?,
                 fingerprint: row.get(2)?,
+                display_name: row.get(3)?,
                 ..Default::default()
             })
         })?;
@@ -1502,5 +1560,49 @@ mod storage_error_tests {
         );
         assert!(!dir.path().join("cache.sqlite3.quarantine-shm").exists());
         assert!(!dir.path().join("cache.sqlite3.quarantine-journal").exists());
+    }
+
+    #[test]
+    fn host_display_names_persist_across_blank_access_refreshes() {
+        let cache = Cache::open_in_memory([7; 32]).unwrap();
+        cache
+            .put_hosts(&[HostInfo {
+                host_id: "h1".into(),
+                protocol_version: 1,
+                fingerprint: "fp-1".into(),
+                ..HostInfo::default()
+            }])
+            .unwrap();
+        assert_eq!(cache.load_hosts().unwrap()[0].display_name, "");
+
+        cache
+            .update_host_display_names(&[("h1".into(), "Studio Mac".into())])
+            .unwrap();
+        assert_eq!(cache.load_hosts().unwrap()[0].display_name, "Studio Mac");
+
+        // Subsequent Access `/v1/hosts` refresh with an empty display_name
+        // preserves the cached Cloud display name.
+        cache
+            .put_hosts(&[HostInfo {
+                host_id: "h1".into(),
+                protocol_version: 1,
+                fingerprint: "fp-1".into(),
+                display_name: String::new(),
+                ..HostInfo::default()
+            }])
+            .unwrap();
+        assert_eq!(cache.load_hosts().unwrap()[0].display_name, "Studio Mac");
+
+        // A non-empty display_name from the host list replaces the cached name.
+        cache
+            .put_hosts(&[HostInfo {
+                host_id: "h1".into(),
+                protocol_version: 1,
+                fingerprint: "fp-1".into(),
+                display_name: "Renamed Mac".into(),
+                ..HostInfo::default()
+            }])
+            .unwrap();
+        assert_eq!(cache.load_hosts().unwrap()[0].display_name, "Renamed Mac");
     }
 }

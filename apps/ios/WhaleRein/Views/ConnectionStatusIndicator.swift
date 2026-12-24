@@ -113,7 +113,8 @@ struct ConnectionStatusIndicator: View {
             ProgressView()
                 .controlSize(.mini)
                 .tint(.secondary)
-                .frame(width: 12, height: 12)
+                .scaleEffect(0.75)
+                .frame(width: 15, height: 15)
                 .accessibilityHidden(true)
         } else if case .hostOffline = shown {
             Image(systemName: "wifi.slash")

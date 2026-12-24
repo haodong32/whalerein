@@ -333,6 +333,15 @@ impl CoreBackend for LiveCoreBackend {
             let mut events = core.subscribe_connections();
             let mut catalog_events = core.subscribe_catalog_changes();
             let task = tokio::spawn(async move {
+                // Seed any connection snapshot already active before subscribing
+                // so the monitor never misses an already-connected Host.
+                for host_id in &scope {
+                    if let Some(snapshot) = core.connection_snapshot(host_id) {
+                        if sender.send(snapshot).await.is_err() {
+                            return;
+                        }
+                    }
+                }
                 for host_id in &scope {
                     let core = core.clone();
                     let host_id = host_id.clone();
@@ -1000,6 +1009,12 @@ impl CoreBackend for LiveCoreBackend {
     fn cloud_directory(&self) -> BoxFuture<'_, CoreResult<Vec<CloudDirectoryHostEntry>>> {
         Box::pin(async move {
             let hosts = self.core.account_hosts().await?;
+            let names: Vec<(String, String)> = hosts
+                .iter()
+                .filter(|host| !host.display_name.trim().is_empty())
+                .map(|host| (host.host_id.clone(), host.display_name.clone()))
+                .collect();
+            self.core.cache_host_display_names(&names);
             let core = Arc::clone(&self.core);
             tokio::spawn(async move {
                 let _ = core.probe_and_report_node_quality(false).await;
