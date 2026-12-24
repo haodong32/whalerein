@@ -32,3 +32,22 @@ struct RuntimeContextMarker: ViewModifier {
         ))
     }
 }
+
+extension RuntimeContextMarker {
+    /// Marker for a sheet opened from the runtime: the active instance's
+    /// environment plus the developer-status toggle (product builds always
+    /// report developer status as visible to the sheet).
+    @MainActor
+    init(runtime: AppRuntime) {
+        #if ENABLE_DEV_TOOLS
+        let hidesDeveloperStatus = runtime.hidesDeveloperStatus
+        #else
+        let hidesDeveloperStatus = false
+        #endif
+        self.init(
+            environment: runtime.activeInstance?.environment,
+            isFixture: runtime.environment.usesFixtures,
+            hidesDeveloperStatus: hidesDeveloperStatus
+        )
+    }
+}

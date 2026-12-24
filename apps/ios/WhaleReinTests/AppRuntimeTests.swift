@@ -1277,10 +1277,11 @@ struct AppRuntimeTests {
             await gate.wait()
             return "\(sessionId)-fork"
         }
-        let view = RootView(runtime: runtime)
         runtime.presentation.forkingSessionId = "\(hostId)/\(sessionId)"
 
-        let fork = Task { await view.runFork(hostId: hostId, sessionId: sessionId) }
+        let fork = Task {
+            await RootFlowPresentation(app: runtime).runFork(hostId: hostId, sessionId: sessionId)
+        }
         #expect(await waitUntil { gate.isWaiting })
         runtime.enterRevoked()
         gate.release()

@@ -48,8 +48,7 @@ struct HiddenSessionNavigationTests {
         try await bridge.dispatch(.searchSessions(query: "Alpha"))
         #expect(!bridge.sessionRows.contains { $0.sessionId == "session-c" })
 
-        let view = RootView(runtime: runtime)
-        await view.runFork(hostId: hostId, sessionId: "session-c")
+        await RootFlowPresentation(app: runtime).runFork(hostId: hostId, sessionId: "session-c")
 
         #expect(
             runtime.conversation?.sessionId == "session-c-fork",

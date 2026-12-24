@@ -346,8 +346,7 @@ final class RootChromeSnapshots: XCTestCase {
     // MARK: Fork-in-progress banner
 
     private func forkProgressBanner() -> some View {
-        RootView(runtime: RootBucketFixtures.runtime())
-            .forkProgressBanner
+        ForkProgressBannerView()
             .frame(maxWidth: .infinity)
     }
 

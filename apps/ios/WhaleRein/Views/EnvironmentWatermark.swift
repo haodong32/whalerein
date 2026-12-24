@@ -23,6 +23,18 @@ enum EnvironmentWatermark {
             return nil
         }
     }
+
+    /// Root watermark label: unbadged in product builds and whenever the
+    /// developer-tools toggle hides developer status.
+    @MainActor
+    static func text(for runtime: AppRuntime) -> String? {
+        #if ENABLE_DEV_TOOLS
+        guard !runtime.hidesDeveloperStatus else { return nil }
+        return label(for: runtime.activeInstance?.environment)
+        #else
+        return nil
+        #endif
+    }
 }
 
 extension View {

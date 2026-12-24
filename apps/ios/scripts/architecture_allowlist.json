@@ -12,11 +12,6 @@
   ],
   "entries": [
     {
-      "path": "Views/RootView.swift",
-      "rule": "view-group-size",
-      "reason": "RootView + three extension files total 681 lines; RootView+SessionManagement carries orchestration that moves into Core in Stage 2/3."
-    },
-    {
       "path": "Views/SessionCreateView.swift",
       "rule": "view-group-size",
       "reason": "SessionCreateView + three extension files total 533 lines; SessionCreateView+Submit carries create/fork orchestration that moves into Core."
