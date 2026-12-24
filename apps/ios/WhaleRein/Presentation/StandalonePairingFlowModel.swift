@@ -15,27 +15,6 @@ import Foundation
 import Observation
 import WhaleReinMobile
 
-enum StandalonePairingDrawer: String, Equatable, Sendable, CaseIterable, Identifiable {
-    case link
-    case ca
-
-    var id: String { rawValue }
-}
-
-/// Intents the flow needs from the shell. The runtime owns the temporary bridge,
-/// the configuration document and the activation switch.
-struct StandalonePairingFlowActions {
-    var importCA: (String) async -> BootstrapError?
-    var removeCA: () async -> BootstrapError?
-}
-
-/// One terminal pairing result the runtime has to reconcile: a confirmed Host
-/// to commit, or an access failure that changes the root lifecycle.
-enum StandalonePairingProjectionEvent: Equatable, Sendable {
-    case completed(hostId: String)
-    case failed(ErrorCode)
-}
-
 @MainActor
 @Observable
 final class StandalonePairingFlowModel {
@@ -168,6 +147,13 @@ final class StandalonePairingFlowModel {
         invitationText = text
         flowErrorKey = nil
         serverMismatchOrigin = nil
+    }
+
+    /// The manual-link continue action needs a non-blank invitation and no
+    /// in-flight step. The scanner fallback and the drawer share this rule, so
+    /// it lives here instead of being derived in the view.
+    var canSubmitInvitation: Bool {
+        !isBusy && !invitationText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     // MARK: - Intents

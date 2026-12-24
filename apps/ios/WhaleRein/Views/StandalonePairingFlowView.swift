@@ -143,14 +143,17 @@ struct StandalonePairingFlowView: View {
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                directLinkEntryFlow
+                StandalonePairingLinkEntryView(
+                    model: model,
+                    cameraAuthorization: cameraAuthorization
+                )
             }
 
             // Over the live camera, show only one compact dark-glass action
             // (clipboard quick-use or Paste link) — never a two-button strip.
             if isLiveCamera {
                 VStack(spacing: 12) {
-                    notices
+                    StandalonePairingNoticesView(model: model)
                     if model.isClipboardPillVisible {
                         StandalonePairingClipboardPill {
                             Task { await model.useClipboard(PlatformPasteboard.string) }
