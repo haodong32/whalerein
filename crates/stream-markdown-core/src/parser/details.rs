@@ -92,6 +92,43 @@ pub(crate) fn find_open_tag(line: &str) -> Option<usize> {
     None
 }
 
+/// Precomputed mapping from structural `<details` opener byte offsets to their
+/// matching closing tag byte ranges `(close_start, close_end)`.
+///
+/// Built lazily on the first `<details` candidate in a document so repeated
+/// unclosed openers before a stray `</details>` fail in O(1) instead of
+/// rescanning the remainder of the source once per candidate.
+pub(crate) struct CloseIndex {
+    pairs: std::collections::HashMap<usize, (usize, usize)>,
+}
+
+impl CloseIndex {
+    pub(crate) fn build(source: &str) -> Self {
+        let protected = protected_ranges(source);
+        let mut stack = Vec::new();
+        let mut pairs = std::collections::HashMap::new();
+        let mut cursor = 0usize;
+        while let Some(tag) = next_html_tag(source, cursor, 0, &protected) {
+            cursor = tag.end;
+            if !tag.name.eq_ignore_ascii_case("details") {
+                continue;
+            }
+            if tag.closing {
+                if let Some(open) = stack.pop() {
+                    pairs.insert(open, (tag.start, tag.end));
+                }
+            } else {
+                stack.push(tag.start);
+            }
+        }
+        Self { pairs }
+    }
+
+    pub(crate) fn has_match(&self, start: usize) -> bool {
+        self.pairs.contains_key(&start)
+    }
+}
+
 /// Extract one balanced `<details>...</details>` region starting at `start`.
 ///
 /// Returns the byte offset one past the closing tag and the summary/body

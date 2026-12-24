@@ -2011,6 +2011,10 @@ fn unavailable() -> CoreError {
 /// the attempt without a journal entry would leak a live App Session until it
 /// expires. Skip ids that cannot be a Cloud session id, that are already
 /// queued, or that are still the active session.
+/// Upper bound for queued remote session revocations stored inside the local
+/// account secret blob (which lives in Keychain/Keystore with tight size limits).
+const MAX_PENDING_LOGOUTS: usize = 32;
+
 fn queue_session_revocation(
     state: &mut AccountState,
     session_id: &str,
@@ -2023,6 +2027,10 @@ fn queue_session_revocation(
             .as_ref()
             .is_none_or(|session| session.id != session_id)
     {
+        if state.logouts.len() >= MAX_PENDING_LOGOUTS {
+            let overflow = state.logouts.len() - MAX_PENDING_LOGOUTS + 1;
+            state.logouts.drain(..overflow);
+        }
         state.logouts.push(Logout {
             id: session_id.to_owned(),
             revocation,

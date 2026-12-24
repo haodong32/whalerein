@@ -626,6 +626,9 @@ struct DetailsCloser {
     next: Option<Option<usize>>,
     /// Greatest position queried so far.
     resolved_from: usize,
+    /// Lazy single-pass balanced `<details>` match table, built only when a
+    /// candidate actually sits before a literal `</details`.
+    index: Option<details::CloseIndex>,
 }
 
 impl DetailsCloser {
@@ -652,7 +655,10 @@ impl DetailsCloser {
             match next {
                 Some(position) if position >= from => {
                     self.next = Some(next);
-                    return true;
+                    let index = self
+                        .index
+                        .get_or_insert_with(|| details::CloseIndex::build(source));
+                    return index.has_match(from);
                 }
                 Some(position) => {
                     let search_start = position + 1;
