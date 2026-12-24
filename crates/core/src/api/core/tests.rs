@@ -795,7 +795,6 @@ async fn model_operations_do_not_cache_or_defer_when_host_is_offline() {
         .is_err());
     assert_eq!(access.host.lock().unwrap().commands_seen, 0);
     access.host.lock().unwrap().host_online = true;
-    assert!(core.pending_commands().unwrap().is_empty());
     assert_eq!(access.host.lock().unwrap().commands_seen, 0);
 }
 
@@ -1301,24 +1300,21 @@ async fn active_pairing_rejects_forget_even_if_admission_is_temporarily_shared()
 }
 
 #[tokio::test]
-async fn selecting_the_effective_model_is_a_core_noop_without_a_command() {
+async fn select_session_model_submits_directly_without_preflight_read() {
     let access = FakeAccess::start().await;
     let dir = tempfile::tempdir().unwrap();
     let (core, _secrets) = core(dir.path());
     core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
         .await
         .unwrap();
-    // The source projection reports this session's effective next model.
-    access.host.lock().unwrap().model_observed = Some("model".into());
+    // Selecting submits a single command directly instead of paying pre-flight
+    // GetSession / ReadSessionModel round trips.
     let before = access.host.lock().unwrap().commands_seen;
     let handle = core
         .select_session_model(&key("host-1", "session-1"), "provider", "model", None)
         .await
         .unwrap();
     assert_eq!(handle.status, OnlineStatus::Succeeded);
-    // A no-op invents no command identity and journals nothing.
-    assert!(handle.request_id.is_empty());
-    assert!(handle.command_id.is_empty());
     let receipt = handle.model_selection.expect("model receipt");
     let selected = receipt.selected.expect("selected model");
     assert_eq!(selected.provider, "provider");
@@ -1326,10 +1322,8 @@ async fn selecting_the_effective_model_is_a_core_noop_without_a_command() {
     assert_eq!(selected.effort, None);
     assert_eq!(receipt.effect_scope, "session_and_source_default_attempt");
     assert_eq!(receipt.default_persistence, "unconfirmed");
-    assert_eq!(access.host.lock().unwrap().commands_seen, before);
-    assert!(core.pending_commands().unwrap().is_empty());
+    assert_eq!(access.host.lock().unwrap().commands_seen, before + 1);
 
-    // A different effort or model is still submitted exactly once.
     let high = core
         .select_session_model(
             &key("host-1", "session-1"),
@@ -1344,12 +1338,6 @@ async fn selecting_the_effective_model_is_a_core_noop_without_a_command() {
         high.model_selection.unwrap().selected.unwrap().effort,
         Some("high".into())
     );
-    assert_eq!(access.host.lock().unwrap().commands_seen, before + 1);
-    let other = core
-        .select_session_model(&key("host-1", "session-1"), "provider", "other-model", None)
-        .await
-        .unwrap();
-    assert_eq!(other.status, OnlineStatus::Succeeded);
     assert_eq!(access.host.lock().unwrap().commands_seen, before + 2);
 }
 

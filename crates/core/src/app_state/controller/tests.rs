@@ -7311,8 +7311,8 @@ async fn select_model_read_back_survives_a_passive_read_started_while_selecting(
         backend
             .read_model_calls
             .load(std::sync::atomic::Ordering::SeqCst),
-        2,
-        "the selection read-back must still run after the passive read"
+        1,
+        "confirming a receipt with a selected choice must not trigger a redundant read-back"
     );
 }
 

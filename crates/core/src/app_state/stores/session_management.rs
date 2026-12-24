@@ -1227,15 +1227,15 @@ impl SessionManagementStore {
         }
     }
 
-    /// Confirm a selection receipt and fence out session-model reads that
-    /// started before it.
+    /// Confirm a selection receipt, update the effective session model from the
+    /// confirmed receipt in the same transaction, and fence out session-model
+    /// reads that started before it.
     ///
-    /// Applying the receipt and advancing the session-model read generation
-    /// must be one transaction: a passive read already in flight when the
-    /// selection commits is then rejected instead of overwriting the
-    /// authoritative read-back that follows. Returns the token that read-back
-    /// must use, or `None` when the selection was superseded or the scope
-    /// switched and no read-back should run.
+    /// Applying the receipt, projecting `receipt.selected` into `session_model`,
+    /// and advancing the session-model read generation must be one atomic
+    /// transaction: the UI clears its submitting indicator and moves the active
+    /// checkmark in the same snapshot, and any passive read already in flight
+    /// when the selection commits is rejected instead of reverting it.
     pub(crate) fn confirm_selection(
         &mut self,
         selection: OpToken,
@@ -1245,13 +1245,26 @@ impl SessionManagementStore {
             return None;
         }
         self.apply_selection_receipt(selection, handle);
-        Some(self.prepare_session_model_read())
+        let model_token = self.prepare_session_model_read();
+        if let Some(selected) = handle
+            .model_selection
+            .as_ref()
+            .and_then(|receipt| receipt.selected.as_ref())
+        {
+            let updated = session_model_after_selection(
+                self.session_model.as_ref(),
+                self.catalog.as_ref(),
+                selected,
+            );
+            self.apply_session_model(model_token, updated);
+        }
+        Some(model_token)
     }
 
     /// Inspection-scope counterpart of [`Self::confirm_selection`]: apply the
-    /// receipt and open the inspected session's model-read generation in one
-    /// transaction so a passive read started while the selection was in flight
-    /// cannot overwrite the read-back.
+    /// receipt, update the inspected session model from `receipt.selected`, and
+    /// advance the inspected session's model-read generation in one atomic
+    /// transaction.
     pub(crate) fn confirm_inspection_selection(
         &mut self,
         selection: OpToken,
@@ -1262,7 +1275,20 @@ impl SessionManagementStore {
         }
         self.apply_inspection_selection_receipt(selection, handle);
         let target = self.inspection_target.clone()?;
-        Some(self.prepare_inspection_session_model_read(&target))
+        let model_token = self.prepare_inspection_session_model_read(&target);
+        if let Some(selected) = handle
+            .model_selection
+            .as_ref()
+            .and_then(|receipt| receipt.selected.as_ref())
+        {
+            let updated = session_model_after_selection(
+                self.inspection_model.as_ref(),
+                self.inspection_catalog.as_ref(),
+                selected,
+            );
+            self.apply_inspection_session_model(model_token, updated);
+        }
+        Some(model_token)
     }
 
     pub(crate) fn fail_selection(&mut self, token: OpToken, error: AppError) {
@@ -1543,6 +1569,26 @@ fn failed_lifecycle_error(receipt: Option<&LifecycleReceipt>) -> Option<AppError
     Some(AppError::from_code(
         receipt.reason_code.as_deref().unwrap_or("failed"),
     ))
+}
+
+fn session_model_after_selection(
+    current: Option<&SessionModel>,
+    catalog: Option<&ModelCatalog>,
+    selected: &ModelChoice,
+) -> SessionModel {
+    let last_used = current.and_then(|model| model.last_used.clone());
+    let default_selection = current
+        .and_then(|model| model.default_selection.clone())
+        .or_else(|| catalog.and_then(|catalog| catalog.default_selection.clone()));
+    let equal = last_used.as_ref().is_some_and(|last| last == selected);
+    SessionModel {
+        pending: if equal { None } else { Some(selected.clone()) },
+        last_used,
+        default_selection,
+        default_is_fallback: false,
+        next: Some(selected.clone()),
+        pending_known: !equal,
+    }
 }
 
 fn mutation_status(status: OnlineStatus) -> MutationStatus {
@@ -2538,14 +2584,23 @@ mod tests {
             .is_none());
         assert_eq!(store.snapshot().selection.status, MutationStatus::Idle);
 
-        // Returning to the original scope mints new fences; the old token stays dead.
+        // Returning to the original scope mints new fences; the old token stays dead,
+        // while the previously confirmed model for host-a/s1 is restored from cache.
         let across_round_trip = store.begin_selection(&choice(), true);
         store.set_scope("host-a", Some("s1"));
         assert!(store
             .confirm_selection(across_round_trip, &selection_handle())
             .is_none());
         assert_eq!(store.snapshot().selection.status, MutationStatus::Idle);
-        assert!(store.snapshot().session_model.is_none());
+        assert_eq!(
+            store
+                .snapshot()
+                .session_model
+                .as_ref()
+                .and_then(|model| model.next.as_ref())
+                .map(|next| (next.provider.as_str(), next.model.as_str())),
+            Some(("openai", "gpt"))
+        );
     }
 
     #[test]

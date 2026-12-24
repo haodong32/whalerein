@@ -3207,6 +3207,9 @@ impl FakeHost {
                     whalerein_proto::response_payload::Payload::LifecycleReceipt(receipt)
                 }
                 Some(whalerein_proto::request_payload::Payload::SelectSessionModel(selection)) => {
+                    if !self.model_selection_available {
+                        return Err(ErrorCode::UnsupportedCapability);
+                    }
                     self.last_select_model_instance = selection.instance_id.clone();
                     whalerein_proto::response_payload::Payload::ModelSelectionReceipt(
                         whalerein_proto::ModelSelectionReceipt {

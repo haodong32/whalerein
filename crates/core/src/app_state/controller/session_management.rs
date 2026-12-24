@@ -677,9 +677,15 @@ impl AppController {
                     });
                     return Err(error);
                 }
-                // Commit the receipt and open the read-back generation in one
-                // transaction so a passive model read started while the
-                // selection was in flight cannot overwrite the read-back.
+                // Commit the receipt, update the effective session model from
+                // `receipt.selected`, and advance the read-back generation in
+                // one atomic transaction so the UI clears its loading state and
+                // moves the active checkmark in the same snapshot.
+                let has_selected = handle
+                    .model_selection
+                    .as_ref()
+                    .and_then(|receipt| receipt.selected.as_ref())
+                    .is_some();
                 let Some(model_generation) = self
                     .shared
                     .commit(&token, |state| {
@@ -697,18 +703,23 @@ impl AppController {
                 else {
                     return Ok(());
                 };
-                if let Ok(model) = self.shared.backend.read_session_model(&session.key()).await {
-                    self.shared.commit(&token, |state| {
-                        if active {
-                            state
-                                .session_management
-                                .apply_session_model(model_generation, model)
-                        } else {
-                            state
-                                .session_management
-                                .apply_inspection_session_model(model_generation, model)
-                        }
-                    });
+                // Only fall back to a remote read-back when the receipt did not
+                // include the confirmed choice.
+                if !has_selected {
+                    if let Ok(model) = self.shared.backend.read_session_model(&session.key()).await
+                    {
+                        self.shared.commit(&token, |state| {
+                            if active {
+                                state
+                                    .session_management
+                                    .apply_session_model(model_generation, model)
+                            } else {
+                                state
+                                    .session_management
+                                    .apply_inspection_session_model(model_generation, model)
+                            }
+                        });
+                    }
                 }
                 Ok(())
             }
