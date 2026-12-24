@@ -141,9 +141,9 @@ struct RevokedInstallationForgetTests {
         #expect(cloud.phase.isSignedIn)
         #expect(cloud.errorCode == nil, "the revoked error must not survive a successful Forget")
         #expect(!cloud.logoutPending, "the stale pending sign-out must not survive a local reset")
-        #expect(cloud.isDirectoryFresh, "the directory must be reloaded from Core, not left stale")
-        #expect(cloud.directory.hosts.map(\.hostId) == ["host-local"])
-        #expect(cloud.isConnectingHostId == nil, "Forget must not retry the revoked connect")
+        #expect(cloud.directory.isFresh, "the directory must be reloaded from Core, not left stale")
+        #expect(cloud.directory.state.hosts.map(\.hostId) == ["host-local"])
+        #expect(cloud.directory.isConnectingHostId == nil, "Forget must not retry the revoked connect")
         #expect(cloud.autoOpenedHostId == nil)
     }
 }
@@ -162,7 +162,7 @@ struct RevokedCloudRecoveryModelTests {
         // reports the revocation (observed through the shell access state).
         await cloud.restore(allowAutoRoute: false)
         #expect(cloud.phase.isSignedIn)
-        #expect(cloud.directory.hosts.map(\.hostId) == ["host-stale"])
+        #expect(cloud.directory.state.hosts.map(\.hostId) == ["host-stale"])
 
         fake.hosts = [CloudTestFixtures.host(id: "host-fresh", access: "none")]
         await cloud.resumeAfterDeviceReset()
@@ -171,13 +171,13 @@ struct RevokedCloudRecoveryModelTests {
         #expect(cloud.phase.isSignedIn)
         #expect(cloud.errorCode == nil)
         #expect(!cloud.logoutPending)
-        #expect(cloud.isDirectoryFresh)
+        #expect(cloud.directory.isFresh)
         #expect(
-            cloud.directory.hosts.map(\.hostId) == ["host-fresh"],
+            cloud.directory.state.hosts.map(\.hostId) == ["host-fresh"],
             "stale authorized rows must not outlive the local pairing"
         )
         #expect(fake.connectHostIds.isEmpty, "recovery must let the user choose, not retry the connect")
-        #expect(cloud.isConnectingHostId == nil)
+        #expect(cloud.directory.isConnectingHostId == nil)
         #expect(cloud.autoOpenedHostId == nil)
     }
 
@@ -204,7 +204,7 @@ struct RevokedCloudRecoveryModelTests {
         #expect(cloud.account == CloudTestFixtures.account)
         #expect(cloud.errorCode == nil)
         #expect(!cloud.logoutPending)
-        #expect(cloud.directory.hosts.map(\.hostId) == ["host-a"])
+        #expect(cloud.directory.state.hosts.map(\.hostId) == ["host-a"])
         #expect(fake.connectHostIds.isEmpty)
     }
 }

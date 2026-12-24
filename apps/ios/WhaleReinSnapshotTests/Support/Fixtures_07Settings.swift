@@ -234,7 +234,7 @@ enum SettingsBucketFixtures {
             bridge: bridge,
             fence: CloudSignInFence(instanceId: "cloud-production", activationGeneration: 0)
         )
-        model.testStagePresentation(isSigningOut: isSigningOut)
+        CloudModelTestSeam.stagePresentation(model, isSigningOut: isSigningOut)
         return model
     }
 

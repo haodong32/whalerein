@@ -47,7 +47,7 @@ struct CloudRestoreAndRevocationTests {
 
         #expect(cloud.autoOpenedHostId == "auto-host")
         #expect(cloud.account?.accountId == CloudTestFixtures.account.accountId)
-        #expect(cloud.directory.hosts.map(\.hostId) == ["auto-host"])
+        #expect(cloud.directory.state.hosts.map(\.hostId) == ["auto-host"])
         #expect(cloud.environment == "production")
     }
 
@@ -81,7 +81,7 @@ struct CloudRestoreAndRevocationTests {
         #expect(cloud.phase.isSignedIn)
 
         fake.hostsError = ShellError(.unauthorized)
-        await cloud.refreshDirectory()
+        await cloud.directory.refreshDirectory()
 
         #expect(cloud.phase == .signedOut)
         #expect(cloud.account == nil)
@@ -90,7 +90,7 @@ struct CloudRestoreAndRevocationTests {
             cloud.errorCode == nil,
             "the shell never classifies the failure; Core already reset the account"
         )
-        #expect(cloud.directory == .idle)
+        #expect(cloud.directory.state == .idle)
     }
 
     @Test("a connection authorization failure ends the signed-in Cloud session in Core")
@@ -107,10 +107,10 @@ struct CloudRestoreAndRevocationTests {
         var signedOut = 0
         cloud.onSignedOut = { signedOut += 1 }
         await cloud.restore(allowAutoRoute: false)
-        let eligible = try #require(cloud.directory.hosts.first { $0.hostId == "host-a" })
+        let eligible = try #require(cloud.directory.state.hosts.first { $0.hostId == "host-a" })
 
         fake.connectError = ShellError(.unauthorized)
-        await cloud.connect(eligible)
+        await cloud.directory.connect(eligible)
 
         #expect(cloud.phase == .signedOut)
         #expect(cloud.account == nil)
@@ -188,7 +188,7 @@ struct CloudRestoreAndRevocationTests {
 
         #expect(opened == ["host-a"])
         #expect(cloud.autoOpenedHostId == "host-a")
-        #expect(cloud.isConnectingHostId == nil)
+        #expect(cloud.directory.isConnectingHostId == nil)
         #expect(fake.connectHostIds == ["host-a"])
     }
 
@@ -204,14 +204,14 @@ struct CloudRestoreAndRevocationTests {
 
         let restore = Task { await cloud.restore() }
         await fake.waitForConnectStart()
-        #expect(cloud.isConnectingHostId == "host-a")
+        #expect(cloud.directory.isConnectingHostId == "host-a")
 
-        cloud.showAllHosts()
+        cloud.directory.showAllHosts()
         fake.releaseConnect()
         await restore.value
 
         #expect(opened.isEmpty)
-        #expect(cloud.isConnectingHostId == nil)
+        #expect(cloud.directory.isConnectingHostId == nil)
         #expect(cloud.autoConnectingHostName == nil)
         #expect(cloud.account != nil)
     }
@@ -228,13 +228,13 @@ struct CloudRestoreAndRevocationTests {
         ]
         let cloud = CloudTestFixtures.model(fake)
         await cloud.restore(allowAutoRoute: false)
-        let stale = try #require(cloud.directory.hosts.first { $0.hostId == "host-a" })
+        let stale = try #require(cloud.directory.state.hosts.first { $0.hostId == "host-a" })
 
         // A newer projection no longer contains the row.
         fake.hosts = [CloudTestFixtures.host(id: "host-b", access: "ready")]
         cloud.applyShellDirectory()
 
-        await cloud.connect(stale)
+        await cloud.directory.connect(stale)
 
         #expect(
             fake.connectHostIds.isEmpty,
@@ -256,11 +256,11 @@ struct CloudRestoreAndRevocationTests {
         var opened: [String] = []
         cloud.onOpenHost = { opened.append($0) }
         await cloud.restore(allowAutoRoute: false)
-        let stale = try #require(cloud.directory.hosts.first { $0.hostId == "host-a" })
+        let stale = try #require(cloud.directory.state.hosts.first { $0.hostId == "host-a" })
 
         fake.hosts = [CloudTestFixtures.host(id: "host-b", access: "ready")]
         cloud.applyShellDirectory()
-        cloud.openHost(stale)
+        cloud.directory.openHost(stale)
 
         #expect(opened.isEmpty)
         #expect(cloud.autoOpenedHostId == nil)
@@ -273,24 +273,24 @@ struct CloudRestoreAndRevocationTests {
         fake.hosts = []
         let cloud = CloudTestFixtures.model(fake)
         await cloud.restore(allowAutoRoute: false)
-        #expect(cloud.directory == .empty)
+        #expect(cloud.directory.state == .empty)
 
         fake.hostsError = ShellError(.timeout)
-        await cloud.refreshDirectory()
+        await cloud.directory.refreshDirectory()
 
-        #expect(cloud.directory == .unavailable(.timeout))
+        #expect(cloud.directory.state == .unavailable(.timeout))
         #expect(
             cloud.errorCode == nil,
             "the unavailable surface carries the message; the banner is for retained rows"
         )
-        #expect(cloud.directoryErrorKey == nil)
-        #expect(!cloud.isDirectoryFresh)
+        #expect(cloud.directory.errorKey == nil)
+        #expect(!cloud.directory.isFresh)
 
         // A successful read restores the empty surface and clears the failure.
         fake.hostsError = nil
-        await cloud.refreshDirectory()
-        #expect(cloud.directory == .empty)
-        #expect(cloud.isDirectoryFresh)
+        await cloud.directory.refreshDirectory()
+        #expect(cloud.directory.state == .empty)
+        #expect(cloud.directory.isFresh)
     }
 
     @Test("a failed directory refresh blocks Host actions while retaining rows")
@@ -305,21 +305,21 @@ struct CloudRestoreAndRevocationTests {
         ]
         let cloud = CloudTestFixtures.model(fake)
         await cloud.restore(allowAutoRoute: false)
-        #expect(cloud.isDirectoryFresh)
-        let authorized = try #require(cloud.directory.hosts.first { $0.hostId == "host-a" })
-        let eligible = try #require(cloud.directory.hosts.first { $0.hostId == "host-b" })
+        #expect(cloud.directory.isFresh)
+        let authorized = try #require(cloud.directory.state.hosts.first { $0.hostId == "host-a" })
+        let eligible = try #require(cloud.directory.state.hosts.first { $0.hostId == "host-b" })
 
         fake.hostsError = ShellError(.timeout)
-        await cloud.refreshDirectory()
+        await cloud.directory.refreshDirectory()
 
-        #expect(!cloud.isDirectoryFresh)
-        #expect(cloud.directory.hosts.count == 2, "rows stay visible for context")
-        #expect(cloud.directoryErrorKey == L10nKey.errorKey(for: .timeout))
+        #expect(!cloud.directory.isFresh)
+        #expect(cloud.directory.state.hosts.count == 2, "rows stay visible for context")
+        #expect(cloud.directory.errorKey == L10nKey.errorKey(for: .timeout))
 
         var opened: [String] = []
         cloud.onOpenHost = { opened.append($0) }
-        cloud.openHost(authorized)
-        await cloud.connect(eligible)
+        cloud.directory.openHost(authorized)
+        await cloud.directory.connect(eligible)
         #expect(opened.isEmpty)
         #expect(fake.connectHostIds.isEmpty)
     }
@@ -501,9 +501,9 @@ struct CloudRestoreAndRevocationTests {
         var opened: [String] = []
         cloud.onOpenHost = { opened.append($0) }
         await cloud.restore(allowAutoRoute: false)
-        let eligible = try #require(cloud.directory.hosts.first { $0.hostId == "host-a" })
+        let eligible = try #require(cloud.directory.state.hosts.first { $0.hostId == "host-a" })
 
-        let connect = Task { await cloud.connect(eligible) }
+        let connect = Task { await cloud.directory.connect(eligible) }
         await fake.waitForConnectStart()
         await cloud.signOut()
         fake.releaseConnect(hostId: "host-a")

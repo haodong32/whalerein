@@ -46,26 +46,26 @@ struct CloudPairingExpiryTests {
         cloud.onSignedOut = { signedOut += 1 }
         cloud.onOpenHost = { opened.append($0) }
         await cloud.restore(allowAutoRoute: false)
-        let host = try #require(cloud.directory.hosts.first)
+        let host = try #require(cloud.directory.state.hosts.first)
 
         fake.connectError = expiryError()
-        await cloud.connect(host)
+        await cloud.directory.connect(host)
 
         #expect(cloud.phase.isSignedIn, "Core keeps the account signed in for a pairing expiry")
         #expect(cloud.account == CloudTestFixtures.account)
         #expect(cloud.errorCode == .authorizationExpired)
         #expect(!cloud.logoutPending)
         #expect(signedOut == 0, "a pairing expiry is not a session revocation")
-        #expect(cloud.directory.hosts.map(\.hostId) == ["host-a"])
-        #expect(cloud.isDirectoryFresh)
-        #expect(cloud.isConnectingHostId == nil)
-        #expect(!cloud.isPresentingDevicesSheet)
+        #expect(cloud.directory.state.hosts.map(\.hostId) == ["host-a"])
+        #expect(cloud.directory.isFresh)
+        #expect(cloud.directory.isConnectingHostId == nil)
+        #expect(!cloud.directory.isPresentingDevicesSheet)
         #expect(opened.isEmpty)
 
         // Core retires only the expired pending pairing, so connecting again
         // while the same account stays signed in can succeed.
         fake.connectError = nil
-        await cloud.connect(host)
+        await cloud.directory.connect(host)
         #expect(opened == ["host-a"], "retry after expiry must open the computer")
         #expect(cloud.errorCode == nil)
         #expect(cloud.phase.isSignedIn)
@@ -94,8 +94,8 @@ struct CloudPairingExpiryTests {
         #expect(signedOut == 0)
         #expect(opened.isEmpty)
         #expect(cloud.autoConnectingHostName == nil, "the auto-connect progress must end")
-        #expect(cloud.directory.hosts.map(\.hostId) == ["host-a"])
-        #expect(cloud.isDirectoryFresh)
+        #expect(cloud.directory.state.hosts.map(\.hostId) == ["host-a"])
+        #expect(cloud.directory.isFresh)
     }
 
     @Test("a session-loss connect refusal still ends the Cloud session")
@@ -108,18 +108,18 @@ struct CloudPairingExpiryTests {
         var signedOut = 0
         cloud.onSignedOut = { signedOut += 1 }
         await cloud.restore(allowAutoRoute: false)
-        let host = try #require(cloud.directory.hosts.first)
+        let host = try #require(cloud.directory.state.hosts.first)
 
         // The same bridge mapping path for a 401/session-revoked refusal.
         fake.connectError = ShellError(.unauthorized)
-        await cloud.connect(host)
+        await cloud.directory.connect(host)
 
         #expect(cloud.phase == .signedOut)
         #expect(cloud.account == nil)
         #expect(cloud.errorCode == nil, "Core owns the reset; no shell error remains")
         #expect(!cloud.logoutPending)
         #expect(signedOut == 1, "session loss must still end the signed-in Cloud UI")
-        #expect(cloud.directory == .idle)
+        #expect(cloud.directory.state == .idle)
     }
 
     @Test("the pairing-expiry copy is localized and does not use Host-pairing wording")

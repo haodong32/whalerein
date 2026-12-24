@@ -12,7 +12,7 @@ struct CloudDevicesSheet: View {
     var body: some View {
         NavigationStack {
             Group {
-                switch cloud.devicesPresentation {
+                switch cloud.directory.devicesPresentation {
                 case .loading:
                     ProgressView(L10n.commonLoading.key)
                         .foregroundStyle(.secondary)
@@ -51,7 +51,7 @@ struct CloudDevicesSheet: View {
             Text(L10nKey.errorKey(for: code, surface: .cloudService).key)
         } actions: {
             Button(L10n.commonRetry.key) {
-                Task { await cloud.loadDevices() }
+                Task { await cloud.directory.loadDevices() }
             }
             .buttonStyle(.borderedProminent)
             .accessibilityIdentifier("cloud.devices.retry")
@@ -62,7 +62,7 @@ struct CloudDevicesSheet: View {
 
     private var deviceList: some View {
         List {
-            if let errorKey = cloud.devicesErrorKey {
+            if let errorKey = cloud.directory.devicesErrorKey {
                 Section {
                     Label(errorKey.key, systemImage: "exclamationmark.triangle.fill")
                         .font(.footnote)
@@ -72,23 +72,23 @@ struct CloudDevicesSheet: View {
             }
 
             Section {
-                ForEach(cloud.activeDevices) { device in
+                ForEach(cloud.directory.activeDevices) { device in
                     deviceRow(device)
                 }
             } header: {
-                if cloud.deviceLimit > 0 {
-                    Text(verbatim: "\(cloud.activeDeviceCount) / \(cloud.deviceLimit)")
+                if cloud.directory.deviceLimit > 0 {
+                    Text(verbatim: "\(cloud.directory.activeDeviceCount) / \(cloud.directory.deviceLimit)")
                         .accessibilityLabel(Text(verbatim: String(
                             format: L10n.cloudDevicesUsage.string,
-                            Int(cloud.activeDeviceCount),
-                            Int(cloud.deviceLimit)
+                            Int(cloud.directory.activeDeviceCount),
+                            Int(cloud.directory.deviceLimit)
                         )))
                 }
             }
         }
         .listStyle(.insetGrouped)
         .refreshable {
-            await cloud.loadDevices()
+            await cloud.directory.loadDevices()
         }
     }
 
@@ -124,7 +124,7 @@ struct CloudDevicesSheet: View {
 
             Spacer(minLength: 8)
 
-            if cloud.revokingDeviceId == device.clientId {
+            if cloud.directory.revokingDeviceId == device.clientId {
                 ProgressView()
                     .controlSize(.small)
                     .accessibilityLabel(Text(verbatim: String(
@@ -133,10 +133,10 @@ struct CloudDevicesSheet: View {
                     )))
             } else if !device.isCurrent {
                 Button(L10n.cloudDeviceRemove.key, role: .destructive) {
-                    Task { await cloud.revokeDevice(device) }
+                    Task { await cloud.directory.revokeDevice(device) }
                 }
                 .font(.callout)
-                .disabled(cloud.revokingDeviceId != nil)
+                .disabled(cloud.directory.revokingDeviceId != nil)
                 .accessibilityLabel(Text(verbatim: String(
                     format: L10n.cloudDeviceRemoveTarget.string,
                     device.displayLabel
@@ -169,8 +169,8 @@ struct CloudDevicesSheetPresentation: ViewModifier {
     func body(content: Content) -> some View {
         content.sheet(
             isPresented: Binding(
-                get: { cloud?.isPresentingDevicesSheet ?? false },
-                set: { cloud?.isPresentingDevicesSheet = $0 }
+                get: { cloud?.directory.isPresentingDevicesSheet ?? false },
+                set: { cloud?.directory.isPresentingDevicesSheet = $0 }
             )
         ) {
             if let cloud {

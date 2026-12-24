@@ -74,7 +74,7 @@ struct CloudDirectoryAccessTests {
         var opened: [String] = []
         cloud.onOpenHost = { opened.append($0) }
 
-        cloud.openHost(host)
+        cloud.directory.openHost(host)
 
         #expect(opened.isEmpty, "only an authorized row may open a computer")
     }
@@ -140,7 +140,7 @@ struct CloudLandingProjectionTests {
 
         #expect(opened.isEmpty)
         #expect(fake.connectHostIds.isEmpty)
-        #expect(cloud.directory.hosts.count == 2)
+        #expect(cloud.directory.state.hosts.count == 2)
     }
 
     @Test("a stale directory never acts on a landing action")

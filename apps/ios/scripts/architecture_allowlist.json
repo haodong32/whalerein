@@ -12,11 +12,6 @@
   ],
   "entries": [
     {
-      "path": "Presentation/CloudSignInModel.swift",
-      "rule": "model-group-size",
-      "reason": "CloudSignInModel + CloudSignInModel+Directory total 829 lines; split the state machine and shrink the group in the Stage 2 Cloud orchestration sink."
-    },
-    {
       "path": "Views/RootView.swift",
       "rule": "view-group-size",
       "reason": "RootView + three extension files total 681 lines; RootView+SessionManagement carries orchestration that moves into Core in Stage 2/3."

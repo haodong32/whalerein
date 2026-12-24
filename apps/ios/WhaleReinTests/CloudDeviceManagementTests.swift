@@ -37,16 +37,16 @@ struct CloudDeviceManagementTests {
         fake.devicesGateEnabled = true
         let cloud = CloudTestFixtures.model(fake)
         await cloud.restore()
-        let eligible = try #require(cloud.directory.hosts.first { $0.hostId == "host-a" })
+        let eligible = try #require(cloud.directory.state.hosts.first { $0.hostId == "host-a" })
 
-        await cloud.connect(eligible)
+        await cloud.directory.connect(eligible)
 
         #expect(cloud.errorCode == .deviceQuotaExceeded)
-        #expect(cloud.isPresentingDevicesSheet)
-        #expect(cloud.removalRetryHostId == "host-a")
+        #expect(cloud.directory.isPresentingDevicesSheet)
+        #expect(cloud.directory.removalRetryHostId == "host-a")
         await fake.waitForDevicesRequest(1)
-        #expect(cloud.isLoadingDevices)
-        #expect(cloud.devicesPresentation == .loading)
+        #expect(cloud.directory.isLoadingDevices)
+        #expect(cloud.directory.devicesPresentation == .loading)
 
         fake.releaseDevices(
             0,
@@ -56,10 +56,10 @@ struct CloudDeviceManagementTests {
                 activeCount: 2
             ))
         )
-        await waitUntil { !cloud.isLoadingDevices }
+        await waitUntil { !cloud.directory.isLoadingDevices }
 
-        #expect(cloud.devicesPresentation == .list)
-        #expect(cloud.activeDevices.map(\.clientId) == ["client-current", "client-old"])
+        #expect(cloud.directory.devicesPresentation == .list)
+        #expect(cloud.directory.activeDevices.map(\.clientId) == ["client-current", "client-old"])
     }
 
     @Test("revoking a device frees the quota and auto-connects the pending host")
@@ -82,8 +82,8 @@ struct CloudDeviceManagementTests {
         var opened: [String] = []
         cloud.onOpenHost = { opened.append($0) }
         await cloud.restore()
-        let eligible = try #require(cloud.directory.hosts.first { $0.hostId == "host-a" })
-        await cloud.connect(eligible)
+        let eligible = try #require(cloud.directory.state.hosts.first { $0.hostId == "host-a" })
+        await cloud.directory.connect(eligible)
         await fake.waitForDevicesRequest(1)
         fake.releaseDevices(
             0,
@@ -93,8 +93,8 @@ struct CloudDeviceManagementTests {
                 activeCount: 2
             ))
         )
-        await waitUntil { !cloud.isLoadingDevices }
-        #expect(cloud.devicesPresentation == .list)
+        await waitUntil { !cloud.directory.isLoadingDevices }
+        #expect(cloud.directory.devicesPresentation == .list)
 
         fake.connectError = nil
         fake.connectGateEnabled = false
@@ -102,10 +102,10 @@ struct CloudDeviceManagementTests {
             fake?.devices.removeAll { $0.clientId == id }
             fake?.activeDeviceCount = 1
         }
-        let old = try #require(cloud.activeDevices.first { !$0.isCurrent })
-        let revoke = Task { await cloud.revokeDevice(old) }
+        let old = try #require(cloud.directory.activeDevices.first { !$0.isCurrent })
+        let revoke = Task { await cloud.directory.revokeDevice(old) }
         await fake.waitForDevicesRequest(2)
-        #expect(cloud.revokingDeviceId == "client-old")
+        #expect(cloud.directory.revokingDeviceId == "client-old")
         fake.releaseDevices(
             0,
             with: .success(ScriptedDeviceDirectory(
@@ -122,11 +122,11 @@ struct CloudDeviceManagementTests {
             "Core retries the held connect inside the confirmed removal"
         )
         #expect(opened == ["host-a"])
-        #expect(!cloud.isPresentingDevicesSheet)
-        #expect(cloud.removalRetryHostId == nil)
-        #expect(cloud.activeDeviceCount == 1)
-        #expect(cloud.activeDevices.map(\.clientId) == ["client-current"])
-        #expect(cloud.isConnectingHostId == nil)
+        #expect(!cloud.directory.isPresentingDevicesSheet)
+        #expect(cloud.directory.removalRetryHostId == nil)
+        #expect(cloud.directory.activeDeviceCount == 1)
+        #expect(cloud.directory.activeDevices.map(\.clientId) == ["client-current"])
+        #expect(cloud.directory.isConnectingHostId == nil)
     }
 
     @Test("revoking a device without a pending connect keeps the sheet open")
@@ -144,7 +144,7 @@ struct CloudDeviceManagementTests {
         let cloud = CloudTestFixtures.model(fake)
         await cloud.restore()
 
-        cloud.openDevicesSheet()
+        cloud.directory.openDevicesSheet()
         await fake.waitForDevicesRequest(1)
         fake.releaseDevices(
             0,
@@ -154,14 +154,14 @@ struct CloudDeviceManagementTests {
                 activeCount: 2
             ))
         )
-        await waitUntil { !cloud.isLoadingDevices }
+        await waitUntil { !cloud.directory.isLoadingDevices }
 
         fake.onRevokeCloudDevice = { id in
             fake.devices.removeAll { $0.clientId == id }
             fake.activeDeviceCount = 1
         }
-        let old = try #require(cloud.activeDevices.first { !$0.isCurrent })
-        let revoke = Task { await cloud.revokeDevice(old) }
+        let old = try #require(cloud.directory.activeDevices.first { !$0.isCurrent })
+        let revoke = Task { await cloud.directory.revokeDevice(old) }
         await fake.waitForDevicesRequest(2)
         fake.releaseDevices(
             0,
@@ -175,9 +175,9 @@ struct CloudDeviceManagementTests {
 
         #expect(fake.revokedDeviceIds == ["client-old"])
         #expect(fake.connectHostIds.isEmpty, "no pending host, so no automatic connect")
-        #expect(cloud.isPresentingDevicesSheet)
-        #expect(cloud.activeDeviceCount == 1)
-        #expect(cloud.activeDevices.map(\.clientId) == ["client-current"])
+        #expect(cloud.directory.isPresentingDevicesSheet)
+        #expect(cloud.directory.activeDeviceCount == 1)
+        #expect(cloud.directory.activeDevices.map(\.clientId) == ["client-current"])
     }
 
     @Test("quota recovery is one Core revocation call; Core owns the retry sequence")
@@ -200,18 +200,18 @@ struct CloudDeviceManagementTests {
         var opened: [String] = []
         cloud.onOpenHost = { opened.append($0) }
         await cloud.restore()
-        let eligible = try #require(cloud.directory.hosts.first { $0.hostId == "host-a" })
+        let eligible = try #require(cloud.directory.state.hosts.first { $0.hostId == "host-a" })
 
-        await cloud.connect(eligible)
-        #expect(cloud.removalRetryHostId == "host-a")
+        await cloud.directory.connect(eligible)
+        #expect(cloud.directory.removalRetryHostId == "host-a")
         #expect(fake.connectHostIds == ["host-a"])
 
         fake.connectError = nil
         fake.connectGateEnabled = false
-        let old = try #require(cloud.activeDevices.first { !$0.isCurrent })
+        let old = try #require(cloud.directory.activeDevices.first { !$0.isCurrent })
         // The shell dispatches the removal once and renders Core's projection;
         // it never issues a second connect of its own.
-        await cloud.revokeDevice(old)
+        await cloud.directory.revokeDevice(old)
 
         #expect(fake.revokedDeviceIds == ["client-old"])
         #expect(
@@ -219,8 +219,8 @@ struct CloudDeviceManagementTests {
             "exactly one retry, performed by Core after the confirmed removal"
         )
         #expect(opened == ["host-a"])
-        #expect(cloud.removalRetryHostId == nil)
-        #expect(!cloud.isPresentingDevicesSheet)
+        #expect(cloud.directory.removalRetryHostId == nil)
+        #expect(!cloud.directory.isPresentingDevicesSheet)
     }
 
     @Test("a failed device read with no rows is unavailable, never the empty state")
@@ -232,27 +232,27 @@ struct CloudDeviceManagementTests {
         await cloud.restore()
 
         fake.devicesError = ShellError(.unavailable)
-        await cloud.loadDevices()
-        #expect(cloud.devicesPresentation == .unavailable(.unavailable))
-        #expect(cloud.devicesErrorCode == .unavailable)
-        #expect(cloud.activeDevices.isEmpty)
-        #expect(!cloud.isLoadingDevices)
+        await cloud.directory.loadDevices()
+        #expect(cloud.directory.devicesPresentation == .unavailable(.unavailable))
+        #expect(cloud.directory.devicesErrorCode == .unavailable)
+        #expect(cloud.directory.activeDevices.isEmpty)
+        #expect(!cloud.directory.isLoadingDevices)
 
         // Only a successful empty read may present the empty state.
         fake.devicesError = nil
-        await cloud.loadDevices()
-        #expect(cloud.devicesPresentation == .empty)
-        #expect(cloud.devicesErrorCode == nil)
+        await cloud.directory.loadDevices()
+        #expect(cloud.directory.devicesPresentation == .empty)
+        #expect(cloud.directory.devicesErrorCode == nil)
 
         // Inactive rows alone are not an active-device list; a failure on top of
         // them is still an error, not "No active devices".
         let revoked = CloudTestFixtures.device(id: "client-revoked", state: .revoked)
         fake.devices = [revoked]
-        await cloud.loadDevices()
-        #expect(cloud.devicesPresentation == .empty)
+        await cloud.directory.loadDevices()
+        #expect(cloud.directory.devicesPresentation == .empty)
         fake.devicesError = ShellError(.timeout)
-        await cloud.loadDevices()
-        #expect(cloud.devicesPresentation == .unavailable(.timeout))
+        await cloud.directory.loadDevices()
+        #expect(cloud.directory.devicesPresentation == .unavailable(.timeout))
 
         // A failed refresh keeps already loaded rows and surfaces the error.
         fake.devices = [
@@ -262,13 +262,13 @@ struct CloudDeviceManagementTests {
         fake.deviceLimit = 2
         fake.activeDeviceCount = 1
         fake.devicesError = nil
-        await cloud.loadDevices()
-        #expect(cloud.devicesPresentation == .list)
+        await cloud.directory.loadDevices()
+        #expect(cloud.directory.devicesPresentation == .list)
         fake.devicesError = ShellError(.timeout)
-        await cloud.loadDevices()
-        #expect(cloud.devicesPresentation == .list)
-        #expect(cloud.devicesErrorCode == .timeout)
-        #expect(cloud.activeDevices.map(\.clientId) == ["client-current"])
+        await cloud.directory.loadDevices()
+        #expect(cloud.directory.devicesPresentation == .list)
+        #expect(cloud.directory.devicesErrorCode == .timeout)
+        #expect(cloud.directory.activeDevices.map(\.clientId) == ["client-current"])
     }
 
     @Test("a slow pre-revoke read cannot overwrite the post-revoke device list")
@@ -290,20 +290,20 @@ struct CloudDeviceManagementTests {
         var opened: [String] = []
         cloud.onOpenHost = { opened.append($0) }
         await cloud.restore()
-        let eligible = try #require(cloud.directory.hosts.first { $0.hostId == "host-a" })
-        await cloud.connect(eligible)
+        let eligible = try #require(cloud.directory.state.hosts.first { $0.hostId == "host-a" })
+        await cloud.directory.connect(eligible)
         await fake.waitForDevicesRequest(1)
         fake.releaseDevices(
             0,
             with: .success(ScriptedDeviceDirectory(devices: [current, old], limit: 2, activeCount: 2))
         )
-        await waitUntil { !cloud.isLoadingDevices }
-        #expect(cloud.devicesPresentation == .list)
+        await waitUntil { !cloud.directory.isLoadingDevices }
+        #expect(cloud.directory.devicesPresentation == .list)
 
         // Pull-to-refresh (request 2) starts before the revocation and is slow.
-        let slow = Task { await cloud.loadDevices() }
+        let slow = Task { await cloud.directory.loadDevices() }
         await fake.waitForDevicesRequest(2)
-        #expect(cloud.isLoadingDevices)
+        #expect(cloud.directory.isLoadingDevices)
 
         fake.connectError = nil
         fake.connectGateEnabled = false
@@ -311,7 +311,7 @@ struct CloudDeviceManagementTests {
             fake?.devices.removeAll { $0.clientId == id }
             fake?.activeDeviceCount = 1
         }
-        let revoke = Task { await cloud.revokeDevice(old) }
+        let revoke = Task { await cloud.directory.revokeDevice(old) }
         await fake.waitForDevicesRequest(3)
 
         // The revocation's post-revoke read finishes first (request 3).
@@ -320,10 +320,10 @@ struct CloudDeviceManagementTests {
             with: .success(ScriptedDeviceDirectory(devices: [current], limit: 2, activeCount: 1))
         )
         await revoke.value
-        #expect(cloud.activeDevices.map(\.clientId) == ["client-current"])
-        #expect(cloud.activeDeviceCount == 1)
+        #expect(cloud.directory.activeDevices.map(\.clientId) == ["client-current"])
+        #expect(cloud.directory.activeDeviceCount == 1)
         #expect(opened == ["host-a"])
-        #expect(!cloud.isLoadingDevices)
+        #expect(!cloud.directory.isLoadingDevices)
 
         // The slow pre-revoke list now returns; it must be ignored.
         fake.releaseDevices(
@@ -333,13 +333,13 @@ struct CloudDeviceManagementTests {
         await slow.value
 
         #expect(
-            cloud.activeDevices.map(\.clientId) == ["client-current"],
+            cloud.directory.activeDevices.map(\.clientId) == ["client-current"],
             "a pre-revoke read must not resurrect a revoked device"
         )
-        #expect(cloud.activeDeviceCount == 1)
-        #expect(cloud.deviceLimit == 2)
-        #expect(cloud.devicesErrorCode == nil)
-        #expect(!cloud.isLoadingDevices)
+        #expect(cloud.directory.activeDeviceCount == 1)
+        #expect(cloud.directory.deviceLimit == 2)
+        #expect(cloud.directory.devicesErrorCode == nil)
+        #expect(!cloud.directory.isLoadingDevices)
     }
 
     @Test("a stale device-read failure cannot set an error after a newer success")
@@ -353,13 +353,13 @@ struct CloudDeviceManagementTests {
         fake.activeDeviceCount = 1
         let cloud = CloudTestFixtures.model(fake)
         await cloud.restore()
-        await cloud.loadDevices()
-        #expect(cloud.devicesPresentation == .list)
+        await cloud.directory.loadDevices()
+        #expect(cloud.directory.devicesPresentation == .list)
 
         fake.devicesGateEnabled = true
-        let older = Task { await cloud.loadDevices() }
+        let older = Task { await cloud.directory.loadDevices() }
         await fake.waitForDevicesRequest(2)
-        let newer = Task { await cloud.loadDevices() }
+        let newer = Task { await cloud.directory.loadDevices() }
         await fake.waitForDevicesRequest(3)
 
         // The newer read succeeds first; the older read then fails.
@@ -368,16 +368,16 @@ struct CloudDeviceManagementTests {
             with: .success(ScriptedDeviceDirectory(devices: [current], limit: 3, activeCount: 1))
         )
         await newer.value
-        #expect(cloud.devicesErrorCode == nil)
-        #expect(!cloud.isLoadingDevices)
+        #expect(cloud.directory.devicesErrorCode == nil)
+        #expect(!cloud.directory.isLoadingDevices)
 
         fake.releaseDevices(0, with: .failure(ShellError(.unavailable)))
         await older.value
 
-        #expect(cloud.devicesErrorCode == nil, "a stale failure must not raise an error")
-        #expect(cloud.devicesPresentation == .list)
-        #expect(cloud.activeDevices.map(\.clientId) == ["client-current"])
-        #expect(!cloud.isLoadingDevices)
+        #expect(cloud.directory.devicesErrorCode == nil, "a stale failure must not raise an error")
+        #expect(cloud.directory.devicesPresentation == .list)
+        #expect(cloud.directory.activeDevices.map(\.clientId) == ["client-current"])
+        #expect(!cloud.directory.isLoadingDevices)
     }
 
     @Test("a revoked session clears device management state and dismisses the sheet")
@@ -393,20 +393,20 @@ struct CloudDeviceManagementTests {
         fake.activeDeviceCount = 2
         let cloud = CloudTestFixtures.model(fake)
         await cloud.restore()
-        cloud.openDevicesSheet()
+        cloud.directory.openDevicesSheet()
         await fake.waitForDevicesRequest(1)
-        await waitUntil { cloud.activeDevices.count == 2 }
-        #expect(cloud.isPresentingDevicesSheet)
+        await waitUntil { cloud.directory.activeDevices.count == 2 }
+        #expect(cloud.directory.isPresentingDevicesSheet)
 
         fake.devicesError = ShellError(.unauthorized)
-        await cloud.loadDevices()
+        await cloud.directory.loadDevices()
 
         #expect(cloud.phase == .signedOut)
-        #expect(!cloud.isPresentingDevicesSheet)
-        #expect(cloud.removalRetryHostId == nil)
-        #expect(cloud.devices.isEmpty)
-        #expect(cloud.devicesErrorCode == nil)
-        #expect(cloud.devicesPresentation == .empty)
+        #expect(!cloud.directory.isPresentingDevicesSheet)
+        #expect(cloud.directory.removalRetryHostId == nil)
+        #expect(cloud.directory.devices.isEmpty)
+        #expect(cloud.directory.devicesErrorCode == nil)
+        #expect(cloud.directory.devicesPresentation == .empty)
     }
 
     @Test("signing out clears device management state and dismisses the sheet")
@@ -419,18 +419,18 @@ struct CloudDeviceManagementTests {
         fake.activeDeviceCount = 1
         let cloud = CloudTestFixtures.model(fake)
         await cloud.restore()
-        cloud.openDevicesSheet()
+        cloud.directory.openDevicesSheet()
         await fake.waitForDevicesRequest(1)
-        await waitUntil { cloud.activeDevices.count == 1 }
+        await waitUntil { cloud.directory.activeDevices.count == 1 }
 
         await cloud.signOut()
 
         #expect(cloud.phase == .signedOut)
-        #expect(!cloud.isPresentingDevicesSheet)
-        #expect(cloud.removalRetryHostId == nil)
-        #expect(cloud.devices.isEmpty)
-        #expect(cloud.devicesErrorCode == nil)
-        #expect(cloud.isLoadingDevices == false)
+        #expect(!cloud.directory.isPresentingDevicesSheet)
+        #expect(cloud.directory.removalRetryHostId == nil)
+        #expect(cloud.directory.devices.isEmpty)
+        #expect(cloud.directory.devicesErrorCode == nil)
+        #expect(cloud.directory.isLoadingDevices == false)
     }
 
     @Test("offline host removal refreshes the directory and surfaces failures")
@@ -440,26 +440,26 @@ struct CloudDeviceManagementTests {
         fake.hosts = [CloudTestFixtures.host(id: "host-a", access: "ready", online: false)]
         let cloud = CloudTestFixtures.model(fake)
         await cloud.restore()
-        let offline = try #require(cloud.directory.hosts.first)
+        let offline = try #require(cloud.directory.state.hosts.first)
         fake.onRemoveCloudHost = { _ in
             fake.hosts = [CloudTestFixtures.host(id: "host-b", access: "ready")]
         }
 
-        await cloud.removeHost(offline)
+        await cloud.directory.removeHost(offline)
 
         #expect(fake.removedHostIds == ["host-a"])
-        #expect(cloud.directory.hosts.map(\.hostId) == ["host-b"])
-        #expect(cloud.removingHostId == nil)
+        #expect(cloud.directory.state.hosts.map(\.hostId) == ["host-b"])
+        #expect(cloud.directory.removingHostId == nil)
         #expect(cloud.errorCode == nil)
 
         fake.removeHostError = ShellError(.unavailable)
-        let remaining = try #require(cloud.directory.hosts.first)
-        await cloud.removeHost(remaining)
+        let remaining = try #require(cloud.directory.state.hosts.first)
+        await cloud.directory.removeHost(remaining)
 
         #expect(fake.removedHostIds == ["host-a", "host-b"])
         #expect(cloud.errorCode == .unavailable)
-        #expect(cloud.directory.hosts.map(\.hostId) == ["host-b"])
-        #expect(cloud.removingHostId == nil)
+        #expect(cloud.directory.state.hosts.map(\.hostId) == ["host-b"])
+        #expect(cloud.directory.removingHostId == nil)
     }
 
     @Test("a refused removal target explains the console review instead of generic conflict copy")
@@ -469,31 +469,31 @@ struct CloudDeviceManagementTests {
         fake.hosts = [CloudTestFixtures.host(id: "host-a", access: "ready", online: false)]
         let cloud = CloudTestFixtures.model(fake)
         await cloud.restore()
-        let offline = try #require(cloud.directory.hosts.first)
+        let offline = try #require(cloud.directory.state.hosts.first)
 
         // Core classifies target_verification_required / binding_mismatch /
         // target_mismatch as `.removalReviewRequired`, so iOS renders the Cloud
         // console review guidance directly from the error code without a
         // separate boolean flag.
         fake.removeHostError = ShellError(.removalReviewRequired)
-        await cloud.removeHost(offline)
+        await cloud.directory.removeHost(offline)
 
         #expect(cloud.errorCode == .removalReviewRequired)
-        #expect(cloud.directoryErrorKey == .cloudHostRemoveReview)
+        #expect(cloud.directory.errorKey == .cloudHostRemoveReview)
         #expect(
-            cloud.directory.hosts.map(\.hostId) == ["host-a"],
+            cloud.directory.state.hosts.map(\.hostId) == ["host-a"],
             "the row stays visible until a fresh directory read confirms removal"
         )
 
         // A directory refresh clears the review guidance for the new read.
-        await cloud.refreshDirectory()
-        #expect(cloud.directoryErrorKey == nil)
+        await cloud.directory.refreshDirectory()
+        #expect(cloud.directory.errorKey == nil)
 
         // Other removal failures keep their normal error mapping.
         fake.removeHostError = ShellError(.timeout)
-        await cloud.removeHost(offline)
+        await cloud.directory.removeHost(offline)
         #expect(cloud.errorCode == .timeout)
-        #expect(cloud.directoryErrorKey == .errorTimeout)
+        #expect(cloud.directory.errorKey == .errorTimeout)
     }
 
     @Test("a failed device read uses Cloud reachability copy, not Host wording")
@@ -505,32 +505,32 @@ struct CloudDeviceManagementTests {
         await cloud.restore()
 
         fake.devicesError = ShellError(.timeout)
-        await cloud.loadDevices()
-        #expect(cloud.devicesErrorCode == .timeout)
+        await cloud.directory.loadDevices()
+        #expect(cloud.directory.devicesErrorCode == .timeout)
         #expect(
-            cloud.devicesErrorKey == .cloudUnavailable,
+            cloud.directory.devicesErrorKey == .cloudUnavailable,
             "a Cloud device read timeout must not say 'The Host did not respond in time.'"
         )
 
         fake.devicesError = ShellError(.unavailable)
-        await cloud.loadDevices()
-        #expect(cloud.devicesErrorCode == .unavailable)
+        await cloud.directory.loadDevices()
+        #expect(cloud.directory.devicesErrorCode == .unavailable)
         #expect(
-            cloud.devicesErrorKey == .cloudUnavailable,
+            cloud.directory.devicesErrorKey == .cloudUnavailable,
             "a Cloud device read outage must not say 'This feature is not available yet.'"
         )
 
         fake.devicesError = ShellError(.hostOffline)
-        await cloud.loadDevices()
-        #expect(cloud.devicesErrorKey == .cloudUnavailable)
+        await cloud.directory.loadDevices()
+        #expect(cloud.directory.devicesErrorKey == .cloudUnavailable)
 
         // Errors whose shared copy already fits keep it.
         fake.devicesError = ShellError(.conflict)
-        await cloud.loadDevices()
-        #expect(cloud.devicesErrorKey == .errorConflict)
+        await cloud.directory.loadDevices()
+        #expect(cloud.directory.devicesErrorKey == .errorConflict)
         fake.devicesError = ShellError(.internal)
-        await cloud.loadDevices()
-        #expect(cloud.devicesErrorKey == .errorInternal)
+        await cloud.directory.loadDevices()
+        #expect(cloud.directory.devicesErrorKey == .errorInternal)
     }
 }
 
@@ -589,7 +589,7 @@ struct CloudDeviceManagementWiringTests {
     @Test("the devices sheet renders an error with retry instead of the empty state")
     func devicesSheetRendersUnavailableState() throws {
         let sheet = try source("Views/CloudDevicesSheet.swift")
-        #expect(sheet.contains("cloud.devicesPresentation"))
+        #expect(sheet.contains("cloud.directory.devicesPresentation"))
         #expect(sheet.contains("case .unavailable(let code):"))
         #expect(sheet.contains("cloudDevicesUnavailableTitle"))
         #expect(sheet.contains("cloud.devices.retry"))
@@ -600,7 +600,7 @@ struct CloudDeviceManagementWiringTests {
         )
         #expect(
             sheet.contains("surface: .cloudService")
-                && sheet.contains("cloud.devicesErrorKey"),
+                && sheet.contains("cloud.directory.devicesErrorKey"),
             "both device-sheet error surfaces must use Cloud wording"
         )
         #expect(
@@ -626,9 +626,9 @@ struct CloudDeviceManagementWiringTests {
             "host removal must present a confirmation"
         )
         #expect(view.contains("cloudHostRemoveConfirmMessage"))
-        let calls = view.components(separatedBy: "await cloud.removeHost(").count - 1
+        let calls = view.components(separatedBy: "await cloud.directory.removeHost(").count - 1
         #expect(calls == 1, "removal must have exactly one call site: the alert's confirm button")
-        let call = try #require(view.range(of: "await cloud.removeHost("))
+        let call = try #require(view.range(of: "await cloud.directory.removeHost("))
         #expect(
             call.lowerBound > alert.lowerBound,
             "the single removal call belongs to the confirmation alert"
@@ -648,7 +648,7 @@ struct CloudDeviceManagementWiringTests {
             "the host row must never request removal directly"
         )
         #expect(
-            view.contains("cloud.directoryErrorKey"),
+            view.contains("cloud.directory.errorKey"),
             "the directory banner must use the removal-aware error mapping"
         )
         #expect(

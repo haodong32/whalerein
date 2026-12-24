@@ -24,7 +24,7 @@ struct CloudSignInRootView: View {
                 if let hostName = cloud.autoConnectingHostName {
                     CloudAutoConnectingView(
                         hostName: hostName,
-                        onShowAllHosts: { cloud.showAllHosts() }
+                        onShowAllHosts: { cloud.directory.showAllHosts() }
                     )
                     .navigationTitle("")
                     .inlineNavigationTitle()

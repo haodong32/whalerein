@@ -50,7 +50,7 @@ struct CloudHostSwitcherPresentationTests {
     @Test("a failed switch surfaces the error without offering quota recovery")
     func failedSwitchSurfacesError() async throws {
         let (cloud, fake) = try await twoEligibleHostsModel()
-        let host = try #require(cloud.directory.hosts.first { $0.hostId == "host-b" })
+        let host = try #require(cloud.directory.state.hosts.first { $0.hostId == "host-b" })
         var presentation = CloudHostSwitcherPresentation(cloud: cloud, pairedHostIds: [])
         #expect(presentation.feedback == nil)
         #expect(presentation.eligibleHosts.map(\.hostId) == ["host-b", "host-c"])
@@ -58,7 +58,7 @@ struct CloudHostSwitcherPresentationTests {
         #expect(!presentation.isSwitchDisabled(for: host))
 
         fake.connectError = ShellError(.timeout)
-        await cloud.connect(host)
+        await cloud.directory.connect(host)
         presentation = CloudHostSwitcherPresentation(cloud: cloud, pairedHostIds: [])
 
         #expect(fake.connectHostIds == ["host-b"])
@@ -74,14 +74,14 @@ struct CloudHostSwitcherPresentationTests {
     @Test("a quota failure surfaces the devices-sheet recovery action")
     func quotaFailureOffersDevicesRecovery() async throws {
         let (cloud, fake) = try await twoEligibleHostsModel()
-        let host = try #require(cloud.directory.hosts.first { $0.hostId == "host-b" })
+        let host = try #require(cloud.directory.state.hosts.first { $0.hostId == "host-b" })
         fake.connectError = ShellError(.deviceQuotaExceeded)
 
-        await cloud.connect(host)
+        await cloud.directory.connect(host)
 
-        #expect(cloud.isPresentingDevicesSheet, "the paired root presents the shared devices sheet")
+        #expect(cloud.directory.isPresentingDevicesSheet, "the paired root presents the shared devices sheet")
         #expect(
-            cloud.removalRetryHostId == "host-b",
+            cloud.directory.removalRetryHostId == "host-b",
             "Core holds the retry and projects the blocked computer"
         )
         let presentation = CloudHostSwitcherPresentation(cloud: cloud, pairedHostIds: [])
@@ -109,8 +109,8 @@ struct CloudHostSwitcherPresentationTests {
         // A failed refresh keeps the rows for context but clears Core's
         // `directory_fresh`, so the switcher stops offering them.
         fake.hostsError = ShellError(.timeout)
-        await cloud.refreshDirectory()
-        #expect(!cloud.isDirectoryFresh)
+        await cloud.directory.refreshDirectory()
+        #expect(!cloud.directory.isFresh)
 
         presentation = CloudHostSwitcherPresentation(cloud: cloud, pairedHostIds: [])
         #expect(
@@ -121,7 +121,7 @@ struct CloudHostSwitcherPresentationTests {
         #expect(presentation.feedback?.offersManageDevices == false)
 
         fake.hostsError = nil
-        await cloud.refreshDirectory()
+        await cloud.directory.refreshDirectory()
         presentation = CloudHostSwitcherPresentation(cloud: cloud, pairedHostIds: [])
         #expect(presentation.feedback == nil)
         #expect(presentation.eligibleHosts.map(\.hostId) == ["host-b"])
@@ -143,7 +143,7 @@ struct CloudHostSwitcherPresentationTests {
 
         let hostB = try #require(hosts.first { $0.hostId == "host-b" })
         let hostC = try #require(hosts.first { $0.hostId == "host-c" })
-        let connect = Task { await cloud.connect(hostB) }
+        let connect = Task { await cloud.directory.connect(hostB) }
         await fake.waitForConnectStart()
 
         let presentation = CloudHostSwitcherPresentation(cloud: cloud, pairedHostIds: [])

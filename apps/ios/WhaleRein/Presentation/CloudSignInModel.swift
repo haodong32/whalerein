@@ -50,36 +50,16 @@ final class CloudSignInModel {
 
     /// Host auto-opened or auto-connected by the latest landing decision.
     /// Cold-start restore prefers this over stale shell last-session/default
-    /// fallbacks.
+    /// fallbacks. The runtime reads it to route the launched Host, so it stays
+    /// on the parent even though `CloudDirectoryModel` performs the landing.
     var autoOpenedHostId: String?
     /// Auto-connect (or device-removal retry) progress label.
     var autoConnectingHostName: String?
 
-    /// Presentation-only spinner for a directory dispatch. Core owns the read
-    /// and the freshness; the controller publishes its completion in one
-    /// transition, so this never gates a decision.
-    var isRefreshingDirectory = false
-    /// A directory read failed while no rows were retained. The unavailable
-    /// surface renders this code; the banner stays reserved for a failed
-    /// refresh that kept rows, matching the previous single-message surface.
-    var directoryReadErrorCode: ErrorCode?
-    /// Presentation-only connect marker: Core publishes the connect result in
-    /// one transition, so the row progress is local UI.
-    var connectingHostId: String?
-
-    // MARK: Device-management sheet presentation
-    //
-    // Which sheet is open, which row is busy and the last scoped error are UI.
-    // The device list, the quota and the retry sequence are Core's.
-
-    var isLoadingDevices = false
-    var revokingDeviceId: String?
-    var devicesErrorCode: ErrorCode?
-    var devicesErrorKey: L10nKey? {
-        devicesErrorCode.map { $0.errorKey(surface: .cloudService) }
-    }
-    var isPresentingDevicesSheet = false
-    var removingHostId: String?
+    /// Directory, landing and device-sheet presentation. The signed-in screens
+    /// read this child model; the parent composes it and keeps the sign-in
+    /// state machine and the session routing flags.
+    let directory: CloudDirectoryModel
 
     /// Transient OAuth phase owned by the system-sheet glue. When nil the phase
     /// comes straight from Core's projection.
@@ -87,13 +67,6 @@ final class CloudSignInModel {
     /// True while the system sheet owns the attempt. A completion that races a
     /// local cancellation is ignored instead of completing the old attempt.
     private var isAuthenticationActive = false
-    /// Presentation-only fence for the auto-route callback: opening another
-    /// computer or asking for the full picker invalidates a completion that is
-    /// still in flight. Core keeps owning the connect itself.
-    var autoRouteFence: UInt64 = 0
-    /// Presentation-only fence for device-list reads: a slower pre-revoke list
-    /// must not replace the post-revoke one.
-    var devicesFence: UInt64 = 0
 
     init(
         bridge: AppStateBridge,
@@ -106,6 +79,8 @@ final class CloudSignInModel {
         self.authenticator = authenticator ?? WebAuthenticationSessionRunner()
         self.fenceIsCurrent = fenceIsCurrent
         self.projection = bridge.cloudProjection
+        self.directory = CloudDirectoryModel()
+        self.directory.attach(owner: self)
     }
 
     // MARK: - Projection
@@ -132,41 +107,6 @@ final class CloudSignInModel {
     /// Cloud environment Core resolved from the opened instance.
     var environment: String { projection.environment }
     var isAuthPresented: Bool { authPresented }
-
-    /// Directory rows and load state. Core projects the rows and the freshness;
-    /// the presentation only decides which surface to render.
-    var directory: CloudDirectoryState {
-        guard projection.phase == .signedIn else { return .idle }
-        if !projection.directory.isEmpty { return .loaded(projection.directory) }
-        if isRefreshingDirectory { return .loading }
-        if let directoryReadErrorCode { return .unavailable(directoryReadErrorCode) }
-        if let errorCode { return .unavailable(errorCode) }
-        return projection.directoryFresh ? .empty : .loading
-    }
-    var directoryErrorKey: L10nKey? {
-        errorCode.map { $0.errorKey }
-    }
-    /// Core decides whether the visible rows may be acted on.
-    var isDirectoryFresh: Bool { projection.directoryFresh }
-    var isConnectingHostId: String? {
-        connectingHostId ?? projection.connectingHostId
-    }
-    /// Computer whose device-quota connect Core will retry after a removal.
-    var removalRetryHostId: String? { projection.removalRetry?.hostId }
-
-    var devices: [CloudClientDeviceInfo] { projection.devices }
-    var deviceLimit: UInt32 { projection.deviceLimit }
-    var activeDeviceCount: UInt32 { projection.activeDeviceCount }
-    var activeDevices: [CloudClientDeviceInfo] { devices.filter(\.isActive) }
-
-    /// What the signed-in device sheet renders for the current read state.
-    /// A failed read with no rows is `unavailable`, never `empty`, so an
-    /// offline or failing directory does not masquerade as an empty workspace.
-    var devicesPresentation: CloudDevicesPresentation {
-        if !activeDevices.isEmpty { return .list }
-        if let devicesErrorCode { return .unavailable(devicesErrorCode) }
-        return isLoadingDevices ? .loading : .empty
-    }
 
     func stillCurrent() -> Bool {
         fenceIsCurrent()
@@ -201,13 +141,7 @@ final class CloudSignInModel {
         isSigningOut = false
         autoOpenedHostId = nil
         autoConnectingHostName = nil
-        connectingHostId = nil
-        isPresentingDevicesSheet = false
-        revokingDeviceId = nil
-        removingHostId = nil
-        isLoadingDevices = false
-        devicesErrorCode = nil
-        directoryReadErrorCode = nil
+        directory.clearSessionPresentation()
     }
 
     // MARK: - Restore
@@ -239,7 +173,7 @@ final class CloudSignInModel {
             // revoked session can never auto-open or auto-connect a computer.
             await verifySession()
             guard stillCurrent(), projection.phase == .signedIn else { return }
-            await loadDirectory(allowAutoRoute: allowAutoRoute)
+            await directory.loadDirectory(allowAutoRoute: allowAutoRoute)
         } catch {
             guard stillCurrent() else { return }
             transientPhase = nil
@@ -289,7 +223,7 @@ final class CloudSignInModel {
             return
         }
         guard projection.phase == .signedIn, allowAutoRoute else { return }
-        await land()
+        await directory.land()
     }
 
     /// Apply a newer pushed Cloud projection without reading the network.
@@ -301,8 +235,22 @@ final class CloudSignInModel {
     }
 
     /// Explicit refresh of the directory. Never changes the signed-in account.
+    ///
+    /// The signed-in screens act on the composed `directory` child; this hook
+    /// stays on the parent for the runtime's projection-driven refresh.
     func refreshDirectory() async {
-        await loadDirectory()
+        await directory.refreshDirectory()
+    }
+
+    /// Composition forwarder for the paired-root surfaces that hold the sign-in
+    /// model rather than the directory child. Both intents are the directory
+    /// model's; the signed-in screens act on the child directly.
+    func connect(_ host: CloudDirectoryHostEntry) async {
+        await directory.connect(host)
+    }
+
+    func openDevicesSheet() {
+        directory.openDevicesSheet()
     }
 
     /// Verifies the retained session against Cloud. An offline failure keeps the
@@ -432,7 +380,7 @@ final class CloudSignInModel {
                 return
             }
             guard projection.phase == .signedIn else { return }
-            await loadDirectory(allowAutoRoute: true)
+            await directory.loadDirectory(allowAutoRoute: true)
         } catch {
             guard stillCurrent(), transientPhase == .completing else { return }
             transientPhase = nil

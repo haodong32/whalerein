@@ -40,14 +40,14 @@ struct CloudHostSwitcherPresentation: Equatable {
                 offersManageDevices: code == .deviceQuotaExceeded
             )
         }
-        connectingHostId = cloud.isConnectingHostId
+        connectingHostId = cloud.directory.isConnectingHostId
         // A stale directory cannot open or connect; offering its rows would
         // make the tap a silent no-op. The refresh error is surfaced instead.
-        guard cloud.isDirectoryFresh else {
+        guard cloud.directory.isFresh else {
             eligibleHosts = []
             return
         }
-        eligibleHosts = cloud.directory.hosts.filter { candidate in
+        eligibleHosts = cloud.directory.state.hosts.filter { candidate in
             !pairedHostIds.contains(candidate.hostId)
                 && candidate.access == .eligible(online: true)
         }

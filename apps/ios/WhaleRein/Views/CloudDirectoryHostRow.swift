@@ -39,7 +39,7 @@ struct CloudDirectoryHostRow: View {
                 } label: {
                     Label(L10n.cloudHostRemove.key, systemImage: "trash")
                 }
-                .disabled(cloud.removingHostId != nil)
+                .disabled(cloud.directory.removingHostId != nil)
             }
         }
         .accessibilityElement(children: .contain)
@@ -98,7 +98,7 @@ struct CloudDirectoryHostRow: View {
     }
 
     private var isConnecting: Bool {
-        cloud.isConnectingHostId == host.hostId
+        cloud.directory.isConnectingHostId == host.hostId
     }
 
     private var canActivate: Bool {
@@ -113,11 +113,11 @@ struct CloudDirectoryHostRow: View {
     }
 
     private var isActivationDisabled: Bool {
-        if !cloud.isDirectoryFresh {
+        if !cloud.directory.isFresh {
             return true
         }
         if case .eligible = host.access {
-            return cloud.isConnectingHostId != nil
+            return cloud.directory.isConnectingHostId != nil
         }
         return false
     }
@@ -125,9 +125,9 @@ struct CloudDirectoryHostRow: View {
     private func activate() {
         switch host.access {
         case .authorized:
-            cloud.openHost(host)
+            cloud.directory.openHost(host)
         case .eligible(let online) where online:
-            Task { await cloud.connect(host) }
+            Task { await cloud.directory.connect(host) }
         case .eligible, .unavailable:
             break
         }

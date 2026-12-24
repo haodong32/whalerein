@@ -127,14 +127,14 @@ enum OnboardingBucketFixtures {
     // Core owns every Cloud decision, so a fixture stages the presentation from
     // the projection Core would publish instead of replaying a local reducer.
     // The stub service carries that projection; the model reads it on init and
-    // the DEBUG-only `testStagePresentation` seam sets the transient OAuth
+    // the DEBUG-only `CloudModelTestSeam` sets the transient OAuth
     // phase and localized error the screen renders.
 
     /// Signed-out welcome model. `errorCode` covers the sign-in error banner;
     /// the phase stays `.signedOut` so the welcome page is still rendered.
     static func signedOutModel(errorCode: ErrorCode? = nil) -> CloudSignInModel {
         let model = makeCloudModel()
-        model.testStagePresentation(errorCode: errorCode)
+        CloudModelTestSeam.stagePresentation(model, errorCode: errorCode)
         return model
     }
 
@@ -142,13 +142,13 @@ enum OnboardingBucketFixtures {
         let model = makeCloudModel()
         switch phase {
         case .starting:
-            model.testStagePresentation(phase: .starting)
+            CloudModelTestSeam.stagePresentation(model, phase: .starting)
         case .authorizing:
-            model.testStagePresentation(phase: .authorizing, authPresented: true)
+            CloudModelTestSeam.stagePresentation(model, phase: .authorizing, authPresented: true)
         case .completing:
-            model.testStagePresentation(phase: .completing, authPresented: true)
+            CloudModelTestSeam.stagePresentation(model, phase: .completing, authPresented: true)
         case .restoring:
-            model.testStagePresentation(phase: .restoring)
+            CloudModelTestSeam.stagePresentation(model, phase: .restoring)
         case .signedOut, .signedIn:
             break
         }
@@ -169,7 +169,7 @@ enum OnboardingBucketFixtures {
             // No completed read yet: Core projects empty, not-fresh rows and
             // the refresh control is disabled while the read is in flight.
             let model = makeCloudModel(cloud: cloudSnapshot(account: account))
-            model.isRefreshingDirectory = true
+            model.directory.isRefreshing = true
             return model
         case .empty:
             return makeCloudModel(
@@ -283,7 +283,8 @@ enum OnboardingBucketFixtures {
             fence: CloudSignInFence(instanceId: "cloud-production", activationGeneration: 0)
         )
         if errorCode != nil || directoryError != nil {
-            model.testStagePresentation(
+            CloudModelTestSeam.stagePresentation(
+                model,
                 errorCode: errorCode,
                 directoryError: directoryError
             )
