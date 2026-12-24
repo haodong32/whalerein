@@ -106,7 +106,13 @@ enum LogRedactor {
         "operation",
         "screen",
         "mode",
-        "attempt"
+        "attempt",
+        // Stable reason a transition happened (for example the CA reload that
+        // rebuilt a Standalone pairing bridge). Never carries user content.
+        "cause",
+        // Developer-only scenario id from `-ui-scenario`; used to report a
+        // scenario Core refused to construct.
+        "scenario"
     ]
 
     /// Values longer than this are truncated; identifiers should be hashed

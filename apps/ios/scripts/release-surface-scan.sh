@@ -51,7 +51,7 @@ if ! xcodebuild \
   -configuration Release \
   -destination "${DESTINATION}" \
   -derivedDataPath "${DERIVED}" \
-  "${SPM_ARGS[@]}" \
+  ${SPM_ARGS[@]+"${SPM_ARGS[@]}"} \
   ARCHS=arm64 \
   build >"${BUILD_LOG}" 2>&1; then
   tail -n 120 "${BUILD_LOG}" >&2
