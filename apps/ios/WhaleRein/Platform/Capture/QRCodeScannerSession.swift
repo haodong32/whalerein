@@ -95,26 +95,120 @@ protocol QRCodeCapturing: AnyObject {
     func end()
 }
 
-/// AVFoundation-backed implementation. All session mutation happens on a
-/// private serial queue; only the payload callback hops to the main actor.
+/// Low-level capture session driver owned by `QRCaptureSessionCoordinator` on
+/// its serial queue. Separating the AVFoundation calls behind this seam lets
+/// unit tests verify idempotent start/stop, rapid `begin -> end -> begin`
+/// ordering, and interruption/error recovery without camera hardware.
+protocol QRCaptureSessionDriving: AnyObject, Sendable {
+    var isRunning: Bool { get }
+    func configure() -> Bool
+    func startRunning()
+    func stopRunning()
+}
+
+/// Serial-queue state machine for a single reusable capture session. All
+/// methods must be called on the owning serial queue so configuration,
+/// start/stop, and error recovery execute strictly in FIFO order.
+final class QRCaptureSessionCoordinator: @unchecked Sendable {
+    private let driver: any QRCaptureSessionDriving
+    private(set) var isConfigured = false
+    private(set) var shouldRun = false
+
+    init(driver: any QRCaptureSessionDriving) {
+        self.driver = driver
+    }
+
+    func begin() {
+        shouldRun = true
+        if !isConfigured {
+            guard driver.configure() else { return }
+            isConfigured = true
+        }
+        if !driver.isRunning {
+            driver.startRunning()
+        }
+    }
+
+    func end() {
+        shouldRun = false
+        if driver.isRunning {
+            driver.stopRunning()
+        }
+    }
+
+    func recoverIfNeeded() {
+        guard shouldRun, isConfigured, !driver.isRunning else { return }
+        driver.startRunning()
+    }
+}
+
+/// AVFoundation-backed implementation. Owns one reusable `AVCaptureSession` and
+/// one permanently bound `AVCaptureVideoPreviewLayer` for its lifetime so
+/// pausing/resuming never tears down or swaps the preview layer. All session
+/// mutations serialize on `sessionQueue`, and only payload delivery hops back
+/// to the main actor.
 @MainActor
 final class AVCaptureQRCodeScanner: QRCodeCapturing {
     private let sessionQueue = DispatchQueue(label: "com.whalerein.ios.qr-capture")
-    private var session: AVCaptureSession?
-    private var output: AVCaptureMetadataOutput?
-    private var delegate: MetadataDelegate?
-    private var layer: AVCaptureVideoPreviewLayer?
+    private let metadataQueue = DispatchQueue(label: "com.whalerein.ios.qr-metadata")
+    private let session: AVCaptureSession
+    private let preview: AVCaptureVideoPreviewLayer
+    private let coordinator: QRCaptureSessionCoordinator
+    private let delegate: MetadataDelegate
+    private var onPayload: (@MainActor (String) -> Void)?
+    private var notificationObservers: [NSObjectProtocol] = []
 
     private static var hasCameraDevice: Bool {
         AVCaptureDevice.default(for: .video) != nil
     }
 
-    var authorization: QRCameraAuthorization {
-        guard Self.hasCameraDevice else { return .unavailable }
+    /// Pure authorization probe that does not allocate an `AVCaptureSession` or
+    /// dispatch queue. Views call this during initialization instead of
+    /// constructing a throwaway scanner.
+    static var currentAuthorization: QRCameraAuthorization {
+        guard hasCameraDevice else { return .unavailable }
         return QRCameraAuthorization(AVCaptureDevice.authorizationStatus(for: .video))
     }
 
-    var previewLayer: CALayer? { layer }
+    init() {
+        let session = AVCaptureSession()
+        let preview = AVCaptureVideoPreviewLayer(session: session)
+        // The viewfinder should fill the rounded frame. Set here because the
+        // scanner view hosts a plain `CALayer` and must not downcast (the
+        // architecture gate forbids `as?` in views).
+        preview.videoGravity = .resizeAspectFill
+        let delegate = MetadataDelegate()
+        let driver = AVFoundationCaptureDriver(
+            session: session,
+            delegate: delegate,
+            metadataQueue: metadataQueue
+        )
+        let coordinator = QRCaptureSessionCoordinator(driver: driver)
+        self.session = session
+        self.preview = preview
+        self.delegate = delegate
+        self.coordinator = coordinator
+        delegate.onCode = { [weak self] value in
+            self?.onPayload?(value)
+        }
+        installSessionObservers()
+    }
+
+    deinit {
+        for observer in notificationObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        let coordinator = self.coordinator
+        sessionQueue.async {
+            coordinator.end()
+        }
+    }
+
+    var authorization: QRCameraAuthorization {
+        Self.currentAuthorization
+    }
+
+    var previewLayer: CALayer? { preview }
 
     func requestAuthorization() async -> QRCameraAuthorization {
         guard Self.hasCameraDevice else { return .unavailable }
@@ -135,64 +229,87 @@ final class AVCaptureQRCodeScanner: QRCodeCapturing {
 
     func begin(onPayload: @escaping @MainActor (String) -> Void) {
         guard authorization == .authorized else { return }
-        let delegate = MetadataDelegate(onPayload: onPayload)
-        self.delegate = delegate
-        let layer = AVCaptureVideoPreviewLayer()
-        // The viewfinder should fill the rounded frame. Set here because the
-        // scanner view hosts a plain `CALayer` and must not downcast (the
-        // architecture gate forbids `as?` in views).
-        layer.videoGravity = .resizeAspectFill
-        self.layer = layer
-        sessionQueue.async { [weak self] in
-            guard let self else { return }
-            let session = AVCaptureSession()
-            session.sessionPreset = .high
-            guard let device = AVCaptureDevice.default(for: .video),
-                  let input = try? AVCaptureDeviceInput(device: device),
-                  session.canAddInput(input) else {
-                return
-            }
-            session.addInput(input)
-            let output = AVCaptureMetadataOutput()
-            guard session.canAddOutput(output) else { return }
-            session.addOutput(output)
-            let queue = DispatchQueue(label: "com.whalerein.ios.qr-metadata")
-            output.setMetadataObjectsDelegate(delegate, queue: queue)
-            output.metadataObjectTypes = [.qr]
-            session.startRunning()
-            Task { @MainActor [weak self] in
-                guard let self, self.layer === layer else {
-                    self?.sessionQueue.async {
-                        if session.isRunning { session.stopRunning() }
-                    }
-                    return
-                }
-                self.session = session
-                self.output = output
-                layer.session = session
-            }
+        self.onPayload = onPayload
+        let coordinator = self.coordinator
+        sessionQueue.async {
+            coordinator.begin()
         }
     }
 
     func end() {
-        let session = self.session
-        self.session = nil
-        output = nil
-        layer?.session = nil
-        layer = nil
-        delegate = nil
-        guard let session else { return }
+        onPayload = nil
+        let coordinator = self.coordinator
         sessionQueue.async {
-            if session.isRunning { session.stopRunning() }
+            coordinator.end()
         }
     }
 
-    private final class MetadataDelegate: NSObject, AVCaptureMetadataOutputObjectsDelegate {
-        private let onPayload: @MainActor @Sendable (String) -> Void
-
-        init(onPayload: @escaping @MainActor @Sendable (String) -> Void) {
-            self.onPayload = onPayload
+    private func installSessionObservers() {
+        let center = NotificationCenter.default
+        let names: [Notification.Name] = [
+            AVCaptureSession.runtimeErrorNotification,
+            AVCaptureSession.interruptionEndedNotification,
+        ]
+        let queue = sessionQueue
+        let coordinator = self.coordinator
+        notificationObservers = names.map { name in
+            center.addObserver(forName: name, object: session, queue: nil) { _ in
+                queue.async {
+                    coordinator.recoverIfNeeded()
+                }
+            }
         }
+    }
+
+    private final class AVFoundationCaptureDriver: QRCaptureSessionDriving, @unchecked Sendable {
+        private let session: AVCaptureSession
+        private let delegate: MetadataDelegate
+        private let metadataQueue: DispatchQueue
+
+        init(
+            session: AVCaptureSession,
+            delegate: MetadataDelegate,
+            metadataQueue: DispatchQueue
+        ) {
+            self.session = session
+            self.delegate = delegate
+            self.metadataQueue = metadataQueue
+        }
+
+        var isRunning: Bool {
+            session.isRunning
+        }
+
+        func configure() -> Bool {
+            session.beginConfiguration()
+            defer { session.commitConfiguration() }
+            session.sessionPreset = .high
+            guard let device = AVCaptureDevice.default(for: .video),
+                  let input = try? AVCaptureDeviceInput(device: device),
+                  session.canAddInput(input) else {
+                return false
+            }
+            session.addInput(input)
+            let output = AVCaptureMetadataOutput()
+            guard session.canAddOutput(output) else { return false }
+            session.addOutput(output)
+            output.setMetadataObjectsDelegate(delegate, queue: metadataQueue)
+            guard output.availableMetadataObjectTypes.contains(.qr) else { return false }
+            output.metadataObjectTypes = [.qr]
+            return true
+        }
+
+        func startRunning() {
+            session.startRunning()
+        }
+
+        func stopRunning() {
+            session.stopRunning()
+        }
+    }
+
+    private final class MetadataDelegate: NSObject, AVCaptureMetadataOutputObjectsDelegate, @unchecked Sendable {
+        var onCode: (@MainActor @Sendable (String) -> Void)?
 
         func metadataOutput(
             _ output: AVCaptureMetadataOutput,
@@ -205,7 +322,8 @@ final class AVCaptureQRCodeScanner: QRCodeCapturing {
                       let value = code.stringValue else { continue }
                 // The delegate runs on the metadata queue; recognition and the
                 // flow model are main-actor isolated.
-                Task { @MainActor in onPayload(value) }
+                let handler = onCode
+                Task { @MainActor in handler?(value) }
                 return
             }
         }
