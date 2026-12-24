@@ -646,21 +646,11 @@ impl Core {
     /// Read the currently eligible Agents that advertise session creation.
     pub async fn session_create_agents(&self, host_id: &str) -> CoreResult<Vec<SourceInstance>> {
         let catalog = self.list_sources(host_id).await?;
-        let mut agents = Vec::new();
-        for agent in catalog
+        Ok(catalog
             .instances
             .into_iter()
-            .filter(SourceInstance::eligible)
-        {
-            if self
-                .agent_capabilities(host_id, &agent.agent_id)
-                .await?
-                .session_create
-            {
-                agents.push(agent);
-            }
-        }
-        Ok(agents)
+            .filter(|agent| agent.eligible() && agent.capabilities.session_create)
+            .collect())
     }
 
     pub async fn session_create_supported(&self, host_id: &str) -> CoreResult<bool> {
@@ -713,9 +703,9 @@ impl Core {
 
     /// Create a session on one explicit source instance.
     ///
-    /// The selector resolves before any create command is journaled: zero
-    /// eligible instances are unavailable, one is used directly and several
-    /// require an explicit choice. A legacy peer accepts no selector.
+    /// When an explicit `instance_id` is supplied, submits `CreateSession` in
+    /// one round trip; Host Hub enforces Agent availability and `session_create`
+    /// capability. When omitted, resolves the sole eligible Agent first.
     pub async fn create_session_in(
         &self,
         host_id: &str,
@@ -723,14 +713,13 @@ impl Core {
         instance_id: Option<&str>,
     ) -> CoreResult<CommandHandle> {
         Self::validate_create_input(&input)?;
-        let agent_id = self.required_agent(host_id, instance_id).await?;
-        if !self
-            .agent_capabilities(host_id, &agent_id)
-            .await?
-            .session_create
-        {
-            return Err(CoreError::Unsupported);
-        }
+        let agent_id = match instance_id.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(explicit) => {
+                self.ensure_routing_version(host_id).await?;
+                explicit.to_owned()
+            }
+            None => self.required_agent(host_id, None).await?,
+        };
         let handle = self
             .control(
                 host_id,
@@ -746,7 +735,14 @@ impl Core {
                     )),
                 },
             )
-            .await?;
+            .await
+            .map_err(|error| {
+                if error.code() == "unsupported_capability" {
+                    CoreError::Unsupported
+                } else {
+                    error
+                }
+            })?;
         let handle = if handle.status == OnlineStatus::HostAccepted {
             self.await_command_terminal(host_id, handle).await?
         } else {
@@ -771,10 +767,9 @@ impl Core {
 
     /// Fork and resolve the confirmed child's working directory.
     ///
-    /// Fork creates a child that shares the parent's working directory; the
-    /// child summary is a second, best-effort read. Its failure cannot undo the
-    /// fork, so it is returned as an explicit error code next to the handle
-    /// rather than dropped.
+    /// When the `LifecycleReceipt` carries the confirmed child summary, the
+    /// directory is resolved with zero extra round trips and cached locally.
+    /// Otherwise falls back to a best-effort `get_session` read.
     pub async fn fork_session_outcome(&self, key: &SessionKey) -> CoreResult<ForkOutcome> {
         let handle = self.fork_session_receipt(key).await?;
         let created = handle.lifecycle_receipt.as_ref().is_some_and(|receipt| {
@@ -787,6 +782,27 @@ impl Core {
             working_directory_error: None,
         };
         if !created {
+            return Ok(outcome);
+        }
+        if let Some(summary) = outcome
+            .handle
+            .lifecycle_receipt
+            .as_ref()
+            .and_then(|receipt| receipt.session.as_deref())
+        {
+            if let Ok(sync) = self.sync_service() {
+                let _ = sync.store_sessions(
+                    &key.host_id,
+                    std::slice::from_ref(summary),
+                    "remote",
+                    true,
+                );
+            }
+            if !summary.cwd.is_empty() {
+                outcome.working_directory = Some(summary.cwd.clone());
+            } else {
+                outcome.working_directory_error = Some("not_available".into());
+            }
             return Ok(outcome);
         }
         let child = outcome
@@ -809,12 +825,26 @@ impl Core {
 
     async fn fork_session_receipt(&self, key: &SessionKey) -> CoreResult<CommandHandle> {
         self.authorized_session(key)?;
-        let agent = match self.required_session_agent(key).await {
-            Ok(agent) => agent,
+        let host = key.host_id.as_str();
+        let session_id = key.session_id.as_str();
+        let handle = match self
+            .control(
+                host,
+                RequestPayload {
+                    payload: Some(whalerein_proto::request_payload::Payload::ForkSession(
+                        whalerein_proto::ForkSession {
+                            session_id: session_id.to_owned(),
+                        },
+                    )),
+                },
+            )
+            .await
+        {
+            Ok(handle) => handle,
+            Err(error) if error.code() == "unsupported_capability" => {
+                return Err(CoreError::Unsupported);
+            }
             Err(error) if error.code() == "not_found" => {
-                // The authorized Host proved the parent is missing before a
-                // command existed. Preserve the lifecycle reason without
-                // minting a request or claiming a child.
                 return Ok(CommandHandle {
                     request_id: String::new(),
                     command_id: String::new(),
@@ -835,33 +865,13 @@ impl Core {
                         reconcile_mode: None,
                         reconcile_key: Some(key.session_id.clone()),
                         warning_detail: None,
+                        session: None,
                     }),
                     question_receipt: None,
                 });
             }
             Err(error) => return Err(error),
         };
-        if !self
-            .agent_capabilities(&key.host_id, &agent)
-            .await?
-            .session_fork
-        {
-            return Err(CoreError::Unsupported);
-        }
-        let host = key.host_id.as_str();
-        let session_id = key.session_id.as_str();
-        let handle = self
-            .control(
-                host,
-                RequestPayload {
-                    payload: Some(whalerein_proto::request_payload::Payload::ForkSession(
-                        whalerein_proto::ForkSession {
-                            session_id: session_id.to_owned(),
-                        },
-                    )),
-                },
-            )
-            .await?;
         let handle = if handle.status == OnlineStatus::HostAccepted {
             self.await_command_terminal(host, handle).await?
         } else {

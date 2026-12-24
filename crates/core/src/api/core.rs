@@ -17,11 +17,11 @@ use super::error::{CoreError, CoreResult};
 use super::instance::{ClientConfig, ClientService, Instance, InstanceSecrets};
 use super::types::{
     ApprovalInfo, CommandHandle, CreateSessionInput, DeliveryMode, HostCapabilities, HostInfo,
-    InvitationPreflight, LifecycleReceipt, ModelCatalog, ModelChoice, ModelSelectionReceipt,
-    OnlineStatus, PairingOutcome, PairingPrompt, PendingCommand, PendingQueue, PendingQueueAction,
-    QuestionAnswer, QuestionBatchInfo, QuestionPageInfo, QuestionPhase, RevocationOutcome,
-    RevocationRetention, RuntimeSnapshot, SessionInventoryRequest, SessionList, SessionListRequest,
-    SessionModel, SessionSummary, SourceCatalog, SourceInstance,
+    InvitationPreflight, LifecycleReceipt, ModelCatalog, OnlineStatus, PairingOutcome,
+    PairingPrompt, PendingCommand, PendingQueue, PendingQueueAction, QuestionAnswer,
+    QuestionBatchInfo, QuestionPageInfo, QuestionPhase, RevocationOutcome, RevocationRetention,
+    RuntimeSnapshot, SessionInventoryRequest, SessionList, SessionListRequest, SessionModel,
+    SessionSummary, SourceCatalog, SourceInstance,
 };
 use crate::access::{AccessClient, HostDirectoryPreview, WsSettings};
 use crate::api::{Cancellation, ConnectionSnapshot};

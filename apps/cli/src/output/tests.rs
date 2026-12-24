@@ -75,6 +75,7 @@ fn lifecycle_handle(disposition: &str) -> CommandHandle {
             reconcile_mode: (disposition == "UNKNOWN").then(|| "OPERATION_ID".into()),
             reconcile_key: (disposition == "UNKNOWN").then(|| "op-1".into()),
             warning_detail: None,
+            session: None,
         }),
         question_receipt: None,
     }

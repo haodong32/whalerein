@@ -2345,6 +2345,11 @@
                   "oneof": [
                     "warning_detail"
                   ]
+                },
+                "_session": {
+                  "oneof": [
+                    "session"
+                  ]
                 }
               },
               "fields": {
@@ -2395,6 +2400,13 @@
                 "warning_detail": {
                   "type": "string",
                   "id": 12,
+                  "options": {
+                    "proto3_optional": true
+                  }
+                },
+                "session": {
+                  "type": "SessionSummary",
+                  "id": 13,
                   "options": {
                     "proto3_optional": true
                   }
@@ -3345,6 +3357,14 @@
                   "type": "bool",
                   "id": 200
                 },
+                "model_catalog": {
+                  "type": "bool",
+                  "id": 201
+                },
+                "model_read": {
+                  "type": "bool",
+                  "id": 202
+                },
                 "pending_queue_read": {
                   "type": "bool",
                   "id": 280
@@ -3376,6 +3396,10 @@
                 "session_fork": {
                   "type": "bool",
                   "id": 300
+                },
+                "session_create": {
+                  "type": "bool",
+                  "id": 301
                 }
               }
             },

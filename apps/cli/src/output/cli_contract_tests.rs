@@ -23,6 +23,7 @@ fn lifecycle(reason: &str) -> CommandHandle {
             reconcile_mode: None,
             reconcile_key: None,
             warning_detail: None,
+            session: None,
         }),
         question_receipt: None,
     }

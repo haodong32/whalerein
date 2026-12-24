@@ -166,6 +166,7 @@ fn lifecycle_receipts_preserve_identity_and_reject_ambiguous_data() {
                 reconcile_mode: String::new(),
                 reconcile_key: String::new(),
                 warning_detail: None,
+                session: None,
             }),
         )
     };
@@ -222,6 +223,7 @@ fn fork_receipt_requires_distinct_parent_and_child() {
                 reconcile_mode: String::new(),
                 reconcile_key: String::new(),
                 warning_detail: None,
+                session: None,
             }),
         )
     };
@@ -883,6 +885,7 @@ fn unknown_status_with_an_unknown_lifecycle_receipt_is_recoverable() {
                     reconcile_mode: "OPERATION_ID".into(),
                     reconcile_key: "operation-1".into(),
                     warning_detail: None,
+                    session: None,
                 },
             ),
         ),
@@ -963,6 +966,7 @@ fn lifecycle_recovery_validates_kind_after_reopening_the_command_journal() {
                             reconcile_mode: String::new(),
                             reconcile_key: String::new(),
                             warning_detail: None,
+                            session: None,
                         },
                     ),
                 ),

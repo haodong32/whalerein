@@ -519,9 +519,8 @@ async fn approval_approve_submits_incomplete_and_complete_reviews_without_a_deta
             "{request}"
         );
         assert_eq!(host.commands_seen, commands_before + 1, "{request}");
-        // Routed approvals always re-read the live approval and verify the
-        // public digest before dispatch.
-        assert_eq!(host.approval_queries.len(), queries_before + 1, "{request}");
+        // Single-RTT approval dispatch does not issue a pre-flight GetApproval read.
+        assert_eq!(host.approval_queries.len(), queries_before, "{request}");
     }
     assert_eq!(f.access.host.lock().unwrap().approval_resolutions.len(), 4);
 }
@@ -554,7 +553,6 @@ async fn approval_approve_fails_closed_when_the_live_read_fails() {
     let host = f.access.host.lock().unwrap();
     assert!(host.approval_resolutions.is_empty());
     assert_eq!(host.commands_seen, commands_before);
-    assert!(!host.approval_queries.is_empty());
 }
 
 #[tokio::test]

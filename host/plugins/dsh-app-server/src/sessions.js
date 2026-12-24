@@ -117,11 +117,24 @@ export function createSessions(ctx, {
 } = {}) {
   const controller = ctx.get?.('sessionController') ?? ctx.sessionController
   const modelController = optionalService(ctx, 'modelController')
-  const readModelCatalog = typeof modelController?.catalog === 'function'
+  const rawReadModelCatalog = typeof modelController?.catalog === 'function'
     ? () => modelController.catalog()
     : typeof controller?.modelCatalog === 'function'
       ? () => controller.modelCatalog()
       : null
+  // Coalesce concurrent catalog reads (e.g. parallel model.list + model.read
+  // when opening the options sheet) without caching across calls.
+  let inFlightCatalog = null
+  const readModelCatalog = rawReadModelCatalog
+    ? () => {
+      if (!inFlightCatalog) {
+        inFlightCatalog = Promise.resolve()
+          .then(rawReadModelCatalog)
+          .finally(() => { inFlightCatalog = null })
+      }
+      return inFlightCatalog
+    }
+    : null
   const methods = {}
   const lifecycle = observeLifecycle(ctx)
   const waits = new WeakMap()
@@ -475,26 +488,30 @@ export function createSessions(ctx, {
     const provider = requiredString(params.provider, 'provider')
     const model = requiredString(params.model, 'model')
     const reasoningEffort = params.effort === undefined ? undefined : requiredString(params.effort, 'effort')
-    // A reported provider failure can be rejected before calling selectModel.
-    // An unavailable catalog alone does not establish whether the choice works.
-    const catalog = await Promise.resolve().then(() => readModelCatalog?.()).catch(() => null)
-    if (catalog?.failures?.some(failure => failure.id === provider)) {
-      throw rpcError(ERROR.INVALID_PARAMS, 'model provider is unavailable')
+    let value
+    try {
+      value = await controller.selectModel({
+        sessionId,
+        provider,
+        model,
+        ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+      })
+    } catch (error) {
+      // Only inspect the catalog when selectModel fails: DSH reports both
+      // unknown choices and provider outages as model-unavailable, so a
+      // complete catalog or reported provider failure classifies invalid input
+      // without paying a catalog read on the happy path.
+      const catalog = await Promise.resolve().then(() => readModelCatalog?.()).catch(() => null)
+      if (catalog?.failures?.some(failure => failure.id === provider)) {
+        throw rpcError(ERROR.INVALID_PARAMS, 'model provider is unavailable')
+      }
+      if (Array.isArray(catalog?.groups) && (catalog.failures?.length ?? 0) === 0 &&
+          !(catalog.default?.provider === provider && catalog.default?.model === model) &&
+          !catalog.groups.some(group => group.id === provider && group.models.some(item => item.id === model))) {
+        throw rpcError(ERROR.INVALID_PARAMS, 'unknown model selection')
+      }
+      throw error
     }
-    // The source reports both missing choices and provider outages as
-    // model-unavailable. A complete catalog can prove invalid input before
-    // attempting the mutation.
-    if (Array.isArray(catalog?.groups) && (catalog.failures?.length ?? 0) === 0 &&
-        !(catalog.default?.provider === provider && catalog.default?.model === model) &&
-        !catalog.groups.some(group => group.id === provider && group.models.some(item => item.id === model))) {
-      throw rpcError(ERROR.INVALID_PARAMS, 'unknown model selection')
-    }
-    const value = await controller.selectModel({
-      sessionId,
-      provider,
-      model,
-      ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
-    })
     return {
       selected: normalizeSelection(value.selected),
       effect_scope: MODEL_EFFECT,
