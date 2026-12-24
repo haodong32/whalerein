@@ -203,7 +203,7 @@ struct CloudPairedRootFeedbackWiringTests {
         #expect(list.contains("CloudHostSwitcherPresentation("))
         #expect(list.contains("SessionListCloudFeedbackSection("))
         #expect(list.contains(".cloudDevicesSheet(cloud)"))
-        #expect(list.contains("cloud?.openDevicesSheet()"))
+        #expect(list.contains("cloud?.directory.openDevicesSheet()"))
 
         let feedback = try iosSource("WhaleRein/Views/SessionListHeaderView.swift")
         #expect(feedback.contains("feedback.offersManageDevices"))
