@@ -309,6 +309,9 @@ extension TranscriptCollectionView {
             if !rowIds.isEmpty, anchor.state == .awaitingInitialLayout {
                 awaitingInitialReveal = true
                 collectionView?.alpha = 0
+                // Ensure a deferred reveal check runs even if geometry sampling
+                // already observed the viewport size before rows arrived.
+                scheduleBottomConvergence()
             } else {
                 // Readiness is about the transcript surface being laid out, not
                 // about how many rows the current projection exposes. A turn
@@ -562,7 +565,9 @@ extension TranscriptCollectionView {
         private func flushScheduledConvergence() {
             guard pendingConverge, let scrollHost else { return }
             guard anchor.state == .pinnedToBottom, !scrollHost.isUserInteracting else {
-                revealAfterInitialPin()
+                if awaitingInitialReveal, scrollHost.viewportHeight > 0 {
+                    revealAfterInitialPin()
+                }
                 return
             }
             pendingConverge = false
@@ -583,9 +588,8 @@ extension TranscriptCollectionView {
                     collectionView?.alpha = 1
                 }
             }
-            guard !didNotifyInitialLayoutReady else { return }
+            guard !didNotifyInitialLayoutReady, let callback = onInitialLayoutReady else { return }
             didNotifyInitialLayoutReady = true
-            guard let callback = onInitialLayoutReady else { return }
             if deferCallback {
                 DispatchQueue.main.async {
                     callback()

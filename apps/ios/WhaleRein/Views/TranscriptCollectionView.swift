@@ -171,6 +171,12 @@ final class TranscriptUIKitCollectionView: UICollectionView {
         }
     }
 
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        guard window != nil else { return }
+        sampleLayoutGeometry()
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
         refreshKeyboardBottomOverlap(notify: false)
