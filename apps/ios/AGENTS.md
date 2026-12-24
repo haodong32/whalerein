@@ -10,6 +10,8 @@
 - **One scenario source.** Debug, previews, and UI tests consume Rust built-in scenarios (`-ui-scenario <id>`) through `Debug/Scenario/ScenarioCatalog.swift`.
 - **Build channels, not `DEBUG`, gate capabilities.** `Debug` is the `dev` channel, `Preview` the Release-optimized `preview` channel, and `Release` the `prod` channel. Developer tools and developer-only behaviour are compiled with `#if ENABLE_DEV_TOOLS` (Debug and Preview only). Fixture/scenario/test-only code stays under `Debug/`, `Fixtures/`, or `#if DEBUG`; `Release` must contain neither surface.
 - **File budgets:** `*View.swift` ≤ 300 lines, `*Model.swift` ≤ 500 lines.
+  The gate counts a type's `+*.swift` extension files as one group with its base
+  file, so splitting a view or model cannot buy extra budget.
 - **Golden snapshots for UI changes.** Cover new or changed screens, sheets, alerts, and states in `WhaleReinSnapshotTests`; present modals over their parent screen via `assertSnapshotSheet` / `assertSnapshotAlert` and keep full-device chrome on screens and sheets. See [docs/testing.md](../../docs/testing.md).
 
 ## Commands

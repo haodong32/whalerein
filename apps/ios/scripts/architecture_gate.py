@@ -103,6 +103,11 @@ The enforcement model is intentionally simple and shrinking:
   the rewrite therefore cannot be allowlisted; the gate fails until the new
   code conforms. The rewrite only deletes legacy paths, so the list can only
   shrink.
+* A ``View``/``Model`` budget covers the whole file *group*: the base file plus
+  every ``<Name>View+*.swift`` / ``<Name>Model+*.swift`` extension in the same
+  directory. Splitting a budgeted type into extension files therefore no longer
+  bypasses the line budget; the group violation is reported once, against the
+  base path (or the first extension when no base file exists).
 * ``--update-allowlist`` prunes deleted/stale entries and appends entries for
   existing legacy paths that gained a violation. Run it after each rewrite
   phase; a clean rewrite must eventually leave an empty allowlist.
@@ -137,7 +142,7 @@ import json
 import re
 import sys
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Iterable, Iterator, Sequence
 
 SCHEMA_VERSION = 1
@@ -151,6 +156,8 @@ RULE_ENVIRONMENT_APPMODEL = "environment-appmodel"
 RULE_LEGACY_UI_FLAG = "legacy-ui-flag"
 RULE_VIEW_SIZE = "view-size"
 RULE_MODEL_SIZE = "model-size"
+RULE_VIEW_GROUP_SIZE = "view-group-size"
+RULE_MODEL_GROUP_SIZE = "model-group-size"
 RULE_STATE_SINGLE_TYPE = "state-single-type"
 RULE_DEBUG_ISOLATION = "debug-isolation"
 RULE_CORE_DATA_DIR_ISOLATION = "core-data-dir-isolation"
@@ -166,6 +173,8 @@ RULES = (
     RULE_LEGACY_UI_FLAG,
     RULE_VIEW_SIZE,
     RULE_MODEL_SIZE,
+    RULE_VIEW_GROUP_SIZE,
+    RULE_MODEL_GROUP_SIZE,
     RULE_STATE_SINGLE_TYPE,
     RULE_DEBUG_ISOLATION,
     RULE_CORE_DATA_DIR_ISOLATION,
@@ -183,6 +192,12 @@ IMAGE_IO_PATTERN = re.compile(
     r"|AsyncImage\s*\("
 )
 IMAGE_IO_OWNER = "Platform/Imaging/"
+
+# ``<Type>View+<Feature>.swift`` / ``<Type>Model+<Feature>.swift`` split a
+# budgeted type across files. The group budget below counts them together.
+EXTENSION_FILE_RE = re.compile(
+    r"^(?P<stem>[A-Za-z_][A-Za-z0-9_]*?(?P<kind>View|Model))\+\w+\.swift$"
+)
 
 THIN_SHELL_FORBIDDEN_NAMES = {
     "DeliveryPolicy.swift",
@@ -737,7 +752,60 @@ def scan(root: Path, thin_shell: bool = False) -> list[Violation]:
                         f"({declaring_file}:{declaring_line}) outside #if DEBUG",
                     )
 
+    add_grouped_budget_violations(files, add)
+
     return sorted(violations.values(), key=lambda violation: violation.key)
+
+
+def add_grouped_budget_violations(
+    files: Sequence[SwiftFile],
+    add,
+) -> None:
+    """Report a ``View``/``Model`` budget violation for the whole file group.
+
+    A budgeted type split across ``<Name>View+Feature.swift`` extension files
+    used to escape the per-file budget entirely, because the per-file check only
+    looks at ``*View.swift`` / ``*Model.swift``. The group check closes that
+    bypass: the base file and every extension in the same directory share one
+    budget, and the violation is attributed to the base path so a single
+    allowlist entry still describes one pending split. New extension files
+    added to a group that is not allowlisted fail immediately.
+    """
+
+    line_counts = {swift_file.path: swift_file.lines for swift_file in files}
+    groups: dict[tuple[str, str], list[tuple[str, int]]] = {}
+    for swift_file in files:
+        name = PurePosixPath(swift_file.path).name
+        match = EXTENSION_FILE_RE.fullmatch(name)
+        if match is None:
+            continue
+        parent = PurePosixPath(swift_file.path).parent
+        base = (parent / f"{match.group('stem')}.swift").as_posix()
+        groups.setdefault((base, match.group("kind")), []).append(
+            (swift_file.path, swift_file.lines)
+        )
+
+    for (base, kind), extensions in sorted(groups.items()):
+        members = list(extensions)
+        if base in line_counts:
+            members.insert(0, (base, line_counts[base]))
+            owner = base
+        else:
+            # A group with no base file still owns one budget; attribute it to
+            # the first extension deterministically (the file list is sorted).
+            owner = extensions[0][0]
+        total = sum(lines for _, lines in members)
+        budget = VIEW_MAX_LINES if kind == "View" else MODEL_MAX_LINES
+        if total <= budget:
+            continue
+        rule = RULE_VIEW_GROUP_SIZE if kind == "View" else RULE_MODEL_GROUP_SIZE
+        names = ", ".join(path for path, _ in members)
+        add(
+            rule,
+            owner,
+            f"{kind} group totals {total} lines across {len(members)} files "
+            f"(budget {budget}): {names}",
+        )
 
 
 def _declaration_position(code: str, declaration: Declaration) -> int:

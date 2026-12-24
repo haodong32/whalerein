@@ -1,6 +1,50 @@
 {
   "schemaVersion": 1,
-  "comment": "Shrinking legacy allowlist for architecture_gate.py. Paths are relative to the scan root (apps/ios/WhaleRein). legacy_files is frozen when this file is created; entries may only use those paths, so new files can never be allowlisted. Delete entries as the rewrite removes violations: the gate fails on missing paths and on stale entries.",
-  "legacy_files": [],
-  "entries": []
+  "comment": "Shrinking legacy allowlist for architecture_gate.py. Paths are relative to the scan root (apps/ios/WhaleRein). legacy_files is frozen when this file is created; entries may only use those paths, so new files can never be allowlisted. Delete entries as the rewrite removes violations: the gate fails on missing paths and on stale entries. The view-group-size/model-group-size baseline below was frozen when the grouped View/Model budget rule was introduced: those groups already exceeded the budget by splitting one type across extension files, and each entry must disappear as that type is split into properly budgeted files.",
+  "legacy_files": [
+    "Presentation/CloudSignInModel.swift",
+    "Views/ComposerOptionsView.swift",
+    "Views/ConversationView.swift",
+    "Views/RootView.swift",
+    "Views/SessionCreateView.swift",
+    "Views/SessionListView.swift",
+    "Views/StandalonePairingFlowView.swift"
+  ],
+  "entries": [
+    {
+      "path": "Presentation/CloudSignInModel.swift",
+      "rule": "model-group-size",
+      "reason": "CloudSignInModel + CloudSignInModel+Directory total 829 lines; split the state machine and shrink the group in the Stage 2 Cloud orchestration sink."
+    },
+    {
+      "path": "Views/ComposerOptionsView.swift",
+      "rule": "view-group-size",
+      "reason": "ComposerOptionsView + ComposerOptionsView+Models total 383 lines; the model/effort rows move to Core projections before the group fits the budget."
+    },
+    {
+      "path": "Views/ConversationView.swift",
+      "rule": "view-group-size",
+      "reason": "ConversationView + ConversationView+Chrome total 423 lines; the composer and transcript seams are trimmed in the Stage 3 view slimming."
+    },
+    {
+      "path": "Views/RootView.swift",
+      "rule": "view-group-size",
+      "reason": "RootView + three extension files total 681 lines; RootView+SessionManagement carries orchestration that moves into Core in Stage 2/3."
+    },
+    {
+      "path": "Views/SessionCreateView.swift",
+      "rule": "view-group-size",
+      "reason": "SessionCreateView + three extension files total 533 lines; SessionCreateView+Submit carries create/fork orchestration that moves into Core."
+    },
+    {
+      "path": "Views/SessionListView.swift",
+      "rule": "view-group-size",
+      "reason": "SessionListView + three extension files total 1190 lines; grouping/connection rows move into SessionListSnapshot in the Stage 3 cross-platform projection."
+    },
+    {
+      "path": "Views/StandalonePairingFlowView.swift",
+      "rule": "view-group-size",
+      "reason": "StandalonePairingFlowView + StandalonePairingFlowView+LinkEntry total 428 lines; the link-entry flow shrinks with the Stage 1 pairing sink."
+    }
+  ]
 }

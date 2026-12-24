@@ -66,6 +66,11 @@ Views/
 ```
 
 File budgets: `*View.swift` ≤ 300 lines, `*Model.swift` ≤ 500 lines.
+The budget covers the whole file group: a split into `<Name>View+Feature.swift`
+or `<Name>Model+Feature.swift` extension files is counted together with the base
+file, and the architecture gate reports one grouped violation against the base
+path. Groups that predate the rule are frozen in the gate allowlist and must
+shrink as each type is split into files that fit.
 
 ## Conversation history and viewport
 
