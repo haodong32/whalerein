@@ -215,6 +215,9 @@ importers:
       istanbul-lib-source-maps:
         specifier: 5.0.6
         version: 5.0.6(supports-color@7.2.0)
+      pngjs:
+        specifier: 7.0.0
+        version: 7.0.0
       prettier:
         specifier: ^3.10.1
         version: 3.10.1
