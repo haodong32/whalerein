@@ -165,6 +165,7 @@ struct StreamMarkdownTableView: View {
 
     private var foldFooter: some View {
         Button {
+            configuration.onInlineLayoutToggle?()
             withAnimation(.easeInOut(duration: 0.15)) { showAllRows.toggle() }
         } label: {
             HStack(spacing: 4) {

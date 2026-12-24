@@ -22,6 +22,8 @@ private final class FakeTranscriptScrollHost: TranscriptScrollHost {
     var adjustedBottomInset: CGFloat = 0
     var contentOffsetY: CGFloat = 0
     var isUserInteracting = false
+    var isDraggingOverride: Bool?
+    var isDragging: Bool { isDraggingOverride ?? isUserInteracting }
     var isDecelerating = false
 
     private(set) var layoutCount = 0
@@ -75,6 +77,7 @@ private final class FakeTranscriptScrollHost: TranscriptScrollHost {
             adjustedBottomInset: adjustedBottomInset,
             contentOffsetY: contentOffsetY,
             isUserInteracting: isUserInteracting,
+            isDragging: isDragging,
             hasRows: true
         )
     }
@@ -1726,6 +1729,195 @@ struct TranscriptCoordinatorAnchoringTests {
                 screenBounds: screen
             ) == 0
         )
+
+        // Extra keyboard inset subtracts the 34pt home indicator so it is never
+        // double-counted alongside `safeAreaInsets.bottom`.
+        #expect(
+            TranscriptUIKitCollectionView.extraKeyboardInset(
+                collectionFrameInWindow: fullFrame,
+                keyboardEndFrame: keyboardVisible,
+                referenceBounds: screen,
+                bottomSafeAreaInset: 34
+            ) == 302
+        )
+        #expect(
+            TranscriptUIKitCollectionView.extraKeyboardInset(
+                collectionFrameInWindow: fullFrame,
+                keyboardEndFrame: keyboardHidden,
+                referenceBounds: screen,
+                bottomSafeAreaInset: 34
+            ) == 0
+        )
+    }
+
+    @Test("bottom-delta offset shifts readingHistory on keyboard and composer changes with clamping")
+    func bottomDeltaOffsetShiftsAndClamps() {
+        // Middle of transcript: keyboard rises +295pt -> offset shifts +295pt.
+        #expect(
+            TranscriptBottomDeltaOffset.targetOffset(
+                oldOffsetY: 500,
+                bottomInsetDelta: 295,
+                minOffset: -120,
+                maxOffset: 2_000
+            ) == 795
+        )
+        // Keyboard dismisses -295pt -> offset shifts back -295pt.
+        #expect(
+            TranscriptBottomDeltaOffset.targetOffset(
+                oldOffsetY: 795,
+                bottomInsetDelta: -295,
+                minOffset: -120,
+                maxOffset: 2_000
+            ) == 500
+        )
+        // Short conversation clamps to maxOffset (-120) so no top blank space appears.
+        #expect(
+            TranscriptBottomDeltaOffset.targetOffset(
+                oldOffsetY: -120,
+                bottomInsetDelta: 295,
+                minOffset: -120,
+                maxOffset: -120
+            ) == -120
+        )
+    }
+
+    @Test("composer height delta shifts readingHistory offset in lockstep")
+    func composerDeltaShiftsReadingHistory() throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        let host = FakeTranscriptScrollHost()
+        let (coordinator, collectionView) = makeCoordinator(bridge: bridge, host: host)
+        defer { withExtendedLifetime(collectionView) {} }
+        host.viewportHeight = 844
+        host.contentHeight = 2_400
+        host.adjustedTopInset = 120
+        host.adjustedBottomInset = 140
+        update(coordinator, bridge)
+
+        host.isUserInteracting = true
+        host.contentOffsetY = 600
+        coordinator.scrollViewDidScroll(collectionView)
+        host.isUserInteracting = false
+        #expect(coordinator.anchor.state == .readingHistory)
+
+        // An approval card expands the composer by +120pt.
+        host.adjustedBottomInset = 260
+        coordinator.handleComposerBottomInsetDelta(120)
+        #expect(host.contentOffsetY == 720)
+        #expect(coordinator.anchor.state == .readingHistory)
+
+        // Dismissing the approval card shrinks the composer by -120pt.
+        host.adjustedBottomInset = 140
+        coordinator.handleComposerBottomInsetDelta(-120)
+        #expect(host.contentOffsetY == 600)
+    }
+
+    @Test("a brief tap (isTracking only) never deadlocks scheduled bottom convergence")
+    func tapDoesNotDeadlockScheduledConvergence() async throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        let host = FakeTranscriptScrollHost()
+        let (coordinator, collectionView) = makeCoordinator(bridge: bridge, host: host)
+        defer { withExtendedLifetime(collectionView) {} }
+        host.viewportHeight = 844
+        host.contentHeight = 2_000
+        update(coordinator, bridge)
+        await drainMainQueue()
+        #expect(coordinator.anchor.state == .pinnedToBottom)
+
+        // Simulate a brief tap (`isUserInteracting == true`, `isDragging == false`,
+        // `isDecelerating == false`) while streaming content arrives.
+        host.isUserInteracting = true
+        host.isDraggingOverride = false
+        host.isDecelerating = false
+        host.contentHeight = 2_300
+        coordinator.handleLayoutGeometryChanged()
+        await drainMainQueue()
+        #expect(host.distanceFromBottom <= 1)
+
+        // A second growth after the tap must still converge.
+        host.isUserInteracting = false
+        host.isDraggingOverride = nil
+        host.contentHeight = 2_600
+        coordinator.handleLayoutGeometryChanged()
+        await drainMainQueue()
+        #expect(host.distanceFromBottom <= 1)
+    }
+
+    @Test("gentle upward drag stopping within pinThreshold stays in readingHistory, while downward fling stays pinned during deceleration")
+    func dragEndAndDecelerationIntent() {
+        var anchor = TranscriptScrollAnchor()
+        let host = FakeTranscriptScrollHost()
+        host.viewportHeight = 600
+        host.contentHeight = 2_000
+        apply(anchor.handle(.rowsReady, metrics: host.metrics), to: host)
+        #expect(anchor.state == .pinnedToBottom)
+
+        // Gently drag up 20pt and lift with zero velocity: stays in readingHistory.
+        host.isUserInteracting = true
+        host.contentOffsetY = host.bottomOffsetY - 20
+        _ = anchor.handle(
+            .willEndDragging(velocityY: 0, targetOffsetY: host.bottomOffsetY - 20),
+            metrics: host.metrics
+        )
+        #expect(anchor.state == .readingHistory)
+
+        // Fling downward from 500pt above bottom targeting the bottom:
+        // intermediate deceleration frames must NOT undo `.pinnedToBottom`.
+        host.contentOffsetY = host.bottomOffsetY - 500
+        _ = anchor.handle(
+            .willEndDragging(velocityY: 2.5, targetOffsetY: host.bottomOffsetY),
+            metrics: host.metrics
+        )
+        #expect(anchor.state == .pinnedToBottom)
+
+        host.isDraggingOverride = false
+        host.isDecelerating = true
+        host.contentOffsetY = host.bottomOffsetY - 350
+        _ = anchor.handle(.didScroll, metrics: host.metrics)
+        #expect(anchor.state == .pinnedToBottom)
+    }
+
+    @Test("status bar tap scrolls to top and enters readingHistory; inline layout toggle releases bottom pin")
+    func statusBarTapAndInlineToggle() throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        let host = FakeTranscriptScrollHost()
+        let (coordinator, collectionView) = makeCoordinator(bridge: bridge, host: host)
+        defer { withExtendedLifetime(collectionView) {} }
+        host.viewportHeight = 844
+        host.contentHeight = 2_400
+        update(coordinator, bridge)
+        #expect(coordinator.anchor.state == .pinnedToBottom)
+
+        #expect(coordinator.scrollViewShouldScrollToTop(collectionView))
+        #expect(coordinator.anchor.state == .readingHistory)
+
+        // Re-pin at bottom, then toggle an inline Markdown block (code/table/details).
+        host.isUserInteracting = true
+        host.contentOffsetY = host.bottomOffsetY
+        coordinator.scrollViewDidScroll(collectionView)
+        host.isUserInteracting = false
+        #expect(coordinator.anchor.state == .pinnedToBottom)
+
+        coordinator.handleInlineLayoutToggle()
+        #expect(coordinator.anchor.state == .readingHistory)
+    }
+
+    @Test("visible row anchor skips rows hidden behind the navigation bar top inset")
+    func visibleRowAnchorRespectsTopInset() {
+        let rowIds: [TranscriptRowID] = [.message("behind-nav"), .message("visible")]
+        let frames: [TranscriptRowID: CGRect] = [
+            .message("behind-nav"): CGRect(x: 0, y: 0, width: 390, height: 100),
+            .message("visible"): CGRect(x: 0, y: 100, width: 390, height: 200),
+        ]
+        // At offset 0 with 120pt navigation-bar top inset, `behind-nav` (maxY 100)
+        // is above the visible top edge (120); `visible` must be selected.
+        let selection = TranscriptVisibleRowAnchor.select(
+            oldRowIds: rowIds,
+            survivingRowIds: Set(rowIds),
+            oldOffsetY: 0,
+            visibleTopInset: 120,
+            frame: { frames[$0] }
+        )
+        #expect(selection?.rowId == .message("visible"))
     }
 
     @Test("a transcript that projects no rows still reports initial layout ready")
