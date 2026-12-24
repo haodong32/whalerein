@@ -3970,6 +3970,12 @@ async fn a_clear_diagnostics_drops_an_inflight_refresh_result() {
         summary: "stale".into(),
         redaction_fields: Vec::new(),
         last_failure_code: None,
+        last_failure_layer: None,
+        last_failure_stage: None,
+        core_version: "0.1.0".into(),
+        protocol_version: None,
+        address: None,
+        fields: Vec::new(),
         hosts: Vec::new(),
     });
     let controller = AppController::new(Arc::new(backend));

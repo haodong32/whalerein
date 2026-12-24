@@ -558,6 +558,53 @@ pub struct AppDiagnosticsHost {
     pub connection_state: String,
 }
 
+/// One Host row of the structured diagnostics summary.
+///
+/// Only the anonymous capture label and its in-process connection state cross
+/// the boundary; the local-only `host_ref` stays out of the summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct DiagnosticsSummaryHost {
+    pub label: String,
+    pub connection_state: String,
+}
+
+/// The most recent retained failure as the structured summary reports it.
+///
+/// `code` is the authoritative stable code; `layer` and `stage` are the ones
+/// the capture retained for that event. Nothing is inferred from the code text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct DiagnosticsFailureFactView {
+    pub code: String,
+    pub layer: Option<String>,
+    pub stage: Option<String>,
+}
+
+/// Structured projection of one captured diagnostics document.
+///
+/// AppState builds this exactly once from the same allowlisted capture facts
+/// that produced [`DiagnosticsSnapshot::document_text`], so shells never parse
+/// Core's document. It is present only while a capture is retained: an empty
+/// store (no capture yet, or after an explicit clear) projects `None`. The
+/// legacy text fields remain until the Contract phase retires them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct DiagnosticsSummaryView {
+    pub schema: Option<String>,
+    pub captured_at_unix_ms: Option<i64>,
+    pub core_version: Option<String>,
+    pub protocol_version: Option<u32>,
+    /// Paired Access address carried by the captured report, when known.
+    pub address: Option<String>,
+    /// Capture Host rows in captured order.
+    pub hosts: Vec<DiagnosticsSummaryHost>,
+    /// Absent when the capture retained no failure.
+    pub last_failure: Option<DiagnosticsFailureFactView>,
+    pub redaction_fields: Vec<String>,
+    pub field_names: Vec<String>,
+}
+
 /// One redacted diagnostic summary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
@@ -574,6 +621,9 @@ pub struct DiagnosticsSnapshot {
     /// Anonymous labels plus local-only Host references from the capture.
     pub hosts: Vec<AppDiagnosticsHost>,
     pub redacted_fields: Vec<String>,
+    /// Structured summary of the retained capture; `None` until one exists.
+    #[serde(default)]
+    pub structured: Option<DiagnosticsSummaryView>,
     /// Exact UTF-8 document preview/save consumers render.
     pub document_text: String,
     /// Authoritative report bytes.

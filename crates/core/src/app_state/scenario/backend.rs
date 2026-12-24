@@ -1860,6 +1860,12 @@ impl CoreBackend for ScenarioBackend {
                 summary,
                 redaction_fields: vec!["host".to_owned()],
                 last_failure_code: None,
+                last_failure_layer: None,
+                last_failure_stage: None,
+                core_version: "0.1.0".to_owned(),
+                protocol_version: None,
+                address: None,
+                fields: Vec::new(),
                 hosts: vec![DiagnosticsHost {
                     label: "host-1".to_owned(),
                     host_ref: "local".to_owned(),

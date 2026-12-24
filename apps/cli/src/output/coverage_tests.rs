@@ -1068,6 +1068,12 @@ fn snapshot_preview_and_data_keep_every_captured_section() {
         summary: "capture without newline".into(),
         redaction_fields: vec![],
         last_failure_code: None,
+        last_failure_layer: None,
+        last_failure_stage: None,
+        core_version: "0.1.0".into(),
+        protocol_version: None,
+        address: None,
+        fields: Vec::new(),
         hosts: vec![],
     };
     assert_eq!(render_snapshot(&snapshot), "capture without newline\n");

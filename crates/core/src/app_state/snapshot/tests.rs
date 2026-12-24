@@ -113,6 +113,7 @@ fn a_store_snapshot_reports_its_revision_and_scope() {
             host_labels: Vec::new(),
             hosts: Vec::new(),
             redacted_fields: Vec::new(),
+            structured: None,
             document_text: String::new(),
             document: Vec::new(),
             document_bytes: 0,

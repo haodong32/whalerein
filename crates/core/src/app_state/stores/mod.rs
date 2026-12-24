@@ -356,6 +356,12 @@ mod tests {
             summary: String::new(),
             redaction_fields: Vec::new(),
             last_failure_code: None,
+            last_failure_layer: None,
+            last_failure_stage: None,
+            core_version: "0.1.0".to_owned(),
+            protocol_version: None,
+            address: None,
+            fields: Vec::new(),
             hosts: Vec::new(),
         });
 

@@ -283,6 +283,26 @@ pub struct DiagnosticsSnapshot {
     pub redaction_fields: Vec<String>,
     /// Stable code of the most recent retained local failure, when available.
     pub last_failure_code: Option<String>,
+    /// Layer of the most recent retained failure event, when the capture keeps
+    /// one: the captured document's last `last_failure.events` entry.
+    #[serde(default)]
+    pub last_failure_layer: Option<String>,
+    /// Stage of the most recent retained failure event, when the capture keeps
+    /// one: the captured document's last `last_failure.events` entry.
+    #[serde(default)]
+    pub last_failure_stage: Option<String>,
+    /// Core version that produced this capture.
+    #[serde(default)]
+    pub core_version: String,
+    /// Protocol version of the paired instance at capture time, when paired.
+    #[serde(default)]
+    pub protocol_version: Option<u32>,
+    /// Paired Access address carried by the captured report, when known.
+    #[serde(default)]
+    pub address: Option<String>,
+    /// Allowlisted field names declared by the captured manifest.
+    #[serde(default)]
+    pub fields: Vec<String>,
     /// Local-only label-to-Host mapping. Excluded from the captured document
     /// and from any serialization of this type so it cannot leak into a share.
     #[serde(default, skip)]
