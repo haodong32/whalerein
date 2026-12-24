@@ -234,17 +234,18 @@ enum OnboardingBucketFixtures {
 
     static let malformedLink = "this-is-not-an-invitation-link"
 
-    static var pairingPrompt: PairingPrompt {
-        PairingPrompt(
-            hostId: "host-travel-laptop",
-            accessURL: URL(string: "https://hub.example.com/access")!,
-            fingerprint: "9f2c41ab77de0b356e1290c45d88a1f3aa0c22b7d4e9",
-            fingerprintDisplay: "9F2C 41AB 77DE 0B35 6E12 90C4 5D88 A1F3",
-            displayName: "Travel Laptop",
-            osFamily: "macOS",
-            expiresAt: SnapshotFixtures.fixedNow.addingTimeInterval(600)
-        )
-    }
+    // Immutable so it can be a default argument: a default argument expression
+    // is nonisolated even inside this `@MainActor` fixture enum, and a computed
+    // `static var` would be actor-isolated and fail to compile there.
+    static let pairingPrompt = PairingPrompt(
+        hostId: "host-travel-laptop",
+        accessURL: URL(string: "https://hub.example.com/access")!,
+        fingerprint: "9f2c41ab77de0b356e1290c45d88a1f3aa0c22b7d4e9",
+        fingerprintDisplay: "9F2C 41AB 77DE 0B35 6E12 90C4 5D88 A1F3",
+        displayName: "Travel Laptop",
+        osFamily: "macOS",
+        expiresAt: SnapshotFixtures.fixedNow.addingTimeInterval(600)
+    )
 
     /// Plaintext HTTP invitation used by the confirmation snapshot: Core's
     /// preflight reports `is_insecure_http`, which renders the yellow warning.
