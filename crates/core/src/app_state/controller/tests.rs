@@ -6180,6 +6180,7 @@ impl CoreBackend for BarrierBackend {
                     reconcile_mode: None,
                     reconcile_key: None,
                     warning_detail: None,
+                    session: None,
                 }),
                 question_receipt: None,
             })
@@ -6217,6 +6218,7 @@ impl CoreBackend for BarrierBackend {
                         reconcile_mode: None,
                         reconcile_key: None,
                         warning_detail: None,
+                        session: None,
                     }),
                     question_receipt: None,
                 },

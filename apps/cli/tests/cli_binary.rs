@@ -1121,8 +1121,8 @@ fn an_unknown_instance_is_a_typed_unavailable_error() {
         ])
         .output()
         .unwrap();
-    let value = outcome(&result, 8);
-    assert_eq!(value["error"]["code"], "instance_unavailable");
+    let value = outcome(&result, 5);
+    assert_eq!(value["error"]["code"], "unavailable");
     assert!(value["error"]["message"]
         .as_str()
         .unwrap()

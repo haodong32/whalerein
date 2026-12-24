@@ -29,13 +29,6 @@ impl Core {
     }
 
     async fn list_agent_models(&self, host_id: &str, agent_id: String) -> CoreResult<ModelCatalog> {
-        if !self
-            .agent_capabilities(host_id, &agent_id)
-            .await?
-            .model_catalog
-        {
-            return Err(CoreError::Unsupported);
-        }
         let response = self
             .query(
                 host_id,
@@ -45,7 +38,14 @@ impl Core {
                     )),
                 },
             )
-            .await?;
+            .await
+            .map_err(|error| {
+                if error.code() == "unsupported_capability" {
+                    CoreError::Unsupported
+                } else {
+                    error
+                }
+            })?;
         match response.payload {
             Some(whalerein_proto::response_payload::Payload::ModelCatalog(catalog)) => {
                 Ok(catalog.into())
@@ -62,20 +62,9 @@ impl Core {
         Ok(agent_id)
     }
 
-    async fn session_agent_capabilities(
-        &self,
-        key: &SessionKey,
-    ) -> CoreResult<whalerein_proto::HostCapabilities> {
-        let agent_id = self.required_session_agent(key).await?;
-        self.agent_capabilities(&key.host_id, &agent_id).await
-    }
-
     /// Fetch a passive source observation without activating the session.
     pub async fn read_session_model(&self, key: &SessionKey) -> CoreResult<SessionModel> {
         self.authorized_session(key)?;
-        if !self.session_agent_capabilities(key).await?.model_read {
-            return Err(CoreError::Unsupported);
-        }
         let host = key.host_id.as_str();
         let session_id = key.session_id.as_str();
         let response = self
@@ -89,7 +78,14 @@ impl Core {
                     )),
                 },
             )
-            .await?;
+            .await
+            .map_err(|error| {
+                if error.code() == "unsupported_capability" {
+                    CoreError::Unsupported
+                } else {
+                    error
+                }
+            })?;
         match response.payload {
             Some(whalerein_proto::response_payload::Payload::SessionModel(model)) => {
                 Ok(model.into())

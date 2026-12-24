@@ -117,11 +117,24 @@ export function createSessions(ctx, {
 } = {}) {
   const controller = ctx.get?.('sessionController') ?? ctx.sessionController
   const modelController = optionalService(ctx, 'modelController')
-  const readModelCatalog = typeof modelController?.catalog === 'function'
+  const rawReadModelCatalog = typeof modelController?.catalog === 'function'
     ? () => modelController.catalog()
     : typeof controller?.modelCatalog === 'function'
       ? () => controller.modelCatalog()
       : null
+  // Coalesce concurrent catalog reads (e.g. parallel model.list + model.read
+  // when opening the options sheet) without caching across calls.
+  let inFlightCatalog = null
+  const readModelCatalog = rawReadModelCatalog
+    ? () => {
+      if (!inFlightCatalog) {
+        inFlightCatalog = Promise.resolve()
+          .then(rawReadModelCatalog)
+          .finally(() => { inFlightCatalog = null })
+      }
+      return inFlightCatalog
+    }
+    : null
   const methods = {}
   const lifecycle = observeLifecycle(ctx)
   const waits = new WeakMap()

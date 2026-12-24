@@ -411,7 +411,6 @@ extension AppStateBridge {
     }
 
     func loadCreateSupport(hostId: String) async {
-        await dispatchBestEffort(.loadSessionCreateSupport(hostId: hostId))
         await dispatchBestEffort(.loadSessionCreateAgents(hostId: hostId))
         refresh(.sessionManagement)
     }

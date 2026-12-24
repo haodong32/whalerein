@@ -182,6 +182,8 @@ pub struct LifecycleReceipt {
     pub reconcile_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning_detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<Box<super::SessionSummary>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]

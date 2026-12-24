@@ -2428,11 +2428,23 @@ impl FakeHost {
                     return Err(code);
                 }
                 self.list_sources_calls += 1;
+                let instances = self
+                    .sources
+                    .iter()
+                    .cloned()
+                    .map(|mut instance| {
+                        let caps = instance.capabilities.get_or_insert_with(Default::default);
+                        caps.model_catalog = self.model_selection_available;
+                        caps.model_read = self.model_selection_available;
+                        caps.session_create = self.session_create_supported;
+                        instance
+                    })
+                    .collect();
                 ResponsePayload {
                     payload: Some(whalerein_proto::response_payload::Payload::SourceCatalog(
                         whalerein_proto::SourceCatalog {
                             visibility_generation: self.visibility_generation,
-                            instances: self.sources.clone(),
+                            instances,
                             routing_version: self.routing_version,
                         },
                     )),
@@ -3053,6 +3065,9 @@ impl FakeHost {
                 ..Default::default()
             },
             Some(Payload::ListModels(list)) => {
+                if !self.model_selection_available {
+                    return Err(ErrorCode::UnsupportedCapability);
+                }
                 self.last_list_models_instance = Some(list.agent_id.clone());
                 ResponsePayload {
                     payload: Some(whalerein_proto::response_payload::Payload::ModelCatalog(
@@ -3070,28 +3085,33 @@ impl FakeHost {
                     ..Default::default()
                 }
             }
-            Some(Payload::ReadSessionModel(_)) => ResponsePayload {
-                payload: Some(whalerein_proto::response_payload::Payload::SessionModel(
-                    whalerein_proto::SessionModel {
-                        next: self.model_observed.as_ref().map(|model| {
-                            whalerein_proto::ModelChoice {
+            Some(Payload::ReadSessionModel(_)) => {
+                if !self.model_selection_available {
+                    return Err(ErrorCode::UnsupportedCapability);
+                }
+                ResponsePayload {
+                    payload: Some(whalerein_proto::response_payload::Payload::SessionModel(
+                        whalerein_proto::SessionModel {
+                            next: self.model_observed.as_ref().map(|model| {
+                                whalerein_proto::ModelChoice {
+                                    provider: "provider".into(),
+                                    model: model.clone(),
+                                    effort: None,
+                                }
+                            }),
+                            default_selection: Some(whalerein_proto::ModelChoice {
                                 provider: "provider".into(),
-                                model: model.clone(),
+                                model: "model".into(),
                                 effort: None,
-                            }
-                        }),
-                        default_selection: Some(whalerein_proto::ModelChoice {
-                            provider: "provider".into(),
-                            model: "model".into(),
-                            effort: None,
-                        }),
-                        default_is_fallback: true,
-                        pending_known: true,
-                        ..Default::default()
-                    },
-                )),
-                ..Default::default()
-            },
+                            }),
+                            default_is_fallback: true,
+                            pending_known: true,
+                            ..Default::default()
+                        },
+                    )),
+                    ..Default::default()
+                }
+            }
             Some(Payload::ListApprovals(list)) => {
                 self.approval_queries.push(host_id.to_owned());
                 self.approval_filters.push(list.session_id.clone());
@@ -3183,9 +3203,45 @@ impl FakeHost {
         {
             self.last_delivery_mode = Some(send.delivery_mode);
         }
+        let seal_error =
+            |code: ErrorCode, detail: &str| -> Result<(OnlineStatus, Vec<u8>), ErrorCode> {
+                let payload = ResponsePayload {
+                    error_code: code as i32,
+                    error_detail: detail.to_owned(),
+                    ..Default::default()
+                };
+                let sealed = channel
+                    .peer_view()
+                    .seal_request(&aad, &payload.encode_to_vec())
+                    .map_err(|_| ErrorCode::Internal)?;
+                Ok((OnlineStatus::Failed, sealed.encode_to_vec()))
+            };
         let response = ResponsePayload {
             payload: Some(match payload.payload {
                 Some(whalerein_proto::request_payload::Payload::CreateSession(create)) => {
+                    if let Some(code) = self.legacy_capabilities_error {
+                        return seal_error(code, "capability error");
+                    }
+                    if !create.agent_id.is_empty() && !self.sources.is_empty() {
+                        let eligible = self.sources.iter().any(|s| {
+                            s.agent_id == create.agent_id
+                                && s.checked
+                                && s.availability
+                                    == whalerein_proto::SourceAvailability::SourceOnline as i32
+                        });
+                        if !eligible {
+                            return seal_error(
+                                ErrorCode::Unavailable,
+                                &format!("instance {} unavailable", create.agent_id),
+                            );
+                        }
+                    }
+                    if !self.session_create_supported {
+                        return seal_error(
+                            ErrorCode::UnsupportedCapability,
+                            "session create unsupported",
+                        );
+                    }
                     self.create_calls += 1;
                     self.last_create_input = Some(create);
                     let receipt =
@@ -3193,6 +3249,15 @@ impl FakeHost {
                     whalerein_proto::response_payload::Payload::LifecycleReceipt(receipt)
                 }
                 Some(whalerein_proto::request_payload::Payload::ForkSession(fork)) => {
+                    if let Some(code) = self.legacy_capabilities_error {
+                        return seal_error(code, "capability error");
+                    }
+                    if !self.session_fork_supported {
+                        return seal_error(
+                            ErrorCode::UnsupportedCapability,
+                            "session fork unsupported",
+                        );
+                    }
                     self.fork_calls += 1;
                     self.last_fork_parent = Some(fork.session_id.clone());
                     let receipt = self.lifecycle_receipt(
@@ -3208,7 +3273,10 @@ impl FakeHost {
                 }
                 Some(whalerein_proto::request_payload::Payload::SelectSessionModel(selection)) => {
                     if !self.model_selection_available {
-                        return Err(ErrorCode::UnsupportedCapability);
+                        return seal_error(
+                            ErrorCode::UnsupportedCapability,
+                            "model selection unsupported",
+                        );
                     }
                     self.last_select_model_instance = selection.instance_id.clone();
                     whalerein_proto::response_payload::Payload::ModelSelectionReceipt(
@@ -3239,6 +3307,45 @@ impl FakeHost {
                     )
                 }
                 Some(whalerein_proto::request_payload::Payload::ResolveApproval(resolve)) => {
+                    if let Some(code) = self.list_sources_error.or(self.approval_error) {
+                        return seal_error(code, "approval rejected");
+                    }
+                    let rows = if request.host_id == "host-2" {
+                        &self.extra_host_approvals
+                    } else {
+                        &self.approvals
+                    };
+                    if let Some(current) = rows
+                        .iter()
+                        .find(|approval| approval.approval_id == resolve.approval_id)
+                    {
+                        if !self.sources.is_empty() && !current.instance_id.is_empty() {
+                            let eligible = self.sources.iter().any(|s| {
+                                s.agent_id == current.instance_id
+                                    && s.checked
+                                    && s.availability
+                                        == whalerein_proto::SourceAvailability::SourceOnline as i32
+                            });
+                            if !eligible {
+                                return seal_error(
+                                    ErrorCode::Unavailable,
+                                    &format!("instance {} unavailable", current.instance_id),
+                                );
+                            }
+                        }
+                        if current.version != resolve.expected_version {
+                            return seal_error(
+                                ErrorCode::ApprovalVersionMismatch,
+                                "approval version mismatch",
+                            );
+                        }
+                        if current.digest != resolve.expected_digest {
+                            return seal_error(
+                                ErrorCode::PayloadDigestMismatch,
+                                "approval digest mismatch",
+                            );
+                        }
+                    }
                     self.approval_resolutions.push((
                         request.host_id.clone(),
                         resolve.approval_id,

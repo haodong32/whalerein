@@ -155,6 +155,8 @@ message LifecycleReceipt {
   string reconcile_key = 11;
   // Bounded, redacted warning text; never contains native error details.
   optional string warning_detail = 12;
+  // Confirmed child or created session summary, avoiding a post-mutation GetSession RTT.
+  optional SessionSummary session = 13;
 }
 
 message ListSessions {
@@ -469,12 +471,15 @@ message SourceCapabilities {
   bool history_exact = 12;
   bool send_followup = 13;
   bool model_selection = 200;
+  bool model_catalog = 201;
+  bool model_read = 202;
   bool pending_queue_read = 280; bool pending_queue_edit = 281;
   bool pending_queue_remove = 282; bool pending_queue_steer = 283;
   bool questions_read = 260;
   bool questions_answer_open = 261;
   bool questions_answer_continued = 262;
   bool session_fork = 300;
+  bool session_create = 301;
 }
 // Per-instance presence advertised to one authorized device. A source
 // instance is one durable Hub registration; its runtime incarnation stays

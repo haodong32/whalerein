@@ -1130,6 +1130,40 @@ impl SessionManagementStore {
         self.bump();
     }
 
+    pub(crate) fn apply_create_agents(
+        &mut self,
+        token: OpToken,
+        host_id: &str,
+        agents: Vec<AppSessionAgent>,
+    ) {
+        if !self.agents_fence.accepts(token) || !self.accepts_agents_result(host_id) {
+            return;
+        }
+        let supported = !agents.is_empty();
+        self.agents = agents;
+        self.agents_host_id = host_id.to_owned();
+        self.agents_status = LoadStatus::Ready;
+        self.agents_error = None;
+        self.create_supported = supported;
+        self.create_supported_known = true;
+        self.create_supported_error = None;
+        self.bump();
+    }
+
+    pub(crate) fn fail_create_agents(&mut self, token: OpToken, host_id: &str, error: AppError) {
+        if !self.agents_fence.accepts(token) || !self.accepts_agents_result(host_id) {
+            return;
+        }
+        self.agents.clear();
+        self.agents_host_id = host_id.to_owned();
+        self.agents_status = LoadStatus::Failed;
+        self.agents_error = Some(error.clone());
+        self.create_supported = false;
+        self.create_supported_known = true;
+        self.create_supported_error = Some(error);
+        self.bump();
+    }
+
     pub(crate) fn begin_create_support(&mut self, host_id: &str) -> OpToken {
         self.switch_agents_host(host_id);
         let token = self.support_fence.begin();
@@ -2112,6 +2146,7 @@ mod tests {
             reconcile_mode: None,
             reconcile_key: None,
             warning_detail: None,
+            session: None,
         }
     }
 
@@ -2406,6 +2441,8 @@ mod tests {
             send_followup: true,
             delivery_modes: vec!["enqueue_after_run".into()],
             model_selection: true,
+            model_catalog: true,
+            model_read: true,
             pending_queue_read: true,
             pending_queue_edit: true,
             pending_queue_remove: true,
@@ -2414,6 +2451,7 @@ mod tests {
             questions_answer_open: true,
             questions_answer_continued: true,
             session_fork: true,
+            session_create: true,
         }
     }
 

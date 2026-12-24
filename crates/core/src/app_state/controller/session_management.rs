@@ -213,7 +213,11 @@ impl AppController {
             return Ok(());
         };
         let key = session.key();
-        match self.shared.backend.load_model_catalog(&key).await {
+        let (catalog_result, model_result) = tokio::join!(
+            self.shared.backend.load_model_catalog(&key),
+            self.shared.backend.read_session_model(&key),
+        );
+        match catalog_result {
             Ok(catalog) => {
                 let apply = self
                     .persist_model_catalog(
@@ -243,7 +247,7 @@ impl AppController {
                 return Err(error);
             }
         }
-        if let Ok(model) = self.shared.backend.read_session_model(&key).await {
+        if let Ok(model) = model_result {
             self.shared.commit(&token, |state| {
                 state
                     .session_management
@@ -408,7 +412,7 @@ impl AppController {
                 self.shared.commit(&token, |state| {
                     state
                         .session_management
-                        .apply_agents(generation, host_id, agents)
+                        .apply_create_agents(generation, host_id, agents)
                 });
                 Ok(())
             }
@@ -417,7 +421,7 @@ impl AppController {
                 self.shared.commit(&token, |state| {
                     state
                         .session_management
-                        .fail_agents(generation, host_id, error.clone())
+                        .fail_create_agents(generation, host_id, error.clone())
                 });
                 Err(error)
             }
@@ -808,13 +812,34 @@ impl AppController {
         });
         match self.shared.backend.fork_session(&session.key()).await {
             Ok(outcome) => {
+                let inline_child = outcome
+                    .handle
+                    .lifecycle_receipt
+                    .as_ref()
+                    .and_then(|receipt| receipt.session.as_deref())
+                    .cloned();
                 let applied = self
                     .shared
                     .commit(&token, |state| {
-                        state.session_management.apply_fork(generation, &outcome)
+                        let applied = state.session_management.apply_fork(generation, &outcome);
+                        if applied {
+                            if let Some(summary) = inline_child.as_ref() {
+                                let detail = AppSessionDetail::from_summary(
+                                    &session.host_id,
+                                    summary.clone(),
+                                );
+                                state
+                                    .session_list
+                                    .upsert_row(&session.host_id, summary, &[]);
+                                state
+                                    .session_management
+                                    .apply_fork_child(generation, detail);
+                            }
+                        }
+                        applied
                     })
                     .unwrap_or(false);
-                if applied {
+                if applied && inline_child.is_none() {
                     self.insert_forked_row(&session.host_id, session);
                     self.load_fork_child(&token, &session.host_id, generation)
                         .await;
