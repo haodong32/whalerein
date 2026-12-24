@@ -128,11 +128,7 @@ final class AppStateBridge {
     /// the user is editing rather than the lagging Core snapshot.
     var conversationRoute: SessionRef?
     var draftText: String = ""
-    var selectedDelivery: AppDeliveryChoice?
     var expandedBlockIds: Set<String> = []
-    /// Running-delivery preference mirrored from the active configuration.
-    /// A resend is a send and must use the same policy as the composer.
-    var defaultRunningDelivery: AppDeliveryChoice = .queue
     /// Sessions with an in-flight send. Keyed by session identity so one
     /// session's slow submit never disables another session's composer.
     var sendingSessionKeys: Set<String> = []
@@ -343,24 +339,13 @@ final class AppStateBridge {
         "\(hostId)\u{1F}\(sessionId)"
     }
 
-    /// Shared modern running-delivery resolution for the composer and resend.
-    /// Prefer the user's configured running mode when the source advertises it,
-    /// otherwise fall back to Core's projected default.
-    nonisolated static func resolveRunningDelivery(
-        choices: [AppDeliveryChoice],
-        defaultRunningDelivery: AppDeliveryChoice,
-        defaultChoice: AppDeliveryChoice?
-    ) -> AppDeliveryChoice {
-        if choices.contains(defaultRunningDelivery) { return defaultRunningDelivery }
-        return defaultChoice ?? choices.first ?? .queue
-    }
-
-    var runningDelivery: AppDeliveryChoice {
-        Self.resolveRunningDelivery(
-            choices: conversation?.delivery.choices ?? [.queue],
-            defaultRunningDelivery: defaultRunningDelivery,
-            defaultChoice: conversation?.delivery.defaultChoice
-        )
+    /// Forward the shell-owned running-delivery preference into Core.
+    ///
+    /// The shell reads the preference from its own configuration; Core never
+    /// reads it. Core projects the effective running/idle choices into
+    /// `conversation.delivery`, so the shell has no second rule to keep.
+    func setDefaultRunningDelivery(_ delivery: AppDeliveryChoice) async {
+        await dispatchBestEffort(.setDefaultRunningDelivery(delivery: delivery))
     }
 
     func dispatchIgnoringFailure(_ action: AppAction) {

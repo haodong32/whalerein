@@ -1,12 +1,9 @@
-// Regression tests for conversation-scoped in-flight state, failed-resend
-// preservation, running-delivery parity, capped history headers, and
-// Host-scoped Agent names.
+// Regression tests for conversation-scoped in-flight state, Core-owned resend
+// forwarding, capped history headers, and Host-scoped Agent names.
 
 import XCTest
 @testable import WhaleRein
 import WhaleReinMobile
-
-private struct TestScopedDispatchError: Error {}
 
 @MainActor
 final class ConversationScopedStateTests: XCTestCase {
@@ -158,68 +155,25 @@ final class ConversationScopedStateTests: XCTestCase {
         XCTAssertFalse(bridge.isSubmittingQuestion(batchId))
     }
 
-    func testFailedResendKeepsFailedBubbleAndExistingDraft() async throws {
-        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
-        var snapshot = try XCTUnwrap(bridge.conversation)
-        let failedId = try XCTUnwrap(snapshot.timeline.first?.itemId)
-        snapshot.timeline[0].state = .failed
-        snapshot.revision += 1
-        bridge.apply(.conversation(snapshot))
-        bridge.draftText = "new work in progress"
-
-        var discarded = false
+    func testResendForwardsOneCoreIntentWithoutShellDerivation() async throws {
+        let bridge = try AppStateBridge.scenario("conversation.running-tools")
+        var forwarded: [String] = []
         bridge.beforeScopedDispatch = { action, _ in
             switch action {
-            case .discardLocalItem(let itemId) where itemId == failedId:
-                discarded = true
-                if var current = bridge.conversation {
-                    current.timeline.removeAll { $0.itemId == failedId }
-                    current.revision += 1
-                    bridge.apply(.conversation(current))
-                }
-            case .sendMessage:
-                throw TestScopedDispatchError()
-            default:
-                break
+            case .resendMessage: forwarded.append("resend")
+            case .sendMessage: forwarded.append("send")
+            case .discardLocalItem: forwarded.append("discard")
+            default: break
             }
         }
         defer { bridge.beforeScopedDispatch = nil }
 
-        await bridge.resend(itemId: failedId, text: "old failed text")
-
-        XCTAssertFalse(
-            discarded,
-            "resend must not discard the failed bubble before the replacement is accepted"
-        )
-        XCTAssertTrue(
-            bridge.conversation?.timeline.contains { $0.itemId == failedId } ?? false,
-            "a failed resend must leave the failed text recoverable"
-        )
-        XCTAssertEqual(
-            bridge.draftText,
-            "new work in progress",
-            "the user's different composer draft must be preserved"
-        )
-    }
-
-    func testResendWhileRunningUsesConfiguredDelivery() async throws {
-        let bridge = try AppStateBridge.scenario("conversation.running-tools")
-        bridge.defaultRunningDelivery = .steer
-        var sentDelivery: AppDeliveryChoice?
-        bridge.beforeScopedDispatch = { action, _ in
-            if case .sendMessage(_, let delivery) = action {
-                sentDelivery = delivery
-                throw TestScopedDispatchError()
-            }
-        }
-        defer { bridge.beforeScopedDispatch = nil }
-
-        await bridge.resend(text: "retry while running")
+        await bridge.resend(itemId: "local-1", text: "  retry while running  ")
 
         XCTAssertEqual(
-            sentDelivery,
-            .steer,
-            "resend while running must use the same running-delivery policy as the composer"
+            forwarded,
+            ["resend"],
+            "resend must forward one intent: Core owns the delivery rule, the failed-row discard and the draft recovery"
         )
     }
 

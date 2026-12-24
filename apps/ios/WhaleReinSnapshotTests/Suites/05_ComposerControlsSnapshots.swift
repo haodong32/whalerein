@@ -19,7 +19,6 @@ import XCTest
 /// Wrapper that owns the focus binding `ComposerView` requires.
 private struct ComposerHost: View {
     let bridge: AppStateBridge
-    let delivery: AppDeliveryChoice
 
     @State private var focused = false
 
@@ -28,7 +27,6 @@ private struct ComposerHost: View {
             bridge: bridge,
             hostId: bridge.openHostId,
             sessionId: bridge.openSessionId,
-            defaultRunningDelivery: delivery,
             focused: $focused
         )
     }
@@ -38,16 +36,23 @@ private struct ComposerHost: View {
 final class Composer05ViewSnapshots: XCTestCase {
     private let canvas = CGSize(width: 393, height: 320)
 
-    private func composer(_ bridge: AppStateBridge, delivery: AppDeliveryChoice = .queue) -> some View {
-        ComposerSnapshotFixtures.fullWidthSurface(
-            ComposerHost(bridge: bridge, delivery: delivery)
+    /// Project the requested running preference into Core first: the composer
+    /// renders Core's `delivery.running` / `delivery.idle`, never a local rule.
+    private func composer(
+        _ bridge: AppStateBridge,
+        delivery: AppDeliveryChoice = .queue
+    ) async -> some View {
+        await bridge.setDefaultRunningDelivery(delivery)
+        bridge.refresh(.conversation)
+        return ComposerSnapshotFixtures.fullWidthSurface(
+            ComposerHost(bridge: bridge)
         )
     }
 
-    func test_composer_emptyInput() throws {
+    func test_composer_emptyInput() async throws {
         let bridge = try AppStateBridge.scenario("conversation.idle-ready")
         assertSnapshotView(
-            composer(bridge),
+            await composer(bridge),
             bucket: .composerControls,
             kind: .component,
             component: "composer",
@@ -56,11 +61,11 @@ final class Composer05ViewSnapshots: XCTestCase {
         )
     }
 
-    func test_composer_multilineInput() throws {
+    func test_composer_multilineInput() async throws {
         let bridge = try AppStateBridge.scenario("conversation.idle-ready")
         bridge.draftText = ComposerSnapshotFixtures.multilineDraft
         assertSnapshotView(
-            composer(bridge),
+            await composer(bridge),
             bucket: .composerControls,
             kind: .component,
             component: "composer",
@@ -69,11 +74,11 @@ final class Composer05ViewSnapshots: XCTestCase {
         )
     }
 
-    func test_composer_runningSteer() throws {
+    func test_composer_runningSteer() async throws {
         let bridge = try AppStateBridge.scenario("conversation.running-tools")
         bridge.draftText = "Steer the running turn with this note."
         assertSnapshotView(
-            composer(bridge, delivery: .steer),
+            await composer(bridge, delivery: .steer),
             bucket: .composerControls,
             kind: .component,
             component: "composer",
@@ -82,11 +87,11 @@ final class Composer05ViewSnapshots: XCTestCase {
         )
     }
 
-    func test_composer_runningQueue() throws {
+    func test_composer_runningQueue() async throws {
         let bridge = try AppStateBridge.scenario("conversation.running-tools")
         bridge.draftText = "Add this to the queue after the turn."
         assertSnapshotView(
-            composer(bridge, delivery: .queue),
+            await composer(bridge, delivery: .queue),
             bucket: .composerControls,
             kind: .component,
             component: "composer",
@@ -95,7 +100,7 @@ final class Composer05ViewSnapshots: XCTestCase {
         )
     }
 
-    func test_composer_submittingSend() throws {
+    func test_composer_submittingSend() async throws {
         let bridge = try AppStateBridge.scenario("conversation.idle-ready")
         bridge.draftText = "Summarise the failing tests."
         bridge.sendingSessionKeys.insert(
@@ -104,7 +109,7 @@ final class Composer05ViewSnapshots: XCTestCase {
             )
         )
         assertSnapshotView(
-            composer(bridge),
+            await composer(bridge),
             bucket: .composerControls,
             kind: .component,
             component: "composer",
@@ -116,7 +121,7 @@ final class Composer05ViewSnapshots: XCTestCase {
     func test_composer_unavailable() async throws {
         let bridge = try await ComposerSnapshotFixtures.unavailableBridge()
         assertSnapshotView(
-            composer(bridge),
+            await composer(bridge),
             bucket: .composerControls,
             kind: .component,
             component: "composer",
@@ -128,7 +133,7 @@ final class Composer05ViewSnapshots: XCTestCase {
     func test_composer_unavailable_dark() async throws {
         let bridge = try await ComposerSnapshotFixtures.unavailableBridge()
         assertSnapshotView(
-            composer(bridge),
+            await composer(bridge),
             bucket: .composerControls,
             kind: .component,
             component: "composer",
@@ -138,7 +143,7 @@ final class Composer05ViewSnapshots: XCTestCase {
         )
     }
 
-    func test_composer_allStacked() throws {
+    func test_composer_allStacked() async throws {
         let bridge = try AppStateBridge.fixture(
             ComposerSnapshotFixtures.spec(
                 queue: [
@@ -158,7 +163,7 @@ final class Composer05ViewSnapshots: XCTestCase {
         )
         bridge.conversationActionError = .errorTimeout
         assertSnapshotView(
-            composer(bridge, delivery: .queue),
+            await composer(bridge, delivery: .queue),
             bucket: .composerControls,
             kind: .component,
             component: "composer",

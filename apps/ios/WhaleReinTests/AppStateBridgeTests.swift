@@ -226,6 +226,52 @@ final class AppStateBridgeTests: XCTestCase {
             "unsent work in progress",
             "resending a failed message must not destroy the user's current composer draft"
         )
+        XCTAssertNil(
+            bridge.conversation?.draft,
+            "Core-owned resend must not write a composer draft when the text stays in the transcript"
+        )
+    }
+
+    func testSetDefaultRunningDeliveryForwardsAndProjectsIntoCore() async throws {
+        let bridge = try AppStateBridge.scenario("conversation.running-tools")
+        var forwarded: [AppDeliveryChoice] = []
+        bridge.actionObserver = { action in
+            if case .setDefaultRunningDelivery(let delivery) = action {
+                forwarded.append(delivery)
+            }
+        }
+        defer { bridge.actionObserver = nil }
+
+        await bridge.setDefaultRunningDelivery(.steer)
+        bridge.refresh(.conversation)
+
+        XCTAssertEqual(forwarded, [.steer], "the shell forwards the configured preference")
+        XCTAssertEqual(
+            bridge.conversation?.delivery.running,
+            .steer,
+            "the composer renders Core's running projection"
+        )
+        XCTAssertEqual(
+            bridge.conversation?.delivery.idle,
+            .send,
+            "the composer renders Core's idle projection"
+        )
+    }
+
+    func testResendForwardsTheCoreResendIntent() async throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        var forwarded: (text: String, itemId: String?)?
+        bridge.beforeScopedDispatch = { action, _ in
+            if case .resendMessage(let text, let itemId) = action {
+                forwarded = (text, itemId)
+            }
+        }
+        defer { bridge.beforeScopedDispatch = nil }
+
+        await bridge.resend(itemId: "local-1", text: "  retry me  ")
+
+        XCTAssertEqual(forwarded?.text, "retry me", "the shell trims the retried text once")
+        XCTAssertEqual(forwarded?.itemId, "local-1", "the failed row identity is forwarded to Core")
     }
 
     func testDefaultHostSelectionReportsFailure() async throws {
@@ -266,19 +312,6 @@ final class AppStateBridgeTests: XCTestCase {
         XCTAssertEqual(bridge.shell?.defaultHost, "host-local")
     }
 
-    func testAFailedResendRestoresTheDraftWhenNoBubbleRemains() async throws {
-        let bridge = try AppStateBridge.scenario("sessions.multi-workspace")
-        bridge.draftText = ""
-
-        await bridge.resend(text: "retry failed message")
-
-        XCTAssertEqual(
-            bridge.draftText,
-            "retry failed message",
-            "a resend that fails before Core creates an optimistic item must not lose the message text"
-        )
-    }
-
     func testStaleActionErrorDoesNotSurfaceAfterTheRouteMoves() async throws {
         let bridge = try AppStateBridge.scenario("conversation.idle-ready")
         let open = try XCTUnwrap(bridge.conversation?.session)
@@ -313,27 +346,6 @@ final class AppStateBridgeTests: XCTestCase {
             try bridge.readDraft(hostId: original.hostId, sessionId: original.sessionId),
             "draft for the original session",
             "the cleared draft must be restored for the session that owned it"
-        )
-    }
-
-    func testResendAfterRouteMovePersistsDraftForTheOriginalSession() async throws {
-        let bridge = try AppStateBridge.scenario("sessions.multi-workspace")
-        let hostId = try XCTUnwrap(bridge.shell?.hosts.first?.hostId)
-        await bridge.loadSessions(hostId: hostId)
-        let row = try XCTUnwrap(bridge.sessionRows.first)
-        await bridge.openConversation(hostId: row.hostId, sessionId: row.sessionId, title: row.title)
-        let original = try XCTUnwrap(bridge.conversation?.session)
-        bridge.conversationRoute = SessionRef(
-            hostId: original.hostId,
-            sessionId: "session-other"
-        )
-
-        await bridge.resend(text: "retry failed message")
-
-        XCTAssertEqual(
-            try bridge.readDraft(hostId: original.hostId, sessionId: original.sessionId),
-            "retry failed message",
-            "a resend rejected after a route move must keep the text as the original draft"
         )
     }
 

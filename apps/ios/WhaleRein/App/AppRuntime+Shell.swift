@@ -620,6 +620,7 @@ extension AppRuntime {
             newBridge?.shell?.lastSession?.hostId
                 ?? newBridge?.shell?.defaultHost
         )
+        forwardDefaultRunningDelivery()
         rebuildActivationModels(for: active, bridge: newBridge)
         await launchRestore()
         reconcileSceneAfterRuntimeReplacement(generation: generation)
@@ -1103,7 +1104,20 @@ extension AppRuntime {
                 return error.appErrorCode
             }
         }
+        forwardDefaultRunningDelivery()
         return nil
+    }
+
+    /// Forward the shell-owned running-delivery preference into Core.
+    ///
+    /// The shell reads `app.toml`; Core never does. The preference is
+    /// instance-level Core state, so every bridge activation re-dispatches it
+    /// here (cold start, configuration retry, instance switch and fixture
+    /// scenario) exactly as a Settings change does.
+    func forwardDefaultRunningDelivery() {
+        guard let bridge else { return }
+        let delivery = defaultRunningDelivery
+        Task { await bridge.setDefaultRunningDelivery(delivery) }
     }
 
     func signOutCloud() async {
@@ -1648,6 +1662,7 @@ extension AppRuntime {
                 ?? newBridge.shell?.defaultHost
         )
         defaultRunningDelivery = config.defaultRunningDelivery
+        forwardDefaultRunningDelivery()
         rebuildActivationModels(for: target, bridge: newBridge)
         await launchRestore()
         reconcileSceneAfterRuntimeReplacement(generation: generation)
@@ -1722,6 +1737,7 @@ extension AppRuntime {
             newBridge.shell?.lastSession?.hostId
                 ?? newBridge.shell?.defaultHost
         )
+        forwardDefaultRunningDelivery()
         rebuildActivationModels(for: activeInstance, bridge: newBridge)
         await start()
         reconcileSceneAfterRuntimeReplacement(generation: generation)

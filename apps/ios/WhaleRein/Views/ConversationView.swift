@@ -11,7 +11,6 @@ struct ConversationView: View {
     let sessionId: String
     let sessionTitle: String
     let reasoningVisible: Bool
-    let defaultRunningDelivery: AppDeliveryChoice
     let isCached: Bool
     var onToggleReasoning: (() -> Void)? = nil
     var onShowDetails: () -> Void = {}
@@ -60,7 +59,6 @@ struct ConversationView: View {
                         hostId: hostId,
                         sessionId: sessionId,
                         isCached: isCached,
-                        defaultRunningDelivery: defaultRunningDelivery,
                         focused: $composerFocused
                     )
                     .modifier(ComposerBackdropModifier())
@@ -72,10 +70,6 @@ struct ConversationView: View {
                         composerHeight = height
                     }
                 }
-            }
-            .onAppear { bridge.defaultRunningDelivery = defaultRunningDelivery }
-            .onChange(of: defaultRunningDelivery) { _, value in
-                bridge.defaultRunningDelivery = value
             }
             .task { StreamMarkdownEngine.warmUp() }
             .navigationTitle(resolvedTitle)

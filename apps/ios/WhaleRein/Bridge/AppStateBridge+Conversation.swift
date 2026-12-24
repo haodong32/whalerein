@@ -95,10 +95,14 @@ extension AppStateBridge {
             && routeMatches(hostId: hostId, sessionId: sessionId)
     }
 
-    /// Restore text cleared by a failed send/resend. If the target is still the
-    /// visible generation, return it to the composer; otherwise persist it for
-    /// the original session without touching the newly visible route.
-    private func restoreFailedSendDraft(
+    /// Restore composer text cleared before a send that the shell could not even
+    /// dispatch (the route moved or the generation was not readable yet), so a
+    /// rejected intent never loses what the user typed. Core owns the draft
+    /// recovery for every submission that reaches it; this only covers the
+    /// pre-dispatch rejection. If the target is still the visible generation,
+    /// return the text to the composer; otherwise persist it for the original
+    /// session without touching the newly visible route.
+    private func restoreUnsentComposerDraft(
         _ text: String,
         target: ScopedConversationTarget?,
         hasLocalBubble: Bool
@@ -123,15 +127,6 @@ extension AppStateBridge {
         if existing?.isEmpty ?? true {
             await dispatchBestEffort(.saveDraft(session: target.session, text: text))
         }
-    }
-
-    var effectiveDelivery: AppDeliveryChoice {
-        let available = conversation?.delivery.choices ?? [.queue]
-        if let selected = selectedDelivery, available.contains(selected) { return selected }
-        if let rustSelected = conversation?.delivery.selected, available.contains(rustSelected) {
-            return rustSelected
-        }
-        return conversation?.delivery.defaultChoice ?? available.first ?? .queue
     }
 
     var isConversationRunning: Bool {
@@ -201,7 +196,6 @@ extension AppStateBridge {
             if self.draftText.isEmpty {
                 self.draftText = self.conversation?.draft ?? ""
             }
-            self.selectedDelivery = self.conversation?.delivery.selected ?? self.conversation?.delivery.defaultChoice
             await self.refreshHiddenOpenSessionDetails()
         }
         conversationLifecycleTask = task
@@ -378,7 +372,7 @@ extension AppStateBridge {
             let hasLocalBubble = conversation?.timeline.contains(where: { item in
                 item.state == .failed || item.state == .pending || item.state == .uncertain
             }) ?? false
-            await restoreFailedSendDraft(
+            await restoreUnsentComposerDraft(
                 text,
                 target: fallbackTarget,
                 hasLocalBubble: hasLocalBubble
@@ -436,6 +430,14 @@ extension AppStateBridge {
         }
     }
 
+    /// Resend one failed submission.
+    ///
+    /// Core owns the whole rule: it picks the delivery mode (running policy or
+    /// idle policy), replaces the failed row only after a queued send is
+    /// accepted, and restores the text as the draft when the resend fails. The
+    /// shell forwards the intent and surfaces a failure that still belongs to
+    /// the visible conversation. `sendingSessionKeys` stays as the UI's
+    /// in-flight guard so a double tap cannot submit twice.
     func resend(itemId: String? = nil, text: String) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -443,15 +445,6 @@ extension AppStateBridge {
         let sessionId = openSessionId
         let sendingKey = Self.conversationScopeKey(hostId: hostId, sessionId: sessionId)
         guard !sendingSessionKeys.contains(sendingKey) else { return }
-        let delivery: AppDeliveryChoice = if isConversationRunning {
-            runningDelivery
-        } else if conversation?.delivery.choices.contains(.send) == true {
-            .send
-        } else {
-            conversation?.delivery.defaultChoice ?? effectiveDelivery
-        }
-        let queuedWhileRunning = isConversationRunning && delivery == .queue
-        let itemToDiscard = itemId.flatMap { $0.isEmpty ? nil : $0 }
         sendingSessionKeys.insert(sendingKey)
         conversationActionError = nil
         defer { sendingSessionKeys.remove(sendingKey) }
@@ -459,42 +452,12 @@ extension AppStateBridge {
         do {
             let resolved = try conversationTarget(hostId: hostId, sessionId: sessionId)
             target = resolved
-            // Keep the failed bubble until the replacement send is accepted.
-            // If the resend fails, Core may not create a new bubble (Queue
-            // behind a running turn) or the target may have moved; discarding
-            // first would lose the only copy of the text when the composer
-            // already holds a different draft.
-            try await dispatch(.sendMessage(text: trimmed, delivery: delivery), in: resolved)
+            let item = itemId.flatMap { $0.isEmpty ? nil : $0 }
+            try await dispatch(.resendMessage(text: trimmed, itemId: item), in: resolved)
             guard isCurrentScopedTarget(resolved) else { return }
-            // A Queue resend does not reuse the failed timeline row, so remove
-            // it only after Core proved the queued send was accepted. Accepted
-            // in-place resends renamed/reused the row and a rejected/uncertain
-            // outcome must keep it.
-            if let itemToDiscard,
-               queuedWhileRunning,
-               conversation?.timeline.contains(where: {
-                   $0.itemId == itemToDiscard && $0.state == .failed
-               }) == true,
-               let commandStatus = conversation?.command.status,
-               commandStatus == .accepted || commandStatus == .settled
-            {
-                await dispatchBestEffort(.discardLocalItem(itemId: itemToDiscard), in: resolved)
-            }
             refresh(.conversation)
             refresh(.sessionList)
         } catch {
-            let fallbackTarget = target ?? failedSendTarget(
-                hostId: hostId,
-                sessionId: sessionId
-            )
-            let hasLocalBubble = conversation?.timeline.contains(where: { item in
-                item.state == .failed || item.state == .pending || item.state == .uncertain
-            }) ?? false
-            await restoreFailedSendDraft(
-                trimmed,
-                target: fallbackTarget,
-                hasLocalBubble: hasLocalBubble
-            )
             guard shouldSurfaceActionError(
                 hostId: hostId,
                 sessionId: sessionId,

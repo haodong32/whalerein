@@ -302,6 +302,9 @@ final class AppRuntime {
             bridge?.shell?.lastSession?.hostId
                 ?? bridge?.shell?.defaultHost
         )
+        // The bridge may arrive already constructed by the entry point; Core
+        // still needs this instance's running-delivery preference.
+        forwardDefaultRunningDelivery()
         installCallbacks()
     }
 

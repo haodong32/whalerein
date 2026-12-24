@@ -661,7 +661,6 @@ final class ConversationBucketScreenSnapshots: XCTestCase {
                 sessionId: ConversationFixtures.sessionId,
                 sessionTitle: ConversationFixtures.sessionTitle,
                 reasoningVisible: true,
-                defaultRunningDelivery: .queue,
                 isCached: false
             )
         }

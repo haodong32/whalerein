@@ -33,7 +33,6 @@ struct HiddenSessionNavigationTests {
             sessionId: sessionId,
             sessionTitle: title,
             reasoningVisible: false,
-            defaultRunningDelivery: .queue,
             isCached: false
         )
     }

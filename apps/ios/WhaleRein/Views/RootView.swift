@@ -247,7 +247,6 @@ struct RootView: View {
                 sessionId: active.sessionId,
                 sessionTitle: active.title,
                 reasoningVisible: app.reasoningVisible,
-                defaultRunningDelivery: app.defaultRunningDelivery,
                 isCached: app.isOfflineCached,
                 onToggleReasoning: { app.setReasoningVisible(!app.reasoningVisible) },
                 onShowDetails: {
