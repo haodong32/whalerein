@@ -515,22 +515,24 @@ def test_snapshot_gallery_orders_and_labels_variant_bands(tmp_path, monkeypatch)
     assert len(alpha_cards) == 2
 
 
-def test_snapshot_gallery_lightbox_uses_floating_viewer_chrome(gallery):
+def test_snapshot_gallery_lightbox_uses_split_canvas_and_inspector(gallery):
     root, artifacts = gallery
     snapshot_html.render(root)
     page = (artifacts / "index.html").read_text()
     lightbox = page.split('id="lightbox"', 1)[1]
 
     assert 'class="lb-shell"' in lightbox
+    assert 'class="lb-main"' in lightbox
+    assert 'class="lb-inspector"' in lightbox
+    assert 'class="lb-stage-bar"' in lightbox
     assert 'class="lb-bar"' in lightbox
     assert 'class="lb-foot"' in lightbox
     assert 'id="lb-copy-id"' in lightbox
     assert 'id="lb-copy-reproduce"' in lightbox
     assert 'id="lb-zoom"' in lightbox
     assert 'id="lb-prev"' in lightbox and 'id="lb-next"' in lightbox
-    assert "rgba(12,12,14,.94)" in page
-    assert "max-width:min(92vw,1280px)" in page
     assert "actual size" in page.lower()
+    assert "window.location.pathname + window.location.search" in page
     assert "new URLSearchParams(window.location.search).get('theme')" in page
 
 
@@ -1008,3 +1010,237 @@ def test_snapshot_gallery_embeds_available_lightbox_views(gallery):
     assert "return Array.isArray(item.views)" in page
     assert "item.views" in page
     assert "current.actual || current.reference || current.diff" in page
+
+
+def test_state_rank_orders_lifecycle_before_alphabetical():
+    from repo.reports import snapshot_flows
+
+    states = ["failed", "reconnecting", "live", "loading", "empty", "custom-zeta", "custom-alpha"]
+    ordered = sorted(states, key=snapshot_flows.state_rank)
+    assert ordered == [
+        "loading",
+        "empty",
+        "live",
+        "reconnecting",
+        "failed",
+        "custom-alpha",
+        "custom-zeta",
+    ]
+    assert snapshot_flows.state_rank("host-offline-cached") < snapshot_flows.state_rank(
+        "refresh-failed"
+    )
+    assert snapshot_flows.state_rank("my-custom-loading-view") < snapshot_flows.state_rank(
+        "my-custom-error-view"
+    )
+
+
+def test_snapshot_gallery_builds_ios_flows_and_lightbox_continuity(tmp_path, monkeypatch):
+    monkeypatch.delenv("WHALEREIN_SNAPSHOT_ARTIFACT_ROOT", raising=False)
+    monkeypatch.delenv("WHALEREIN_SNAPSHOT_REFERENCE_ROOT", raising=False)
+    root = tmp_path / "worktree"
+    artifacts = root / ".local-docs/snapshots"
+    artifacts.mkdir(parents=True)
+
+    records = [
+        _record(
+            "02-onboarding", "screen", "cloud-welcome", "sign-in-error", "iphone_light", "matched"
+        ),
+        _record(
+            "02-onboarding", "screen", "cloud-welcome", "signed-out", "iphone_light", "matched"
+        ),
+        _record("02-onboarding", "screen", "cloud-welcome", "signed-out", "iphone_dark", "matched"),
+        _record(
+            "02-onboarding",
+            "screen",
+            "cloud-sign-in-progress",
+            "starting",
+            "iphone_light",
+            "matched",
+        ),
+        _record(
+            "02-onboarding",
+            "screen",
+            "standalone-pairing",
+            "scanner-authorized",
+            "iphone_light",
+            "matched",
+        ),
+        _record("02-onboarding", "screen", "cloud-directory", "failed", "iphone_light", "matched"),
+        _record("02-onboarding", "screen", "cloud-directory", "loading", "iphone_light", "matched"),
+        _record("02-onboarding", "screen", "cloud-directory", "loaded", "iphone_light", "matched"),
+        _record("03-sessions", "screen", "session-list", "content", "iphone_light", "matched"),
+        _record(
+            "03-sessions", "sheet", "session-create", "agent-selection", "iphone_light", "matched"
+        ),
+        _record(
+            "04-conversation",
+            "screen",
+            "conversation-transcript",
+            "live",
+            "iphone_light",
+            "matched",
+        ),
+    ]
+    for record in records:
+        _write(root / record["reference"])
+    (artifacts / "results.jsonl").write_text("\n".join(json.dumps(r) for r in records) + "\n")
+
+    outcome = snapshot_html.render(root)
+    page = (artifacts / "index.html").read_text()
+    embedded = json.loads(page.split('id="snapshot-data">', 1)[1].split("</script>", 1)[0])
+    by_id = {item["id"]: item for item in embedded["items"]}
+
+    assert outcome["flows"] >= 1
+    assert 'id="view-mode-switch" role="group" aria-label="Gallery view">' in page
+    assert 'id="flow-ios-onboarding"' in page
+    assert "flow-graph" in page
+    assert "flow-edges-svg" in page
+    assert "flow-state-pill" in page
+    assert "flow-sheet-chip" in page
+    assert "New session" in page
+    assert "flow-nav-pill" in page
+    assert "Walk through" in page
+    assert 'id="lb-continuity"' in page
+
+    welcome = by_id["ios/02-onboarding/screen/cloud-welcome/signed-out__iphone_light"]
+    assert [s["state"] for s in welcome["states"]] == ["signed-out", "sign-in-error"]
+    assert [v["variant"] for v in welcome["variants"]] == ["iphone_light", "iphone_dark"]
+    assert [link["title"] for link in welcome["flow"]["next"]] == [
+        "Sign-in progress",
+        "Standalone pairing",
+    ]
+
+    directory = by_id["ios/02-onboarding/screen/cloud-directory/loaded__iphone_light"]
+    assert [s["state"] for s in directory["states"]] == ["loading", "loaded", "failed"]
+    assert [link["title"] for link in directory["flow"]["next"]] == ["Sessions"]
+
+    sessions = by_id["ios/03-sessions/screen/session-list/content__iphone_light"]
+    assert [sheet["title"] for sheet in sessions["flow"]["sheets"]] == ["New session"]
+
+
+def test_snapshot_gallery_merges_multi_platform_runs_and_hub_flows(tmp_path, monkeypatch):
+    monkeypatch.delenv("WHALEREIN_SNAPSHOT_ARTIFACT_ROOT", raising=False)
+    monkeypatch.delenv("WHALEREIN_SNAPSHOT_REFERENCE_ROOT", raising=False)
+    root = tmp_path / "worktree"
+    artifacts = root / ".local-docs/snapshots"
+    (artifacts / "runs").mkdir(parents=True)
+    (artifacts / "results").mkdir(parents=True)
+
+    ios_rec = _record(
+        "02-onboarding", "screen", "cloud-welcome", "signed-out", "iphone_light", "matched"
+    )
+    hub_settings = _record(
+        "hub-01-settings",
+        "screen",
+        "settings",
+        "cloud-ready",
+        "desktop_light",
+        "matched",
+        platform="hub",
+        id="hub/hub-01-settings/screen/settings/cloud-ready__desktop_light",
+        reference="host/desktop/ui/test/__Snapshots__/hub-01-settings/screen/settings/cloud-ready__desktop_light.png",
+        actual=".local-docs/snapshots/latest/hub/hub-01-settings/screen/settings/cloud-ready__desktop_light.png",
+    )
+    hub_enroll = _record(
+        "hub-04-enroll-modal",
+        "sheet",
+        "enroll-modal",
+        "empty",
+        "desktop_light",
+        "matched",
+        platform="hub",
+        id="hub/hub-04-enroll-modal/sheet/enroll-modal/empty__desktop_light",
+        reference="host/desktop/ui/test/__Snapshots__/hub-04-enroll-modal/sheet/enroll-modal/empty__desktop_light.png",
+        actual=".local-docs/snapshots/latest/hub/hub-04-enroll-modal/sheet/enroll-modal/empty__desktop_light.png",
+    )
+    for rec in (ios_rec, hub_settings, hub_enroll):
+        _write(root / rec["reference"])
+    (artifacts / "results/ios.jsonl").write_text(json.dumps(ios_rec) + "\n")
+    (artifacts / "results/hub.jsonl").write_text(
+        json.dumps(hub_settings) + "\n" + json.dumps(hub_enroll) + "\n"
+    )
+    (artifacts / "runs/ios.json").write_text(
+        json.dumps(
+            {
+                "schemaVersion": 1,
+                "platform": "ios",
+                "mode": "verify",
+                "runConfiguration": {"xcode": "Xcode 27.3"},
+            }
+        )
+    )
+    (artifacts / "runs/hub.json").write_text(
+        json.dumps(
+            {
+                "schemaVersion": 1,
+                "platform": "hub",
+                "mode": "verify",
+                "runConfiguration": {"chromium": "Chromium 140"},
+            }
+        )
+    )
+
+    outcome = snapshot_html.render(root)
+    page = (artifacts / "index.html").read_text()
+    embedded = json.loads(page.split('id="snapshot-data">', 1)[1].split("</script>", 1)[0])
+    by_id = {item["id"]: item for item in embedded["items"]}
+
+    assert outcome["platforms"] == ["hub", "ios"]
+    assert outcome["flows"] == 1
+    assert 'class="join segmented" id="view-mode-switch"' in page
+    assert 'id="platform-switch" role="group" aria-label="Platform">' in page
+    assert 'id="flow-hub-overview"' in page
+    assert "Chromium 140" in page
+    assert "Xcode 27.3" in page
+    assert "./repo test hub-snapshot --only " in by_id[hub_settings["id"]]["reproduce"]
+    assert "./repo test ios-snapshot --only " in by_id[ios_rec["id"]]["reproduce"]
+
+
+def test_snapshot_server_serves_lightweight_html_and_original_pngs(gallery):
+    import threading
+    import urllib.request
+
+    root, artifacts = gallery
+    outcome = snapshot_html.render(root)
+    assert outcome["image_mode"] == "relative"
+    server, url = snapshot_html.create_server(root, outcome["html"])
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with urllib.request.urlopen(url, timeout=5) as response:
+            assert response.status == 200
+            body = response.read().decode("utf-8")
+            assert "WhaleRein Snapshot Report" in body
+        image_url = (
+            url.rsplit("/.local-docs/", 1)[0]
+            + "/apps/ios/WhaleReinSnapshotTests/__Snapshots__/01-root/component/"
+            "connection-status/online__iphone_light.png"
+        )
+        with urllib.request.urlopen(image_url, timeout=5) as img_response:
+            assert img_response.status == 200
+            assert img_response.read() == PNG
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+    with pytest.raises(ValueError, match="must be inside repository root"):
+        snapshot_html.create_server(root, root.parent / "outside.html")
+
+
+def test_snapshot_gallery_exposes_daisyui_controls_theme_toggle_and_flow_hooks(gallery):
+    root, artifacts = gallery
+    snapshot_html.render(root)
+    page = (artifacts / "index.html").read_text()
+
+    assert 'id="theme-toggle"' in page
+    assert 'class="join segmented" id="platform-switch"' in page
+    assert 'class="chips" role="group" aria-label="Status filters" data-catalog-only' in page
+    assert 'class="search" data-catalog-only' in page
+    assert (
+        'class="filter-menus" role="group" aria-label="Snapshot filters" data-catalog-only' in page
+    )
+    assert 'data-status-bucket="total"' in page
+    assert 'data-status-bucket="changed"' in page
+    assert "updatePlatformCounts()" in page
+    assert "data-flow-walkthrough" in page

@@ -364,9 +364,17 @@ def test_report_snapshots_bundles_images_at_a_custom_output(monkeypatch, capsys,
     arguments = ["report", "snapshots", "--bundle-images", "--output", str(destination)]
     assert cli.main([*arguments, "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
+    assert payload["data"]["image_mode"] == "bundled"
     assert payload["data"]["bundled_images"] == 1
     assert (tmp_path / "out/images").is_dir()
     assert 'src="images/' in destination.read_text()
+
+    default_destination = tmp_path / "default-out/index.html"
+    assert cli.main(["report", "snapshots", "--output", str(default_destination), "--json"]) == 0
+    default_payload = json.loads(capsys.readouterr().out)
+    assert default_payload["data"]["image_mode"] == "relative"
+    assert default_payload["data"]["embedded_images"] == 0
+    assert default_payload["data"]["bundled_images"] == 0
 
 
 def test_report_snapshots_flags_require_the_gallery(monkeypatch, capsys, tmp_path):
@@ -376,7 +384,10 @@ def test_report_snapshots_flags_require_the_gallery(monkeypatch, capsys, tmp_pat
     assert cli.main(["report", str(run), "--bundle-images", "--json"]) == 2
     payload = json.loads(capsys.readouterr().out)
     assert payload["error"]["code"] == "usage_error"
-    assert "--bundle-images, --embed-images and --output require" in payload["error"]["message"]
+    assert (
+        "--bundle-images, --embed-images, --serve and --output require"
+        in payload["error"]["message"]
+    )
 
 
 def test_report_help_documents_the_snapshot_gallery(capsys):

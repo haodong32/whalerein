@@ -456,15 +456,16 @@ final class SessionsCreateSnapshots: XCTestCase {
 
     func test_agentSelection() async throws {
         let bridge = try await SessionBucketFixtures.multiAgentBridge()
-        assertSnapshotView(
-            SessionBucketFixtures.createSheet(
+        assertSnapshotSheet(
+            background: SessionBucketFixtures.sessionListScreen(bridge),
+            sheet: SessionBucketFixtures.createSheet(
                 bridge,
                 hostId: "host-alpha",
                 initialAgentId: "agent-1",
                 rememberAgentDefault: true
             ),
+            detent: .medium,
             bucket: .sessions,
-            kind: .sheet,
             component: "session-create",
             state: "agent-selection"
         )
@@ -472,15 +473,16 @@ final class SessionsCreateSnapshots: XCTestCase {
 
     func test_directoryRecent() async throws {
         let bridge = try await SessionBucketFixtures.multiAgentBridge()
-        assertSnapshotView(
-            SessionBucketFixtures.createSheet(
+        assertSnapshotSheet(
+            background: SessionBucketFixtures.sessionListScreen(bridge),
+            sheet: SessionBucketFixtures.createSheet(
                 bridge,
                 hostId: "host-alpha",
                 initialAgentId: "agent-1",
                 initialCwd: "/work/alpha"
             ),
+            detent: .medium,
             bucket: .sessions,
-            kind: .sheet,
             component: "session-create",
             state: "directory-recent"
         )
@@ -488,15 +490,16 @@ final class SessionsCreateSnapshots: XCTestCase {
 
     func test_directoryCustom() async throws {
         let bridge = try await SessionBucketFixtures.multiAgentBridge()
-        assertSnapshotView(
-            SessionBucketFixtures.createSheet(
+        assertSnapshotSheet(
+            background: SessionBucketFixtures.sessionListScreen(bridge),
+            sheet: SessionBucketFixtures.createSheet(
                 bridge,
                 hostId: "host-alpha",
                 initialAgentId: "agent-2",
                 initialCwd: "/mnt/scratch/whalerein-session"
             ),
+            detent: .medium,
             bucket: .sessions,
-            kind: .sheet,
             component: "session-create",
             state: "directory-custom"
         )
@@ -535,14 +538,15 @@ final class SessionsDetailsSnapshots: XCTestCase {
         // The detail projection is loaded for Core's scenario session; the row
         // overlay only supplies the status badge text.
         let bridge = try await detailsBridge(status: .idle, running: false)
-        assertSnapshotView(
-            SessionBucketFixtures.detailsSheet(
+        assertSnapshotSheet(
+            background: SessionBucketFixtures.sessionListScreen(bridge),
+            sheet: SessionBucketFixtures.detailsSheet(
                 bridge,
                 hostId: SessionBucketFixtures.hostId,
                 sessionId: "session-a"
             ),
+            detent: .large,
             bucket: .sessions,
-            kind: .sheet,
             component: "session-details",
             state: "overview-idle"
         )
@@ -550,14 +554,15 @@ final class SessionsDetailsSnapshots: XCTestCase {
 
     func test_overviewRunning() async throws {
         let bridge = try await detailsBridge(status: .running, running: true)
-        assertSnapshotView(
-            SessionBucketFixtures.detailsSheet(
+        assertSnapshotSheet(
+            background: SessionBucketFixtures.sessionListScreen(bridge),
+            sheet: SessionBucketFixtures.detailsSheet(
                 bridge,
                 hostId: SessionBucketFixtures.hostId,
                 sessionId: "session-a"
             ),
+            detent: .large,
             bucket: .sessions,
-            kind: .sheet,
             component: "session-details",
             state: "overview-running"
         )
@@ -565,15 +570,16 @@ final class SessionsDetailsSnapshots: XCTestCase {
 
     func test_overviewCached() async throws {
         let bridge = try await detailsBridge(status: .needsConfirmation, running: false)
-        assertSnapshotView(
-            SessionBucketFixtures.detailsSheet(
+        assertSnapshotSheet(
+            background: SessionBucketFixtures.sessionListScreen(bridge),
+            sheet: SessionBucketFixtures.detailsSheet(
                 bridge,
                 hostId: SessionBucketFixtures.hostId,
                 sessionId: "session-a",
                 cached: true
             ),
+            detent: .large,
             bucket: .sessions,
-            kind: .sheet,
             component: "session-details",
             state: "overview-cached"
         )

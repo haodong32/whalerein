@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import functools
 import hashlib
 import html
 import json
@@ -12,11 +13,14 @@ import struct
 import subprocess
 import sys
 import tempfile
+import webbrowser
 from collections import Counter
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from string import Template
 
 from .model import atomic_write
+from .snapshot_flows import build_continuity, state_rank
 
 BUCKETS = (
     "01-root",
@@ -26,6 +30,10 @@ BUCKETS = (
     "05-composer-controls",
     "06-rich-content",
     "07-settings",
+    "hub-01-settings",
+    "hub-02-pairing",
+    "hub-03-advanced",
+    "hub-04-enroll-modal",
 )
 BUCKET_TITLES = {
     "01-root": "Root and overlays",
@@ -35,7 +43,12 @@ BUCKET_TITLES = {
     "05-composer-controls": "Composer and controls",
     "06-rich-content": "Rich content",
     "07-settings": "Settings and diagnostics",
+    "hub-01-settings": "Hub settings & agents",
+    "hub-02-pairing": "Hub standalone pairing",
+    "hub-03-advanced": "Hub advanced & diagnostics",
+    "hub-04-enroll-modal": "Hub self-hosted enrollment",
 }
+PLATFORM_TITLES = {"ios": "iOS", "hub": "Hub", "android": "Android"}
 KINDS = ("screen", "sheet", "component")
 KIND_TITLES = {"screen": "Screens", "sheet": "Sheets & Alerts", "component": "Components"}
 KIND_SHORT = {"screen": "Screens", "sheet": "Sheets", "component": "Components"}
@@ -48,10 +61,15 @@ STATUS_CLASSES = {
 }
 STATUS_PRIORITY = {"changed": 0, "failed": 1, "new": 2, "matched": 3}
 ATTENTION = {"changed", "failed", "new"}
-FORM_FACTORS = {"iphone": "iPhone", "ipad": "iPad"}
+FORM_FACTORS = {
+    "iphone": "iPhone",
+    "ipad": "iPad",
+    "desktop": "Desktop",
+    "narrow": "Narrow 360px",
+}
 THEMES = {"light": "Light", "dark": "Dark"}
 FONT_SIZES = {"largefont": "Large font"}
-FORM_FACTOR_ORDER = {"iphone": 0, "ipad": 1}
+FORM_FACTOR_ORDER = {"iphone": 0, "ipad": 1, "desktop": 2, "narrow": 3}
 THEME_ORDER = {"light": 0, "dark": 1}
 FONT_ORDER = {"default": 0, "largefont": 1}
 UNKNOWN_BAND_ORDER = (len(FORM_FACTOR_ORDER), len(THEME_ORDER), len(FONT_ORDER))
@@ -128,6 +146,33 @@ def _read_results(path):
     return entries
 
 
+def _read_all_runs(artifacts):
+    """Read legacy root run.json plus per-platform runs/<platform>.json manifests."""
+    runs = {}
+    legacy = _read_json(artifacts / "run.json")
+    if legacy:
+        platform = _text(legacy.get("platform")) or "ios"
+        runs[platform] = legacy
+    runs_dir = artifacts / "runs"
+    if runs_dir.is_dir():
+        for path in sorted(runs_dir.glob("*.json")):
+            doc = _read_json(path)
+            if doc:
+                platform = _text(doc.get("platform")) or path.stem
+                runs[platform] = doc
+    return runs
+
+
+def _read_all_results(artifacts):
+    """Read legacy root results.jsonl plus per-platform results/<platform>.jsonl."""
+    entries = _read_results(artifacts / "results.jsonl")
+    results_dir = artifacts / "results"
+    if results_dir.is_dir():
+        for path in sorted(results_dir.glob("*.jsonl")):
+            entries.extend(_read_results(path))
+    return entries
+
+
 def _dedupe(entries):
     """Keep the newest record per snapshot id, regardless of append order."""
     newest = {}
@@ -196,7 +241,10 @@ def _variant_band(variant):
     label = f"{FORM_FACTORS[form_factor]} · {THEMES[theme]}"
     if font_size == "largefont":
         label += " · Large font"
-    if (form_factor, theme, font_size) == ("iphone", "light", "default"):
+    if (form_factor, theme, font_size) in (
+        ("iphone", "light", "default"),
+        ("desktop", "light", "default"),
+    ):
         label += " (default)"
     return {"key": key, "label": label, "order": order}
 
@@ -221,6 +269,9 @@ def _component_anchor(bucket, kind, component):
 def _reproduce(item):
     test = _text(item.get("test"))
     subject = test or _text(item.get("component"))
+    platform = _text(item.get("platform")).lower()
+    if platform == "hub":
+        return f"./repo test hub-snapshot --only {subject}"
     return f"./repo test ios-snapshot --only {subject}"
 
 
@@ -393,6 +444,7 @@ def _tile_attributes(record):
     item = record["item"]
     return (
         f'data-snapshot="{record["anchor"]}" data-id="{_esc(item.get("id"))}" '
+        f'data-platform="{_esc(record["platform"])}" '
         f'data-bucket="{_esc(record["bucket"])}" data-kind="{_esc(record["kind"])}" '
         f'data-component="{_esc(item.get("component"))}" data-state="{_esc(item.get("state"))}" '
         f'data-status="{_esc(record["status"])}" data-theme="{_esc(record["theme"])}" '
@@ -486,7 +538,12 @@ def _grouped_components(records):
     for record in records:
         groups.setdefault(_text(record["item"].get("component")), []).append(record)
     for values in groups.values():
-        values.sort(key=lambda record: (_text(record["item"].get("state")), record["anchor"]))
+        values.sort(
+            key=lambda record: (
+                state_rank(_text(record["item"].get("state"))),
+                record["anchor"],
+            )
+        )
     return sorted(groups.items())
 
 
@@ -557,20 +614,15 @@ def _bucket_section(bucket, records):
         return (KINDS.index(kind) if kind in KINDS else len(KINDS), kind)
 
     body = "".join(_kind_section(kind, kinds[kind]) for kind in sorted(kinds, key=kind_rank))
+    platforms = sorted({record["platform"] for record in records})
+    platform_attr = " ".join(platforms)
     return (
         f'<section class="bucket-section" id="bucket-{_esc(bucket)}" '
-        f'data-bucket="{_esc(bucket)}">'
+        f'data-bucket="{_esc(bucket)}" data-platforms="{_esc(platform_attr)}">'
         '<div class="bucket-heading">'
         f'<h2>{_esc(bucket)}<span class="bucket-title">{_esc(_bucket_title(bucket))}</span></h2>'
         f'<span class="metadata">{len(records)} snapshots</span>'
         "</div>" + body + "</section>"
-    )
-
-
-def _kind_breakdown(records):
-    counts = Counter(record["kind"] for record in records)
-    return " · ".join(
-        f"{KIND_SHORT[kind]} {counts.get(kind, 0)}" for kind in KINDS if kind in counts
     )
 
 
@@ -593,8 +645,10 @@ def _sidebar_item(bucket, records):
         for kind in KINDS
         if counts.get(kind)
     )
+    platforms = sorted({record["platform"] for record in records})
+    platform_attr = " ".join(platforms)
     return (
-        '<div class="bucket-row">'
+        f'<div class="bucket-row" data-platforms="{_esc(platform_attr)}">'
         f'<button type="button" class="bucket-link" data-bucket-filter="{_esc(bucket)}" '
         f'aria-pressed="false">'
         f'<span class="bucket-link-name">{_esc(bucket)}</span>'
@@ -647,30 +701,48 @@ def _display_group(name, label, options):
 
 
 def _status_chip(value, label, count, status):
+    badge_cls = {
+        "total": "badge-ghost",
+        "matched": "badge-success",
+        "changed": "badge-warning",
+        "new": "badge-info",
+    }.get(status, "badge-ghost")
     return (
-        f'<button type="button" class="chip status-chip chip-{status}" '
-        f'data-status-filter="{_esc(value)}" aria-pressed="false">'
-        f"<strong>{count}</strong><span>{_esc(label)}</span></button>"
+        f'<button type="button" class="btn btn-xs btn-ghost chip status-chip chip-{status}" '
+        f'data-status-filter="{_esc(value)}" data-status-bucket="{_esc(status)}" '
+        f'aria-pressed="false">'
+        f'<span class="badge {badge_cls} badge-xs" data-chip-count>{count}</span>'
+        f"<span>{_esc(label)}</span></button>"
     )
 
 
-def _run_configuration(run):
-    if not run:
-        return '<p class="metadata">No run.json recorded for this gallery.</p>', "unknown"
+def _run_configuration_single(run):
     configuration = run.get("runConfiguration")
     configuration = configuration if isinstance(configuration, dict) else {}
     mode = _text(run.get("mode")) or "unknown"
-    rows = [
-        ("Mode", {"record": "Record", "verify": "Verify"}.get(mode, mode)),
-        ("Xcode", _text(configuration.get("xcode"))),
-        ("Simulator", _text(configuration.get("simulator"))),
-        ("Runtime", _text(configuration.get("runtime"))),
-        ("Architecture", _text(configuration.get("arch"))),
-        ("Git commit", _text(configuration.get("gitCommit"))),
-        ("Display scale", _text(configuration.get("displayScale"))),
-        ("Precision", _text(configuration.get("precision"))),
-        ("Perceptual precision", _text(configuration.get("perceptualPrecision"))),
-    ]
+    platform = _text(run.get("platform")) or "ios"
+    if platform == "hub":
+        rows = [
+            ("Mode", {"record": "Record", "verify": "Verify"}.get(mode, mode)),
+            ("Browser", _text(configuration.get("chromium"))),
+            ("OS", _text(configuration.get("os"))),
+            ("Architecture", _text(configuration.get("arch"))),
+            ("Git commit", _text(configuration.get("gitCommit"))),
+            ("Display scale", _text(configuration.get("displayScale"))),
+            ("Precision", _text(configuration.get("precision"))),
+        ]
+    else:
+        rows = [
+            ("Mode", {"record": "Record", "verify": "Verify"}.get(mode, mode)),
+            ("Xcode", _text(configuration.get("xcode"))),
+            ("Simulator", _text(configuration.get("simulator"))),
+            ("Runtime", _text(configuration.get("runtime"))),
+            ("Architecture", _text(configuration.get("arch"))),
+            ("Git commit", _text(configuration.get("gitCommit"))),
+            ("Display scale", _text(configuration.get("displayScale"))),
+            ("Precision", _text(configuration.get("precision"))),
+            ("Perceptual precision", _text(configuration.get("perceptualPrecision"))),
+        ]
     cells = "".join(
         f'<div class="run-config-row"><span class="run-config-label">{_esc(label)}</span>'
         f'<span class="run-config-value">{_esc(value or "Not recorded")}</span></div>'
@@ -679,8 +751,29 @@ def _run_configuration(run):
     return f'<div class="run-config-grid">{cells}</div>', mode
 
 
+def _run_configuration(runs):
+    if not runs:
+        return '<p class="metadata">No run.json recorded for this gallery.</p>', "unknown"
+    if len(runs) == 1:
+        only = next(iter(runs.values()))
+        return _run_configuration_single(only)
+    blocks = []
+    modes = set()
+    for platform in sorted(runs):
+        grid, mode = _run_configuration_single(runs[platform])
+        modes.add(mode)
+        title = PLATFORM_TITLES.get(platform, platform.upper())
+        blocks.append(
+            f'<div class="run-config-platform"><h4 class="run-config-platform-title">'
+            f"{_esc(title)}</h4>{grid}</div>"
+        )
+    overall_mode = next(iter(modes)) if len(modes) == 1 else "mixed"
+    return "".join(blocks), overall_mode
+
+
 def _bucket_row(bucket, records):
     statuses = Counter(record["status"] for record in records)
+    platforms = " ".join(sorted({record["platform"] for record in records}))
     # A component is identified by (kind, component): the same name may be both
     # a screen and a sheet (for example "invitation"), and the component index
     # lists both. Counting plain names would undercount this bucket.
@@ -689,7 +782,7 @@ def _bucket_row(bucket, records):
     )
     changed = statuses.get("changed", 0) + statuses.get("failed", 0)
     return (
-        f'<tr><td><a class="link" href="#bucket-{_esc(bucket)}">'
+        f'<tr data-platforms="{_esc(platforms)}"><td><a class="link" href="#bucket-{_esc(bucket)}">'
         f"{_esc(bucket)} · {_esc(_bucket_title(bucket))}</a></td>"
         f"<td>{components}</td><td>{len(records)}</td>"
         f"<td>{statuses.get('matched', 0)}</td><td>{changed}</td>"
@@ -708,6 +801,152 @@ def _attention_item(record):
         f"{_esc(item.get('state'))}</span>"
         f"<code>{_esc(item.get('id'))}</code></button></li>"
     )
+
+
+_HUB_WINDOW_TITLES = {
+    "settings": "WhaleRein Hub",
+    "pairing": "Pair a device",
+    "advanced": "Advanced",
+    "enroll-modal": "WhaleRein Hub",
+}
+
+
+def _flow_node_html(node, position, platform="ios"):
+    states = node["states"]
+    default_anchor = node["defaultAnchor"]
+    initial = next((entry for entry in states if entry["anchor"] == default_anchor), states[0])
+    image_src = initial["image"]
+    is_desktop = platform == "hub"
+    is_screen = node["kind"] in ("screen", "sheet")
+    if image_src:
+        img = (
+            f'<img class="flow-step-img" src="{_esc(image_src)}" '
+            f'alt="{_esc(node["title"])} {_esc(initial["state"])}" '
+            'loading="lazy" decoding="async">'
+        )
+    else:
+        img = '<span class="tile-missing metadata">Image unavailable</span>'
+    pills = ""
+    if len(states) > 1:
+        pill_buttons = "".join(
+            f'<button type="button" class="btn btn-xs rounded-full flow-state-pill'
+            f"{' btn-neutral active' if entry['anchor'] == initial['anchor'] else ' btn-ghost'}"
+            f'" data-flow-state="{_esc(entry["anchor"])}" '
+            f'data-flow-image="{_esc(entry["image"])}" '
+            f'data-flow-label="{_esc(entry["state"])}" '
+            f'aria-pressed="{"true" if entry["anchor"] == initial["anchor"] else "false"}">'
+            f"{_esc(entry['state'])}</button>"
+            for entry in states
+        )
+        pills = (
+            f'<div class="flow-states" role="group" '
+            f'aria-label="States for {_esc(node["title"])}">{pill_buttons}</div>'
+        )
+    sheets_html = ""
+    if node["sheets"]:
+        chips = "".join(
+            f'<button type="button" class="flow-sheet-chip" '
+            f'data-flow-open="{_esc(sheet["anchor"])}">'
+            '<span class="flow-sheet-glyph" aria-hidden="true">&#8627;</span>'
+            f"<span>{_esc(sheet['title'])}</span></button>"
+            for sheet in node["sheets"]
+        )
+        sheets_html = f'<div class="flow-sheets">{chips}</div>'
+    if is_desktop:
+        kind_class = "flow-step--desktop"
+    elif is_screen:
+        kind_class = "flow-step--device"
+    else:
+        kind_class = "flow-step--component"
+    window_bar = ""
+    if is_desktop:
+        win_title = _HUB_WINDOW_TITLES.get(node["component"], node["title"])
+        window_bar = (
+            '<span class="flow-window-bar" aria-hidden="true">'
+            '<span class="flow-window-dots">'
+            '<span class="flow-dot flow-dot--close"></span>'
+            '<span class="flow-dot flow-dot--min"></span>'
+            '<span class="flow-dot flow-dot--max"></span>'
+            "</span>"
+            f'<span class="flow-window-title">{_esc(win_title)}</span>'
+            "</span>"
+        )
+    state_count = f'<span class="flow-step-count">{len(states)}</span>' if len(states) > 1 else ""
+    col = int(node["col"]) + 1
+    row = int(node["row"]) + 1
+    return (
+        f'<article class="flow-step {kind_class}" data-flow-node="{_esc(node["id"])}" '
+        f'data-flow-step="{_esc(node["component"])}" '
+        f'style="grid-column:{col};grid-row:{row};">'
+        '<div class="flow-step-meta">'
+        f'<span class="flow-step-num">{position:02d}</span>'
+        f'<span class="flow-step-title" title="{_esc(node["title"])}">{_esc(node["title"])}</span>'
+        f"{state_count}"
+        "</div>"
+        f'<button type="button" class="flow-step-preview" '
+        f'data-flow-open="{_esc(initial["anchor"])}" '
+        f'aria-label="Open {_esc(node["title"])} {_esc(initial["state"])}">'
+        f'<span class="flow-step-frame">{window_bar}{img}</span>'
+        "</button>"
+        '<div class="flow-step-caption">'
+        f'<span class="flow-step-active-state">{_esc(initial["state"])}</span>'
+        f'<span class="flow-step-kind">{_esc(KIND_SHORT.get(node["kind"], node["kind"]))}</span>'
+        "</div>"
+        f"{pills}{sheets_html}"
+        "</article>"
+    )
+
+
+def _flows_html(flows):
+    if not flows:
+        return ""
+    nav_pills = [
+        '<button type="button" class="btn btn-xs rounded-full btn-neutral flow-nav-pill active" '
+        'data-flow-filter="" aria-pressed="true">'
+        f'All flows <span class="badge badge-xs badge-ghost flow-nav-count">{len(flows)}</span>'
+        "</button>"
+    ]
+    cards = []
+    for flow in flows:
+        nodes = flow["nodes"]
+        edges = flow["edges"]
+        first_anchor = nodes[0]["defaultAnchor"]
+        nav_pills.append(
+            f'<button type="button" class="btn btn-xs rounded-full btn-ghost flow-nav-pill" '
+            f'data-flow-filter="{_esc(flow["id"])}" '
+            f'data-flow-platform="{_esc(flow["platform"])}" aria-pressed="false">'
+            f"{_esc(flow['title'])}</button>"
+        )
+        node_html = "".join(
+            _flow_node_html(node, index, flow["platform"])
+            for index, node in enumerate(nodes, start=1)
+        )
+        cols = int(flow["cols"])
+        cards.append(
+            f'<section class="flow-card" id="flow-{_esc(flow["id"])}" '
+            f'data-flow-id="{_esc(flow["id"])}" '
+            f'data-flow-platform="{_esc(flow["platform"])}">'
+            '<header class="flow-card-head">'
+            '<div class="flow-card-titlewrap">'
+            f"<h3>{_esc(flow['title'])}</h3>"
+            f'<p class="metadata">{_esc(flow["description"])}</p></div>'
+            '<div class="flow-card-actions">'
+            f'<span class="flow-step-total">{len(nodes)} nodes · {len(edges)} transitions</span>'
+            f'<button type="button" class="btn btn-xs btn-neutral" '
+            f'data-flow-walkthrough="{_esc(flow["id"])}" '
+            f'data-flow-open="{_esc(first_anchor)}">Walk through &rarr;</button>'
+            "</div></header>"
+            '<div class="flow-canvas"><div class="flow-scroll">'
+            f'<div class="flow-graph" data-flow-graph="{_esc(flow["id"])}" '
+            f'style="--flow-cols:{cols};">'
+            '<svg class="flow-edges-svg" aria-hidden="true"></svg>'
+            '<div class="flow-edge-labels" aria-hidden="true"></div>'
+            f"{node_html}"
+            "</div></div></div>"
+            "</section>"
+        )
+    nav = f'<nav class="flow-nav" aria-label="Filter flows">{"".join(nav_pills)}</nav>'
+    return nav + "".join(cards)
 
 
 def _destination(output, artifacts):
@@ -736,8 +975,9 @@ def render(
     )
     destination = _destination(output, artifacts)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    run = _read_json(artifacts / "run.json")
-    entries = _dedupe(_read_results(artifacts / "results.jsonl"))
+    runs = _read_all_runs(artifacts)
+    run = runs.get("ios") or (next(iter(runs.values())) if runs else {})
+    entries = _dedupe(_read_all_results(artifacts))
     report = {
         "missing": 0,
         "embedded": 0,
@@ -793,11 +1033,14 @@ def render(
             band["order"],
             band["key"],
             _text(record["item"].get("component")),
-            _text(record["item"].get("state")),
+            state_rank(_text(record["item"].get("state"))),
             _text(record["item"].get("id")),
         )
 
     records.sort(key=order)
+    continuity = build_continuity(records)
+    flows = continuity["flows"]
+    continuity_by_anchor = continuity["byAnchor"]
     by_bucket = {}
     for record in records:
         by_bucket.setdefault(record["bucket"], []).append(record)
@@ -858,7 +1101,19 @@ def render(
         + _status_chip("new", "New", status_counts.get("new", 0), "new")
     )
     sections = "".join(_bucket_section(bucket, by_bucket[bucket]) for bucket in ordered_buckets)
-    run_configuration, mode = _run_configuration(run)
+    run_configuration, mode = _run_configuration(runs)
+    platforms = sorted({record["platform"] for record in records})
+    platform_buttons = [
+        '<button type="button" class="btn btn-xs join-item btn-neutral active" '
+        'data-platform-filter="" aria-pressed="true">All</button>'
+    ] + [
+        f'<button type="button" class="btn btn-xs join-item btn-ghost" '
+        f'data-platform-filter="{_esc(p)}" aria-pressed="false">'
+        f"{_esc(PLATFORM_TITLES.get(p, p.upper()))}</button>"
+        for p in platforms
+    ]
+    platform_switch_html = "".join(platform_buttons)
+    platform_switch_hidden = "" if len(platforms) > 1 else " hidden"
     configuration = run.get("runConfiguration")
     configuration = configuration if isinstance(configuration, dict) else {}
     generated = _text(run.get("generatedAt")) or "Not recorded"
@@ -959,11 +1214,12 @@ def render(
             "test": _text(record["item"].get("test")),
             "reproduce": _reproduce(record["item"]),
             "views": _available_views(record["status"], record["refs"]),
+            **(continuity_by_anchor.get(record["anchor"]) or {}),
             **record["refs"],
         }
         for record in records
     ]
-    data_json = json.dumps({"items": lightbox_items}, sort_keys=True)
+    data_json = json.dumps({"items": lightbox_items, "flows": flows}, sort_keys=True)
     for token, replacement in (("&", "\\u0026"), ("<", "\\u003c"), (">", "\\u003e")):
         data_json = data_json.replace(token, replacement)
     template_root = Path(__file__).parent
@@ -992,6 +1248,10 @@ def render(
         run_configuration=run_configuration,
         empty_state=empty_state,
         attention_banner=attention_banner,
+        flows_html=_flows_html(flows),
+        flows_switch_hidden="" if flows else " hidden",
+        platform_switch_html=platform_switch_html,
+        platform_switch_hidden=platform_switch_hidden,
         data_json=data_json,
     )
     atomic_write(destination, page)
@@ -1001,6 +1261,7 @@ def render(
         "components": components,
         "platforms": sorted({record["platform"] for record in records}),
         "buckets": ordered_buckets,
+        "flows": len(flows),
         "mode": mode,
         "image_mode": "embedded" if embed_images else ("bundled" if bundle_images else "relative"),
         "bundled_images": len(copied),
@@ -1011,3 +1272,41 @@ def render(
         "deduplicated_images": report["deduplicated"],
         "missing_images": report["missing"],
     }
+
+
+class _QuietHandler(SimpleHTTPRequestHandler):
+    def log_message(self, format, *args):  # noqa: A002
+        return
+
+
+def create_server(repo_root, html_path, *, host="127.0.0.1", port=0):
+    """Bind a local read-only HTTP server rooted at repo_root for the gallery."""
+    repo_root = Path(repo_root).resolve()
+    html_path = Path(html_path).resolve()
+    try:
+        rel_url = html_path.relative_to(repo_root).as_posix()
+    except ValueError as exc:
+        raise ValueError(
+            f"gallery path {html_path} must be inside repository root {repo_root} to use --serve"
+        ) from exc
+    handler = functools.partial(_QuietHandler, directory=str(repo_root))
+    server = ThreadingHTTPServer((host, port), handler)
+    bound_host, bound_port = server.server_address[:2]
+    url = f"http://{bound_host}:{bound_port}/{rel_url}"
+    return server, url
+
+
+def serve(repo_root, html_path, *, host="127.0.0.1", port=0, open_browser=True, on_ready=None):
+    """Serve the snapshot gallery over local HTTP until interrupted."""
+    server, url = create_server(repo_root, html_path, host=host, port=port)
+    if on_ready is not None:
+        on_ready(url)
+    if open_browser:
+        webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return url

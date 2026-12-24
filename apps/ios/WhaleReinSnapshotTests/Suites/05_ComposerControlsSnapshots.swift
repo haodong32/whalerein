@@ -295,6 +295,20 @@ final class Composer05OptionsBarSnapshots: XCTestCase {
 
 @MainActor
 final class Composer05OptionsSnapshots: XCTestCase {
+    private func background(_ bridge: AppStateBridge) -> some View {
+        NavigationStack {
+            ConversationView(
+                bridge: bridge,
+                hostId: bridge.openHostId,
+                sessionId: bridge.openSessionId,
+                sessionTitle: "Runtime diagnostics",
+                reasoningVisible: true,
+                defaultRunningDelivery: .queue,
+                isCached: false
+            )
+        }
+    }
+
     private func options(_ bridge: AppStateBridge) -> some View {
         ComposerOptionsView(
             bridge: bridge,
@@ -306,10 +320,11 @@ final class Composer05OptionsSnapshots: XCTestCase {
 
     func test_options_modelsAndEfforts() throws {
         let bridge = try AppStateBridge.scenario("management.model-picker")
-        assertSnapshotView(
-            options(bridge),
+        assertSnapshotSheet(
+            background: background(bridge),
+            sheet: options(bridge),
+            detent: .medium,
             bucket: .composerControls,
-            kind: .sheet,
             component: "composer-options",
             state: "active-models-efforts",
         )
@@ -317,10 +332,11 @@ final class Composer05OptionsSnapshots: XCTestCase {
 
     func test_options_modelsAndEfforts_dark() throws {
         let bridge = try AppStateBridge.scenario("management.model-picker")
-        assertSnapshotView(
-            options(bridge),
+        assertSnapshotSheet(
+            background: background(bridge),
+            sheet: options(bridge),
+            detent: .medium,
             bucket: .composerControls,
-            kind: .sheet,
             component: "composer-options",
             state: "active-models-efforts",
             variant: .dark,
@@ -329,10 +345,11 @@ final class Composer05OptionsSnapshots: XCTestCase {
 
     func test_options_modelsAndEfforts_largeFont() throws {
         let bridge = try AppStateBridge.scenario("management.model-picker")
-        assertSnapshotView(
-            options(bridge),
+        assertSnapshotSheet(
+            background: background(bridge),
+            sheet: options(bridge),
+            detent: .medium,
             bucket: .composerControls,
-            kind: .sheet,
             component: "composer-options",
             state: "active-models-efforts",
             variant: .largeFont,
@@ -341,10 +358,11 @@ final class Composer05OptionsSnapshots: XCTestCase {
 
     func test_options_catalogLoading() throws {
         let bridge = try ComposerSnapshotFixtures.idleBridge()
-        assertSnapshotView(
-            options(bridge),
+        assertSnapshotSheet(
+            background: background(bridge),
+            sheet: options(bridge),
+            detent: .medium,
             bucket: .composerControls,
-            kind: .sheet,
             component: "composer-options",
             state: "catalog-loading",
         )
@@ -678,18 +696,30 @@ final class Composer05PendingQueueSnapshots: XCTestCase {
         )
     }
 
-    func test_queueStrip_editSheet() {
-        assertSnapshotView(
-            QueueEditSheet(
+    func test_queueStrip_editSheet() throws {
+        let bridge = try queueBridge(items: singleItem)
+        let background = NavigationStack {
+            ConversationView(
+                bridge: bridge,
+                hostId: bridge.openHostId,
+                sessionId: bridge.openSessionId,
+                sessionTitle: "Runtime diagnostics",
+                reasoningVisible: true,
+                defaultRunningDelivery: .queue,
+                isCached: false
+            )
+        }
+        assertSnapshotSheet(
+            background: background,
+            sheet: QueueEditSheet(
                 text: .constant("Add a dark snapshot for the approval card"),
                 onCancel: {},
                 onSave: { _ in }
             ),
+            detent: .medium,
             bucket: .composerControls,
-            kind: .sheet,
             component: "pending-queue-edit",
-            state: "editing",
-            canvas: CGSize(width: 393, height: 340)
+            state: "editing"
         )
     }
 }

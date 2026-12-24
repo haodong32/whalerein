@@ -10,6 +10,7 @@
 - **One scenario source.** Debug, previews, and UI tests consume Rust built-in scenarios (`-ui-scenario <id>`) through `Debug/Scenario/ScenarioCatalog.swift`.
 - **Build channels, not `DEBUG`, gate capabilities.** `Debug` is the `dev` channel, `Preview` the Release-optimized `preview` channel, and `Release` the `prod` channel. Developer tools and developer-only behaviour are compiled with `#if ENABLE_DEV_TOOLS` (Debug and Preview only). Fixture/scenario/test-only code stays under `Debug/`, `Fixtures/`, or `#if DEBUG`; `Release` must contain neither surface.
 - **File budgets:** `*View.swift` ≤ 300 lines, `*Model.swift` ≤ 500 lines.
+- **Golden snapshots for UI changes.** Cover new or changed screens, sheets, alerts, and states in `WhaleReinSnapshotTests`; present modals over their parent screen via `assertSnapshotSheet` / `assertSnapshotAlert` and keep full-device chrome on screens and sheets. See [docs/testing.md](../../docs/testing.md).
 
 ## Commands
 
@@ -19,6 +20,7 @@ apps/ios/scripts/verify-build-channels.sh                  # ENABLE_DEV_TOOLS / 
 python3 apps/ios/scripts/architecture_gate.py --thin-shell # enforced in CI
 ./repo test ios-unit --fast                                # fast local incremental unit run
 ./repo test ios-unit --only AppStateBridgeTests            # full hermetic unit run
+./repo test ios-snapshot --only <Suite>                    # golden visual snapshots (RECORD_SNAPSHOTS=1 to record)
 ```
 
 ## Context pointers

@@ -35,9 +35,19 @@ final class Bucket07SettingsSnapshots: XCTestCase {
         SnapshotBuildInfo07.install()
     }
 
+    private func parentSessions() throws -> some View {
+        let bridge = try SettingsBucketFixtures.scenarioBridge()
+        return SessionBucketFixtures.sessionListScreen(bridge)
+    }
+
     func test_cloudSignedIn() throws {
-        assertSnapshotView(
-            try SettingsBucketFixtures.cloudSettingsScreen(account: SettingsBucketFixtures.cloudAccount),
+        assertSnapshotSheet(
+            background: try parentSessions(),
+            sheet: try SettingsBucketFixtures.cloudSettingsScreen(
+                account: SettingsBucketFixtures.cloudAccount
+            ),
+            detent: .large,
+            showGrabber: false,
             bucket: .settings,
             kind: .screen,
             component: "settings",
@@ -46,8 +56,11 @@ final class Bucket07SettingsSnapshots: XCTestCase {
     }
 
     func test_cloudSignedOut() throws {
-        assertSnapshotView(
-            try SettingsBucketFixtures.cloudSettingsScreen(account: nil),
+        assertSnapshotSheet(
+            background: try parentSessions(),
+            sheet: try SettingsBucketFixtures.cloudSettingsScreen(account: nil),
+            detent: .large,
+            showGrabber: false,
             bucket: .settings,
             kind: .screen,
             component: "settings",
@@ -56,11 +69,14 @@ final class Bucket07SettingsSnapshots: XCTestCase {
     }
 
     func test_cloudSignOutPending() throws {
-        assertSnapshotView(
-            try SettingsBucketFixtures.cloudSettingsScreen(
+        assertSnapshotSheet(
+            background: try parentSessions(),
+            sheet: try SettingsBucketFixtures.cloudSettingsScreen(
                 account: SettingsBucketFixtures.cloudAccount,
                 logoutPending: true
             ),
+            detent: .large,
+            showGrabber: false,
             bucket: .settings,
             kind: .screen,
             component: "settings",
@@ -69,11 +85,14 @@ final class Bucket07SettingsSnapshots: XCTestCase {
     }
 
     func test_cloudSigningOut() throws {
-        assertSnapshotView(
-            try SettingsBucketFixtures.cloudSettingsScreen(
+        assertSnapshotSheet(
+            background: try parentSessions(),
+            sheet: try SettingsBucketFixtures.cloudSettingsScreen(
                 account: SettingsBucketFixtures.cloudAccount,
                 isSigningOut: true
             ),
+            detent: .large,
+            showGrabber: false,
             bucket: .settings,
             kind: .screen,
             component: "settings",
@@ -82,14 +101,17 @@ final class Bucket07SettingsSnapshots: XCTestCase {
     }
 
     func test_standalone() throws {
-        assertSnapshotView(
-            try SettingsBucketFixtures.standaloneSettingsScreen(
+        assertSnapshotSheet(
+            background: try parentSessions(),
+            sheet: try SettingsBucketFixtures.standaloneSettingsScreen(
                 hosts: [
                     SettingsBucketFixtures.hostRow(
                         hostId: "host-local", displayName: "Local Host", online: true
                     )
                 ]
             ),
+            detent: .large,
+            showGrabber: false,
             bucket: .settings,
             kind: .screen,
             component: "settings",
@@ -98,8 +120,9 @@ final class Bucket07SettingsSnapshots: XCTestCase {
     }
 
     func test_standaloneComputers() throws {
-        assertSnapshotView(
-            try SettingsBucketFixtures.standaloneSettingsScreen(
+        assertSnapshotSheet(
+            background: try parentSessions(),
+            sheet: try SettingsBucketFixtures.standaloneSettingsScreen(
                 hosts: [
                     SettingsBucketFixtures.hostRow(
                         hostId: "host-local", displayName: "Local Host", online: true
@@ -109,6 +132,8 @@ final class Bucket07SettingsSnapshots: XCTestCase {
                     ),
                 ]
             ),
+            detent: .large,
+            showGrabber: false,
             bucket: .settings,
             kind: .screen,
             component: "settings",
@@ -117,8 +142,13 @@ final class Bucket07SettingsSnapshots: XCTestCase {
     }
 
     func test_cloudSignedIn_dark() throws {
-        assertSnapshotView(
-            try SettingsBucketFixtures.cloudSettingsScreen(account: SettingsBucketFixtures.cloudAccount),
+        assertSnapshotSheet(
+            background: try parentSessions(),
+            sheet: try SettingsBucketFixtures.cloudSettingsScreen(
+                account: SettingsBucketFixtures.cloudAccount
+            ),
+            detent: .large,
+            showGrabber: false,
             bucket: .settings,
             kind: .screen,
             component: "settings",
@@ -128,14 +158,17 @@ final class Bucket07SettingsSnapshots: XCTestCase {
     }
 
     func test_standalone_largeFont() throws {
-        assertSnapshotView(
-            try SettingsBucketFixtures.standaloneSettingsScreen(
+        assertSnapshotSheet(
+            background: try parentSessions(),
+            sheet: try SettingsBucketFixtures.standaloneSettingsScreen(
                 hosts: [
                     SettingsBucketFixtures.hostRow(
                         hostId: "host-local", displayName: "Local Host", online: true
                     )
                 ]
             ),
+            detent: .large,
+            showGrabber: false,
             bucket: .settings,
             kind: .screen,
             component: "settings",
@@ -167,47 +200,46 @@ final class Bucket07SettingsConfirmationSnapshots: XCTestCase {
         )
     }
 
-    func test_forgetDevice() {
-        assertSnapshotView(
-            alert(
-                title: L10n.settingsForgetConfirm.string,
-                confirm: L10n.settingsForget.string
-            ),
+    func test_forgetDevice() throws {
+        let model = SettingsBucketFixtures.settingsModel(
+            bridge: try SettingsBucketFixtures.scenarioBridge()
+        )
+        assertSnapshotAlert(
+            background: SettingsBucketFixtures.deviceManagementScreen(model: model),
+            title: L10n.settingsForgetConfirm.string,
+            cancelTitle: L10n.commonCancel.string,
+            confirmTitle: L10n.settingsForget.string,
             bucket: .settings,
-            kind: .sheet,
             component: "settings-confirmation-alert",
-            state: "forget-device",
-            canvas: SettingsBucketFixtures.alertCanvas
+            state: "forget-device"
         )
     }
 
-    func test_signOutCloud() {
-        assertSnapshotView(
-            alert(
-                title: L10n.settingsSignOutConfirmTitle.string,
-                message: L10n.settingsSignOutConfirmMessage.string,
-                confirm: L10n.cloudSignOut.string
-            ),
+    func test_signOutCloud() throws {
+        let context = SettingsBucketFixtures.serviceSelection(activeInstance: .cloudProduction)
+        assertSnapshotAlert(
+            background: SettingsBucketFixtures.serviceScreen(context: context),
+            title: L10n.settingsSignOutConfirmTitle.string,
+            message: L10n.settingsSignOutConfirmMessage.string,
+            cancelTitle: L10n.commonCancel.string,
+            confirmTitle: L10n.cloudSignOut.string,
             bucket: .settings,
-            kind: .sheet,
             component: "settings-confirmation-alert",
-            state: "sign-out-cloud",
-            canvas: SettingsBucketFixtures.alertCanvas
+            state: "sign-out-cloud"
         )
     }
 
     func test_switchService() {
-        assertSnapshotView(
-            alert(
-                title: L10n.serviceSwitchTitle.string,
-                message: L10n.serviceSwitchMessage.string,
-                confirm: L10n.serviceSwitchAction.string
-            ),
+        let context = SettingsBucketFixtures.serviceSelection(activeInstance: .cloudProduction)
+        assertSnapshotAlert(
+            background: SettingsBucketFixtures.serviceScreen(context: context),
+            title: L10n.serviceSwitchTitle.string,
+            message: L10n.serviceSwitchMessage.string,
+            cancelTitle: L10n.commonCancel.string,
+            confirmTitle: L10n.serviceSwitchAction.string,
             bucket: .settings,
-            kind: .sheet,
             component: "settings-confirmation-alert",
-            state: "switch-service",
-            canvas: SettingsBucketFixtures.alertCanvas
+            state: "switch-service"
         )
     }
 }
@@ -369,35 +401,33 @@ final class Bucket07DiagnosticsSnapshots: XCTestCase {
     }
 
     func test_idleLoading() throws {
-        // The view renders `.idle` and `.loading` with the same progress surface.
-        // A real bridge keeps the model's `.task` suspended at `.loading` while
-        // the `.none` settle renders, so this is the loading frame (a nil bridge
-        // would fail synchronously and render the error state instead).
-        assertSnapshotView(
-            SettingsBucketFixtures.diagnosticsScreen(
-                model: SettingsBucketFixtures.diagnosticsModel(
-                    bridge: try SettingsBucketFixtures.scenarioBridge()
-                )
+        let bridge = try SettingsBucketFixtures.scenarioBridge()
+        let settings = SettingsBucketFixtures.settingsModel(bridge: bridge)
+        assertSnapshotSheet(
+            background: SettingsBucketFixtures.supportScreen(settings: settings, bridge: bridge),
+            sheet: SettingsBucketFixtures.diagnosticsScreen(
+                model: SettingsBucketFixtures.diagnosticsModel(bridge: bridge)
             ),
+            detent: .large,
             bucket: .settings,
-            kind: .sheet,
             component: "diagnostics",
             state: "idle-loading",
-            canvas: SettingsBucketFixtures.diagnosticsCanvas,
             settle: .none
         )
     }
 
-    func test_failed() async {
+    func test_failed() async throws {
+        let bridge = try SettingsBucketFixtures.scenarioBridge()
+        let settings = SettingsBucketFixtures.settingsModel(bridge: bridge)
         let model = SettingsBucketFixtures.diagnosticsModel(bridge: nil)
         await model.load()
-        assertSnapshotView(
-            SettingsBucketFixtures.diagnosticsScreen(model: model),
+        assertSnapshotSheet(
+            background: SettingsBucketFixtures.supportScreen(settings: settings, bridge: bridge),
+            sheet: SettingsBucketFixtures.diagnosticsScreen(model: model),
+            detent: .large,
             bucket: .settings,
-            kind: .sheet,
             component: "diagnostics",
-            state: "failed",
-            canvas: SettingsBucketFixtures.diagnosticsCanvas
+            state: "failed"
         )
     }
 

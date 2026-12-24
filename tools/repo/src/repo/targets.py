@@ -31,6 +31,7 @@ IOS = (
     Target("ios-ui-smoke", "ios", "four CI UI smoke cases", leaf=False),
     Target("ios-integration", "ios", "iOS stack-backed integration plan"),
 )
+HUB = (Target("hub-snapshot", "hub-snapshot", "Hub UI Playwright golden snapshots"),)
 ANDROID = (
     Target("android-ui", "android", "Compose fixture instrumentation on a device"),
     Target(
@@ -57,7 +58,7 @@ def available(action, projects):
             name = project_target_name(action, project.id)
             result[name] = Target(name, "unit", f"{project.kind} · {project.rel}", project=project)
     if action in ("test", "doctor"):
-        result.update((target.name, target) for target in (*INTEGRATION, *IOS, *ANDROID))
+        result.update((target.name, target) for target in (*INTEGRATION, *IOS, *HUB, *ANDROID))
     if action in ("check", "doctor"):
         result["proto"] = PROTO
     return result

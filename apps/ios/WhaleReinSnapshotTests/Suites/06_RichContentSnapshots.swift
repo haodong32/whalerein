@@ -296,88 +296,96 @@ final class RichContentAttachmentSnapshots: XCTestCase {
         )
     }
 
+    private func previewBackground() -> some View {
+        NavigationStack {
+            Color(uiColor: .systemBackground)
+                .navigationTitle("Conversation")
+                .navigationBarTitleDisplayMode(.inline)
+        }
+    }
+
     func test_previewSheetLoading() {
-        assertSnapshotView(
-            RichContentFixtures.previewSheet(
+        assertSnapshotSheet(
+            background: previewBackground(),
+            sheet: RichContentFixtures.previewSheet(
                 name: "release-notes.md",
                 mediaType: "text/markdown",
                 isMarkdown: true,
                 loader: RichContentFixtures.previewLoader.loading
             ),
+            detent: .medium,
             bucket: .richContent,
-            kind: .sheet,
             component: "attachment-preview-sheet",
             state: "loading",
-            canvas: RichContentFixtures.previewSheetCanvas,
             settle: .async(seconds: 0.2)
         )
     }
 
     func test_previewSheetMarkdown() {
         RichContentFixtures.warmPreviewMarkdownCache()
-        assertSnapshotView(
-            RichContentFixtures.previewSheet(
+        assertSnapshotSheet(
+            background: previewBackground(),
+            sheet: RichContentFixtures.previewSheet(
                 name: "release-notes.md",
                 mediaType: "text/markdown",
                 isMarkdown: true,
                 loader: RichContentFixtures.previewLoader.text(RichContentFixtures.previewMarkdown)
             ),
+            detent: .medium,
             bucket: .richContent,
-            kind: .sheet,
             component: "attachment-preview-sheet",
             state: "markdown-preview",
-            canvas: RichContentFixtures.previewSheetCanvas,
             settle: .async(seconds: 0.3)
         )
     }
 
     func test_previewSheetCodeHighlight() {
-        assertSnapshotView(
-            RichContentFixtures.previewSheet(
+        assertSnapshotSheet(
+            background: previewBackground(),
+            sheet: RichContentFixtures.previewSheet(
                 name: "parser.swift",
                 mediaType: "text/swift",
                 isMarkdown: false,
                 loader: RichContentFixtures.previewLoader.text(RichContentFixtures.previewCode)
             ),
+            detent: .medium,
             bucket: .richContent,
-            kind: .sheet,
             component: "attachment-preview-sheet",
             state: "code-highlight",
-            canvas: RichContentFixtures.previewSheetCanvas,
             settle: .async(seconds: 0.3)
         )
     }
 
     func test_previewSheetTooLarge() {
-        assertSnapshotView(
-            RichContentFixtures.previewSheet(
+        assertSnapshotSheet(
+            background: previewBackground(),
+            sheet: RichContentFixtures.previewSheet(
                 name: "oversized.log",
                 mediaType: "text/plain",
                 isMarkdown: false,
                 loader: RichContentFixtures.previewLoader.tooLarge
             ),
+            detent: .medium,
             bucket: .richContent,
-            kind: .sheet,
             component: "attachment-preview-sheet",
             state: "too-large",
-            canvas: RichContentFixtures.previewSheetCanvas,
             settle: .async(seconds: 0.3)
         )
     }
 
     func test_previewSheetUnavailable() {
-        assertSnapshotView(
-            RichContentFixtures.previewSheet(
+        assertSnapshotSheet(
+            background: previewBackground(),
+            sheet: RichContentFixtures.previewSheet(
                 name: "detached.txt",
                 mediaType: "text/plain",
                 isMarkdown: false,
                 loader: RichContentFixtures.previewLoader.unavailable
             ),
+            detent: .medium,
             bucket: .richContent,
-            kind: .sheet,
             component: "attachment-preview-sheet",
             state: "unavailable",
-            canvas: RichContentFixtures.previewSheetCanvas,
             settle: .async(seconds: 0.3)
         )
     }
