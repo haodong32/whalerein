@@ -708,10 +708,18 @@ def _display_group(name, label, options):
 
 
 def _status_chip(value, label, count, status):
+    badge_cls = {
+        "total": "badge-ghost",
+        "matched": "badge-success",
+        "changed": "badge-warning",
+        "new": "badge-info",
+    }.get(status, "badge-ghost")
     return (
-        f'<button type="button" class="chip status-chip chip-{status}" '
-        f'data-status-filter="{_esc(value)}" aria-pressed="false">'
-        f"<strong>{count}</strong><span>{_esc(label)}</span></button>"
+        f'<button type="button" class="btn btn-xs btn-ghost chip status-chip chip-{status}" '
+        f'data-status-filter="{_esc(value)}" data-status-bucket="{_esc(status)}" '
+        f'aria-pressed="false">'
+        f'<span class="badge {badge_cls} badge-xs" data-chip-count>{count}</span>'
+        f"<span>{_esc(label)}</span></button>"
     )
 
 
@@ -772,6 +780,7 @@ def _run_configuration(runs):
 
 def _bucket_row(bucket, records):
     statuses = Counter(record["status"] for record in records)
+    platforms = " ".join(sorted({record["platform"] for record in records}))
     # A component is identified by (kind, component): the same name may be both
     # a screen and a sheet (for example "invitation"), and the component index
     # lists both. Counting plain names would undercount this bucket.
@@ -780,7 +789,7 @@ def _bucket_row(bucket, records):
     )
     changed = statuses.get("changed", 0) + statuses.get("failed", 0)
     return (
-        f'<tr><td><a class="link" href="#bucket-{_esc(bucket)}">'
+        f'<tr data-platforms="{_esc(platforms)}"><td><a class="link" href="#bucket-{_esc(bucket)}">'
         f"{_esc(bucket)} · {_esc(_bucket_title(bucket))}</a></td>"
         f"<td>{components}</td><td>{len(records)}</td>"
         f"<td>{statuses.get('matched', 0)}</td><td>{changed}</td>"
@@ -827,9 +836,9 @@ def _flow_node_html(node, position, platform="ios"):
     pills = ""
     if len(states) > 1:
         pill_buttons = "".join(
-            f'<button type="button" class="flow-state-pill'
-            f'{" active" if entry["anchor"] == initial["anchor"] else ""}" '
-            f'data-flow-state="{_esc(entry["anchor"])}" '
+            f'<button type="button" class="btn btn-xs rounded-full flow-state-pill'
+            f"{' btn-neutral active' if entry['anchor'] == initial['anchor'] else ' btn-ghost'}"
+            f'" data-flow-state="{_esc(entry["anchor"])}" '
             f'data-flow-image="{_esc(entry["image"])}" '
             f'data-flow-label="{_esc(entry["state"])}" '
             f'aria-pressed="{"true" if entry["anchor"] == initial["anchor"] else "false"}">'
@@ -899,8 +908,10 @@ def _flows_html(flows):
     if not flows:
         return ""
     nav_pills = [
-        '<button type="button" class="flow-nav-pill active" data-flow-filter="" '
-        f'aria-pressed="true">All flows <span class="flow-nav-count">{len(flows)}</span></button>'
+        '<button type="button" class="btn btn-xs rounded-full btn-neutral flow-nav-pill active" '
+        'data-flow-filter="" aria-pressed="true">'
+        f'All flows <span class="badge badge-xs badge-ghost flow-nav-count">{len(flows)}</span>'
+        "</button>"
     ]
     cards = []
     for flow in flows:
@@ -908,7 +919,7 @@ def _flows_html(flows):
         edges = flow["edges"]
         first_anchor = nodes[0]["defaultAnchor"]
         nav_pills.append(
-            f'<button type="button" class="flow-nav-pill" '
+            f'<button type="button" class="btn btn-xs rounded-full btn-ghost flow-nav-pill" '
             f'data-flow-filter="{_esc(flow["id"])}" '
             f'data-flow-platform="{_esc(flow["platform"])}" aria-pressed="false">'
             f"{_esc(flow['title'])}</button>"
@@ -929,6 +940,7 @@ def _flows_html(flows):
             '<div class="flow-card-actions">'
             f'<span class="flow-step-total">{len(nodes)} nodes · {len(edges)} transitions</span>'
             f'<button type="button" class="btn btn-xs btn-neutral" '
+            f'data-flow-walkthrough="{_esc(flow["id"])}" '
             f'data-flow-open="{_esc(first_anchor)}">Walk through &rarr;</button>'
             "</div></header>"
             '<div class="flow-canvas"><div class="flow-scroll">'
@@ -1099,10 +1111,11 @@ def render(
     run_configuration, mode = _run_configuration(runs)
     platforms = sorted({record["platform"] for record in records})
     platform_buttons = [
-        '<button type="button" data-platform-filter="" class="active" '
-        'aria-pressed="true">All</button>'
+        '<button type="button" class="btn btn-xs join-item btn-neutral active" '
+        'data-platform-filter="" aria-pressed="true">All</button>'
     ] + [
-        f'<button type="button" data-platform-filter="{_esc(p)}" aria-pressed="false">'
+        f'<button type="button" class="btn btn-xs join-item btn-ghost" '
+        f'data-platform-filter="{_esc(p)}" aria-pressed="false">'
         f"{_esc(PLATFORM_TITLES.get(p, p.upper()))}</button>"
         for p in platforms
     ]

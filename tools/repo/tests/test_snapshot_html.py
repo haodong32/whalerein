@@ -1185,6 +1185,7 @@ def test_snapshot_gallery_merges_multi_platform_runs_and_hub_flows(tmp_path, mon
 
     assert outcome["platforms"] == ["hub", "ios"]
     assert outcome["flows"] == 1
+    assert 'class="join segmented" id="view-mode-switch"' in page
     assert 'id="platform-switch" role="group" aria-label="Platform">' in page
     assert 'id="flow-hub-overview"' in page
     assert "Chromium 140" in page
@@ -1223,3 +1224,21 @@ def test_snapshot_server_serves_lightweight_html_and_original_pngs(gallery):
 
     with pytest.raises(ValueError, match="must be inside repository root"):
         snapshot_html.create_server(root, root.parent / "outside.html")
+
+
+def test_snapshot_gallery_exposes_daisyui_controls_theme_toggle_and_flow_hooks(gallery):
+    root, artifacts = gallery
+    snapshot_html.render(root)
+    page = (artifacts / "index.html").read_text()
+
+    assert 'id="theme-toggle"' in page
+    assert 'class="join segmented" id="platform-switch"' in page
+    assert 'class="chips" role="group" aria-label="Status filters" data-catalog-only' in page
+    assert 'class="search" data-catalog-only' in page
+    assert (
+        'class="filter-menus" role="group" aria-label="Snapshot filters" data-catalog-only' in page
+    )
+    assert 'data-status-bucket="total"' in page
+    assert 'data-status-bucket="changed"' in page
+    assert "updatePlatformCounts()" in page
+    assert "data-flow-walkthrough" in page
