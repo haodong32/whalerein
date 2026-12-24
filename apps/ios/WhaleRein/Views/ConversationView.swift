@@ -99,7 +99,14 @@ struct ConversationView: View {
     // MARK: - Passive connection readout
 
     private var subtitle: String? {
-        guard let conversation else { return nil }
+        guard let conversation else {
+            // Before the page's own snapshot exists there is no conversation
+            // business state to project, so the transport readout comes from the
+            // typed Host connection in the shell projection. This is presentation
+            // for a page that is still opening, not a re-derived decision.
+            let connection = bridge.shell?.hosts.first(where: { $0.hostId == hostId })?.connection
+            return connection == .connected ? nil : L10nKey.conversationConnecting.string
+        }
         switch conversation.availability {
         case .live:
             // A single-Agent Host keeps one quiet title line; a multi-Agent Host
