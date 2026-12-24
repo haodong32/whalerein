@@ -2,7 +2,11 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{AppCachedMessageEvidence, AppCommandView, AppMessageRead, AppSendReply, TimelineItem};
+use super::{
+    AppCachedMessageEvidence, AppCommandView, AppMessageRead, AppSendReply, CloudClientDeviceState,
+    CloudHostAccess, HostConnectionState, InstanceAccountState, InstanceDeviceAccess,
+    InstanceServiceKind, RetainedOperationKind, TimelineItem,
+};
 use crate::app_state::error::AppError;
 
 // ---------------------------------------------------------------------------
@@ -85,6 +89,11 @@ pub struct CloudDirectoryHostEntry {
     pub enrollment_state: String,
     pub pairing_eligible: bool,
     pub device_access: String,
+    /// Final Cloud-directory classification derived from the fields above by
+    /// [`CloudHostAccess::classify`]. Shells render this instead of
+    /// reconstructing the permission decision from the raw strings.
+    #[serde(default)]
+    pub access: CloudHostAccess,
 }
 
 /// One registered client device in the signed-in Cloud workspace.
@@ -98,6 +107,9 @@ pub struct CloudClientDeviceInfo {
     pub created_at: String,
     pub last_seen_at: String,
     pub is_current: bool,
+    /// Typed classification of the free-form `state` text.
+    #[serde(default)]
+    pub state_kind: CloudClientDeviceState,
 }
 
 /// The result of connecting one eligible Cloud computer. The access URL and
@@ -222,6 +234,10 @@ pub struct HostRow {
     /// Authoritative device connection state. `None` means the connection was
     /// never opened, which is different from a terminal `offline` snapshot.
     pub connection_state: Option<String>,
+    /// Typed projection of [`Self::connection_state`]; `NeverOpened` replaces
+    /// the old `None`.
+    #[serde(default)]
+    pub connection: HostConnectionState,
     /// Terminal failure code, when Core reported one.
     pub connection_code: Option<String>,
     /// Whether the Host connection reported a terminal authority-loss failure
@@ -295,15 +311,24 @@ pub struct ShellSnapshot {
     pub recovery: Vec<RecoverySignal>,
     /// Core service label (`whalerein_cloud` or `standalone`).
     pub service: String,
+    /// Typed projection of [`Self::service`].
+    #[serde(default)]
+    pub service_kind: InstanceServiceKind,
     pub config_path: String,
     pub data_dir: String,
     pub testing_environment: Option<String>,
     pub instance_id: Option<String>,
     /// Core account state name.
     pub account_state: String,
+    /// Typed projection of [`Self::account_state`].
+    #[serde(default)]
+    pub account_phase: InstanceAccountState,
     pub remote_signout_pending: bool,
     /// Core device access name.
     pub device_access: String,
+    /// Typed projection of [`Self::device_access`].
+    #[serde(default)]
+    pub device_access_state: InstanceDeviceAccess,
     /// Result of the last explicit Cloud Host revocation.
     pub last_revocation_state: Option<String>,
     /// Cloud account, sign-in attempt, app sessions and directory.
@@ -327,6 +352,9 @@ pub struct AppRetainedOperation {
     pub operation_id: String,
     /// `send`, `control` or `pairing`.
     pub kind: String,
+    /// Typed projection of [`Self::kind`].
+    #[serde(default)]
+    pub operation_kind: RetainedOperationKind,
     pub host_id: Option<String>,
     pub session_id: Option<String>,
     /// Shared recovery status vocabulary.

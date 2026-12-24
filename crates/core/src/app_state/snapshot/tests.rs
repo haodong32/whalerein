@@ -194,3 +194,46 @@ fn snapshot_json_keeps_the_store_tag_and_state() {
     assert_eq!(value["state"]["revision"], 2);
     assert_eq!(value["state"]["auth"], "paired");
 }
+
+#[test]
+fn a_session_agent_keeps_its_legacy_string_and_typed_availability() {
+    use crate::api::{SourceAvailability, SourceInstance};
+
+    for (availability, wire, expected) in [
+        (
+            SourceAvailability::Unspecified,
+            "unspecified",
+            AgentAvailability::Unspecified,
+        ),
+        (
+            SourceAvailability::Online,
+            "online",
+            AgentAvailability::Online,
+        ),
+        (
+            SourceAvailability::Offline,
+            "offline",
+            AgentAvailability::Offline,
+        ),
+        (SourceAvailability::Stale, "stale", AgentAvailability::Stale),
+    ] {
+        let agent = AppSessionAgent::from(SourceInstance {
+            agent_id: "agent".into(),
+            product: "dsh".into(),
+            name: "DSH".into(),
+            profile: "default".into(),
+            status: "online".into(),
+            conflict: false,
+            sessions: 0,
+            clients: 0,
+            last_seen_unix_ms: 0,
+            current_instance_id: None,
+            availability,
+            capabilities: crate::api::SessionCapabilities::default(),
+            checked: true,
+            store_scope: "shared".into(),
+        });
+        assert_eq!(agent.availability, wire);
+        assert_eq!(agent.availability_kind, expected);
+    }
+}

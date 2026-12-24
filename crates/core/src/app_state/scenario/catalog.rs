@@ -492,6 +492,8 @@ pub(super) fn scenario_cloud_directory() -> Vec<CloudDirectoryHostEntry> {
         enrollment_state: "enrolled".to_owned(),
         pairing_eligible: false,
         device_access: "granted".to_owned(),
+        // Projected by `CloudStore::snapshot` from the fields above.
+        access: CloudHostAccess::default(),
     }]
 }
 

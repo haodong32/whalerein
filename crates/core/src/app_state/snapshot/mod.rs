@@ -229,6 +229,7 @@ impl AppDeliveryChoice {
 }
 
 mod conversation;
+mod kinds;
 mod management;
 mod sessions;
 mod shell;
@@ -236,6 +237,7 @@ mod shell;
 mod tests;
 
 pub use conversation::*;
+pub use kinds::*;
 pub use management::*;
 pub use sessions::*;
 pub use shell::*;

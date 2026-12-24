@@ -14,7 +14,7 @@ use crate::app_state::policy::{
 use crate::app_state::snapshot::{
     AppRetainedMutation, AppSessionAgent, AppSessionDetail, AppSessionInspection,
     CreateSessionView, ForkSessionView, LoadStatus, ModelSelectionView, MutationStatus,
-    SessionManagementSnapshot, SessionRef,
+    RetainedMutationKind, SessionManagementSnapshot, SessionRef,
 };
 use crate::app_state::stores::conversation::command_view;
 use crate::app_state::stores::op_fence::{OpFence, OpToken};
@@ -1408,6 +1408,7 @@ impl SessionManagementStore {
         let retained_changed = if let Some(session_id) = confirmed_session_id {
             self.retained_mutation = Some(AppRetainedMutation {
                 kind: "create".to_owned(),
+                mutation: RetainedMutationKind::Create,
                 host_id,
                 session_id,
             });
@@ -1495,6 +1496,7 @@ impl SessionManagementStore {
         let retained_changed = if let Some(session_id) = confirmed_session_id {
             self.retained_mutation = Some(AppRetainedMutation {
                 kind: "fork".to_owned(),
+                mutation: RetainedMutationKind::Fork,
                 host_id,
                 session_id,
             });
@@ -1642,6 +1644,7 @@ mod tests {
         CommandHandle, LifecycleReceipt, ModelCatalog, ModelEffort, ModelEntry, ModelProvider,
         ModelSelectionReceipt,
     };
+    use crate::app_state::snapshot::AgentAvailability;
 
     fn catalog() -> ModelCatalog {
         ModelCatalog {
@@ -1735,6 +1738,7 @@ mod tests {
         assert!(snapshot.create.session_id.is_none());
         let retained = snapshot.retained_mutation.expect("retained create");
         assert_eq!(retained.kind, "create");
+        assert_eq!(retained.mutation, RetainedMutationKind::Create);
         assert_eq!(retained.host_id, "host-a");
         assert_eq!(retained.session_id, "created-on-a");
     }
@@ -1762,6 +1766,7 @@ mod tests {
         assert!(snapshot.fork.child_session_id.is_none());
         let retained = snapshot.retained_mutation.expect("retained fork");
         assert_eq!(retained.kind, "fork");
+        assert_eq!(retained.mutation, RetainedMutationKind::Fork);
         assert_eq!(retained.host_id, "host-a");
         assert_eq!(retained.session_id, "child-on-a");
     }
@@ -2237,6 +2242,7 @@ mod tests {
                 profile: "default".into(),
                 status: "online".into(),
                 availability: "online".into(),
+                availability_kind: AgentAvailability::Online,
                 conflict: false,
                 checked: true,
                 sessions: 1,
@@ -2249,7 +2255,13 @@ mod tests {
                 ),
             }],
         );
-        assert!(store.snapshot().can_create);
+        let snapshot = store.snapshot();
+        assert!(snapshot.can_create);
+        assert_eq!(snapshot.agents[0].availability, "online");
+        assert_eq!(
+            snapshot.agents[0].availability_kind,
+            AgentAvailability::Online
+        );
     }
 
     #[test]
@@ -2412,6 +2424,7 @@ mod tests {
             profile: "default".into(),
             status: "online".into(),
             availability: "online".into(),
+            availability_kind: AgentAvailability::Online,
             conflict: false,
             checked: true,
             sessions: 1,

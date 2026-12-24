@@ -32,7 +32,7 @@ use crate::app_state::controller::{AppController, FixedClock};
 use crate::app_state::error::{AppError, AppResult, ErrorCode};
 use crate::app_state::snapshot::{
     CloudAccountProfile, CloudAccountSessionInfo, CloudAuthAttemptInfo, CloudConnectOutcome,
-    CloudDirectoryHostEntry, CloudSnapshot, RecoverySignal, SessionRef,
+    CloudDirectoryHostEntry, CloudHostAccess, CloudSnapshot, RecoverySignal, SessionRef,
 };
 
 use std::sync::Arc;

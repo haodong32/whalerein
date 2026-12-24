@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{AppCommandView, LoadStatus, SessionRef};
+use super::{AgentAvailability, AppCommandView, LoadStatus, RetainedMutationKind, SessionRef};
 use crate::app_state::error::AppError;
 
 // ---------------------------------------------------------------------------
@@ -265,6 +265,10 @@ pub struct AppSessionAgent {
     pub profile: String,
     pub status: String,
     pub availability: String,
+    /// Typed mirror of [`crate::api::SourceAvailability`]; `availability` stays
+    /// the legacy string field.
+    #[serde(default)]
+    pub availability_kind: AgentAvailability,
     pub conflict: bool,
     pub checked: bool,
     pub sessions: u64,
@@ -290,6 +294,7 @@ impl From<crate::api::SourceInstance> for AppSessionAgent {
                 crate::api::SourceAvailability::Stale => "stale",
             }
             .to_owned(),
+            availability_kind: value.availability.into(),
             conflict: value.conflict,
             checked: value.checked,
             sessions: value.sessions,
@@ -469,6 +474,9 @@ pub struct SessionCreateRequest {
 pub struct AppRetainedMutation {
     /// `create` or `fork`.
     pub kind: String,
+    /// Typed projection of [`Self::kind`].
+    #[serde(default)]
+    pub mutation: RetainedMutationKind,
     pub host_id: String,
     pub session_id: String,
 }

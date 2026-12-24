@@ -8,7 +8,9 @@ use crate::app_state::backend::{RetainedOperation, RetainedOperations, ShellStat
 use crate::app_state::error::AppError;
 use crate::app_state::snapshot::{
     AccessState, AppCachedMessageEvidence, AppMessageRead, AppPairingOutcome, AppPairingPrompt,
-    AppRetainedOperation, AuthState, HostRow, LastSessionRef, RecoverySignal, ShellSnapshot,
+    AppRetainedOperation, AuthState, HostConnectionState, HostRow, InstanceAccountState,
+    InstanceDeviceAccess, InstanceServiceKind, LastSessionRef, RecoverySignal,
+    RetainedOperationKind, ShellSnapshot,
 };
 use crate::app_state::stores::cloud::CloudStore;
 use crate::app_state::stores::conversation::command_view;
@@ -161,6 +163,7 @@ impl ShellStore {
                     let mut row = host.clone();
                     if let Some(connection) = id.connections.get(&host.host_id) {
                         row.connection_state = Some(connection.state.as_str().to_owned());
+                        row.connection = HostConnectionState::from_runtime(connection.state);
                         row.connection_code = connection.code.clone();
                         row.authority_lost = connection
                             .code
@@ -179,13 +182,16 @@ impl ShellStore {
             error: id.error.clone(),
             recovery: id.recovery.clone(),
             service: self.env.service.clone(),
+            service_kind: InstanceServiceKind::from_wire(&self.env.service),
             config_path: self.env.config_path.clone(),
             data_dir: self.env.data_dir.clone(),
             testing_environment: self.env.testing_environment.clone(),
             instance_id: self.env.instance_id.clone(),
             account_state: id.account_state.clone(),
+            account_phase: InstanceAccountState::from_wire(&id.account_state),
             remote_signout_pending: id.remote_signout_pending,
             device_access: id.device_access.clone(),
+            device_access_state: InstanceDeviceAccess::from_wire(&id.device_access),
             last_revocation_state: id.last_revocation_state.clone(),
             cloud: id.cloud.snapshot(),
             pairing: id.pairing.snapshot(),
@@ -789,6 +795,7 @@ fn retained_operation(operation: &RetainedOperation) -> AppRetainedOperation {
     AppRetainedOperation {
         operation_id: operation.operation_id.clone(),
         kind: operation.kind.clone(),
+        operation_kind: RetainedOperationKind::from_wire(&operation.kind),
         host_id: operation.host_id.clone(),
         session_id: operation.session_id.clone(),
         status: operation.status.clone(),
@@ -823,6 +830,7 @@ fn host_row(
         agent_count: host.agent_count,
         summary_stale: host.summary_stale,
         connection_state: None,
+        connection: HostConnectionState::NeverOpened,
         connection_code: None,
         authority_lost: false,
         connection_since_unix_ms: 0,
@@ -1128,6 +1136,126 @@ mod tests {
     }
 
     #[test]
+    fn a_host_rows_typed_connection_state_replaces_the_absent_string() {
+        let mut store = ShellStore::default();
+        store.apply(ShellStatus {
+            paired: true,
+            hosts: vec![host("a", true)],
+            ..ShellStatus::default()
+        });
+        let never_opened = store.snapshot();
+        assert!(never_opened.hosts[0].connection_state.is_none());
+        assert_eq!(
+            never_opened.hosts[0].connection,
+            HostConnectionState::NeverOpened
+        );
+
+        for (runtime, expected) in [
+            (ConnectionState::Connecting, HostConnectionState::Connecting),
+            (ConnectionState::Connected, HostConnectionState::Connected),
+            (
+                ConnectionState::Reconnecting,
+                HostConnectionState::Reconnecting,
+            ),
+            (ConnectionState::Offline, HostConnectionState::Offline),
+            (ConnectionState::Revoked, HostConnectionState::Revoked),
+            (
+                ConnectionState::Disconnected,
+                HostConnectionState::Disconnected,
+            ),
+        ] {
+            store.apply_connection(ConnectionSnapshot {
+                host_id: "a".into(),
+                state: runtime,
+                code: None,
+                since_unix_ms: 1,
+            });
+            assert_eq!(store.snapshot().hosts[0].connection, expected);
+        }
+    }
+
+    #[test]
+    fn the_shell_snapshot_projects_typed_service_account_and_device_access() {
+        let mut store = ShellStore::default();
+        store.apply(ShellStatus {
+            paired: true,
+            service: "standalone".into(),
+            account_state: "not_applicable".into(),
+            device_access: "unpaired".into(),
+            ..ShellStatus::default()
+        });
+        let standalone = store.snapshot();
+        assert_eq!(standalone.service, "standalone");
+        assert_eq!(standalone.service_kind, InstanceServiceKind::Standalone);
+        assert_eq!(
+            standalone.account_phase,
+            InstanceAccountState::NotApplicable
+        );
+        assert_eq!(
+            standalone.device_access_state,
+            InstanceDeviceAccess::Unpaired
+        );
+
+        store.apply(ShellStatus {
+            paired: true,
+            signed_in: true,
+            service: "whalerein_cloud".into(),
+            account_state: "signed_in".into(),
+            device_access: "ready".into(),
+            ..ShellStatus::default()
+        });
+        let cloud = store.snapshot();
+        assert_eq!(cloud.service, "whalerein_cloud");
+        assert_eq!(cloud.service_kind, InstanceServiceKind::Cloud);
+        assert_eq!(cloud.account_phase, InstanceAccountState::SignedIn);
+        assert_eq!(cloud.device_access_state, InstanceDeviceAccess::Ready);
+    }
+
+    #[test]
+    fn an_unrecognized_shell_wire_value_projects_the_typed_unknown() {
+        let mut store = ShellStore::default();
+        store.apply(ShellStatus {
+            service: "future_service".into(),
+            account_state: "future_phase".into(),
+            device_access: "future_access".into(),
+            ..ShellStatus::default()
+        });
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.service, "future_service");
+        assert_eq!(snapshot.service_kind, InstanceServiceKind::Unknown);
+        assert_eq!(snapshot.account_phase, InstanceAccountState::Unknown);
+        assert_eq!(snapshot.device_access_state, InstanceDeviceAccess::Unknown);
+    }
+
+    #[test]
+    fn retained_operations_project_their_typed_kind() {
+        let mut store = ShellStore::default();
+        store.apply_retained_operations(RetainedOperations {
+            retained: vec![operation("send-a", "send")],
+            pending: vec![
+                operation("control-a", "control"),
+                operation("pair-a", "pairing"),
+                operation("future-a", "future_kind"),
+            ],
+        });
+        let snapshot = store.snapshot();
+        assert_eq!(
+            snapshot.retained_operations[0].operation_kind,
+            RetainedOperationKind::Send
+        );
+        let kinds: Vec<RetainedOperationKind> = snapshot
+            .pending_operations
+            .iter()
+            .map(|operation| operation.operation_kind)
+            .collect();
+        assert!(kinds.contains(&RetainedOperationKind::Control));
+        assert!(kinds.contains(&RetainedOperationKind::Pairing));
+        assert!(kinds.contains(&RetainedOperationKind::Unknown));
+        // The legacy string field is unchanged.
+        assert_eq!(snapshot.retained_operations[0].kind, "send");
+    }
+
+    #[test]
     fn identity_reset_clears_hosts_and_default() {
         let mut store = ShellStore::default();
         store.apply(ShellStatus {
@@ -1200,6 +1328,9 @@ mod tests {
                     enrollment_state: "enrolled".into(),
                     pairing_eligible: false,
                     device_access: "granted".into(),
+                    access: crate::app_state::snapshot::CloudHostAccess::Authorized {
+                        online: true,
+                    },
                 }],
                 ..CloudSnapshot::default()
             },
@@ -1314,6 +1445,7 @@ mod tests {
                 enrollment_state: "enrolled".into(),
                 pairing_eligible: false,
                 device_access: "granted".into(),
+                access: crate::app_state::snapshot::CloudHostAccess::Authorized { online: true },
             }]);
         });
         assert_eq!(store.snapshot().hosts[0].display_name, "Studio Mac");

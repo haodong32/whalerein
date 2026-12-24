@@ -492,6 +492,7 @@ impl AppController {
         let view = AppRetainedOperation {
             operation_id: result.operation_id.clone(),
             kind: "send".to_owned(),
+            operation_kind: RetainedOperationKind::Send,
             host_id: Some(session.host_id.clone()),
             session_id: Some(session.session_id.clone()),
             status: result

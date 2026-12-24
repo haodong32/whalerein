@@ -3113,6 +3113,7 @@ async fn a_late_cloud_directory_does_not_cross_into_a_new_account() {
         enrollment_state: "enrolled".into(),
         pairing_eligible: false,
         device_access: "granted".into(),
+        access: crate::app_state::snapshot::CloudHostAccess::Authorized { online: true },
     }]);
     *backend.cloud_account.lock().expect("cloud account") =
         Some(crate::app_state::scenario::scenario_cloud_account());
@@ -3185,6 +3186,7 @@ async fn a_late_cloud_directory_cannot_apply_an_intermediate_account_after_an_ab
         enrollment_state: "enrolled".into(),
         pairing_eligible: false,
         device_access: "granted".into(),
+        access: crate::app_state::snapshot::CloudHostAccess::Authorized { online: true },
     }]);
     *backend.cloud_account.lock().expect("cloud account") = Some(account_a.clone());
     let backend = Arc::new(backend);
@@ -3269,6 +3271,7 @@ async fn shell_driven_aba_switch_fences_a_pending_account_read() {
         enrollment_state: "enrolled".into(),
         pairing_eligible: false,
         device_access: "granted".into(),
+        access: crate::app_state::snapshot::CloudHostAccess::Authorized { online: true },
     }]);
     *backend.cloud_account.lock().expect("cloud account") = Some(account_a.clone());
     let backend = Arc::new(backend);
@@ -9275,6 +9278,7 @@ async fn a_late_cloud_directory_cannot_cross_into_another_accounts_pending_sign_
         enrollment_state: "enrolled".into(),
         pairing_eligible: false,
         device_access: "granted".into(),
+        access: crate::app_state::snapshot::CloudHostAccess::Authorized { online: true },
     }]);
     *backend.cloud_account.lock().expect("cloud account") = Some(account_a);
     let backend = Arc::new(backend);

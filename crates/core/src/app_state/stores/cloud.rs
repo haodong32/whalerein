@@ -7,7 +7,8 @@
 use crate::app_state::error::{AppError, ErrorCode};
 use crate::app_state::snapshot::{
     CloudAccountProfile, CloudAccountSessionInfo, CloudAuthAttemptInfo, CloudClientDeviceInfo,
-    CloudConnectOutcome, CloudDirectoryHostEntry, CloudSnapshot,
+    CloudClientDeviceState, CloudConnectOutcome, CloudDirectoryHostEntry, CloudHostAccess,
+    CloudSnapshot,
 };
 use crate::app_state::stores::op_fence::{OpFence, OpToken};
 
@@ -20,6 +21,39 @@ pub(crate) const SCOPE_REVOKE: &str = "revoke";
 pub(crate) const SCOPE_DIRECTORY: &str = "directory";
 pub(crate) const SCOPE_DEVICES: &str = "devices";
 pub(crate) const SCOPE_CONNECT: &str = "connect";
+
+/// Project the typed access classification for every directory row.
+///
+/// [`CloudHostAccess::classify`] owns the rule; this is the only place that
+/// applies it, so the shell renders one decision instead of re-deriving it.
+fn project_directory(entries: &[CloudDirectoryHostEntry]) -> Vec<CloudDirectoryHostEntry> {
+    entries
+        .iter()
+        .map(|entry| {
+            let mut entry = entry.clone();
+            entry.access = CloudHostAccess::classify(
+                &entry.enrollment_state,
+                &entry.device_access,
+                entry.enrolled,
+                entry.pairing_eligible,
+                entry.online,
+            );
+            entry
+        })
+        .collect()
+}
+
+/// Project the typed device state from Central's free-form `state` text.
+fn project_devices(devices: &[CloudClientDeviceInfo]) -> Vec<CloudClientDeviceInfo> {
+    devices
+        .iter()
+        .map(|device| {
+            let mut device = device.clone();
+            device.state_kind = CloudClientDeviceState::from_wire(&device.state);
+            device
+        })
+        .collect()
+}
 
 /// Per-account Cloud reads that can never exist when signed out.
 struct SignedInCloud {
@@ -127,15 +161,15 @@ impl CloudStore {
                 out.logout_pending = ending.logout_pending;
                 out.current_session_id = ending.current_session_id.clone();
                 out.sessions = ending.sessions.clone();
-                out.directory = ending.directory.clone();
+                out.directory = project_directory(&ending.directory);
                 out.last_revocation_state = ending.last_revocation_state.clone();
             }
             CloudIdentity::SignedIn(active) => {
                 out.account = Some(active.account.clone());
                 out.current_session_id = active.current_session_id.clone();
                 out.sessions = active.sessions.clone();
-                out.directory = active.directory.clone();
-                out.devices = active.devices.clone();
+                out.directory = project_directory(&active.directory);
+                out.devices = project_devices(&active.devices);
                 out.device_limit = active.device_limit;
                 out.active_device_count = active.active_device_count;
                 out.connecting_host_id = active.connecting_host_id.clone();
@@ -621,6 +655,119 @@ mod tests {
     }
 
     #[test]
+    fn the_directory_snapshot_projects_each_typed_access_class() {
+        let mut store = CloudStore::default();
+        store.account(account("a"));
+        store.directory(vec![
+            // enrollment disabled: never actionable
+            directory_entry(
+                "disabled",
+                "enrollment_disabled",
+                "granted",
+                true,
+                true,
+                true,
+            ),
+            // confirmed grant: authorized
+            directory_entry("ready", "enrolled", "ready", true, false, true),
+            // absent grant, pairing eligible: connect first
+            directory_entry("absent", "enrolled", "absent", true, true, false),
+            // revoked grant: unavailable
+            directory_entry("revoked", "enrolled", "revoked", true, true, true),
+            // absent grant, not pairing eligible: unavailable
+            directory_entry("blocked", "enrolled", "absent", true, false, true),
+            // unknown wire value, enrolled: authorized
+            directory_entry("future", "enrolled", "future_grant", true, false, true),
+        ]);
+
+        let directory = store.snapshot().directory;
+        assert_eq!(directory[0].access, CloudHostAccess::Unavailable);
+        assert_eq!(
+            directory[1].access,
+            CloudHostAccess::Authorized { online: true }
+        );
+        assert_eq!(
+            directory[2].access,
+            CloudHostAccess::Eligible { online: false }
+        );
+        assert_eq!(directory[3].access, CloudHostAccess::Unavailable);
+        assert_eq!(directory[4].access, CloudHostAccess::Unavailable);
+        assert_eq!(
+            directory[5].access,
+            CloudHostAccess::Authorized { online: true }
+        );
+        // The raw strings stay for the compatibility read path.
+        assert_eq!(directory[1].device_access, "ready");
+        assert_eq!(directory[0].enrollment_state, "enrollment_disabled");
+    }
+
+    #[test]
+    fn the_devices_snapshot_projects_the_typed_state() {
+        let mut store = CloudStore::default();
+        store.account(account("a"));
+        store.devices(
+            vec![
+                device("active", "active"),
+                device("pending", "pending"),
+                device("revoked", "revoked"),
+                // Central's free-form text never counts as active.
+                device("future", "future_state"),
+                device("empty", ""),
+            ],
+            5,
+            1,
+        );
+        let devices = store.snapshot().devices;
+        assert_eq!(devices[0].state_kind, CloudClientDeviceState::Active);
+        assert_eq!(devices[1].state_kind, CloudClientDeviceState::Pending);
+        assert_eq!(devices[2].state_kind, CloudClientDeviceState::Revoked);
+        assert_eq!(devices[3].state_kind, CloudClientDeviceState::Unknown);
+        assert_eq!(devices[4].state_kind, CloudClientDeviceState::Unknown);
+        assert_eq!(devices[1].state, "pending");
+    }
+
+    fn directory_entry(
+        host_id: &str,
+        enrollment_state: &str,
+        device_access: &str,
+        enrolled: bool,
+        pairing_eligible: bool,
+        online: bool,
+    ) -> CloudDirectoryHostEntry {
+        CloudDirectoryHostEntry {
+            host_id: host_id.to_owned(),
+            display_name: format!("Host {host_id}"),
+            agent_count: 1,
+            connected_clients: 0,
+            summary_observed_at_unix_ms: 0,
+            summary_stale: false,
+            enrolled,
+            online,
+            presence: "online".to_owned(),
+            observation: "observed".to_owned(),
+            enrollment_state: enrollment_state.to_owned(),
+            pairing_eligible,
+            device_access: device_access.to_owned(),
+            // Overwritten by the store projection; proves the store is the
+            // single projection point.
+            access: CloudHostAccess::Unavailable,
+        }
+    }
+
+    fn device(id: &str, state: &str) -> CloudClientDeviceInfo {
+        CloudClientDeviceInfo {
+            client_id: id.to_owned(),
+            device_name: format!("Device {id}"),
+            platform: "ios".to_owned(),
+            state: state.to_owned(),
+            created_at: "2026-01-01T00:00:00Z".to_owned(),
+            last_seen_at: "2026-01-01T00:00:00Z".to_owned(),
+            is_current: false,
+            state_kind: CloudClientDeviceState::Active,
+        }
+    }
+
+    #[test]
     fn a_signed_out_shell_clears_the_previous_account_reads() {
         let mut store = CloudStore::default();
         store.account(account("a"));
@@ -640,6 +787,7 @@ mod tests {
             enrollment_state: "enrolled".to_owned(),
             pairing_eligible: false,
             device_access: "granted".to_owned(),
+            access: crate::app_state::snapshot::CloudHostAccess::Authorized { online: true },
         }]);
 
         store.connect_finished(CloudConnectOutcome {
@@ -684,6 +832,7 @@ mod tests {
             enrollment_state: "enrolled".to_owned(),
             pairing_eligible: false,
             device_access: "granted".to_owned(),
+            access: crate::app_state::snapshot::CloudHostAccess::Authorized { online: true },
         }]);
 
         let snapshot = store.snapshot();
@@ -713,6 +862,7 @@ mod tests {
             enrollment_state: "enrolled".to_owned(),
             pairing_eligible: false,
             device_access: "granted".to_owned(),
+            access: crate::app_state::snapshot::CloudHostAccess::Authorized { online: true },
         }]);
 
         store.account(account("b"));
@@ -744,6 +894,7 @@ mod tests {
             enrollment_state: "enrolled".to_owned(),
             pairing_eligible: false,
             device_access: "granted".to_owned(),
+            access: crate::app_state::snapshot::CloudHostAccess::Authorized { online: true },
         }]);
         store.connect_finished(CloudConnectOutcome {
             operation_id: None,
@@ -853,6 +1004,7 @@ mod tests {
             enrollment_state: "enrolled".to_owned(),
             pairing_eligible: false,
             device_access: "granted".to_owned(),
+            access: crate::app_state::snapshot::CloudHostAccess::Authorized { online: true },
         }]);
         assert_eq!(store.snapshot().directory.len(), 1);
     }

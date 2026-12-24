@@ -34,7 +34,8 @@ use crate::app_state::scope::ScopeToken;
 use crate::app_state::snapshot::{
     AccessState, AppAttachmentDescriptor, AppCachedMessageEvidence, AppCommandStatus,
     AppDeliveryChoice, AppMessageRead, AppMessageReference, AppRetainedOperation, AppSendReply,
-    AppSessionDetail, QuestionAnswerInput, SessionRef, StoreScope, StoreSnapshot, WaitPhase,
+    AppSessionDetail, QuestionAnswerInput, RetainedOperationKind, SessionRef, StoreScope,
+    StoreSnapshot, WaitPhase,
 };
 use crate::app_state::stores::conversation::core_queue_action;
 use crate::app_state::stores::AppState;
