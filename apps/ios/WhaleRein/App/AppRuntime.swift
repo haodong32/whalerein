@@ -108,35 +108,77 @@ final class AppRuntime {
     /// failure alert.
     var standaloneSwitchError: AppErrorCode?
     var conversation: ActiveConversation?
+    /// Shell-owned: a conversation whose watch a runtime replacement deferred
+    /// while the scene was suspended. The fresh Core has no paused conversation,
+    /// so the next foreground resume opens this one once.
+    @ObservationIgnored var deferredForegroundOpen: ActiveConversation?
     var rootState: RootState = .restoring
     var selectedHostId: String?
-    var isPaired: Bool = false
-    /// Derived from the single root lifecycle state owned by Core's access
-    /// projection and the runtime's repair/reset transitions.
-    var isRevoked: Bool { rootState == .revoked }
+    /// Shell-owned transient override for the paired root.
+    ///
+    /// Core's `ShellLandingState.paired` is the source of truth for the root
+    /// business state. This override only covers the local transitions that
+    /// intentionally outrun a stale shell projection: an identity exit that must
+    /// leave the workbench immediately and a just-confirmed pairing. It is
+    /// cleared as soon as Core's landing projection agrees.
+    var pairedProjectionOverride: Bool?
+    /// The paired root: Core's landing projection, or the transient override.
+    var isPaired: Bool {
+        get {
+            guard !isRevoked else { return false }
+            if let override = pairedProjectionOverride { return override }
+            return bridge?.shell?.landing.isPairedLanding ?? false
+        }
+        set { pairedProjectionOverride = newValue }
+    }
+    /// Shell-owned transient override for the revoked root. Core's landing is the
+    /// source of truth; a locally observed terminal transition sets it and the
+    /// Standalone repair flow clears it while the repair pairing is in flight.
+    var revokedOverride: Bool?
+    /// Derived from Core's landing projection and the runtime's terminal
+    /// repair/reset transitions.
+    var isRevoked: Bool {
+        if let override = revokedOverride { return override }
+        if bridge?.shell?.landing.isRevokedLanding == true { return true }
+        return rootState == .revoked
+    }
+    /// Protocol incompatibility is Core's landing decision, with the runtime's
+    /// terminal transition as a shell-owned override.
+    var isUpgradeRequired: Bool {
+        if bridge?.shell?.landing.isUpgradeRequiredLanding == true { return true }
+        if case .upgradeRequired = rootState { return true }
+        return false
+    }
 
-    /// Single writer for cached Host selection so the runtime and bridge agree.
+    /// Single writer for the transient UI Host selection so the runtime and
+    /// bridge agree, and the one adapter that forwards a user Host change to
+    /// Core's `SetActiveHost`. Root routing reads Core's landing/active Host.
     func applySelectedHost(_ id: String?) {
         selectedHostId = id
         bridge?.selectedHostId = id
+        guard let id, let bridge,
+              bridge.shell?.hosts.contains(where: { $0.hostId == id }) == true,
+              bridge.shell?.activeHost != id else { return }
+        bridge.dispatchIgnoringFailure(.setActiveHost(hostId: id))
     }
 
-    /// Single writer for the cached paired projection. Explicit overrides cover
-    /// revocation/sign-out/reset repairs that intentionally outrun a stale shell.
+    /// Reconcile the shell-owned paired override with Core's landing projection.
+    ///
+    /// `overriding` is only for local transitions: `true` right after a confirmed
+    /// pairing, `false` when an identity exit must leave the workbench before the
+    /// authoritative projection lands. Passing `nil` drops the override and lets
+    /// Core's landing answer.
     func refreshPairedState(overriding: Bool? = nil) {
         // A revocation is terminal for the activation: a stale paired shell
         // projection that lands after `enterRevoked` must not resurrect it.
         guard !isRevoked else {
-            isPaired = false
+            pairedProjectionOverride = nil
             return
         }
-        isPaired = overriding ?? (bridge?.shell?.auth == .paired)
+        pairedProjectionOverride = overriding
     }
     var isAccessBlocked: Bool {
-        switch rootState {
-        case .revoked, .upgradeRequired: true
-        default: false
-        }
+        isRevoked || isUpgradeRequired
     }
     var revocationForgetError: AppErrorCode?
     /// A result the user still needs to see after the originating surface left.
@@ -151,9 +193,6 @@ final class AppRuntime {
     @ObservationIgnored var sceneTransitionTask: Task<Void, Never>?
     var bootstrapError: AppErrorCode?
     var isSwitchingInstance = false
-    /// Remembers an in-flight authoritative refresh started by a terminal Host
-    /// authority loss so one closure cannot queue redundant reloads.
-    @ObservationIgnored var authorityRecoveryInFlight = false
     var launchInterval: OSSignpostIntervalState?
     let fileManager: FileManager
     var didBootstrap = false
@@ -300,7 +339,8 @@ final class AppRuntime {
         self.cloudSignIn = makeCloudSignIn(bridge: bridge, instance: environment.activeInstance)
         refreshPairedState()
         applySelectedHost(
-            bridge?.shell?.lastSession?.hostId
+            bridge?.shell?.landing.pairedActiveHostId
+                ?? bridge?.shell?.lastSession?.hostId
                 ?? bridge?.shell?.defaultHost
         )
         // The bridge may arrive already constructed by the entry point; Core
@@ -330,10 +370,6 @@ final class AppRuntime {
         bridge?.onAuthStateChanged = { [weak self] auth in
             guard let self, self.activationGeneration == generation else { return }
             self.shellAuthDidChange(auth)
-        }
-        bridge?.onHostAuthorityLost = { [weak self] in
-            guard let self, self.activationGeneration == generation else { return }
-            self.hostAuthorityDidEnd()
         }
         bridge?.onProjectionChanged = { [weak self] in
             guard let self, self.activationGeneration == generation else { return }
@@ -542,22 +578,86 @@ final class AppRuntime {
 }
 
 extension AppRuntime {
-    /// Resolve the root surface from the current lifecycle, activation and
-    /// bootstrap failure. A Keychain-locked cold launch has no bridge, so it
-    /// must be recognized before the generic unavailable fallback.
+    /// Resolve the root surface from Core's landing projection plus the
+    /// shell-owned overrides Core cannot observe.
+    ///
+    /// Precedence: revoked/upgrade (landing or a terminal local transition) →
+    /// pre-bridge Keychain/config failure → the UI restore gate → signed-in /
+    /// unpaired / paired → the Standalone pairing container.
     var rootContent: RootContent {
-        if case .revoked = rootState { return .revoked }
-        if case .upgradeRequired = rootState { return .upgradeRequired }
-        if bridge == nil,
-           bootstrapError == .keychainUnavailable || rootState == .failed(.keychainUnavailable) {
-            return .keychainLocked
-        }
-        if bridge != nil && !didFinishLaunchRestore { return .restoring }
+        Self.rootContent(
+            landing: bridge?.shell?.landing,
+            isRevoked: isRevoked,
+            isUpgradeRequired: isUpgradeRequired,
+            bootstrapError: bootstrapError,
+            hasBridge: bridge != nil,
+            keychainUnavailable: bridge == nil
+                && (bootstrapError == .keychainUnavailable
+                    || rootState == .failed(.keychainUnavailable)),
+            didFinishLaunchRestore: didFinishLaunchRestore,
+            isPaired: isPaired,
+            hasCloudSignIn: cloudSignIn != nil,
+            prefersInvitationAfterDeviceReset: prefersInvitationAfterDeviceReset
+        )
+    }
+
+    /// Pure root routing over Core's landing projection and the shell overrides.
+    nonisolated static func rootContent(
+        landing: ShellLandingState?,
+        isRevoked: Bool,
+        isUpgradeRequired: Bool,
+        bootstrapError: AppErrorCode?,
+        hasBridge: Bool,
+        keychainUnavailable: Bool,
+        didFinishLaunchRestore: Bool,
+        isPaired: Bool,
+        hasCloudSignIn: Bool,
+        prefersInvitationAfterDeviceReset: Bool
+    ) -> RootContent {
+        if isRevoked { return .revoked }
+        if isUpgradeRequired { return .upgradeRequired }
+        if landing?.isRevokedLanding == true { return .revoked }
+        if landing?.isUpgradeRequiredLanding == true { return .upgradeRequired }
+        if keychainUnavailable { return .keychainLocked }
+        // The shell owns the spinner timing: Core's landing may already answer
+        // while the launch restore is still settling the first projection.
+        if hasBridge, !didFinishLaunchRestore { return .restoring }
         if isPaired { return .paired }
-        if cloudSignIn != nil, !prefersInvitationAfterDeviceReset { return .cloudSignIn }
-        if bridge == nil, !prefersInvitationAfterDeviceReset {
+        if hasCloudSignIn, !prefersInvitationAfterDeviceReset { return .cloudSignIn }
+        if !hasBridge, !prefersInvitationAfterDeviceReset {
             return .unavailable(bootstrapError ?? .configuration)
         }
         return .standalonePairing
+    }
+}
+
+// MARK: - Core shell landing helpers
+
+extension ShellLandingState {
+    var isPairedLanding: Bool {
+        if case .paired = self { return true }
+        return false
+    }
+
+    var isRevokedLanding: Bool {
+        if case .revoked = self { return true }
+        return false
+    }
+
+    var isUpgradeRequiredLanding: Bool {
+        if case .upgradeRequired(_) = self { return true }
+        return false
+    }
+
+    /// Core's active Host for the paired landing.
+    var pairedActiveHostId: String? {
+        if case let .paired(activeHostId, _) = self { return activeHostId }
+        return nil
+    }
+
+    /// Policy A: the session Core projects as the direct cold-launch target.
+    var pairedLandingSession: SessionRef? {
+        if case let .paired(_, landingSession) = self { return landingSession }
+        return nil
     }
 }

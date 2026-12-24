@@ -8,74 +8,25 @@ import Testing
 @Suite("Cloud restore and revocation regressions")
 @MainActor
 struct CloudRestoreAndRevocationTests {
-    @Test("launch host selection prefers the auto-opened host")
-    func launchHostSelectionPrefersAutoOpenedHost() {
-        let selected = AppRuntime.launchHostSelection(
-            autoOpenedHostId: "auto-host",
-            lastSessionHostId: "last-session-host",
-            defaultHostId: "default-host",
-            onlineHostIds: ["online-host"],
-            firstHostId: "first-host"
-        )
-        #expect(selected == "auto-host")
-    }
+    @Test("cold launch selects Core's active Host from the landing projection")
+    func launchRestoreUsesCoreActiveHost() async throws {
+        let (runtime, directory) = try makePatrolRuntime()
+        defer { try? FileManager.default.removeItem(at: directory) }
 
-    @Test("launch host selection keeps the shell fallback order without auto-open")
-    func launchHostSelectionFallsBackInOrder() {
-        #expect(
-            AppRuntime.launchHostSelection(
-                autoOpenedHostId: nil,
-                lastSessionHostId: "last-session-host",
-                defaultHostId: "default-host",
-                onlineHostIds: ["online-host"],
-                firstHostId: "first-host"
-            ) == "last-session-host"
-        )
-        #expect(
-            AppRuntime.launchHostSelection(
-                autoOpenedHostId: nil,
-                lastSessionHostId: nil,
-                defaultHostId: "default-host",
-                onlineHostIds: ["online-host"],
-                firstHostId: "first-host"
-            ) == "default-host"
-        )
-        #expect(
-            AppRuntime.launchHostSelection(
-                autoOpenedHostId: nil,
-                lastSessionHostId: nil,
-                defaultHostId: nil,
-                onlineHostIds: ["online-host"],
-                firstHostId: "first-host"
-            ) == "online-host"
-        )
-        #expect(
-            AppRuntime.launchHostSelection(
-                autoOpenedHostId: nil,
-                lastSessionHostId: nil,
-                defaultHostId: nil,
-                onlineHostIds: [],
-                firstHostId: "first-host"
-            ) == "first-host"
-        )
-        #expect(
-            AppRuntime.launchHostSelection(
-                autoOpenedHostId: nil,
-                lastSessionHostId: nil,
-                defaultHostId: nil,
-                onlineHostIds: [],
-                firstHostId: nil
-            ) == nil
-        )
-        #expect(
-            AppRuntime.launchHostSelection(
-                autoOpenedHostId: "",
-                lastSessionHostId: "last-session-host",
-                defaultHostId: nil,
-                onlineHostIds: [],
-                firstHostId: nil
-            ) == "last-session-host"
-        )
+        let fake = FakeCloudAccountService()
+        fake.account = CloudTestFixtures.account
+        fake.hosts = []
+        runtime.cloudSignIn = CloudTestFixtures.model(fake)
+        runtime.didBootstrap = true
+
+        await runtime.launchRestore()
+
+        let bridge = try #require(runtime.bridge)
+        let activeHost = try #require(bridge.shell?.landing.pairedActiveHostId)
+        #expect(bridge.shell?.hosts.contains(where: { $0.hostId == activeHost }) == true)
+        #expect(runtime.selectedHostId == activeHost)
+        #expect(bridge.selectedHostId == activeHost)
+        #expect(bridge.shell?.activeHost == activeHost)
     }
 
     @Test("a shell-seeded Cloud restore auto-opens the sole authorized computer")

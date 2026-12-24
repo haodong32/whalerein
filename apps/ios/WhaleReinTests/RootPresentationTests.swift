@@ -121,6 +121,149 @@ struct RootPresentationTests {
 
     // MARK: - Upgrade-required recovery
 
+    // MARK: - Core landing projection
+
+    private func landingRoot(
+        landing: ShellLandingState?,
+        isRevoked: Bool = false,
+        isUpgradeRequired: Bool = false,
+        bootstrapError: AppErrorCode? = nil,
+        hasBridge: Bool = true,
+        keychainUnavailable: Bool = false,
+        didFinishLaunchRestore: Bool = true,
+        isPaired: Bool = false,
+        hasCloudSignIn: Bool = true,
+        prefersInvitation: Bool = false
+    ) -> RootContent {
+        AppRuntime.rootContent(
+            landing: landing,
+            isRevoked: isRevoked,
+            isUpgradeRequired: isUpgradeRequired,
+            bootstrapError: bootstrapError,
+            hasBridge: hasBridge,
+            keychainUnavailable: keychainUnavailable,
+            didFinishLaunchRestore: didFinishLaunchRestore,
+            isPaired: isPaired,
+            hasCloudSignIn: hasCloudSignIn,
+            prefersInvitationAfterDeviceReset: prefersInvitation
+        )
+    }
+
+    @Test("Core's landing decides the root surface")
+    func rootContentFollowsCoreLanding() {
+        #expect(
+            landingRoot(
+                landing: .paired(activeHostId: "host-a", landingSession: nil),
+                isPaired: true
+            ) == .paired
+        )
+        #expect(landingRoot(landing: .signedIn) == .cloudSignIn)
+        #expect(landingRoot(landing: .unpaired) == .cloudSignIn)
+        #expect(landingRoot(landing: .revoked) == .revoked)
+        #expect(
+            landingRoot(
+                landing: .upgradeRequired(
+                    error: AppError(code: .protocolIncompatible, retryable: false)
+                )
+            ) == .upgradeRequired
+        )
+        #expect(
+            landingRoot(landing: .unpaired, hasCloudSignIn: false) == .standalonePairing
+        )
+        #expect(
+            landingRoot(landing: .unpaired, hasBridge: false, hasCloudSignIn: false)
+                == .unavailable(.configuration)
+        )
+    }
+
+    @Test("shell-owned overrides keep their precedence over Core's landing")
+    func rootContentKeepsShellOverrides() {
+        // Revocation is terminal even if a stale landing still says paired.
+        #expect(
+            landingRoot(
+                landing: .paired(activeHostId: "host-a", landingSession: nil),
+                isRevoked: true
+            ) == .revoked
+        )
+        #expect(
+            landingRoot(landing: .signedIn, isUpgradeRequired: true) == .upgradeRequired
+        )
+        // A pre-bridge Keychain failure wins over an absent landing.
+        #expect(
+            landingRoot(
+                landing: nil,
+                bootstrapError: .keychainUnavailable,
+                hasBridge: false,
+                keychainUnavailable: true
+            ) == .keychainLocked
+        )
+        // The UI restore gate owns the spinner.
+        #expect(
+            landingRoot(
+                landing: .paired(activeHostId: "host-a", landingSession: nil),
+                didFinishLaunchRestore: false,
+                isPaired: true
+            ) == .restoring
+        )
+        // An invitation-first reset routes an unpaired Standalone shell to its
+        // pairing container even while a Cloud model exists.
+        #expect(
+            landingRoot(landing: .unpaired, prefersInvitation: true) == .standalonePairing
+        )
+    }
+
+    @Test("Policy A opens only Core's landing session for the shown Host")
+    func landingConversationFollowsCore() {
+        let lastSession = LastSessionRef(hostId: "host-a", sessionId: "session-a", title: "Session A")
+        #expect(
+            AppRuntime.landingConversation(
+                landing: .paired(
+                    activeHostId: "host-a",
+                    landingSession: SessionRef(hostId: "host-a", sessionId: "session-a")
+                ),
+                hostId: "host-a",
+                lastSession: lastSession
+            )?.sessionId == "session-a"
+        )
+        #expect(
+            AppRuntime.landingConversation(
+                landing: .paired(
+                    activeHostId: "host-a",
+                    landingSession: SessionRef(hostId: "host-a", sessionId: "session-a")
+                ),
+                hostId: "host-a",
+                lastSession: lastSession
+            )?.title == "Session A"
+        )
+        // No landing session (idle last session) means the workbench.
+        #expect(
+            AppRuntime.landingConversation(
+                landing: .paired(activeHostId: "host-a", landingSession: nil),
+                hostId: "host-a",
+                lastSession: lastSession
+            ) == nil
+        )
+        // The landing session belongs to another Host than the one shown.
+        #expect(
+            AppRuntime.landingConversation(
+                landing: .paired(
+                    activeHostId: "host-b",
+                    landingSession: SessionRef(hostId: "host-b", sessionId: "session-b")
+                ),
+                hostId: "host-a",
+                lastSession: lastSession
+            ) == nil
+        )
+        // An unpaired landing never opens a conversation.
+        #expect(
+            AppRuntime.landingConversation(
+                landing: .unpaired,
+                hostId: "host-a",
+                lastSession: lastSession
+            ) == nil
+        )
+    }
+
     @Test("the upgrade placeholder retry re-attempts the Host/session load")
     func upgradeRetryReattemptsLoad() async throws {
         let (runtime, directory) = try makePatrolRuntime()

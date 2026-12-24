@@ -75,17 +75,10 @@ final class AppStateBridge {
     @ObservationIgnored var onAuthStateChanged: ((AuthState) -> Void)?
     /// Last auth state published to the runtime for change detection.
     @ObservationIgnored private var lastAuthState: AuthState?
-    /// Called once when a Host connection enters a terminal authority-loss
-    /// state after having been non-terminal. The runtime re-reads the shell so
-    /// session revocation or Host removal ends the paired workbench instead of
-    /// leaving a Retry that cannot succeed.
-    @ObservationIgnored var onHostAuthorityLost: (() -> Void)?
     /// Called after every published store snapshot. The shell uses it to
     /// reconcile the root and the Cloud projection with Core's pushed state
     /// instead of polling or re-issuing a read.
     @ObservationIgnored var onProjectionChanged: (() -> Void)?
-    @ObservationIgnored private var terminalAuthorityHosts: Set<String> = []
-    @ObservationIgnored private var hasTerminalAuthorityBaseline = false
 
     /// Shell-owned per-instance directory (`AppInstance.shellDirectory`) for
     /// staged attachment downloads. It is deliberately outside Core's exclusive
@@ -584,7 +577,6 @@ final class AppStateBridge {
         shell = value
         publishAccessIfChanged(value.access)
         publishAuthIfChanged(value.auth)
-        publishHostAuthorityLossIfNeeded()
     }
 
     func apply(_ snapshot: StoreSnapshot) {
@@ -628,18 +620,6 @@ final class AppStateBridge {
         guard auth != previous else { return }
         lastAuthState = auth
         onAuthStateChanged?(auth)
-    }
-
-    private func publishHostAuthorityLossIfNeeded() {
-        let terminal = Set((shell?.hosts ?? []).compactMap { $0.authorityLost ? $0.hostId : nil })
-        defer {
-            terminalAuthorityHosts = terminal
-            hasTerminalAuthorityBaseline = true
-        }
-        guard hasTerminalAuthorityBaseline,
-              !terminal.subtracting(terminalAuthorityHosts).isEmpty
-        else { return }
-        onHostAuthorityLost?()
     }
 
     func resetLivePreview() {

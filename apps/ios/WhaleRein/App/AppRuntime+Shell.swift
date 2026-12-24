@@ -28,22 +28,6 @@ extension AppRuntime {
         }
     }
 
-    /// Resolve the Host a cold launch should select. A Host auto-opened by the
-    /// Cloud restore wins over the shell's stale last-session/default fallback;
-    /// otherwise keep the established fallback order.
-    static func launchHostSelection(
-        autoOpenedHostId: String?,
-        lastSessionHostId: String?,
-        defaultHostId: String?,
-        onlineHostIds: [String],
-        firstHostId: String?
-    ) -> String? {
-        if let autoOpenedHostId, !autoOpenedHostId.isEmpty {
-            return autoOpenedHostId
-        }
-        return lastSessionHostId ?? defaultHostId ?? onlineHostIds.first ?? firstHostId
-    }
-
     func launchRestore() async {
         guard !didFinishLaunchRestore else { return }
         let generation = activationGeneration
@@ -146,13 +130,9 @@ extension AppRuntime {
 
         if bridge.hasLocalShellProjection {
             applySelectedHost(
-                AppRuntime.launchHostSelection(
-                    autoOpenedHostId: nil,
-                    lastSessionHostId: bridge.shell?.lastSession?.hostId,
-                    defaultHostId: bridge.shell?.defaultHost,
-                    onlineHostIds: bridge.shell?.hosts.filter(\.online).map(\.hostId) ?? [],
-                    firstHostId: bridge.shell?.hosts.first?.hostId
-                )
+                bridge.shell?.landing.pairedActiveHostId
+                    ?? bridge.shell?.lastSession?.hostId
+                    ?? bridge.shell?.defaultHost
             )
             // The cache-first publish already carries the retained Cloud account;
             // seeding it here keeps Settings and the switcher correct without a
@@ -166,10 +146,13 @@ extension AppRuntime {
         // No local projection (first launch or a signed-out Cloud install): keep
         // the full-screen restoring state until the authoritative account read
         // lands.
-        var autoOpenedHostId: String?
         if let cloud = cloudSignIn {
             await cloud.restore()
-            autoOpenedHostId = cloud.autoOpenedHostId
+            // The Cloud restore's auto-opened Host is the shell's routing hint
+            // until Core's landing projection reports the active Host.
+            if let autoOpenedHostId = cloud.autoOpenedHostId {
+                applySelectedHost(autoOpenedHostId)
+            }
             guard generation == activationGeneration else { return }
             bridge.refresh(.shell)
             if let access = bridge.shell?.access { applyCoreAccess(access) }
@@ -184,13 +167,10 @@ extension AppRuntime {
         refreshPairedState()
         clearUnownedIdentityFilesIfNeeded()
         applySelectedHost(
-            AppRuntime.launchHostSelection(
-                autoOpenedHostId: autoOpenedHostId,
-                lastSessionHostId: bridge.shell?.lastSession?.hostId,
-                defaultHostId: bridge.shell?.defaultHost,
-                onlineHostIds: bridge.shell?.hosts.filter(\.online).map(\.hostId) ?? [],
-                firstHostId: bridge.shell?.hosts.first?.hostId
-            )
+            bridge.shell?.landing.pairedActiveHostId
+                ?? selectedHostId
+                ?? bridge.shell?.lastSession?.hostId
+                ?? bridge.shell?.defaultHost
         )
         guard isPaired else { return }
         // The cache-less branch has no cached session page, so it loads the
@@ -269,6 +249,10 @@ extension AppRuntime {
         if case let .openSession(targetHostId, _, _) = pendingDeepLink,
            let matched = hosts.first(where: { $0.hostId == targetHostId }) {
             host = matched
+        } else if let activeHostId = bridge.shell?.landing.pairedActiveHostId,
+                  let matched = hosts.first(where: { $0.hostId == activeHostId }) {
+            // Core's landing is the single answer for the Host to show.
+            host = matched
         } else {
             host = hosts.first(where: { $0.hostId == selectedHostId })
                 ?? hosts.first(where: { $0.hostId == bridge.shell?.defaultHost })
@@ -276,6 +260,22 @@ extension AppRuntime {
                 ?? hosts[0]
         }
         applySelectedHost(host.hostId)
+        // Policy A is Core's landing decision: a running or confirming last
+        // session on the active Host opens directly. Fixture scenarios keep
+        // their deterministic open behavior below.
+        if !environment.usesFixtures,
+           let landed = AppRuntime.landingConversation(
+               landing: bridge.shell?.landing,
+               hostId: host.hostId,
+               lastSession: bridge.shell?.lastSession
+           ) {
+            openConversation(
+                hostId: host.hostId,
+                sessionId: landed.sessionId,
+                title: landed.title
+            )
+            return
+        }
         let sessions = bridge.sessionRows
         guard !sessions.isEmpty else {
             pendingDeepLink = nil
@@ -292,16 +292,6 @@ extension AppRuntime {
             let session = sessions.first(where: {
                 restored?.hostId == host.hostId && $0.sessionId == restored?.sessionId
             }) ?? sessions[0]
-            openConversation(hostId: host.hostId, session: session)
-            return
-        }
-        // Smart cold-start restore (Policy A): resume the last conversation
-        // directly only when it is still actively running or waiting for user
-        // confirmation; otherwise land cleanly on the Main Workbench.
-        if let restored = bridge.shell?.lastSession,
-           restored.hostId == host.hostId,
-           let session = sessions.first(where: { $0.sessionId == restored.sessionId }),
-           session.status == .running || session.status == .needsConfirmation {
             openConversation(hostId: host.hostId, session: session)
             return
         }
@@ -390,6 +380,9 @@ extension AppRuntime {
         if case let .openSession(targetHostId, _, _) = pendingDeepLink,
            let matched = hosts.first(where: { $0.hostId == targetHostId }) {
             host = matched
+        } else if let activeHostId = bridge?.shell?.landing.pairedActiveHostId,
+                  let matched = hosts.first(where: { $0.hostId == activeHostId }) {
+            host = matched
         } else {
             host = hosts.first(where: { $0.hostId == selectedHostId })
                 ?? hosts.first(where: { $0.hostId == bridge?.shell?.defaultHost })
@@ -445,6 +438,22 @@ extension AppRuntime {
         }
 
         let sessions = bridge?.sessionRows ?? []
+        // Policy A is Core's landing decision: a running or confirming last
+        // session on the active Host opens directly. Fixture scenarios keep
+        // their deterministic open behavior below.
+        if !environment.usesFixtures,
+           let landed = AppRuntime.landingConversation(
+               landing: bridge?.shell?.landing,
+               hostId: host.hostId,
+               lastSession: bridge?.shell?.lastSession
+           ) {
+            openConversation(
+                hostId: host.hostId,
+                sessionId: landed.sessionId,
+                title: landed.title
+            )
+            return
+        }
         guard !sessions.isEmpty else {
             pendingDeepLink = nil
             rootState = .empty(.noSessions)
@@ -460,16 +469,6 @@ extension AppRuntime {
             let session = sessions.first(where: {
                 restored?.hostId == host.hostId && $0.sessionId == restored?.sessionId
             }) ?? sessions[0]
-            openConversation(hostId: host.hostId, session: session)
-            return
-        }
-        // Smart cold-start restore (Policy A): resume the last conversation
-        // directly only when it is still actively running or waiting for user
-        // confirmation; otherwise land cleanly on the Main Workbench.
-        if let restored = bridge?.shell?.lastSession,
-           restored.hostId == host.hostId,
-           let session = sessions.first(where: { $0.sessionId == restored.sessionId }),
-           session.status == .running || session.status == .needsConfirmation {
             openConversation(hostId: host.hostId, session: session)
             return
         }
@@ -615,9 +614,11 @@ extension AppRuntime {
         conversation = nil
         didBootstrap = false
         refreshPairedState()
+        revokedOverride = nil
         prefersInvitationAfterDeviceReset = false
         applySelectedHost(
-            newBridge?.shell?.lastSession?.hostId
+            newBridge?.shell?.landing.pairedActiveHostId
+                ?? newBridge?.shell?.lastSession?.hostId
                 ?? newBridge?.shell?.defaultHost
         )
         forwardDefaultRunningDelivery()
@@ -661,17 +662,22 @@ extension AppRuntime {
         // A runtime replaced while backgrounded performs launch restore, but
         // the watch must stay stopped until the ordered foreground resume; the
         // resume opens the selected conversation by identity.
-        if !alreadyOpen && !scene.defersObservationStart {
-            bridge?.startOpeningConversation(
-                hostId: hostId,
-                sessionId: sessionId,
-                title: title
-            )
+        if !alreadyOpen {
+            if scene.defersObservationStart {
+                deferredForegroundOpen = next
+            } else {
+                bridge?.startOpeningConversation(
+                    hostId: hostId,
+                    sessionId: sessionId,
+                    title: title
+                )
+            }
         }
     }
 
     func closeConversation() {
         conversation = nil
+        deferredForegroundOpen = nil
         bridge?.closeConversation()
     }
 
@@ -712,7 +718,9 @@ extension AppRuntime {
         let defaultHost = bridge.shell?.defaultHost.flatMap { id in
             hosts.contains(where: { $0.hostId == id }) ? id : nil
         }
-        let hostId = selected
+        let hostId = bridge.shell?.landing.pairedActiveHostId
+            .flatMap { id in hosts.contains(where: { $0.hostId == id }) ? id : nil }
+            ?? selected
             ?? defaultHost
             ?? hosts.first(where: \.online)?.hostId
             ?? hosts.first?.hostId
@@ -827,12 +835,18 @@ extension AppRuntime {
         // Files, cached message bodies and decoded pixels belong to the identity
         // that fetched them, so an idempotent exit still clears them.
         clearIdentityScopedFiles()
-        guard forcing || !isRevoked else { return }
+        // `isRevoked` also reflects Core's landing projection, which may already
+        // report the revocation before this exit runs; the local terminal state
+        // is the one that makes a second exit idempotent.
+        let alreadyEndedForRevocation = revokedOverride == true
+            || self.rootState == .revoked
+        guard forcing || !alreadyEndedForRevocation else { return }
         lifecycleEpoch &+= 1
         notice = nil
         bridge?.closeConversation()
         bridge?.stopHostMonitor()
         conversation = nil
+        deferredForegroundOpen = nil
         pendingDeepLink = nil
         discardStandalonePairingSession()
         applySelectedHost(nil)
@@ -842,6 +856,7 @@ extension AppRuntime {
         if let prefersInvitation {
             prefersInvitationAfterDeviceReset = prefersInvitation
         }
+        revokedOverride = rootState == .revoked ? true : false
         self.rootState = rootState
         didBootstrap = false
         bootstrapEpoch &+= 1
@@ -921,6 +936,7 @@ extension AppRuntime {
     /// session page arrive through this hook.
     func projectionDidChange() {
         guard let bridge else { return }
+        reconcileLandingProjection()
         reconcilePairingProjection()
         if let cloud = cloudSignIn {
             if cloud.phase == .signedOut,
@@ -951,6 +967,31 @@ extension AppRuntime {
             rootState = .ready
         default:
             break
+        }
+    }
+
+    /// Reconcile the shell-owned overrides with Core's pushed landing
+    /// projection so they cannot drift from Core.
+    private func reconcileLandingProjection() {
+        guard let bridge else { return }
+        if let override = pairedProjectionOverride,
+           let projected = bridge.shell?.landing.isPairedLanding,
+           projected == override {
+            pairedProjectionOverride = nil
+        }
+        if let override = revokedOverride,
+           let projected = bridge.shell?.landing.isRevokedLanding,
+           projected == override {
+            revokedOverride = nil
+        }
+        // The transient UI Host selection must stay a valid Host. Core's landing
+        // is the fallback when the selected Host disappeared.
+        if let selected = selectedHostId,
+           !bridge.hosts.contains(where: { $0.hostId == selected }) {
+            applySelectedHost(
+                bridge.shell?.landing.pairedActiveHostId
+                    ?? bridge.hosts.first?.hostId
+            )
         }
     }
 
@@ -1031,21 +1072,6 @@ extension AppRuntime {
         }
     }
 
-    /// A paired Host lost its authority (session revocation, Host or grant
-    /// removal, or device revocation). Re-read the authoritative shell so a
-    /// revoked Cloud session ends in the account root (or revoked screen)
-    /// instead of leaving a Host retry that cannot succeed.
-    func hostAuthorityDidEnd() {
-        guard canReconcileShellChange, isPaired else { return }
-        guard !authorityRecoveryInFlight else { return }
-        authorityRecoveryInFlight = true
-        Task { [weak self] in
-            guard let self else { return }
-            await self.refreshSwitcher()
-            self.authorityRecoveryInFlight = false
-        }
-    }
-
     /// Present a result the user must still decide on after the originating
     /// surface is gone. One notice is live at a time; a newer result replaces
     /// the older one.
@@ -1074,6 +1100,7 @@ extension AppRuntime {
         // state; a revoked pairing outcome re-enters revoked through the
         // runtime's access handler before pairing succeeds.
         rootState = .restoring
+        revokedOverride = false
         refreshPairedState(overriding: false)
         revocationForgetError = nil
         prefersInvitationAfterDeviceReset = true
@@ -1296,11 +1323,11 @@ extension AppRuntime {
     }
 
     /// One foreground resume. It is a silent background reconnect: the scene is
-    /// marked resumed immediately, Core's `Resume` action restarts the Host
-    /// monitor and reloads the current Host's sessions without a blocking read,
-    /// and the open conversation's watch is reattached by its own background
-    /// task. `Resume` deliberately does not own the conversation observation, so
-    /// the shell still reattaches exactly the open session.
+    /// marked resumed immediately and Core's `Resume` action restarts the Host
+    /// monitor, reloads the current Host's sessions and reattaches the paused
+    /// conversation without a blocking read. The shell only opens a conversation
+    /// itself when a runtime replacement happened while the scene was suspended,
+    /// because that replacement's Core has no paused conversation.
     private func resumeAfterBackground(_ transition: AppSceneLifecycle.Transition) {
         guard scene.isCurrent(transition) else { return }
         guard isPaired, !isRevoked else {
@@ -1315,24 +1342,22 @@ extension AppRuntime {
         }
         #endif
         bridge?.dispatchIgnoringFailure(.resume)
-        restartOpenConversationAfterBackground()
+        openDeferredForegroundConversationIfNeeded()
     }
 
-    /// Reattach the open conversation's Core observation after a background
-    /// pause. Runs off the scene transition so the resumed frame is never held
-    /// behind a reconnect, and every step is fenced against a replaced runtime.
-    private func restartOpenConversationAfterBackground() {
-        guard let bridge, let active = conversation else { return }
+    /// Open the conversation whose watch a runtime replacement deferred while
+    /// the scene was suspended.
+    ///
+    /// Core now owns the normal background-pause reconnect, so this only covers
+    /// the replacement case: the new Core started with no paused conversation and
+    /// the shell remembered the conversation it could not start watching yet.
+    private func openDeferredForegroundConversationIfNeeded() {
+        guard let bridge, let active = deferredForegroundOpen else { return }
+        deferredForegroundOpen = nil
+        guard bridge.host(active.hostId) != nil else { return }
         let generation = activationGeneration
         Task { @MainActor [weak self] in
             guard let self, self.activationGeneration == generation else { return }
-            if bridge.openHostId == active.hostId,
-               bridge.openSessionId == active.sessionId,
-               bridge.conversation?.status != .failed {
-                await bridge.reconnectConversation()
-                return
-            }
-            guard bridge.host(active.hostId) != nil else { return }
             await bridge.openConversation(
                 hostId: active.hostId,
                 sessionId: active.sessionId,
@@ -1471,7 +1496,8 @@ extension AppRuntime {
             // A satisfied path is a real transition (the first observation is
             // recorded as the baseline above and never reaches here). Tell Core
             // so a reconnect sleeping on its backoff starts now; the dispatch is
-            // idempotent and performs no network I/O.
+            // idempotent and performs no network I/O. Core also reattaches the
+            // paused open conversation, so the shell does not reconnect it.
             bridge.dispatchIgnoringFailure(.networkRestored)
             let hostIds = bridge.hosts.map(\.hostId)
             if !hostIds.isEmpty {
@@ -1483,7 +1509,6 @@ extension AppRuntime {
                     await probe()
                 }
                 #endif
-                await bridge.reconnectConversation()
             }
             // Re-read the newest intent after the await. A completion that is
             // no longer the newest must not overwrite the newer signature.
@@ -1694,9 +1719,11 @@ extension AppRuntime {
         conversation = nil
         didBootstrap = false
         refreshPairedState()
+        revokedOverride = nil
         prefersInvitationAfterDeviceReset = false
         applySelectedHost(
-            newBridge.shell?.lastSession?.hostId
+            newBridge.shell?.landing.pairedActiveHostId
+                ?? newBridge.shell?.lastSession?.hostId
                 ?? newBridge.shell?.defaultHost
         )
         defaultRunningDelivery = config.defaultRunningDelivery
@@ -1770,8 +1797,10 @@ extension AppRuntime {
         didFinishLaunchRestore = false
         rootState = .restoring
         refreshPairedState()
+        revokedOverride = nil
         applySelectedHost(
-            newBridge.shell?.lastSession?.hostId
+            newBridge.shell?.landing.pairedActiveHostId
+                ?? newBridge.shell?.lastSession?.hostId
                 ?? newBridge.shell?.defaultHost
         )
         forwardDefaultRunningDelivery()
@@ -1789,4 +1818,27 @@ extension AppRuntime {
         await exitFixtureHandler(openDeveloperTools)
     }
     #endif
+}
+
+// MARK: - Core landing consumption
+
+extension AppRuntime {
+    /// The conversation a cold launch opens directly (Policy A).
+    ///
+    /// Core's landing projects the session only while the retained last session
+    /// belongs to the active Host, its row is present in that Host's session list
+    /// and it is running or awaiting confirmation. The shell only resolves the
+    /// display title; it never re-derives the policy from session rows.
+    nonisolated static func landingConversation(
+        landing: ShellLandingState?,
+        hostId: String,
+        lastSession: LastSessionRef?
+    ) -> (sessionId: String, title: String)? {
+        guard let session = landing?.pairedLandingSession,
+              session.hostId == hostId else { return nil }
+        let title = lastSession.flatMap { ref in
+            ref.hostId == session.hostId && ref.sessionId == session.sessionId ? ref.title : nil
+        } ?? ""
+        return (session.sessionId, title)
+    }
 }

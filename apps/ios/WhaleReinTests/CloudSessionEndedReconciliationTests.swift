@@ -91,6 +91,7 @@ struct CloudSessionEndedReconciliationTests {
         paired.deviceAccess = "ready"
         paired.deviceAccessState = .ready
         paired.remoteSignoutPending = false
+        paired.landing = .paired(activeHostId: "studio-mac", landingSession: nil)
         bridge.apply(.shell(paired))
         runtime.refreshPairedState()
         #expect(runtime.isPaired)
@@ -113,6 +114,7 @@ struct CloudSessionEndedReconciliationTests {
         signedOut.cloud.account = nil
         signedOut.cloud.directory = []
         signedOut.cloud.logoutPending = true
+        signedOut.landing = .unpaired
         bridge.apply(.shell(signedOut))
 
         #expect(
@@ -132,11 +134,11 @@ struct CloudSessionEndedReconciliationTests {
         let (runtime, directory, bridge, cloud) = try await makePairedCloudRuntime()
         defer { try? FileManager.default.removeItem(at: directory) }
         let account = try #require(cloud.account)
-        let generation = cloud.directoryGeneration
 
         var unpaired = try #require(bridge.shell)
         unpaired.auth = .signedIn
         unpaired.hosts = []
+        unpaired.landing = .signedIn
         bridge.apply(.shell(unpaired))
 
         #expect(runtime.rootContent == .cloudSignIn)
@@ -144,15 +146,10 @@ struct CloudSessionEndedReconciliationTests {
         #expect(runtime.conversation == nil)
         #expect(cloud.phase.isSignedIn, "the signed-in account survives a Host pairing loss")
         #expect(cloud.account == account)
-        // The fixture shell always reports `signed_in: false`, so the Core
-        // snapshot produced by the directory re-read later flips auth to
-        // signed-out (a live shell keeps `signedIn` while the account is
-        // retained). Assert the immediate reconcile and that the refresh was
-        // started; the eventual session end is covered by the test above.
-        let refreshed = await waitUntil {
-            cloud.directoryGeneration > generation
-        }
-        #expect(refreshed, "the directory must be re-read after the Host pairing is gone")
+        // Core's landing now owns the root transition, so the shell no longer
+        // re-reads the directory for it: the Cloud projection stays on the
+        // account Core retained while the pairing is gone.
+        #expect(cloud.account == account)
     }
 
     @Test("a remote Standalone forget routes a paired runtime back to invitation")
@@ -177,30 +174,30 @@ struct CloudSessionEndedReconciliationTests {
         #expect(runtime.conversation == nil)
     }
 
-    @Test("a terminal Host authority loss triggers an authoritative refresh and leaves the paired root")
-    func terminalHostAuthorityTriggersReconciliation() async throws {
+    @Test("Core's post-authority-loss projection leaves the paired root")
+    func terminalHostAuthorityLeavesThePairedRoot() async throws {
         let (runtime, directory, bridge, cloud) = try await makePairedCloudRuntime()
         defer { try? FileManager.default.removeItem(at: directory) }
 
+        // Core owns the refresh a terminal Host authority loss schedules; iOS
+        // only renders the resulting projection. Simulate the authoritative
+        // post-refresh shell: the Host pairing is gone while the retained Cloud
+        // account survives.
         var lost = try #require(bridge.shell)
-        lost.hosts[0].connectionState = "disconnected"
-        lost.hosts[0].connection = .disconnected
-        lost.hosts[0].connectionCode = "authority_closed"
-        lost.hosts[0].authorityLost = true
+        lost.revision += 1
+        lost.auth = .signedIn
+        lost.hosts = []
+        lost.landing = .signedIn
         bridge.apply(.shell(lost))
 
-        let reconciled = await waitUntil {
-            runtime.rootContent == .cloudSignIn && !runtime.isPaired
-        }
-        #expect(reconciled, "terminal Host authority loss must re-read the shell and leave the paired root")
-        // Core's `Bootstrap`/`RefreshShell` path uses the Cloud directory read as
-        // its session-revocation signal (it does not call `/client/me`). This
-        // fixture still holds a valid retained account, so the account survives
-        // while the pairing does not: the account root is shown, not a signed-out
-        // welcome.
-        #expect(cloud.phase.isSignedIn, "a valid retained Cloud account survives losing its Host pairing")
+        #expect(!runtime.isPaired)
+        #expect(runtime.rootContent == .cloudSignIn)
+        #expect(runtime.conversation == nil)
+        #expect(
+            cloud.phase.isSignedIn,
+            "a valid retained Cloud account survives losing its Host pairing"
+        )
         #expect(cloud.account != nil)
-        #expect(await waitUntil { !runtime.authorityRecoveryInFlight })
     }
 
     @Test("a revoked runtime ignores a shell auth change")
@@ -213,6 +210,7 @@ struct CloudSessionEndedReconciliationTests {
         signedOut.auth = .signedOut
         signedOut.hosts = []
         signedOut.cloud.account = nil
+        signedOut.landing = .unpaired
         bridge.apply(.shell(signedOut))
 
         #expect(runtime.rootState == .revoked)
@@ -348,49 +346,6 @@ struct AppStateBridgeTransitionCallbackTests {
         #expect(transitions == [.signedOut, .paired])
     }
 
-    @Test("host authority callback fires once when a Host newly enters a terminal code")
-    func hostAuthorityCallbackIsEdgeTriggered() throws {
-        let bridge = try AppStateBridge.scenario("sessions.multi-workspace")
-        var losses = 0
-        bridge.onHostAuthorityLost = { losses += 1 }
-        var base = try snapshot(bridge)
-        #expect(!base.hosts.isEmpty)
-        base.revision += 1
-        base.hosts[0].connectionState = "connected"
-        base.hosts[0].connection = .connected
-        base.hosts[0].connectionCode = nil
-        base.hosts[0].authorityLost = false
-        bridge.apply(.shell(base))
-        #expect(losses == 0)
-
-        var terminal = base
-        terminal.revision += 1
-        terminal.hosts[0].connectionState = "disconnected"
-        terminal.hosts[0].connection = .disconnected
-        terminal.hosts[0].connectionCode = "authority_closed"
-        terminal.hosts[0].authorityLost = true
-        bridge.apply(.shell(terminal))
-        #expect(losses == 1)
-
-        var sameTerminal = terminal
-        sameTerminal.revision += 1
-        bridge.apply(.shell(sameTerminal))
-        #expect(losses == 1, "a retained terminal code must not loop the recovery refresh")
-
-        var retryable = sameTerminal
-        retryable.revision += 1
-        retryable.hosts[0].connectionCode = "unavailable"
-        retryable.hosts[0].authorityLost = false
-        bridge.apply(.shell(retryable))
-        #expect(losses == 1, "a retryable connection failure is not terminal authority loss")
-
-        var terminalAgain = retryable
-        terminalAgain.revision += 1
-        terminalAgain.hosts[0].connectionCode = "unauthorized"
-        terminalAgain.hosts[0].authorityLost = true
-        bridge.apply(.shell(terminalAgain))
-        #expect(losses == 2)
-    }
 }
 
 @Suite("Cloud sign-in error copy")

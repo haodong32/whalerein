@@ -132,6 +132,15 @@ use anywhere else, so a full-resolution decode cannot return to a cell body.
 - `AppRuntime` owns the current instance, the monotonic `activationGeneration`
   fence, scene transitions and the runtime group. A rebuild replaces the group
   and increments the fence, so a late result from the old group is dropped.
+- The root surface is derived in one pure function from Core's
+  `ShellSnapshot.landing` plus the overrides Core cannot observe: revoked or
+  upgrade (including a terminal local transition), pre-bridge Keychain or
+  configuration failures, the launch-restore spinner gate, deep-link intent,
+  the shell-owned "no sessions" presentation state and the Standalone pairing
+  container. iOS does not keep a second root state machine: the paired root, the
+  active Host, the Policy A landing session and the paused-conversation resume
+  all come from Core. `SetActiveHost` forwards a user Host change, and the
+  transient UI Host selection is only presentation.
 - `AppRouter` owns navigation only.
 - Cross-feature coordination goes through `AppRuntime` events, never through
   feature-to-feature references or shared mutable singletons.
