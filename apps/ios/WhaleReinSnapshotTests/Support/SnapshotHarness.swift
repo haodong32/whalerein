@@ -132,6 +132,14 @@ struct SnapshotVariant: Equatable, Hashable {
         }
     }
 
+    /// Standard device safe-area insets in points for full-screen captures.
+    var deviceSafeAreaInsets: UIEdgeInsets {
+        switch formFactor {
+        case .iphone: return UIEdgeInsets(top: 59, left: 0, bottom: 34, right: 0)
+        case .ipad: return UIEdgeInsets(top: 24, left: 0, bottom: 20, right: 0)
+        }
+    }
+
     var displayScale: CGFloat { 2.0 }
 
     var colorScheme: ColorScheme { theme == .dark ? .dark : .light }
@@ -156,6 +164,27 @@ enum SnapshotSettle {
     case none
     case runLoop(iterations: Int)
     case async(seconds: Double)
+}
+
+enum SnapshotSheetDetent {
+    case medium
+    case large
+
+    @MainActor
+    var uiKitDetent: UISheetPresentationController.Detent {
+        switch self {
+        case .medium: return .medium()
+        case .large: return .large()
+        }
+    }
+
+    @MainActor
+    var identifier: UISheetPresentationController.Detent.Identifier {
+        switch self {
+        case .medium: return .medium
+        case .large: return .large
+        }
+    }
 }
 
 // MARK: - Identifier and paths (harness additions)
@@ -692,9 +721,15 @@ extension XCTestCase {
         let identifier = SnapshotIdentifier(
             bucket: bucket, kind: kind, component: component, state: state, variant: variant
         )
+        let includeDeviceChrome =
+            (kind == .screen || kind == .sheet) && (canvas == nil || canvas == variant.canvas)
         do {
             let image = try SnapshotRenderer.render(
-                view, canvas: canvas ?? variant.canvas, variant: variant, settle: settle
+                view,
+                canvas: canvas ?? variant.canvas,
+                variant: variant,
+                settle: settle,
+                includeDeviceChrome: includeDeviceChrome
             )
             finish(
                 image: image, identifier: identifier, testName: testName, file: file, line: line
@@ -730,6 +765,102 @@ extension XCTestCase {
         )
     }
 
+    /// Presents `sheet` inside a real `UISheetPresentationController` over
+    /// `background` and captures the full window so the snapshot reflects the
+    /// actual dimmed parent screen, rounded corners, grabber, and detent height.
+    func assertSnapshotSheet<Background: View, Sheet: View>(
+        background: Background,
+        sheet: Sheet,
+        detent: SnapshotSheetDetent = .medium,
+        showGrabber: Bool = true,
+        bucket: SnapshotBucket,
+        kind: SnapshotKind = .sheet,
+        component: String,
+        state: String,
+        variant: SnapshotVariant = .default,
+        canvas: CGSize? = nil,
+        settle: SnapshotSettle = .runLoop(iterations: 3),
+        file: StaticString = #filePath,
+        line: UInt = #line,
+        testName: String = #function
+    ) {
+        let identifier = SnapshotIdentifier(
+            bucket: bucket, kind: kind, component: component, state: state, variant: variant
+        )
+        let size = canvas ?? variant.canvas
+        let includeDeviceChrome = canvas == nil || canvas == variant.canvas
+        do {
+            let image = try SnapshotRenderer.renderSheet(
+                background: background,
+                sheet: sheet,
+                detent: detent,
+                showGrabber: showGrabber,
+                canvas: size,
+                variant: variant,
+                settle: settle,
+                includeDeviceChrome: includeDeviceChrome
+            )
+            finish(
+                image: image, identifier: identifier, testName: testName, file: file, line: line
+            )
+        } catch {
+            XCTFail(
+                "Snapshot render failed for \(identifier.acceptanceID): \(error)",
+                file: file,
+                line: line
+            )
+        }
+    }
+
+    /// Presents a real iOS `UIAlertController` over `background` and captures
+    /// the full window with realistic device chrome.
+    func assertSnapshotAlert<Background: View>(
+        background: Background,
+        title: String,
+        message: String? = nil,
+        cancelTitle: String,
+        confirmTitle: String,
+        confirmDestructive: Bool = true,
+        bucket: SnapshotBucket,
+        component: String,
+        state: String,
+        variant: SnapshotVariant = .default,
+        canvas: CGSize? = nil,
+        settle: SnapshotSettle = .runLoop(iterations: 3),
+        file: StaticString = #filePath,
+        line: UInt = #line,
+        testName: String = #function
+    ) {
+        let identifier = SnapshotIdentifier(
+            bucket: bucket, kind: .sheet, component: component, state: state, variant: variant
+        )
+        let size = canvas ?? variant.canvas
+        let includeDeviceChrome = canvas == nil || canvas == variant.canvas
+        do {
+            let image = try SnapshotRenderer.renderAlert(
+                background: background,
+                title: title,
+                message: message,
+                cancelTitle: cancelTitle,
+                confirmTitle: confirmTitle,
+                confirmDestructive: confirmDestructive,
+                canvas: size,
+                variant: variant,
+                settle: settle,
+                includeDeviceChrome: includeDeviceChrome
+            )
+            finish(
+                image: image, identifier: identifier, testName: testName, file: file, line: line
+            )
+        } catch {
+            XCTFail(
+                "Snapshot render failed for \(identifier.acceptanceID): \(error)",
+                file: file,
+                line: line
+            )
+        }
+    }
+
     private func finish(
         image: UIImage,
         identifier: SnapshotIdentifier,
@@ -762,7 +893,8 @@ enum SnapshotRenderer {
         _ view: V,
         canvas: CGSize,
         variant: SnapshotVariant,
-        settle: SnapshotSettle
+        settle: SnapshotSettle,
+        includeDeviceChrome: Bool = false
     ) throws -> UIImage {
         precondition(canvas.width > 0 && canvas.height > 0, "snapshot canvas must be non-empty")
 
@@ -773,6 +905,16 @@ enum SnapshotRenderer {
             CATransaction.flush()
         }
 
+        if includeDeviceChrome,
+           let image = captureFullScreenWithWindowScene(
+               styledEnvironmentOnly(view, variant: variant),
+               canvas: canvas,
+               variant: variant,
+               settle: settle
+           ) {
+            return SnapshotDeviceChrome.overlay(on: image, variant: variant)
+        }
+
         let styled = styledView(view, canvas: canvas, variant: variant)
 
         // Default: render-server capture through a scene-attached key window so
@@ -780,7 +922,9 @@ enum SnapshotRenderer {
         if let image = captureWithWindowScene(
             styled, canvas: canvas, variant: variant, settle: settle
         ) {
-            return image
+            return includeDeviceChrome
+                ? SnapshotDeviceChrome.overlay(on: image, variant: variant)
+                : image
         }
 
         // Explicit, documented fallback. Lossy for glass/material surfaces; only
@@ -790,9 +934,273 @@ enum SnapshotRenderer {
                 + "using lossy CALayer.render fallback for a \(Int(canvas.width))x"
                 + "\(Int(canvas.height)) canvas"
         )
-        return captureWithLayerFallback(
+        let fallback = captureWithLayerFallback(
             styled, canvas: canvas, variant: variant, settle: settle
         )
+        return includeDeviceChrome
+            ? SnapshotDeviceChrome.overlay(on: fallback, variant: variant)
+            : fallback
+    }
+
+    @MainActor
+    private static func captureFullScreenWithWindowScene<V: View>(
+        _ styled: V,
+        canvas: CGSize,
+        variant: SnapshotVariant,
+        settle: SnapshotSettle
+    ) -> UIImage? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        guard let scene = scenes.first(where: { $0.activationState == .foregroundActive })
+            ?? scenes.first(where: { $0.activationState == .foregroundInactive })
+            ?? scenes.first
+        else { return nil }
+
+        let window = SnapshotWindow(
+            windowScene: scene, safeAreaInsets: variant.deviceSafeAreaInsets
+        )
+        window.frame = CGRect(origin: .zero, size: canvas)
+        window.overrideUserInterfaceStyle = variant.theme == .dark ? .dark : .light
+        if #available(iOS 17.0, *) {
+            window.traitOverrides.displayScale = variant.displayScale
+            window.traitOverrides.preferredContentSizeCategory = variant.contentSizeCategory
+            window.traitOverrides.horizontalSizeClass =
+                variant.formFactor == .ipad ? .regular : .compact
+            window.traitOverrides.verticalSizeClass = .regular
+        }
+
+        let controller = UIHostingController(rootView: styled)
+        controller.overrideUserInterfaceStyle = variant.theme == .dark ? .dark : .light
+        controller.view.backgroundColor = .systemBackground
+        window.rootViewController = controller
+        window.makeKeyAndVisible()
+        window.layoutIfNeeded()
+        controller.view.setNeedsLayout()
+        controller.view.layoutIfNeeded()
+
+        applySettle(controller: controller, settle: settle)
+        if case .none = settle {} else {
+            pumpRunLoop(seconds: 0.02)
+        }
+        controller.view.setNeedsLayout()
+        controller.view.layoutIfNeeded()
+        freezeAnimations(in: window)
+
+        let image = captureWithDrawHierarchy(window, canvas: canvas, variant: variant)
+        window.isHidden = true
+        window.rootViewController = nil
+        return image
+    }
+
+    @MainActor
+    static func renderSheet<Background: View, Sheet: View>(
+        background: Background,
+        sheet: Sheet,
+        detent: SnapshotSheetDetent,
+        showGrabber: Bool,
+        canvas: CGSize,
+        variant: SnapshotVariant,
+        settle: SnapshotSettle,
+        includeDeviceChrome: Bool = true
+    ) throws -> UIImage {
+        precondition(canvas.width > 0 && canvas.height > 0, "snapshot canvas must be non-empty")
+
+        let previousAnimationsEnabled = UIView.areAnimationsEnabled
+        UIView.setAnimationsEnabled(false)
+        defer {
+            UIView.setAnimationsEnabled(previousAnimationsEnabled)
+            CATransaction.flush()
+        }
+
+        let styledBackground = styledEnvironmentOnly(background, variant: variant)
+        let styledSheet = styledEnvironmentOnly(sheet, variant: variant)
+
+        if let image = captureSheetWithWindowScene(
+            background: styledBackground,
+            sheet: styledSheet,
+            detent: detent,
+            showGrabber: showGrabber,
+            canvas: canvas,
+            variant: variant,
+            settle: settle,
+            includeDeviceChrome: includeDeviceChrome
+        ) {
+            return includeDeviceChrome
+                ? SnapshotDeviceChrome.overlay(on: image, variant: variant)
+                : image
+        }
+        return captureWithLayerFallback(
+            styledView(sheet, canvas: canvas, variant: variant),
+            canvas: canvas,
+            variant: variant,
+            settle: settle
+        )
+    }
+
+    @MainActor
+    static func renderAlert<Background: View>(
+        background: Background,
+        title: String,
+        message: String?,
+        cancelTitle: String,
+        confirmTitle: String,
+        confirmDestructive: Bool,
+        canvas: CGSize,
+        variant: SnapshotVariant,
+        settle: SnapshotSettle,
+        includeDeviceChrome: Bool = true
+    ) throws -> UIImage {
+        precondition(canvas.width > 0 && canvas.height > 0, "snapshot canvas must be non-empty")
+
+        let previousAnimationsEnabled = UIView.areAnimationsEnabled
+        UIView.setAnimationsEnabled(false)
+        defer {
+            UIView.setAnimationsEnabled(previousAnimationsEnabled)
+            CATransaction.flush()
+        }
+
+        let styledBackground = styledEnvironmentOnly(background, variant: variant)
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        guard let scene = scenes.first(where: { $0.activationState == .foregroundActive })
+            ?? scenes.first(where: { $0.activationState == .foregroundInactive })
+            ?? scenes.first
+        else {
+            return captureWithLayerFallback(
+                styledView(background, canvas: canvas, variant: variant),
+                canvas: canvas,
+                variant: variant,
+                settle: settle
+            )
+        }
+
+        let insets = includeDeviceChrome ? variant.deviceSafeAreaInsets : .zero
+        let window = SnapshotWindow(windowScene: scene, safeAreaInsets: insets)
+        window.frame = CGRect(origin: .zero, size: canvas)
+        window.overrideUserInterfaceStyle = variant.theme == .dark ? .dark : .light
+        if #available(iOS 17.0, *) {
+            window.traitOverrides.displayScale = variant.displayScale
+            window.traitOverrides.preferredContentSizeCategory = variant.contentSizeCategory
+            window.traitOverrides.horizontalSizeClass =
+                variant.formFactor == .ipad ? .regular : .compact
+            window.traitOverrides.verticalSizeClass = .regular
+        }
+
+        let rootController = UIHostingController(rootView: styledBackground)
+        rootController.overrideUserInterfaceStyle = variant.theme == .dark ? .dark : .light
+        rootController.view.backgroundColor = .systemBackground
+        window.rootViewController = rootController
+        window.makeKeyAndVisible()
+        window.layoutIfNeeded()
+        pumpRunLoop(seconds: 0.02)
+
+        let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
+        alert.overrideUserInterfaceStyle = variant.theme == .dark ? .dark : .light
+        alert.addAction(UIAlertAction(title: cancelTitle, style: .cancel))
+        alert.addAction(
+            UIAlertAction(
+                title: confirmTitle, style: confirmDestructive ? .destructive : .default
+            )
+        )
+
+        rootController.present(alert, animated: false)
+        pumpRunLoop(seconds: 0.05)
+        applySettle(controller: rootController, settle: settle)
+        window.layoutIfNeeded()
+        freezeAnimations(in: window)
+
+        let image = captureWithDrawHierarchy(window, canvas: canvas, variant: variant)
+            ?? captureWithLayerFallback(
+                styledView(background, canvas: canvas, variant: variant),
+                canvas: canvas,
+                variant: variant,
+                settle: settle
+            )
+
+        rootController.dismiss(animated: false)
+        pumpRunLoop(seconds: 0.02)
+        window.isHidden = true
+        window.rootViewController = nil
+        return includeDeviceChrome ? SnapshotDeviceChrome.overlay(on: image, variant: variant) : image
+    }
+
+    @MainActor
+    private static func styledEnvironmentOnly<V: View>(
+        _ view: V, variant: SnapshotVariant
+    ) -> some View {
+        let environment = SnapshotFixtures.environment
+        return view
+            .environment(\.locale, environment.locale)
+            .environment(\.calendar, environment.calendar)
+            .environment(\.timeZone, environment.timeZone)
+            .environment(\.colorScheme, variant.colorScheme)
+            .environment(\.dynamicTypeSize, variant.dynamicTypeSize)
+            .transaction { transaction in
+                transaction.animation = nil
+                transaction.disablesAnimations = true
+            }
+    }
+
+    @MainActor
+    private static func captureSheetWithWindowScene<Background: View, Sheet: View>(
+        background: Background,
+        sheet: Sheet,
+        detent: SnapshotSheetDetent,
+        showGrabber: Bool,
+        canvas: CGSize,
+        variant: SnapshotVariant,
+        settle: SnapshotSettle,
+        includeDeviceChrome: Bool
+    ) -> UIImage? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        guard let scene = scenes.first(where: { $0.activationState == .foregroundActive })
+            ?? scenes.first(where: { $0.activationState == .foregroundInactive })
+            ?? scenes.first
+        else { return nil }
+
+        let insets = includeDeviceChrome ? variant.deviceSafeAreaInsets : .zero
+        let window = SnapshotWindow(windowScene: scene, safeAreaInsets: insets)
+        window.frame = CGRect(origin: .zero, size: canvas)
+        window.overrideUserInterfaceStyle = variant.theme == .dark ? .dark : .light
+        if #available(iOS 17.0, *) {
+            window.traitOverrides.displayScale = variant.displayScale
+            window.traitOverrides.preferredContentSizeCategory = variant.contentSizeCategory
+            window.traitOverrides.horizontalSizeClass =
+                variant.formFactor == .ipad ? .regular : .compact
+            window.traitOverrides.verticalSizeClass = .regular
+        }
+
+        let rootController = UIHostingController(rootView: background)
+        rootController.overrideUserInterfaceStyle = variant.theme == .dark ? .dark : .light
+        window.rootViewController = rootController
+        window.makeKeyAndVisible()
+        window.layoutIfNeeded()
+        pumpRunLoop(seconds: 0.02)
+
+        let sheetController = UIHostingController(rootView: sheet)
+        sheetController.overrideUserInterfaceStyle = variant.theme == .dark ? .dark : .light
+        sheetController.view.backgroundColor = .systemBackground
+        sheetController.modalPresentationStyle = .pageSheet
+        if let presentation = sheetController.sheetPresentationController {
+            presentation.detents = [detent.uiKitDetent]
+            presentation.selectedDetentIdentifier = detent.identifier
+            presentation.prefersGrabberVisible = showGrabber
+            presentation.prefersScrollingExpandsWhenScrolledToEdge = false
+        }
+
+        rootController.present(sheetController, animated: false)
+        pumpRunLoop(seconds: 0.05)
+        applySettle(controller: sheetController, settle: settle)
+        window.layoutIfNeeded()
+        sheetController.view.setNeedsLayout()
+        sheetController.view.layoutIfNeeded()
+
+        freezeAnimations(in: window)
+        let image = captureWithDrawHierarchy(window, canvas: canvas, variant: variant)
+
+        rootController.dismiss(animated: false)
+        pumpRunLoop(seconds: 0.02)
+        window.isHidden = true
+        window.rootViewController = nil
+        return image
     }
 
     /// Applies the determinism inputs from the frozen API (locale, calendar,
@@ -1024,8 +1432,206 @@ enum SnapshotRenderer {
     }
 }
 
-/// A window with no safe-area insets so the canvas is exactly the requested
-/// size (the reference PNGs are full-canvas, not inset by a notch).
+/// A window with configurable safe-area insets: `.zero` for cropped component
+/// snapshots and realistic device insets for full-screen / sheet captures.
 private final class SnapshotWindow: UIWindow {
-    override var safeAreaInsets: UIEdgeInsets { .zero }
+    private let customSafeAreaInsets: UIEdgeInsets
+
+    init(windowScene: UIWindowScene, safeAreaInsets: UIEdgeInsets = .zero) {
+        self.customSafeAreaInsets = safeAreaInsets
+        super.init(windowScene: windowScene)
+    }
+
+    override init(frame: CGRect) {
+        self.customSafeAreaInsets = .zero
+        super.init(frame: frame)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var safeAreaInsets: UIEdgeInsets { customSafeAreaInsets }
+}
+
+/// Deterministic iOS status bar (`9:41`, Dynamic Island on iPhone, signal,
+/// Wi-Fi, full battery) and bottom Home Indicator composited onto full-device
+/// screen and sheet captures so golden baselines match on-device framing.
+private enum SnapshotDeviceChrome {
+    @MainActor
+    static func overlay(on image: UIImage, variant: SnapshotVariant) -> UIImage {
+        let size = image.size
+        guard size.width > 0, size.height > 0 else { return image }
+        let format = UIGraphicsImageRendererFormat(for: variant.traits)
+        format.scale = variant.displayScale
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: size, format: format)
+
+        // Sample actual rendered pixels in the top and bottom chrome bands so
+        // dark-background screens (such as the QR camera viewfinder in Light
+        // mode) automatically receive high-contrast white status bar chrome.
+        let topRect = CGRect(x: 16, y: 12, width: min(88, size.width * 0.25), height: 32)
+        let bottomRect = CGRect(
+            x: max(0, (size.width - 134) / 2),
+            y: max(0, size.height - 20),
+            width: min(134, size.width),
+            height: 16
+        )
+        let topDark = averageLuminance(of: image, in: topRect).map { $0 < 0.5 }
+            ?? (variant.theme == .dark)
+        let bottomDark = averageLuminance(of: image, in: bottomRect).map { $0 < 0.5 }
+            ?? (variant.theme == .dark)
+        let topFg: UIColor = topDark ? .white : .black
+        let bottomFg: UIColor = bottomDark ? .white : .black
+
+        return renderer.image { context in
+            image.draw(in: CGRect(origin: .zero, size: size))
+            let cg = context.cgContext
+
+            if variant.formFactor == .iphone {
+                drawIPhoneStatusBar(in: cg, size: size, foreground: topFg, dark: topDark)
+            } else {
+                drawIPadStatusBar(in: cg, size: size, foreground: topFg)
+            }
+            drawHomeIndicator(in: cg, size: size, foreground: bottomFg)
+        }
+    }
+
+    private static func averageLuminance(of image: UIImage, in pointRect: CGRect) -> CGFloat? {
+        guard let cgImage = image.cgImage else { return nil }
+        let scale = image.scale
+        let pixelRect = CGRect(
+            x: (pointRect.origin.x * scale).rounded(.down),
+            y: (pointRect.origin.y * scale).rounded(.down),
+            width: (pointRect.size.width * scale).rounded(.up),
+            height: (pointRect.size.height * scale).rounded(.up)
+        ).intersection(CGRect(x: 0, y: 0, width: cgImage.width, height: cgImage.height))
+        guard !pixelRect.isEmpty, let cropped = cgImage.cropping(to: pixelRect) else {
+            return nil
+        }
+        var pixel = [UInt8](repeating: 0, count: 4)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let context = CGContext(
+            data: &pixel,
+            width: 1,
+            height: 1,
+            bitsPerComponent: 8,
+            bytesPerRow: 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        context.interpolationQuality = .low
+        context.draw(cropped, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        let r = CGFloat(pixel[0]) / 255.0
+        let g = CGFloat(pixel[1]) / 255.0
+        let b = CGFloat(pixel[2]) / 255.0
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+
+    @MainActor
+    private static func drawIPhoneStatusBar(
+        in cg: CGContext, size: CGSize, foreground: UIColor, dark: Bool
+    ) {
+        // Dynamic Island capsule centered at the top of the 59pt safe area.
+        let islandSize = CGSize(width: 126, height: 37)
+        let islandRect = CGRect(
+            x: (size.width - islandSize.width) / 2,
+            y: 11,
+            width: islandSize.width,
+            height: islandSize.height
+        )
+        let islandPath = UIBezierPath(
+            roundedRect: islandRect, cornerRadius: islandSize.height / 2
+        )
+        UIColor.black.setFill()
+        islandPath.fill()
+        if dark {
+            UIColor.white.withAlphaComponent(0.14).setStroke()
+            islandPath.lineWidth = 0.75
+            islandPath.stroke()
+        }
+
+        // Fixed Apple HIG time "9:41" centered in the left ear.
+        let timeText: NSString = "9:41"
+        let timeFont = UIFont.systemFont(ofSize: 15.5, weight: .semibold)
+        let timeAttrs: [NSAttributedString.Key: Any] = [
+            .font: timeFont,
+            .foregroundColor: foreground,
+        ]
+        let timeSize = timeText.size(withAttributes: timeAttrs)
+        let leftCenterX = islandRect.minX / 2
+        let centerY = islandRect.midY
+        timeText.draw(
+            at: CGPoint(x: leftCenterX - timeSize.width / 2, y: centerY - timeSize.height / 2),
+            withAttributes: timeAttrs
+        )
+
+        // Status icons (cellular, Wi-Fi, full battery) centered in the right ear.
+        drawStatusSymbols(
+            rightEdge: size.width - 24,
+            centerY: centerY,
+            foreground: foreground,
+            symbolPointSize: 13
+        )
+    }
+
+    @MainActor
+    private static func drawIPadStatusBar(
+        in cg: CGContext, size: CGSize, foreground: UIColor
+    ) {
+        let timeText: NSString = "9:41"
+        let timeFont = UIFont.systemFont(ofSize: 12.5, weight: .semibold)
+        let timeAttrs: [NSAttributedString.Key: Any] = [
+            .font: timeFont,
+            .foregroundColor: foreground,
+        ]
+        let timeSize = timeText.size(withAttributes: timeAttrs)
+        let centerY: CGFloat = 12
+        timeText.draw(
+            at: CGPoint(x: 20, y: centerY - timeSize.height / 2),
+            withAttributes: timeAttrs
+        )
+        drawStatusSymbols(
+            rightEdge: size.width - 20,
+            centerY: centerY,
+            foreground: foreground,
+            symbolPointSize: 11.5
+        )
+    }
+
+    @MainActor
+    private static func drawStatusSymbols(
+        rightEdge: CGFloat, centerY: CGFloat, foreground: UIColor, symbolPointSize: CGFloat
+    ) {
+        let config = UIImage.SymbolConfiguration(pointSize: symbolPointSize, weight: .semibold)
+        let names = ["battery.100percent", "wifi", "cellularbars"]
+        var cursorX = rightEdge
+        for name in names {
+            guard let symbol = UIImage(systemName: name, withConfiguration: config)?
+                .withTintColor(foreground, renderingMode: .alwaysOriginal)
+            else { continue }
+            let w = symbol.size.width
+            let h = symbol.size.height
+            cursorX -= w
+            symbol.draw(in: CGRect(x: cursorX, y: centerY - h / 2, width: w, height: h))
+            cursorX -= 5
+        }
+    }
+
+    @MainActor
+    private static func drawHomeIndicator(
+        in cg: CGContext, size: CGSize, foreground: UIColor
+    ) {
+        let width: CGFloat = size.width > 600 ? 220 : 134
+        let height: CGFloat = 5
+        let rect = CGRect(
+            x: (size.width - width) / 2,
+            y: size.height - 8 - height,
+            width: width,
+            height: height
+        )
+        foreground.withAlphaComponent(0.85).setFill()
+        UIBezierPath(roundedRect: rect, cornerRadius: height / 2).fill()
+    }
 }

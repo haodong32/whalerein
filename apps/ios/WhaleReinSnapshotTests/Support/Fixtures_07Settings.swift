@@ -93,10 +93,10 @@ enum SettingsBucketFixtures {
     static let diagnosticsStagingDirectory = dataDirectory
         .appendingPathComponent("diagnostics", isDirectory: true)
 
-    static let alertCanvas = CGSize(width: 393, height: 300)
-    static let supportCanvas = CGSize(width: 393, height: 470)
-    static let serviceCanvas = CGSize(width: 393, height: 470)
-    static let deviceManagementCanvas = CGSize(width: 393, height: 520)
+    static let alertCanvas = CGSize(width: 393, height: 852)
+    static let supportCanvas = CGSize(width: 393, height: 852)
+    static let serviceCanvas = CGSize(width: 393, height: 852)
+    static let deviceManagementCanvas = CGSize(width: 393, height: 852)
     static let diagnosticsCanvas = CGSize(width: 393, height: 852)
     static let developerToolsCanvas = CGSize(width: 393, height: 852)
     static let bootstrapCanvas = CGSize(width: 393, height: 620)

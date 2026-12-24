@@ -924,23 +924,16 @@ extension XCTestCase {
         line: UInt = #line,
         testName: String = #function
     ) {
-        guard let image = OnboardingGlassRenderer.image(
-            view, canvas: canvas ?? variant.canvas, variant: variant
-        ) else {
-            XCTFail(
-                "glass-aware snapshot renderer could not attach to a window scene",
-                file: file,
-                line: line
-            )
-            return
-        }
-        assertSnapshotImage(
-            image,
+        // Delegate to the canonical harness so Liquid Glass screens also inherit
+        // real device safe areas, status bar, and Home Indicator framing.
+        assertSnapshotView(
+            view,
             bucket: bucket,
             kind: kind,
             component: component,
             state: state,
             variant: variant,
+            canvas: canvas,
             file: file,
             line: line,
             testName: testName

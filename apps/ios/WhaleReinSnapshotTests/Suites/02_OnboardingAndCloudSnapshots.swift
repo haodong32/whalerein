@@ -211,13 +211,27 @@ final class OnboardingCloudDirectorySnapshots: XCTestCase {
 
 @MainActor
 final class OnboardingStandalonePairingSnapshots: XCTestCase {
+    private func welcomeBackground() -> some View {
+        OnboardingBucketFixtures.rootView(cloud: OnboardingBucketFixtures.signedOutModel())
+    }
+
+    private func scannerBackground() throws -> some View {
+        OnboardingBucketFixtures.standalonePairingFlowView(
+            try OnboardingBucketFixtures.standalonePairingModel(),
+            capture: OnboardingAuthorizedQRCodeScanner()
+        )
+    }
+
     /// The unpaired Standalone root on the Simulator: no camera, so the scanner
     /// degrades in place to the manual-paste fallback with the bottom action bar.
     func test_rootCameraUnavailable() throws {
-        assertOnboardingGlassSnapshot(
-            OnboardingBucketFixtures.standalonePairingFlowView(
+        assertSnapshotSheet(
+            background: welcomeBackground(),
+            sheet: OnboardingBucketFixtures.standalonePairingFlowView(
                 try OnboardingBucketFixtures.standalonePairingModel()
             ),
+            detent: .large,
+            showGrabber: false,
             bucket: .onboarding,
             kind: .screen,
             component: "standalone-pairing",
@@ -229,11 +243,14 @@ final class OnboardingStandalonePairingSnapshots: XCTestCase {
     /// runtime-drawn preview frame standing in for the Simulator's missing
     /// camera, with the reticle, hint and bottom action bar over it.
     func test_scannerAuthorized() throws {
-        assertOnboardingGlassSnapshot(
-            OnboardingBucketFixtures.standalonePairingFlowView(
+        assertSnapshotSheet(
+            background: welcomeBackground(),
+            sheet: OnboardingBucketFixtures.standalonePairingFlowView(
                 try OnboardingBucketFixtures.standalonePairingModel(),
                 capture: OnboardingAuthorizedQRCodeScanner()
             ),
+            detent: .large,
+            showGrabber: false,
             bucket: .onboarding,
             kind: .screen,
             component: "standalone-pairing",
@@ -248,12 +265,15 @@ final class OnboardingStandalonePairingSnapshots: XCTestCase {
         // The flow's own `.task` probe runs during rendering; setting the state
         // here as well keeps the snapshot independent of that timing.
         model.viewAppeared(hasClipboardStrings: true)
-        assertOnboardingGlassSnapshot(
-            OnboardingBucketFixtures.standalonePairingFlowView(
+        assertSnapshotSheet(
+            background: welcomeBackground(),
+            sheet: OnboardingBucketFixtures.standalonePairingFlowView(
                 model,
                 capture: OnboardingAuthorizedQRCodeScanner(),
                 hasClipboardStrings: true
             ),
+            detent: .large,
+            showGrabber: false,
             bucket: .onboarding,
             kind: .screen,
             component: "standalone-pairing",
@@ -264,11 +284,14 @@ final class OnboardingStandalonePairingSnapshots: XCTestCase {
     /// The pre-request state: the scanner renders its spinner until the
     /// permission is resolved, with the bottom action bar still available.
     func test_scannerRequesting() throws {
-        assertOnboardingGlassSnapshot(
-            OnboardingBucketFixtures.standalonePairingFlowView(
+        assertSnapshotSheet(
+            background: welcomeBackground(),
+            sheet: OnboardingBucketFixtures.standalonePairingFlowView(
                 try OnboardingBucketFixtures.standalonePairingModel(),
                 capture: OnboardingRequestingQRCodeScanner()
             ),
+            detent: .large,
+            showGrabber: false,
             bucket: .onboarding,
             kind: .screen,
             component: "standalone-pairing",
@@ -279,11 +302,14 @@ final class OnboardingStandalonePairingSnapshots: XCTestCase {
     /// AC-09 evidence: a denied camera degrades in place to "Open Settings" plus
     /// the paste fallback, so pairing never dead-ends on the permission.
     func test_scannerDenied() throws {
-        assertOnboardingGlassSnapshot(
-            OnboardingBucketFixtures.standalonePairingFlowView(
+        assertSnapshotSheet(
+            background: welcomeBackground(),
+            sheet: OnboardingBucketFixtures.standalonePairingFlowView(
                 try OnboardingBucketFixtures.standalonePairingModel(),
                 capture: OnboardingDeniedQRCodeScanner()
             ),
+            detent: .large,
+            showGrabber: false,
             bucket: .onboarding,
             kind: .screen,
             component: "standalone-pairing",
@@ -299,11 +325,14 @@ final class OnboardingStandalonePairingSnapshots: XCTestCase {
         // The flow's own `.task` probe runs during rendering; setting the state
         // here as well keeps the snapshot independent of that timing.
         model.viewAppeared(hasClipboardStrings: true)
-        assertOnboardingGlassSnapshot(
-            OnboardingBucketFixtures.standalonePairingFlowView(
+        assertSnapshotSheet(
+            background: welcomeBackground(),
+            sheet: OnboardingBucketFixtures.standalonePairingFlowView(
                 model,
                 hasClipboardStrings: true
             ),
+            detent: .large,
+            showGrabber: false,
             bucket: .onboarding,
             kind: .screen,
             component: "standalone-pairing",
@@ -312,8 +341,9 @@ final class OnboardingStandalonePairingSnapshots: XCTestCase {
     }
 
     func test_manualLinkDrawer() throws {
-        assertOnboardingGlassSnapshot(
-            NavigationStack {
+        assertSnapshotSheet(
+            background: try scannerBackground(),
+            sheet: NavigationStack {
                 StandalonePairingLinkDrawer(
                     text: .constant(""),
                     isBusy: false,
@@ -327,6 +357,8 @@ final class OnboardingStandalonePairingSnapshots: XCTestCase {
                     }
                 }
             },
+            detent: .medium,
+            showGrabber: true,
             bucket: .onboarding,
             kind: .screen,
             component: "standalone-pairing",
@@ -335,8 +367,9 @@ final class OnboardingStandalonePairingSnapshots: XCTestCase {
     }
 
     func test_caDrawer() throws {
-        assertOnboardingGlassSnapshot(
-            NavigationStack {
+        assertSnapshotSheet(
+            background: try scannerBackground(),
+            sheet: NavigationStack {
                 StandalonePairingCADrawer(
                     statusKey: .standalonePairingCANotConfigured,
                     hasCA: false,
@@ -354,6 +387,8 @@ final class OnboardingStandalonePairingSnapshots: XCTestCase {
                     }
                 }
             },
+            detent: .medium,
+            showGrabber: true,
             bucket: .onboarding,
             kind: .screen,
             component: "standalone-pairing",
@@ -374,8 +409,11 @@ final class OnboardingStandalonePairingSnapshots: XCTestCase {
         await model.submitLink(OnboardingBucketFixtures.insecureLink)
         XCTAssertNotNil(model.prompt, "the fingerprint page needs the confirmed prompt")
 
-        assertOnboardingGlassSnapshot(
-            OnboardingBucketFixtures.standalonePairingFlowView(model),
+        assertSnapshotSheet(
+            background: welcomeBackground(),
+            sheet: OnboardingBucketFixtures.standalonePairingFlowView(model),
+            detent: .large,
+            showGrabber: false,
             bucket: .onboarding,
             kind: .screen,
             component: "standalone-pairing",
@@ -388,34 +426,38 @@ final class OnboardingStandalonePairingSnapshots: XCTestCase {
 
 @MainActor
 final class OnboardingPairingConfirmationSnapshots: XCTestCase {
-    func test_pendingConfirmation() async {
+    func test_pendingConfirmation() async throws {
         let pairing = OnboardingBucketFixtures.pairingModel()
         pairing.pairOverride = { _ in OnboardingBucketFixtures.pairingPrompt }
         pairing.updateInvitation(OnboardingBucketFixtures.validLink)
         await pairing.submit()
-        assertOnboardingGlassSnapshot(
-            OnboardingBucketFixtures.pairingConfirmationSheet(pairing: pairing),
+        let flowModel = try OnboardingBucketFixtures.standalonePairingModel()
+        assertSnapshotSheet(
+            background: OnboardingBucketFixtures.standalonePairingFlowView(flowModel),
+            sheet: OnboardingBucketFixtures.pairingConfirmationSheet(pairing: pairing),
+            detent: .medium,
             bucket: .onboarding,
-            kind: .sheet,
             component: "pairing-confirmation",
             state: "pending"
         )
     }
 
-    func test_submittingConfirmation() async {
+    func test_submittingConfirmation() async throws {
         let pairing = OnboardingBucketFixtures.pairingModel()
         pairing.pairOverride = { _ in OnboardingBucketFixtures.pairingPrompt }
         let gate = OnboardingSuspensionGate()
         pairing.decideOverride = { _, _ in await gate.wait() }
         pairing.updateInvitation(OnboardingBucketFixtures.validLink)
         await pairing.submit()
+        let flowModel = try OnboardingBucketFixtures.standalonePairingModel()
 
         let confirmation = Task { await pairing.confirm() }
         await OnboardingSuspensionGate.waitUntil { pairing.isBusy }
-        assertOnboardingGlassSnapshot(
-            OnboardingBucketFixtures.pairingConfirmationSheet(pairing: pairing),
+        assertSnapshotSheet(
+            background: OnboardingBucketFixtures.standalonePairingFlowView(flowModel),
+            sheet: OnboardingBucketFixtures.pairingConfirmationSheet(pairing: pairing),
+            detent: .medium,
             bucket: .onboarding,
-            kind: .sheet,
             component: "pairing-confirmation",
             state: "submitting"
         )
