@@ -1,13 +1,15 @@
-// Diagnostics presentation: one immutable redacted capture from Core, a
-// summary that only groups facts from those bytes, an always-available full
-// report rendered from the same bytes, and one explicit Share tap that stages a
-// protected copy and opens the system picker once.
+// Diagnostics presentation: one immutable redacted capture from Core, the
+// structured summary Core projected from the same capture facts, an
+// always-available full report rendered from the captured bytes, and one
+// explicit Share tap that stages a protected copy and opens the system picker
+// once. The shell never parses the captured document.
 //
 // Local directory names and OS families are decoration resolved separately from
 // the capture. They never enter the document, the shared file, logs or metrics.
 
 import Foundation
 import Observation
+import WhaleReinMobile
 
 struct DiagnosticsShareFile: Identifiable, Hashable {
     let url: URL
@@ -21,11 +23,12 @@ struct DiagnosticsShareFile: Identifiable, Hashable {
 final class DiagnosticsModel {
     private(set) var state = DiagnosticsState()
 
-    /// The exact immutable capture. Every summary row parses `capture.text`,
-    /// the full report renders it, and share writes `capture.bytes`; nothing
-    /// else is serialized.
+    /// The exact immutable capture. The summary is Core's structured
+    /// projection of it, the full report renders `capture.text`, and share
+    /// writes `capture.bytes`; nothing else is serialized.
     private(set) var capture: DiagnosticsCapture?
-    private(set) var summary = DiagnosticsSummary.empty
+    /// Core's structured summary of the retained capture, exposed verbatim.
+    var summary: DiagnosticsSummaryView? { capture?.summary }
     /// Local-only decoration keyed by the capture's anonymous label.
     private(set) var localHosts: [String: DiagnosticsLocalHost] = [:]
 
@@ -114,21 +117,18 @@ final class DiagnosticsModel {
         state = DiagnosticsReduce.reduce(state, .loadStarted)
         let generation = state.captureGeneration
         capture = nil
-        summary = .empty
         localHosts = [:]
         do {
             guard let bridge else { throw SessionServiceError(.integrationUnavailable) }
             let fresh = try await bridge.diagnosticsCapture(refresh: refresh, appVersion: appVersion)
             guard generation == state.captureGeneration else { return }
-            let parsed = DiagnosticsSummaryParser.parse(fresh.text)
             capture = fresh
-            summary = parsed
             // The report is inspectable immediately; local decoration resolves
             // separately and never delays or alters the captured bytes.
             state = DiagnosticsReduce.reduce(state, .loadSucceeded)
             let decoration = await Self.uniqueLocalHosts(
                 await bridge.diagnosticsLocalHosts(for: fresh),
-                for: parsed.hosts.map(\.label)
+                for: fresh.summary.hosts.map(\.label)
             )
             guard generation == state.captureGeneration else { return }
             localHosts = decoration
@@ -136,7 +136,6 @@ final class DiagnosticsModel {
             guard generation == state.captureGeneration else { return }
             let code = (error as? SessionServiceError)?.code ?? .internalError
             capture = nil
-            summary = .empty
             localHosts = [:]
             state = DiagnosticsReduce.reduce(state, .loadFailed(code))
         }

@@ -34,7 +34,9 @@ extension AppStateBridge: CloudAccountService, InstanceStatusService {
     func diagnosticsCapture(refresh: Bool, appVersion: String) async throws -> DiagnosticsCapture {
         try await dispatchMapped(refresh ? .refreshDiagnostics : .loadDiagnostics)
         self.refresh(.diagnostics)
-        guard let snapshot = diagnostics, !snapshot.documentText.isEmpty else {
+        guard let snapshot = diagnostics,
+              !snapshot.documentText.isEmpty,
+              let summary = snapshot.structured else {
             let code = diagnostics?.error.map(Self.appErrorCode) ?? .unavailable
             throw SessionServiceError(code)
         }
@@ -44,9 +46,8 @@ extension AppStateBridge: CloudAccountService, InstanceStatusService {
             localHostRefs: snapshot.hosts.reduce(into: [:]) { refs, host in
                 refs[host.label] = host.hostRef
             },
-            redactionFields: snapshot.redactedFields,
             appVersion: appVersion,
-            coreVersion: coreRevision
+            summary: summary
         )
     }
 

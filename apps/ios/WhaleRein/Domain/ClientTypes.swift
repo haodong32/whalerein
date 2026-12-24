@@ -23,13 +23,15 @@ struct PairingPrompt: Identifiable, Hashable, Sendable {
     let expiresAt: Date
 }
 
+/// One immutable diagnostics capture: the exact document Core shares plus the
+/// structured summary Core projected from the same captured facts. The shell
+/// renders the summary directly and never parses `text`.
 struct DiagnosticsCapture: Hashable, Sendable {
     let text: String
     let bytes: Data
     let localHostRefs: [String: String]
-    let redactionFields: [String]
     let appVersion: String
-    let coreVersion: String
+    let summary: DiagnosticsSummaryView
 }
 
 struct DiagnosticsLocalHost: Equatable, Sendable {
