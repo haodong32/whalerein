@@ -1952,6 +1952,7 @@ impl FakeHost {
                     status: OnlineStatus::HostOffline as i32,
                     command_id: request.command_id,
                     expires_at_unix_ms: request.expires_at_unix_ms,
+                    error_code: 0,
                 },
             );
         }
@@ -1982,6 +1983,7 @@ impl FakeHost {
                         status: OnlineStatus::Received as i32,
                         command_id: existing.command_id.clone(),
                         expires_at_unix_ms: existing.expires_at_unix_ms,
+                        error_code: 0,
                     },
                 );
             }
@@ -2071,6 +2073,7 @@ impl FakeHost {
                 },
                 command_id: request.command_id,
                 expires_at_unix_ms: request.expires_at_unix_ms,
+                error_code: 0,
             },
         );
         response.delay_ms = if request.kind == RequestKind::Handshake as i32 {
@@ -3682,6 +3685,7 @@ async fn serve_ws_connection(shared: Arc<WsShared>, stream: tokio::net::TcpStrea
                             command_id: rejection_command_id
                                 .unwrap_or_else(|| request.command_id.clone()),
                             expires_at_unix_ms: request.expires_at_unix_ms,
+                            error_code: 0,
                         };
                         let reply_channel = crate::access::device_receipt_channel(
                             &request.host_id,
@@ -3723,6 +3727,7 @@ async fn serve_ws_connection(shared: Arc<WsShared>, stream: tokio::net::TcpStrea
                                 status: OnlineStatus::HostOffline as i32,
                                 command_id: request.command_id.clone(),
                                 expires_at_unix_ms: request.expires_at_unix_ms,
+                                error_code: 0,
                             };
                             (receipt, state)
                         } else {
@@ -3748,6 +3753,7 @@ async fn serve_ws_connection(shared: Arc<WsShared>, stream: tokio::net::TcpStrea
                                 status: status as i32,
                                 command_id: request.command_id.clone(),
                                 expires_at_unix_ms: request.expires_at_unix_ms,
+                                error_code: 0,
                             };
                             (receipt, state)
                         }

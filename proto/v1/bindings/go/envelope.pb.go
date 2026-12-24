@@ -2001,8 +2001,12 @@ type RequestReceipt struct {
 	Status          OnlineStatus           `protobuf:"varint,2,opt,name=status,proto3,enum=whalerein.v1.OnlineStatus" json:"status,omitempty"`
 	CommandId       string                 `protobuf:"bytes,3,opt,name=command_id,json=commandId,proto3" json:"command_id,omitempty"`
 	ExpiresAtUnixMs int64                  `protobuf:"varint,4,opt,name=expires_at_unix_ms,json=expiresAtUnixMs,proto3" json:"expires_at_unix_ms,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// Populated on terminal rejection so callers can distinguish payload,
+	// version, and authorization failures instead of mapping every bare
+	// rejected receipt to a generic forbidden error.
+	ErrorCode     ErrorCode `protobuf:"varint,5,opt,name=error_code,json=errorCode,proto3,enum=whalerein.v1.ErrorCode" json:"error_code,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *RequestReceipt) Reset() {
@@ -2061,6 +2065,13 @@ func (x *RequestReceipt) GetExpiresAtUnixMs() int64 {
 		return x.ExpiresAtUnixMs
 	}
 	return 0
+}
+
+func (x *RequestReceipt) GetErrorCode() ErrorCode {
+	if x != nil {
+		return x.ErrorCode
+	}
+	return ErrorCode_error_code_unspecified
 }
 
 type RequestState struct {
@@ -2891,14 +2902,16 @@ const file_envelope_proto_rawDesc = "" +
 	"\btrace_id\x18\x03 \x01(\tR\atraceId\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x04 \x01(\tR\trequestId\x12\x16\n" +
-	"\x06reason\x18\x05 \x01(\tR\x06reason\"\xaf\x01\n" +
+	"\x06reason\x18\x05 \x01(\tR\x06reason\"\xe7\x01\n" +
 	"\x0eRequestReceipt\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\trequestId\x122\n" +
 	"\x06status\x18\x02 \x01(\x0e2\x1a.whalerein.v1.OnlineStatusR\x06status\x12\x1d\n" +
 	"\n" +
 	"command_id\x18\x03 \x01(\tR\tcommandId\x12+\n" +
-	"\x12expires_at_unix_ms\x18\x04 \x01(\x03R\x0fexpiresAtUnixMs\"\x9f\x04\n" +
+	"\x12expires_at_unix_ms\x18\x04 \x01(\x03R\x0fexpiresAtUnixMs\x126\n" +
+	"\n" +
+	"error_code\x18\x05 \x01(\x0e2\x17.whalerein.v1.ErrorCodeR\terrorCode\"\x9f\x04\n" +
 	"\fRequestState\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\trequestId\x12\x17\n" +
@@ -3067,20 +3080,21 @@ var file_envelope_proto_depIdxs = []int32{
 	6,  // 16: whalerein.v1.HostResult.result_reference:type_name -> whalerein.v1.PayloadReference
 	32, // 17: whalerein.v1.ErrorResponse.code:type_name -> whalerein.v1.ErrorCode
 	31, // 18: whalerein.v1.RequestReceipt.status:type_name -> whalerein.v1.OnlineStatus
-	31, // 19: whalerein.v1.RequestState.status:type_name -> whalerein.v1.OnlineStatus
-	32, // 20: whalerein.v1.RequestState.error_code:type_name -> whalerein.v1.ErrorCode
-	6,  // 21: whalerein.v1.RequestState.result_reference:type_name -> whalerein.v1.PayloadReference
-	31, // 22: whalerein.v1.RequestStateNotice.status:type_name -> whalerein.v1.OnlineStatus
-	6,  // 23: whalerein.v1.RequestStateNotice.result_reference:type_name -> whalerein.v1.PayloadReference
-	25, // 24: whalerein.v1.HostList.hosts:type_name -> whalerein.v1.HostInfo
-	6,  // 25: whalerein.v1.EventEnvelope.payload_reference:type_name -> whalerein.v1.PayloadReference
-	3,  // 26: whalerein.v1.WsFrame.type:type_name -> whalerein.v1.WsFrameType
-	32, // 27: whalerein.v1.WsFrame.reason:type_name -> whalerein.v1.ErrorCode
-	28, // [28:28] is the sub-list for method output_type
-	28, // [28:28] is the sub-list for method input_type
-	28, // [28:28] is the sub-list for extension type_name
-	28, // [28:28] is the sub-list for extension extendee
-	0,  // [0:28] is the sub-list for field type_name
+	32, // 19: whalerein.v1.RequestReceipt.error_code:type_name -> whalerein.v1.ErrorCode
+	31, // 20: whalerein.v1.RequestState.status:type_name -> whalerein.v1.OnlineStatus
+	32, // 21: whalerein.v1.RequestState.error_code:type_name -> whalerein.v1.ErrorCode
+	6,  // 22: whalerein.v1.RequestState.result_reference:type_name -> whalerein.v1.PayloadReference
+	31, // 23: whalerein.v1.RequestStateNotice.status:type_name -> whalerein.v1.OnlineStatus
+	6,  // 24: whalerein.v1.RequestStateNotice.result_reference:type_name -> whalerein.v1.PayloadReference
+	25, // 25: whalerein.v1.HostList.hosts:type_name -> whalerein.v1.HostInfo
+	6,  // 26: whalerein.v1.EventEnvelope.payload_reference:type_name -> whalerein.v1.PayloadReference
+	3,  // 27: whalerein.v1.WsFrame.type:type_name -> whalerein.v1.WsFrameType
+	32, // 28: whalerein.v1.WsFrame.reason:type_name -> whalerein.v1.ErrorCode
+	29, // [29:29] is the sub-list for method output_type
+	29, // [29:29] is the sub-list for method input_type
+	29, // [29:29] is the sub-list for extension type_name
+	29, // [29:29] is the sub-list for extension extendee
+	0,  // [0:29] is the sub-list for field type_name
 }
 
 func init() { file_envelope_proto_init() }

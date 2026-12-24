@@ -509,6 +509,7 @@ async fn control_with_result_fixture(
                     _ => OnlineStatus::Received as i32,
                 },
                 expires_at_unix_ms: request.expires_at_unix_ms,
+                error_code: 0,
             };
             *saved.lock().unwrap() = Some(request);
             if mode == "conflict-wrong-state-host" {
@@ -647,6 +648,7 @@ async fn nonempty_corrupt_query_failure_cannot_be_masked_by_cleartext_status() {
                     command_id: request.command_id.clone(),
                     status: OnlineStatus::Received as i32,
                     expires_at_unix_ms: request.expires_at_unix_ms,
+                    error_code: 0,
                 };
                 *shared.lock().unwrap() = Some(request);
                 return MockResponse::json(200, &receipt);

@@ -1925,6 +1925,7 @@ impl CommandService {
                             status: state.status,
                             command_id: state.command_id,
                             expires_at_unix_ms: state.expires_at_unix_ms,
+                            error_code: state.error_code,
                         }));
                     }
                     last_error = Some(error);
