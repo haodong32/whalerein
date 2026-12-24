@@ -43,9 +43,12 @@ struct CloudDirectoryAccessTests {
         )
     }
 
+    @MainActor
     @Test("a revoked or unavailable device grant cannot be opened")
     func revokedGrantsAreUnavailable() {
-        #expect(host(enrolled: true, eligible: true, access: "revoked").access == .unavailable)
+        let revokedOnline = host(enrolled: true, eligible: true, access: "revoked", online: true)
+        #expect(revokedOnline.access == .unavailable)
+        #expect(CloudSignInModel.isHostOnline(revokedOnline) == true)
         #expect(host(enrolled: true, eligible: true, access: "revocation_pending").access == .unavailable)
     }
 
@@ -54,11 +57,13 @@ struct CloudDirectoryAccessTests {
     func landingRouteDecisions() {
         let onlineAuth = host(enrolled: true, eligible: true, access: "ready", online: true)
         let onlineEligible = host(enrolled: false, eligible: true, access: "none", online: true)
+        let onlineUnavailable = host(enrolled: true, eligible: false, access: "revoked", online: true)
         let offlineHost = host(enrolled: true, eligible: true, access: "ready", online: false)
 
         #expect(CloudSignInModel.landingRoute(for: [onlineAuth, offlineHost]) == .openAuthorized(onlineAuth))
         #expect(CloudSignInModel.landingRoute(for: [onlineEligible, offlineHost]) == .autoConnect(onlineEligible))
         #expect(CloudSignInModel.landingRoute(for: [onlineAuth, onlineEligible]) == .showPicker)
+        #expect(CloudSignInModel.landingRoute(for: [onlineUnavailable]) == .showPicker)
         #expect(CloudSignInModel.landingRoute(for: [offlineHost]) == .showPicker)
         #expect(CloudSignInModel.landingRoute(for: []) == .showPicker)
     }

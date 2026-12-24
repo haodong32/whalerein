@@ -120,6 +120,8 @@ struct CloudFixture {
     replay_conflict_operation: Option<String>,
     /// Pairing authorization reports the installation as globally revoked.
     pairing_device_revoked: bool,
+    /// Client id that Cloud treats as globally revoked on `GET /api/v1/client/hosts`.
+    revoked_directory_device_id: Option<String>,
     /// The account is disabled: Cloud revokes App sessions, so every
     /// authenticated route answers 401 `unauthenticated`.
     account_disabled: bool,
@@ -199,6 +201,14 @@ impl CloudFixture {
         match request.path.as_str() {
             "/api/v1/client/login/poll" | "/api/v1/client/me" => MockResponse::json(200, &active()),
             path if path.starts_with("/api/v1/client/hosts?") || path == "/api/v1/client/hosts" => {
+                if let Some(revoked_id) = self.revoked_directory_device_id.as_deref() {
+                    if path.contains(&format!("deviceId={revoked_id}")) {
+                        return MockResponse::json(
+                            403,
+                            &json!({"code": "device_revoked", "error": "Device access was revoked"}),
+                        );
+                    }
+                }
                 let route = self.advertise_host_route.then(|| {
                     json!({
                         "nodeId": "node-fixture",
@@ -588,6 +598,7 @@ async fn cloud_session_connect_recovers_original_pairing_after_logout_and_route_
         pairing_unavailable: false,
         replay_conflict_operation: None,
         pairing_device_revoked: false,
+        revoked_directory_device_id: None,
         account_disabled: false,
         removal_error: None,
         reported_device_id: None,
@@ -1076,6 +1087,7 @@ async fn cloud_core_for_revocation_test() -> (
         pairing_unavailable: false,
         replay_conflict_operation: None,
         pairing_device_revoked: false,
+        revoked_directory_device_id: None,
         account_disabled: false,
         removal_error: None,
         reported_device_id: None,
@@ -1236,6 +1248,7 @@ async fn rotated_client_can_re_pair_its_hosts_after_rotation() {
         pairing_unavailable: false,
         replay_conflict_operation: None,
         pairing_device_revoked: false,
+        revoked_directory_device_id: None,
         account_disabled: false,
         removal_error: None,
         reported_device_id: None,
@@ -2092,6 +2105,7 @@ async fn managed_ws_fixture() -> ManagedWsFixture {
         pairing_unavailable: false,
         replay_conflict_operation: None,
         pairing_device_revoked: false,
+        revoked_directory_device_id: None,
         account_disabled: false,
         removal_error: None,
         reported_device_id: None,
@@ -2618,5 +2632,44 @@ async fn route_refresh_replaces_running_connection_without_stranding_it() {
     assert!(
         core.connections.running("host-1").is_none(),
         "route refresh must not resurrect an explicitly disconnected Host"
+    );
+}
+
+#[tokio::test]
+async fn account_hosts_forgets_globally_revoked_device_and_repairs_with_fresh_identity() {
+    let fixture = managed_ws_fixture().await;
+    let core = fixture.core.clone();
+    let old_device_id = core.device_identity().unwrap().device_id.clone();
+
+    // Simulate global client revocation + re-login: Cloud ends old sessions
+    // when revoking the client, so the user signs back in with a fresh session,
+    // while Core still holds the revoked local device id on disk.
+    fixture.cloud.lock().unwrap().revoked_directory_device_id = Some(old_device_id.clone());
+    core.logout().await.unwrap();
+    core.login(|prompt| assert_eq!(prompt.user_code, "FIXTURE"))
+        .await
+        .unwrap();
+
+    let hosts = core
+        .account_hosts()
+        .await
+        .expect("revoked local device must self-heal and list hosts");
+    assert_eq!(hosts.len(), 1);
+    assert_eq!(hosts[0].host_id, "host-1");
+    assert!(
+        crate::security::device::load_existing_device_id(&core.options.secrets, core.data_dir())
+            .unwrap()
+            .is_none(),
+        "the revoked local device identity must be forgotten"
+    );
+
+    // Re-connecting to the Host mints a fresh device identity and succeeds.
+    let outcome = core
+        .connect_cloud("host-1")
+        .await
+        .expect("re-pairing after self-heal must succeed");
+    assert_ne!(
+        outcome.device_id, old_device_id,
+        "re-pairing must use a newly generated device id"
     );
 }
