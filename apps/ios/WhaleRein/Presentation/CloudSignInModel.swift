@@ -35,14 +35,14 @@ final class CloudSignInModel {
     /// error stays in the projection for diagnostics.
     var errorCode: AppErrorCode?
     /// The system authentication sheet is on screen.
-    private(set) var authPresented = false
+    var authPresented = false
     /// The last attempt ended because the user cancelled the sheet.
     private(set) var wasCancelled = false
 
-    private(set) var isSigningOut = false
+    var isSigningOut = false
     /// Last sign-out failure. Kept separate from `errorCode` so a directory or
     /// connect error is not presented as a sign-out error.
-    private(set) var signOutErrorCode: AppErrorCode?
+    var signOutErrorCode: AppErrorCode?
     var signOutErrorKey: L10nKey? {
         signOutErrorCode.map { L10nKey.errorKey(for: $0, surface: .cloudService) }
     }
@@ -82,7 +82,7 @@ final class CloudSignInModel {
 
     /// Transient OAuth phase owned by the system-sheet glue. When nil the phase
     /// comes straight from Core's projection.
-    private var transientPhase: CloudSignInPhase?
+    var transientPhase: CloudSignInPhase?
     /// True while the system sheet owns the attempt. A completion that races a
     /// local cancellation is ignored instead of completing the old attempt.
     private var isAuthenticationActive = false
@@ -494,29 +494,3 @@ final class CloudSignInModel {
         (error as? SessionServiceError)?.code ?? .internalError
     }
 }
-
-#if DEBUG
-extension CloudSignInModel {
-    /// Snapshot-fixture seam: stage a deterministic presentation state without
-    /// an OAuth sheet or a Core dispatch.
-    ///
-    /// Debug builds only. The release surface keeps every presentation flag
-    /// private, so a production caller can only reach these states through
-    /// `signIn`/`signOut`/the pushed Core projection.
-    func testStagePresentation(
-        phase: CloudSignInPhase? = nil,
-        errorCode: AppErrorCode? = nil,
-        directoryError: AppErrorCode? = nil,
-        authPresented: Bool = false,
-        isSigningOut: Bool = false,
-        signOutErrorCode: AppErrorCode? = nil
-    ) {
-        transientPhase = phase
-        self.errorCode = errorCode
-        directoryReadErrorCode = directoryError
-        self.authPresented = authPresented
-        self.isSigningOut = isSigningOut
-        self.signOutErrorCode = signOutErrorCode
-    }
-}
-#endif
