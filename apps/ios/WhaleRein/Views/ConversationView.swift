@@ -17,7 +17,7 @@ struct ConversationView: View {
     var onShowDetails: () -> Void = {}
     var onFork: () -> Void = {}
 
-    @FocusState private var composerFocused: Bool
+    @State private var composerFocused = false
     @State private var transcriptNearBottom = true
     @State private var hasUnreadBelow = false
     @State private var transcriptReady = false
