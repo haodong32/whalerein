@@ -27,11 +27,6 @@
       "reason": "SessionCreateView + three extension files total 533 lines; SessionCreateView+Submit carries create/fork orchestration that moves into Core."
     },
     {
-      "path": "Views/SessionListView.swift",
-      "rule": "view-group-size",
-      "reason": "SessionListView + three extension files total 1190 lines; grouping/connection rows move into SessionListSnapshot in the Stage 3 cross-platform projection."
-    },
-    {
       "path": "Views/StandalonePairingFlowView.swift",
       "rule": "view-group-size",
       "reason": "StandalonePairingFlowView + StandalonePairingFlowView+LinkEntry total 428 lines; the link-entry flow shrinks with the Stage 1 pairing sink."

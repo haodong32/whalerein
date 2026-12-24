@@ -201,15 +201,15 @@ struct CloudPairedRootFeedbackWiringTests {
     func pairedRootConsumesPresenter() throws {
         let list = try iosSource("WhaleRein/Views/SessionListView.swift")
         #expect(list.contains("CloudHostSwitcherPresentation("))
-        #expect(list.contains("cloudFeedbackSection"))
+        #expect(list.contains("SessionListCloudFeedbackSection("))
         #expect(list.contains(".cloudDevicesSheet(cloud)"))
+        #expect(list.contains("cloud?.openDevicesSheet()"))
 
-        let sections = try iosSource("WhaleRein/Views/SessionListView+Sections.swift")
-        #expect(sections.contains("cloudSwitcher.feedback"))
-        #expect(sections.contains("feedback.offersManageDevices"))
-        #expect(sections.contains("cloud.openDevicesSheet()"))
+        let feedback = try iosSource("WhaleRein/Views/SessionListHeaderView.swift")
+        #expect(feedback.contains("feedback.offersManageDevices"))
+        #expect(feedback.contains("onManageDevices()"))
 
-        let toolbar = try iosSource("WhaleRein/Views/SessionListView+Toolbar.swift")
+        let toolbar = try iosSource("WhaleRein/Views/SessionListToolbar.swift")
         #expect(toolbar.contains("switcher.eligibleHosts"))
         #expect(toolbar.contains("switcher.statusKey(for: candidate)"))
         #expect(toolbar.contains("switcher.isSwitchDisabled(for: candidate)"))

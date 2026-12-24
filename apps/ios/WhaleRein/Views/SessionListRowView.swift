@@ -1,4 +1,5 @@
-// Session and project row rendering for the workbench.
+// Session row rendering for the workbench: the row body, its navigation/fork
+// affordances and the Core-owned status badge.
 //
 // Rows render Core projections only: Agent and folder names come from
 // `SessionRow.agentName` / `SessionRow.workspaceName`, never from parsing `cwd`.
@@ -188,59 +189,5 @@ struct SessionStatusBadge: View {
         .background(tint.opacity(0.12), in: Capsule())
         .fixedSize()
         .accessibilityIdentifier(accessibilityId)
-    }
-}
-
-/// One project row in Projects mode.
-struct SessionProjectRow: View {
-    let project: WorkspaceSummaryView
-
-    var body: some View {
-        HStack(alignment: .center, spacing: 12) {
-            Image(systemName: "folder")
-                .font(.body)
-                .foregroundStyle(.secondary)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(verbatim: project.name)
-                        .font(.body.weight(.medium))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    if project.activeCount > 0 {
-                        Text(L10nKey.sessionsProjectActive.key)
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.green)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.green.opacity(0.14), in: Capsule())
-                            .fixedSize()
-                            .accessibilityIdentifier("sessions.project.active")
-                    }
-                }
-                HStack(spacing: 5) {
-                    Text(verbatim: project.cwd)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Text(verbatim: "·")
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
-                    Text(verbatim: SessionTimeLabel.text(project.latestUpdatedAtUnixMs))
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
-                }
-            }
-            Spacer(minLength: 6)
-            Text(verbatim: String(format: L10nKey.sessionsProjectCount.string, Int64(project.sessionCount)))
-                .font(.callout.monospacedDigit())
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-        }
-        .contentShape(Rectangle())
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("sessions.project.\(project.cwd)")
     }
 }

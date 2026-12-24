@@ -501,7 +501,7 @@ struct CloudStandaloneIsolationTests {
 
     @Test("Cloud view gating keeps invitation pairing out of the Cloud surfaces")
     func cloudViewsHideInvitationEntryPoints() throws {
-        let toolbar = try source("Views/SessionListView+Toolbar.swift")
+        let toolbar = try source("Views/SessionListToolbar.swift")
         #expect(toolbar.contains("if let onAddHost"), "Host switcher add-host section must be optional")
 
         let settings = try source("Views/SettingsView.swift")
