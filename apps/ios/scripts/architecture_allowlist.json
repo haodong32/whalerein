@@ -17,16 +17,6 @@
       "reason": "CloudSignInModel + CloudSignInModel+Directory total 829 lines; split the state machine and shrink the group in the Stage 2 Cloud orchestration sink."
     },
     {
-      "path": "Views/ComposerOptionsView.swift",
-      "rule": "view-group-size",
-      "reason": "ComposerOptionsView + ComposerOptionsView+Models total 383 lines; the model/effort rows move to Core projections before the group fits the budget."
-    },
-    {
-      "path": "Views/ConversationView.swift",
-      "rule": "view-group-size",
-      "reason": "ConversationView + ConversationView+Chrome total 423 lines; the composer and transcript seams are trimmed in the Stage 3 view slimming."
-    },
-    {
       "path": "Views/RootView.swift",
       "rule": "view-group-size",
       "reason": "RootView + three extension files total 681 lines; RootView+SessionManagement carries orchestration that moves into Core in Stage 2/3."

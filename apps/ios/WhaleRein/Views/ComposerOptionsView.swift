@@ -75,7 +75,17 @@ struct ComposerOptionsView: View {
         NavigationStack {
             List {
                 effortSection
-                modelSections
+                ComposerModelOptionsListView(
+                    picker: picker,
+                    catalogError: management?.catalogError,
+                    isModelLoading: isModelLoading,
+                    isSubmitting: isSubmitting,
+                    pendingSelectionId: pendingSelectionId,
+                    onSelect: { provider, model, selectionId in
+                        select(provider: provider, model: model, effort: nil, selectionId: selectionId)
+                    },
+                    onReload: reload
+                )
                 selectionStatus
             }
             .listStyle(.insetGrouped)
