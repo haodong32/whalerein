@@ -1045,7 +1045,7 @@ struct TranscriptCoordinatorAnchoringTests {
         snapshot.appendItems([.message("older-page")], toSection: 0)
         // The older page only materializes during layout.
         host.onLayoutNow = { $0.contentHeight = 2_600 }
-        coordinator.applyPrependPreservingOffset(snapshot: snapshot, dataSource: dataSource)
+        coordinator.pagination.applyPrependPreservingOffset(snapshot: snapshot, dataSource: dataSource)
 
         #expect(host.contentOffsetY == 800)
         #expect(coordinator.anchor.state == .readingHistory)
