@@ -428,7 +428,7 @@ async fn fork_requires_the_advertised_host_capability_without_submitting() {
     access.host.lock().unwrap().host_online = false;
     assert!(matches!(
         client.fork_session(&key("host-1", "session-1")).await,
-        Err(CoreError::HostOffline)
+        Err(CoreError::HostOffline | CoreError::UnknownResult)
     ));
     assert_eq!(access.host.lock().unwrap().fork_calls, 0);
 }

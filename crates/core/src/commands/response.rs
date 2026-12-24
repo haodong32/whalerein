@@ -164,6 +164,10 @@ pub(super) fn lifecycle_receipt_of(
             .warning_detail
             .clone()
             .filter(|value| !value.is_empty()),
+        session: receipt
+            .session
+            .clone()
+            .map(|summary| Box::new(summary.into())),
     }))
 }
 

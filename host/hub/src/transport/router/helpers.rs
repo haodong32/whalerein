@@ -1680,11 +1680,14 @@ pub(crate) fn source_capabilities(operations: &[String]) -> whalerein_proto::Sou
         conversation_notices: has("conversation_notices"),
         attachments: has("attachment_open"),
         model_selection: has("set_model"),
+        model_catalog: has("list_models"),
+        model_read: has("read_model"),
         pending_queue_read: has("queue_list"),
         pending_queue_edit: has("queue_edit"),
         pending_queue_remove: has("queue_remove"),
         pending_queue_steer: has("queue_promote"),
         session_fork: has("fork"),
+        session_create: has("create_session"),
         ..Default::default()
     }
 }

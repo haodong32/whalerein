@@ -1050,6 +1050,7 @@ impl CoreBackend for ScenarioBackend {
             reconcile_mode: None,
             reconcile_key: None,
             warning_detail: None,
+            session: None,
         });
         Box::pin(async move { Ok(handle) })
     }
@@ -1087,6 +1088,7 @@ impl CoreBackend for ScenarioBackend {
             reconcile_mode: None,
             reconcile_key: None,
             warning_detail: None,
+            session: None,
         });
         Box::pin(async move {
             Ok(ForkOutcome {

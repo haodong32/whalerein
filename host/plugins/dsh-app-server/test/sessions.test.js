@@ -528,16 +528,26 @@ test('models publish route data and accurately report pending and default resolu
   assert.deepEqual(await call('model.read', session), {
     pending: null, last_used: normalized, default_selection: normalized, default_is_fallback: false, next: normalized, pending_known: false,
   })
+  let catalogCalls = 0
+  controller.modelCatalog = async () => {
+    catalogCalls += 1
+    return { default: selection, groups: [], failures: [] }
+  }
   assert.deepEqual(await call('model.select', { ...session, ...normalized }), {
     selected: normalized, effect_scope: 'session_and_source_default_attempt', default_persistence: 'unconfirmed',
   })
+  assert.equal(catalogCalls, 0)
   assert.equal(trace.at(-1)[1].reasoningEffort, 'high')
-  const priorCalls = trace.length
+  controller.selectModel = async request => {
+    trace.push(['model', request])
+    if (request.model !== selection.model) throw Object.assign(new Error('model unavailable'), { code: 'session/model-unavailable' })
+    return { selected: selection }
+  }
   await assert.rejects(
     call('model.select', { ...session, provider: selection.provider, model: 'missing-model' }),
     { code: ERROR.INVALID_PARAMS },
   )
-  assert.equal(trace.length, priorCalls)
+  assert.equal(catalogCalls, 1)
   controller.projections = async () => ({ kind: 'sequenced', values: { modelSelection: { next: null, lastUsed: null } } })
   assert.equal((await call('model.read', session)).default_is_fallback, true)
   controller.projections = async () => null
@@ -546,9 +556,10 @@ test('models publish route data and accurately report pending and default resolu
   await assert.rejects(call('model.read', session), { code: ERROR.UNAVAILABLE })
   controller.modelCatalog = async () => ({ failures: [{ id: 'provider', name: 'Provider' }], groups: [] })
   assert.deepEqual((await call('model.list')).failures, [{ id: 'provider', name: 'Provider', code: 'unavailable' }])
-  const before = trace.length
+  controller.selectModel = async () => {
+    throw Object.assign(new Error('provider unavailable'), { code: 'session/model-unavailable' })
+  }
   await assert.rejects(call('model.select', { ...session, provider: 'provider', model: 'model' }), { code: ERROR.INVALID_PARAMS })
-  assert.equal(trace.length, before)
 })
 
 test('models use modelController.catalog on DSH 0.3+ and omit catalog methods when unavailable', async () => {
@@ -556,20 +567,27 @@ test('models use modelController.catalog on DSH 0.3+ and omit catalog methods wh
   const normalized = { provider: selection.provider, model: selection.model, effort: selection.reasoningEffort }
   const session = { session_id: 'session-v3' }
   const selectCalls = []
+  let v3CatalogCalls = 0
   const sessionController = {
     projections: async () => ({ kind: 'sequenced', values: { modelSelection: { lastUsed: selection, next: selection } } }),
     selectModel: async request => {
       selectCalls.push(request)
+      if (request.model !== selection.model) {
+        throw Object.assign(new Error('model unavailable'), { code: 'session/model-unavailable' })
+      }
       return { selected: selection }
     },
   }
   const modelController = {
-    catalog: async () => ({
-      default: selection,
-      routableProviders: [selection.provider],
-      groups: [{ id: selection.provider, name: 'Provider V3', models: [{ id: selection.model, name: 'Model V3' }] }],
-      failures: [],
-    }),
+    catalog: async () => {
+      v3CatalogCalls += 1
+      return {
+        default: selection,
+        routableProviders: [selection.provider],
+        groups: [{ id: selection.provider, name: 'Provider V3', models: [{ id: selection.model, name: 'Model V3' }] }],
+        failures: [],
+      }
+    },
   }
   const services = { sessionController, modelController }
   const api = createSessions({ get: key => services[key] })
@@ -577,13 +595,16 @@ test('models use modelController.catalog on DSH 0.3+ and omit catalog methods wh
 
   assert.equal((await call('model.list')).default_selection.effort, 'xhigh')
   assert.deepEqual((await call('model.read', session)).default_selection, normalized)
+  const catalogBeforeSelect = v3CatalogCalls
+  assert.deepEqual((await call('model.select', { ...session, ...normalized })).selected, normalized)
+  assert.equal(selectCalls.length, 1)
+  assert.equal(v3CatalogCalls, catalogBeforeSelect)
   await assert.rejects(
     call('model.select', { ...session, provider: selection.provider, model: 'unknown' }),
     { code: ERROR.INVALID_PARAMS },
   )
-  assert.equal(selectCalls.length, 0)
-  assert.deepEqual((await call('model.select', { ...session, ...normalized })).selected, normalized)
-  assert.equal(selectCalls.length, 1)
+  assert.equal(selectCalls.length, 2)
+  assert.equal(v3CatalogCalls, catalogBeforeSelect + 1)
   api.close()
 
   let legacyCalls = 0

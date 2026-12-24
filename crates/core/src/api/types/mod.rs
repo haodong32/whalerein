@@ -269,6 +269,10 @@ pub struct SessionCapabilities {
     #[serde(default)]
     pub model_selection: bool,
     #[serde(default)]
+    pub model_catalog: bool,
+    #[serde(default)]
+    pub model_read: bool,
+    #[serde(default)]
     pub pending_queue_read: bool,
     #[serde(default)]
     pub pending_queue_edit: bool,
@@ -284,6 +288,8 @@ pub struct SessionCapabilities {
     pub questions_answer_continued: bool,
     #[serde(default)]
     pub session_fork: bool,
+    #[serde(default)]
+    pub session_create: bool,
 }
 impl From<whalerein_proto::SourceCapabilities> for SessionCapabilities {
     fn from(c: whalerein_proto::SourceCapabilities) -> Self {
@@ -301,6 +307,8 @@ impl From<whalerein_proto::SourceCapabilities> for SessionCapabilities {
             history_exact: c.history_exact,
             send_followup: c.send_followup,
             model_selection: c.model_selection,
+            model_catalog: c.model_catalog,
+            model_read: c.model_read,
             pending_queue_read: c.pending_queue_read,
             pending_queue_edit: c.pending_queue_edit,
             pending_queue_remove: c.pending_queue_remove,
@@ -309,6 +317,7 @@ impl From<whalerein_proto::SourceCapabilities> for SessionCapabilities {
             questions_answer_open: c.questions_answer_open,
             questions_answer_continued: c.questions_answer_continued,
             session_fork: c.session_fork,
+            session_create: c.session_create,
             delivery_modes: c
                 .delivery_modes
                 .into_iter()
@@ -337,6 +346,8 @@ impl From<SessionCapabilities> for whalerein_proto::SourceCapabilities {
             history_exact: c.history_exact,
             send_followup: c.send_followup,
             model_selection: c.model_selection,
+            model_catalog: c.model_catalog,
+            model_read: c.model_read,
             pending_queue_read: c.pending_queue_read,
             pending_queue_edit: c.pending_queue_edit,
             pending_queue_remove: c.pending_queue_remove,
@@ -345,6 +356,7 @@ impl From<SessionCapabilities> for whalerein_proto::SourceCapabilities {
             questions_answer_open: c.questions_answer_open,
             questions_answer_continued: c.questions_answer_continued,
             session_fork: c.session_fork,
+            session_create: c.session_create,
             delivery_modes: c
                 .delivery_modes
                 .iter()

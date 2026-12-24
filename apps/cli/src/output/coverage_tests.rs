@@ -590,6 +590,7 @@ fn every_lifecycle_receipt_field_reaches_the_human_receipt() {
             reconcile_mode: Some("OPERATION_ID".into()),
             reconcile_key: Some("op-1".into()),
             warning_detail: None,
+            session: None,
         }),
         question_receipt: None,
     };
@@ -620,6 +621,7 @@ fn every_lifecycle_receipt_field_reaches_the_human_receipt() {
             reconcile_mode: None,
             reconcile_key: None,
             warning_detail: None,
+            session: None,
         }),
         ..handle.clone()
     })
@@ -640,6 +642,7 @@ fn every_lifecycle_receipt_field_reaches_the_human_receipt() {
             reconcile_mode: None,
             reconcile_key: None,
             warning_detail: None,
+            session: None,
         }),
         ..handle.clone()
     })
@@ -1140,6 +1143,7 @@ fn lifecycle_codes_follow_the_reason_contract() {
             reconcile_mode: None,
             reconcile_key: None,
             warning_detail: None,
+            session: None,
         }),
         question_receipt: None,
     };
