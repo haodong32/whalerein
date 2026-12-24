@@ -1008,3 +1008,109 @@ def test_snapshot_gallery_embeds_available_lightbox_views(gallery):
     assert "return Array.isArray(item.views)" in page
     assert "item.views" in page
     assert "current.actual || current.reference || current.diff" in page
+
+
+def test_state_rank_orders_lifecycle_before_alphabetical():
+    from repo.reports import snapshot_flows
+
+    states = ["failed", "reconnecting", "live", "loading", "empty", "custom-zeta", "custom-alpha"]
+    ordered = sorted(states, key=snapshot_flows.state_rank)
+    assert ordered == [
+        "loading",
+        "empty",
+        "live",
+        "reconnecting",
+        "failed",
+        "custom-alpha",
+        "custom-zeta",
+    ]
+    assert snapshot_flows.state_rank("host-offline-cached") < snapshot_flows.state_rank(
+        "refresh-failed"
+    )
+    assert snapshot_flows.state_rank("my-custom-loading-view") < snapshot_flows.state_rank(
+        "my-custom-error-view"
+    )
+
+
+def test_snapshot_gallery_builds_ios_flows_and_lightbox_continuity(tmp_path, monkeypatch):
+    monkeypatch.delenv("WHALEREIN_SNAPSHOT_ARTIFACT_ROOT", raising=False)
+    monkeypatch.delenv("WHALEREIN_SNAPSHOT_REFERENCE_ROOT", raising=False)
+    root = tmp_path / "worktree"
+    artifacts = root / ".local-docs/snapshots"
+    artifacts.mkdir(parents=True)
+
+    records = [
+        _record(
+            "02-onboarding", "screen", "cloud-welcome", "sign-in-error", "iphone_light", "matched"
+        ),
+        _record(
+            "02-onboarding", "screen", "cloud-welcome", "signed-out", "iphone_light", "matched"
+        ),
+        _record("02-onboarding", "screen", "cloud-welcome", "signed-out", "iphone_dark", "matched"),
+        _record(
+            "02-onboarding",
+            "screen",
+            "cloud-sign-in-progress",
+            "starting",
+            "iphone_light",
+            "matched",
+        ),
+        _record(
+            "02-onboarding",
+            "screen",
+            "standalone-pairing",
+            "scanner-authorized",
+            "iphone_light",
+            "matched",
+        ),
+        _record("02-onboarding", "screen", "cloud-directory", "failed", "iphone_light", "matched"),
+        _record("02-onboarding", "screen", "cloud-directory", "loading", "iphone_light", "matched"),
+        _record("02-onboarding", "screen", "cloud-directory", "loaded", "iphone_light", "matched"),
+        _record("03-sessions", "screen", "session-list", "content", "iphone_light", "matched"),
+        _record(
+            "03-sessions", "sheet", "session-create", "agent-selection", "iphone_light", "matched"
+        ),
+        _record(
+            "04-conversation",
+            "screen",
+            "conversation-transcript",
+            "live",
+            "iphone_light",
+            "matched",
+        ),
+    ]
+    for record in records:
+        _write(root / record["reference"])
+    (artifacts / "results.jsonl").write_text("\n".join(json.dumps(r) for r in records) + "\n")
+
+    outcome = snapshot_html.render(root)
+    page = (artifacts / "index.html").read_text()
+    embedded = json.loads(page.split('id="snapshot-data">', 1)[1].split("</script>", 1)[0])
+    by_id = {item["id"]: item for item in embedded["items"]}
+
+    assert outcome["flows"] >= 1
+    assert 'id="view-mode-switch" role="group" aria-label="Gallery view">' in page
+    assert 'id="flow-ios-onboarding"' in page
+    assert "flow-graph" in page
+    assert "flow-edges-svg" in page
+    assert "flow-state-pill" in page
+    assert "flow-sheet-chip" in page
+    assert "New session" in page
+    assert "flow-nav-pill" in page
+    assert "Walk through" in page
+    assert 'id="lb-continuity"' in page
+
+    welcome = by_id["ios/02-onboarding/screen/cloud-welcome/signed-out__iphone_light"]
+    assert [s["state"] for s in welcome["states"]] == ["signed-out", "sign-in-error"]
+    assert [v["variant"] for v in welcome["variants"]] == ["iphone_light", "iphone_dark"]
+    assert [link["title"] for link in welcome["flow"]["next"]] == [
+        "Sign-in progress",
+        "Standalone pairing",
+    ]
+
+    directory = by_id["ios/02-onboarding/screen/cloud-directory/loaded__iphone_light"]
+    assert [s["state"] for s in directory["states"]] == ["loading", "loaded", "failed"]
+    assert [link["title"] for link in directory["flow"]["next"]] == ["Sessions"]
+
+    sessions = by_id["ios/03-sessions/screen/session-list/content__iphone_light"]
+    assert [sheet["title"] for sheet in sessions["flow"]["sheets"]] == ["New session"]

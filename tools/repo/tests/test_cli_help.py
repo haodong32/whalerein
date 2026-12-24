@@ -364,9 +364,17 @@ def test_report_snapshots_bundles_images_at_a_custom_output(monkeypatch, capsys,
     arguments = ["report", "snapshots", "--bundle-images", "--output", str(destination)]
     assert cli.main([*arguments, "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
+    assert payload["data"]["image_mode"] == "bundled"
     assert payload["data"]["bundled_images"] == 1
     assert (tmp_path / "out/images").is_dir()
     assert 'src="images/' in destination.read_text()
+
+    default_destination = tmp_path / "default-out/index.html"
+    assert cli.main(["report", "snapshots", "--output", str(default_destination), "--json"]) == 0
+    default_payload = json.loads(capsys.readouterr().out)
+    assert default_payload["data"]["image_mode"] == "embedded"
+    assert default_payload["data"]["embedded_images"] == 1
+    assert "data:image/" in default_destination.read_text()
 
 
 def test_report_snapshots_flags_require_the_gallery(monkeypatch, capsys, tmp_path):

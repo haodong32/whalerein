@@ -17,6 +17,7 @@ from pathlib import Path
 from string import Template
 
 from .model import atomic_write
+from .snapshot_flows import build_continuity, state_rank
 
 BUCKETS = (
     "01-root",
@@ -486,7 +487,12 @@ def _grouped_components(records):
     for record in records:
         groups.setdefault(_text(record["item"].get("component")), []).append(record)
     for values in groups.values():
-        values.sort(key=lambda record: (_text(record["item"].get("state")), record["anchor"]))
+        values.sort(
+            key=lambda record: (
+                state_rank(_text(record["item"].get("state"))),
+                record["anchor"],
+            )
+        )
     return sorted(groups.items())
 
 
@@ -710,6 +716,120 @@ def _attention_item(record):
     )
 
 
+def _flow_node_html(node, position):
+    states = node["states"]
+    default_anchor = node["defaultAnchor"]
+    initial = next((entry for entry in states if entry["anchor"] == default_anchor), states[0])
+    image_src = initial["image"]
+    is_screen = node["kind"] in ("screen", "sheet")
+    if image_src:
+        img = (
+            f'<img class="flow-step-img" src="{_esc(image_src)}" '
+            f'alt="{_esc(node["title"])} {_esc(initial["state"])}" '
+            'loading="lazy" decoding="async">'
+        )
+    else:
+        img = '<span class="tile-missing metadata">Image unavailable</span>'
+    pills = ""
+    if len(states) > 1:
+        pill_buttons = "".join(
+            f'<button type="button" class="flow-state-pill'
+            f'{" active" if entry["anchor"] == initial["anchor"] else ""}" '
+            f'data-flow-state="{_esc(entry["anchor"])}" '
+            f'data-flow-image="{_esc(entry["image"])}" '
+            f'data-flow-label="{_esc(entry["state"])}" '
+            f'aria-pressed="{"true" if entry["anchor"] == initial["anchor"] else "false"}">'
+            f"{_esc(entry['state'])}</button>"
+            for entry in states
+        )
+        pills = (
+            f'<div class="flow-states" role="group" '
+            f'aria-label="States for {_esc(node["title"])}">{pill_buttons}</div>'
+        )
+    sheets_html = ""
+    if node["sheets"]:
+        chips = "".join(
+            f'<button type="button" class="flow-sheet-chip" '
+            f'data-flow-open="{_esc(sheet["anchor"])}">'
+            '<span class="flow-sheet-glyph" aria-hidden="true">&#8627;</span>'
+            f"<span>{_esc(sheet['title'])}</span></button>"
+            for sheet in node["sheets"]
+        )
+        sheets_html = f'<div class="flow-sheets">{chips}</div>'
+    kind_class = "flow-step--device" if is_screen else "flow-step--component"
+    state_count = f'<span class="flow-step-count">{len(states)}</span>' if len(states) > 1 else ""
+    col = int(node["col"]) + 1
+    row = int(node["row"]) + 1
+    return (
+        f'<article class="flow-step {kind_class}" data-flow-node="{_esc(node["id"])}" '
+        f'data-flow-step="{_esc(node["component"])}" '
+        f'style="grid-column:{col};grid-row:{row};">'
+        '<div class="flow-step-meta">'
+        f'<span class="flow-step-num">{position:02d}</span>'
+        f'<span class="flow-step-title" title="{_esc(node["title"])}">{_esc(node["title"])}</span>'
+        f"{state_count}"
+        "</div>"
+        f'<button type="button" class="flow-step-preview" '
+        f'data-flow-open="{_esc(initial["anchor"])}" '
+        f'aria-label="Open {_esc(node["title"])} {_esc(initial["state"])}">'
+        f'<span class="flow-step-frame">{img}</span>'
+        "</button>"
+        '<div class="flow-step-caption">'
+        f'<span class="flow-step-active-state">{_esc(initial["state"])}</span>'
+        f'<span class="flow-step-kind">{_esc(KIND_SHORT.get(node["kind"], node["kind"]))}</span>'
+        "</div>"
+        f"{pills}{sheets_html}"
+        "</article>"
+    )
+
+
+def _flows_html(flows):
+    if not flows:
+        return ""
+    nav_pills = [
+        '<button type="button" class="flow-nav-pill active" data-flow-filter="" '
+        f'aria-pressed="true">All flows <span class="flow-nav-count">{len(flows)}</span></button>'
+    ]
+    cards = []
+    for flow in flows:
+        nodes = flow["nodes"]
+        edges = flow["edges"]
+        first_anchor = nodes[0]["defaultAnchor"]
+        nav_pills.append(
+            f'<button type="button" class="flow-nav-pill" '
+            f'data-flow-filter="{_esc(flow["id"])}" aria-pressed="false">'
+            f"{_esc(flow['title'])}</button>"
+        )
+        node_html = "".join(
+            _flow_node_html(node, index) for index, node in enumerate(nodes, start=1)
+        )
+        cols = int(flow["cols"])
+        cards.append(
+            f'<section class="flow-card" id="flow-{_esc(flow["id"])}" '
+            f'data-flow-id="{_esc(flow["id"])}" '
+            f'data-flow-platform="{_esc(flow["platform"])}">'
+            '<header class="flow-card-head">'
+            '<div class="flow-card-titlewrap">'
+            f"<h3>{_esc(flow['title'])}</h3>"
+            f'<p class="metadata">{_esc(flow["description"])}</p></div>'
+            '<div class="flow-card-actions">'
+            f'<span class="flow-step-total">{len(nodes)} nodes · {len(edges)} transitions</span>'
+            f'<button type="button" class="btn btn-xs btn-neutral" '
+            f'data-flow-open="{_esc(first_anchor)}">Walk through &rarr;</button>'
+            "</div></header>"
+            '<div class="flow-canvas"><div class="flow-scroll">'
+            f'<div class="flow-graph" data-flow-graph="{_esc(flow["id"])}" '
+            f'style="--flow-cols:{cols};">'
+            '<svg class="flow-edges-svg" aria-hidden="true"></svg>'
+            '<div class="flow-edge-labels" aria-hidden="true"></div>'
+            f"{node_html}"
+            "</div></div></div>"
+            "</section>"
+        )
+    nav = f'<nav class="flow-nav" aria-label="Filter flows">{"".join(nav_pills)}</nav>'
+    return nav + "".join(cards)
+
+
 def _destination(output, artifacts):
     """Resolve the gallery path; an existing directory receives index.html."""
     if output is None:
@@ -793,11 +913,14 @@ def render(
             band["order"],
             band["key"],
             _text(record["item"].get("component")),
-            _text(record["item"].get("state")),
+            state_rank(_text(record["item"].get("state"))),
             _text(record["item"].get("id")),
         )
 
     records.sort(key=order)
+    continuity = build_continuity(records)
+    flows = continuity["flows"]
+    continuity_by_anchor = continuity["byAnchor"]
     by_bucket = {}
     for record in records:
         by_bucket.setdefault(record["bucket"], []).append(record)
@@ -959,11 +1082,12 @@ def render(
             "test": _text(record["item"].get("test")),
             "reproduce": _reproduce(record["item"]),
             "views": _available_views(record["status"], record["refs"]),
+            **(continuity_by_anchor.get(record["anchor"]) or {}),
             **record["refs"],
         }
         for record in records
     ]
-    data_json = json.dumps({"items": lightbox_items}, sort_keys=True)
+    data_json = json.dumps({"items": lightbox_items, "flows": flows}, sort_keys=True)
     for token, replacement in (("&", "\\u0026"), ("<", "\\u003c"), (">", "\\u003e")):
         data_json = data_json.replace(token, replacement)
     template_root = Path(__file__).parent
@@ -992,6 +1116,8 @@ def render(
         run_configuration=run_configuration,
         empty_state=empty_state,
         attention_banner=attention_banner,
+        flows_html=_flows_html(flows),
+        flows_switch_hidden="" if flows else " hidden",
         data_json=data_json,
     )
     atomic_write(destination, page)
@@ -1001,6 +1127,7 @@ def render(
         "components": components,
         "platforms": sorted({record["platform"] for record in records}),
         "buckets": ordered_buckets,
+        "flows": len(flows),
         "mode": mode,
         "image_mode": "embedded" if embed_images else ("bundled" if bundle_images else "relative"),
         "bundled_images": len(copied),

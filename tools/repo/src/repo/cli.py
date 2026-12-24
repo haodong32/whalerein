@@ -252,13 +252,14 @@ Full reference: tools/repo/README.md""",
             sub.add_argument(
                 "--bundle-images",
                 action="store_true",
-                help="snapshots only: copy referenced images into the output directory",
+                help="snapshots only: copy referenced images into the output directory "
+                "(mutually exclusive with --embed-images)",
             )
             sub.add_argument(
                 "--embed-images",
                 action="store_true",
                 help="snapshots only: inline every image as a data URI in one self-contained "
-                "HTML file (mutually exclusive with --bundle-images)",
+                "HTML file (default unless --bundle-images is set)",
             )
             sub.add_argument(
                 "--output",
@@ -461,11 +462,15 @@ def dispatch(args, root, runner):
 
             if args.bundle_images and args.embed_images:
                 raise UsageError("--bundle-images and --embed-images are mutually exclusive")
+            # Default to self-contained data URIs so IDE webviews, sandboxed
+            # previews and Safari file:// tabs always render images without
+            # external file fetches.
+            embed = not args.bundle_images
             outcome = snapshot_html.render(
                 root,
                 output=args.output,
                 bundle_images=args.bundle_images,
-                embed_images=args.embed_images,
+                embed_images=embed,
             )
             runner.out.info("Snapshot gallery: " + outcome["html"])
             if outcome["image_mode"] == "embedded":

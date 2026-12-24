@@ -346,6 +346,158 @@ details.license summary { font-size:.75rem; cursor:pointer; }
   box-shadow:0 10px 30px rgba(0,0,0,.45); font-size:.75rem; }
 .lb-foot code { font-size:.6875rem; opacity:.75; overflow:hidden; text-overflow:ellipsis;
   white-space:nowrap; max-width:70vw; }
+/* Flows storyboard view */
+body[data-view-mode="flows"] .layout { grid-template-columns:minmax(0,1fr); }
+body[data-size="s"] { --flow-h:240px; --flow-w:152px; }
+body[data-size="m"] { --flow-h:340px; --flow-w:196px; }
+body[data-size="l"] { --flow-h:430px; --flow-w:244px; }
+.flows-view { display:flex; flex-direction:column; gap:22px; }
+.flow-nav { display:flex; align-items:center; gap:6px; flex-wrap:wrap;
+  padding:4px 2px; }
+.flow-nav-pill { display:inline-flex; align-items:center; gap:6px;
+  padding:5px 12px; border:1px solid var(--color-base-300); border-radius:999px;
+  background:var(--color-base-100); color:inherit; font-size:.75rem; font-weight:500;
+  cursor:pointer; transition:background .15s ease, border-color .15s ease; }
+.flow-nav-pill:hover { background:var(--color-base-200);
+  border-color:color-mix(in oklab, var(--color-base-content) 30%, transparent); }
+.flow-nav-pill.active { background:var(--color-base-content); color:var(--color-base-100);
+  border-color:var(--color-base-content); font-weight:600; }
+.flow-nav-count { font-size:.65rem; opacity:.75; }
+.flow-card { display:flex; flex-direction:column; gap:10px; }
+.flow-card-head { display:flex; align-items:flex-end; justify-content:space-between;
+  gap:14px; padding:0 4px; flex-wrap:wrap; }
+.flow-card-titlewrap h3 { font-size:1.05rem; font-weight:700; letter-spacing:-.015em;
+  margin:0 0 2px; }
+.flow-card-titlewrap p { font-size:.78rem; opacity:.62; margin:0; }
+.flow-card-actions { display:inline-flex; align-items:center; gap:10px; flex-shrink:0; }
+.flow-step-total { font-size:.72rem; opacity:.55; font-weight:500; }
+.flow-canvas { position:relative; border:1px solid var(--color-base-300);
+  border-radius:18px; overflow:hidden;
+  background-color:var(--color-base-100);
+  background-image:radial-gradient(
+    color-mix(in oklab, var(--color-base-content) 11%, transparent) 1px,
+    transparent 1px);
+  background-size:18px 18px; }
+.flow-scroll { overflow-x:auto; padding:24px 28px 26px; }
+.flow-graph { position:relative; display:grid;
+  grid-template-columns:repeat(var(--flow-cols,1), var(--flow-w,196px));
+  column-gap:112px; row-gap:42px; align-items:start; width:max-content; }
+.flow-edges-svg { position:absolute; inset:0; width:100%; height:100%;
+  pointer-events:none; overflow:visible; z-index:1; }
+.flow-edge-path { fill:none;
+  stroke:color-mix(in oklab, var(--color-base-content) 34%, transparent);
+  stroke-width:1.75; stroke-linecap:round;
+  transition:stroke .16s ease, stroke-width .16s ease, opacity .16s ease; }
+.flow-edge-path[data-style="branch"] { stroke-dasharray:5 4; }
+.flow-edge-arrow { fill:color-mix(in oklab, var(--color-base-content) 44%, transparent);
+  transition:fill .16s ease, opacity .16s ease; }
+.flow-edge-labels { position:absolute; inset:0; pointer-events:none; z-index:3; }
+.flow-edge-tag { position:absolute; transform:translate(-50%,-50%);
+  padding:2px 8px; border-radius:999px; border:1px solid var(--color-base-300);
+  background:var(--color-base-100); color:var(--color-base-content);
+  font-size:.625rem; font-weight:600; white-space:nowrap;
+  box-shadow:0 2px 8px rgba(0,0,0,.07);
+  transition:border-color .16s ease, background .16s ease, opacity .16s ease; }
+.flow-graph.has-hover .flow-edge-path { opacity:.22; }
+.flow-graph.has-hover .flow-edge-arrow { opacity:.22; }
+.flow-graph.has-hover .flow-edge-tag { opacity:.28; }
+.flow-graph.has-hover .flow-edge-path.is-active { opacity:1;
+  stroke:var(--color-primary); stroke-width:2.4; }
+.flow-graph.has-hover .flow-edge-arrow.is-active { opacity:1;
+  fill:var(--color-primary); }
+.flow-graph.has-hover .flow-edge-tag.is-active { opacity:1;
+  border-color:var(--color-primary);
+  background:color-mix(in oklab, var(--color-primary) 12%, var(--color-base-100)); }
+.flow-step { position:relative; z-index:2; width:var(--flow-w,196px);
+  display:flex; flex-direction:column; align-items:center; gap:8px; }
+.flow-step-meta { display:flex; align-items:center; gap:6px; width:100%;
+  padding:0 4px; min-width:0; }
+.flow-step-num { display:inline-grid; place-items:center; width:18px; height:18px;
+  border-radius:999px; background:var(--color-base-200);
+  border:1px solid var(--color-base-300); font-size:.625rem; font-weight:700;
+  font-variant-numeric:tabular-nums; opacity:.75; flex-shrink:0; }
+.flow-step-title { font-size:.8rem; font-weight:650; overflow:hidden;
+  text-overflow:ellipsis; white-space:nowrap; flex:1 1 auto; }
+.flow-step-count { font-size:.625rem; font-weight:600; padding:1px 6px;
+  border-radius:999px; background:var(--color-base-200); opacity:.7; flex-shrink:0; }
+.flow-step-preview { position:relative; display:flex; align-items:center;
+  justify-content:center; width:100%; padding:0; border:0; background:transparent;
+  color:inherit; cursor:pointer;
+  transition:transform .18s cubic-bezier(.2,.8,.2,1); }
+.flow-step-preview:hover { transform:translateY(-3px); }
+.flow-step-preview:focus-visible { outline:2px solid var(--color-primary);
+  outline-offset:4px; border-radius:20px; }
+.flow-step-frame { display:inline-flex; align-items:center; justify-content:center;
+  max-width:100%; height:var(--flow-h,340px); overflow:hidden; border-radius:20px;
+  background:var(--color-base-200);
+  border:1px solid color-mix(in oklab, var(--color-base-content) 14%, transparent);
+  box-shadow:0 10px 26px -10px rgba(0,0,0,.22), 0 2px 6px rgba(0,0,0,.06);
+  transition:box-shadow .18s ease, border-color .18s ease; }
+.flow-step-preview:hover .flow-step-frame {
+  border-color:color-mix(in oklab, var(--color-base-content) 34%, transparent);
+  box-shadow:0 16px 34px -10px rgba(0,0,0,.3), 0 4px 10px rgba(0,0,0,.08); }
+.flow-step--device .flow-step-frame { width:fit-content; }
+.flow-step--device .flow-step-img { height:100%; width:auto; max-width:none; }
+.flow-step--component .flow-step-frame { width:100%; border-radius:14px; padding:10px;
+  background:var(--color-base-100); }
+.flow-step-img { max-width:100%; max-height:100%; width:auto; height:auto;
+  object-fit:contain; display:block; transition:opacity .16s ease; }
+.flow-step-img.is-swapping { opacity:.25; }
+.flow-step-caption { display:flex; align-items:center; justify-content:space-between;
+  gap:6px; width:100%; padding:0 4px; }
+.flow-step-active-state { font-size:.72rem; font-weight:600; opacity:.85;
+  overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.flow-step-kind { font-size:.625rem; text-transform:uppercase; letter-spacing:.06em;
+  opacity:.45; flex-shrink:0; }
+.flow-states { display:flex; flex-wrap:nowrap; gap:4px; width:100%;
+  overflow-x:auto; padding:2px 2px 4px; scrollbar-width:thin; }
+.flow-state-pill { flex:0 0 auto; padding:2px 8px;
+  border:1px solid var(--color-base-300); border-radius:999px;
+  background:var(--color-base-100); color:inherit; font-size:.64rem;
+  line-height:1.45; cursor:pointer; white-space:nowrap;
+  transition:background .12s ease, border-color .12s ease; }
+.flow-state-pill:hover { background:var(--color-base-200);
+  border-color:color-mix(in oklab, var(--color-base-content) 28%, transparent); }
+.flow-state-pill.active { background:var(--color-base-content);
+  color:var(--color-base-100); border-color:var(--color-base-content); font-weight:600; }
+.flow-sheets { display:flex; flex-direction:column; gap:4px; width:100%;
+  padding-top:2px; }
+.flow-sheet-chip { display:inline-flex; align-items:center; gap:5px; width:100%;
+  padding:4px 9px; border:1px solid var(--color-base-300); border-radius:8px;
+  background:color-mix(in oklab, var(--color-base-200) 75%, transparent);
+  color:inherit; font-size:.68rem; font-weight:500; text-align:left; cursor:pointer;
+  transition:background .12s ease, border-color .12s ease; }
+.flow-sheet-chip:hover { background:var(--color-base-200);
+  border-color:color-mix(in oklab, var(--color-base-content) 30%, transparent); }
+.flow-sheet-glyph { opacity:.55; font-size:.75rem; }
+.flow-connector { flex:0 0 88px; display:flex; flex-direction:column;
+  align-items:center; justify-content:center; gap:4px;
+  margin-top:calc(var(--flow-h,340px) * 0.48); padding:0 6px;
+  color:color-mix(in oklab, var(--color-base-content) 42%, transparent); }
+.flow-edge-label { padding:2px 8px; border-radius:999px;
+  border:1px solid var(--color-base-300); background:var(--color-base-100);
+  color:var(--color-base-content); font-size:.625rem; font-weight:600;
+  text-align:center; white-space:nowrap; max-width:96px; overflow:hidden;
+  text-overflow:ellipsis; box-shadow:0 2px 6px rgba(0,0,0,.05); }
+.flow-connector-svg { width:64px; height:16px; display:block; }
+/* Lightbox continuity strip */
+.lb-continuity { position:absolute; bottom:56px; left:50%; z-index:3;
+  transform:translateX(-50%); display:flex; flex-direction:column; gap:6px;
+  width:min(1240px,calc(100% - 24px)); padding:8px 12px;
+  border:1px solid var(--color-base-300); border-radius:10px;
+  background:var(--color-base-100); color:var(--color-base-content);
+  box-shadow:0 10px 30px rgba(0,0,0,.45); font-size:.72rem; }
+.lb-cont-row { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+.lb-cont-label { font-size:.625rem; font-weight:700; text-transform:uppercase;
+  letter-spacing:.07em; opacity:.55; flex-shrink:0; min-width:54px; }
+.lb-cont-pills { display:flex; align-items:center; gap:4px; flex-wrap:wrap; }
+.lb-pill { padding:2px 8px; border:1px solid var(--color-base-300); border-radius:999px;
+  background:transparent; color:inherit; font-size:.6875rem; cursor:pointer; }
+.lb-pill:hover { background:var(--color-base-200); }
+.lb-pill.active { background:var(--color-base-content); color:var(--color-base-100);
+  border-color:var(--color-base-content); font-weight:600; }
+.lb-shell[data-has-continuity="true"] .lb-stage { padding-bottom:164px; }
+.lb-shell[data-has-continuity="true"] .lb-image { max-height:calc(100vh - 280px); }
 /* Responsive */
 @media(max-width:1100px) {
   .topbar-inner { flex-wrap:wrap; }
@@ -394,6 +546,7 @@ details.license summary { font-size:.75rem; cursor:pointer; }
 <details class="filter-menu" id="kind-menu"><summary class="btn btn-sm btn-ghost">Kind<span class="filter-dot"></span></summary><div class="filter-popover">$kind_menu_items</div></details>
 <details class="filter-menu" id="display-menu"><summary class="btn btn-sm btn-ghost">Display<span class="filter-dot"></span></summary><div class="filter-popover">$display_items<div class="filter-footer"><button type="button" class="btn btn-xs btn-ghost" id="display-reset">Reset</button><button type="button" class="btn btn-xs" data-close-menus>Done</button></div></div></details>
 </div>
+<div class="segmented" id="view-mode-switch" role="group" aria-label="Gallery view"$flows_switch_hidden><button type="button" data-view-mode="catalog" class="active" aria-pressed="true">Catalog</button><button type="button" data-view-mode="flows" aria-pressed="false">Flows</button></div>
 <div class="segmented" role="group" aria-label="Thumbnail size"><button type="button" data-size="s" aria-label="Small thumbnails">S</button><button type="button" data-size="m" class="active" aria-label="Medium thumbnails">M</button><button type="button" data-size="l" aria-label="Large thumbnails">L</button></div>
 <button type="button" class="btn btn-sm" id="overview-open" data-overview-open>Overview</button>
 </div>
@@ -411,8 +564,11 @@ $sidebar_items
 $attention_banner
 <span class="order-hint metadata" title="Buckets → kind → variant band → component → state">Order: variant → component → state</span>
 </div>
+<section id="flows-view" class="flows-view" hidden aria-label="User flows">$flows_html</section>
+<div id="catalog-view">
 $empty_state
 $sections
+</div>
 </main>
 </div>
 <footer class="page-footer">
@@ -421,7 +577,7 @@ $sections
 </footer>
 <dialog id="overview-dialog" class="overview-dialog" aria-label="Snapshot overview">
 <div class="overview-shell">
-<header class="overview-head"><div><h2>Snapshot overview</h2><p class="metadata">Generated: $generated · $environment · Git commit: $commit</p></div><form method="dialog"><button type="submit" class="btn btn-sm btn-circle" aria-label="Close overview">X</button></form></header>
+<header class="overview-head"><div><h2>Snapshot overview</h2><p class="metadata">Generated: $generated · $environment · Git commit: $commit</p></div><button type="button" class="btn btn-sm btn-circle" data-dialog-close aria-label="Close overview">&times;</button></header>
 <div class="overview-body">
 <section class="overview-section"><h3>Needs attention</h3><ul class="attention-list">$attention</ul></section>
 <section class="overview-section"><h3>Order</h3><p class="metadata">Buckets → Screens / Sheets &amp; Alerts / Components → variant bands (iPhone · Light default, iPhone · Light · Large font, iPhone · Dark, iPhone · Dark · Large font, iPad · Light, …) → component → state. Unknown variants are listed last.<br>Component cards can be viewed in <strong>Compact</strong> layout (dense column flow, per-band ordinals hidden) or <strong>Ordered</strong> layout (row-major grid with visible per-band ordinals 01, 02, …). Switch under Display → Layout.</p></section>
@@ -442,11 +598,12 @@ $sections
 <a class="btn btn-xs btn-ghost" id="lb-download" download>Download</a>
 <button type="button" class="btn btn-xs btn-ghost" id="lb-zoom" title="Toggle fit / actual size">Fit</button>
 <div class="lb-nav"><button type="button" class="btn btn-xs btn-circle" id="lb-prev" aria-label="Previous snapshot">&lsaquo;</button><span id="lb-counter" class="metadata"></span><button type="button" class="btn btn-xs btn-circle" id="lb-next" aria-label="Next snapshot">&rsaquo;</button></div>
-<form method="dialog"><button type="submit" class="btn btn-xs btn-circle" aria-label="Close preview">X</button></form>
+<button type="button" class="btn btn-xs btn-circle" data-dialog-close aria-label="Close preview">&times;</button>
 </div>
 </header>
 <nav id="lb-tabs" class="lb-tabs" hidden aria-label="Comparison views"></nav>
 <div id="lb-stage" class="lb-stage" data-zoom="fit"></div>
+<div id="lb-continuity" class="lb-continuity" hidden aria-label="State and flow navigation"></div>
 <footer class="lb-foot"><code id="lb-id"></code><span id="lb-bucket" class="metadata"></span></footer>
 </div>
 </dialog>
@@ -475,12 +632,15 @@ $sections
 
   var dataNode = byId('snapshot-data');
   var items = [];
+  var flowsData = [];
   if (dataNode) {
     try {
       var payload = JSON.parse(dataNode.textContent || '{}');
       if (payload && Array.isArray(payload.items)) items = payload.items;
+      if (payload && Array.isArray(payload.flows)) flowsData = payload.flows;
     } catch (error) {
       items = [];
+      flowsData = [];
     }
   }
   var byAnchor = new Map();
@@ -528,6 +688,215 @@ $sections
       ? 'ordered' : 'compact';
   } catch (error) { }
   setLayout(savedLayout, false);
+
+  var catalogView = byId('catalog-view');
+  var flowsView = byId('flows-view');
+  var viewSwitch = byId('view-mode-switch');
+  var viewButtons = Array.prototype.slice.call(document.querySelectorAll('[data-view-mode]'));
+  var sidebarNode = byId('bucket-sidebar');
+  var resultBarNode = byId('result-bar');
+  var flowsById = new Map();
+  flowsData.forEach(function (flow) { flowsById.set(flow.id, flow); });
+
+  function drawFlowGraph(graphNode) {
+    var flow = flowsById.get(graphNode.getAttribute('data-flow-graph'));
+    var svg = graphNode.querySelector('.flow-edges-svg');
+    var labelsBox = graphNode.querySelector('.flow-edge-labels');
+    if (!flow || !svg || !labelsBox) return;
+    var graphRect = graphNode.getBoundingClientRect();
+    if (!graphRect.width || !graphRect.height) return;
+    svg.setAttribute('viewBox', '0 0 ' + graphRect.width + ' ' + graphRect.height);
+    svg.textContent = '';
+    labelsBox.textContent = '';
+    var frames = new Map();
+    graphNode.querySelectorAll('[data-flow-node]').forEach(function (el) {
+      var frame = el.querySelector('.flow-step-frame') || el;
+      var r = frame.getBoundingClientRect();
+      frames.set(el.getAttribute('data-flow-node'), {
+        left: r.left - graphRect.left,
+        right: r.right - graphRect.left,
+        top: r.top - graphRect.top,
+        bottom: r.bottom - graphRect.top,
+        cx: (r.left + r.right) / 2 - graphRect.left,
+        cy: (r.top + r.bottom) / 2 - graphRect.top
+      });
+    });
+    var NS = 'http://www.w3.org/2000/svg';
+    (flow.edges || []).forEach(function (edge) {
+      var a = frames.get(edge.from);
+      var b = frames.get(edge.to);
+      if (!a || !b) return;
+      var sameCol = Math.abs(a.cx - b.cx) < 20;
+      var x1, y1, x2, y2, d, midX, midY, angle;
+      if (sameCol) {
+        var goingDown = b.cy >= a.cy;
+        x1 = a.cx;
+        y1 = goingDown ? a.bottom + 4 : a.top - 4;
+        x2 = b.cx;
+        y2 = goingDown ? b.top - 6 : b.bottom + 6;
+        d = 'M ' + x1 + ' ' + y1 + ' L ' + x2 + ' ' + y2;
+        midX = (x1 + x2) / 2;
+        midY = (y1 + y2) / 2;
+        angle = goingDown ? Math.PI / 2 : -Math.PI / 2;
+      } else {
+        var goingRight = b.cx >= a.cx;
+        x1 = goingRight ? a.right + 4 : a.left - 4;
+        y1 = a.cy;
+        x2 = goingRight ? b.left - 6 : b.right + 6;
+        y2 = b.cy;
+        var dx = Math.max(40, Math.abs(x2 - x1) * 0.48);
+        var cx1 = goingRight ? x1 + dx : x1 - dx;
+        var cx2 = goingRight ? x2 - dx : x2 + dx;
+        d = 'M ' + x1 + ' ' + y1 + ' C ' + cx1 + ' ' + y1 + ', ' + cx2 + ' ' + y2 + ', ' + x2 + ' ' + y2;
+        // Cubic Bezier midpoint at t=0.5.
+        midX = 0.125 * x1 + 0.375 * cx1 + 0.375 * cx2 + 0.125 * x2;
+        midY = 0.125 * y1 + 0.375 * y1 + 0.375 * y2 + 0.125 * y2;
+        angle = Math.atan2(y2 - y2, x2 - cx2);
+      }
+      var path = document.createElementNS(NS, 'path');
+      path.setAttribute('d', d);
+      path.setAttribute('class', 'flow-edge-path');
+      path.setAttribute('data-style', edge.style || 'primary');
+      path.setAttribute('data-from', edge.from);
+      path.setAttribute('data-to', edge.to);
+      svg.appendChild(path);
+      var tip = 7;
+      var wing = 4.2;
+      var p1x = x2;
+      var p1y = y2;
+      var p2x = x2 - tip * Math.cos(angle) - wing * Math.sin(angle);
+      var p2y = y2 - tip * Math.sin(angle) + wing * Math.cos(angle);
+      var p3x = x2 - tip * Math.cos(angle) + wing * Math.sin(angle);
+      var p3y = y2 - tip * Math.sin(angle) - wing * Math.cos(angle);
+      var arrow = document.createElementNS(NS, 'polygon');
+      arrow.setAttribute('points', p1x + ',' + p1y + ' ' + p2x + ',' + p2y + ' ' + p3x + ',' + p3y);
+      arrow.setAttribute('class', 'flow-edge-arrow');
+      arrow.setAttribute('data-from', edge.from);
+      arrow.setAttribute('data-to', edge.to);
+      svg.appendChild(arrow);
+      if (edge.label) {
+        var tag = document.createElement('span');
+        tag.className = 'flow-edge-tag';
+        tag.textContent = edge.label;
+        tag.style.left = midX + 'px';
+        tag.style.top = midY + 'px';
+        tag.setAttribute('data-from', edge.from);
+        tag.setAttribute('data-to', edge.to);
+        labelsBox.appendChild(tag);
+      }
+    });
+  }
+
+  function layoutAllFlowGraphs() {
+    if (!flowsView || flowsView.hidden) return;
+    Array.prototype.forEach.call(document.querySelectorAll('.flow-graph'), function (graph) {
+      if (graph.closest('.flow-card') && graph.closest('.flow-card').hidden) return;
+      drawFlowGraph(graph);
+    });
+  }
+
+  Array.prototype.forEach.call(document.querySelectorAll('.flow-graph'), function (graph) {
+    graph.querySelectorAll('[data-flow-node]').forEach(function (nodeEl) {
+      var nodeId = nodeEl.getAttribute('data-flow-node');
+      nodeEl.addEventListener('mouseenter', function () {
+        graph.classList.add('has-hover');
+        graph.querySelectorAll('[data-from],[data-to]').forEach(function (el) {
+          var active = el.getAttribute('data-from') === nodeId || el.getAttribute('data-to') === nodeId;
+          el.classList.toggle('is-active', active);
+        });
+      });
+      nodeEl.addEventListener('mouseleave', function () {
+        graph.classList.remove('has-hover');
+        graph.querySelectorAll('.is-active').forEach(function (el) {
+          el.classList.remove('is-active');
+        });
+      });
+    });
+  });
+
+  window.addEventListener('resize', function () {
+    window.requestAnimationFrame(layoutAllFlowGraphs);
+  });
+
+  function setViewMode(mode, persist) {
+    var showFlows = mode === 'flows' && flowsView && flowsView.children.length > 0;
+    if (catalogView) catalogView.hidden = showFlows;
+    if (flowsView) flowsView.hidden = !showFlows;
+    if (sidebarNode) sidebarNode.hidden = showFlows;
+    if (resultBarNode) resultBarNode.hidden = showFlows;
+    document.body.dataset.viewMode = showFlows ? 'flows' : 'catalog';
+    viewButtons.forEach(function (button) {
+      var active = button.getAttribute('data-view-mode') === (showFlows ? 'flows' : 'catalog');
+      button.classList.toggle('active', active);
+      button.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+    if (showFlows) {
+      window.requestAnimationFrame(layoutAllFlowGraphs);
+    }
+    if (persist) {
+      try { window.localStorage.setItem('snapshot-gallery-view', showFlows ? 'flows' : 'catalog'); } catch (error) { }
+    }
+  }
+  viewButtons.forEach(function (button) {
+    button.addEventListener('click', function () {
+      setViewMode(button.getAttribute('data-view-mode'), true);
+    });
+  });
+  if (viewSwitch && !viewSwitch.hidden) {
+    var requestedView = new URLSearchParams(window.location.search).get('view');
+    var initialView = requestedView === 'flows' || requestedView === 'catalog'
+      ? requestedView : 'catalog';
+    if (!requestedView) {
+      try {
+        if (window.localStorage.getItem('snapshot-gallery-view') === 'flows') {
+          initialView = 'flows';
+        }
+      } catch (error) { }
+    }
+    setViewMode(initialView, false);
+  }
+
+  Array.prototype.forEach.call(document.querySelectorAll('.flow-nav-pill'), function (pill) {
+    pill.addEventListener('click', function () {
+      var selected = pill.getAttribute('data-flow-filter') || '';
+      Array.prototype.forEach.call(document.querySelectorAll('.flow-nav-pill'), function (other) {
+        var active = other === pill;
+        other.classList.toggle('active', active);
+        other.setAttribute('aria-pressed', active ? 'true' : 'false');
+      });
+      Array.prototype.forEach.call(document.querySelectorAll('.flow-card'), function (card) {
+        var match = !selected || card.getAttribute('data-flow-id') === selected;
+        card.hidden = !match;
+      });
+      window.requestAnimationFrame(layoutAllFlowGraphs);
+    });
+  });
+
+  Array.prototype.forEach.call(document.querySelectorAll('.flow-state-pill'), function (pill) {
+    pill.addEventListener('click', function () {
+      var step = pill.closest('.flow-step');
+      if (!step) return;
+      var anchor = pill.getAttribute('data-flow-state') || '';
+      var src = pill.getAttribute('data-flow-image') || '';
+      var label = pill.getAttribute('data-flow-label') || '';
+      var preview = step.querySelector('.flow-step-preview');
+      if (preview && anchor) preview.setAttribute('data-flow-open', anchor);
+      var img = step.querySelector('.flow-step-img');
+      if (img && src) {
+        img.classList.add('is-swapping');
+        img.setAttribute('src', src);
+        img.setAttribute('alt', label);
+        window.setTimeout(function () { img.classList.remove('is-swapping'); }, 120);
+      }
+      var stateNode = step.querySelector('.flow-step-active-state');
+      if (stateNode) stateNode.textContent = label;
+      step.querySelectorAll('.flow-state-pill').forEach(function (other) {
+        var active = other === pill;
+        other.classList.toggle('active', active);
+        other.setAttribute('aria-pressed', active ? 'true' : 'false');
+      });
+    });
+  });
   var statusLabels = { matched: 'Matched', changed: 'Changed', failed: 'Failed', new: 'New' };
   var statusClasses = {
     matched: 'badge-success', changed: 'badge-warning',
@@ -839,6 +1208,7 @@ $sections
         other.classList.toggle('active', other === button);
       });
       try { window.localStorage.setItem('snapshot-gallery-size', size); } catch (error) { }
+      window.requestAnimationFrame(layoutAllFlowGraphs);
     });
   });
   try {
@@ -855,9 +1225,22 @@ $sections
       if (overviewDialog && !overviewDialog.open) overviewDialog.showModal();
     });
   });
+  if (overviewDialog) {
+    overviewDialog.addEventListener('click', function (event) {
+      if (event.target === overviewDialog) overviewDialog.close();
+    });
+  }
+  Array.prototype.forEach.call(document.querySelectorAll('[data-dialog-close]'), function (button) {
+    button.addEventListener('click', function () {
+      var dialog = button.closest('dialog');
+      if (dialog && dialog.open) dialog.close();
+    });
+  });
 
   var lightbox = byId('lightbox');
+  var lbShell = lightbox ? lightbox.querySelector('.lb-shell') : null;
   var stage = byId('lb-stage');
+  var continuityNode = byId('lb-continuity');
   var titleNode = byId('lb-title');
   var statusNode = byId('lb-status');
   var tagsNode = byId('lb-tags');
@@ -980,6 +1363,99 @@ $sections
     updateDownload(source);
   }
 
+  function jumpLightboxTo(anchor) {
+    var target = byAnchor.get(anchor);
+    if (!target) return;
+    current = target;
+    currentView = (current.status === 'changed' || current.status === 'failed') &&
+      (current.actual || current.diff) ? 'actual' : 'single';
+    renderLightbox();
+    try { window.history.replaceState(null, '', '#' + anchor); } catch (error) { }
+  }
+
+  function renderContinuity(item) {
+    if (!continuityNode) return;
+    continuityNode.textContent = '';
+    var hasRows = false;
+    function addRow(label, builder) {
+      var row = document.createElement('div');
+      row.className = 'lb-cont-row';
+      var title = document.createElement('span');
+      title.className = 'lb-cont-label';
+      title.textContent = label;
+      var pills = document.createElement('div');
+      pills.className = 'lb-cont-pills';
+      builder(pills);
+      if (pills.children.length > 0) {
+        row.appendChild(title);
+        row.appendChild(pills);
+        continuityNode.appendChild(row);
+        hasRows = true;
+      }
+    }
+    var states = Array.isArray(item.states) ? item.states : [];
+    if (states.length > 1) {
+      addRow('States', function (pills) {
+        states.forEach(function (entry) {
+          var btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'lb-pill' + (entry.anchor === item.anchor ? ' active' : '');
+          btn.textContent = entry.state;
+          btn.addEventListener('click', function () { jumpLightboxTo(entry.anchor); });
+          pills.appendChild(btn);
+        });
+      });
+    }
+    var variants = Array.isArray(item.variants) ? item.variants : [];
+    if (variants.length > 1) {
+      addRow('Variants', function (pills) {
+        variants.forEach(function (entry) {
+          var btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'lb-pill' + (entry.anchor === item.anchor ? ' active' : '');
+          btn.textContent = entry.label;
+          btn.addEventListener('click', function () { jumpLightboxTo(entry.anchor); });
+          pills.appendChild(btn);
+        });
+      });
+    }
+    var flow = item.flow;
+    var prevLinks = flow && Array.isArray(flow.prev) ? flow.prev : [];
+    var nextLinks = flow && Array.isArray(flow.next) ? flow.next : [];
+    var sheetLinks = flow && Array.isArray(flow.sheets) ? flow.sheets : [];
+    if (prevLinks.length || nextLinks.length || sheetLinks.length) {
+      addRow('Flow', function (pills) {
+        prevLinks.forEach(function (link) {
+          var prevBtn = document.createElement('button');
+          prevBtn.type = 'button';
+          prevBtn.className = 'lb-pill';
+          prevBtn.textContent = '← ' + link.title;
+          prevBtn.addEventListener('click', function () { jumpLightboxTo(link.anchor); });
+          pills.appendChild(prevBtn);
+        });
+        nextLinks.forEach(function (link) {
+          var nextBtn = document.createElement('button');
+          nextBtn.type = 'button';
+          nextBtn.className = 'lb-pill';
+          var edge = link.action ? ' (' + link.action + ')' : '';
+          nextBtn.textContent = link.title + edge + ' →';
+          nextBtn.addEventListener('click', function () { jumpLightboxTo(link.anchor); });
+          pills.appendChild(nextBtn);
+        });
+        sheetLinks.forEach(function (sheet) {
+          var sheetBtn = document.createElement('button');
+          sheetBtn.type = 'button';
+          sheetBtn.className = 'lb-pill';
+          sheetBtn.textContent = '↳ ' + sheet.title;
+          sheetBtn.addEventListener('click', function () { jumpLightboxTo(sheet.anchor); });
+          pills.appendChild(sheetBtn);
+        });
+      });
+    }
+    continuityNode.hidden = !hasRows;
+    if (lbShell) lbShell.dataset.hasContinuity = hasRows ? 'true' : 'false';
+  }
+
   function renderLightbox() {
     if (!current) return;
     var item = current;
@@ -1018,6 +1494,7 @@ $sections
     if (activeViews.indexOf(currentView) === -1) currentView = activeViews[0];
     renderTabs(item);
     renderStage();
+    renderContinuity(item);
     stage.dataset.zoom = 'fit';
     if (zoomButton) zoomButton.textContent = 'Fit';
     var position = orderedAnchors.indexOf(item.anchor);
@@ -1064,6 +1541,11 @@ $sections
       openLightbox(thumb.getAttribute('data-snapshot'));
     });
   });
+  Array.prototype.forEach.call(document.querySelectorAll('[data-flow-open]'), function (node) {
+    node.addEventListener('click', function () {
+      openLightbox(node.getAttribute('data-flow-open'));
+    });
+  });
   Array.prototype.forEach.call(document.querySelectorAll('[data-attention]'), function (button) {
     button.addEventListener('click', function () {
       if (overviewDialog && overviewDialog.open) overviewDialog.close();
@@ -1086,6 +1568,15 @@ $sections
       if (target && target.tagName === 'INPUT') return;
       if (event.key === 'ArrowLeft') step(-1);
       if (event.key === 'ArrowRight') step(1);
+      if ((event.key === 'ArrowUp' || event.key === 'ArrowDown') && current &&
+          Array.isArray(current.states) && current.states.length > 1) {
+        event.preventDefault();
+        var idx = current.states.findIndex(function (entry) { return entry.anchor === current.anchor; });
+        var delta = event.key === 'ArrowDown' ? 1 : -1;
+        if (idx >= 0 && idx + delta >= 0 && idx + delta < current.states.length) {
+          jumpLightboxTo(current.states[idx + delta].anchor);
+        }
+      }
     });
     lightbox.addEventListener('click', function (event) {
       if (event.target === lightbox) lightbox.close();
