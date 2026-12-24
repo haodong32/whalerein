@@ -6,7 +6,7 @@
 |---|---|---|
 | Unit | Module behavior, validation, state transitions and errors. | Native toolchains and isolated fixtures. |
 | Integration | Protocol compatibility, SQLite storage, WebSocket transport, CLI-to-Rust-Host journeys and pinned DSH/browser tests. | Independent Linux Docker container. |
-| Snapshot (iOS goldens) | Pixel/layout regressions of SwiftUI screens and components rendered offline at fixed traits. | macOS, Xcode and a simulator; `Snapshot` test plan only. |
+| Snapshot (iOS & Hub goldens) | Pixel/layout regressions of iOS SwiftUI and Hub Svelte screens, sheets/modals, and components at fixed traits/viewports. | iOS: macOS + Xcode simulator (`Snapshot` plan); Hub: Node + Playwright (`hub-snapshot`). |
 | Release | Target DSH versions/configurations, platform SecretStore, production TLS and deployment. | Actual target environments. |
 
 Pinned Linux integration covers the repository's test profiles. Release
@@ -28,7 +28,7 @@ risk:
 | `transport` | The real WebSocket data plane, TLS, handshake and in-process channel enforcement. | Single infrastructure boundary. |
 | `chain` | Multi-process CLI ↔ Access ↔ WebSocket ↔ Rust Host flows, multi-node operations, restart/disconnect/race recovery. | Use for product journeys whose primary behavior is the CLI, transport or Host. |
 | `native-dsh` | Real DSH adapter contracts, real DSH streaming/approval/recovery, Playwright browser UI, bundle provenance. | Highest cost; do not duplicate generic protocol, pairing, revocation or state-machine matrices here. |
-| iOS golden snapshots (`ios-snapshot`) | Visual regressions of `apps/ios/WhaleRein` screens, sheets and components across the seven UI buckets, fixed traits and dark/iPad/large-font samples. | Separate `Snapshot` plan, never mixed into `ios-unit` coverage or the `--fast` loop; record from a reviewed baseline change only. |
+| Client golden snapshots (`ios-snapshot`, `hub-snapshot`) | Visual regressions of `apps/ios/WhaleRein` (7 buckets) and `host/desktop/ui` (4 buckets) across screens, sheets/modals, components, dark mode, and compact/wide sizes. | Required for new or modified client UI; isolated from unit coverage gates; record only reviewed baseline changes and verify determinism. |
 
 - Test cross-cutting middleware (auth/revocation, deduplication, redaction) once
   in middleware/router unit tests plus 1–2 end-to-end smokes; do not copy
@@ -57,7 +57,7 @@ Choose integration targets by changed behavior, not directory count:
   `./repo test core` for Core state/cache persistence).
 - WebSocket/TLS connections, transport framing or reconnects: `./repo test transport` (add `chain` if end-to-end recovery is affected).
 - CLI/Access/Host request flow, approval, deduplication or recovery: `./repo test chain --only TEXT` during iteration, then `./repo test chain`.
-- SwiftUI layout, color or copy changes in `apps/ios` views and components: `./repo test ios-snapshot --only <Component>Snapshots` and review the gallery; record only intentional baseline changes.
+- Client UI layout, color, copy, or navigation changes: `./repo test ios-snapshot --only <Suite>` (`apps/ios`) or `./repo test hub-snapshot --only <Pattern>` (`host/desktop/ui`), update `tools/repo/src/repo/reports/snapshot_flows.py` when screen transitions change, and visually inspect via `./repo report snapshots --serve`. Record only intentional baseline changes.
 - Real DSH adapter, session or browser interactions: `./repo test native-dsh`.
 - Complete Linux integration (`./repo test integration`): reserve for release validation or cross-group risks that narrower targets cannot prove.
 
@@ -108,20 +108,26 @@ builds still run there, while only the listed platforms run tests and coverage.
   locked or headless login keychain cannot stall or silently pass them; CI and
   any local run that should exercise the real keychain must set the variable in
   an unlocked session.
-- **iOS golden snapshots**: `./repo test ios-snapshot` builds the `Snapshot`
-  test plan on the `WhaleReinSnapshot` scheme and renders the seven UI buckets
-  with `swift-snapshot-testing`. It is fully isolated from `ios-unit`, the Unit
-  plan, `./repo test ios-unit --fast` and the 90% coverage gate. Record or update
-  baselines with `RECORD_SNAPSHOTS=1 ./repo test ios-snapshot [--only TEXT]`, then
-  rerun without the variable to verify determinism. Each run refreshes
-  `.local-docs/snapshots/index.html` (view it directly via `file://`, or use
-  `./repo report snapshots [--bundle-images]` to regenerate it). Golden PNGs live
-  under `apps/ios/WhaleReinSnapshotTests/__Snapshots__/` and are tracked by Git
-  LFS. To keep the baselines off ordinary jobs, CI checkouts skip LFS smudging
-  and fetch only the small assets each lane builds (`git lfs pull --include=...`).
-  The snapshot lane is run locally on demand and is not currently wired as a CI
-  job until the baselines stabilise. See
-  [tools/repo/README.md](../tools/repo/README.md#snapshot-tests).
+- **Client golden snapshots (`ios-snapshot` & `hub-snapshot`)**:
+  - **iOS**: `./repo test ios-snapshot [--record] [--only TEXT]` runs the isolated
+    `Snapshot` plan (`WhaleReinSnapshot`) with `swift-snapshot-testing` (never mixed
+    into `ios-unit` or 90% coverage). Full screens and sheets capture realistic
+    safe areas, luminance-adaptive status bar/Home Indicator chrome, and parent
+    screen context (`assertSnapshotSheet` / `assertSnapshotAlert`). Baselines live
+    under `apps/ios/WhaleReinSnapshotTests/__Snapshots__/` (Git LFS).
+  - **Hub**: `./repo test hub-snapshot [--record] [--only TEXT]` runs Playwright +
+    `pngjs` against Vite `hub-fixtures` with frozen clock/locale/animations across
+    `hub-01-settings` … `hub-04-enroll-modal` (`desktop_light`, `desktop_dark`,
+    `narrow_light`). Baselines live under `host/desktop/ui/test/__Snapshots__/`
+    (Git LFS).
+  - **Unified gallery & flows**: every snapshot run refreshes the lightweight
+    multi-platform gallery at `.local-docs/snapshots/index.html` (combining all
+    platforms in `All / Hub / iOS` and `Catalog / Flows` views). Preview locally
+    with `./repo report snapshots --serve` (loads original PNGs over `127.0.0.1`),
+    or export a single self-contained file with `--embed-images`. Keep `Flows`
+    nodes in `tools/repo/src/repo/reports/snapshot_flows.py` limited to real
+    user-visible `screen` and `sheet` surfaces. See
+    [tools/repo/README.md](../tools/repo/README.md#snapshot-tests).
 - **Android**: `android-state` (JDK-only) runs on ordinary PRs; `android-bridge-jvm`,
   `android-ui`, `android-integration` and `android-performance` are opt-in. Missing
   SDK/device exits with prerequisite status `3`. See

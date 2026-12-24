@@ -14,6 +14,7 @@
 
 - **Worktree per task:** Start every edit, review, or doc task in a fresh worktree on a unique `codex/` branch (`wt switch --create "$branch" --base "$base"` when `wt` is available and non-interactive; otherwise `git worktree add`). Read-only questions need no worktree.
 - **Use `./repo` for monorepo tasks:** Run `./repo plan` to pick the smallest affected checks, iterate with `./repo check TARGET` and `./repo test TARGET --only TEXT`, and finish with affected-project unit tests and ≥90% coverage per package/crate.
+- **UI changes require golden snapshots:** Any new or modified screen, sheet, modal, or component state in `apps/ios` or `host/desktop/ui` must add or update its golden snapshots (`ios-snapshot` / `hub-snapshot`), update `snapshot_flows.py` if navigation changes, and be visually reviewed via `./repo report snapshots --serve`. See [docs/testing.md](docs/testing.md).
 - **Keep working artifacts untracked:** Put temporary plans and acceptance notes in `.local-docs/plans/` and `.local-docs/acceptance/`.
 
 ## Context pointers
