@@ -228,6 +228,8 @@ def specs_for_target(target):
     if target.kind in ("integration", "proto"):
         return specs_for(target.kind)
     base = [spec for spec in TOOL_SPECS if spec.name in ("uv", "git")]
+    if target.kind == "hub-snapshot":
+        return [*base, *(spec for spec in TOOL_SPECS if spec.name in ("node", "pnpm"))]
     if target.kind == "android":
         names = ("java", "adb")
         if target.name == "android-bridge-jvm":

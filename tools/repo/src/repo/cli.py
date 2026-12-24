@@ -681,8 +681,33 @@ def dispatch(args, root, runner):
             return testing.saved_test_result(result, runner.out)
         if args.fast and (kind != "ios" or target.name != "ios-unit"):
             raise UsageError("--fast is only supported for ios-unit")
-        if args.record and (kind != "ios" or target.name != "ios-snapshot"):
-            raise UsageError("--record is only supported for ios-snapshot")
+        if args.record and target.name not in ("ios-snapshot", "hub-snapshot"):
+            raise UsageError("--record is only supported for ios-snapshot and hub-snapshot")
+        if kind == "hub-snapshot":
+            import os
+
+            from .reports import snapshot_html
+
+            command = [
+                "node",
+                "--test",
+                "--test-concurrency=1",
+                "--test-reporter=spec",
+                *(["--test-name-pattern", args.only] if args.only else []),
+                "test/snapshots/index.test.mjs",
+            ]
+            env = dict(os.environ)
+            env["WHALEREIN_SNAPSHOT_REPO_ROOT"] = str(root)
+            if args.record or env.get("RECORD_SNAPSHOTS") == "1":
+                env["WHALEREIN_SNAPSHOT_RECORD"] = "1"
+            completed = runner.run(command, root / "host/desktop/ui", env=env)
+            gallery = snapshot_html.render(root, embed_images=True)
+            runner.out.info("Snapshot gallery: " + gallery["html"])
+            return {
+                "target": target.name,
+                "returncode": completed.returncode,
+                "gallery": gallery,
+            }, completed.returncode
         if kind == "ios":
             if any(
                 (

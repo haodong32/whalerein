@@ -1114,3 +1114,80 @@ def test_snapshot_gallery_builds_ios_flows_and_lightbox_continuity(tmp_path, mon
 
     sessions = by_id["ios/03-sessions/screen/session-list/content__iphone_light"]
     assert [sheet["title"] for sheet in sessions["flow"]["sheets"]] == ["New session"]
+
+
+def test_snapshot_gallery_merges_multi_platform_runs_and_hub_flows(tmp_path, monkeypatch):
+    monkeypatch.delenv("WHALEREIN_SNAPSHOT_ARTIFACT_ROOT", raising=False)
+    monkeypatch.delenv("WHALEREIN_SNAPSHOT_REFERENCE_ROOT", raising=False)
+    root = tmp_path / "worktree"
+    artifacts = root / ".local-docs/snapshots"
+    (artifacts / "runs").mkdir(parents=True)
+    (artifacts / "results").mkdir(parents=True)
+
+    ios_rec = _record(
+        "02-onboarding", "screen", "cloud-welcome", "signed-out", "iphone_light", "matched"
+    )
+    hub_settings = _record(
+        "hub-01-settings",
+        "screen",
+        "settings",
+        "cloud-ready",
+        "desktop_light",
+        "matched",
+        platform="hub",
+        id="hub/hub-01-settings/screen/settings/cloud-ready__desktop_light",
+        reference="host/desktop/ui/test/__Snapshots__/hub-01-settings/screen/settings/cloud-ready__desktop_light.png",
+        actual=".local-docs/snapshots/latest/hub/hub-01-settings/screen/settings/cloud-ready__desktop_light.png",
+    )
+    hub_enroll = _record(
+        "hub-04-enroll-modal",
+        "sheet",
+        "enroll-modal",
+        "empty",
+        "desktop_light",
+        "matched",
+        platform="hub",
+        id="hub/hub-04-enroll-modal/sheet/enroll-modal/empty__desktop_light",
+        reference="host/desktop/ui/test/__Snapshots__/hub-04-enroll-modal/sheet/enroll-modal/empty__desktop_light.png",
+        actual=".local-docs/snapshots/latest/hub/hub-04-enroll-modal/sheet/enroll-modal/empty__desktop_light.png",
+    )
+    for rec in (ios_rec, hub_settings, hub_enroll):
+        _write(root / rec["reference"])
+    (artifacts / "results/ios.jsonl").write_text(json.dumps(ios_rec) + "\n")
+    (artifacts / "results/hub.jsonl").write_text(
+        json.dumps(hub_settings) + "\n" + json.dumps(hub_enroll) + "\n"
+    )
+    (artifacts / "runs/ios.json").write_text(
+        json.dumps(
+            {
+                "schemaVersion": 1,
+                "platform": "ios",
+                "mode": "verify",
+                "runConfiguration": {"xcode": "Xcode 27.3"},
+            }
+        )
+    )
+    (artifacts / "runs/hub.json").write_text(
+        json.dumps(
+            {
+                "schemaVersion": 1,
+                "platform": "hub",
+                "mode": "verify",
+                "runConfiguration": {"chromium": "Chromium 140"},
+            }
+        )
+    )
+
+    outcome = snapshot_html.render(root)
+    page = (artifacts / "index.html").read_text()
+    embedded = json.loads(page.split('id="snapshot-data">', 1)[1].split("</script>", 1)[0])
+    by_id = {item["id"]: item for item in embedded["items"]}
+
+    assert outcome["platforms"] == ["hub", "ios"]
+    assert outcome["flows"] == 1
+    assert 'id="platform-switch" role="group" aria-label="Platform">' in page
+    assert 'id="flow-hub-overview"' in page
+    assert "Chromium 140" in page
+    assert "Xcode 27.3" in page
+    assert "./repo test hub-snapshot --only " in by_id[hub_settings["id"]]["reproduce"]
+    assert "./repo test ios-snapshot --only " in by_id[ios_rec["id"]]["reproduce"]

@@ -519,6 +519,59 @@ FLOW_DEFINITIONS: tuple[dict[str, object], ...] = (
             _edge("root", "placeholder", "Ready (split view)"),
         ],
     },
+    {
+        "id": "hub-overview",
+        "platform": "hub",
+        "title": "Hub windows & self-hosted pairing",
+        "description": (
+            "Main Hub settings window branching to Advanced diagnostics, "
+            "self-hosted server enrollment modal, and Standalone device pairing."
+        ),
+        "nodes": [
+            _node(
+                "settings",
+                "screen",
+                "settings",
+                title="Hub settings",
+                col=0,
+                row=0,
+                default_state="cloud-ready",
+            ),
+            _node(
+                "advanced",
+                "screen",
+                "advanced",
+                title="Advanced",
+                col=1,
+                row=0,
+                default_state="cloud",
+            ),
+            _node(
+                "enroll",
+                "sheet",
+                "enroll-modal",
+                title="Enroll server modal",
+                col=1,
+                row=1,
+                default_state="empty",
+            ),
+            _node(
+                "pairing",
+                "screen",
+                "pairing",
+                title="Pair a device",
+                col=2,
+                row=1,
+                default_state="waiting",
+            ),
+        ],
+        "edges": [
+            _edge("settings", "advanced", "Advanced"),
+            _edge("settings", "enroll", "Connect self-hosted", style="branch"),
+            _edge("enroll", "pairing", "Pair first phone", style="branch"),
+            _edge("advanced", "enroll", "Change server / CA", style="branch"),
+        ],
+    },
 )
 
 
