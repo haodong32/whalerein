@@ -560,7 +560,8 @@ impl HostRouter {
                 }
             };
             // `stage_scoped_authority` already enforces the immutable 32-byte
-            // proof key through the scope check, so this conversion cannot fail.
+            // proof key with an explicit comparison, so this conversion cannot
+            // fail.
             let Some(session_proof_public_key) =
                 <[u8; 32]>::try_from(authority.session_proof_public_key.as_slice()).ok()
             else {

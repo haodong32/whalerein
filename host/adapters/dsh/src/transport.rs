@@ -91,15 +91,25 @@ impl Shared {
                 return None;
             }
             let method = method.as_str()?.to_owned();
-            let params = object.get("params")?.clone();
-            if !params.is_object() {
-                return None;
-            }
+            // `params: null` and an absent member both mean "no parameters";
+            // only a non-object value is a malformed notification.
+            let params = match object.get("params") {
+                None | Some(Value::Null) => Value::Object(serde_json::Map::new()),
+                Some(params) if params.is_object() => params.clone(),
+                Some(_) => return None,
+            };
             let _ = self.notifications.send(Notification { method, params });
             return Some(());
         }
         let id = object.get("id")?.as_u64()?;
-        let response = match (object.get("result"), object.get("error")) {
+        // JSON `null` is absence: a serializer that emits `"error": null` for an
+        // unset member must not turn a successful reply into a dropped frame
+        // (which would leave the caller waiting for a reply already delivered).
+        // `result: null` remains a valid successful result.
+        let response = match (
+            object.get("result"),
+            object.get("error").filter(|error| !error.is_null()),
+        ) {
             (Some(result), None) => Ok(result.clone()),
             (None, Some(error)) => Err(serde_json::from_value(error.clone()).ok()?),
             _ => return None,
@@ -454,6 +464,57 @@ mod tests {
             rpc.request("closed", json!({})).await,
             Err(RpcFailure::Closed)
         ));
+    }
+
+    #[tokio::test]
+    async fn null_error_member_does_not_drop_a_successful_reply() {
+        let (client, peer) = tokio::io::duplex(1024);
+        let rpc = Arc::new(Transport::start(client));
+        let (reader, mut writer) = tokio::io::split(peer);
+        let mut reader = BufReader::new(reader);
+        let pending = tokio::spawn({
+            let rpc = Arc::clone(&rpc);
+            async move {
+                rpc.request_with_timeout("ok", json!({}), Duration::from_millis(1_500))
+                    .await
+            }
+        });
+        let frame = request_frame(&mut reader).await;
+        // A serializer that emits `"error": null` for an unset error member must
+        // not make a successful reply look malformed.
+        send_frame(
+            &mut writer,
+            json!({
+                "jsonrpc": "2.0",
+                "id": frame["id"],
+                "result": {"ok": true},
+                "error": null
+            }),
+        )
+        .await;
+        assert_eq!(
+            pending.await.unwrap().unwrap(),
+            json!({"ok": true}),
+            "a successful reply with a null error member must resolve the call"
+        );
+    }
+
+    #[tokio::test]
+    async fn null_params_notification_is_accepted() {
+        let (client, peer) = tokio::io::duplex(1024);
+        let rpc = Arc::new(Transport::start(client));
+        let (_, mut writer) = tokio::io::split(peer);
+        let mut notifications = rpc.notifications();
+        send_frame(
+            &mut writer,
+            json!({"jsonrpc": "2.0", "method": "session.event", "params": null}),
+        )
+        .await;
+        let notification = tokio::time::timeout(Duration::from_millis(1_500), notifications.recv())
+            .await
+            .expect("notification with null params must be delivered")
+            .expect("notification channel stays open");
+        assert_eq!(notification.method, "session.event");
     }
 
     #[tokio::test]

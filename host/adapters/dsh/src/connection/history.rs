@@ -14,6 +14,17 @@ const PROJECTED_CURSOR_PREFIX: &str = "dsh-projected:";
 const RETRY_SEED_PAGE_LIMIT: usize = 200;
 const RAW_BATCH_LIMIT: usize = 200;
 const MAX_RAW_BATCHES: usize = 6;
+/// A reverse page must begin on a turn boundary: a page that starts inside an
+/// assistant turn would return that turn as a partial message, and the older
+/// page would re-project the remaining segment under a different message id.
+/// Reaching the boundary can need far more raw batches than a normal page, so
+/// the chase has its own wider bound; a turn that cannot be completed inside it
+/// fails explicitly (`payload_too_large`) instead of leaking a splittable turn.
+const MAX_TURN_BATCHES: usize = 64;
+/// Byte ceiling for the raw-event buffer assembled while chasing a turn
+/// boundary so one oversized assistant turn cannot grow memory unboundedly
+/// before failing with `ResponseTooLarge`.
+const MAX_TURN_CHASE_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 struct AggregatedMessage {
@@ -520,7 +531,10 @@ impl DshConnection {
         if reverse && projection_windows {
             let byte_budget = byte_budget_for(max_bytes);
             let mut batches = 1usize;
-            while result.has_more && batches < MAX_RAW_BATCHES {
+            loop {
+                if !result.has_more {
+                    break;
+                }
                 let mut probe = Projection::default();
                 let aggregated = aggregate_turns(&result.events, &mut probe);
                 let total_bytes: usize = aggregated
@@ -528,11 +542,19 @@ impl DshConnection {
                     .map(|entry| estimated_message_bytes(&entry.message))
                     .sum();
                 let enough_messages = aggregated.len() >= limit || total_bytes >= byte_budget;
-                let needs_turn_start = !starts_on_turn_boundary(&result.events)
-                    && aggregated.len() <= limit
-                    && total_bytes < byte_budget;
-                if enough_messages && !needs_turn_start {
-                    break;
+                if starts_on_turn_boundary(&result.events) {
+                    // Keep gathering older raw batches only while the page is
+                    // short and the normal batch budget is not exhausted.
+                    if enough_messages || batches >= MAX_RAW_BATCHES {
+                        break;
+                    }
+                } else if batches >= MAX_TURN_BATCHES || total_bytes >= MAX_TURN_CHASE_BYTES {
+                    // The page would start inside an assistant turn or exceed
+                    // the turn-chase memory budget. Emitting a partial turn
+                    // would let the older page re-project another segment of
+                    // the same native turn under a new message id, so fail
+                    // explicitly (`payload_too_large`).
+                    return Err(AdapterError::ResponseTooLarge);
                 }
                 let Some(next_cursor) = result.next_cursor.clone() else {
                     break;
@@ -568,6 +590,13 @@ impl DshConnection {
                 result.next_cursor = older.next_cursor;
                 batches += 1;
             }
+            // A read that stopped exactly at the end of the native history may
+            // begin inside a turn whose start was never retained; there is no
+            // older page that could re-project it, so keep that terminal page.
+            // Any other mid-turn start would split the turn across pages.
+            if result.has_more && !starts_on_turn_boundary(&result.events) {
+                return Err(AdapterError::ResponseTooLarge);
+            }
         }
         let mut projection = self
             .seed_projection(session, &result, reverse, after_seq)
@@ -588,6 +617,16 @@ impl DshConnection {
                 next_cursor = Some(trimmed_cursor);
                 complete = false;
             }
+        }
+        // A source without the projected-window capability cannot hand out a
+        // continuation cursor for a trimmed page, and silently dropping rows
+        // would break cursor continuity. Turning one native event into several
+        // projected messages (a `step/end` cancelling retries seeded from an
+        // older page) can therefore exceed the caller's message bound. Writing
+        // an over-bound page would violate the ReadHistory contract Core
+        // enforces, so fail explicitly instead of returning it.
+        if messages.len() > limit {
+            return Err(AdapterError::ResponseTooLarge);
         }
         Ok(HistoryPage {
             head_cursor: result.head_seq.map(history_cursor),

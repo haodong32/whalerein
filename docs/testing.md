@@ -25,7 +25,7 @@ risk:
 |---|---|---|
 | Unit (default) | Validation, exit/error codes, HTTP contracts (`httptest`), quotas/expiry (fake clock), local SQLite cache recovery, state transitions, redaction, codec budgets. | Valid primary evidence for acceptance criteria; do not duplicate in integration. |
 | `protocol-vectors` | Cross-language Protobuf/SIGMA-I wire vectors and schema compatibility. | Offline; no services. |
-| `storage` / `transport` | Real PostgreSQL transactions/migrations; the real WebSocket data plane, TLS, handshake and in-process channel enforcement. | Single infrastructure boundary. |
+| `transport` | The real WebSocket data plane, TLS, handshake and in-process channel enforcement. | Single infrastructure boundary. |
 | `chain` | Multi-process CLI ↔ Access ↔ WebSocket ↔ Rust Host flows, multi-node operations, restart/disconnect/race recovery. | Use for product journeys whose primary behavior is the CLI, transport or Host. |
 | `native-dsh` | Real DSH adapter contracts, real DSH streaming/approval/recovery, Playwright browser UI, bundle provenance. | Highest cost; do not duplicate generic protocol, pairing, revocation or state-machine matrices here. |
 | iOS golden snapshots (`ios-snapshot`) | Visual regressions of `apps/ios/WhaleRein` screens, sheets and components across the seven UI buckets, fixed traits and dark/iPad/large-font samples. | Separate `Snapshot` plan, never mixed into `ios-unit` coverage or the `--fast` loop; record from a reviewed baseline change only. |
@@ -52,7 +52,9 @@ Run `./repo plan` to list the projects and commands affected by the current chan
 Choose integration targets by changed behavior, not directory count:
 
 - Protobuf schema, serialization or cross-language bindings: `./repo check proto` and `./repo test protocol`.
-- Storage transactions, persistence or migrations: `./repo test storage`.
+- Storage transactions, persistence or migrations: the owning unit target
+  (`./repo test access` for the node-local SQLite store and its migrations,
+  `./repo test core` for Core state/cache persistence).
 - WebSocket/TLS connections, transport framing or reconnects: `./repo test transport` (add `chain` if end-to-end recovery is affected).
 - CLI/Access/Host request flow, approval, deduplication or recovery: `./repo test chain --only TEXT` during iteration, then `./repo test chain`.
 - SwiftUI layout, color or copy changes in `apps/ios` views and components: `./repo test ios-snapshot --only <Component>Snapshots` and review the gallery; record only intentional baseline changes.
@@ -116,9 +118,9 @@ builds still run there, while only the listed platforms run tests and coverage.
   `./repo report snapshots [--bundle-images]` to regenerate it). Golden PNGs live
   under `apps/ios/WhaleReinSnapshotTests/__Snapshots__/` and are tracked by Git
   LFS. To keep the baselines off ordinary jobs, CI checkouts skip LFS smudging
-  and fetch only the small assets each lane builds (`git lfs pull --include=...`);
-  only the snapshot lane needs the ~30 MB of reference PNGs. CI keeps this lane
-  as a separate **non-blocking** job until the baselines stabilise. See
+  and fetch only the small assets each lane builds (`git lfs pull --include=...`).
+  The snapshot lane is run locally on demand and is not currently wired as a CI
+  job until the baselines stabilise. See
   [tools/repo/README.md](../tools/repo/README.md#snapshot-tests).
 - **Android**: `android-state` (JDK-only) runs on ordinary PRs; `android-bridge-jvm`,
   `android-ui`, `android-integration` and `android-performance` are opt-in. Missing
@@ -221,7 +223,7 @@ WHALEREIN_ACCEPTANCE_START_ACCESS='docker start whalerein-access' \
   issues a second command after the 60s scoped-authority lifetime and asserts
   the fresh relay happens before the Host request. The Core test harness has no
   combined Cloud-account + Access-relay + Host-channel fixture yet.
-- The container WebSocket suites run: `./repo test transport` passes 7/7 and
+- The container WebSocket suites run: `./repo test transport` passes 9/9 and
   `./repo test chain` passes 17/17 (CLI/Access/WebSocket/Host journeys,
   approvals, revocation, offline retry, ambiguous publish recovery, wait
   deadline, multi-node and attachments). The investigation fixed the real
@@ -258,8 +260,11 @@ WHALEREIN_ACCEPTANCE_START_ACCESS='docker start whalerein-access' \
 - Acceptance, S3/COS and benchmark suites are not run on developer machines
   without their credentials or services; they are compile/hygiene checked
   locally and run in the container CI tier.
-- The iOS simulator build, `./repo test ios-unit --simulator "$UDID"` (529
-  cases: 523 passed, 6 gated StreamMarkdown benchmarks skipped) and
-  `./repo test ios-ui --simulator "$UDID"` (4/4) now pass locally with Xcode
-  27.2 and an iPhone 17 Pro simulator; the Android symbol audit is explicitly
-  out of scope for this pass.
+- The iOS simulator build was verified locally in a dated run on 2026-12-20 at
+  commit `f7889515` with Xcode 27.2 and an iPhone 17 Pro simulator:
+  `./repo test ios-unit --simulator "$UDID"` reported 529 cases (523 passed, 6
+  gated StreamMarkdown benchmarks skipped) and `./repo test ios-ui
+  --simulator "$UDID"` reported 4/4. Those counts are pinned to that revision
+  and are not current inventory; re-run `./repo test ios-unit --list` or the
+  plan at your revision instead of quoting them. The Android symbol audit is
+  explicitly out of scope for that pass.

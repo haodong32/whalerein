@@ -25,7 +25,8 @@ pub struct PairingPrompt {
 /// show the confirmed Host, warn about plaintext HTTP and block an invitation
 /// for a different self-hosted server without touching the network or the
 /// instance. `conflicts_with_bound_origin` is the canonical origin the
-/// instance is already bound to; an empty value means no conflict.
+/// instance is already bound to when it differs from `access_origin`; `None`
+/// means there is no bound-origin conflict.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 pub struct InvitationPreflight {

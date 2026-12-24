@@ -531,12 +531,22 @@ impl FixtureSpec {
     }
 }
 
+/// Maximum accepted fixture document size in UTF-8 bytes.
+pub(crate) const MAX_FIXTURE_BYTES: usize = 1024 * 1024;
+
 impl AppController {
     /// Build a controller from one JSON fixture. The backend is the same
     /// deterministic scenario backend used by Rust scenarios and the CLI.
     pub fn for_fixture(json: &str) -> AppResult<Self> {
+        // The public FFI constructor receives this document from the platform
+        // fixture catalog / agent path. Reject an empty or oversized document
+        // and classify malformed JSON as caller input: a shell must show
+        // invalid_argument (fix_input), never retry it as an internal error.
+        if json.is_empty() || json.len() > MAX_FIXTURE_BYTES {
+            return Err(AppError::new(ErrorCode::InvalidInput));
+        }
         let spec: FixtureSpec =
-            serde_json::from_str(json).map_err(|_| AppError::new(ErrorCode::Internal))?;
+            serde_json::from_str(json).map_err(|_| AppError::new(ErrorCode::InvalidInput))?;
         let behavior = crate::app_state::scenario::ScenarioBehavior {
             echo_user: spec.echo_user,
             reply_text: spec.reply_text.clone(),
@@ -638,6 +648,24 @@ mod tests {
             ]
         })
         .to_string()
+    }
+
+    #[test]
+    fn malformed_fixture_json_is_invalid_input() {
+        // A malformed fixture is caller input, not a Core invariant failure:
+        // shells branch on the stable code and must not show/retry it as an
+        // internal error.
+        let error = AppController::for_fixture("{not json")
+            .err()
+            .expect("malformed fixture");
+        assert_eq!(error.code, ErrorCode::InvalidInput);
+        let empty = AppController::for_fixture("").err().expect("empty fixture");
+        assert_eq!(empty.code, ErrorCode::InvalidInput);
+        let oversized = "x".repeat(MAX_FIXTURE_BYTES + 1);
+        let oversized = AppController::for_fixture(&oversized)
+            .err()
+            .expect("oversized fixture");
+        assert_eq!(oversized.code, ErrorCode::InvalidInput);
     }
 
     #[tokio::test]

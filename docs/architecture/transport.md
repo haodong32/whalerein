@@ -77,9 +77,13 @@ writing it. When a Host request publish finds no live subscriber, the wait is
 bounded instead of following the caller's context: `registryStartupGrace`
 (5 seconds after an Access start) tolerates Hosts that are still reconnecting
 after the restart, and `hostReconnectGraceWindow` (2 seconds) tolerates a Host
-this node saw online that has just disconnected. A Host that never connected
-after the startup grace, or whose recorded disconnect is at least 2 seconds
-old, is offline: the publish fails immediately, so the Access caller observes
+this node saw online that has just disconnected. A Host whose tracked
+connection closed but whose registry entry is not removed yet is treated as a
+reconnect blip and tolerated for the remaining window, while a live connection
+that is no longer subscribed to the request lane fails immediately. A Host that
+never connected after the startup grace, or whose recorded disconnect is at
+least 2 seconds old, is offline: the publish fails immediately, so the Access
+caller observes
 the failure right away and the durable lane schedules its bounded retry instead
 of holding the client until its own publish timeout. Inside either grace the
 publish waits at most the remaining grace, wakes as soon as a replacement Host

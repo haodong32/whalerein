@@ -153,6 +153,9 @@ struct CloudFixture {
     authority_issued_offset_ms: i64,
     /// App-session proof public key Cloud learned when the session started.
     proof_public_key: Option<Vec<u8>>,
+    /// Test override for the authority mint's `session_proof_public_key`: models
+    /// a Central response that changes the immutable App-session proof key.
+    authority_proof_key_override: Option<Vec<u8>>,
 }
 
 impl CloudFixture {
@@ -508,8 +511,9 @@ fn mint_scoped_authority(
         device_id: device_id.into(),
         session_id: format!("fixture-session-{}", fixture.session_number),
         session_proof_public_key: fixture
-            .proof_public_key
+            .authority_proof_key_override
             .clone()
+            .or_else(|| fixture.proof_public_key.clone())
             .expect("Cloud learned the App-session proof key at sign-in"),
         policy_revision: "policy-fixture".into(),
         issued_at_unix_ms,
@@ -599,6 +603,7 @@ async fn cloud_session_connect_recovers_original_pairing_after_logout_and_route_
         authority_lifetime_ms: 60_000,
         authority_issued_offset_ms: 0,
         proof_public_key: None,
+        authority_proof_key_override: None,
     }));
     let handler = cloud.clone();
     let (account, mut cloud_ca) = MockServer::start_tls(Arc::new(move |request| {
@@ -1086,6 +1091,7 @@ async fn cloud_core_for_revocation_test() -> (
         authority_lifetime_ms: 60_000,
         authority_issued_offset_ms: 0,
         proof_public_key: None,
+        authority_proof_key_override: None,
     }));
     let handler = cloud.clone();
     let (account, mut cloud_ca) = MockServer::start_tls(Arc::new(move |request| {
@@ -1245,6 +1251,7 @@ async fn rotated_client_can_re_pair_its_hosts_after_rotation() {
         authority_lifetime_ms: 60_000,
         authority_issued_offset_ms: 0,
         proof_public_key: None,
+        authority_proof_key_override: None,
     }));
     let handler = cloud.clone();
     let (account, mut cloud_ca) = MockServer::start_tls(Arc::new(move |request| {
@@ -2101,6 +2108,7 @@ async fn managed_ws_fixture() -> ManagedWsFixture {
         authority_lifetime_ms: 60_000,
         authority_issued_offset_ms: 0,
         proof_public_key: None,
+        authority_proof_key_override: None,
     }));
     let handler = cloud.clone();
     let (account, mut cloud_ca) = MockServer::start_tls(Arc::new(move |request| {
@@ -2244,6 +2252,48 @@ async fn a_cold_managed_channel_carries_its_authority_in_msg1_and_proof_in_msg3(
     assert_eq!(fixture.authority_calls(), 1);
     assert_eq!(fixture.relay_calls(), 0);
     assert_eq!(fixture.proof_posts(), 0);
+}
+
+#[tokio::test]
+async fn an_authority_that_changes_the_app_session_proof_key_is_rejected_locally() {
+    let fixture = managed_ws_fixture().await;
+    fixture.cloud.lock().unwrap().authority_proof_key_override = Some(vec![7u8; 32]);
+    let error = fixture
+        .core
+        .list_sessions("host-1")
+        .await
+        .expect_err("a changed App-session proof key must fail closed");
+    assert_eq!(error.code(), "authentication_required");
+    assert!(
+        fixture
+            .host
+            .lock()
+            .unwrap()
+            .last_hello_scoped_authority
+            .is_empty(),
+        "the mismatched authority must never reach SIGMA-I message 1"
+    );
+}
+
+#[tokio::test]
+async fn a_renewal_that_changes_the_app_session_proof_key_is_not_relayed() {
+    let fixture = managed_ws_fixture().await;
+    // Establish the live channel first, then make the next Central mint change
+    // the App-session proof key and force an inline renewal.
+    fixture.core.list_sessions("host-1").await.unwrap();
+    fixture.cloud.lock().unwrap().authority_proof_key_override = Some(vec![7u8; 32]);
+    forge_cached_window(&fixture.core, "host-1", 56_000);
+    let error = fixture
+        .core
+        .list_sessions("host-1")
+        .await
+        .expect_err("a renewal that changes the proof key must fail closed");
+    assert_eq!(error.code(), "authentication_required");
+    assert_eq!(
+        fixture.relay_calls(),
+        0,
+        "a changed proof key must never be relayed to the Host"
+    );
 }
 
 #[tokio::test]

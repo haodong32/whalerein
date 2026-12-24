@@ -7212,13 +7212,16 @@ async fn a_watched_question_is_listed_and_answered() {
 async fn a_failed_result_upload_falls_back_to_inline() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (hub, router, mut device) = fixture().await;
-    let history = (0..300)
+    // A paged read may not exceed `max_messages` (clamped to 200), so the
+    // fixture fills the bound with large rows: the sealed page still crosses
+    // the inline transport budget and exercises the object-upload fallback.
+    let history = (0..200)
         .map(|index| crate::HistoryMessage {
             origin_attempt: None,
             authored_at_unix_ms: 0,
             message_id: format!("m{index}"),
             role: "user".into(),
-            text: "x".repeat(2000),
+            text: "x".repeat(3000),
             blocks: Vec::new(),
         })
         .collect();
@@ -7291,8 +7294,103 @@ async fn a_failed_result_upload_falls_back_to_inline() {
     let response_payload::Payload::HistoryPage(page) = page.payload.unwrap() else {
         panic!("history page");
     };
-    assert_eq!(page.batch.unwrap().changes.len(), 300);
+    assert_eq!(page.batch.unwrap().changes.len(), 200);
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn an_unuploadable_result_that_cannot_fit_one_frame_fails_explicitly() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (hub, router, mut device) = fixture().await;
+    // 200 rows of 6 KiB text: the sealed page is larger than one 1 MiB
+    // transport frame even before envelope overhead, and the failing object
+    // store forces the inline fallback path.
+    let history = (0..200)
+        .map(|index| crate::HistoryMessage {
+            origin_attempt: None,
+            authored_at_unix_ms: 0,
+            message_id: format!("m{index}"),
+            role: "user".into(),
+            text: "x".repeat(6_000),
+            blocks: Vec::new(),
+        })
+        .collect();
+    let adapter = std::sync::Arc::new(crate::synthetic::SyntheticAdapter::new(vec![
+        crate::synthetic::SyntheticInstanceSpec::new(
+            "reg-a",
+            "reg-a",
+            "reg-a",
+            crate::StoreKind::Isolated,
+        )
+        .with_history(history)
+        .with_session(crate::synthetic::session(
+            "native-1", "One", true, true, None,
+        )),
+    ]));
+    let _ = hub.register_adapter(adapter.clone());
+    let candidate = adapter.candidate("reg-a").unwrap();
+    let instance = hub.attach_candidate("synthetic", &candidate).await.unwrap();
+    hub.set_checked(&instance.public_id, true).unwrap();
+    hub.refresh_inventory(&instance.public_id).await.unwrap();
+    establish(&router, &mut device).await;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buffer = vec![0u8; 65536];
+        let _ = stream.read(&mut buffer).await;
+        stream
+            .write_all(
+                b"HTTP/1.1 501 Not Implemented\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+    });
+    router.set_access(crate::transport::access::AccessClient::new(format!(
+        "http://{address}"
+    )));
+
+    let sessions = query(
+        &router,
+        &mut device,
+        "q-frame-list",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSessions(ListSessions {
+                instance_id: None,
+                ..Default::default()
+            })),
+        },
+    )
+    .await;
+    let response_payload::Payload::SessionList(sessions) = sessions.payload.unwrap() else {
+        panic!("sessions");
+    };
+    let page = query_host(
+        &router,
+        &mut device,
+        "q-frame-history",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ReadHistory(
+                whalerein_proto::HistoryRead {
+                    session_id: sessions.sessions[0].session_id.clone(),
+                    max_messages: 400,
+                    ..Default::default()
+                },
+            )),
+        },
+    )
+    .await;
+    assert_eq!(
+        page.error_code,
+        whalerein_proto::ErrorCode::PayloadTooLarge as i32,
+        "a result that cannot be uploaded and cannot fit one transport frame must fail explicitly: {page:?}"
+    );
+    assert!(
+        page.result_body.is_empty(),
+        "an unpublishable oversized inline body must not be handed to the writer"
+    );
+    let _ = server.await;
 }
 
 #[tokio::test]
@@ -8062,6 +8160,94 @@ async fn history_attachments_are_rewritten_to_opaque_tokens() {
     assert_ne!(attachment.attachment_ref, "{\"attachmentId\":\"private\"}");
     assert!(!attachment.attachment_ref.is_empty());
     assert!(!attachment.attachment_ref.contains("private"));
+}
+
+#[tokio::test]
+async fn an_adapter_history_page_cannot_exceed_the_requested_message_bound() {
+    // `HistoryRead.max_messages` is a Core security bound
+    // (`normalize_page` rejects a bigger page with a security error), so an
+    // adapter page must never be trusted to respect it: the Host fails the read
+    // explicitly with `payload_too_large` instead of forwarding an over-bound
+    // page that the client would have to reject.
+    let (hub, router, mut device) = fixture().await;
+    let adapter = std::sync::Arc::new(crate::synthetic::SyntheticAdapter::new(vec![
+        crate::synthetic::SyntheticInstanceSpec::new(
+            "reg-bound",
+            "reg-bound",
+            "reg-bound",
+            crate::StoreKind::Isolated,
+        )
+        .with_history(vec![
+            crate::HistoryMessage {
+                origin_attempt: None,
+                authored_at_unix_ms: 0,
+                message_id: "m1".into(),
+                role: "user".into(),
+                text: "one".into(),
+                blocks: Vec::new(),
+            },
+            crate::HistoryMessage {
+                origin_attempt: None,
+                authored_at_unix_ms: 0,
+                message_id: "m2".into(),
+                role: "assistant".into(),
+                text: "two".into(),
+                blocks: Vec::new(),
+            },
+            crate::HistoryMessage {
+                origin_attempt: None,
+                authored_at_unix_ms: 0,
+                message_id: "m3".into(),
+                role: "assistant".into(),
+                text: "three".into(),
+                blocks: Vec::new(),
+            },
+        ])
+        .with_session(crate::synthetic::session(
+            "native-1", "One", true, true, None,
+        )),
+    ]));
+    let _ = hub.register_adapter(adapter.clone());
+    let candidate = adapter.candidate("reg-bound").unwrap();
+    let instance = hub.attach_candidate("synthetic", &candidate).await.unwrap();
+    hub.set_checked(&instance.public_id, true).unwrap();
+    hub.refresh_inventory(&instance.public_id).await.unwrap();
+    establish(&router, &mut device).await;
+    let sessions = query(
+        &router,
+        &mut device,
+        "q-bound-list",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSessions(ListSessions {
+                instance_id: Some(instance.public_id.clone()),
+                ..Default::default()
+            })),
+        },
+    )
+    .await;
+    let response_payload::Payload::SessionList(sessions) = sessions.payload.unwrap() else {
+        panic!("sessions");
+    };
+    let result = query_host(
+        &router,
+        &mut device,
+        "q-bound-history",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ReadHistory(
+                whalerein_proto::HistoryRead {
+                    session_id: sessions.sessions[0].session_id.clone(),
+                    max_messages: 1,
+                    ..Default::default()
+                },
+            )),
+        },
+    )
+    .await;
+    assert_eq!(
+        result.error_code,
+        whalerein_proto::ErrorCode::PayloadTooLarge as i32,
+        "an over-bound adapter page must fail explicitly, got {result:?}"
+    );
 }
 
 #[tokio::test]
@@ -8985,6 +9171,31 @@ async fn recycled_native_id_with_a_new_turn_retires_the_old_public_alias() {
         Err(crate::HubError::QuestionNotFound)
     ));
     assert!(hub.question(&device, &new_question_id).is_ok());
+}
+
+#[tokio::test]
+async fn host_rejects_unknown_request_kinds_instead_of_dropping_them() {
+    use whalerein_proto::{ErrorCode, OnlineStatus};
+
+    // `UNSPECIFIED` is rejected with `invalid_argument` (see the control-request
+    // test below). A value this build does not know, for example a request kind
+    // added by a newer Access/Core, is the same deterministic protocol error:
+    // dropping the frame silently would leave Access retrying it to the deadline
+    // and present a timeout to the user instead of a definite rejection.
+    let (_hub, router, device) = fixture().await;
+    let mut unknown = request(
+        "unknown-kind",
+        RequestKind::HostClients,
+        &device,
+        Vec::new(),
+    );
+    unknown.kind = 99;
+    let result = router
+        .handle(unknown)
+        .await
+        .expect("an unknown request kind must get a definite rejection");
+    assert_eq!(result.status, OnlineStatus::Rejected as i32);
+    assert_eq!(result.error_code, ErrorCode::InvalidArgument as i32);
 }
 
 #[tokio::test]

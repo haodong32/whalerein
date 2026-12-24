@@ -7,7 +7,22 @@ impl HostRouter {
         if validate_id(IdKind::Request, &request.request_id).is_err() {
             return None;
         }
-        let kind = RequestKind::try_from(request.kind).ok()?;
+        let kind = match RequestKind::try_from(request.kind) {
+            Ok(kind) => kind,
+            Err(_) => {
+                // A kind this build does not know (for example one added by a
+                // newer Access/Core) is a deterministic protocol error. Dropping
+                // the frame would leave Access retrying it until the request
+                // deadline and present a timeout instead of a definite
+                // rejection, so answer like the UNSPECIFIED kind does.
+                return Some(self.reply(
+                    &request,
+                    OnlineStatus::Rejected,
+                    ErrorCode::InvalidArgument,
+                    "unsupported request kind",
+                ));
+            }
+        };
         if kind == RequestKind::AccessReady {
             return None;
         }
@@ -162,6 +177,15 @@ impl HostRouter {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(current) = staged.get(&authority.session_id) {
+            // The App-session proof key is bound at session creation and is
+            // immutable for the session (`ScopedAuthority.session_proof_public_key`;
+            // WIRE Authority: "A renewal never replaces the proof key"). Checked
+            // before duplicate/supersede handling so neither a re-signed copy of
+            // a permit nor a newer permit can rebind an established session to a
+            // different App-session key.
+            if current.session_proof_public_key != authority.session_proof_public_key {
+                return Err((ErrorCode::Unauthorized, "authority proof key changed"));
+            }
             // Idempotent re-staging: Access redelivers a request until its reply
             // is acknowledged, and a retransmitted SIGMA-I Msg 1 carries the
             // same permit again. A duplicate is a successful no-op, not
@@ -607,7 +631,25 @@ impl HostRouter {
                 }
             }
         }
+        // An inline result that cannot be published in one transport frame must
+        // fail explicitly. Handing an oversized body to the writer makes the
+        // frame encode fail, which recycles the relay connection: a
+        // deterministic payload failure would surface as a reconnect/timeout
+        // loop on every retry of the same request.
+        if sealed_bytes.len() > MAX_INLINE_RESULT_BYTES {
+            return self.reply(
+                &request,
+                OnlineStatus::Failed,
+                ErrorCode::PayloadTooLarge,
+                "result exceeds the transport frame limit",
+            );
+        }
         result.result_body = sealed_bytes;
         result
     }
 }
+
+/// Upper bound for a sealed result published inline. The transport frame bound
+/// is 1 MiB; the envelope (channel, correlation, protobuf tags) is reserved out
+/// of it so an accepted inline body always encodes into one publishable frame.
+const MAX_INLINE_RESULT_BYTES: usize = (1 << 20) - 8 * 1024;

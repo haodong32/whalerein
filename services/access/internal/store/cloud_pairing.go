@@ -363,9 +363,22 @@ func (s *Store) CompleteCloudDeviceRevocationAt(ctx context.Context, hostID, dev
 // rotation-listed Host and Device and, when minKeyGeneration > 0, records a
 // monotonic key-generation fence so stale pre-rotation pairing authorizations
 // and in-flight FINISH commits for older keys are rejected.
+//
+// A missing generation (minKeyGeneration <= 0) is treated as a clear only. That
+// is deliberately fail-open: current Central always writes the rotated key
+// generation (>= 2) on device_cleared, so this shape can only come from a
+// malformed entry or a legacy Central build that predates the key-generation
+// emit. Failing closed here would stall the whole revocation cursor on one bad
+// entry and permanently wedge the node (no pairing, no new managed session)
+// until Central is fixed. The residual is bounded: the entry cannot fence a
+// stale pre-rotation pairing, which is pinned by
+// TestDeviceKeyFenceMissingGenerationDocumentsTheGenerationlessEntryPolicy.
 func (s *Store) ClearCloudDeviceRevocation(ctx context.Context, workspaceID, hostID, deviceID string, minKeyGeneration int64) error {
 	if workspaceID == "" || hostID == "" || deviceID == "" {
 		return errors.New("store: clear cloud device revocation requires workspace, host and device ids")
+	}
+	if minKeyGeneration <= 0 {
+		return errors.New("store: clear cloud device revocation requires a positive min key generation")
 	}
 	tx, err := s.poolBegin(ctx)
 	if err != nil {

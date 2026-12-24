@@ -230,6 +230,7 @@ func TestSplitMigrationPreamble(t *testing.T) {
 		"004_payload_auth_mode.sql",
 		"005_foreign_host_removals.sql",
 		"006_device_key_fences.sql",
+		"007_standalone_host_enrollment.sql",
 	} {
 		raw := migrationTestSQL(t, name)
 		gotPragmas, gotBody := splitMigrationPreamble(raw)
@@ -259,11 +260,11 @@ func TestMigrateRefusesUnknownNewerMigration(t *testing.T) {
 		t.Fatalf("migrate current schema: %v", err)
 	}
 	data.Close()
-	// A newer binary applied migration 006 and recorded it. This binary only
-	// embeds 001-005; opening the node must refuse instead of running old code
-	// against a newer schema.
+	// A newer binary applied a schema migration this build does not embed (the
+	// synthetic 099 stands in for any future migration) and recorded it. Opening
+	// the node must refuse instead of running old code against a newer schema.
 	migrationTestExecRaw(t, path,
-		`INSERT INTO schema_migrations(name, checksum) VALUES ('007_future_schema.sql', X'0102')`)
+		`INSERT INTO schema_migrations(name, checksum) VALUES ('099_future_schema.sql', X'0102')`)
 
 	older, err := Open(ctx, path)
 	if err != nil {
@@ -274,14 +275,14 @@ func TestMigrateRefusesUnknownNewerMigration(t *testing.T) {
 	if err == nil {
 		t.Fatal("unknown newer migration was silently accepted")
 	}
-	if !strings.Contains(err.Error(), "007_future_schema.sql") {
+	if !strings.Contains(err.Error(), "099_future_schema.sql") {
 		t.Fatalf("unknown-migration error does not name the migration: %v", err)
 	}
 	if !strings.Contains(err.Error(), "unknown newer migration") || !strings.Contains(err.Error(), "docs/deploy.md") {
 		t.Fatalf("unknown-migration error is not actionable: %v", err)
 	}
 	var rows int
-	if err := older.db.QueryRow(ctx, `SELECT count(*) FROM schema_migrations WHERE name = '007_future_schema.sql'`).Scan(&rows); err != nil {
+	if err := older.db.QueryRow(ctx, `SELECT count(*) FROM schema_migrations WHERE name = '099_future_schema.sql'`).Scan(&rows); err != nil {
 		t.Fatalf("inspect unknown ledger row: %v", err)
 	}
 	if rows != 1 {

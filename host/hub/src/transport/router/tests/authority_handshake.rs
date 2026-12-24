@@ -591,6 +591,100 @@ async fn duplicate_authority_restaging_is_idempotent_and_only_an_older_permit_is
     assert_eq!(router.session_authority_count(), 1);
 }
 
+/// The App-session proof key is bound at session creation and immutable for
+/// the session (proto `ScopedAuthority.session_proof_public_key`, WIRE
+/// Authority: "A renewal never replaces the proof key"). A newer permit that
+/// names a different proof key for the same session must not rebind the staged
+/// session, whichever staging entry point delivers it.
+#[tokio::test]
+async fn a_newer_permit_cannot_replace_the_immutable_session_proof_key() {
+    let (_hub, router, device) = fixture().await;
+    let (route, cloud, proof_key) = managed_router(&router);
+    let now = crate::util::now_unix_ms();
+    let replacement_key = SigningKey::from_bytes(&[11u8; 32]);
+    assert_ne!(
+        proof_key.verifying_key().to_bytes(),
+        replacement_key.verifying_key().to_bytes()
+    );
+    let staged_key = |router: &HostRouter| {
+        router
+            .session_authorities
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get("session-1")
+            .map(|authority| authority.session_proof_public_key.clone())
+    };
+
+    let first = signed_authority_parts(
+        &route,
+        &cloud,
+        "ws-1",
+        "session-1",
+        "authority-1",
+        PHONE,
+        proof_key.verifying_key().to_bytes(),
+        now,
+        now + 30_000,
+    );
+    let staged = stage_via_relay(&router, &device, &first).await;
+    assert_eq!(staged.status, OnlineStatus::Succeeded as i32, "{staged:?}");
+    assert_eq!(
+        staged_key(&router),
+        Some(proof_key.verifying_key().to_bytes().to_vec())
+    );
+
+    // A strictly newer permit that changes the immutable proof key is refused
+    // instead of silently rebinding the session.
+    let rebinding = signed_authority_parts(
+        &route,
+        &cloud,
+        "ws-1",
+        "session-1",
+        "authority-2",
+        PHONE,
+        replacement_key.verifying_key().to_bytes(),
+        now + 1_000,
+        now + 31_000,
+    );
+    let rejected = stage_via_relay(&router, &device, &rebinding).await;
+    assert_rejected(
+        &rejected,
+        ErrorCode::Unauthorized,
+        "authority proof key changed",
+    );
+    assert_eq!(
+        staged_key(&router),
+        Some(proof_key.verifying_key().to_bytes().to_vec()),
+        "the staged session proof key must not be replaced"
+    );
+
+    // The same rule also protects the brand-new-channel staging path (Msg 1).
+    let mut hello_device = device;
+    hello_device.begin(router.host_id());
+    hello_device.scoped_authority = rebinding.encode_to_vec();
+    let hello = hello_device.hello(router.host_id(), ROUTING_VERSION);
+    let result = router
+        .handle(request(
+            "hello-rebind",
+            RequestKind::Handshake,
+            &hello_device,
+            hello,
+        ))
+        .await
+        .unwrap();
+    assert_rejected(
+        &result,
+        ErrorCode::Unauthorized,
+        "authority proof key changed",
+    );
+    assert_no_pending(&router);
+    assert_eq!(
+        staged_key(&router),
+        Some(proof_key.verifying_key().to_bytes().to_vec()),
+        "a rejected Msg 1 must leave the staged key unchanged"
+    );
+}
+
 #[tokio::test]
 async fn a_retransmitted_managed_hello_restarts_the_pending_handshake() {
     let (_hub, router, mut device) = fixture().await;

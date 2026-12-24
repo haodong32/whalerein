@@ -128,19 +128,20 @@ func (s *Store) loadStandaloneEnrollmentToken(ctx context.Context, tokenID strin
 	return token, nil
 }
 
-// RedeemStandaloneEnrollmentToken consumes one use of a token in a single
-// atomic statement. Exactly one concurrent caller can win the last use: the
-// UPDATE only matches a row that is unexpired and still has uses. A losing
-// caller is told whether the token is unknown, expired or exhausted so the
-// public endpoint can map 401/410/409 without a second authoritative write.
-func (s *Store) RedeemStandaloneEnrollmentToken(ctx context.Context, tokenHash []byte, at time.Time) (StandaloneEnrollmentToken, error) {
+// redeemStandaloneEnrollmentToken implements the one-statement redemption and
+// the fail-closed state classification for the enrollment transaction. Exactly
+// one concurrent caller can win the last use: the UPDATE only matches a row
+// that is unexpired and still has uses. A losing caller is told whether the
+// token is unknown, expired or exhausted so the public endpoint can map
+// 401/410/409 without a second authoritative write.
+func redeemStandaloneEnrollmentToken(ctx context.Context, tx pgx.Tx, tokenHash []byte, at time.Time) (StandaloneEnrollmentToken, error) {
 	if len(tokenHash) != sha256.Size {
 		return StandaloneEnrollmentToken{}, ErrStandaloneTokenInvalid
 	}
 	if at.IsZero() {
 		at = time.Now().UTC()
 	}
-	token, err := scanStandaloneToken(s.poolQueryRow(ctx, `
+	token, err := scanStandaloneToken(tx.QueryRow(ctx, `
 		UPDATE standalone_host_enrollment_tokens
 		SET uses_remaining = uses_remaining - 1, last_used_at = ?2
 		WHERE token_hash = ?1 AND uses_remaining > 0 AND expires_at > ?2
@@ -154,7 +155,7 @@ func (s *Store) RedeemStandaloneEnrollmentToken(ctx context.Context, tokenHash [
 	// The UPDATE matched nothing. One read distinguishes an unknown token from
 	// an expired or exhausted one; the row never mutates between those states
 	// in the other direction.
-	current, loadErr := scanStandaloneToken(s.poolQueryRow(ctx, `
+	current, loadErr := scanStandaloneToken(tx.QueryRow(ctx, `
 		SELECT `+standaloneTokenColumns+`
 		FROM standalone_host_enrollment_tokens WHERE token_hash = ?1`, tokenHash))
 	if loadErr != nil {
@@ -169,13 +170,45 @@ func (s *Store) RedeemStandaloneEnrollmentToken(ctx context.Context, tokenHash [
 	return current, ErrStandaloneTokenUsed
 }
 
-// EnrollStandaloneHost upserts the enrolling Host row. The write is one
-// statement so the pinned hybrid identity, the per-Host relay credential hash,
-// the directory metadata and the cleared disabled marker commit together. A
-// repeat enrollment with a fresh operator-minted token is a deliberate
-// re-enrollment and replaces the previous identity; normal operation never
-// reaches this path.
-func (s *Store) EnrollStandaloneHost(ctx context.Context, enrollment StandaloneHostEnrollment) error {
+// RedeemStandaloneEnrollmentTokenAndEnrollHost is the only way to enroll a
+// Standalone Host. It consumes one use of an operator enrollment token and
+// upserts the Host row in one transaction: the one-time code and the Host row it
+// pays for commit together, so a retryable storage failure (a busy or full disk,
+// documented as retryable) leaves the code redeemable and the Hub can retry the
+// same submission instead of spending the code and answering token_used with no
+// Host admitted. A repeat enrollment with a fresh operator-minted token is a
+// deliberate re-enrollment and replaces the previous identity.
+func (s *Store) RedeemStandaloneEnrollmentTokenAndEnrollHost(ctx context.Context, tokenHash []byte, at time.Time, enrollment StandaloneHostEnrollment) (StandaloneEnrollmentToken, error) {
+	// Validate every durable field and the token digest before a transaction
+	// opens: a rejected submission must never spend the code.
+	if err := validateStandaloneHostEnrollment(enrollment); err != nil {
+		return StandaloneEnrollmentToken{}, err
+	}
+	if len(tokenHash) != sha256.Size {
+		return StandaloneEnrollmentToken{}, ErrStandaloneTokenInvalid
+	}
+	tx, err := s.poolBegin(ctx)
+	if err != nil {
+		return StandaloneEnrollmentToken{}, fmt.Errorf("begin standalone enrollment: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	token, err := redeemStandaloneEnrollmentToken(ctx, tx, tokenHash, at)
+	if err != nil {
+		return token, err
+	}
+	if err := enrollStandaloneHost(ctx, tx, enrollment); err != nil {
+		return StandaloneEnrollmentToken{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return StandaloneEnrollmentToken{}, fmt.Errorf("commit standalone enrollment: %w", err)
+	}
+	return token, nil
+}
+
+// validateStandaloneHostEnrollment checks every value the Host upsert persists
+// so the enrollment transaction rejects invalid metadata before touching the
+// database.
+func validateStandaloneHostEnrollment(enrollment StandaloneHostEnrollment) error {
 	if enrollment.HostID == "" {
 		return errors.New("enroll host: host id is required")
 	}
@@ -189,12 +222,20 @@ func (s *Store) EnrollStandaloneHost(ctx context.Context, enrollment StandaloneH
 		!validHostDirectoryText(enrollment.OSFamily, maxHostOSFamilyBytes) {
 		return fmt.Errorf("enroll host: invalid directory metadata: %w", ErrInvalidHostDirectory)
 	}
+	return nil
+}
+
+// enrollStandaloneHost performs the single-statement Host upsert inside the
+// enrollment transaction so the pinned hybrid identity, the per-Host relay
+// credential hash, the directory metadata and the cleared disabled marker
+// commit together with the token use.
+func enrollStandaloneHost(ctx context.Context, tx pgx.Tx, enrollment StandaloneHostEnrollment) error {
 	at := enrollment.At
 	if at.IsZero() {
 		at = time.Now().UTC()
 	}
 	classicalKey := enrollment.HybridPublicKey[:ed25519.PublicKeySize]
-	if _, err := s.poolExec(ctx, `
+	if _, err := tx.Exec(ctx, `
 		INSERT INTO hosts (
 			host_id, fingerprint, protocol_version, created_at, updated_at,
 			authorization_public_key, display_name, os_family,

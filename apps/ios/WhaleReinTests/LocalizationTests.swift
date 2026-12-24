@@ -84,9 +84,9 @@ struct LocalizationTests {
             Issue.record("localization bundles missing")
             return
         }
-        #expect(value(.standalonePairingTitle, in: zh) == "连接自建服务器")
+        #expect(value(.standalonePairingTitle, in: zh) == "自建服务器")
         #expect(value(.pairingConfirm, in: zh) == "确认并配对")
-        #expect(value(.standalonePairingTitle, in: en) == "Connect a self-hosted computer")
+        #expect(value(.standalonePairingTitle, in: en) == "Self-hosted")
         #expect(
             value(.standalonePairingTitle, in: en) != value(.standalonePairingTitle, in: zh)
         )

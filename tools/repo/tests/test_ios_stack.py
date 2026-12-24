@@ -555,3 +555,130 @@ def test_cleanup_removes_recorded_socket_across_tmpdir(stack, tmp_path, monkeypa
         stack.cleanup_run(run, {"run_id": "run-1"})
 
         assert not recorded.exists(), "cleanup must remove the recorded socket"
+
+
+class _AliveChild:
+    """A process double that reports alive and tolerates close()."""
+
+    def __init__(self, alive=True):
+        self._alive = alive
+
+    def alive(self):
+        return self._alive
+
+    def close(self):
+        self._alive = False
+
+
+def _ready_supervisor(stack, tmp_path, monkeypatch):
+    """A Supervisor whose processes and ports look alive, relay unproven."""
+    run = tmp_path / "run"
+    run.mkdir()
+    supervisor = stack.Supervisor(run, run / "control.sock")
+    supervisor.ready = True
+    supervisor.ports = {"access": 1, "internal": 2, "ws": 3, "admin": 4}
+    supervisor.control_port = 5
+    supervisor.secrets = {"admin-token": "admin-token", "control-token": "control-token"}
+    supervisor.host_id = "host-readiness-test"
+    supervisor.session_id = "session-readiness"
+    supervisor.expected = ["fixture output", "fixture output"]
+    supervisor.invitation = {
+        "invitation_uri": "whalerein://pair?v=1&access=x&host=h&token=t&exp=1",
+        "invitation_expires_at_unix_ms": 1,
+    }
+    supervisor.runtime = str(tmp_path / "runtime")
+    supervisor.access = _AliveChild()
+    supervisor.dsh = _AliveChild()
+    supervisor.plugin = _AliveChild()
+    monkeypatch.setattr(stack, "port_open", lambda port, timeout=0.5: True)
+    monkeypatch.setattr(stack, "ACCESS_BIN", tmp_path / "missing-access")
+    return supervisor
+
+
+@contextmanager
+def admin_presence_server(stack, state):
+    """Serve the loopback admin presence route with mutable relay state."""
+
+    class Handler(stack.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path != "/v1/standalone/hosts":
+                self.send_error(404)
+                return
+            if self.headers.get("Authorization") != "Bearer admin-token":
+                self.send_error(401)
+                return
+            body = json.dumps(
+                {"hosts": [{"hostId": state["host_id"], "online": state["online"]}]}
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    server = stack.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        state["port"] = server.server_address[1]
+        yield state
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_health_requires_the_host_relay_registration(stack, tmp_path, monkeypatch):
+    """Live processes without a registered Host relay are not a ready stack."""
+    supervisor = _ready_supervisor(stack, tmp_path, monkeypatch)
+    monkeypatch.setattr(supervisor, "host_online", lambda **kwargs: False)
+    assert supervisor.health() is False, "process liveness alone must not be ready"
+    monkeypatch.setattr(supervisor, "host_online", lambda **kwargs: True)
+    assert supervisor.health() is True
+
+
+def test_host_online_requires_the_runs_registered_host_and_admin_bearer(
+    stack, tmp_path, monkeypatch
+):
+    """Presence is the run's own Host marked online by the loopback admin route."""
+    supervisor = _ready_supervisor(stack, tmp_path, monkeypatch)
+    with admin_presence_server(stack, {"host_id": supervisor.host_id, "online": False}) as state:
+        supervisor.ports["admin"] = state["port"]
+        assert supervisor.host_online() is False, "a disconnected relay is not online"
+        state["online"] = True
+        assert supervisor.host_online() is True
+        state["host_id"] = "host-someone-else"
+        assert supervisor.host_online() is False, "another Host's presence must not count"
+        state["host_id"] = supervisor.host_id
+        supervisor.secrets["admin-token"] = "wrong-token"
+        assert supervisor.host_online() is False, "the probe must present the admin bearer"
+
+
+def test_restart_access_reports_only_proven_readiness(stack, tmp_path, monkeypatch):
+    """A restarted Access cannot report ready before the Host relay answers."""
+    supervisor = _ready_supervisor(stack, tmp_path, monkeypatch)
+
+    def fake_start_access(**_kwargs):
+        supervisor.access = _AliveChild()
+
+    monkeypatch.setattr(supervisor, "start_access", fake_start_access)
+    with admin_presence_server(stack, {"host_id": supervisor.host_id, "online": False}) as state:
+        supervisor.ports["admin"] = state["port"]
+        result = supervisor.restart("access")
+        assert result == {"restarted": "access", "ready": False, "host_online": False}
+        contract = json.loads((tmp_path / "run" / "state.json").read_text(encoding="utf-8"))
+        assert contract["ready"] is False, "a stale ready must not survive an Access restart"
+        assert contract["host_online"] is False
+        status = supervisor.status()
+        assert status["ready"] is False
+        assert status["host_online"] is False
+
+        state["online"] = True
+        result = supervisor.restart("access")
+        assert result == {"restarted": "access", "ready": True, "host_online": True}
+        contract = json.loads((tmp_path / "run" / "state.json").read_text(encoding="utf-8"))
+        assert contract["ready"] is True
+        assert contract["host_online"] is True

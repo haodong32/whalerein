@@ -102,6 +102,7 @@ pub fn load_device_token(
     device_id: &str,
 ) -> Result<Option<String>, SecurityError> {
     match secrets.load(&keys::device_token(device_id))? {
+        Some(bytes) if bytes.is_empty() => Err(SecurityError::InvalidKey),
         Some(bytes) => String::from_utf8(bytes)
             .map(Some)
             .map_err(|_| SecurityError::InvalidKey),
@@ -209,6 +210,19 @@ mod tests {
         let first = load_or_create_cache_key(&secrets, "dev").unwrap();
         let second = load_or_create_cache_key(&secrets, "dev").unwrap();
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn empty_stored_token_is_rejected() {
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        secrets.save(&keys::device_token("dev"), b"").unwrap();
+        assert!(
+            matches!(
+                load_device_token(&secrets, "dev"),
+                Err(SecurityError::InvalidKey)
+            ),
+            "an empty stored credential must fail closed like an empty token on store"
+        );
     }
 
     #[test]

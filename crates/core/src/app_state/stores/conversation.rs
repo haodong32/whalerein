@@ -26,8 +26,8 @@ use crate::app_state::snapshot::{
 use crate::app_state::stores::op_fence::{OpFence, OpToken};
 use crate::app_state::timeline::{
     apply_preview, has_committed_overlap, has_committed_tool, insert_committed, is_optimistic,
-    item_from_message, merge_tail_history, optimistic_user_item, prepend_history,
-    reconcile_optimistic, replace_history, text_of, EmptyReplacement,
+    is_suppressed_internal_notice, item_from_message, merge_tail_history, optimistic_user_item,
+    prepend_history, reconcile_optimistic, replace_history, text_of, EmptyReplacement,
 };
 
 /// One submission from this client, identified before the Host answers.
@@ -1157,8 +1157,25 @@ impl ConversationStore {
                     // page that overlaps the already-loaded online window. Merge
                     // at the tail instead of evicting the loaded prefix and
                     // active turn behind "Load earlier".
+                    let page_oldest = incoming
+                        .iter()
+                        .find(|item| !is_suppressed_internal_notice(item))
+                        .map(|item| item.item_id.clone());
                     merge_tail_history(&mut self.timeline, incoming);
-                    preserved_prefix = true;
+                    let merged_oldest = self
+                        .timeline
+                        .iter()
+                        .find(|item| !is_optimistic(item))
+                        .map(|item| item.item_id.clone());
+                    // Paging state describes the whole loaded window. Keep the
+                    // previous continuation only when a genuinely older loaded
+                    // prefix survived the merge; a complete page (no older
+                    // history exists) or a page whose oldest row is now the
+                    // window's oldest supersedes it. Keeping the old cursor in
+                    // those cases leaves a continuation that points inside the
+                    // merged window, which the Host read rejects as
+                    // non-progressing instead of loading the next older page.
+                    preserved_prefix = !snapshot.page.complete && merged_oldest != page_oldest;
                     true
                 } else {
                     replace_history(&mut self.timeline, incoming, empty);
@@ -4985,6 +5002,301 @@ mod tests {
         );
         assert!(late.is_empty());
         assert!(store.snapshot().preview.tools.is_empty());
+    }
+
+    #[test]
+    fn overlapping_replacement_after_a_live_message_keeps_the_live_tail() {
+        let mut store = opened();
+        let session = store.session().expect("session").clone();
+        let mut initial_page = history_page(
+            vec![
+                message("u1", "question", MessageRole::User, 10),
+                message("a1", "step-1", MessageRole::Assistant, 20),
+            ],
+            Some("older-cursor"),
+        );
+        initial_page.projection = "proj-1".into();
+        store.apply_history_snapshot(&HistorySnapshot {
+            page: initial_page,
+            continuity: HistoryContinuity::Replacement,
+        });
+
+        // The live tail commits after the Host captured the next page but before
+        // that page is applied.
+        store.apply_view_update(
+            &session,
+            &ViewUpdate::Message {
+                message: message("a2", "step-2", MessageRole::Assistant, 30),
+                origin: None,
+                preview_prefix: None,
+            },
+        );
+
+        // A delayed overlapping tail page cannot prove `a2` stale.
+        let mut tail_page = history_page(
+            vec![message("a1", "step-1", MessageRole::Assistant, 20)],
+            Some("tail-cursor"),
+        );
+        tail_page.projection = "proj-1".into();
+        store.apply_history_snapshot(&HistorySnapshot {
+            page: tail_page,
+            continuity: HistoryContinuity::Replacement,
+        });
+
+        let ids: Vec<String> = store
+            .snapshot()
+            .timeline
+            .into_iter()
+            .map(|item| item.item_id)
+            .collect();
+        assert_eq!(
+            ids,
+            ["u1", "a1", "a2"],
+            "an overlapping page must not wipe a message that committed after it was captured"
+        );
+    }
+
+    #[test]
+    fn an_identical_overlapping_page_adopts_a_refreshed_continuation() {
+        let mut store = opened();
+        let mut initial_page = history_page(
+            vec![
+                message("u1", "question", MessageRole::User, 10),
+                message("a1", "step-1", MessageRole::Assistant, 20),
+            ],
+            Some("old-cursor"),
+        );
+        initial_page.projection = "proj-1".into();
+        store.apply_history_snapshot(&HistorySnapshot {
+            page: initial_page,
+            continuity: HistoryContinuity::Replacement,
+        });
+
+        // The reconnect page covers the exact same rows with a re-issued
+        // cursor (fresh fixed cut). The window's oldest row is unchanged, so
+        // the page's cursor describes the same next position and wins.
+        let mut same_page = history_page(
+            vec![
+                message("u1", "question", MessageRole::User, 10),
+                message("a1", "step-1", MessageRole::Assistant, 20),
+            ],
+            Some("fresh-cursor"),
+        );
+        same_page.projection = "proj-1".into();
+        store.apply_history_snapshot(&HistorySnapshot {
+            page: same_page,
+            continuity: HistoryContinuity::Replacement,
+        });
+
+        let ids: Vec<String> = store
+            .snapshot()
+            .timeline
+            .into_iter()
+            .map(|item| item.item_id)
+            .collect();
+        assert_eq!(ids, ["u1", "a1"]);
+        assert_eq!(
+            store.history_continuation().as_deref(),
+            Some("fresh-cursor"),
+            "an identical page's refreshed continuation must replace the old cut"
+        );
+    }
+
+    #[test]
+    fn an_overlapping_complete_page_with_a_loaded_prefix_clears_paging_but_keeps_loaded_rows() {
+        let mut store = opened();
+        let mut initial_page = history_page(
+            vec![
+                message("p0", "earlier", MessageRole::User, 5),
+                message("u1", "question", MessageRole::User, 10),
+                message("a1", "step-1", MessageRole::Assistant, 20),
+            ],
+            Some("prefix-cursor"),
+        );
+        initial_page.projection = "proj-1".into();
+        store.apply_history_snapshot(&HistorySnapshot {
+            page: initial_page,
+            continuity: HistoryContinuity::Replacement,
+        });
+
+        // The Host now certifies the window is complete. Loaded prefix rows stay
+        // visible (a replacement never evicts already-loaded rows), but the dead
+        // continuation and has_more must go.
+        let mut complete_page = history_page(
+            vec![
+                message("u1", "question", MessageRole::User, 10),
+                message("a1", "step-1", MessageRole::Assistant, 20),
+            ],
+            None,
+        );
+        complete_page.projection = "proj-1".into();
+        complete_page.complete = true;
+        store.apply_history_snapshot(&HistorySnapshot {
+            page: complete_page,
+            continuity: HistoryContinuity::Replacement,
+        });
+
+        let snapshot = store.snapshot();
+        let ids: Vec<String> = snapshot
+            .timeline
+            .into_iter()
+            .map(|item| item.item_id)
+            .collect();
+        assert_eq!(ids, ["p0", "u1", "a1"]);
+        assert!(snapshot.history.complete);
+        assert!(!snapshot.history.has_more);
+        assert_eq!(store.history_continuation(), None);
+    }
+
+    #[test]
+    fn an_overlapping_complete_replacement_clears_stale_paging_state() {
+        let mut store = opened();
+        let mut initial_page = history_page(
+            vec![
+                message("u1", "question", MessageRole::User, 10),
+                message("a1", "step-1", MessageRole::Assistant, 20),
+            ],
+            Some("older-cursor"),
+        );
+        initial_page.projection = "proj-1".into();
+        store.apply_history_snapshot(&HistorySnapshot {
+            page: initial_page,
+            continuity: HistoryContinuity::Replacement,
+        });
+        assert_eq!(
+            store.history_continuation().as_deref(),
+            Some("older-cursor")
+        );
+
+        // A reconnect delivers the same window but now complete: the Host has
+        // no older rows, so the previous continuation is dead. The replacement
+        // page is authoritative for paging state even though it overlaps the
+        // loaded rows and the timeline merge keeps them.
+        let mut complete_page = history_page(
+            vec![
+                message("u1", "question", MessageRole::User, 10),
+                message("a1", "step-1", MessageRole::Assistant, 20),
+            ],
+            None,
+        );
+        complete_page.projection = "proj-1".into();
+        complete_page.complete = true;
+        store.apply_history_snapshot(&HistorySnapshot {
+            page: complete_page,
+            continuity: HistoryContinuity::Replacement,
+        });
+
+        let snapshot = store.snapshot();
+        assert!(
+            snapshot.history.complete,
+            "the page says the window is complete"
+        );
+        assert!(
+            !snapshot.history.has_more,
+            "a complete replacement page must clear the stale continuation"
+        );
+        assert!(
+            !snapshot.history.can_load_older,
+            "no load-older affordance may survive a complete page"
+        );
+        assert_eq!(store.history_continuation(), None);
+    }
+
+    #[test]
+    fn an_overlapping_replacement_that_adds_older_rows_adopts_the_page_continuation() {
+        let mut store = opened();
+        let mut initial_page = history_page(
+            vec![
+                message("u1", "question", MessageRole::User, 10),
+                message("a1", "step-1", MessageRole::Assistant, 20),
+            ],
+            Some("old-cursor"),
+        );
+        initial_page.projection = "proj-1".into();
+        store.apply_history_snapshot(&HistorySnapshot {
+            page: initial_page,
+            continuity: HistoryContinuity::Replacement,
+        });
+
+        // The reconnect page extends further back than the loaded window, so
+        // its continuation points before the new oldest row. Keeping the old
+        // cursor would request a page that overlaps messages already loaded.
+        let mut wider_page = history_page(
+            vec![
+                message("p0", "earlier", MessageRole::User, 5),
+                message("u1", "question", MessageRole::User, 10),
+                message("a1", "step-1", MessageRole::Assistant, 20),
+            ],
+            Some("new-cursor"),
+        );
+        wider_page.projection = "proj-1".into();
+        store.apply_history_snapshot(&HistorySnapshot {
+            page: wider_page,
+            continuity: HistoryContinuity::Replacement,
+        });
+
+        let ids: Vec<String> = store
+            .snapshot()
+            .timeline
+            .into_iter()
+            .map(|item| item.item_id)
+            .collect();
+        assert_eq!(ids, ["p0", "u1", "a1"]);
+        assert_eq!(
+            store.history_continuation().as_deref(),
+            Some("new-cursor"),
+            "the merged window now starts at the page's oldest row, so its cursor wins"
+        );
+    }
+
+    #[test]
+    fn an_overlapping_replacement_extending_behind_the_loaded_prefix_adopts_the_page_continuation()
+    {
+        let mut store = opened();
+        let mut initial_page = history_page(
+            vec![
+                message("a1", "step-1", MessageRole::Assistant, 20),
+                message("b1", "step-2", MessageRole::Assistant, 30),
+                message("c1", "step-3", MessageRole::Assistant, 40),
+            ],
+            Some("prefix-cursor"),
+        );
+        initial_page.projection = "proj-1".into();
+        store.apply_history_snapshot(&HistorySnapshot {
+            page: initial_page,
+            continuity: HistoryContinuity::Replacement,
+        });
+
+        // The reconnect page overlaps the loaded tail but reaches behind the
+        // loaded prefix. The merged window's oldest row is now the page's
+        // oldest, so the page's continuation is the only one that can advance
+        // load-older without requesting rows already in the window.
+        let mut wider_page = history_page(
+            vec![
+                message("p0", "earlier", MessageRole::User, 5),
+                message("b1", "step-2", MessageRole::Assistant, 30),
+                message("c1", "step-3", MessageRole::Assistant, 40),
+            ],
+            Some("page-cursor"),
+        );
+        wider_page.projection = "proj-1".into();
+        store.apply_history_snapshot(&HistorySnapshot {
+            page: wider_page,
+            continuity: HistoryContinuity::Replacement,
+        });
+
+        let ids: Vec<String> = store
+            .snapshot()
+            .timeline
+            .into_iter()
+            .map(|item| item.item_id)
+            .collect();
+        assert_eq!(ids, ["p0", "a1", "b1", "c1"]);
+        assert_eq!(
+            store.history_continuation().as_deref(),
+            Some("page-cursor"),
+            "a page that reaches behind the loaded prefix supersedes its cursor"
+        );
     }
 
     #[test]

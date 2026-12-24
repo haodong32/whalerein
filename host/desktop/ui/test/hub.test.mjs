@@ -215,7 +215,14 @@ test('AC-06/15/24 sign-out confirms live device impact and completes if disable 
   await button(page, 'Sign out').click();
   await expect(button(page, 'Sign in with browser')).toBeVisible();
   assert.equal((await calls(page, 'sign_out_cloud')).length, 1);
-  await waitForCall(page, 'alert_native', { title: 'Host disable unavailable' });
+  // The production dialog copy is owned by `sign_out_notice` in
+  // host/desktop/src/commands/account.rs; the UI mock must surface the same
+  // title and message so the window test pins the copy users actually see.
+  await waitForCall(page, 'alert_native', {
+    title: 'Cloud Host status',
+    message:
+      'You signed out on this computer. WhaleRein Cloud could not confirm that the Host was disabled.'
+  });
 });
 
 test('AC-07/14/15/20/24 Advanced switches to Standalone and enrolls instead of a relay', async (t) => {

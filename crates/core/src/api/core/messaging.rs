@@ -526,10 +526,12 @@ impl Core {
         let proof_key = access
             .session_proof_key()?
             .ok_or(CoreError::AuthenticationRequired)?;
+        let expected_proof_public_key = proof_key.public_key()?;
         let session = session_id.clone();
         let (raw, window) = self
             .authority_for_handshake_with(&session_id, host_id, move |now| async move {
-                self.fetch_signed_authority(&session, host_id, now).await
+                self.fetch_signed_authority(&session, host_id, now, &expected_proof_public_key)
+                    .await
             })
             .await?;
         self.diagnostics
@@ -548,6 +550,7 @@ impl Core {
         session_id: &str,
         host_id: &str,
         now: i64,
+        expected_proof_public_key: &[u8],
     ) -> CoreResult<(Vec<u8>, AuthorityWindow)> {
         let config = self.require_config()?;
         let account = self.account_client(false).await?;
@@ -561,6 +564,14 @@ impl Core {
             || authority.host_id != host_id
             || authority.device_id != config.device_id
         {
+            return Err(CoreError::AuthenticationRequired);
+        }
+        // The App-session proof key is immutable for the session: the Host
+        // stages it with the authority and verifies every later proof against
+        // it. A minted authority (handshake or renewal) that names another key
+        // could never be proven by this client, so reject it locally before it
+        // is staged in message 1 or relayed to the Host.
+        if authority.session_proof_public_key.as_slice() != expected_proof_public_key {
             return Err(CoreError::AuthenticationRequired);
         }
         let window = AuthorityWindow {
@@ -604,10 +615,17 @@ impl Core {
                 return Ok(());
             }
         }
-        let (raw, window) = self
-            .fetch_signed_authority(&session_id, host_id, now)
-            .await?;
+        // A renewal must preserve the App-session proof key the Host staged:
+        // resolve the key the client can actually prove with before accepting
+        // or relaying a Central mint.
         let access = self.access_client().await?;
+        let proof_key = access
+            .session_proof_key()?
+            .ok_or(CoreError::AuthenticationRequired)?;
+        let expected_proof_public_key = proof_key.public_key()?;
+        let (raw, window) = self
+            .fetch_signed_authority(&session_id, host_id, now, &expected_proof_public_key)
+            .await?;
         // INVARIANT: the relay is issued under the delivery lock acquired
         // above, and the cache is updated before that guard is dropped, so the
         // Host observes renewals in mint order and never sees a superseded

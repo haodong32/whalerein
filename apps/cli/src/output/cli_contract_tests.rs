@@ -783,3 +783,55 @@ fn a_lost_question_pagination_state_points_at_a_fresh_listing() {
         error.message
     );
 }
+
+/// The CLI string table must not drift from Core's own projection.
+///
+/// `core_error_outcome` uses `CoreError::action()` directly, but the CLI also
+/// classifies error *code strings* for envelopes it builds itself
+/// (`CliOutcome::local_failure`, lifecycle outcomes). Every Core-owned code the
+/// CLI hard-codes therefore has to agree with the owning `CoreError::action()`;
+/// otherwise the same `code` reports different guidance depending on which
+/// layer produced the envelope. `cancelled` and `unknown` are excluded: the CLI
+/// emits them for its own signal/interrupt outcomes (the same strings Core uses
+/// for `Cancelled`/`UnknownResult`), and those envelopes carry CLI-level
+/// recovery guidance pinned by the signal tests.
+#[test]
+fn every_core_local_code_keeps_the_core_action() {
+    use whalerein_core::CoreError::*;
+
+    for (error, code) in [
+        (Config("fixture".into()), "invalid_configuration"),
+        (
+            RemovalReviewRequired("fixture".into()),
+            "removal_review_required",
+        ),
+        (Timeout, "timeout"),
+        (HostOffline, "host_offline"),
+        (Unavailable("fixture".into()), "unavailable"),
+        (Cache("fixture".into()), "cache_error"),
+        (Security("fixture".into()), "security_error"),
+        (Internal("fixture".into()), "internal"),
+        (HostRejected, "rejected"),
+        (Revoked, "revoked"),
+        (NotPaired, "not_paired"),
+        (DeviceQuotaExceeded, "device_quota_exceeded"),
+        (TlsUntrusted, "tls_untrusted"),
+        (LocalNetworkDenied, "local_network_denied"),
+        (
+            ServerMismatch {
+                bound_origin: "https://access.test/".into(),
+            },
+            "server_mismatch",
+        ),
+        (InvitationExpired, "invitation_expired"),
+        (InvitationInvalid, "invitation_invalid"),
+        (InsecureDowngrade, "insecure_downgrade"),
+    ] {
+        assert_eq!(error.code(), code, "fixture code mismatch");
+        assert_eq!(
+            error_action(code),
+            error.action(),
+            "CLI action for {code} must match Core's projection"
+        );
+    }
+}

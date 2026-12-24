@@ -98,7 +98,12 @@ func (s *Service) Submit(ctx context.Context, message ws.ServerMessage) {
 	if !ok {
 		return
 	}
-	requestID := ""
+	// The body may be refused before it can be decoded. The transport
+	// correlation carries the submission's request identity for command
+	// frames, so it is the only addressable identity for a denial; using it
+	// keeps the documented "a denial returns status=rejected" contract instead
+	// of dropping the frame and leaving the Device to time out.
+	requestID := message.Correlation
 	if body := message.Body; s.deps.MaxBodyBytes > 0 && int64(len(body)) > s.deps.MaxBodyBytes {
 		s.rejectReceipt(ctx, parsed.HostID, parsed.DeviceID, requestID)
 		return

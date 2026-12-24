@@ -459,7 +459,8 @@ The encrypted Msg 2 and Msg 3 plaintexts concatenate the Ed25519 public key
 (32 bytes), ML-DSA-65 public key (1,952 bytes), Ed25519 signature (64 bytes),
 ML-DSA-65 signature (3,309 bytes) and payload. Both signatures cover the role
 label (`whalerein/v1/sig/responder` or `whalerein/v1/sig/initiator`), the
-corresponding pre-ciphertext transcript hash, both public keys, and
+corresponding pre-ciphertext transcript hash, the signer's two public keys
+(Ed25519 and ML-DSA-65), and
 `uint32_be(payload_length) || payload`. Core verifies the Host fingerprint
 before sending Msg 3. `ChannelReady` is the Msg 2 payload and `ChannelFinish`
 is the Msg 3 payload for channel establishment; its `session_proof` field is
@@ -477,8 +478,9 @@ remains the only transcript input to the traffic-key split.
 
 The former out-of-band proof registration `POST /v1/sessions/{session_id}/proof`
 is deprecated for this release. Core embeds the proof in Msg 3 instead, so the
-route is dead: no supported client calls it, and Access relays a submitted
-proof without verifying or granting a channel from it. It stays registered for
+route is dead: no supported client calls it, and Access validates the submitted
+proof's permit, session/Host scope and signature, then relays it without
+granting a channel from it. It stays registered for
 rolling-upgrade safety and is removed in the next coordinated protocol
 cutover, once every supported Core build carries the proof inside
 `ChannelFinish`.
@@ -557,7 +559,13 @@ forwards to the Host. A non-matching relay epoch is rejected with
 Successful admission returns a `RequestReceipt` on
 `host/{host}/device/{device}/receipt` with `correlation` equal to the request
 id. A denial returns `status=rejected`; there is no HTTP submission route.
-A receipt is bound to its request identity. Submitting an already-admitted
+`RequestReceipt` carries no reason field, so an application-level refusal that
+reaches the lane (an oversize body or a protocol-version mismatch detected at
+admission) is a terminal rejection without a specific error code; the precise
+`payload_too_large` / `protocol_version_incompatible` guidance applies only to
+the transport-level rejection path that carries an explicit error (for example
+the relay-epoch ACK). A frame the transport validator cannot decode is refused
+there with its own explicit error before the lane is reached. A receipt is bound to its request identity. Submitting an already-admitted
 `command_id` under a different `request_id` is a new submission: Access
 answers it with a `status=rejected` receipt for that new `request_id` (the
 receipt's `command_id` still names the durable command) and never reuses the
@@ -1525,10 +1533,14 @@ exists at the cut), `projection_id` and the concrete `source`. Messages within a
 page are in Source order even when pages step backward. A wrong-scope, expired,
 projection-mismatched or non-progressing continuation fails with
 `snapshot_required`; an individually oversized canonical message fails with
-`payload_too_large` before the cursor or receipt advances. Cursor tokens belong to
-their Source, session, projection and view; clients compare continuity, not
-numeric/lexical order. Batches may advance across filtered records without a
-visible Message. Snapshot pages stage until the final complete page and never
+`payload_too_large` before the cursor or receipt advances. A paged
+`HistoryPage` MUST contain at most the requested `HistoryRead.max_messages`; an
+over-bound page is failed explicitly with `payload_too_large` and is never
+silently truncated, so a client treats the failure as terminal. Cursor tokens
+belong to their Source, session, projection and view; clients compare
+continuity, not numeric/lexical order. Batches may advance across filtered
+records without a visible Message. Snapshot pages stage until the final complete
+page and never
 silently replace a complete cache with a truncated view. Repeated batch IDs with
 conflicting canonical content are rejected. Message origin is transient
 correlation metadata, not a second authority.
@@ -1793,14 +1805,25 @@ with `1009`.
 | `ACK` | client to Access, Access to client | empty | Acknowledge one delivery, or answer one client request, by `message_id`. |
 | `REAUTH` | Device to Access | fresh permit | Replace the permit deadline for the same authenticated device and session; a mismatched or expired permit closes `4402`. |
 
+Frame direction is part of the contract: a client-sent `DELIVER` is a protocol
+error (`1002`). The reverse case is lenient by design: a Host that receives
+`SUBSCRIBE`, `UNSUBSCRIBE` or `REAUTH` silently ignores it — an explicitly
+permitted no-op, neither a protocol error nor a connection close — because those
+types are client-originated and a conforming relay never sends them to a Host.
+
 `FLAG_RELIABLE = 0x1` marks an ordered delivery that the receiver acknowledges.
 Access assigns a fresh nonzero `message_id`, keeps bounded accounting for the
 unacknowledged entry and clears it on ACK, deadline or close. The bit never
 promises retransmission: Access retains no payload copy, so a reliable DELIVER
 is delivered zero or one time (at most once). `SUBSCRIBE`, `UNSUBSCRIBE` and
-`PUBLISH` may carry the same bit; Access answers them with an ACK that echoes
-`message_id`, and that ACK reports admission rather than end-to-end delivery.
-A frame without the bit is best effort and is used for `/live` previews.
+`PUBLISH` may carry the same bit, but for those client-to-Access types the ACK
+path is selected by `message_id`, not by the flag: Access acknowledges a frame
+when `message_id` is nonzero, independent of `FLAG_RELIABLE`, and that ACK
+echoes the id and reports admission rather than end-to-end delivery. The Host
+therefore publishes its reliable control frames with a fresh nonzero
+`message_id` and with `FLAG_RELIABLE` clear; Access ACKs on `message_id` alone.
+A Host publish with `message_id` zero is best effort and is used for `/live`
+previews.
 
 An ACK frame uses this `error_code` vocabulary:
 
@@ -1932,6 +1955,17 @@ unacknowledged budget (1024 deliveries and 8 MiB). Queue or pending exhaustion
 closes with `4408`; an unacknowledged entry is dropped when its deadline elapses
 or the connection closes. A blocked bulk HTTPS transfer cannot stall an
 eligible small frame, and a slow consumer cannot pin memory without bound.
+
+The Host client side of the same link is deliberately asymmetric: it uses a
+512-frame outbound queue and the same 8 MiB unacknowledged-payload budget, but
+it caps that budget by bytes only (Access additionally caps unacknowledged
+deliveries at 1024). Host queue or budget exhaustion is not a wire close code:
+the Host records the link as degraded and reconnects. A full queue drops a
+live-class (best-effort) frame, while overflow of an authoritative control
+frame forces the reconnect so clients resynchronize from their watch baseline.
+A reliable Host publish is tracked by ACK deadline and byte accounting only —
+no payload copy is retained — and an unacknowledged publish also recycles the
+connection after its bounded ACK retries.
 
 ### Live delivery class
 
@@ -2277,8 +2311,13 @@ temporary ciphertext.
   `proof_expected` dispatches. Access tracks no authority delivery state. A
   renewal never replaces the proof key or extends beyond the committed
   maximum, and an authority older than the staged one for the same session is
-  rejected. Cloud's authority relay distinguishes a Host/grant
-  refusal (`403 scope_revoked` with `"scope":"host"`), a session-scoped refusal
+  rejected. Core applies the same immutability from the client side: before it
+  stages a fetched authority in `ChannelHello.scoped_authority` or relays a
+  renewal, it compares the minted `ScopedAuthority.session_proof_public_key`
+  with its own App-session proof key and fails closed with
+  `AuthenticationRequired` on any mismatch, so a Central mint that names a
+  different key never reaches the Host. Cloud's authority relay distinguishes a
+  Host/grant refusal (`403 scope_revoked` with `"scope":"host"`), a session-scoped refusal
   for a revoked/expired App session, disabled account or legacy session-scope
   fence (`403 scope_revoked` with `"scope":"session"`), and global Device
   installation or client revocation (`403 device_revoked`); clients must not

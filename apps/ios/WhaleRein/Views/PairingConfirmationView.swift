@@ -13,6 +13,9 @@ struct PairingConfirmationView: View {
     /// Side-effect-free invitation facts from Core. `nil` when the caller has
     /// only the post-handshake prompt and no preflight result.
     var preflight: InvitationPreflight? = nil
+    /// Flow-level queued link. The flow owns the queue (it must run preflight
+    /// before any pairing traffic), so it wins over the pairing model's own hint.
+    var queuedLinkKey: L10nKey? = nil
     /// Flow overrides. When `nil` the page drives the pairing model directly.
     var onConfirm: (() -> Void)? = nil
     var onDecline: (() -> Void)? = nil
@@ -59,7 +62,7 @@ struct PairingConfirmationView: View {
                         .accessibilityIdentifier("pairing.error")
                 }
 
-                if let queuedKey = pairing.queuedLinkKey {
+                if let queuedKey = queuedLinkKey ?? pairing.queuedLinkKey {
                     Text(queuedKey.key)
                         .font(.callout)
                         .foregroundStyle(.secondary)

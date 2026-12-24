@@ -24,14 +24,11 @@ func TestStandaloneEnrollmentMethodsFailClosedWithoutADatabase(t *testing.T) {
 	if _, err := s.CreateStandaloneEnrollmentToken(ctx, "id", hash[:], 1, now, now); err == nil {
 		t.Fatal("create token on a store without a database succeeded")
 	}
-	if _, err := s.RedeemStandaloneEnrollmentToken(ctx, hash[:], now); err == nil {
-		t.Fatal("redeem on a store without a database succeeded")
-	}
-	if err := s.EnrollStandaloneHost(ctx, store.StandaloneHostEnrollment{
+	if _, err := s.RedeemStandaloneEnrollmentTokenAndEnrollHost(ctx, hash[:], now, store.StandaloneHostEnrollment{
 		HostID: "host-1", Fingerprint: identity.Fingerprint(key), DisplayName: "Mac",
 		OSFamily: "macos", HybridPublicKey: key, RelayCredentialHash: hash[:], At: now,
 	}); err == nil {
-		t.Fatal("enroll host on a store without a database succeeded")
+		t.Fatal("combined enrollment on a store without a database succeeded")
 	}
 	if _, err := s.ListStandaloneHosts(ctx); err == nil {
 		t.Fatal("list hosts on a store without a database succeeded")

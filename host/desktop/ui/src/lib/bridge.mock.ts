@@ -733,7 +733,15 @@ export function createMockBridge(): HubBridge {
       cloud = initialCloud('signed-out');
       signIn = projectSignInView({ state: 'idle' });
       notify();
-      if (remoteDisableUnavailable) record('alert_native', { title: 'Host disable unavailable' });
+      // Mirror the production warning dialog owned by `sign_out_notice`
+      // (host/desktop/src/commands/account.rs) so the window test pins the
+      // copy the owner actually sees, not a mock-only placeholder.
+      if (remoteDisableUnavailable)
+        record('alert_native', {
+          title: 'Cloud Host status',
+          message:
+            'You signed out on this computer. WhaleRein Cloud could not confirm that the Host was disabled.'
+        });
     },
     async confirmNative(title, message) {
       record('confirm_native', { title, message });

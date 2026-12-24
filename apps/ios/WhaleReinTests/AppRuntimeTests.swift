@@ -671,7 +671,11 @@ struct AppRuntimeTests {
 
         await runtime.launchRestore()
 
-        #expect(runtime.isRevoked)
+        // Core publishes the revoked projection through the bridge observer,
+        // which hops to the main actor asynchronously; the sibling conversation
+        // test already waits for the same transition.
+        let revoked = await waitUntil { runtime.isRevoked }
+        #expect(revoked)
         #expect(!runtime.isPaired)
         #expect(runtime.conversation == nil)
     }
@@ -823,7 +827,10 @@ struct AppRuntimeTests {
         #expect(ready)
         runtime.bridge?.draftText = "hello"
         await runtime.bridge?.send(delivery: .send)
-        let revoked = await waitUntil { runtime.isRevoked }
+        // The fixture's revoked projection is published through the bridge
+        // observer, which hops to the main actor asynchronously; a loaded
+        // simulator can delay that hop past the default short poll window.
+        let revoked = await waitUntil({ runtime.isRevoked }, timeout: .seconds(10))
 
         #expect(revoked)
     }

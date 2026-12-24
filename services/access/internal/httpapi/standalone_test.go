@@ -217,3 +217,29 @@ func TestPublicEnrollmentClientKeyFailsClosedOnUnknownAddress(t *testing.T) {
 		t.Fatalf("unresolvable client key = %q", fixture.standalone.clientKey)
 	}
 }
+
+// The enrollment route answers 400 "request body is not valid JSON" for a
+// malformed body. A body carrying a second JSON document after the request is
+// not one well-formed request: the decoder must consume the whole body instead
+// of silently enrolling from the first document and ignoring the rest.
+func TestPublicEnrollmentRejectsTrailingJSON(t *testing.T) {
+	fixture := newAPIFixture(t)
+	token := strings.Repeat("A", 43)
+	body := []byte(`{"token":"` + token + `"}{"token":"` + token + `"}`)
+	recorder := doRequest(t, fixture.server.PublicHandler(), http.MethodPost,
+		standaloneEnrollmentPath(), body, nil)
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d body=%s, want 400 for trailing data", recorder.Code, recorder.Body.String())
+	}
+	if fixture.standalone.calls != 0 {
+		t.Fatalf("enrollment business call ran for a malformed body (%d calls)", fixture.standalone.calls)
+	}
+	// The same body with surrounding whitespace and no second document is
+	// still accepted.
+	valid := []byte("{\"token\":\"" + token + "\"}\n\t ")
+	recorder = doRequest(t, fixture.server.PublicHandler(), http.MethodPost,
+		standaloneEnrollmentPath(), valid, nil)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("valid body status = %d body=%s", recorder.Code, recorder.Body.String())
+	}
+}

@@ -300,3 +300,80 @@ func TestPublishHostRequestAcknowledgedKeepsLegacyWaitForOtherChannels(t *testin
 		t.Fatalf("publish returned after %v, want the legacy wait-until-context behavior", elapsed)
 	}
 }
+
+// A socket can close before its registry entry is removed; that teardown window
+// is a reconnect blip, not proof that the Host is absent. A Host request publish
+// must tolerate it and deliver to the replacement connection instead of failing
+// immediately, which is what the closed-socket handling in this lane documents.
+func TestPublishHostRequestAcknowledgedToleratesAClosedSocketMidTeardown(t *testing.T) {
+	server := newTestServer(t, newAuthFixture())
+	registry := server.registry
+	registry.mu.Lock()
+	registry.startedAt = time.Now().Add(-10 * time.Second)
+	registry.mu.Unlock()
+
+	old := addedHostConn(t, server, "h", 1)
+	// The socket closes, but the read loop has not yet removed the connection
+	// from the routing table: the exact state the liveness queries already model.
+	close(old.closed)
+
+	done := make(chan bool, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		done <- registry.publishHostRequestAcknowledged(ctx, HostRequestChannel("h"), []byte("body"), "corr", time.Time{}, 0)
+	}()
+
+	// The publish must not decide the Host is offline while its replacement can
+	// still connect inside the reconnect window.
+	time.Sleep(50 * time.Millisecond)
+	select {
+	case ok := <-done:
+		t.Fatalf("publish returned %v immediately for a Host whose socket closed mid-teardown, want the reconnect window tolerated", ok)
+	default:
+	}
+
+	replacement := addedHostConn(t, server, "h", 2)
+	acknowledgeNextHostDelivery(t, replacement)
+	select {
+	case ok := <-done:
+		if !ok {
+			t.Fatal("a Host that reconnected during teardown was reported offline")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("publish did not complete after the replacement Host acknowledged")
+	}
+}
+
+// A live Host connection that is not subscribed to its request lane is not a
+// reconnect blip: no replacement is needed and nothing will start receiving
+// inside the reconnect window, so the publish must fail fast instead of stalling
+// the caller for the full window.
+//
+// This case is a guard rather than a red proof: the unmodified base already
+// fails fast here because a live connection implies no recorded disconnect.
+// The behaviour change (a tracked but closed connection waits for its
+// replacement) is red-proven by
+// TestPublishHostRequestAcknowledgedToleratesAClosedSocketMidTeardown.
+func TestPublishHostRequestAcknowledgedFailsFastForLiveUnsubscribedHost(t *testing.T) {
+	server := newTestServer(t, newAuthFixture())
+	registry := server.registry
+	registry.mu.Lock()
+	registry.startedAt = time.Now().Add(-10 * time.Second)
+	registry.mu.Unlock()
+
+	conn := addedHostConn(t, server, "h", 1)
+	// The Host stays live but leaves its request lane (TypeUnsubscribe is not
+	// authorization-gated), so no live receiver can take the request.
+	registry.unsubscribe(conn, HostRequestChannel("h"))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	if registry.publishHostRequestAcknowledged(ctx, HostRequestChannel("h"), []byte("body"), "", time.Time{}, 0) {
+		t.Fatal("a publish to an unsubscribed live Host reported success")
+	}
+	if elapsed := time.Since(start); elapsed > 250*time.Millisecond {
+		t.Fatalf("publish waited %v for a live Host that cannot receive the request, want a fast failure", elapsed)
+	}
+}

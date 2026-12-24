@@ -125,4 +125,10 @@ final class StandaloneHostsModel {
         }
         hasCA = false
     }
+
+    /// The CA file picker could not read the selected file. Report it with the
+    /// same copy the import failure uses instead of leaving the tap silent.
+    func reportCAImportFailure() {
+        errorKey = .errorConfiguration
+    }
 }

@@ -285,19 +285,32 @@ extension AppRuntime {
     /// Called from `PairingModel.onPaired` once Core reports a completed pairing.
     private func completedStandalonePairing(hostId: String) {
         guard let session = standaloneFlowSession else { return }
+        // The flow keeps a link that arrived behind the fingerprint prompt
+        // queued; a completed pairing cannot use it, so report it instead of
+        // dropping it silently (the pairing model's queued-link notice used to
+        // cover this before the #179 container replaced the invitation surface).
+        let discardedQueuedLink = session.model.hasQueuedLink
         guard session.isTemporary else {
             // Already on Standalone: no activation change is needed.
             standaloneFlowSession = nil
             presentation.dismissStandalonePairing()
             finishPairing(hostId: hostId)
+            if discardedQueuedLink { presentNotice(.pairingLinkDiscarded) }
             return
         }
-        Task { await commitTemporaryStandalonePairing(session: session, hostId: hostId) }
+        Task {
+            await commitTemporaryStandalonePairing(
+                session: session,
+                hostId: hostId,
+                discardedQueuedLink: discardedQueuedLink
+            )
+        }
     }
 
     private func commitTemporaryStandalonePairing(
         session: StandalonePairingFlowSession,
-        hostId: String
+        hostId: String,
+        discardedQueuedLink: Bool
     ) async {
         guard !isRevoked, session.epoch == lifecycleEpoch else {
             discardStandalonePairingSession()
@@ -322,6 +335,7 @@ extension AppRuntime {
             return
         }
         finishPairing(hostId: hostId)
+        if discardedQueuedLink { presentNotice(.pairingLinkDiscarded) }
         appLog.log(.notice, .pairing, "standalone.pairing.committed")
     }
 }

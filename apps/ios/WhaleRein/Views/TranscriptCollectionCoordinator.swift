@@ -309,7 +309,13 @@ extension TranscriptCollectionView {
             if !rowIds.isEmpty, anchor.state == .awaitingInitialLayout {
                 awaitingInitialReveal = true
                 collectionView?.alpha = 0
-            } else if !rowIds.isEmpty {
+            } else {
+                // Readiness is about the transcript surface being laid out, not
+                // about how many rows the current projection exposes. A turn
+                // whose only content is hidden reasoning projects zero rows, and
+                // `ConversationView` would otherwise keep its loading indicator
+                // up and hide the composer forever because it gates the composer
+                // on this one-shot callback.
                 revealAfterInitialPin(deferCallback: true)
             }
         }

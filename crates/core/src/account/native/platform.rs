@@ -226,6 +226,16 @@ impl AccountClient {
         let active = response.session;
         self.check_native_attempt(&mut state, &attempt, &active.session_id)?;
         if response.state != "active" || self.validate_native_session(&active).is_err() {
+            // Cloud committed an App Session but the response is not an
+            // installable session. Queue the session's revocation with the
+            // attempt credential before retiring the attempt; otherwise the
+            // only credential that can sign it out is dropped and a live
+            // remote session leaks until it expires.
+            queue_session_revocation(
+                &mut state,
+                &active.session_id,
+                std::mem::take(&mut attempt.revocation),
+            );
             state.ios = None;
             self.save(&state)?;
             return Err(CoreError::ProtocolIncompatible);
@@ -259,7 +269,24 @@ impl AccountClient {
             .await
             .map_err(request_error)?;
         let active: ActiveSession = decode_success(response).await?;
-        self.validate_native_session(&active)?;
+        if let Err(error) = self.validate_native_session(&active) {
+            // The scoped `/me` answered for this attempt, so Cloud holds the
+            // session; queue its revocation before retiring the attempt (a
+            // concurrent cancel may already have retired it) so a rejected
+            // recovery cannot leak a live App Session.
+            let _lock = self.lock("account.lock").await?;
+            let mut state = load_state(&self.secrets)?;
+            if state
+                .ios
+                .as_ref()
+                .is_some_and(|pending| pending.attempt_id == attempt.attempt_id)
+            {
+                state.ios = None;
+            }
+            queue_session_revocation(&mut state, &active.session_id, attempt.revocation.clone());
+            self.save(&state)?;
+            return Err(error);
+        }
         let _lock = self.lock("account.lock").await?;
         let mut state = load_state(&self.secrets)?;
         self.check_native_attempt(&mut state, &attempt, &active.session_id)?;
@@ -290,10 +317,11 @@ impl AccountClient {
         // and the already-committed remote session must be queued for revocation.
         if let Err(error) = self.instance.bind_account(&active.account.scope()) {
             state.ios = None;
-            state.logouts.push(Logout {
-                id: active.session_id,
-                revocation: std::mem::take(&mut attempt.revocation),
-            });
+            queue_session_revocation(
+                state,
+                &active.session_id,
+                std::mem::take(&mut attempt.revocation),
+            );
             self.save(state)?;
             return Err(error);
         }
@@ -335,17 +363,7 @@ impl AccountClient {
         // A cancelled attempt may have established a session remotely before
         // its reply arrived. Queue revocation of exactly that session unless
         // a concurrent recovery already installed it locally.
-        if valid_session_id(session_id)
-            && !state.logouts.iter().any(|logout| logout.id == session_id)
-            && state
-                .active
-                .as_ref()
-                .is_none_or(|session| session.id != session_id)
-        {
-            state.logouts.push(Logout {
-                id: session_id.to_owned(),
-                revocation: attempt.revocation.clone(),
-            });
+        if queue_session_revocation(state, session_id, attempt.revocation.clone()) {
             self.save(state)?;
         }
         Err(CoreError::Unauthorized)

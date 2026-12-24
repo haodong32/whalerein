@@ -116,6 +116,14 @@ A token step consumes the enrollment code even when the WebSocket step then
 fails. The Host may already be registered server-side; mint a new code after
 fixing the proxy or certificate. The Hub never stores the code.
 
+Authority identity is DNS-aware: one trailing dot is only the RFC 1034 absolute
+spelling of the name, so `https://host` and `https://host.` are the same
+authority for `server_mismatch`, `insecure_downgrade`, pairing preflight and
+route identity; a different scheme, host or effective port remains a mismatch.
+Known gap: the shared endpoint fixture `proto/v1/endpoint_url_vectors.json` is
+parse-only (accepted and rejected spellings, no equality vectors), so equality
+is covered by the Rust endpoint tests, not by cross-language vectors.
+
 Open the Hub pairing window after the Device confirms the Host fingerprint.
 The request appears after Noise FINISH proves the Device key. Review the
 device-reported name, platform, and key fingerprint before approving. A

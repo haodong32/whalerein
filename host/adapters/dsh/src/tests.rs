@@ -178,8 +178,17 @@ impl TestHome {
     }
 
     fn serve(&self, incarnation: &'static str) -> JoinHandle<()> {
+        self.serve_with(incarnation, true)
+    }
+
+    /// Serve a legacy App Server that predates `session.history_before_seq`.
+    fn serve_legacy_history(&self, incarnation: &'static str) -> JoinHandle<()> {
+        self.serve_with(incarnation, false)
+    }
+
+    fn serve_with(&self, incarnation: &'static str, history_window: bool) -> JoinHandle<()> {
         let mut listener = self.listen(incarnation);
-        let hello = json!({
+        let mut hello = json!({
             "protocol_version": 1, "server_version": "9.8.7", "dsh_version": "fixture",
             "profile": "work", "profile_id": PROFILE_ID, "profile_dir": self.profile,
             "dsh_home": self.home, "incarnation_id": incarnation,
@@ -197,6 +206,12 @@ impl TestHome {
                 "conversation_notices": true, "attachments": true
             }
         });
+        if !history_window {
+            if let Some(capabilities) = hello["capabilities"].as_array_mut() {
+                capabilities
+                    .retain(|capability| capability.as_str() != Some("session.history_before_seq"));
+            }
+        }
         tokio::spawn(async move {
             while let Some(socket) = listener.accept().await {
                 tokio::spawn(serve_client(socket, hello.clone()));
@@ -264,6 +279,45 @@ fn event() -> Value {
         "type":"user/message","seq":1,"time":1,
         "data":{"id":"m1","role":"user","source":{"kind":"user","rpcId":"original"},"content":[{"type":"text","text":"fixture"}]},
     })
+}
+
+/// One raw Session event of the oversized-turn fixture. The session is
+/// `[older turn][one assistant turn with 1200 events][12 small turns]`, so a
+/// reverse read has to cross a turn that is far larger than one raw batch.
+fn oversized_turn_history_event(seq: i64) -> Value {
+    match seq {
+        1 => json!({"type":"user/message","seq":1,"data":{
+            "id":"older-prompt","source":{"kind":"user"},
+            "content":[{"type":"text","text":"older prompt"}]}}),
+        2 => json!({"type":"turn/start","seq":2,"data":{"turn":1}}),
+        3 => json!({"type":"assistant/message","seq":3,"data":{"message":{
+            "id":"older-reply","content":[{"type":"text","text":"older reply"}]}}}),
+        4 => json!({"type":"turn/end","seq":4,"data":{"turn":1}}),
+        5 => json!({"type":"user/message","seq":5,"data":{
+            "id":"big-prompt","source":{"kind":"user"},
+            "content":[{"type":"text","text":"big prompt"}]}}),
+        6 => json!({"type":"turn/start","seq":6,"data":{"turn":2}}),
+        1_207 => json!({"type":"turn/end","seq":1_207,"data":{"turn":2}}),
+        // 12 small turns after the oversized one: every 4 events is one turn.
+        1_208..=1_255 => {
+            let turn = (seq - 1_208) / 4;
+            let position = (seq - 1_208) % 4;
+            let number = 3 + turn;
+            match position {
+                0 => json!({"type":"user/message","seq":seq,"data":{
+                    "id":format!("small-{turn}-prompt"),"source":{"kind":"user"},
+                    "content":[{"type":"text","text":format!("small prompt {turn}")}]}}),
+                1 => json!({"type":"turn/start","seq":seq,"data":{"turn":number}}),
+                2 => json!({"type":"assistant/message","seq":seq,"data":{"message":{
+                    "id":format!("small-{turn}-reply"),
+                    "content":[{"type":"text","text":format!("small reply {turn}")}]}}}),
+                _ => json!({"type":"turn/end","seq":seq,"data":{"turn":number}}),
+            }
+        }
+        seq => json!({"type":"assistant/message","seq":seq,"data":{"message":{
+            "id":format!("a{seq}"),
+            "content":[{"type":"text","text":format!("chunk {seq}")}]}}}),
+    }
 }
 
 async fn serve_client(socket: impl AsyncRead + AsyncWrite + Unpin, hello: Value) {
@@ -466,6 +520,56 @@ async fn serve_client(socket: impl AsyncRead + AsyncWrite + Unpin, hello: Value)
                 }],
                 "has_more":false,
             }),
+            "session.history" if params["session_id"] == "legacy-retry-history" => {
+                match params["cursor"].as_str() {
+                    None => json!({
+                        "events":[
+                            {"type":"assistant/message","seq":10,"data":{"message":{"id":"a10","content":[{"type":"text","text":"newest"}]}}},
+                            {"type":"step/end","seq":11,"data":{"turn":1,"step":1}}
+                        ],
+                        "head_seq":11,
+                        "next_cursor":"legacy-older",
+                        "has_more":true
+                    }),
+                    Some("legacy-older") => json!({
+                        "events":[
+                            {"type":"turn/start","seq":1,"data":{"turn":1}},
+                            {"type":"llm/retry","seq":2,"data":{"retryId":"r1","turn":1,"step":1}},
+                            {"type":"llm/retry","seq":3,"data":{"retryId":"r2","turn":1,"step":1}}
+                        ],
+                        "head_seq":11,
+                        "has_more":false
+                    }),
+                    _ => json!({"events":[],"has_more":false}),
+                }
+            }
+            "session.history" if params["session_id"] == "oversized-turn-history" => {
+                // One assistant turn spans 1200 raw events (seq 7..=1206), far
+                // more than one read batch. Pages are served newest-first and
+                // the continuation is either an opaque native cursor or the
+                // projected window's `before_seq`.
+                const TOTAL: i64 = 1_255;
+                let limit = params["limit"].as_i64().unwrap_or(50).clamp(1, 400);
+                let end = params["before_seq"]
+                    .as_i64()
+                    .or_else(|| {
+                        params["cursor"]
+                            .as_str()
+                            .and_then(|cursor| cursor.strip_prefix("big-"))
+                            .and_then(|value| value.parse::<i64>().ok())
+                    })
+                    .unwrap_or(TOTAL + 1)
+                    .min(TOTAL + 1);
+                let start = (end - limit).max(1);
+                let events: Vec<Value> = (start..end).map(oversized_turn_history_event).collect();
+                let next = (start > 1).then(|| format!("big-{start}"));
+                json!({
+                    "events": events,
+                    "head_seq": TOTAL,
+                    "next_cursor": next,
+                    "has_more": start > 1
+                })
+            }
             "session.history" if params["session_id"] == "pages" && params["cursor"].is_null() => {
                 assert_eq!(params["limit"], 1);
                 json!({"events":[event()],"has_more":true,"next_cursor":"opaque-fixture"})
@@ -1552,6 +1656,106 @@ async fn projected_history_resumes_before_the_first_retained_row() {
     assert!(second.complete && second.next_cursor.is_none());
     assert_eq!(second.head_cursor, Some(HistoryCursor("seq:3".into())));
     assert_eq!(second.messages[0].message_id, "m1");
+    server.abort();
+}
+
+#[tokio::test]
+async fn an_oversized_turn_is_never_split_across_history_pages() {
+    let home = TestHome::new();
+    let server = home.serve(INCARNATION);
+    let adapter = home.adapter();
+    let row = adapter.discover().await.unwrap().remove(0);
+    let connection = adapter.attach(&row).await.unwrap().connection;
+    let session = NativeSessionId("oversized-turn-history".into());
+
+    // Each page holds ten projected messages; the oversized turn can only be
+    // delivered on the page that can reach its `turn/start` event.
+    let mut cursor = None;
+    let mut chunk_replies: Vec<(String, String)> = Vec::new();
+    let mut pages = 0usize;
+    loop {
+        pages += 1;
+        assert!(pages < 32, "history pagination must terminate");
+        let page = connection.read_history(&session, cursor, 10).await.unwrap();
+        for message in &page.messages {
+            if message.role == "assistant" && message.text.contains("chunk ") {
+                chunk_replies.push((message.message_id.clone(), message.text.clone()));
+            }
+        }
+        if page.complete {
+            assert!(page.next_cursor.is_none());
+            break;
+        }
+        cursor = page.next_cursor;
+        assert!(cursor.is_some(), "an incomplete page needs a continuation");
+    }
+
+    assert_eq!(
+        chunk_replies.len(),
+        1,
+        "the oversized turn must be delivered exactly once, got {chunk_replies:?}"
+    );
+    let (id, text) = &chunk_replies[0];
+    assert_eq!(id, "a1206", "the complete turn keeps its native message id");
+    assert!(
+        text.contains("chunk 7") && text.contains("chunk 1206"),
+        "a page may not expose a partial oldest turn, got {text:?}"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn an_unreachable_turn_boundary_fails_explicitly_instead_of_returning_a_partial_turn() {
+    let home = TestHome::new();
+    let server = home.serve(INCARNATION);
+    let adapter = home.adapter();
+    let row = adapter.discover().await.unwrap().remove(0);
+    let connection = adapter.attach(&row).await.unwrap().connection;
+    let session = NativeSessionId("oversized-turn-history".into());
+
+    // A two-message page asks for an eight-event raw batch. Reaching the
+    // oversized turn's start would take far more batches than the bounded raw
+    // read allows, so the read must fail explicitly (payload_too_large) rather
+    // than return a partial turn that the older page would re-project.
+    let mut cursor = None;
+    let outcome = loop {
+        let page = match connection.read_history(&session, cursor, 2).await {
+            Ok(page) => page,
+            Err(error) => break Err(error),
+        };
+        if page.complete {
+            break Ok(page);
+        }
+        cursor = page.next_cursor;
+        assert!(cursor.is_some());
+    };
+    assert!(
+        matches!(outcome, Err(AdapterError::ResponseTooLarge)),
+        "a turn that cannot reach its boundary within the bounded raw read must fail explicitly, got {outcome:?}"
+    );
+    server.abort();
+}
+
+/// A legacy App Server without `session.history_before_seq` cannot hand out a
+/// projected continuation cursor, so the adapter cannot trim a page that grew
+/// past the caller's message bound (here one step/end cancels two scheduled
+/// retries seeded from an older page). Writing more messages than requested
+/// would violate the wire bound Core enforces, and silently dropping rows
+/// would break the continuation, so the read must fail explicitly.
+#[tokio::test]
+async fn legacy_history_page_above_the_requested_bound_fails_explicitly() {
+    let home = TestHome::new();
+    let server = home.serve_legacy_history(INCARNATION);
+    let adapter = home.adapter();
+    let row = adapter.discover().await.unwrap().remove(0);
+    let connection = adapter.attach(&row).await.unwrap().connection;
+    let page = connection
+        .read_history(&NativeSessionId("legacy-retry-history".into()), None, 2)
+        .await;
+    assert!(
+        matches!(page, Err(AdapterError::ResponseTooLarge)),
+        "a page above the requested bound must fail explicitly, got {page:?}"
+    );
     server.abort();
 }
 

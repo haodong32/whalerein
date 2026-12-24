@@ -66,6 +66,11 @@ impl MockResponse {
 /// The signed canonical string and this key are the cross-component contract: a
 /// golden signature test in `access::http::session_proof_tests` pins both, and
 /// the fake Host verifies proofs with the matching public key.
+///
+/// Test-only: every consumer lives in a `#[cfg(test)]` module, but this module
+/// is also compiled for dependents that enable the `test-support` feature, so an
+/// ungated constant is dead code there and fails their `-D warnings` build.
+#[cfg(test)]
 pub(crate) const FIXTURE_SESSION_PROOF_KEY: &str =
     "MFECAQEwBQYDK2VwBCIEIEBVX8_htq2WRPytz3dGchBV_l5P71a1KpuAcmnIP6ZygSEAXWqO2VXVBSivN9KHeV_rF-5fFt_FgKfvsPPpM7FJKcs";
 
@@ -1552,7 +1557,8 @@ impl FakeHost {
                                 protocol_version: PROTOCOL_VERSION,
                                 fingerprint: crate::security::fingerprint(
                                     self.identity.public_key(),
-                                ),
+                                )
+                                .expect("fixture Host key"),
                                 display_name: self.directory_display_name.clone(),
                                 agent_count: self
                                     .sources
@@ -1564,14 +1570,17 @@ impl FakeHost {
                                 ..Default::default()
                             })
                             .into_iter()
-                            .chain(self.extra_host.then(|| HostInfo {
-                                host_id: "host-2".into(),
-                                online: self.extra_host_online,
-                                protocol_version: PROTOCOL_VERSION,
-                                fingerprint: crate::security::fingerprint(
-                                    self.identity.public_key(),
-                                ),
-                                ..Default::default()
+                            .chain(self.extra_host.then(|| {
+                                HostInfo {
+                                    host_id: "host-2".into(),
+                                    online: self.extra_host_online,
+                                    protocol_version: PROTOCOL_VERSION,
+                                    fingerprint: crate::security::fingerprint(
+                                        self.identity.public_key(),
+                                    )
+                                    .expect("fixture Host key"),
+                                    ..Default::default()
+                                }
                             }))
                             .collect(),
                     },
@@ -1865,7 +1874,8 @@ impl FakeHost {
                         handshake_message: message,
                         host_public_key: self.identity.public_key()[..32].to_vec(),
                         host_pq_public_key: self.identity.public_key()[32..].to_vec(),
-                        host_fingerprint: crate::security::fingerprint(self.identity.public_key()),
+                        host_fingerprint: crate::security::fingerprint(self.identity.public_key())
+                            .expect("fixture Host key"),
                         device_id: claim.device_id,
                         protocol_version: PROTOCOL_VERSION,
                         ..Default::default()
@@ -4215,6 +4225,7 @@ impl FakeAccess {
     /// The fingerprint the pairing prompt shows for this Host.
     pub fn fingerprint(&self) -> String {
         crate::security::fingerprint(self.host.lock().unwrap().identity.public_key())
+            .expect("fixture Host key")
     }
 
     pub fn revoke(&self) {

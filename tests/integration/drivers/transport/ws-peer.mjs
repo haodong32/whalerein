@@ -14,10 +14,16 @@
 //     own lanes, then both close cleanly.
 //   bad-token <deviceId> <token>
 //     The handshake must be rejected with HTTP 401 before the upgrade.
+//   bad-host-token <hostId>
+//     A Host bearer built from the presented credential
+//     (WHALEREIN_TEST_HOST_CREDENTIAL) must be rejected with HTTP 401 before
+//     the upgrade. The case uses it for an unknown secret and for a Host row
+//     revoked through the admin plane; the same Host id with its enrolled
+//     credential is accepted by the `probe` mode.
 //
 // Only routing facts and stable status codes are printed; bodies are synthetic.
 
-import { connect, encodeEventEnvelope, Type } from '../support/ws.mjs'
+import { authorization, connect, encodeEventEnvelope, Type } from '../support/ws.mjs'
 import { randomBytes } from 'node:crypto'
 import { createRequire } from 'node:module'
 
@@ -170,12 +176,44 @@ async function badToken(deviceId, token) {
   throw lastError ?? new Error('handshake did not complete')
 }
 
+async function badHostToken(hostId) {
+  // Same bounded retry as the Device case: a listener-startup race must not
+  // mask the assertion that the upgrade is rejected with 401.
+  const credential = process.env.WHALEREIN_TEST_HOST_CREDENTIAL
+  if (!credential) fail('bad-host-token requires WHALEREIN_TEST_HOST_CREDENTIAL')
+  let lastError = null
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      await new Promise((resolve, reject) => {
+        const socket = new WebSocket(url, 'whalerein.v1', {
+          headers: { Authorization: authorization('host', hostId, credential) },
+          handshakeTimeout: 5000,
+          perMessageDeflate: false,
+        })
+        socket.once('unexpected-response', (_request, response) => {
+          if (response.statusCode !== 401) reject(new Error(`handshake returned ${response.statusCode}`))
+          else resolve()
+        })
+        socket.once('open', () => reject(new Error('handshake accepted an invalid Host credential')))
+        socket.once('error', (error) => reject(new Error(`handshake failed: ${error.message}`)))
+      })
+      console.log('ws-host-reject-ok')
+      return
+    } catch (error) {
+      lastError = error
+      await new Promise((resolve) => setTimeout(resolve, 500))
+    }
+  }
+  throw lastError ?? new Error('host handshake did not complete')
+}
+
 try {
   if (mode === 'roundtrip' && args.length === 3) await roundtrip(...args)
   else if (mode === 'deny' && args.length === 3) await deny(...args)
   else if (mode === 'probe' && args.length === 3) await probe(...args)
   else if (mode === 'bad-token' && args.length === 2) await badToken(...args)
-  else fail('usage: ws-peer.mjs roundtrip|deny|probe|bad-token ...')
+  else if (mode === 'bad-host-token' && args.length === 1) await badHostToken(...args)
+  else fail('usage: ws-peer.mjs roundtrip|deny|probe|bad-token|bad-host-token ...')
 } catch (error) {
   fail(`ws-peer failed: ${error.message}`)
 }

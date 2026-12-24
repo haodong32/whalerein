@@ -41,7 +41,7 @@ transient verify error as proof that the object exists.
 
 ## Access settings
 
-The relevant `services/access/config.yaml` block:
+The relevant `services/access/config.example.yaml` block:
 
 ```yaml
 storage:

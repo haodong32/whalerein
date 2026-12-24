@@ -32,6 +32,7 @@ jobs:
     name: Select affected projects
     if: github.event_name != 'pull_request' || github.event.label.name == 'run-full-ci'
     runs-on: ubuntu-26.04
+    timeout-minutes: 10
     outputs:
       matrix: ${{ steps.changes.outputs.matrix }}
       native_matrix: ${{ steps.changes.outputs.native_matrix }}
@@ -683,10 +684,10 @@ jobs:
       WHALEREIN_ACCEPTANCE_ACCESS_CONTAINER: whalerein-access
     steps:
       - name: Check out source
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Go
-        uses: actions/setup-go@7a3fe6cf4cb3a834922a1244abfce67bcef6a0c5 # v6.2.0
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: '1.27.4'
           cache-dependency-path: go.sum
@@ -716,7 +717,7 @@ jobs:
       - name: Run deployment acceptance
         run: >-
           go test -tags acceptance ./tests/acceptance
-          -run 'TestAccessRestartKeepsInFlightRequestDurable|TestRevocationFenceSurvivesRestart|TestGracefulShutdownAndLogRotation|TestRequestMetadataRetentionPolicy|TestBackupRestoreCannotResurrectGrantOrDuplicateCommand|TestHistoricalRestoreRunsRestoredInstallation|TestCoordinatedCutoverPreservesRetainedState'
+          -run 'TestAccessRestartKeepsInFlightRequestDurable|TestRevocationFenceSurvivesRestart|TestGracefulShutdownAndLogRotation|TestRequestMetadataRetentionPolicy|TestBackupRestoreCannotResurrectGrantOrDuplicateCommand|TestHistoricalRestoreRunsRestoredInstallation|TestCoordinatedCutoverPreservesRetainedState|TestWebSocketTransportAcceptance'
           -count=1 -v -timeout 30m
 
       - name: Capture stack state and logs
@@ -730,7 +731,7 @@ jobs:
 
       - name: Upload deployment acceptance evidence
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: deployment-acceptance-${{ github.sha }}-${{ github.run_attempt }}
           path: |
@@ -759,6 +760,7 @@ jobs:
         android-performance,
       ]
     runs-on: ubuntu-26.04
+    timeout-minutes: 10
     steps:
       - name: Check required results
         env:

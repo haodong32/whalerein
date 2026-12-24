@@ -566,7 +566,7 @@ pub(crate) fn parse_incoming(value: Value) -> Result<Incoming, String> {
         (Some(id), None) => {
             let id =
                 serde_json::from_value(id).map_err(|_| "unsupported response id".to_string())?;
-            if let Some(error) = object.get("error") {
+            if let Some(error) = object.get("error").filter(|error| !error.is_null()) {
                 let code = error.get("code").and_then(Value::as_i64).unwrap_or(-1);
                 let message = error
                     .get("message")
@@ -653,6 +653,22 @@ mod tests {
         let request =
             parse_incoming(json!({"id": "a", "method": "initialize", "params": {}})).unwrap();
         assert!(matches!(request, Incoming::Request { .. }));
+    }
+
+    #[test]
+    fn a_null_error_member_is_absence_not_a_protocol_error() {
+        // JSON `null` for the optional JSON-RPC error member means "no error";
+        // a successful reply that serializes the member as null must still
+        // resolve its result.
+        let frame = json!({"id": 3, "result": {"ok": true}, "error": null});
+        match parse_incoming(frame).unwrap() {
+            Incoming::Response {
+                result: Ok(value), ..
+            } => {
+                assert_eq!(value, json!({"ok": true}))
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     #[test]

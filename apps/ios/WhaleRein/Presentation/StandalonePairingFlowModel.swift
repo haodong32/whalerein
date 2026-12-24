@@ -53,6 +53,16 @@ final class StandalonePairingFlowModel {
 
     private var bridge: AppStateBridge
     private let actions: StandalonePairingFlowActions
+    /// The link that arrived while another pairing step (preflight, pairing start
+    /// or the fingerprint decision) was in flight. Core rejects a second
+    /// `PairingStart` while an attempt is open, so submitting it immediately would
+    /// replace the fingerprint page with a conflict failure and strand the live
+    /// attempt; it is drained once the current step settles.
+    private var pendingLink: String?
+    /// One user intent at a time for the whole preflight+pairing sequence. The
+    /// preflight is a Core round trip, so without this a double tap on Continue
+    /// or a camera link could start a second submission.
+    private var isSubmitting = false
     #if DEBUG
     /// Deterministic preflight seam for previews and golden snapshots; the
     /// production path always asks Core.
@@ -72,13 +82,18 @@ final class StandalonePairingFlowModel {
         self.pairing.onPaired = completionHandler()
     }
 
-    var isBusy: Bool { pairing.isBusy || isCAWorking }
+    var isBusy: Bool { isSubmitting || pairing.isBusy || isCAWorking }
     var isCompleted: Bool {
         if case .completed = outcome { return true }
         return false
     }
     var prompt: PairingPrompt? { pairing.prompt }
     var invitationText: String { pairing.invitationText }
+    /// Visible feedback that a link is waiting for the current step to settle.
+    var queuedLinkKey: L10nKey? { pendingLink == nil ? nil : .pairingLinkQueued }
+    /// Whether a link is still queued when the flow completes; the runtime
+    /// reports it as discarded instead of dropping it silently.
+    var hasQueuedLink: Bool { pendingLink != nil }
 
     var errorKey: L10nKey? {
         if let flowErrorKey { return flowErrorKey }
@@ -100,7 +115,7 @@ final class StandalonePairingFlowModel {
     // MARK: - View lifecycle
 
     func viewAppeared(hasClipboardStrings: Bool) {
-        isClipboardPillVisible = hasClipboardStrings && outcome == .pending
+        isClipboardPillVisible = hasClipboardStrings && outcome == .pending && !isBusy
     }
 
     func toggleDrawer(_ next: StandalonePairingDrawer) {
@@ -124,15 +139,22 @@ final class StandalonePairingFlowModel {
     // MARK: - Intents
 
     func submit() async {
-        guard outcome == .pending, !pairing.isBusy, !isCAWorking else { return }
+        guard outcome == .pending, !isBusy else { return }
         let raw = pairing.invitationText.trimmingCharacters(in: .whitespacesAndNewlines)
         await submit(raw: raw)
     }
 
     /// Any link source (clipboard pill, deep link, camera payload) funnels here.
     func submitLink(_ raw: String) async {
-        guard outcome == .pending, !pairing.isBusy, !isCAWorking else { return }
+        guard outcome == .pending else { return }
         isClipboardPillVisible = false
+        guard !isBusy, prompt == nil else {
+            // The current step owns the flow; keep the newest link for later
+            // instead of restarting the attempt under the user.
+            pendingLink = raw
+            flowErrorKey = nil
+            return
+        }
         pairing.updateInvitation(raw)
         await submit(raw: raw)
     }
@@ -156,18 +178,22 @@ final class StandalonePairingFlowModel {
     }
 
     func confirm() async {
-        guard prompt != nil, outcome == .pending, !pairing.isBusy else { return }
+        guard prompt != nil, outcome == .pending, !isBusy else { return }
         flowErrorKey = nil
         await pairing.confirm()
         settleAfterPairingCall()
+        await drainPendingLink()
     }
 
     func decline() async {
-        guard prompt != nil, !pairing.isBusy else { return }
+        guard prompt != nil, !isBusy else { return }
         await pairing.decline()
         preflight = nil
         drawer = nil
         pairing.reset()
+        // Declining returns to the scanner, so a link that arrived behind the
+        // prompt is the user's newest intent and is still usable.
+        await drainPendingLink()
     }
 
     /// Leaving the fingerprint page cancels the in-flight attempt and returns to
@@ -177,10 +203,13 @@ final class StandalonePairingFlowModel {
         preflight = nil
         drawer = nil
         flowErrorKey = nil
+        // The whole container is being torn down by an explicit user cancel; the
+        // queue goes away with it.
+        pendingLink = nil
     }
 
     func retry() async {
-        guard let lastInvitation else { return }
+        guard let lastInvitation, !isBusy, prompt == nil else { return }
         flowErrorKey = nil
         pairing.updateInvitation(lastInvitation)
         await submit(raw: lastInvitation)
@@ -203,7 +232,11 @@ final class StandalonePairingFlowModel {
             failureCode = nil
         }
         drawer = nil
-        if shouldAutoRetry {
+        if pendingLink != nil {
+            // A link arrived while the CA change reloaded the bridge; it is the
+            // user's newest intent and must be attempted, not dropped.
+            await drainPendingLink()
+        } else if shouldAutoRetry {
             await retry()
         }
     }
@@ -219,6 +252,14 @@ final class StandalonePairingFlowModel {
             return
         }
         hasCA = false
+        await drainPendingLink()
+    }
+
+    /// The file picker handed back something this device could not read or
+    /// decode. Surface the existing configuration error copy instead of the
+    /// silent no-op the importer used to be.
+    func reportCAImportFailure() {
+        flowErrorKey = .errorConfiguration
     }
 
     // MARK: - Runtime bridge reload
@@ -231,6 +272,9 @@ final class StandalonePairingFlowModel {
         self.hasCA = hasCA
         preflight = nil
         failureCode = nil
+        // Keep a queued link across the reload: the runtime hands the new bridge
+        // back while the CA change is still in flight, and the caller drains the
+        // queue once the change succeeds.
         let pairing = PairingModel(bridge: bridge)
         if !preservedLink.isEmpty {
             pairing.updateInvitation(preservedLink)
@@ -242,9 +286,19 @@ final class StandalonePairingFlowModel {
 
     // MARK: - Private
 
+    /// One submission at a time across parse, preflight and the Core pairing
+    /// start, then drain the newest link that arrived while it was in flight.
     private func submit(raw: String) async {
+        isSubmitting = true
+        await performSubmit(raw: raw)
+        isSubmitting = false
+        await drainPendingLink()
+    }
+
+    private func performSubmit(raw: String) async {
         flowErrorKey = nil
         serverMismatchOrigin = nil
+        failureCode = nil
         switch InvitationParser.parse(raw) {
         case .failure(let error):
             flowErrorKey = L10nKey.invitationErrorKey(for: error)
@@ -270,6 +324,16 @@ final class StandalonePairingFlowModel {
         pairing.updateInvitation(raw)
         await pairing.submit()
         settleAfterPairingCall()
+    }
+
+    /// Process the link that arrived while another step owned the flow. A link
+    /// that arrived during the fingerprint prompt stays queued until that prompt
+    /// is resolved (confirm, cancel or failure) so the page is never replaced
+    /// under the user.
+    private func drainPendingLink() async {
+        guard outcome == .pending, !isBusy, prompt == nil, let next = pendingLink else { return }
+        pendingLink = nil
+        await submitLink(next)
     }
 
     private func performPreflight(_ raw: String) async throws -> InvitationPreflight {

@@ -1027,7 +1027,9 @@ fn error_action_covers_local_codes_without_a_wire_name() {
     assert_eq!(error_action("tls_untrusted"), "fix_input");
     assert_eq!(error_action("local_network_denied"), "retry");
     assert_eq!(error_action("server_mismatch"), "reauth");
-    assert_eq!(error_action("invitation_expired"), "retry");
+    // Expiry restarts pairing with a fresh invitation; it is not a retryable
+    // transport failure and must agree with Core's projection.
+    assert_eq!(error_action("invitation_expired"), "restart_pairing");
     assert_eq!(error_action("invitation_invalid"), "fix_input");
     assert_eq!(error_action("insecure_downgrade"), "fix_input");
 }

@@ -239,11 +239,16 @@ pub fn remove_cloud_ca(path: &Path, id: &str) -> AppResult<AppConfigView> {
         return Err(invalid_input());
     }
     loaded.doc.instances.remove(id);
-    commit_document(&loaded, &write_document)?;
-    if let Some(reference) = record.cloud_ca_certificate {
-        remove_file_if_present(&resolve_reference_path(&loaded.base(), &reference))?;
+    let outcome = commit_document(&loaded, &write_document);
+    let applied = outcome.is_ok() || document_matches(&loaded);
+    if applied {
+        if let Some(reference) = record.cloud_ca_certificate {
+            // Post-commit cleanup is best effort; a failed unlink is an orphan
+            // public bundle, not a failed removal.
+            let _ = remove_file_if_present(&resolve_reference_path(&loaded.base(), &reference));
+        }
     }
-    Ok(loaded.view())
+    outcome.map(|()| loaded.view())
 }
 
 /// Remove the Standalone CA reference and delete the instance-owned bundle.
@@ -259,10 +264,18 @@ pub fn remove_ca(path: &Path, id: &str) -> AppResult<AppConfigView> {
     let mut next = record;
     next.standalone_ca_certificate = None;
     loaded.doc.instances.insert(id.to_owned(), next);
-    materialize(&loaded, id)?;
-    commit_document(&loaded, &write_document)?;
-    remove_file_if_present(&resolve_reference_path(&loaded.base(), &reference))?;
-    Ok(loaded.view())
+    let materialized =
+        PriorFile::capture(instance_directory(&loaded.base(), id).join("instance.toml"))?;
+    let outcome = materialize(&loaded, id).and_then(|()| commit_document(&loaded, &write_document));
+    let applied = outcome.is_ok() || document_matches(&loaded);
+    if !applied {
+        materialized.restore();
+        return Err(outcome.expect_err("not applied"));
+    }
+    // The document carries the removal; the bundle unlink is best effort after
+    // the commit point (a failed unlink is an orphan, not a trust change).
+    let _ = remove_file_if_present(&resolve_reference_path(&loaded.base(), &reference));
+    outcome.map(|()| loaded.view())
 }
 
 /// Persist only the App-section reasoning visibility flag.
@@ -394,24 +407,40 @@ fn validate_document(doc: &AppDocument) -> AppResult<()> {
     Ok(())
 }
 
+fn is_contained_reference(reference: &str) -> bool {
+    if reference.is_empty() {
+        return false;
+    }
+    let path = Path::new(reference);
+    if path.is_absolute() {
+        return false;
+    }
+    path.components().all(|component| {
+        matches!(
+            component,
+            std::path::Component::CurDir | std::path::Component::Normal(_)
+        )
+    })
+}
+
 fn validate_instance_record(record: &InstanceRecord) -> AppResult<()> {
     if record.version != INSTANCE_VERSION {
         return Err(invalid_input());
     }
     parse_service(&record.service)?;
-    if record.data_dir.is_empty() {
+    if !is_contained_reference(&record.data_dir) {
         return Err(invalid_input());
     }
     if let Some(environment) = &record.cloud_environment {
         parse_environment(environment)?;
     }
     if let Some(path) = &record.standalone_ca_certificate {
-        if path.is_empty() {
+        if !is_contained_reference(path) {
             return Err(invalid_input());
         }
     }
     if let Some(path) = &record.cloud_ca_certificate {
-        if path.is_empty() {
+        if !is_contained_reference(path) {
             return Err(invalid_input());
         }
     }
@@ -478,21 +507,9 @@ pub fn save_instance(path: &Path, input: InstanceInput) -> AppResult<AppConfigVi
     let base = loaded.base();
     let previous_standalone = record.standalone_ca_certificate.clone();
     let previous_cloud = record.cloud_ca_certificate.clone();
-
-    let created_standalone = write_ca_if_provided(
-        &base,
-        &input.id,
-        "ca.pem",
-        input.standalone_ca_pem.as_deref(),
-        MAX_STANDALONE_CA_BYTES,
-    )?;
-    let created_cloud = write_ca_if_provided(
-        &base,
-        &input.id,
-        "cloud-ca.pem",
-        input.cloud_ca_pem.as_deref(),
-        MAX_PEM_BYTES,
-    )?;
+    // Capture every owned file this save can replace before the first write so
+    // the previous generation survives a failed document commit.
+    let rollback = InstanceRollback::capture(&base, &input.id, &input)?;
 
     if input.standalone_ca_pem.is_some() {
         record.standalone_ca_certificate = Some(format!("instances/{}/ca.pem", input.id));
@@ -509,50 +526,135 @@ pub fn save_instance(path: &Path, input: InstanceInput) -> AppResult<AppConfigVi
     let cloud_cleared = record.cloud_ca_certificate.is_none();
     loaded.doc.instances.insert(input.id.clone(), record);
 
-    if let Err(error) =
-        materialize(&loaded, &input.id).and_then(|()| commit_document(&loaded, &write_document))
-    {
-        if let Some(created) = created_standalone {
-            let _ = fs::remove_file(created);
-        }
-        if let Some(created) = created_cloud {
-            let _ = fs::remove_file(created);
-        }
+    // Stage the derived files first. A post-rename failure here means the
+    // document write was never attempted, so the previous generation must be
+    // restored (a writer can report an error after its rename landed - the
+    // directory-fsync failure - and the new CA bundle must not stay installed
+    // while this call reported nothing saved).
+    let prepared = write_ca_if_provided(
+        &base,
+        &input.id,
+        "ca.pem",
+        input.standalone_ca_pem.as_deref(),
+        MAX_STANDALONE_CA_BYTES,
+    )
+    .and_then(|()| {
+        write_ca_if_provided(
+            &base,
+            &input.id,
+            "cloud-ca.pem",
+            input.cloud_ca_pem.as_deref(),
+            MAX_PEM_BYTES,
+        )
+    })
+    .and_then(|()| materialize(&loaded, &input.id));
+    if let Err(error) = prepared {
+        rollback.restore();
         return Err(error);
     }
-
-    if standalone_cleared {
-        if let Some(previous) = previous_standalone {
-            let _ = fs::remove_file(resolve_reference_path(&base, &previous));
-        }
+    // The app document is the commit point. A post-rename document failure
+    // (directory-fsync equivalent) means the rename already landed: keep the new
+    // derived files so nothing disagrees with app.toml; otherwise restore them.
+    let outcome = commit_document(&loaded, &write_document);
+    let applied = outcome.is_ok() || document_matches(&loaded);
+    if !applied {
+        rollback.restore();
+        return Err(outcome.expect_err("not applied"));
     }
-    if cloud_cleared {
-        if let Some(previous) = previous_cloud {
-            let _ = fs::remove_file(resolve_reference_path(&base, &previous));
-        }
-    }
-    Ok(loaded.view())
+    remove_cleared_bundles(
+        &base,
+        previous_standalone,
+        previous_cloud,
+        standalone_cleared,
+        cloud_cleared,
+    );
+    outcome.map(|()| loaded.view())
 }
 
-/// Write a validated CA bundle atomically. Returns `Some(target)` when the
-/// file did not previously exist so the caller can clean it up on rollback.
+/// Write a validated CA bundle atomically. `InstanceRollback` owns restoring
+/// the previous bundle when the app-document commit later fails.
 fn write_ca_if_provided(
     base: &Path,
     id: &str,
     file_name: &str,
     pem: Option<&str>,
     max_bytes: usize,
-) -> AppResult<Option<PathBuf>> {
+) -> AppResult<()> {
     let Some(pem) = pem else {
-        return Ok(None);
+        return Ok(());
     };
     if pem.is_empty() || pem.len() > max_bytes {
         return Err(invalid_input());
     }
     let target = instance_directory(base, id).join(file_name);
-    let existed = target.exists();
-    Core::write_config_atomically(&target, pem.as_bytes()).map_err(|_| internal())?;
-    Ok((!existed).then_some(target))
+    Core::write_config_atomically(&target, pem.as_bytes()).map_err(|_| internal())
+}
+
+/// Previous bytes of one file Core owns, captured before a multi-file commit.
+///
+/// The app document is the commit point, but materializing an instance writes
+/// the Core TOML and CA bundles first. If the final document write fails (IO
+/// error, crash-window test, permission change), restoring these snapshots keeps
+/// the previous complete generation installed: a failed save must never leave a
+/// new trust bundle or instance configuration active while the caller was told
+/// nothing was saved.
+struct PriorFile {
+    path: PathBuf,
+    bytes: Option<Vec<u8>>,
+}
+
+impl PriorFile {
+    fn capture(path: PathBuf) -> AppResult<Self> {
+        match fs::read(&path) {
+            Ok(bytes) => Ok(Self {
+                path,
+                bytes: Some(bytes),
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(Self { path, bytes: None })
+            }
+            Err(_) => Err(internal()),
+        }
+    }
+
+    /// Best effort: the app document is still the previous generation, so a
+    /// failed restore can only leave the new file beside an old document and
+    /// never a missing or partial one (each write is atomic).
+    fn restore(&self) {
+        match &self.bytes {
+            Some(bytes) => {
+                let _ = Core::write_config_atomically(&self.path, bytes);
+            }
+            None => {
+                let _ = remove_file_if_present(&self.path);
+            }
+        }
+    }
+}
+
+/// Previous generation of every file `save_instance`/CA edits may replace.
+struct InstanceRollback {
+    files: Vec<PriorFile>,
+}
+
+impl InstanceRollback {
+    fn capture(base: &Path, id: &str, input: &InstanceInput) -> AppResult<Self> {
+        let instance_dir = instance_directory(base, id);
+        let mut files = vec![PriorFile::capture(instance_dir.join("instance.toml"))?];
+        if input.standalone_ca_pem.is_some() {
+            files.push(PriorFile::capture(instance_dir.join("ca.pem"))?);
+        }
+        if input.cloud_ca_pem.is_some() {
+            files.push(PriorFile::capture(instance_dir.join("cloud-ca.pem"))?);
+        }
+        Ok(Self { files })
+    }
+
+    fn restore(&self) {
+        for file in &self.files {
+            file.restore();
+        }
+    }
 }
 
 /// Make one existing instance the startup selection.
@@ -569,15 +671,59 @@ fn set_active_with(path: &Path, id: &str, writer: DocumentWriter<'_>) -> AppResu
     if !loaded.doc.instances.contains_key(id) {
         return Err(not_found());
     }
-    materialize(&loaded, id)?;
-    loaded.doc.app.active_instance = id.to_owned();
-    commit_document(&loaded, writer)?;
+    let materialized =
+        PriorFile::capture(instance_directory(&loaded.base(), id).join("instance.toml"))?;
+    let result = materialize(&loaded, id).and_then(|()| {
+        loaded.doc.app.active_instance = id.to_owned();
+        commit_document(&loaded, writer)
+    });
+    if let Err(error) = result {
+        if !document_matches(&loaded) {
+            materialized.restore();
+        }
+        return Err(error);
+    }
     Ok(loaded.view())
 }
 
 fn commit_document(loaded: &LoadedDocument, writer: DocumentWriter<'_>) -> AppResult<()> {
     let text = toml_edit::ser::to_string_pretty(&loaded.doc).map_err(|_| internal())?;
     writer(&loaded.path, text.as_bytes())
+}
+
+/// True when the document on disk is exactly the intended new generation.
+///
+/// A writer can report an error after its rename landed (a directory-fsync
+/// failure). Re-reading the commit point distinguishes "the change is applied
+/// but not proven durable" from "the change was not applied": only the latter
+/// may restore the derived CA/instance files.
+fn document_matches(loaded: &LoadedDocument) -> bool {
+    let Ok(intended) = toml_edit::ser::to_string_pretty(&loaded.doc) else {
+        return false;
+    };
+    matches!(fs::read(&loaded.path), Ok(bytes) if bytes == intended.as_bytes())
+}
+
+/// Post-commit cleanup of CA bundles a save no longer references. Best effort:
+/// the document already committed, so a failed unlink must not be reported as a
+/// failed save (it would be an orphan public bundle, not a trust change).
+fn remove_cleared_bundles(
+    base: &Path,
+    previous_standalone: Option<String>,
+    previous_cloud: Option<String>,
+    standalone_cleared: bool,
+    cloud_cleared: bool,
+) {
+    if standalone_cleared {
+        if let Some(previous) = previous_standalone {
+            let _ = fs::remove_file(resolve_reference_path(base, &previous));
+        }
+    }
+    if cloud_cleared {
+        if let Some(previous) = previous_cloud {
+            let _ = fs::remove_file(resolve_reference_path(base, &previous));
+        }
+    }
 }
 
 fn candidate_record(loaded: &LoadedDocument, input: &InstanceInput) -> AppResult<InstanceRecord> {
@@ -1498,6 +1644,467 @@ kg3kmwrRgJT2uxIVgusk+cBIKzWjxMwkC7uvy8RsrQ==
         assert_eq!(
             fs::read_to_string(&cloud_after.config_path).unwrap(),
             cloud_toml
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_document_commit_keeps_the_previous_ca_and_materialized_toml() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestorePerms(PathBuf);
+        impl Drop for RestorePerms {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        bootstrap(root.path());
+        let document_path = document(root.path());
+        let base = document_path.parent().unwrap().to_path_buf();
+        let ca_path = base.join("instances/standalone/ca.pem");
+        let instance_toml = base.join("instances/standalone/instance.toml");
+
+        // A complete first generation: instance with the fixture CA.
+        let first = save(
+            root.path(),
+            InstanceInput {
+                id: "standalone".into(),
+                service: "standalone".into(),
+                environment: None,
+                data_dir: "instances/standalone/data".into(),
+                standalone_ca_pem: Some(VALID_PEM.to_owned()),
+                cloud_ca_pem: None,
+            },
+        )
+        .unwrap();
+        assert!(first
+            .instances
+            .iter()
+            .any(|i| i.id == "standalone" && i.has_standalone_ca));
+        let previous_ca = fs::read(&ca_path).unwrap();
+        let previous_toml = fs::read_to_string(&instance_toml).unwrap();
+        let previous_document = fs::read_to_string(&document_path).unwrap();
+
+        // A second generation changes the CA and data_dir, but the document
+        // directory is read-only, so the final app-document commit fails.
+        let second_pem = rcgen::generate_simple_self_signed(vec!["access.example.test".into()])
+            .unwrap()
+            .cert
+            .pem();
+        assert_ne!(second_pem.as_bytes(), previous_ca.as_slice());
+        let _restore = RestorePerms(base.clone());
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let error = save(
+            root.path(),
+            InstanceInput {
+                id: "standalone".into(),
+                service: "standalone".into(),
+                environment: None,
+                data_dir: "instances/standalone/data2".into(),
+                standalone_ca_pem: Some(second_pem),
+                cloud_ca_pem: None,
+            },
+        )
+        .expect_err("the app-document commit must fail in a read-only directory");
+        drop(_restore);
+        assert_eq!(error.code, ErrorCode::Internal);
+        assert_eq!(
+            fs::read_to_string(&document_path).unwrap(),
+            previous_document,
+            "the app document is the commit point and must keep the previous generation"
+        );
+        assert_eq!(
+            fs::read(&ca_path).unwrap(),
+            previous_ca,
+            "a failed commit must not leave a new trust bundle installed"
+        );
+        assert_eq!(
+            fs::read_to_string(&instance_toml).unwrap(),
+            previous_toml,
+            "a failed commit must not leave a new materialized instance TOML installed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_remove_ca_commit_keeps_the_ca_bundle_and_instance_toml() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestorePerms(PathBuf);
+        impl Drop for RestorePerms {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        bootstrap(root.path());
+        let document_path = document(root.path());
+        let base = document_path.parent().unwrap().to_path_buf();
+        let instance_toml = base.join("instances/standalone/instance.toml");
+        let ca_path = base.join("instances/standalone/ca.pem");
+        save(
+            root.path(),
+            InstanceInput {
+                id: "standalone".into(),
+                service: "standalone".into(),
+                environment: None,
+                data_dir: "instances/standalone/data".into(),
+                standalone_ca_pem: Some(VALID_PEM.to_owned()),
+                cloud_ca_pem: None,
+            },
+        )
+        .unwrap();
+        let previous_document = fs::read_to_string(&document_path).unwrap();
+        let previous_toml = fs::read_to_string(&instance_toml).unwrap();
+        let previous_ca = fs::read(&ca_path).unwrap();
+        assert!(previous_toml.contains("ca.pem"));
+
+        let _restore = RestorePerms(base.clone());
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o555)).unwrap();
+        let error = remove_ca(&document_path, "standalone")
+            .expect_err("the app-document commit must fail in a read-only directory");
+        drop(_restore);
+        assert_eq!(error.code, ErrorCode::Internal);
+        assert_eq!(
+            fs::read_to_string(&document_path).unwrap(),
+            previous_document,
+            "the app document is the commit point and must keep the CA reference"
+        );
+        assert_eq!(
+            fs::read_to_string(&instance_toml).unwrap(),
+            previous_toml,
+            "a failed remove-CA commit must keep the previous materialized TOML"
+        );
+        assert_eq!(
+            fs::read(&ca_path).unwrap(),
+            previous_ca,
+            "a failed remove-CA commit must not delete or replace the bundle"
+        );
+    }
+
+    #[test]
+    fn malformed_or_duplicate_document_is_rejected_without_falling_back() {
+        let root = tempfile::tempdir().unwrap();
+        bootstrap(root.path());
+        let path = document(root.path());
+        let valid = fs::read_to_string(&path).unwrap();
+
+        for (label, content) in [
+            ("duplicate root key", format!("{valid}\nversion = 1\n")),
+            (
+                "duplicate instance table",
+                format!("{valid}\n[instances.standalone]\nversion = 1\nservice = \"standalone\"\ndata_dir = \"instances/standalone/data\"\n"),
+            ),
+            ("empty file", String::new()),
+            ("truncated document", format!("{valid}\n[[[")),
+            ("wrong version", valid.replace("version = 1", "version = 2")),
+        ] {
+            fs::write(&path, &content).unwrap();
+            let before = fs::read(&path).unwrap();
+            let read_error = read(&path);
+            assert_eq!(
+                read_error.as_ref().err().map(|error| error.code),
+                Some(ErrorCode::InvalidInput),
+                "{label} must be an invalid-input error, not a default fallback"
+            );
+            let bootstrap_error = super::bootstrap(&path);
+            assert_eq!(
+                bootstrap_error.as_ref().err().map(|error| error.code),
+                Some(ErrorCode::InvalidInput),
+                "{label} must not be repaired into defaults"
+            );
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                before,
+                "{label} must be left untouched by a failed load and bootstrap"
+            );
+        }
+
+        // Restoring a valid document recovers without data loss.
+        fs::write(&path, &valid).unwrap();
+        assert_eq!(read(&path).unwrap().version, APP_DOCUMENT_VERSION);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_document_is_an_error_and_never_a_default() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestorePerms(PathBuf);
+        impl Drop for RestorePerms {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o600));
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        bootstrap(root.path());
+        let path = document(root.path());
+        let valid = fs::read(&path).unwrap();
+        let _restore = RestorePerms(path.clone());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        for error in [
+            read(&path).unwrap_err(),
+            super::bootstrap(&path).unwrap_err(),
+        ] {
+            assert_eq!(
+                error.code,
+                ErrorCode::Internal,
+                "an unreadable document must not silently become defaults"
+            );
+        }
+        assert_eq!(fs::read(&path).unwrap_or_default(), Vec::<u8>::new());
+        drop(_restore);
+        assert_eq!(fs::read(&path).unwrap(), valid);
+        assert_eq!(read(&path).unwrap().version, APP_DOCUMENT_VERSION);
+    }
+    fn new_ca_pem(host: &str) -> String {
+        rcgen::generate_simple_self_signed(vec![host.to_string()])
+            .unwrap()
+            .cert
+            .pem()
+    }
+
+    fn standalone_ca_path(root: &Path) -> PathBuf {
+        document(root)
+            .parent()
+            .unwrap()
+            .join("instances/standalone/ca.pem")
+    }
+
+    fn standalone_toml_path(root: &Path) -> PathBuf {
+        document(root)
+            .parent()
+            .unwrap()
+            .join("instances/standalone/instance.toml")
+    }
+
+    #[test]
+    fn post_rename_ca_write_error_restores_the_previous_bundle() {
+        let root = tempfile::tempdir().unwrap();
+        bootstrap(root.path());
+        save(root.path(), standalone_input(Some(VALID_PEM))).unwrap();
+        let document_path = document(root.path());
+        let previous_document = fs::read_to_string(&document_path).unwrap();
+        let previous_ca = fs::read(standalone_ca_path(root.path())).unwrap();
+        let replacement = new_ca_pem("replacement.example.test");
+        assert_ne!(replacement.as_bytes(), previous_ca.as_slice());
+
+        // The CA atomic write reports a post-rename (directory-fsync) failure.
+        crate::configuration::writer::FAULT.set(3);
+        let error = save(root.path(), standalone_input(Some(&replacement)))
+            .expect_err("the faulted CA write must surface an error");
+        crate::configuration::writer::FAULT.set(0);
+
+        assert_eq!(error.code, ErrorCode::Internal);
+        assert_eq!(
+            fs::read_to_string(&document_path).unwrap(),
+            previous_document,
+            "the document commit never ran, so app.toml stays on the previous generation"
+        );
+        assert_eq!(
+            fs::read(standalone_ca_path(root.path())).unwrap(),
+            previous_ca,
+            "a post-rename CA write failure must not leave the new trust bundle installed"
+        );
+    }
+
+    #[test]
+    fn post_rename_document_error_keeps_the_new_materialized_toml() {
+        let root = tempfile::tempdir().unwrap();
+        bootstrap(root.path());
+        let document_path = document(root.path());
+        let toml_path = standalone_toml_path(root.path());
+        let previous_toml = fs::read_to_string(&toml_path).unwrap();
+
+        // The document record moves ahead of the materialized TOML (hand edit),
+        // so a successful materialization is observable.
+        let text = fs::read_to_string(&document_path).unwrap();
+        fs::write(
+            &document_path,
+            text.replace(
+                "data_dir = \"instances/standalone/data\"",
+                "data_dir = \"instances/standalone/data2\"",
+            ),
+        )
+        .unwrap();
+
+        // Simulate the writer's post-rename failure: the intended bytes land and
+        // the error is reported anyway.
+        let writer = |target: &Path, bytes: &[u8]| -> AppResult<()> {
+            fs::write(target, bytes).map_err(|_| internal())?;
+            Err(internal())
+        };
+        let error = set_active_with(&document_path, "standalone", &writer)
+            .expect_err("the post-rename error must surface");
+        assert_eq!(error.code, ErrorCode::Internal);
+
+        let committed = fs::read_to_string(&document_path).unwrap();
+        assert!(committed.contains("active_instance = \"standalone\""));
+        let materialized = fs::read_to_string(&toml_path).unwrap();
+        assert_ne!(
+            materialized, previous_toml,
+            "materialization must not be rolled back over the committed document"
+        );
+        assert!(
+            materialized.contains("data2"),
+            "the materialized TOML must describe the committed record: {materialized}"
+        );
+    }
+
+    #[test]
+    fn post_rename_document_error_still_finishes_remove_cloud_ca() {
+        let root = tempfile::tempdir().unwrap();
+        bootstrap(root.path());
+        save(root.path(), local_input(Some(VALID_PEM), "local")).unwrap();
+        let ca_path = document(root.path())
+            .parent()
+            .unwrap()
+            .join("instances/cloud-local/cloud-ca.pem");
+        assert!(ca_path.is_file());
+
+        crate::configuration::writer::FAULT.set(3);
+        let error = remove_cloud_ca(&document(root.path()), "cloud-local")
+            .expect_err("the faulted commit must surface an error");
+        crate::configuration::writer::FAULT.set(0);
+
+        assert_eq!(error.code, ErrorCode::Internal);
+        let view = read(&document(root.path())).unwrap();
+        assert!(
+            !view
+                .instances
+                .iter()
+                .any(|instance| instance.id == "cloud-local"),
+            "the document rename landed; the applied removal must stay visible"
+        );
+        assert!(
+            !ca_path.exists(),
+            "a post-commit bundle cleanup is best effort and still applied on a reported error"
+        );
+    }
+
+    #[test]
+    fn remove_ca_materialize_error_restores_the_previous_generation() {
+        let root = tempfile::tempdir().unwrap();
+        bootstrap(root.path());
+        save(root.path(), standalone_input(Some(VALID_PEM))).unwrap();
+        let document_path = document(root.path());
+        let toml_path = standalone_toml_path(root.path());
+        let ca_path = standalone_ca_path(root.path());
+        let previous_document = fs::read_to_string(&document_path).unwrap();
+        let previous_toml = fs::read_to_string(&toml_path).unwrap();
+        let previous_ca = fs::read(&ca_path).unwrap();
+
+        // The materialized TOML write reports a post-rename error before the
+        // document commit is attempted.
+        crate::configuration::writer::FAULT.set(3);
+        let error = remove_ca(&document_path, "standalone")
+            .expect_err("the faulted materialization must surface an error");
+        crate::configuration::writer::FAULT.set(0);
+
+        assert_eq!(error.code, ErrorCode::Internal);
+        assert_eq!(
+            fs::read_to_string(&document_path).unwrap(),
+            previous_document
+        );
+        assert_eq!(fs::read_to_string(&toml_path).unwrap(), previous_toml);
+        assert_eq!(fs::read(&ca_path).unwrap(), previous_ca);
+    }
+
+    #[test]
+    fn remove_ca_post_commit_cleanup_is_best_effort() {
+        let root = tempfile::tempdir().unwrap();
+        bootstrap(root.path());
+        save(root.path(), standalone_input(Some(VALID_PEM))).unwrap();
+        let ca_path = standalone_ca_path(root.path());
+        // Deterministically make the bundle deletion fail after the commit.
+        fs::remove_file(&ca_path).unwrap();
+        fs::create_dir(&ca_path).unwrap();
+        fs::write(ca_path.join("occupied"), b"not a file").unwrap();
+
+        let view = remove_ca(&document(root.path()), "standalone")
+            .expect("a failed post-commit cleanup must not be reported as a failed removal");
+        let standalone = view
+            .instances
+            .iter()
+            .find(|instance| instance.id == "standalone")
+            .unwrap();
+        assert!(!standalone.has_standalone_ca);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_new_file_rollback_removes_files_that_did_not_exist() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestorePerms(PathBuf);
+        impl Drop for RestorePerms {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        bootstrap(root.path());
+        let document_path = document(root.path());
+        let base = document_path.parent().unwrap().to_path_buf();
+        let ca_path = standalone_ca_path(root.path());
+        let toml_path = standalone_toml_path(root.path());
+        assert!(!ca_path.exists());
+        let previous_toml = fs::read_to_string(&toml_path).unwrap();
+        let previous_document = fs::read_to_string(&document_path).unwrap();
+
+        let _restore = RestorePerms(base.clone());
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o555)).unwrap();
+        let error = save(root.path(), standalone_input(Some(VALID_PEM)))
+            .expect_err("the app-document commit must fail in a read-only directory");
+        drop(_restore);
+
+        assert_eq!(error.code, ErrorCode::Internal);
+        assert!(
+            !ca_path.exists(),
+            "a rollback must remove a bundle that did not exist before the save"
+        );
+        assert_eq!(
+            fs::read_to_string(&toml_path).unwrap(),
+            previous_toml,
+            "a rollback must restore the previous materialized TOML"
+        );
+        assert_eq!(
+            fs::read_to_string(&document_path).unwrap(),
+            previous_document
+        );
+    }
+
+    #[test]
+    fn set_active_rollback_restores_the_previous_materialized_toml() {
+        let root = tempfile::tempdir().unwrap();
+        bootstrap(root.path());
+        let document_path = document(root.path());
+        let toml_path = standalone_toml_path(root.path());
+        let previous_toml = fs::read_to_string(&toml_path).unwrap();
+        let text = fs::read_to_string(&document_path).unwrap();
+        fs::write(
+            &document_path,
+            text.replace(
+                "data_dir = \"instances/standalone/data\"",
+                "data_dir = \"instances/standalone/data2\"",
+            ),
+        )
+        .unwrap();
+
+        let failing = |_target: &Path, _bytes: &[u8]| -> AppResult<()> { Err(internal()) };
+        let error = set_active_with(&document_path, "standalone", &failing)
+            .expect_err("the document write failure must surface");
+        assert_eq!(error.code, ErrorCode::Internal);
+        assert_eq!(
+            fs::read_to_string(&toml_path).unwrap(),
+            previous_toml,
+            "a failed (never-renamed) commit must restore the previous materialized TOML"
         );
     }
 }

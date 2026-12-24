@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 
 	"github.com/whalerein/whalerein/services/access/internal/standalone"
@@ -38,6 +39,14 @@ func (s *Server) handleStandaloneEnroll(w http.ResponseWriter, r *http.Request, 
 	if err := decoder.Decode(&request); err != nil {
 		// Unknown fields from a newer Hub are ignored; only a malformed or
 		// wrong-typed body is rejected.
+		writeEnrollError(w, http.StatusBadRequest, "invalid_request", "request body is not valid JSON", "")
+		return
+	}
+	// One enrollment request is exactly one JSON document. A second document or
+	// trailing bytes are malformed input: without this check the first document
+	// would enroll the Host while the rest of the body went unread.
+	var trailing json.RawMessage
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
 		writeEnrollError(w, http.StatusBadRequest, "invalid_request", "request body is not valid JSON", "")
 		return
 	}
