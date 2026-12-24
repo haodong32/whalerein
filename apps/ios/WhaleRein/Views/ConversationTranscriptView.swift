@@ -29,10 +29,11 @@ struct ConversationTranscriptView: View {
             onInitialLayoutReady: onInitialLayoutReady
         )
         // Edge-to-edge frame enables iOS 26 soft scroll-edge effects behind
-        // the navigation bar and floating composer; because ignoring the
-        // container bottom safe area strips SwiftUI's `safeAreaInset` from
-        // UIKit, the measured composer height is forwarded explicitly via
-        // `bottomContentInset`.
-        .ignoresSafeArea(.container, edges: [.top, .bottom])
+        // the navigation bar and floating composer. Ignoring both `.container`
+        // and `.keyboard` keeps the collection view's bounds and bottom safe
+        // area constant during keyboard transitions so UIKit owns the bottom
+        // inset as a single source of truth (no two-phase resize fight or
+        // 34pt home-indicator double-counting).
+        .ignoresSafeArea([.container, .keyboard], edges: [.top, .bottom])
     }
 }

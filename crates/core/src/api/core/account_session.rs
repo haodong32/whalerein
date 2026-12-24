@@ -116,10 +116,21 @@ impl Core {
         } else {
             None
         };
-        self.account_client(false)
-            .await?
-            .hosts_for_device(device_id.as_deref())
-            .await
+        let client = self.account_client(false).await?;
+        match client.hosts_for_device(device_id.as_deref()).await {
+            Ok(hosts) => Ok(hosts),
+            Err(CoreError::Revoked) if device_id.is_some() => {
+                // Cloud confirmed this local client installation is globally
+                // revoked while the current App session is still active.
+                // Discard the dead local device identity and stale pairing
+                // material so the directory loads cleanly and the next tap
+                // pairs with a fresh device identity.
+                self.forget_local_device()?;
+                self.node_probe.reset();
+                client.hosts_for_device(None).await
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Refresh the active Cloud Host's Access route (`access_url` and `ws_url`)

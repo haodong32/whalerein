@@ -87,6 +87,7 @@ struct StreamMarkdownCodeBlockView: View {
                     systemImage: isWrapped ? "arrow.left.and.right" : "text.alignleft",
                     label: isWrapped ? copy.scrollLines : copy.wrapLines
                 ) {
+                    configuration.onInlineLayoutToggle?()
                     isWrapped.toggle()
                 }
             }
@@ -201,6 +202,7 @@ struct StreamMarkdownCodeBlockView: View {
 
     private var foldFooter: some View {
         Button {
+            configuration.onInlineLayoutToggle?()
             withAnimation(.easeInOut(duration: 0.15)) { isExpanded.toggle() }
         } label: {
             HStack(spacing: 4) {
