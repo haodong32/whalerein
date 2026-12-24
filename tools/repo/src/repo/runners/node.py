@@ -68,6 +68,7 @@ def collect(project, runner, execute=False, only=None, coverage=False):
             for directory in ("test", "tests")
             for pattern in ("*.test.js", "*.test.cjs", "*.test.mjs")
             for p in (project.path / directory).rglob(pattern)
+            if "snapshots" not in p.relative_to(project.path / directory).parts
         }
     )
     if not files:

@@ -124,6 +124,22 @@ def test_node_identity_distinguishes_name_paths(tmp_path):
     assert not scope.get("errors")
 
 
+def test_node_collect_excludes_snapshot_suites(tmp_path):
+    directory = tmp_path / "test"
+    snapshots = directory / "snapshots"
+    snapshots.mkdir(parents=True)
+    (directory / "unit.test.cjs").write_text(
+        "const {test}=require('node:test');test('unit runs',()=>{});"
+    )
+    (snapshots / "index.test.mjs").write_text(
+        "import test from 'node:test';test('snapshot skipped',()=>{throw new Error('boom');});"
+    )
+    project = Project("sample", "node", tmp_path, tmp_path / "package.json", tmp_path)
+    scope = node.collect(project, Runner(Output(quiet=True)), True)
+    assert scope["exit_code"] == 0
+    assert [c["id"] for c in scope["tests"]] == ["test/unit.test.cjs::unit runs"]
+
+
 def test_rust_cancelled_listing_with_no_match_does_not_continue(tmp_path):
     manifest = tmp_path / "Cargo.toml"
     manifest.write_text('[package]\nname="sample"\nversion="0.1.0"\n[lib]\ndoctest=false\n')
