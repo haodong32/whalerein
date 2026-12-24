@@ -275,7 +275,7 @@ def platform_machine():
 def _refresh_snapshot_gallery(runner, root):
     """Regenerate the offline gallery; a render failure never masks the run."""
     try:
-        outcome = snapshot_html.render(root, embed_images=True)
+        outcome = snapshot_html.render(root)
     except Exception as exc:
         runner.out.error(f"Snapshot gallery could not be rendered: {exc}")
         return None

@@ -259,7 +259,25 @@ Full reference: tools/repo/README.md""",
                 "--embed-images",
                 action="store_true",
                 help="snapshots only: inline every image as a data URI in one self-contained "
-                "HTML file (default unless --bundle-images is set)",
+                "HTML file (mutually exclusive with --bundle-images)",
+            )
+            sub.add_argument(
+                "--serve",
+                action="store_true",
+                help="snapshots only: serve the lightweight gallery over local HTTP "
+                "(loads original PNGs directly) and open it in the browser",
+            )
+            sub.add_argument(
+                "--port",
+                type=int,
+                default=0,
+                metavar="PORT",
+                help="snapshots --serve only: local port to bind (default: ephemeral free port)",
+            )
+            sub.add_argument(
+                "--no-open",
+                action="store_true",
+                help="snapshots --serve only: print the local URL without opening the browser",
             )
             sub.add_argument(
                 "--output",
@@ -462,15 +480,11 @@ def dispatch(args, root, runner):
 
             if args.bundle_images and args.embed_images:
                 raise UsageError("--bundle-images and --embed-images are mutually exclusive")
-            # Default to self-contained data URIs so IDE webviews, sandboxed
-            # previews and Safari file:// tabs always render images without
-            # external file fetches.
-            embed = not args.bundle_images
             outcome = snapshot_html.render(
                 root,
                 output=args.output,
                 bundle_images=args.bundle_images,
-                embed_images=embed,
+                embed_images=args.embed_images,
             )
             runner.out.info("Snapshot gallery: " + outcome["html"])
             if outcome["image_mode"] == "embedded":
@@ -480,10 +494,32 @@ def dispatch(args, root, runner):
                     f"{outcome['embedded_original_png']} PNG, "
                     f"{outcome['deduplicated_images']} deduplicated)"
                 )
+            if args.serve:
+                try:
+                    url = snapshot_html.serve(
+                        root,
+                        outcome["html"],
+                        port=args.port,
+                        open_browser=not args.no_open,
+                        on_ready=lambda target_url: runner.out.info(
+                            f"Serving snapshot gallery at {target_url} (Ctrl+C to stop)"
+                        ),
+                    )
+                except ValueError as exc:
+                    raise UsageError(str(exc)) from exc
+                outcome["url"] = url
             return outcome, 0
-        if args.bundle_images or args.embed_images or args.output is not None:
+        if (
+            args.bundle_images
+            or args.embed_images
+            or args.output is not None
+            or args.serve
+            or args.port != 0
+            or args.no_open
+        ):
             raise UsageError(
-                "--bundle-images, --embed-images and --output require the 'snapshots' gallery"
+                "--bundle-images, --embed-images, --serve and --output require "
+                "the 'snapshots' gallery"
             )
         directory = args.directory.resolve()
         source = directory / "report.json"
@@ -701,7 +737,7 @@ def dispatch(args, root, runner):
             if args.record or env.get("RECORD_SNAPSHOTS") == "1":
                 env["WHALEREIN_SNAPSHOT_RECORD"] = "1"
             completed = runner.run(command, root / "host/desktop/ui", env=env)
-            gallery = snapshot_html.render(root, embed_images=True)
+            gallery = snapshot_html.render(root)
             runner.out.info("Snapshot gallery: " + gallery["html"])
             return {
                 "target": target.name,

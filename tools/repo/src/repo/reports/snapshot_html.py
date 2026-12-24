@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import functools
 import hashlib
 import html
 import json
@@ -12,7 +13,9 @@ import struct
 import subprocess
 import sys
 import tempfile
+import webbrowser
 from collections import Counter
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from string import Template
 
@@ -1263,3 +1266,41 @@ def render(
         "deduplicated_images": report["deduplicated"],
         "missing_images": report["missing"],
     }
+
+
+class _QuietHandler(SimpleHTTPRequestHandler):
+    def log_message(self, format, *args):  # noqa: A002
+        return
+
+
+def create_server(repo_root, html_path, *, host="127.0.0.1", port=0):
+    """Bind a local read-only HTTP server rooted at repo_root for the gallery."""
+    repo_root = Path(repo_root).resolve()
+    html_path = Path(html_path).resolve()
+    try:
+        rel_url = html_path.relative_to(repo_root).as_posix()
+    except ValueError as exc:
+        raise ValueError(
+            f"gallery path {html_path} must be inside repository root {repo_root} to use --serve"
+        ) from exc
+    handler = functools.partial(_QuietHandler, directory=str(repo_root))
+    server = ThreadingHTTPServer((host, port), handler)
+    bound_host, bound_port = server.server_address[:2]
+    url = f"http://{bound_host}:{bound_port}/{rel_url}"
+    return server, url
+
+
+def serve(repo_root, html_path, *, host="127.0.0.1", port=0, open_browser=True, on_ready=None):
+    """Serve the snapshot gallery over local HTTP until interrupted."""
+    server, url = create_server(repo_root, html_path, host=host, port=port)
+    if on_ready is not None:
+        on_ready(url)
+    if open_browser:
+        webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return url

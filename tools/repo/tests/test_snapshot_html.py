@@ -1191,3 +1191,35 @@ def test_snapshot_gallery_merges_multi_platform_runs_and_hub_flows(tmp_path, mon
     assert "Xcode 27.3" in page
     assert "./repo test hub-snapshot --only " in by_id[hub_settings["id"]]["reproduce"]
     assert "./repo test ios-snapshot --only " in by_id[ios_rec["id"]]["reproduce"]
+
+
+def test_snapshot_server_serves_lightweight_html_and_original_pngs(gallery):
+    import threading
+    import urllib.request
+
+    root, artifacts = gallery
+    outcome = snapshot_html.render(root)
+    assert outcome["image_mode"] == "relative"
+    server, url = snapshot_html.create_server(root, outcome["html"])
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with urllib.request.urlopen(url, timeout=5) as response:
+            assert response.status == 200
+            body = response.read().decode("utf-8")
+            assert "WhaleRein Snapshot Report" in body
+        image_url = (
+            url.rsplit("/.local-docs/", 1)[0]
+            + "/apps/ios/WhaleReinSnapshotTests/__Snapshots__/01-root/component/"
+            "connection-status/online__iphone_light.png"
+        )
+        with urllib.request.urlopen(image_url, timeout=5) as img_response:
+            assert img_response.status == 200
+            assert img_response.read() == PNG
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+    with pytest.raises(ValueError, match="must be inside repository root"):
+        snapshot_html.create_server(root, root.parent / "outside.html")
