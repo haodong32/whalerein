@@ -14,7 +14,7 @@ final class CloudReduceTests: XCTestCase {
         )
     }
 
-    private func host(_ id: String, deviceAccess: String = "ready") -> CloudDirectoryHost {
+    private func host(_ id: String) -> CloudDirectoryHost {
         CloudDirectoryHost(
             hostId: id,
             displayName: id,
@@ -24,7 +24,8 @@ final class CloudReduceTests: XCTestCase {
             observation: "observed",
             enrollmentState: "enrolled",
             pairingEligible: true,
-            deviceAccess: deviceAccess
+            deviceAccess: "ready",
+            access: .authorized(online: true)
         )
     }
 

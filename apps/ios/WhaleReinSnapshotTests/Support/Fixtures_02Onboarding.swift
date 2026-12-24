@@ -39,8 +39,8 @@ enum OnboardingBucketFixtures {
         workspaceId: "workspace-fixture"
     )
 
-    /// One Cloud directory entry. The access class is derived by
-    /// `CloudDirectoryHost.access` from `deviceAccess`/`enrollmentState`.
+    /// One Cloud directory entry. Core classifies `access`; the fixture mirrors
+    /// that one rule so the screen renders the same value the app would receive.
     static func cloudHost(
         hostId: String,
         displayName: String,
@@ -59,8 +59,37 @@ enum OnboardingBucketFixtures {
             observation: "direct",
             enrollmentState: enrollmentState,
             pairingEligible: pairingEligible,
-            deviceAccess: deviceAccess
+            deviceAccess: deviceAccess,
+            access: classifiedAccess(
+                deviceAccess: deviceAccess,
+                enrollmentState: enrollmentState,
+                enrolled: enrolled,
+                pairingEligible: pairingEligible,
+                online: online
+            )
         )
+    }
+
+    /// Fixture mirror of Core's `CloudHostAccess::classify` truth table.
+    private static func classifiedAccess(
+        deviceAccess: String,
+        enrollmentState: String,
+        enrolled: Bool,
+        pairingEligible: Bool,
+        online: Bool
+    ) -> WhaleRein.CloudHostAccess {
+        guard enrollmentState != "enrollment_disabled" else { return .unavailable }
+        switch deviceAccess {
+        case "ready", "granted":
+            return .authorized(online: online)
+        case "revoked", "revocation_pending", "unavailable":
+            return .unavailable
+        case "absent", "pending", "none":
+            break
+        default:
+            if enrolled { return .authorized(online: online) }
+        }
+        return pairingEligible ? .eligible(online: online) : .unavailable
     }
 
     /// Mixed directory used by the `.loaded` screen: an authorized online
@@ -308,6 +337,19 @@ enum OnboardingBucketFixtures {
         ]
     }
 
+    /// Fixture mirror of Core's total `HostConnectionState` parser.
+    private static func connectionState(for state: String?) -> HostConnectionState {
+        switch state {
+        case "connected": .connected
+        case "connecting": .connecting
+        case "reconnecting": .reconnecting
+        case "offline": .offline
+        case "disconnected": .disconnected
+        case "revoked": .revoked
+        default: .neverOpened
+        }
+    }
+
     static func hostEntry(
         hostId: String,
         state: String?,
@@ -324,6 +366,7 @@ enum OnboardingBucketFixtures {
             agentCount: 1,
             summaryStale: false,
             connectionState: state,
+            connection: connectionState(for: state),
             connectionCode: code,
             authorityLost: false,
             connectionSinceUnixMs: UInt64(

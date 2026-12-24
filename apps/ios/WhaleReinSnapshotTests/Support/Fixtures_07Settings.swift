@@ -132,6 +132,7 @@ enum SettingsBucketFixtures {
             agentCount: 1,
             summaryStale: false,
             connectionState: online ? "connected" : "offline",
+            connection: online ? .connected : .offline,
             connectionCode: nil,
             authorityLost: false,
             connectionSinceUnixMs: UInt64(SnapshotFixtures.fixedNow.timeIntervalSince1970 * 1000),

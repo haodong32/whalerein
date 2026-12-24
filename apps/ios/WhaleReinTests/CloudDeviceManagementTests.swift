@@ -202,7 +202,7 @@ struct CloudDeviceManagementTests {
 
         // Inactive rows alone are not an active-device list; a failure on top of
         // them is still an error, not "No active devices".
-        let revoked = CloudTestFixtures.device(id: "client-revoked", state: "revoked")
+        let revoked = CloudTestFixtures.device(id: "client-revoked", state: .revoked)
         fake.devices = [revoked]
         await cloud.loadDevices()
         #expect(cloud.devicesPresentation == .empty)

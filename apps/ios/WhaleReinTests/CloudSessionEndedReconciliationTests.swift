@@ -87,7 +87,9 @@ struct CloudSessionEndedReconciliationTests {
         #expect(!paired.hosts.isEmpty, "fixture must seed a paired Host row")
         paired.auth = .paired
         paired.accountState = "signed_in"
+        paired.accountPhase = .signedIn
         paired.deviceAccess = "ready"
+        paired.deviceAccessState = .ready
         paired.remoteSignoutPending = false
         bridge.apply(.shell(paired))
         runtime.refreshPairedState()
@@ -104,7 +106,9 @@ struct CloudSessionEndedReconciliationTests {
         var signedOut = try #require(bridge.shell)
         signedOut.auth = .signedOut
         signedOut.accountState = "signed_out"
+        signedOut.accountPhase = .signedOut
         signedOut.deviceAccess = "sign_in_required"
+        signedOut.deviceAccessState = .signInRequired
         signedOut.hosts = []
         signedOut.cloud.account = nil
         signedOut.cloud.directory = []
@@ -180,6 +184,7 @@ struct CloudSessionEndedReconciliationTests {
 
         var lost = try #require(bridge.shell)
         lost.hosts[0].connectionState = "disconnected"
+        lost.hosts[0].connection = .disconnected
         lost.hosts[0].connectionCode = "authority_closed"
         lost.hosts[0].authorityLost = true
         bridge.apply(.shell(lost))
@@ -352,6 +357,7 @@ struct AppStateBridgeTransitionCallbackTests {
         #expect(!base.hosts.isEmpty)
         base.revision += 1
         base.hosts[0].connectionState = "connected"
+        base.hosts[0].connection = .connected
         base.hosts[0].connectionCode = nil
         base.hosts[0].authorityLost = false
         bridge.apply(.shell(base))
@@ -360,6 +366,7 @@ struct AppStateBridgeTransitionCallbackTests {
         var terminal = base
         terminal.revision += 1
         terminal.hosts[0].connectionState = "disconnected"
+        terminal.hosts[0].connection = .disconnected
         terminal.hosts[0].connectionCode = "authority_closed"
         terminal.hosts[0].authorityLost = true
         bridge.apply(.shell(terminal))

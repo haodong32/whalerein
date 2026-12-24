@@ -42,6 +42,9 @@ struct CloudDirectoryHost: Identifiable, Equatable, Sendable {
     let enrollmentState: String
     let pairingEligible: Bool
     let deviceAccess: String
+    /// Classified by Core once; the presentation never re-derives the rule from
+    /// `enrollmentState`/`deviceAccess`.
+    let access: CloudHostAccess
     var agentCount: UInt32? = nil
     var connectedClients: UInt32? = nil
     var summaryObservedAtUnixMs: Int64? = nil
@@ -54,24 +57,6 @@ struct CloudDirectoryHost: Identifiable, Equatable, Sendable {
         let tailStart = hostId.lastIndex(of: "-").map { hostId.index(after: $0) } ?? hostId.startIndex
         let tail = hostId[tailStart...]
         return String(tail.count >= 6 ? tail : hostId.suffix(8))
-    }
-
-    /// Classify the actions shown for this device. Core confirms the grant.
-    var access: CloudHostAccess {
-        guard enrollmentState != "enrollment_disabled" else { return .unavailable }
-        switch deviceAccess {
-        case "ready", "granted":
-            return .authorized(online: online)
-        case "revoked", "revocation_pending", "unavailable":
-            return .unavailable
-        case "absent", "pending", "none":
-            break
-        default:
-            if enrolled {
-                return .authorized(online: online)
-            }
-        }
-        return pairingEligible ? .eligible(online: online) : .unavailable
     }
 }
 
@@ -95,14 +80,19 @@ struct CloudClientDevice: Identifiable, Equatable, Sendable {
     let clientId: String
     let deviceName: String
     let platform: String
-    let state: String
+    let state: CloudDeviceState
     let createdAt: String
     let lastSeenAt: String
     let isCurrent: Bool
 
     var id: String { clientId }
 
-    var isActive: Bool { state == "active" }
+    var isActive: Bool {
+        switch state {
+        case .active: true
+        case .pending, .revoked, .unknown: false
+        }
+    }
 
     var displayLabel: String {
         if !deviceName.isEmpty {
@@ -115,6 +105,16 @@ struct CloudClientDevice: Identifiable, Equatable, Sendable {
         default: return String(clientId.suffix(8))
         }
     }
+}
+
+/// View-facing mirror of Core's `CloudClientDeviceState`. Central reports the
+/// state as free-form text, so anything outside the known vocabulary stays
+/// `unknown` and never counts as active.
+enum CloudDeviceState: Equatable, Sendable {
+    case active
+    case pending
+    case revoked
+    case unknown
 }
 
 /// Snapshot of registered client devices and quota usage for the workspace.

@@ -1572,7 +1572,7 @@ extension AppRuntime {
     private func clearUnownedIdentityFilesIfNeeded() {
         guard let shell = bridge?.shell else { return }
         let ownsIdentity: Bool
-        if shell.service == "whalerein_cloud" {
+        if shell.serviceKind == .cloud {
             // `signedIn`/`paired` requires a retained app session; a retained
             // account also owns its files even if the shell is between states.
             ownsIdentity = shell.auth != .signedOut || shell.cloud.account != nil

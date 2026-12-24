@@ -364,6 +364,7 @@ final class AppStateBridgeTests: XCTestCase {
         management.create.sessionId = nil
         management.retainedMutation = AppRetainedMutation(
             kind: "create",
+            mutation: .create,
             hostId: hostId,
             sessionId: "session-retained"
         )

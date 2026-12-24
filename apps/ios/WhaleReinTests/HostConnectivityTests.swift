@@ -7,19 +7,22 @@ import WhaleReinMobile
 @Suite("Host connectivity bridge")
 @MainActor
 struct HostConnectivityTests {
-    @Test("HostConnectionStatus parses Core connection states and terminal codes")
-    func parsesStatesAndCodes() {
-        #expect(HostConnectionStatus(state: "connected", code: nil) == .connected)
-        #expect(HostConnectionStatus(state: "connected", code: nil).isOnline)
-        #expect(HostConnectionStatus(state: "degraded", code: nil) == .degraded)
-        #expect(HostConnectionStatus(state: "degraded", code: nil).isOnline)
-        #expect(HostConnectionStatus(state: "connecting", code: nil) == .connecting)
-        #expect(HostConnectionStatus(state: "reconnecting", code: nil) == .reconnecting)
-        #expect(HostConnectionStatus(state: "offline", code: nil) == .offline)
-        #expect(HostConnectionStatus(state: "disconnected", code: nil) == .disconnected)
-        #expect(HostConnectionStatus(state: "unknown_future", code: nil) == .unknown)
+    @Test("HostConnectionStatus maps every typed Core connection state")
+    func mapsTypedConnectionStates() {
+        #expect(HostConnectionStatus(connection: .connected, code: nil) == .connected)
+        #expect(HostConnectionStatus(connection: .connected, code: nil).isOnline)
+        #expect(HostConnectionStatus(connection: .connecting, code: nil) == .connecting)
+        #expect(HostConnectionStatus(connection: .reconnecting, code: nil) == .reconnecting)
+        #expect(HostConnectionStatus(connection: .offline, code: nil) == .offline)
+        #expect(HostConnectionStatus(connection: .disconnected, code: nil) == .disconnected)
+        #expect(HostConnectionStatus(connection: .neverOpened, code: nil) == .unknown)
         #expect(
-            HostConnectionStatus(state: "disconnected", code: "REVOKED")
+            HostConnectionStatus(connection: .revoked, code: nil)
+                == .unavailable("revoked")
+        )
+        // A terminal code reported by Core keeps precedence over the state.
+        #expect(
+            HostConnectionStatus(connection: .disconnected, code: "REVOKED")
                 == .unavailable("revoked")
         )
     }

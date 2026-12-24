@@ -103,7 +103,14 @@ enum SessionBucketFixtures {
         var updated = shell
         updated.revision = shell.revision &+ 1_000
         updated.hosts = hosts
-        if let service { updated.service = service }
+        if let service {
+            updated.service = service
+            updated.serviceKind = switch service {
+            case "whalerein_cloud": .cloud
+            case "standalone": .standalone
+            default: .unknown
+            }
+        }
         bridge.apply(.shell(updated))
     }
 

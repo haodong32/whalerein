@@ -3,6 +3,7 @@ package com.whalerein.android.corebridge.appstate
 import com.whalerein.android.corebridge.AppAction
 import com.whalerein.android.corebridge.AppRetainedMutation
 import com.whalerein.android.corebridge.MutationStatus
+import com.whalerein.android.corebridge.RetainedMutationKind
 import com.whalerein.android.corebridge.StoreSnapshot
 import com.whalerein.android.state.conversation.ForkSessionUiState
 import com.whalerein.android.state.core.HostId
@@ -70,6 +71,7 @@ class SessionForkControllerImplTest {
             val base = bridge.sessionManagementSnapshot()!!
             val retained = AppRetainedMutation(
                 kind = "fork",
+                mutation = RetainedMutationKind.FORK,
                 hostId = "host-local",
                 sessionId = "session-a-fork-retained",
             )

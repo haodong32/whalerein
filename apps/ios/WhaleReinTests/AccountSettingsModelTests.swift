@@ -56,8 +56,8 @@ final class GatedInstanceStatusService: InstanceStatusService {
 @MainActor
 struct AccountSettingsModelTests {
     private func status(
-        service: InstanceServiceKind = .cloud,
-        accountState: InstanceAccountState = .signedIn,
+        service: WhaleRein.InstanceServiceKind = .cloud,
+        accountState: WhaleRein.InstanceAccountState = .signedIn,
         defaultHost: String? = nil
     ) -> InstanceStatus {
         InstanceStatus(

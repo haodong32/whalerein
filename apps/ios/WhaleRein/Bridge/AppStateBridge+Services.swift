@@ -76,13 +76,13 @@ extension AppStateBridge: CloudAccountService, InstanceStatusService {
         await Task.yield()
         refreshAll()
         return InstanceStatus(
-            service: InstanceServiceKind(rawValue: shell?.service ?? "") ?? .standalone,
+            service: Self.map(service: shell?.serviceKind ?? .unknown),
             testingEnvironment: shell?.testingEnvironment,
             instanceId: shell?.instanceId,
-            accountState: InstanceAccountState(rawValue: shell?.accountState ?? "") ?? .signedOut,
+            accountState: Self.map(account: shell?.accountPhase ?? .unknown),
             remoteSignoutPending: shell?.remoteSignoutPending ?? false,
             defaultHost: shell?.defaultHost,
-            deviceAccess: InstanceDeviceAccess(rawValue: shell?.deviceAccess ?? "") ?? .unavailable,
+            deviceAccess: Self.map(deviceAccess: shell?.deviceAccessState ?? .unknown),
             configPath: shell?.configPath ?? "",
             dataDir: shell?.dataDir ?? ""
         )
@@ -191,7 +191,7 @@ extension AppStateBridge: CloudAccountService, InstanceStatusService {
                 clientId: entry.clientId,
                 deviceName: entry.deviceName,
                 platform: entry.platform,
-                state: entry.state,
+                state: Self.map(deviceState: entry.stateKind),
                 createdAt: entry.createdAt,
                 lastSeenAt: entry.lastSeenAt,
                 isCurrent: entry.isCurrent
@@ -244,7 +244,7 @@ extension AppStateBridge: CloudAccountService, InstanceStatusService {
         )
     }
 
-    static func map(host view: CloudDirectoryHostEntry) -> CloudDirectoryHost {
+    nonisolated static func map(host view: CloudDirectoryHostEntry) -> CloudDirectoryHost {
         CloudDirectoryHost(
             hostId: view.hostId,
             displayName: view.displayName,
@@ -255,10 +255,64 @@ extension AppStateBridge: CloudAccountService, InstanceStatusService {
             enrollmentState: view.enrollmentState,
             pairingEligible: view.pairingEligible,
             deviceAccess: view.deviceAccess,
+            access: Self.map(access: view.access),
             agentCount: view.agentCount,
             connectedClients: view.connectedClients,
             summaryObservedAtUnixMs: view.summaryObservedAtUnixMs,
             summaryStale: view.summaryStale
         )
+    }
+
+    /// Exhaustive Core-to-view mapping for the typed shell classification. The
+    /// view-facing mirrors have no `unknown`, so the Core `unknown` variant
+    /// keeps the previous string fallback.
+    nonisolated static func map(
+        service view: WhaleReinMobile.InstanceServiceKind
+    ) -> InstanceServiceKind {
+        switch view {
+        case .cloud: .cloud
+        case .standalone: .standalone
+        case .unknown: .standalone
+        }
+    }
+
+    nonisolated static func map(account view: WhaleReinMobile.InstanceAccountState) -> InstanceAccountState {
+        switch view {
+        case .notApplicable: .notApplicable
+        case .signedIn: .signedIn
+        case .signedOut: .signedOut
+        case .unknown: .signedOut
+        }
+    }
+
+    nonisolated static func map(
+        deviceAccess view: WhaleReinMobile.InstanceDeviceAccess
+    ) -> InstanceDeviceAccess {
+        switch view {
+        case .unpaired: .unpaired
+        case .ready: .ready
+        case .revocationPending: .revocationPending
+        case .revoked: .revoked
+        case .unavailable: .unavailable
+        case .signInRequired: .signInRequired
+        case .unknown: .unavailable
+        }
+    }
+
+    nonisolated static func map(access view: WhaleReinMobile.CloudHostAccess) -> CloudHostAccess {
+        switch view {
+        case .unavailable: .unavailable
+        case .authorized(let online): .authorized(online: online)
+        case .eligible(let online): .eligible(online: online)
+        }
+    }
+
+    nonisolated static func map(deviceState view: WhaleReinMobile.CloudClientDeviceState) -> CloudDeviceState {
+        switch view {
+        case .active: .active
+        case .pending: .pending
+        case .revoked: .revoked
+        case .unknown: .unknown
+        }
     }
 }

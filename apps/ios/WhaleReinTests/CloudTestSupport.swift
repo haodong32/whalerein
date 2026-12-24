@@ -27,15 +27,32 @@ enum CloudTestFixtures {
             observation: "observed",
             enrollmentState: eligible ? "eligible" : "enrolled",
             pairingEligible: true,
-            deviceAccess: access
+            deviceAccess: access,
+            access: classifiedAccess(for: access, enrolled: !eligible, online: online)
         )
+    }
+
+    /// The fake service must answer with the same classification Core projects.
+    /// The real truth table lives in Rust (`CloudHostAccess::classify`); this
+    /// mirror only feeds the fake Cloud account boundary.
+    private static func classifiedAccess(
+        for deviceAccess: String,
+        enrolled: Bool,
+        online: Bool
+    ) -> CloudHostAccess {
+        switch deviceAccess {
+        case "ready", "granted": .authorized(online: online)
+        case "revoked", "revocation_pending", "unavailable": .unavailable
+        case "absent", "pending", "none": .eligible(online: online)
+        default: enrolled ? .authorized(online: online) : .unavailable
+        }
     }
 
     static func device(
         id: String = "client-a",
         name: String = "iPhone",
         platform: String = "ios",
-        state: String = "active",
+        state: CloudDeviceState = .active,
         isCurrent: Bool = false
     ) -> CloudClientDevice {
         CloudClientDevice(

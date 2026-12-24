@@ -82,12 +82,12 @@ extension AppStateBridge {
 
     func hasHostSnapshot(_ hostId: String) -> Bool {
         guard let host = host(hostId) else { return false }
-        return host.connectionState != nil || host.connectionCode != nil
+        return host.connection != .neverOpened || host.connectionCode != nil
     }
 
     func hostStatus(for hostId: String) -> HostConnectionStatus {
-        guard let host = host(hostId), let state = host.connectionState else { return .unknown }
-        return HostConnectionStatus(state: state, code: host.connectionCode)
+        guard let host = host(hostId), host.connection != .neverOpened else { return .unknown }
+        return HostConnectionStatus(connection: host.connection, code: host.connectionCode)
     }
 
     func hostStatus(for hostId: String, fallbackOnline: Bool) -> HostConnectionStatus {

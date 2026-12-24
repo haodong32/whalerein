@@ -162,7 +162,7 @@ struct LocalizationTests {
                 == .errorUnauthorized
         )
         #expect(
-            HostConnectionStatus(state: "unavailable", code: "forbidden").presenceKey
+            HostConnectionStatus(connection: .revoked, code: "forbidden").presenceKey
                 == .errorUnauthorized
         )
     }
