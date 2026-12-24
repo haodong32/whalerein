@@ -10,6 +10,7 @@ import com.whalerein.android.state.support.RetentionCertainty
 import com.whalerein.android.state.support.RevocationReport
 import com.whalerein.android.state.support.RevocationScope
 import com.whalerein.android.corebridge.AppAction
+import com.whalerein.android.corebridge.CloudHostAccess
 
 /** Result of one scoped Core revocation. */
 internal data class RevocationResult(
@@ -140,7 +141,7 @@ internal class ScopedAccountRevoker(private val backend: ScopedRevocationBackend
 /** One Core Host row reduced to the fields that decide a revocable grant. */
 internal data class HostGrantCandidate(
     val hostId: String,
-    val deviceAccess: String,
+    val access: CloudHostAccess,
 )
 
 /**
@@ -152,7 +153,6 @@ internal data class HostGrantCandidate(
  */
 internal object RevocableTargetPolicy {
     const val CLOUD_SERVICE: String = "whalerein_cloud"
-    const val DEVICE_ACCESS_READY: String = "ready"
 
     fun targets(
         service: String?,
@@ -161,7 +161,7 @@ internal object RevocableTargetPolicy {
         if (service == CLOUD_SERVICE) {
             com.whalerein.android.state.support.AccountRevocableTargets(
                 cloudHostGrants = hosts
-                    .filter { it.deviceAccess == DEVICE_ACCESS_READY }
+                    .filter { it.access is CloudHostAccess.Authorized }
                     .map { HostId(it.hostId) },
             )
         } else {

@@ -34,9 +34,10 @@ import com.whalerein.android.state.support.SignOutReport
 import com.whalerein.android.corebridge.AppAction
 import com.whalerein.android.corebridge.AppRetainedOperation
 
-private fun AppRetainedOperation.kind(): RetainedOperationKind = when (kind) {
-    "send" -> RetainedOperationKind.Send
-    "pairing" -> RetainedOperationKind.CloudPairing
+private fun AppRetainedOperation.kind(): RetainedOperationKind = when (operationKind) {
+    com.whalerein.android.corebridge.RetainedOperationKind.SEND -> RetainedOperationKind.Send
+    com.whalerein.android.corebridge.RetainedOperationKind.PAIRING ->
+        RetainedOperationKind.CloudPairing
     else -> RetainedOperationKind.Control
 }
 
@@ -200,7 +201,7 @@ internal class AccountAdapter(
         val hosts = if (profile?.service == RevocableTargetPolicy.CLOUD_SERVICE) {
             owner.appController().dispatch(AppAction.CloudDirectory)
             owner.appController().cloudSnapshot()?.directory.orEmpty()
-                .map { HostGrantCandidate(it.hostId, it.deviceAccess) }
+                .map { HostGrantCandidate(it.hostId, it.access) }
         } else {
             emptyList()
         }
