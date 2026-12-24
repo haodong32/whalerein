@@ -87,13 +87,47 @@ controller.
 - `Resume` is foreground re-entry. It publishes nothing and performs no
   network I/O before returning: it reads the current Host list, clears the
   selected Host's backoff, then restarts Host monitoring and reloads the
-  current Host's sessions in the background. It is a no-op for a Cloud shell
-  with no retained session and for a shell with no Hosts, and it never presents
-  a blocking overlay.
+  current Host's sessions in the background. Once that background branch is
+  current, it reattaches the paused open conversation when the conversation
+  belongs to the resumed Host; the observation reopens under the normal
+  generation fence, so the timeline, draft and queue projection stay intact. It
+  is a no-op for a Cloud shell with no retained session and for a shell with no
+  Hosts, and it never presents a blocking overlay.
 - `NetworkRestored` is the app-global platform network callback. It resets the
   reconnect backoff of every Host the shell knows and wakes a reconnect wait
   sleeping on that backoff, so recovery starts immediately. It performs no
-  network I/O and is idempotent.
+  network I/O and is idempotent. It also wakes the same paused-conversation
+  reattach, so a shell forwards the callback and does not reconnect the
+  conversation itself.
+
+### Shell landing state
+
+`ShellSnapshot.landing` is Core's single business answer for the shell root:
+`Restoring` (no local projection yet: no Hosts, no retained last session and a
+first authoritative load is in flight), `Revoked` or
+`UpgradeRequired { error }` (from `AccessState`), `Unpaired` (signed out or no
+usable active Host), `SignedIn` (Cloud account without a paired Host) and
+`Paired { active_host_id, landing_session }`. The shell renders one root surface
+from it and keeps only overrides Core cannot observe: pre-bridge Keychain or
+configuration failures, the UI restore gate, modal presentation, deep links and
+the shell-owned "no sessions" presentation state.
+
+`active_host_id` is Core's active Host. After a load it is chosen in this order:
+the still-valid current active Host, then the retained last session's Host, then
+the configured default Host, then the first online Host, then the first Host. A
+user pick through `SetActiveHost` remains authoritative, and a refresh never
+drops a still-valid active Host.
+
+`landing_session` (Policy A) is the direct cold-launch session: Core projects it
+only while the retained last session belongs to the active Host, its row is
+present in the active Host's session list and the row is still running or
+waiting for confirmation. It is reconciled once per state transition in
+`AppState::reconcile_landing`, so no session-list rows are embedded in the shell
+snapshot and no shell re-derives the policy.
+
+A Host connection that enters a terminal authority-loss state schedules one
+deduplicated background shell refresh inside Core, so session revocation or Host
+removal lands without a shell callback.
 
 The same backoff is also woken when a Host's transport reports itself usable
 again. That wake only interrupts the sleep: it never resets the counter, so a
@@ -119,7 +153,7 @@ reloading it.
 
 | Store | Owns | Snapshot highlights |
 | --- | --- | --- |
-| `ShellStore` | Auth/pairing, Hosts, active Host, recovery signals, retained operations, Cloud account | `AuthState`, `HostRow[]`, `RecoverySignal[]`, retained/pending operations, `CloudSnapshot`, `PairingSnapshot` |
+| `ShellStore` | Auth/pairing, Hosts, active Host, landing state, recovery signals, retained operations, Cloud account | `AuthState`, `ShellLandingState` (including Core's active Host and the Policy A landing session), `HostRow[]`, `RecoverySignal[]`, retained/pending operations, `CloudSnapshot`, `PairingSnapshot` |
 | `SessionListStore` | Host-scoped inventory, sort, filter, workspace grouping | sorted `SessionRow[]`, `WorkspaceGroupView[]`, cached/archived flags |
 | `ConversationStore` | History + live merge, optimistic sends, queue, approvals, questions, the instance-level running-delivery preference | `generation` for the open lifecycle, `TimelineItem[]`, `LivePreview`, composer/delivery (including the effective running/idle modes), `QueueView`, `ApprovalItem[]`, `QuestionsView` |
 | `SessionManagementStore` | Active catalog/model, session-keyed inspection (details/model), Agents, create/fork/select, retained mutation outcome | `ModelCatalogView`, `ModelPickerView`, `EffectiveModelView`, `inspection` details/model projection, session detail/Agents, mutation states, `retained_mutation` |

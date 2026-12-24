@@ -174,6 +174,32 @@ impl AppState {
         self.shell.apply_cache_first(status);
     }
 
+    /// Reconcile the shell's Policy A landing session from the active Host's
+    /// current session list.
+    ///
+    /// This is the one place the cold-launch landing session is decided: the
+    /// retained last session is projected only while it belongs to Core's active
+    /// Host, its row is present in the active Host's session list and the row
+    /// status still says the turn is running or waiting for the user. It runs on
+    /// every state transition (see `Shared::mutate`) so the projection never
+    /// depends on the shell re-deriving policy from session rows.
+    pub(crate) fn reconcile_landing(&mut self) {
+        let session = self.shell.landing_candidate().filter(|session| {
+            self.session_list.host_id() == session.host_id
+                && self
+                    .session_list
+                    .row(&session.host_id, &session.session_id)
+                    .is_some_and(|row| {
+                        matches!(
+                            row.status,
+                            crate::app_state::snapshot::SessionStatus::Running
+                                | crate::app_state::snapshot::SessionStatus::NeedsConfirmation
+                        )
+                    })
+        });
+        self.shell.set_landing_session(session);
+    }
+
     /// Drop projections belonging to `removed_hosts` from every store.
     ///
     /// Uses exhaustive destructuring so adding a new store is a compile error
@@ -434,6 +460,124 @@ mod tests {
         );
         assert!(snapshot.error.is_none());
         assert_eq!(snapshot.device_access, "revoked");
+    }
+
+    /// Apply one session page with a single row carrying `running` and
+    /// `needs_confirmation`, used by the Policy A tests.
+    fn seeded_state(
+        session: &str,
+        running: bool,
+        needs_confirmation: bool,
+    ) -> crate::app_state::stores::AppState {
+        let mut state = AppState::default();
+        state.shell.apply(ShellStatus {
+            paired: true,
+            hosts: vec![HostInfo {
+                host_id: "host".to_owned(),
+                display_name: "Host".to_owned(),
+                online: true,
+                ..HostInfo::default()
+            }],
+            last_session: Some(crate::app_state::snapshot::LastSessionRef {
+                host_id: "host".to_owned(),
+                session_id: session.to_owned(),
+                title: "Session".to_owned(),
+            }),
+            ..ShellStatus::default()
+        });
+        let mut row = summary(session);
+        row.running = running;
+        row.needs_confirmation = needs_confirmation;
+        let token = state.session_list.begin_load("host");
+        state.session_list.apply_page(
+            token,
+            "host",
+            &SessionList {
+                sessions: vec![row],
+                source: "remote".to_owned(),
+                complete: true,
+                next_cursor: None,
+                archived_count: 0,
+                workspaces: Vec::new(),
+            },
+            &std::collections::HashMap::new(),
+            &[],
+            false,
+        );
+        state.reconcile_landing();
+        state
+    }
+
+    #[test]
+    fn policy_a_projects_only_a_running_or_confirming_active_host_session() {
+        // Running: the last session is the direct cold-launch landing.
+        let state = seeded_state("session", true, false);
+        assert_eq!(
+            state.shell_snapshot().landing.landing_session(),
+            Some(&SessionRef::new("host", "session"))
+        );
+
+        // Waiting for the user is the other direct-open status.
+        let state = seeded_state("session", false, true);
+        assert_eq!(
+            state.shell_snapshot().landing.landing_session(),
+            Some(&SessionRef::new("host", "session"))
+        );
+
+        // Idle: land on the workbench instead.
+        let state = seeded_state("session", false, false);
+        assert_eq!(state.shell_snapshot().landing.landing_session(), None);
+    }
+
+    #[test]
+    fn policy_a_requires_the_row_and_the_active_host() {
+        // The retained last session's row is absent from the loaded list.
+        let mut state = AppState::default();
+        state.shell.apply(ShellStatus {
+            paired: true,
+            hosts: vec![HostInfo {
+                host_id: "host".to_owned(),
+                display_name: "Host".to_owned(),
+                online: true,
+                ..HostInfo::default()
+            }],
+            last_session: Some(crate::app_state::snapshot::LastSessionRef {
+                host_id: "host".to_owned(),
+                session_id: "missing".to_owned(),
+                title: "Missing".to_owned(),
+            }),
+            ..ShellStatus::default()
+        });
+        let token = state.session_list.begin_load("host");
+        state.session_list.apply_page(
+            token,
+            "host",
+            &SessionList {
+                sessions: vec![summary("other")],
+                source: "remote".to_owned(),
+                complete: true,
+                next_cursor: None,
+                archived_count: 0,
+                workspaces: Vec::new(),
+            },
+            &std::collections::HashMap::new(),
+            &[],
+            false,
+        );
+        state.reconcile_landing();
+        assert_eq!(state.shell_snapshot().landing.landing_session(), None);
+
+        // The last session belongs to another Host than Core's active Host.
+        let mut state = seeded_state("session", true, false);
+        state
+            .shell
+            .set_last_session(Some(crate::app_state::snapshot::LastSessionRef {
+                host_id: "other-host".to_owned(),
+                session_id: "session".to_owned(),
+                title: "Other".to_owned(),
+            }));
+        state.reconcile_landing();
+        assert_eq!(state.shell_snapshot().landing.landing_session(), None);
     }
 
     fn cloud_account(id: &str) -> crate::app_state::snapshot::CloudAccountProfile {

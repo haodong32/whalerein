@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     AppCachedMessageEvidence, AppCommandView, AppMessageRead, AppSendReply, CloudClientDeviceState,
     CloudHostAccess, HostConnectionState, InstanceAccountState, InstanceDeviceAccess,
-    InstanceServiceKind, RetainedOperationKind, TimelineItem,
+    InstanceServiceKind, RetainedOperationKind, SessionRef, TimelineItem,
 };
 use crate::app_state::error::{AppError, ErrorCode};
 
@@ -39,6 +39,58 @@ pub enum AuthState {
     SignedIn,
     /// Device paired with at least one Host.
     Paired,
+}
+
+/// Core-owned business landing state for the shell root.
+///
+/// The shell renders one root surface from this projection instead of running a
+/// parallel root state machine over auth, access and the Host list. Shells keep
+/// only presentation overrides that Core cannot observe (pre-bridge Keychain or
+/// configuration failures, UI restore timing, modal presentation and the
+/// shell-owned "no sessions" state).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
+pub enum ShellLandingState {
+    /// No local projection is available yet (cold start, nothing cached).
+    #[default]
+    Restoring,
+    /// Terminal authorization failure.
+    Revoked,
+    /// Peer protocol is incompatible; the shell shows the upgrade surface.
+    UpgradeRequired { error: AppError },
+    /// Signed out, or signed in with no paired Host: the shell offers the
+    /// account/pairing entry surfaces.
+    Unpaired,
+    /// Cloud account present, no paired Host yet.
+    SignedIn,
+    /// At least one paired Host; `active_host_id` is Core's single answer for
+    /// the Host the shell should show, and `landing_session` is Policy A.
+    Paired {
+        active_host_id: String,
+        landing_session: Option<SessionRef>,
+    },
+}
+
+impl ShellLandingState {
+    /// The active Host Core says the shell should show, when the landing is
+    /// paired.
+    pub fn active_host_id(&self) -> Option<&str> {
+        match self {
+            Self::Paired { active_host_id, .. } => Some(active_host_id.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Policy A: the session the shell may open directly on cold launch.
+    pub fn landing_session(&self) -> Option<&SessionRef> {
+        match self {
+            Self::Paired {
+                landing_session, ..
+            } => landing_session.as_ref(),
+            _ => None,
+        }
+    }
 }
 
 /// One pending native Cloud sign-in attempt. Only the hosted URL and the
@@ -479,6 +531,12 @@ pub struct ShellSnapshot {
     pub default_host_reset_reason: Option<String>,
     /// Last conversation Core restored for this instance.
     pub last_session: Option<LastSessionRef>,
+    /// Core-owned business landing state for the shell root.
+    ///
+    /// Shells derive their root surface from this value instead of re-deriving
+    /// it from `auth`, `access`, `hosts` and the session list.
+    #[serde(default)]
+    pub landing: ShellLandingState,
     pub loading: bool,
     pub error: Option<AppError>,
     pub recovery: Vec<RecoverySignal>,

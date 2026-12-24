@@ -168,6 +168,10 @@ pub(crate) struct ConversationStore {
     history_availability: HistoryAvailability,
     watch: WatchView,
     wait: WaitView,
+    /// The shell suspended live observation (app backgrounded). A foreground
+    /// resume or network recovery reattaches this session; it is cleared as soon
+    /// as a live observation or an explicit reopen takes over.
+    paused: bool,
     client_counter: u64,
 }
 
@@ -207,6 +211,7 @@ impl Default for ConversationStore {
             history_availability: HistoryAvailability::Available,
             watch: WatchView::default(),
             wait: WaitView::default(),
+            paused: false,
             client_counter: 0,
         }
     }
@@ -568,6 +573,7 @@ impl ConversationStore {
             reconnecting: false,
         };
         self.wait = WaitView::default();
+        self.paused = false;
         self.bump();
     }
 
@@ -579,6 +585,7 @@ impl ConversationStore {
     }
 
     pub(crate) fn open_failed(&mut self, error: AppError) {
+        self.paused = false;
         self.status = LoadStatus::Failed;
         self.error = Some(error.clone());
         self.availability = availability_for_error(&error);
@@ -611,6 +618,7 @@ impl ConversationStore {
         availability: ConversationAvailability,
         error: AppError,
     ) {
+        self.paused = false;
         self.availability = availability;
         self.error = Some(error.clone());
         self.stop_live_execution();
@@ -688,6 +696,7 @@ impl ConversationStore {
         self.end_turn();
         self.interrupting = false;
         self.preview = LivePreview::default();
+        self.paused = true;
         self.bump();
     }
 
@@ -695,6 +704,7 @@ impl ConversationStore {
     pub(crate) fn begin_reconnect(&mut self) -> Option<(SessionRef, u64)> {
         let session = self.session.clone()?;
         self.open_generation = self.open_generation.wrapping_add(1);
+        self.paused = false;
         self.availability = ConversationAvailability::Reconnecting;
         self.error = None;
         self.history.error = None;
@@ -751,7 +761,26 @@ impl ConversationStore {
         ) || self.status == LoadStatus::Failed
     }
 
+    /// Whether a foreground resume or a network recovery must reattach the open
+    /// conversation for `host_id`.
+    ///
+    /// Covers the shell-paused observation (the app was backgrounded) as well as
+    /// the recoverable offline states `needs_auto_reconnect` already retries. The
+    /// controller only calls this after confirming no live observation is
+    /// running, so `Reconnecting` here means "paused, waiting for a foreground
+    /// wake" rather than "reattach already in flight".
+    pub(crate) fn needs_resume_reconnect(&self, host_id: &str) -> bool {
+        let Some(session) = self.session.as_ref() else {
+            return false;
+        };
+        if session.host_id != host_id {
+            return false;
+        }
+        self.paused || self.needs_auto_reconnect(host_id)
+    }
+
     pub(crate) fn watch_ended(&mut self) {
+        self.paused = false;
         self.watch.ended = true;
         if matches!(
             self.availability,
@@ -1164,6 +1193,7 @@ impl ConversationStore {
             self.watch.live = true;
             self.watch.ended = false;
             self.watch.reconnecting = false;
+            self.paused = false;
             return changed;
         }
         if self.availability != ConversationAvailability::Live
@@ -1178,6 +1208,7 @@ impl ConversationStore {
             self.watch.live = true;
             self.watch.ended = false;
             self.watch.reconnecting = false;
+            self.paused = false;
             self.history.error = None;
             if self.status == LoadStatus::Failed {
                 self.status = LoadStatus::Ready;
@@ -1921,6 +1952,7 @@ impl ConversationStore {
 
     pub(crate) fn close(&mut self) {
         self.open_generation = self.open_generation.wrapping_add(1);
+        self.paused = false;
         self.session = None;
         self.status = LoadStatus::Idle;
         self.error = None;

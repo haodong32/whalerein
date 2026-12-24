@@ -10,7 +10,7 @@ use crate::app_state::snapshot::{
     AccessState, AppCachedMessageEvidence, AppMessageRead, AppPairingOutcome, AppPairingPrompt,
     AppRetainedOperation, AuthState, HostConnectionState, HostRow, InstanceAccountState,
     InstanceDeviceAccess, InstanceServiceKind, LastSessionRef, RecoverySignal,
-    RetainedOperationKind, ShellSnapshot,
+    RetainedOperationKind, SessionRef, ShellLandingState, ShellSnapshot,
 };
 use crate::app_state::stores::cloud::CloudStore;
 use crate::app_state::stores::conversation::command_view;
@@ -37,6 +37,11 @@ struct ShellIdentity {
     default_host: Option<String>,
     default_host_reset_reason: Option<String>,
     last_session: Option<LastSessionRef>,
+    /// Policy A slot: the last session Core projects as the direct cold-launch
+    /// target while it is still running or needs confirmation. Reconciled from
+    /// the session list by [`crate::app_state::stores::AppState::reconcile_landing`];
+    /// never derived by the shell.
+    landing_session: Option<SessionRef>,
     connections: HashMap<String, ConnectionSnapshot>,
     loading: bool,
     error: Option<AppError>,
@@ -178,6 +183,7 @@ impl ShellStore {
             default_host: id.default_host.clone(),
             default_host_reset_reason: id.default_host_reset_reason.clone(),
             last_session: id.last_session.clone(),
+            landing: self.landing(),
             loading: id.loading,
             error: id.error.clone(),
             recovery: id.recovery.clone(),
@@ -200,6 +206,48 @@ impl ShellStore {
             cached_message: id.cached_message.clone(),
             last_read_message: id.last_read_message.clone(),
         }
+    }
+
+    /// Core's single answer for the shell root business state.
+    ///
+    /// Order: a terminal access failure wins, then the "no local projection yet"
+    /// restoring state, then the paired landing (with Core's active Host and
+    /// Policy A session), then signed-in and unpaired.
+    fn landing(&self) -> ShellLandingState {
+        let id = &self.identity;
+        match &id.access {
+            AccessState::Revoked => return ShellLandingState::Revoked,
+            AccessState::UpgradeRequired(error) => {
+                return ShellLandingState::UpgradeRequired {
+                    error: error.clone(),
+                }
+            }
+            AccessState::None => {}
+        }
+        // Restoring only while there is genuinely no local projection: no Hosts,
+        // no retained last session and a first authoritative load in flight.
+        if id.loading && id.hosts.is_empty() && id.last_session.is_none() {
+            return ShellLandingState::Restoring;
+        }
+        let active_host = id
+            .active_host
+            .as_deref()
+            .filter(|active| id.hosts.iter().any(|host| host.host_id == *active));
+        if id.auth == AuthState::Paired {
+            if let Some(active) = active_host {
+                return ShellLandingState::Paired {
+                    active_host_id: active.to_owned(),
+                    landing_session: id.landing_session.clone(),
+                };
+            }
+            // Paired without a usable active Host is the unpaired root: the
+            // shell offers the pairing entry surfaces.
+            return ShellLandingState::Unpaired;
+        }
+        if id.auth == AuthState::SignedIn {
+            return ShellLandingState::SignedIn;
+        }
+        ShellLandingState::Unpaired
     }
 
     /// Replace both local journal projections.
@@ -433,7 +481,13 @@ impl ShellStore {
             .as_deref()
             .is_some_and(|active| id.hosts.iter().any(|host| host.host_id == active));
         if !still_present {
-            id.active_host = select_active_host(&id.hosts, id.default_host.as_deref());
+            id.active_host = select_active_host(
+                &id.hosts,
+                id.last_session
+                    .as_ref()
+                    .map(|session| session.host_id.as_str()),
+                id.default_host.as_deref(),
+            );
         }
         id.recovery = status.recovery;
         id.account_state = status.account_state;
@@ -540,8 +594,14 @@ impl ShellStore {
             self.identity.last_session = None;
         }
         if self.identity.active_host.as_deref() == Some(host_id) {
-            self.identity.active_host =
-                select_active_host(&self.identity.hosts, self.identity.default_host.as_deref());
+            self.identity.active_host = select_active_host(
+                &self.identity.hosts,
+                self.identity
+                    .last_session
+                    .as_ref()
+                    .map(|session| session.host_id.as_str()),
+                self.identity.default_host.as_deref(),
+            );
         }
         if self.identity.hosts.len() != previous_len {
             self.bump();
@@ -552,6 +612,38 @@ impl ShellStore {
     pub(crate) fn set_last_session(&mut self, session: Option<LastSessionRef>) {
         if session != self.identity.last_session {
             self.identity.last_session = session;
+            self.bump();
+        }
+    }
+
+    /// Core's single active Host answer for the current identity.
+    pub(crate) fn active_host_id(&self) -> Option<&str> {
+        self.identity.active_host.as_deref().filter(|active| {
+            self.identity
+                .hosts
+                .iter()
+                .any(|host| host.host_id == *active)
+        })
+    }
+
+    /// The retained last session, when it belongs to Core's active Host.
+    ///
+    /// Policy A may only project this session: a last session from another Host
+    /// would open a conversation on a Host the shell is not showing.
+    pub(crate) fn landing_candidate(&self) -> Option<SessionRef> {
+        let last = self.identity.last_session.as_ref()?;
+        let active = self.active_host_id()?;
+        (last.host_id == active)
+            .then(|| SessionRef::new(last.host_id.clone(), last.session_id.clone()))
+    }
+
+    /// Publish the reconciled Policy A landing session.
+    ///
+    /// Bumps only on an actual change so an unrelated session-list refresh does
+    /// not republish the shell projection.
+    pub(crate) fn set_landing_session(&mut self, session: Option<SessionRef>) {
+        if session != self.identity.landing_session {
+            self.identity.landing_session = session;
             self.bump();
         }
     }
@@ -577,6 +669,19 @@ impl ShellStore {
             .map(|old| old.state);
         self.bump();
         previous
+    }
+
+    /// Whether the last observed connection for `host_id` carries a terminal
+    /// authority-loss code.
+    ///
+    /// Matches the `authority_lost` bit the snapshot projects, so the controller
+    /// can detect the false -> true transition the shell no longer watches.
+    pub(crate) fn host_authority_lost(&self, host_id: &str) -> bool {
+        self.identity
+            .connections
+            .get(host_id)
+            .and_then(|connection| connection.code.as_deref())
+            .is_some_and(is_terminal_authority_code)
     }
 
     pub(crate) fn set_last_revocation(&mut self, state: Option<String>) {
@@ -693,8 +798,14 @@ impl ShellStore {
             .as_ref()
             .is_some_and(|host| removed.contains(host))
         {
-            self.identity.active_host =
-                select_active_host(&self.identity.hosts, self.identity.default_host.as_deref());
+            self.identity.active_host = select_active_host(
+                &self.identity.hosts,
+                self.identity
+                    .last_session
+                    .as_ref()
+                    .map(|session| session.host_id.as_str()),
+                self.identity.default_host.as_deref(),
+            );
             changed = true;
         }
         if changed {
@@ -778,9 +889,20 @@ impl ShellStore {
     }
 }
 
-fn select_active_host(hosts: &[HostRow], default_host: Option<&str>) -> Option<String> {
-    default_host
-        .filter(|host| hosts.iter().any(|row| row.host_id == *host))
+/// Choose Core's active Host after a load or a Host removal.
+///
+/// Order (the caller keeps a still-valid current active Host before calling
+/// this): the Host of the retained last session, then the configured default
+/// Host, then the first online Host, then the first Host.
+fn select_active_host(
+    hosts: &[HostRow],
+    last_session_host: Option<&str>,
+    default_host: Option<&str>,
+) -> Option<String> {
+    let valid = |host_id: &str| hosts.iter().any(|row| row.host_id == host_id);
+    last_session_host
+        .filter(|host| valid(host))
+        .or_else(|| default_host.filter(|host| valid(host)))
         .map(str::to_owned)
         .or_else(|| {
             hosts
@@ -1100,6 +1222,146 @@ mod tests {
         let snapshot = store.snapshot();
         assert_eq!(snapshot.default_host.as_deref(), Some("b"));
         assert_eq!(snapshot.active_host.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn active_host_selection_follows_core_order() {
+        // 1. A still-valid current active Host wins over every fallback.
+        let mut store = ShellStore::default();
+        store.apply(ShellStatus {
+            paired: true,
+            hosts: vec![host("a", true), host("b", true)],
+            ..ShellStatus::default()
+        });
+        store.set_active_host(Some("b".into()));
+        store.apply(ShellStatus {
+            paired: true,
+            hosts: vec![host("a", true), host("b", true)],
+            default_host: Some("a".into()),
+            ..ShellStatus::default()
+        });
+        assert_eq!(store.snapshot().active_host.as_deref(), Some("b"));
+
+        // 2. The retained last session's Host seeds the active Host before the
+        //    configured default.
+        let mut store = ShellStore::default();
+        store.apply(ShellStatus {
+            paired: true,
+            hosts: vec![host("a", true), host("b", true)],
+            default_host: Some("a".into()),
+            last_session: Some(LastSessionRef {
+                host_id: "b".into(),
+                session_id: "session".into(),
+                title: "Session".into(),
+            }),
+            ..ShellStatus::default()
+        });
+        assert_eq!(store.snapshot().active_host.as_deref(), Some("b"));
+
+        // 3. The default Host seeds it when the last session belongs to a Host
+        //    that is not in the list.
+        let mut store = ShellStore::default();
+        store.apply(ShellStatus {
+            paired: true,
+            hosts: vec![host("a", true), host("b", true)],
+            default_host: Some("a".into()),
+            last_session: Some(LastSessionRef {
+                host_id: "gone".into(),
+                session_id: "session".into(),
+                title: "Session".into(),
+            }),
+            ..ShellStatus::default()
+        });
+        assert_eq!(store.snapshot().active_host.as_deref(), Some("a"));
+
+        // 4. The first online Host seeds it when there is no last session and no
+        //    default.
+        let mut store = ShellStore::default();
+        store.apply(ShellStatus {
+            paired: true,
+            hosts: vec![host("offline", false), host("online", true)],
+            ..ShellStatus::default()
+        });
+        assert_eq!(store.snapshot().active_host.as_deref(), Some("online"));
+
+        // 5. The first Host is the final fallback when none is online.
+        let mut store = ShellStore::default();
+        store.apply(ShellStatus {
+            paired: true,
+            hosts: vec![host("first", false), host("second", false)],
+            ..ShellStatus::default()
+        });
+        assert_eq!(store.snapshot().active_host.as_deref(), Some("first"));
+    }
+
+    #[test]
+    fn landing_projection_covers_every_business_state() {
+        // No local projection yet: a first load with no Hosts and no retained
+        // session is restoring.
+        let mut store = ShellStore::default();
+        store.begin_load();
+        assert_eq!(store.snapshot().landing, ShellLandingState::Restoring);
+
+        // Unpaired: signed out with no Hosts.
+        let mut store = ShellStore::default();
+        store.apply(ShellStatus::default());
+        assert_eq!(store.snapshot().landing, ShellLandingState::Unpaired);
+
+        // Signed in without a paired Host.
+        let mut store = ShellStore::default();
+        store.apply(ShellStatus {
+            paired: false,
+            signed_in: true,
+            ..ShellStatus::default()
+        });
+        assert_eq!(store.snapshot().landing, ShellLandingState::SignedIn);
+
+        // Paired: Core answers the active Host and the Policy A session.
+        let mut store = ShellStore::default();
+        store.apply(ShellStatus {
+            paired: true,
+            hosts: vec![host("a", true)],
+            last_session: Some(LastSessionRef {
+                host_id: "a".into(),
+                session_id: "session-a".into(),
+                title: "Session A".into(),
+            }),
+            ..ShellStatus::default()
+        });
+        store.set_landing_session(Some(SessionRef::new("a", "session-a")));
+        assert_eq!(
+            store.snapshot().landing,
+            ShellLandingState::Paired {
+                active_host_id: "a".into(),
+                landing_session: Some(SessionRef::new("a", "session-a")),
+            }
+        );
+
+        // Paired without a usable Host is the unpaired root.
+        let mut store = ShellStore::default();
+        store.apply(ShellStatus {
+            paired: true,
+            hosts: Vec::new(),
+            ..ShellStatus::default()
+        });
+        assert_eq!(store.snapshot().landing, ShellLandingState::Unpaired);
+
+        // A terminal access failure wins over the paired projection.
+        let mut store = ShellStore::default();
+        store.apply(ShellStatus {
+            paired: true,
+            hosts: vec![host("a", true)],
+            ..ShellStatus::default()
+        });
+        store.set_access(AccessState::Revoked);
+        assert_eq!(store.snapshot().landing, ShellLandingState::Revoked);
+
+        let error = AppError::from_code("protocol_version_incompatible");
+        store.set_access(AccessState::UpgradeRequired(error.clone()));
+        assert_eq!(
+            store.snapshot().landing,
+            ShellLandingState::UpgradeRequired { error }
+        );
     }
 
     #[test]

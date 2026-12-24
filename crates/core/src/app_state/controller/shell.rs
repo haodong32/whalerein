@@ -180,8 +180,13 @@ impl AppController {
                         let host_id = snapshot.host_id.clone();
                         let now_connected = snapshot.state == crate::api::ConnectionState::Connected;
                         let mut should_reconcile = false;
+                        let mut authority_lost = false;
                         shared.commit(&token, |state| {
+                            let was_authority_lost = state.shell.host_authority_lost(&host_id);
                             let prev = state.shell.apply_connection(snapshot);
+                            if !was_authority_lost && state.shell.host_authority_lost(&host_id) {
+                                authority_lost = true;
+                            }
                             if now_connected && state.session_list.host_id() == host_id {
                                 let transitioned_to_connected =
                                     prev.is_some_and(|p| p != crate::api::ConnectionState::Connected);
@@ -190,6 +195,13 @@ impl AppController {
                                 }
                             }
                         });
+                        if authority_lost {
+                            // A terminal authority loss must land the session
+                            // revocation / Host removal without relying on a
+                            // shell callback. One deduplicated background read,
+                            // never inline in the projection lock.
+                            Self::schedule_authority_refresh(Arc::clone(&shared));
+                        }
                         if should_reconcile {
                             conversation::schedule_session_list_reconcile(
                                 Arc::clone(&shared),
@@ -433,6 +445,33 @@ impl AppController {
         Ok(())
     }
 
+    /// Schedule the one background authoritative refresh a terminal Host
+    /// authority loss needs.
+    ///
+    /// Deduplicated: while a refresh scheduled by the same signal is still
+    /// running, another transition does not queue a second one. The load owns the
+    /// shell `OpFence`, so a newer load supersedes it normally. The caller must
+    /// not hold the state lock.
+    fn schedule_authority_refresh(shared: Arc<Shared>) {
+        let mut slot = shared.authority_refresh.lock().expect("authority refresh");
+        if slot.as_ref().is_some_and(|task| !task.is_finished()) {
+            return;
+        }
+        let task_shared = Arc::clone(&shared);
+        let controller = AppController {
+            shared: Arc::clone(&shared),
+        };
+        let scope = {
+            let state = shared.state.lock().expect("app state");
+            state.scope(AccountScope::Same)
+        };
+        *slot = Some(tokio::spawn(async move {
+            if let Err(error) = controller.refresh_shell().await {
+                task_shared.apply_background_access_failure(&scope, &error);
+            }
+        }));
+    }
+
     /// Foreground re-entry.
     ///
     /// Publishes nothing and blocks on nothing: it reads the Host list from the
@@ -505,6 +544,15 @@ impl AppController {
             if let Err(error) = controller.load_sessions(&target).await {
                 shared.apply_background_access_failure(&scope, &error);
             }
+            if !shared.resume_is_current(generation) {
+                return;
+            }
+            // Core owns the paused conversation reconnect: reattach the open
+            // session when it belongs to the Host this resume just brought back.
+            conversation::schedule_resume_conversation_reconnect(
+                Arc::clone(&shared),
+                target.clone(),
+            );
         });
         self.shared.register_resume(generation, task, attach_host);
         Ok(())
@@ -519,15 +567,27 @@ impl AppController {
     /// is performed, so the callback never blocks, and repeated dispatch is
     /// idempotent.
     pub(super) async fn network_restored(&self) -> AppResult<()> {
-        let host_ids = {
+        let (host_ids, paused_host) = {
             let state = self.shared.state.lock().expect("app state");
-            state.shell.host_ids()
+            (
+                state.shell.host_ids(),
+                state
+                    .conversation
+                    .session()
+                    .map(|session| session.host_id.clone()),
+            )
         };
         let mut failure: Option<AppError> = None;
         for host_id in host_ids {
             if let Err(error) = self.shared.backend.reset_reconnect(&host_id).await {
                 failure.get_or_insert_with(|| AppError::from(error));
             }
+        }
+        // The paused conversation reconnect runs through the same helper as a
+        // foreground resume. It returns immediately (no network I/O before the
+        // dispatch returns) and is idempotent for repeated callbacks.
+        if let Some(host_id) = paused_host {
+            conversation::schedule_resume_conversation_reconnect(Arc::clone(&self.shared), host_id);
         }
         match failure {
             Some(error) => Err(error),

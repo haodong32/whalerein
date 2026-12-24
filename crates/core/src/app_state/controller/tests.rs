@@ -5462,6 +5462,8 @@ struct BarrierBackend {
     start_monitor_revoked: bool,
     /// `cwd` received by each session page request, in call order.
     session_page_cwds: std::sync::Mutex<Vec<Option<String>>>,
+    /// Monotone timestamp for injected connection transitions.
+    connection_since: std::sync::atomic::AtomicU64,
 }
 
 fn paired_host_shell(host_id: &str) -> crate::app_state::backend::ShellStatus {
@@ -5599,6 +5601,7 @@ impl BarrierBackend {
             monitor_release: None,
             start_monitor_revoked: false,
             session_page_cwds: std::sync::Mutex::new(Vec::new()),
+            connection_since: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -5619,6 +5622,25 @@ impl BarrierBackend {
 
     /// Inject one connection transition for the running monitor.
     fn push_connection_state(&self, host_id: &str, state: crate::api::ConnectionState) {
+        self.push_connection(host_id, state, None);
+    }
+
+    /// Inject one connection transition carrying a terminal code.
+    fn push_connection_code(
+        &self,
+        host_id: &str,
+        state: crate::api::ConnectionState,
+        code: Option<&str>,
+    ) {
+        self.push_connection(host_id, state, code);
+    }
+
+    fn push_connection(
+        &self,
+        host_id: &str,
+        state: crate::api::ConnectionState,
+        code: Option<&str>,
+    ) {
         let sender = self
             .host_monitor
             .lock()
@@ -5631,8 +5653,10 @@ impl BarrierBackend {
             .try_send(crate::api::ConnectionSnapshot {
                 host_id: host_id.to_owned(),
                 state,
-                code: None,
-                since_unix_ms: 0,
+                code: code.map(str::to_owned),
+                since_unix_ms: self
+                    .connection_since
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst),
             })
             .expect("connection injection queue");
     }
@@ -12047,5 +12071,342 @@ async fn host_removal_is_rejected_before_the_backend_for_a_cloud_instance() {
             .expect("removed hosts")
             .is_empty(),
         "the backend must not be called for a Cloud instance"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// ARCH-01 / ARCH-10: Core-owned landing, authority loss and resume reconnect
+// ---------------------------------------------------------------------------
+
+/// Seed one controller with a paired Host and an open conversation on
+/// `session_host`, returning it for the resume/network tests.
+fn paused_conversation_controller(
+    shell: crate::app_state::backend::ShellStatus,
+    session_host: &str,
+    session_id: &str,
+) -> (AppController, Arc<BarrierBackend>, SessionRef) {
+    let backend = Arc::new(BarrierBackend::new());
+    let controller = AppController::new(backend.clone());
+    controller.update_state(|state| {
+        state.shell.apply(shell);
+        let token = state.session_list.begin_load(session_host);
+        state.session_list.apply_page(
+            token,
+            session_host,
+            &cached_page(session_id, "/work"),
+            &std::collections::HashMap::new(),
+            &[],
+            false,
+        );
+    });
+    let session = SessionRef::new(session_host, session_id);
+    (controller, backend, session)
+}
+
+#[tokio::test]
+async fn resume_reattaches_the_paused_open_conversation() {
+    let (controller, _) = scenario_controller("conversation.running-tools");
+    let before = conversation(&controller);
+    let session = before
+        .session
+        .clone()
+        .expect("scenario seeds a conversation");
+    let timeline = before.timeline.len();
+    assert!(!before.timeline.is_empty());
+
+    // Backgrounding pauses the observation without clearing the transcript.
+    controller
+        .dispatch(AppAction::PauseConversation)
+        .await
+        .expect("pause");
+    let paused = conversation(&controller);
+    assert_eq!(
+        paused.availability,
+        crate::app_state::snapshot::ConversationAvailability::Reconnecting
+    );
+    assert_eq!(paused.timeline.len(), timeline);
+
+    // Foreground resume reattaches the same observation in Core.
+    controller
+        .dispatch(AppAction::Resume)
+        .await
+        .expect("resume");
+    wait_until(&controller, |controller| {
+        let conv = conversation(controller);
+        conv.session.as_ref() == Some(&session)
+            && conv.availability == crate::app_state::snapshot::ConversationAvailability::Live
+            && conv.watch.live
+    })
+    .await;
+    let resumed = conversation(&controller);
+    assert_eq!(resumed.session.as_ref(), Some(&session));
+    assert_eq!(
+        resumed.timeline.len(),
+        timeline,
+        "a resume reattach must not clear the timeline"
+    );
+}
+
+#[tokio::test]
+async fn resume_without_a_paused_conversation_opens_nothing() {
+    let backend = Arc::new(BarrierBackend::new());
+    let controller = AppController::new(backend.clone());
+    controller.update_state(|state| {
+        state.shell.apply(paired_host_shell("host-local"));
+    });
+    controller
+        .dispatch(AppAction::Resume)
+        .await
+        .expect("resume");
+    wait_until(&controller, |_| {
+        backend
+            .start_monitor_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 1
+    })
+    .await;
+    assert_eq!(
+        backend
+            .observe_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "a resume with no open conversation must not start an observation"
+    );
+}
+
+#[tokio::test]
+async fn resume_does_not_reattach_a_conversation_paused_for_another_host() {
+    let shell = crate::app_state::backend::ShellStatus {
+        paired: true,
+        default_host: Some("host-a".into()),
+        hosts: vec![cached_host("host-a"), cached_host("host-b")],
+        ..crate::app_state::backend::ShellStatus::default()
+    };
+    let (controller, backend, session) =
+        paused_conversation_controller(shell, "host-b", "session-b");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open");
+    wait_until(&controller, |_| {
+        backend
+            .observe_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 1
+    })
+    .await;
+    controller
+        .dispatch(AppAction::PauseConversation)
+        .await
+        .expect("pause");
+
+    // Resume targets the default Host (`host-a`), not the paused conversation's
+    // Host, so the paused session stays suspended.
+    controller
+        .dispatch(AppAction::Resume)
+        .await
+        .expect("resume");
+    wait_until(&controller, |_| {
+        backend
+            .start_monitor_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        backend
+            .observe_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "a conversation paused for another Host must not be reattached"
+    );
+    assert_eq!(
+        conversation(&controller).session.as_ref(),
+        Some(&session),
+        "the paused conversation keeps its identity"
+    );
+}
+
+#[tokio::test]
+async fn network_restored_reattaches_the_paused_open_conversation() {
+    let (controller, backend, session) =
+        paused_conversation_controller(paired_host_shell("host-local"), "host-local", "session-a");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open");
+    wait_until(&controller, |_| {
+        backend
+            .observe_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 1
+    })
+    .await;
+    controller
+        .dispatch(AppAction::PauseConversation)
+        .await
+        .expect("pause");
+
+    controller
+        .dispatch(AppAction::NetworkRestored)
+        .await
+        .expect("network restored");
+    wait_until(&controller, |_| {
+        backend
+            .observe_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            >= 2
+    })
+    .await;
+    // A repeated callback is idempotent: no third observation while the
+    // reattached one owns the slot.
+    let observe_calls = backend
+        .observe_calls
+        .load(std::sync::atomic::Ordering::SeqCst);
+    controller
+        .dispatch(AppAction::NetworkRestored)
+        .await
+        .expect("repeated network restored");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(
+        backend
+            .observe_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            <= observe_calls + 1,
+        "repeated network recovery must not open duplicate observations"
+    );
+    assert_eq!(conversation(&controller).session.as_ref(), Some(&session));
+}
+
+#[tokio::test]
+async fn a_rebuilt_controller_has_no_paused_conversation_to_reattach() {
+    let backend = Arc::new(BarrierBackend::new());
+    let controller = AppController::new(backend.clone());
+    controller.update_state(|state| {
+        state.shell.apply(paired_host_shell("host-local"));
+    });
+    controller
+        .dispatch(AppAction::Resume)
+        .await
+        .expect("resume");
+    controller
+        .dispatch(AppAction::NetworkRestored)
+        .await
+        .expect("network restored");
+    wait_until(&controller, |_| {
+        backend
+            .reset_reconnect_hosts
+            .lock()
+            .expect("reset reconnect hosts")
+            .len()
+            >= 2
+    })
+    .await;
+    assert_eq!(
+        backend
+            .observe_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "a Core without a paused conversation must not start an observation"
+    );
+}
+
+#[tokio::test]
+async fn resume_and_network_restored_are_noops_without_an_identity() {
+    // A signed-out Cloud shell has nothing to resume.
+    let mut backend = BarrierBackend::new();
+    backend.service = crate::api::ClientService::WhaleReinCloud;
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller.update_state(|state| {
+        state.shell.apply(crate::app_state::backend::ShellStatus {
+            service: "whalerein_cloud".into(),
+            ..crate::app_state::backend::ShellStatus::default()
+        });
+    });
+    controller
+        .dispatch(AppAction::Resume)
+        .await
+        .expect("signed-out resume");
+    controller
+        .dispatch(AppAction::NetworkRestored)
+        .await
+        .expect("signed-out network restored");
+    assert_eq!(
+        backend
+            .start_monitor_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "a signed-out Cloud shell starts no Host work"
+    );
+    assert_eq!(
+        backend
+            .observe_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+}
+
+#[tokio::test]
+async fn a_host_authority_loss_schedules_one_background_shell_refresh() {
+    let mut backend = BarrierBackend::new();
+    backend.shell_first = Some(paired_host_shell("host-local"));
+    backend.shell_after = Some(crate::app_state::backend::ShellStatus::default());
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller.update_state(|state| {
+        state.shell.apply(paired_host_shell("host-local"));
+    });
+    // Consume the first authoritative read so the authority-loss refresh sees
+    // the post-revocation status.
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("initial shell");
+    controller
+        .dispatch(AppAction::StartHostMonitor {
+            host_ids: vec!["host-local".into()],
+        })
+        .await
+        .expect("monitor");
+
+    backend.push_connection_state("host-local", crate::api::ConnectionState::Connected);
+    wait_until(&controller, |controller| {
+        !shell(controller).hosts.is_empty()
+    })
+    .await;
+
+    // A terminal authority-loss transition schedules the background refresh
+    // that removes the Host without any shell callback.
+    backend.push_connection_code(
+        "host-local",
+        crate::api::ConnectionState::Offline,
+        Some("revoked"),
+    );
+    backend.push_connection_code(
+        "host-local",
+        crate::api::ConnectionState::Offline,
+        Some("revoked"),
+    );
+    wait_until(&controller, |controller| shell(controller).hosts.is_empty()).await;
+    assert_eq!(
+        backend
+            .shell_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "one explicit load plus exactly one authority-loss refresh"
+    );
+    assert!(
+        shell(&controller).landing
+            != crate::app_state::snapshot::ShellLandingState::Paired {
+                active_host_id: "host-local".into(),
+                landing_session: None,
+            },
+        "the authoritative refresh replaces the paired landing"
     );
 }

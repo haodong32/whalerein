@@ -204,6 +204,10 @@ struct Shared {
     pairing: Mutex<PairingRuntime>,
     bootstrap: Mutex<BootstrapRuntime>,
     resume: Mutex<ResumeRuntime>,
+    /// Dedupes the one background shell refresh a terminal Host authority loss
+    /// schedules. Op-fenced like every other load; never runs under the state
+    /// lock.
+    authority_refresh: Mutex<Option<tokio::task::JoinHandle<()>>>,
     downloads: Mutex<HashMap<(SessionRef, String), Cancellation>>,
     /// Wakes `AttachmentTransfer` waiters on every transfer transition.
     attachment_changed: tokio::sync::Notify,
@@ -256,6 +260,10 @@ impl Shared {
         // snapshot revisions are compared after the Host reconciliation is
         // applied. This is the single Host-removal reconcile point.
         state.clear_hosts_from_stores(&removed_hosts);
+        // Policy A is reconciled once per transition, after every store has
+        // applied its change, so the shell landing projection carries the same
+        // session list state the shell will render.
+        state.reconcile_landing();
         let mut snapshots = Vec::new();
         for (index, scope) in SCOPES.iter().enumerate() {
             if crate::app_state::stores::revision_of(&state, *scope) != before[index] {
@@ -842,6 +850,7 @@ impl AppController {
                 pairing: Mutex::new(PairingRuntime::default()),
                 bootstrap: Mutex::new(BootstrapRuntime::default()),
                 resume: Mutex::new(ResumeRuntime::default()),
+                authority_refresh: Mutex::new(None),
                 downloads: Mutex::new(HashMap::new()),
                 attachment_changed: tokio::sync::Notify::new(),
                 wait_task: Mutex::new(None),
@@ -869,6 +878,7 @@ impl AppController {
                 pairing: Mutex::new(PairingRuntime::default()),
                 bootstrap: Mutex::new(BootstrapRuntime::default()),
                 resume: Mutex::new(ResumeRuntime::default()),
+                authority_refresh: Mutex::new(None),
                 downloads: Mutex::new(HashMap::new()),
                 attachment_changed: tokio::sync::Notify::new(),
                 wait_task: Mutex::new(None),

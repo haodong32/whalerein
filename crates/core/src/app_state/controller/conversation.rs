@@ -1538,6 +1538,44 @@ pub(super) fn schedule_conversation_auto_reconnect(shared: Arc<Shared>, host_id:
     });
 }
 
+/// Reattach the paused open conversation for `host_id` on a foreground resume or
+/// a restored network path.
+///
+/// This is the Core-owned replacement for the shell's manual reconnect: it
+/// reopens the same session observation under the normal generation fence and
+/// keeps the timeline, draft and queue projection. It is a no-op when no
+/// conversation is open, the conversation belongs to another Host, the
+/// conversation is not paused or recoverably offline, or an observation is
+/// already running (which also makes repeated dispatches idempotent). No network
+/// I/O happens before the caller returns: the observation starts on a background
+/// task.
+pub(super) fn schedule_resume_conversation_reconnect(shared: Arc<Shared>, host_id: String) {
+    if host_id.is_empty() {
+        return;
+    }
+    let has_running_observation = shared
+        .observation
+        .lock()
+        .expect("observation lock")
+        .as_ref()
+        .is_some_and(|obs| !obs.task.is_finished());
+    if has_running_observation {
+        return;
+    }
+    let target = shared.mutate_mut(|state| {
+        if !state.conversation.needs_resume_reconnect(&host_id) {
+            return None;
+        }
+        state.conversation.begin_reconnect()
+    });
+    let Some((session, generation)) = target else {
+        return;
+    };
+    tokio::spawn(async move {
+        let _ = start_observation_shared(&shared, generation, &session).await;
+    });
+}
+
 async fn start_observation_shared(
     shared: &Arc<Shared>,
     generation: u64,
