@@ -143,6 +143,24 @@ slot, independent of the active open conversation's scope, so inspecting
 another session never displaces the composer's model or selection and no
 shell-side restoration is needed.
 
+## Typed classifications
+
+A shell never reconstructs a business classification from a string. The
+projection carries typed enums for the classifications shells used to derive
+themselves: `InstanceServiceKind`, `InstanceAccountState`,
+`InstanceDeviceAccess`, `HostConnectionState`, `CloudHostAccess`,
+`CloudClientDeviceState`, `AgentAvailability`, `RetainedMutationKind` and
+`RetainedOperationKind`. The Cloud directory's access rule is one Core
+function, `CloudHostAccess::classify`; the store projection applies it to every
+row, so iOS, Android and the CLI cannot drift.
+
+This is the Expand phase of Expand & Contract: the legacy string fields
+(`ShellSnapshot.service`/`account_state`/`device_access`,
+`HostRow.connection_state`, `CloudDirectoryHostEntry.enrollment_state`/
+`device_access`, and the retained-operation `kind`) stay so Android and the
+CLI remain wire compatible. They are removed in the Contract phase once every
+shell reads the typed field.
+
 ## Policies
 
 | Policy | Decision |
