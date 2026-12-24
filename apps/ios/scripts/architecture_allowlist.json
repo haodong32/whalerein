@@ -10,11 +10,5 @@
     "Views/SessionListView.swift",
     "Views/StandalonePairingFlowView.swift"
   ],
-  "entries": [
-    {
-      "path": "Views/SessionCreateView.swift",
-      "rule": "view-group-size",
-      "reason": "SessionCreateView + three extension files total 533 lines; SessionCreateView+Submit carries create/fork orchestration that moves into Core."
-    }
-  ]
+  "entries": []
 }

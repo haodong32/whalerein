@@ -4,30 +4,30 @@
 import SwiftUI
 import WhaleReinMobile
 
-extension SessionCreateView {
-    var recentWorkspaces: [WorkspaceSummaryView] {
-        guard let bridge else { return [] }
-        return bridge.recentWorkspaces(for: hostId, prioritizing: effectiveAgentId)
-    }
+struct SessionCreateDirectorySectionView: View {
+    let workspaces: [WorkspaceSummaryView]
+    let directory: SessionCreateDirectoryChoice
+    let onSelectRecent: (String) -> Void
+    let onSelectAgentDefault: () -> Void
+    let onOpenCustomPath: () -> Void
 
-    var directorySection: some View {
+    var body: some View {
         Section {
-            ForEach(recentWorkspaces, id: \.cwd) { workspace in
+            ForEach(workspaces, id: \.cwd) { workspace in
                 directoryRow(
                     title: workspace.name,
                     subtitle: workspace.cwd,
                     selected: directory == .recent(workspace.cwd)
                 ) {
-                    directory = .recent(workspace.cwd)
+                    onSelectRecent(workspace.cwd)
                 }
             }
             directoryRow(
                 title: L10nKey.sessionsCreateAgentDefault.string,
                 subtitle: nil,
-                selected: directory == .agentDefault
-            ) {
-                directory = .agentDefault
-            }
+                selected: directory == .agentDefault,
+                action: onSelectAgentDefault
+            )
             customPathRow
         } header: {
             Text(L10nKey.sessionsCreateWorkspace.key)
@@ -38,7 +38,7 @@ extension SessionCreateView {
 
     private var customPathRow: some View {
         Button {
-            openCustomPath()
+            onOpenCustomPath()
         } label: {
             HStack(spacing: 10) {
                 Image(systemName: "folder.badge.plus")
@@ -100,18 +100,19 @@ extension SessionCreateView {
         .buttonStyle(.plain)
         .accessibilityIdentifier("create.directory.\(title)")
     }
+}
 
-    func openCustomPath() {
-        if case let .custom(path) = directory {
-            draftPath = path
-        } else {
-            draftPath = bridge?.suggestedCreateCwd(for: hostId) ?? "/"
-        }
-        showsPathRequired = false
-        showsCustomPath = true
-    }
+/// Custom-path entry sheet: validates that the field is not blank before
+/// applying the trimmed path to the create sheet.
+struct SessionCreateCustomPathSheetView: View {
+    @Binding var draftPath: String
+    @Binding var showsPathRequired: Bool
+    let onApply: () -> Void
 
-    var customPathSheet: some View {
+    @Environment(\.dismiss) private var dismiss
+    @FocusState private var customPathFocused: Bool
+
+    var body: some View {
         NavigationStack {
             Form {
                 Section {
@@ -121,7 +122,7 @@ extension SessionCreateView {
                         .font(.callout.monospaced())
                         .submitLabel(.done)
                         .focused($customPathFocused)
-                        .onSubmit { applyCustomPath() }
+                        .onSubmit { onApply() }
                         .accessibilityIdentifier("create.customPathField")
                 } footer: {
                     if showsPathRequired {
@@ -134,10 +135,10 @@ extension SessionCreateView {
             .inlineNavigationTitle()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(L10nKey.commonCancel.key) { showsCustomPath = false }
+                    Button(L10nKey.commonCancel.key) { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(L10nKey.sessionsCreateCustomPathApply.key) { applyCustomPath() }
+                    Button(L10nKey.sessionsCreateCustomPathApply.key) { onApply() }
                 }
             }
             .presentationDetents([.large])
@@ -148,16 +149,5 @@ extension SessionCreateView {
                 customPathFocused = true
             }
         }
-    }
-
-    func applyCustomPath() {
-        let trimmed = draftPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            showsPathRequired = true
-            return
-        }
-        directory = .custom(trimmed)
-        showsPathRequired = false
-        showsCustomPath = false
     }
 }
