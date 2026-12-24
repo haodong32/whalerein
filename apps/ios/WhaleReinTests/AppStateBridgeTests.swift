@@ -279,7 +279,7 @@ final class AppStateBridgeTests: XCTestCase {
 
         let code = await bridge.selectDefaultHost("missing-host")
 
-        XCTAssertEqual(code, .unavailable)
+        XCTAssertEqual(code, .notFound)
     }
 
     func testConcurrentDefaultHostSelectionsCoalesceToTheNewestIntent() async throws {
@@ -351,7 +351,7 @@ final class AppStateBridgeTests: XCTestCase {
     func testUnknownScenarioReportsATypedCode() {
         XCTAssertThrowsError(try AppStateBridge.scenario("missing")) { error in
             XCTAssertEqual((error as? FfiError)?.code, .unknownScenario)
-            XCTAssertEqual(error.appErrorCode, .invalidInput)
+            XCTAssertEqual(error.coreErrorCode, .unknownScenario)
         }
     }
 
@@ -506,8 +506,8 @@ final class AppStateBridgeTests: XCTestCase {
         XCTAssertEqual(row.instanceId, "agent-1")
     }
 
-    func testUnavailableErrorCodeMapsToUnavailableNotInternalError() {
-        XCTAssertEqual(AppStateBridge.appErrorCode(.unavailable), .unavailable)
+    func testUnavailableErrorCodeRendersUnavailableCopy() {
+        XCTAssertEqual(ErrorCode.unavailable.errorKey, .errorUnavailable)
     }
 
     func testCloseFollowedImmediatelyByOpenKeepsTargetConversationOpen() async throws {
@@ -535,10 +535,10 @@ final class AppStateBridgeTests: XCTestCase {
         XCTAssertNil(bridge.conversationActionError)
     }
 
-    func testAuthErrorCodesMapToSecurity() {
-        XCTAssertEqual(AppStateBridge.appErrorCode(.unauthorized), .security)
-        XCTAssertEqual(AppStateBridge.appErrorCode(.authenticationRequired), .security)
-        XCTAssertEqual(AppStateBridge.appErrorCode(.authorizationExpired), .authorizationExpired)
+    func testAuthErrorCodesRenderSecurityCopy() {
+        XCTAssertEqual(ErrorCode.unauthorized.errorKey, .errorSecurity)
+        XCTAssertEqual(ErrorCode.authenticationRequired.errorKey, .errorSecurity)
+        XCTAssertEqual(ErrorCode.authorizationExpired.errorKey, .errorAuthorizationExpired)
     }
 
     func testCloseConversationClearsDraftText() async throws {

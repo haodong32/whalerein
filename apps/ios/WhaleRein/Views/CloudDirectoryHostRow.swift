@@ -2,15 +2,16 @@
 // once it has a snapshot; Cloud presence is only the pre-probe fallback.
 
 import SwiftUI
+import WhaleReinMobile
 
 struct CloudDirectoryHostRow: View {
     let cloud: CloudSignInModel
-    let host: CloudDirectoryHost
+    let host: CloudDirectoryHostEntry
     let hostIdLabel: String
     var showDisambiguator: Bool = false
     /// Removal is destructive and remote, so the directory owns the
     /// confirmation prompt; the row only requests it.
-    let onRequestRemove: (CloudDirectoryHost) -> Void
+    let onRequestRemove: (CloudDirectoryHostEntry) -> Void
     let appState: AppStateBridge?
     @State private var showsHostID = false
 

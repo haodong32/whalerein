@@ -9,13 +9,10 @@
 // user intents; it never sequences a retry or derives a Host decision.
 
 import Foundation
+import WhaleReinMobile
 
 @MainActor
 extension CloudSignInModel {
-
-    static func isHostOnline(_ host: CloudDirectoryHost) -> Bool {
-        host.online
-    }
 
     /// Perform Core's landing decision once for the current projection.
     ///
@@ -53,7 +50,7 @@ extension CloudSignInModel {
         isRefreshingDirectory = true
         defer { isRefreshingDirectory = false }
         do {
-            _ = try await service.cloudHosts()
+            try await bridge.cloudHosts()
             guard stillCurrent() else { return }
             if syncProjection() {
                 onSignedOut?()
@@ -85,7 +82,7 @@ extension CloudSignInModel {
 
     /// Opens an authorized computer. An eligible or unavailable row never calls
     /// the open callback; connecting is a separate Core-confirmed action.
-    func openHost(_ host: CloudDirectoryHost) {
+    func openHost(_ host: CloudDirectoryHostEntry) {
         guard !isSigningOut,
               projection.phase == .signedIn,
               projection.directoryFresh,
@@ -104,7 +101,7 @@ extension CloudSignInModel {
 
     /// Connects an eligible computer through Core and opens it once Core's
     /// projection reports the confirmed grant.
-    func connect(_ host: CloudDirectoryHost) async {
+    func connect(_ host: CloudDirectoryHostEntry) async {
         guard !isSigningOut,
               projection.phase == .signedIn,
               projection.directoryFresh,
@@ -116,7 +113,7 @@ extension CloudSignInModel {
         errorCode = nil
         defer { connectingHostId = nil }
         do {
-            _ = try await service.connectCloud(hostId: host.hostId)
+            try await bridge.connectCloud(hostId: host.hostId)
             guard stillCurrent() else { return }
             if syncProjection() {
                 onSignedOut?()
@@ -171,7 +168,7 @@ extension CloudSignInModel {
         isLoadingDevices = true
         devicesErrorCode = nil
         do {
-            _ = try await service.cloudDevices()
+            try await bridge.cloudDevices()
             guard stillCurrent(), devicesFence == fence else { return }
             isLoadingDevices = false
             if syncProjection() {
@@ -197,7 +194,7 @@ extension CloudSignInModel {
     /// recovery: Core retries the connect inside the confirmed removal and
     /// publishes the result. The presentation only renders progress and acts on
     /// the resulting landing projection.
-    func revokeDevice(_ device: CloudClientDevice) async {
+    func revokeDevice(_ device: CloudClientDeviceInfo) async {
         guard projection.phase == .signedIn, !isSigningOut, revokingDeviceId == nil else {
             return
         }
@@ -221,7 +218,7 @@ extension CloudSignInModel {
         devicesFence &+= 1
         let fence = devicesFence
         do {
-            try await service.revokeCloudDevice(clientId: device.clientId)
+            try await bridge.revokeCloudDevice(clientId: device.clientId)
             guard stillCurrent() else { return }
             if syncProjection() {
                 isPresentingDevicesSheet = false
@@ -236,7 +233,7 @@ extension CloudSignInModel {
             isPresentingDevicesSheet = false
             // Core retried the held connect; open exactly that computer once
             // Core reports it confirmed.
-            if projection.lastConnectHostId == retryHostId,
+            if projection.lastConnect?.hostId == retryHostId,
                projection.directoryFresh,
                case .authorized = Self.access(of: retryHostId, in: projection.directory) {
                 open(hostId: retryHostId)
@@ -253,14 +250,14 @@ extension CloudSignInModel {
         }
     }
 
-    func removeHost(_ host: CloudDirectoryHost) async {
+    func removeHost(_ host: CloudDirectoryHostEntry) async {
         guard projection.phase == .signedIn, !isSigningOut, removingHostId == nil else {
             return
         }
         removingHostId = host.hostId
         defer { removingHostId = nil }
         do {
-            try await service.removeCloudHost(hostId: host.hostId)
+            try await bridge.removeCloudHost(hostId: host.hostId)
             guard stillCurrent() else { return }
             if syncProjection() {
                 onSignedOut?()
@@ -291,7 +288,7 @@ extension CloudSignInModel {
     /// error over the removal result.
     private func refreshDevicesQuietly() async -> Bool {
         do {
-            _ = try await service.cloudDevices()
+            try await bridge.cloudDevices()
             guard stillCurrent() else { return false }
             if syncProjection() { onSignedOut?() }
             return true
@@ -302,19 +299,21 @@ extension CloudSignInModel {
 
     private static func access(
         of hostId: String,
-        in directory: [CloudDirectoryHost]
+        in directory: [CloudDirectoryHostEntry]
     ) -> CloudHostAccess? {
-        directory.first(where: { $0.hostId == hostId })?.access
+        guard let host = directory.first(where: { $0.hostId == hostId }) else { return nil }
+        return host.access
     }
 
-    private static func displayLabel(for host: CloudDirectoryHost) -> String {
+    private static func displayLabel(for host: CloudDirectoryHostEntry) -> String {
         host.displayName.isEmpty ? host.hostId : host.displayName
     }
 
     private static func displayLabel(
         forHostId hostId: String,
-        in directory: [CloudDirectoryHost]
+        in directory: [CloudDirectoryHostEntry]
     ) -> String {
-        directory.first(where: { $0.hostId == hostId }).map(displayLabel(for:)) ?? hostId
+        guard let host = directory.first(where: { $0.hostId == hostId }) else { return hostId }
+        return displayLabel(for: host)
     }
 }

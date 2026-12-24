@@ -31,9 +31,9 @@ struct CloudHostSwitcherPresentationTests {
     /// A signed-in model whose directory offers two eligible computers. The
     /// explicit picker landing keeps restore from auto-connecting one of them.
     private func twoEligibleHostsModel() async throws -> (
-        cloud: CloudSignInModel, fake: FakeCloudAccountService
+        cloud: CloudSignInModel, fake: ScriptedCloud
     ) {
-        let fake = FakeCloudAccountService()
+        let fake = ScriptedCloud()
         fake.account = CloudTestFixtures.account
         fake.connectGateEnabled = false
         fake.landingOverride = .showPicker
@@ -57,7 +57,7 @@ struct CloudHostSwitcherPresentationTests {
         #expect(presentation.statusKey(for: host) == .cloudHostOnline)
         #expect(!presentation.isSwitchDisabled(for: host))
 
-        fake.connectError = SessionServiceError(.timeout)
+        fake.connectError = ShellError(.timeout)
         await cloud.connect(host)
         presentation = CloudHostSwitcherPresentation(cloud: cloud, pairedHostIds: [])
 
@@ -75,7 +75,7 @@ struct CloudHostSwitcherPresentationTests {
     func quotaFailureOffersDevicesRecovery() async throws {
         let (cloud, fake) = try await twoEligibleHostsModel()
         let host = try #require(cloud.directory.hosts.first { $0.hostId == "host-b" })
-        fake.connectError = SessionServiceError(.deviceQuotaExceeded)
+        fake.connectError = ShellError(.deviceQuotaExceeded)
 
         await cloud.connect(host)
 
@@ -95,7 +95,7 @@ struct CloudHostSwitcherPresentationTests {
 
     @Test("a stale directory offers no switchable hosts and surfaces the refresh error")
     func staleDirectoryOffersNoHosts() async throws {
-        let fake = FakeCloudAccountService()
+        let fake = ScriptedCloud()
         fake.account = CloudTestFixtures.account
         fake.landingOverride = .showPicker
         fake.hosts = [CloudTestFixtures.host(id: "host-b", access: "none")]
@@ -108,7 +108,7 @@ struct CloudHostSwitcherPresentationTests {
 
         // A failed refresh keeps the rows for context but clears Core's
         // `directory_fresh`, so the switcher stops offering them.
-        fake.hostsError = SessionServiceError(.timeout)
+        fake.hostsError = ShellError(.timeout)
         await cloud.refreshDirectory()
         #expect(!cloud.isDirectoryFresh)
 
@@ -129,7 +129,7 @@ struct CloudHostSwitcherPresentationTests {
 
     @Test("the connecting host shows progress and blocks concurrent switches")
     func connectingHostShowsProgressAndBlocksOthers() async throws {
-        let fake = FakeCloudAccountService()
+        let fake = ScriptedCloud()
         fake.account = CloudTestFixtures.account
         fake.landingOverride = .showPicker
         fake.connectGateEnabled = true
@@ -161,7 +161,7 @@ struct CloudHostSwitcherPresentationTests {
 
     @Test("paired, offline and already-authorized hosts are not offered for switching")
     func onlyUnpairedOnlineEligibleHostsAreOffered() async throws {
-        let fake = FakeCloudAccountService()
+        let fake = ScriptedCloud()
         fake.account = CloudTestFixtures.account
         fake.landingOverride = .showPicker
         fake.hosts = [

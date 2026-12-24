@@ -153,7 +153,7 @@ struct RevokedInstallationForgetTests {
 struct RevokedCloudRecoveryModelTests {
     @Test("resuming after a local reset replaces stale directory rows and does not auto-route")
     func resumeReplacesStaleDirectoryWithoutAutoRoute() async throws {
-        let fake = FakeCloudAccountService()
+        let fake = ScriptedCloud()
         fake.account = CloudTestFixtures.account
         fake.connectGateEnabled = false
         fake.hosts = [CloudTestFixtures.host(id: "host-stale", access: "ready")]
@@ -183,7 +183,7 @@ struct RevokedCloudRecoveryModelTests {
 
     @Test("resuming after a local reset clears a revoked session error and pending sign-out")
     func resumeClearsRevokedSessionPresentation() async throws {
-        let fake = FakeCloudAccountService()
+        let fake = ScriptedCloud()
         fake.account = CloudTestFixtures.account
         fake.hosts = []
         let cloud = CloudTestFixtures.model(fake)

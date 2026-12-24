@@ -133,13 +133,13 @@ struct CloudStandaloneIsolationTests {
     @Test("a failed temporary bridge keeps Cloud active and presents nothing")
     func failedTemporaryBridgeKeepsCloud() async throws {
         let (runtime, directory) = try makeRuntime(bridgeFactory: { _ in
-            throw SessionServiceError(.unavailable)
+            throw BootstrapError.bridgeUnavailable(.unavailable)
         })
         defer { try? FileManager.default.removeItem(at: directory) }
 
         let code = await runtime.beginStandalonePairingFlow()
 
-        #expect(code == .unavailable)
+        #expect(code == .bridgeUnavailable(.unavailable))
         #expect(runtime.standaloneFlowSession == nil)
         #expect(!runtime.presentation.showsStandalonePairing)
         #expect(runtime.activeInstance?.isStandalone == false)
@@ -329,7 +329,7 @@ struct CloudStandaloneIsolationTests {
 
         let code = await runtime.beginStandalonePairingFlow()
 
-        #expect(code == .unavailable)
+        #expect(code == .bridgeUnavailable(.unavailable))
         #expect(runtime.standaloneFlowSession == nil)
         #expect(runtime.activeInstance?.isStandalone == false)
         #expect(runtime.router.presented == nil)

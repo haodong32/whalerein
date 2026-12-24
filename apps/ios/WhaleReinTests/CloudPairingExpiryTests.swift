@@ -16,19 +16,19 @@ struct CloudPairingExpiryTests {
         .App(AppError(code: .authorizationExpired, retryable: true))
     }
 
-    private func expiryError() -> SessionServiceError {
-        SessionServiceError(AppStateBridge.appErrorCode(expiryFfiError().code))
+    private func expiryError() -> ShellError {
+        ShellError(expiryFfiError().code)
     }
 
-    @Test("appErrorCode maps pairing authorization expiry distinctly from session loss")
+    @Test("a pairing authorization expiry stays distinct from session loss")
     func connectKeepsPairingExpiryDistinctFromSessionLoss() {
-        #expect(AppStateBridge.appErrorCode(.authorizationExpired) == .authorizationExpired)
+        #expect(expiryFfiError().code == .authorizationExpired)
         #expect(expiryError().code == .authorizationExpired)
-        #expect(AppStateBridge.appErrorCode(.unauthorized) == .security)
-        #expect(AppStateBridge.appErrorCode(.authenticationRequired) == .security)
-        #expect(AppStateBridge.appErrorCode(.revoked) == .revoked)
-        #expect(AppStateBridge.appErrorCode(.hostOffline) == .hostOffline)
-        #expect(AppStateBridge.appErrorCode(.conflict) == .conflict)
+        #expect(ErrorCode.unauthorized.errorKey == .errorSecurity)
+        #expect(ErrorCode.authenticationRequired.errorKey == .errorSecurity)
+        #expect(ErrorCode.revoked.errorKey == .errorRevoked)
+        #expect(ErrorCode.hostOffline.errorKey == .errorHostOffline)
+        #expect(ErrorCode.conflict.errorKey == .errorConflict)
 
         #expect(L10nKey.errorKey(for: .authorizationExpired) == .errorAuthorizationExpired)
         #expect(L10nKey.errorKey(for: expiryError().code) == .errorAuthorizationExpired)
@@ -36,7 +36,7 @@ struct CloudPairingExpiryTests {
 
     @Test("an explicit connect expiry surfaces a connect failure and keeps the account signed in")
     func explicitConnectExpiryKeepsSignedInSession() async throws {
-        let fake = FakeCloudAccountService()
+        let fake = ScriptedCloud()
         fake.account = CloudTestFixtures.account
         fake.hosts = [CloudTestFixtures.host(id: "host-a", access: "none")]
         fake.connectGateEnabled = false
@@ -73,7 +73,7 @@ struct CloudPairingExpiryTests {
 
     @Test("an auto-connect expiry keeps the account signed in and shows the connect failure")
     func autoConnectExpiryKeepsSignedInSession() async throws {
-        let fake = FakeCloudAccountService()
+        let fake = ScriptedCloud()
         fake.account = CloudTestFixtures.account
         fake.hosts = [CloudTestFixtures.host(id: "host-a", access: "none")]
         let cloud = CloudTestFixtures.model(fake)
@@ -100,7 +100,7 @@ struct CloudPairingExpiryTests {
 
     @Test("a session-loss connect refusal still ends the Cloud session")
     func connectSessionLossStillEndsSession() async throws {
-        let fake = FakeCloudAccountService()
+        let fake = ScriptedCloud()
         fake.account = CloudTestFixtures.account
         fake.hosts = [CloudTestFixtures.host(id: "host-a", access: "none")]
         fake.connectGateEnabled = false
@@ -111,9 +111,7 @@ struct CloudPairingExpiryTests {
         let host = try #require(cloud.directory.hosts.first)
 
         // The same bridge mapping path for a 401/session-revoked refusal.
-        fake.connectError = SessionServiceError(
-            AppStateBridge.appErrorCode(.unauthorized)
-        )
+        fake.connectError = ShellError(.unauthorized)
         await cloud.connect(host)
 
         #expect(cloud.phase == .signedOut)

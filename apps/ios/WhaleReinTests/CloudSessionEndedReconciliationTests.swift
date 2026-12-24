@@ -373,7 +373,7 @@ struct CloudSignInErrorCopyTests {
     @Test("auth-loss codes use Cloud wording instead of Host pairing wording")
     func cloudSignInErrorCopyMapping() throws {
         #expect(L10nKey.errorKey(for: .revoked, surface: .cloudSignIn) == .cloudSessionEnded)
-        #expect(L10nKey.errorKey(for: .security, surface: .cloudSignIn) == .cloudSignInFailed)
+        #expect(L10nKey.errorKey(for: .unauthorized, surface: .cloudSignIn) == .cloudSignInFailed)
         #expect(L10nKey.errorKey(for: .invalidInput, surface: .cloudSignIn) == .cloudSignInFailed)
         #expect(L10nKey.errorKey(for: .hostOffline, surface: .cloudSignIn) == .cloudUnavailable)
         #expect(L10nKey.errorKey(for: .timeout, surface: .cloudSignIn) == .cloudUnavailable)
@@ -412,9 +412,9 @@ struct CloudSignInErrorCopyTests {
         #expect(L10nKey.errorKey(for: .unavailable, surface: .cloudService) == .cloudUnavailable)
         #expect(L10nKey.errorKey(for: .hostOffline, surface: .cloudService) == .cloudUnavailable)
         #expect(L10nKey.errorKey(for: .revoked, surface: .cloudService) == .cloudSessionEnded)
-        #expect(L10nKey.errorKey(for: .security, surface: .cloudService) == .cloudSessionEnded)
+        #expect(L10nKey.errorKey(for: .unauthorized, surface: .cloudService) == .cloudSessionEnded)
         #expect(L10nKey.errorKey(for: .conflict, surface: .cloudService) == .errorConflict)
-        #expect(L10nKey.errorKey(for: .internalError, surface: .cloudService) == .errorInternal)
+        #expect(L10nKey.errorKey(for: .internal, surface: .cloudService) == .errorInternal)
         #expect(
             L10nKey.errorKey(for: .authorizationExpired, surface: .cloudService)
                 == .errorAuthorizationExpired

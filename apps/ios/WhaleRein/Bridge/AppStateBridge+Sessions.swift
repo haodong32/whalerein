@@ -32,7 +32,7 @@ extension AppStateBridge {
                 self.hostsLoadError = nil
                 self.hostsLoadStatus = .ready
             } catch {
-                self.hostsLoadError = error.appErrorCode
+                self.hostsLoadError = error.coreErrorCode
                 if self.hosts.isEmpty {
                     self.hostsLoadStatus = .failed
                 } else {
@@ -48,7 +48,7 @@ extension AppStateBridge {
     /// Persist Core's default computer and re-project the shell. Selection is
     /// coalesced by the bridge so only the newest user intent surfaces an error.
     @discardableResult
-    func selectDefaultHost(_ hostId: String) async -> AppErrorCode? {
+    func selectDefaultHost(_ hostId: String) async -> ErrorCode? {
         switch await selectDefaultHostCoalesced(hostId) {
         case .success, .superseded:
             return nil

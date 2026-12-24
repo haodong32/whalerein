@@ -3,6 +3,7 @@
 // the workspace device quota limit.
 
 import SwiftUI
+import WhaleReinMobile
 
 struct CloudDevicesSheet: View {
     let cloud: CloudSignInModel
@@ -43,7 +44,7 @@ struct CloudDevicesSheet: View {
 
     /// A failed read is an error with its own retry, never the empty state: the
     /// quota-recovery flow depends on the user seeing why the list is missing.
-    private func unavailableState(_ code: AppErrorCode) -> some View {
+    private func unavailableState(_ code: ErrorCode) -> some View {
         ContentUnavailableView {
             Label(L10n.cloudDevicesUnavailableTitle.key, systemImage: "exclamationmark.triangle")
         } description: {
@@ -91,7 +92,7 @@ struct CloudDevicesSheet: View {
         }
     }
 
-    private func deviceRow(_ device: CloudClientDevice) -> some View {
+    private func deviceRow(_ device: CloudClientDeviceInfo) -> some View {
         HStack(spacing: 12) {
             Image(systemName: iconName(for: device.platform))
                 .font(.title3)

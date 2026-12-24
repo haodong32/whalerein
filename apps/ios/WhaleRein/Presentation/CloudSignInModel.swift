@@ -4,17 +4,18 @@
 // the directory landing rule, directory freshness, the quota-retry sequence and
 // the authorization-failure account reset. This model owns only the
 // `ASWebAuthenticationSession` glue, sheet/dismissal state, localized error
-// mapping and one-shot user intents. No fence here re-derives a Cloud business
-// decision; the remaining fences order presentation callbacks.
+// mapping and one-shot user intents. It reads Core's generated `CloudSnapshot`
+// directly; no Swift Cloud mirror type sits in between.
 
 import Foundation
 import Observation
+import WhaleReinMobile
 
 @MainActor
 @Observable
 final class CloudSignInModel {
     let fence: CloudSignInFence
-    let service: any CloudAccountService
+    let bridge: AppStateBridge
     private let authenticator: any CloudWebAuthenticator
     /// AppRuntime supplies the live activation check. Tests can flip it to model
     /// a switch that happened while the system sheet was open.
@@ -29,11 +30,11 @@ final class CloudSignInModel {
 
     /// Core's projected Cloud state, re-read after every dispatch and every
     /// pushed shell snapshot.
-    private(set) var projection: CloudCoreProjection
+    private(set) var projection: CloudSnapshot
 
     /// Localized presentation of the last dispatch failure. Core's own scoped
     /// error stays in the projection for diagnostics.
-    var errorCode: AppErrorCode?
+    var errorCode: ErrorCode?
     /// The system authentication sheet is on screen.
     var authPresented = false
     /// The last attempt ended because the user cancelled the sheet.
@@ -42,9 +43,9 @@ final class CloudSignInModel {
     var isSigningOut = false
     /// Last sign-out failure. Kept separate from `errorCode` so a directory or
     /// connect error is not presented as a sign-out error.
-    var signOutErrorCode: AppErrorCode?
+    var signOutErrorCode: ErrorCode?
     var signOutErrorKey: L10nKey? {
-        signOutErrorCode.map { L10nKey.errorKey(for: $0, surface: .cloudService) }
+        signOutErrorCode.map { $0.errorKey(surface: .cloudService) }
     }
 
     /// Host auto-opened or auto-connected by the latest landing decision.
@@ -61,7 +62,7 @@ final class CloudSignInModel {
     /// A directory read failed while no rows were retained. The unavailable
     /// surface renders this code; the banner stays reserved for a failed
     /// refresh that kept rows, matching the previous single-message surface.
-    var directoryReadErrorCode: AppErrorCode?
+    var directoryReadErrorCode: ErrorCode?
     /// Presentation-only connect marker: Core publishes the connect result in
     /// one transition, so the row progress is local UI.
     var connectingHostId: String?
@@ -73,9 +74,9 @@ final class CloudSignInModel {
 
     var isLoadingDevices = false
     var revokingDeviceId: String?
-    var devicesErrorCode: AppErrorCode?
+    var devicesErrorCode: ErrorCode?
     var devicesErrorKey: L10nKey? {
-        devicesErrorCode.map { L10nKey.errorKey(for: $0, surface: .cloudService) }
+        devicesErrorCode.map { $0.errorKey(surface: .cloudService) }
     }
     var isPresentingDevicesSheet = false
     var removingHostId: String?
@@ -95,20 +96,19 @@ final class CloudSignInModel {
     var devicesFence: UInt64 = 0
 
     init(
-        service: any CloudAccountService,
+        bridge: AppStateBridge,
         fence: CloudSignInFence,
         authenticator: (any CloudWebAuthenticator)? = nil,
         fenceIsCurrent: @escaping @MainActor () -> Bool = { true }
     ) {
-        self.service = service
+        self.bridge = bridge
         self.fence = fence
         self.authenticator = authenticator ?? WebAuthenticationSessionRunner()
         self.fenceIsCurrent = fenceIsCurrent
-        self.projection = service.cloudProjection
+        self.projection = bridge.cloudProjection
     }
 
     // MARK: - Projection
-
     var phase: CloudSignInPhase {
         if let transientPhase { return transientPhase }
         guard projection.phase == .signedIn, let account = projection.account else {
@@ -117,7 +117,7 @@ final class CloudSignInModel {
         return .signedIn(account)
     }
 
-    var account: CloudAccount? { projection.account }
+    var account: CloudAccountProfile? { projection.account }
     var isSignedIn: Bool { phase.isSignedIn }
     var isBusy: Bool {
         switch phase {
@@ -144,7 +144,7 @@ final class CloudSignInModel {
         return projection.directoryFresh ? .empty : .loading
     }
     var directoryErrorKey: L10nKey? {
-        errorCode.map { L10nKey.errorKey(for: $0) }
+        errorCode.map { $0.errorKey }
     }
     /// Core decides whether the visible rows may be acted on.
     var isDirectoryFresh: Bool { projection.directoryFresh }
@@ -154,10 +154,10 @@ final class CloudSignInModel {
     /// Computer whose device-quota connect Core will retry after a removal.
     var removalRetryHostId: String? { projection.removalRetry?.hostId }
 
-    var devices: [CloudClientDevice] { projection.devices }
+    var devices: [CloudClientDeviceInfo] { projection.devices }
     var deviceLimit: UInt32 { projection.deviceLimit }
     var activeDeviceCount: UInt32 { projection.activeDeviceCount }
-    var activeDevices: [CloudClientDevice] { devices.filter(\.isActive) }
+    var activeDevices: [CloudClientDeviceInfo] { devices.filter(\.isActive) }
 
     /// What the signed-in device sheet renders for the current read state.
     /// A failed read with no rows is `unavailable`, never `empty`, so an
@@ -181,7 +181,7 @@ final class CloudSignInModel {
     @discardableResult
     func syncProjection() -> Bool {
         let hadAccount = projection.account != nil
-        projection = service.cloudProjection
+        projection = bridge.cloudProjection
         guard hadAccount, projection.account == nil else { return false }
         clearSessionPresentation()
         return true
@@ -227,7 +227,7 @@ final class CloudSignInModel {
         autoOpenedHostId = nil
         transientPhase = .restoring
         do {
-            _ = try await service.cloudStatus()
+            try await bridge.cloudStatus()
             guard stillCurrent() else { return }
             transientPhase = nil
             if syncProjection() {
@@ -311,7 +311,7 @@ final class CloudSignInModel {
     func verifySession() async {
         guard projection.phase == .signedIn else { return }
         do {
-            _ = try await service.cloudRefreshStatus()
+            try await bridge.cloudRefreshStatus()
             guard stillCurrent() else { return }
             if syncProjection() { onSignedOut?() }
         } catch {
@@ -325,9 +325,7 @@ final class CloudSignInModel {
 
     // MARK: - Sign-in
 
-    /// Every sign-in starts from a clean system sheet. There is one signed-out
-    /// state, one button, and no silent reuse of the provider's previous
-    /// account.
+    /// Every sign-in starts from a clean system sheet, one button, no account reuse.
     func signIn() async {
         guard !isBusy, projection.phase != .signedIn else { return }
         errorCode = nil
@@ -336,16 +334,22 @@ final class CloudSignInModel {
         autoOpenedHostId = nil
         transientPhase = .starting
         do {
-            let attempt = try await service.cloudAuthStart()
+            let attempt = try await bridge.cloudAuthStart()
             guard stillCurrent(), transientPhase == .starting else {
-                await service.cloudAuthCancel()
+                await bridge.cloudAuthCancel()
+                return
+            }
+            guard let url = URL(string: attempt.url) else {
+                await bridge.cloudAuthCancel()
+                transientPhase = nil
+                errorCode = .unavailable
                 return
             }
             transientPhase = .authorizing
             authPresented = true
             isAuthenticationActive = true
             authenticator.authenticate(
-                url: attempt.url,
+                url: url,
                 callbackURLScheme: CloudSignInModel.callbackScheme,
                 ephemeral: true
             ) { [weak self] callbackURL, error in
@@ -368,7 +372,7 @@ final class CloudSignInModel {
         authenticator.cancel()
         transientPhase = nil
         wasCancelled = true
-        await service.cloudAuthCancel()
+        await bridge.cloudAuthCancel()
         guard stillCurrent() else { return }
         _ = syncProjection()
     }
@@ -396,7 +400,7 @@ final class CloudSignInModel {
         isAuthenticationActive = false
         authPresented = false
         if let error {
-            await service.cloudAuthCancel()
+            await bridge.cloudAuthCancel()
             guard stillCurrent() else { return }
             transientPhase = nil
             if cloudAuthenticationWasCancelled(error) {
@@ -407,10 +411,10 @@ final class CloudSignInModel {
             return
         }
         guard let callbackURL, Self.isCloudCallback(callbackURL) else {
-            await service.cloudAuthCancel()
+            await bridge.cloudAuthCancel()
             guard stillCurrent() else { return }
             transientPhase = nil
-            errorCode = .security
+            errorCode = .unauthorized
             return
         }
         await complete(callbackURL: callbackURL)
@@ -420,7 +424,7 @@ final class CloudSignInModel {
         guard stillCurrent(), transientPhase == .authorizing else { return }
         transientPhase = .completing
         do {
-            _ = try await service.cloudAuthComplete(callbackURL: callbackURL)
+            try await bridge.cloudAuthComplete(callbackURL: callbackURL)
             guard stillCurrent(), transientPhase == .completing else { return }
             transientPhase = nil
             if syncProjection() {
@@ -463,7 +467,7 @@ final class CloudSignInModel {
         autoOpenedHostId = nil
         autoConnectingHostName = nil
         do {
-            _ = try await service.cloudSignOut()
+            try await bridge.cloudSignOut()
             guard stillCurrent() else { return }
             let ended = syncProjection()
             guard ended || projection.phase != .signedIn else { return }
@@ -490,7 +494,7 @@ final class CloudSignInModel {
             && url.path == "/callback"
     }
 
-    static func code(for error: Error) -> AppErrorCode {
-        (error as? SessionServiceError)?.code ?? .internalError
+    static func code(for error: Error) -> ErrorCode {
+        error.coreErrorCode
     }
 }

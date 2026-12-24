@@ -1,4 +1,5 @@
 // Debug-only snapshot/test seam for `CloudSignInModel`.
+import WhaleReinMobile
 //
 // Kept out of the model file so the model stays inside its file budget; the
 // seam is compiled only in Debug and every flag it stages stays `private` in
@@ -16,11 +17,11 @@ extension CloudSignInModel {
     /// `signIn`/`signOut`/the pushed Core projection.
     func testStagePresentation(
         phase: CloudSignInPhase? = nil,
-        errorCode: AppErrorCode? = nil,
-        directoryError: AppErrorCode? = nil,
+        errorCode: ErrorCode? = nil,
+        directoryError: ErrorCode? = nil,
         authPresented: Bool = false,
         isSigningOut: Bool = false,
-        signOutErrorCode: AppErrorCode? = nil
+        signOutErrorCode: ErrorCode? = nil
     ) {
         transientPhase = phase
         self.errorCode = errorCode

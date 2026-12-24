@@ -1,10 +1,13 @@
-// Thin Core-backed service methods on AppStateBridge for Cloud account,
-// instance status, diagnostics and device lifecycle.
+// Thin Core-backed Cloud account, diagnostics and device lifecycle operations.
+//
+// Every method forwards one generated `AppAction` to Core and re-reads the
+// snapshot Core published. The shell keeps no Cloud mirror types: the
+// presentation consumes `CloudSnapshot` and its UniFFI records directly.
 
 import Foundation
 import WhaleReinMobile
 
-extension AppStateBridge: CloudAccountService, InstanceStatusService {
+extension AppStateBridge {
     var coreRevision: String { WhaleReinMobile.coreRevision() }
 
     // MARK: - Device lifecycle
@@ -34,8 +37,7 @@ extension AppStateBridge: CloudAccountService, InstanceStatusService {
         guard let snapshot = diagnostics,
               !snapshot.documentText.isEmpty,
               let summary = snapshot.structured else {
-            let code = diagnostics?.error.map(Self.appErrorCode) ?? .unavailable
-            throw SessionServiceError(code)
+            throw ShellError(diagnostics?.error?.code ?? .unavailable)
         }
         return DiagnosticsCapture(
             text: snapshot.documentText,
@@ -54,9 +56,8 @@ extension AppStateBridge: CloudAccountService, InstanceStatusService {
 
     func diagnosticsLocalHosts(for capture: DiagnosticsCapture) async -> [DiagnosticsLocalHost] {
         guard !capture.localHostRefs.isEmpty else { return [] }
-        let directory = (shell?.cloud.directory ?? []).map(Self.map(host:))
-        var byID: [String: CloudDirectoryHost] = [:]
-        for host in directory { byID[host.hostId] = host }
+        var byID: [String: CloudDirectoryHostEntry] = [:]
+        for host in shell?.cloud.directory ?? [] { byID[host.hostId] = host }
         return capture.localHostRefs.compactMap { label, ref in
             guard let host = byID[ref],
                   case .authorized = host.access,
@@ -67,147 +68,139 @@ extension AppStateBridge: CloudAccountService, InstanceStatusService {
         }
     }
 
-    // MARK: - InstanceStatusService
-
-    func instanceStatus() async throws -> InstanceStatus {
-        try await dispatchMapped(.refreshShell)
-        return InstanceStatus(
-            service: Self.map(service: shell?.serviceKind ?? .unknown),
-            testingEnvironment: shell?.testingEnvironment,
-            instanceId: shell?.instanceId,
-            accountState: Self.map(account: shell?.accountPhase ?? .unknown),
-            remoteSignoutPending: shell?.remoteSignoutPending ?? false,
-            defaultHost: shell?.defaultHost,
-            deviceAccess: Self.map(deviceAccess: shell?.deviceAccessState ?? .unknown),
-            configPath: shell?.configPath ?? "",
-            dataDir: shell?.dataDir ?? ""
-        )
-    }
-
-    func defaultHost() async throws -> String? {
-        try await dispatchMapped(.refreshShell)
-        return shell?.defaultHost
-    }
-
-    func selectDefaultHost(hostId: String) async throws {
-        switch await selectDefaultHostCoalesced(hostId) {
-        case .success:
-            break
-        case .superseded:
-            return
-        case .failure(let code):
-            throw SessionServiceError(code)
-        }
-    }
-
-    // MARK: - CloudAccountService
+    // MARK: - Cloud domain
 
     /// Core's pushed Cloud projection. The presentation renders the phase,
-    /// directory freshness, landing decision and quota retry from here; this
-    /// is a pure read of the last published shell snapshot.
-    var cloudProjection: CloudCoreProjection {
-        guard let cloud = shell?.cloud else { return CloudCoreProjection() }
-        return CloudCoreProjection(
-            phase: Self.map(phase: cloud.phase),
-            account: cloud.account.map(Self.map(account:)),
-            logoutPending: cloud.logoutPending,
-            environment: cloud.environment,
-            directory: cloud.directory.map(Self.map(host:)),
-            directoryFresh: cloud.directoryFresh,
-            landing: Self.map(landing: cloud.landing),
-            connectingHostId: cloud.connectingHostId,
-            removalRetry: cloud.removalRetry.map {
-                CloudRemovalRetry(hostId: $0.hostId, connecting: $0.state == .connecting)
-            },
-            lastConnectHostId: cloud.lastConnect?.hostId,
-            devices: cloud.devices.map(Self.map(device:)),
-            deviceLimit: cloud.deviceLimit,
-            activeDeviceCount: cloud.activeDeviceCount
-        )
+    /// directory freshness, landing decision and quota retry from here; this is
+    /// a pure read of the last published shell snapshot.
+    var cloudProjection: CloudSnapshot {
+        #if DEBUG
+        if let cloudProjectionOverride, let projected = cloudProjectionOverride() {
+            return projected
+        }
+        #endif
+        return shell?.cloud ?? .empty
     }
 
-    func cloudAuthStart() async throws -> CloudAuthAttempt {
+    func cloudAuthStart() async throws -> CloudAuthAttemptInfo {
+        #if DEBUG
+        if let cloudAuthStartOverride {
+            return try await cloudAuthStartOverride()
+        }
+        #endif
         // Core derives the environment from the opened instance; the shell
         // never hard-codes one.
         try await dispatchMapped(.cloudAuthStartFromInstance)
-        guard let attempt = shell?.cloud.authAttempt,
-              let url = URL(string: attempt.url),
+        guard let attempt = cloudProjection.authAttempt,
+              URL(string: attempt.url) != nil,
               !attempt.attemptId.isEmpty else {
-            throw SessionServiceError(.unavailable)
+            throw ShellError(.unavailable)
         }
-        return CloudAuthAttempt(url: url, attemptId: attempt.attemptId)
+        return attempt
     }
 
-    func cloudAuthComplete(callbackURL: URL) async throws -> CloudAccount {
-        try await dispatchMapped(.cloudAuthComplete(callbackUrl: callbackURL.absoluteString))
-        guard let account = shell?.cloud.account else {
-            throw SessionServiceError(.unavailable)
+    func cloudAuthComplete(callbackURL: URL) async throws {
+        #if DEBUG
+        if let cloudAuthCompleteOverride {
+            try await cloudAuthCompleteOverride(callbackURL)
+            return
         }
-        return Self.map(account: account)
+        #endif
+        try await dispatchMapped(.cloudAuthComplete(callbackUrl: callbackURL.absoluteString))
+
     }
 
     func cloudAuthCancel() async {
+        #if DEBUG
+        if let cloudAuthCancelOverride {
+            await cloudAuthCancelOverride()
+            return
+        }
+        #endif
         await dispatchBestEffort(.cloudAuthCancel)
     }
 
-    func cloudStatus() async throws -> CloudAccountStatus {
+    func cloudStatus() async throws {
+        #if DEBUG
+        if let cloudStatusOverride {
+            try await cloudStatusOverride()
+            return
+        }
+        #endif
         try await dispatchMapped(.refreshShell)
-        guard let cloud = shell?.cloud else {
-            throw SessionServiceError(.unavailable)
-        }
-        return CloudAccountStatus(
-            account: cloud.account.map(Self.map(account:)),
-            logoutPending: cloud.logoutPending
-        )
     }
 
-    func cloudRefreshStatus() async throws -> CloudAccount {
+    func cloudRefreshStatus() async throws {
+        #if DEBUG
+        if let cloudRefreshStatusOverride {
+            try await cloudRefreshStatusOverride()
+            return
+        }
+        #endif
         try await dispatchMapped(.refreshCloudAccount)
-        guard let account = shell?.cloud.account else {
-            throw SessionServiceError(.security)
-        }
-        return Self.map(account: account)
     }
 
-    func cloudSignOut() async throws -> Bool {
+    func cloudSignOut() async throws {
+        #if DEBUG
+        if let cloudSignOutOverride {
+            try await cloudSignOutOverride()
+            return
+        }
+        #endif
         try await dispatchMapped(.cloudSignOut)
-        return !(shell?.cloud.logoutPending ?? false)
+
     }
 
-    func cloudHosts() async throws -> [CloudDirectoryHost] {
-        try await dispatchMapped(.cloudDirectory)
-        return (shell?.cloud.directory ?? []).map(Self.map(host:))
-    }
-
-    func connectCloud(hostId: String) async throws -> CloudConnectResult {
-        try await dispatchMapped(.connectCloud(hostId: hostId))
-        guard let connected = shell?.cloud.lastConnect else {
-            throw SessionServiceError(.conflict)
+    func cloudHosts() async throws {
+        #if DEBUG
+        if let cloudHostsOverride {
+            try await cloudHostsOverride()
+            return
         }
-        return CloudConnectResult(
-            operationId: connected.operationId,
-            hostId: connected.hostId,
-            deviceId: connected.deviceId,
-            fingerprint: connected.fingerprint
-        )
+        #endif
+        try await dispatchMapped(.cloudDirectory)
+
     }
 
-    func cloudDevices() async throws -> CloudDeviceDirectory {
+    func connectCloud(hostId: String) async throws {
+        #if DEBUG
+        if let connectCloudOverride {
+            try await connectCloudOverride(hostId)
+            return
+        }
+        #endif
+        try await dispatchMapped(.connectCloud(hostId: hostId))
+
+    }
+
+    func cloudDevices() async throws {
+        #if DEBUG
+        if let cloudDevicesOverride {
+            try await cloudDevicesOverride()
+            return
+        }
+        #endif
         try await dispatchMapped(.cloudDevices)
-        let cloud = shell?.cloud
-        let devices = (cloud?.devices ?? []).map(Self.map(device:))
-        return CloudDeviceDirectory(
-            devices: devices,
-            limit: cloud?.deviceLimit ?? 0,
-            activeCount: cloud?.activeDeviceCount ?? 0
-        )
+
     }
 
     func revokeCloudDevice(clientId: String) async throws {
+        #if DEBUG
+        if let revokeCloudDeviceOverride {
+            try await revokeCloudDeviceOverride(clientId)
+            return
+        }
+        #endif
         try await dispatchMapped(.cloudRevokeDevice(clientId: clientId))
     }
 
     func removeCloudHost(hostId: String) async throws {
+        #if DEBUG
+        if let removeCloudHostOverride {
+            try await removeCloudHostOverride(hostId)
+            return
+        }
+        #endif
         try await dispatchMapped(.cloudRemoveHost(hostId: hostId))
     }
 
@@ -225,121 +218,8 @@ extension AppStateBridge: CloudAccountService, InstanceStatusService {
     private func dispatchMapped(_ action: AppAction) async throws {
         do {
             try await dispatch(action)
-        } catch let error as FfiError {
-            throw SessionServiceError(Self.appErrorCode(error.code))
-        }
-    }
-
-    static func map(account view: CloudAccountProfile) -> CloudAccount {
-        CloudAccount(
-            accountId: view.accountId,
-            email: view.email,
-            issuer: view.issuer,
-            subject: view.subject,
-            workspaceId: view.workspaceId
-        )
-    }
-
-    nonisolated static func map(phase view: WhaleReinMobile.CloudPhase) -> CloudCorePhase {
-        switch view {
-        case .signedOut: .signedOut
-        case .starting: .starting
-        case .signedIn: .signedIn
-        case .ending: .ending
-        }
-    }
-
-    nonisolated static func map(
-        landing view: WhaleReinMobile.CloudLandingAction
-    ) -> CloudCoreLandingAction {
-        switch view {
-        case .showPicker: .showPicker
-        case .openAuthorized(let hostId): .openAuthorized(hostId: hostId)
-        case .autoConnect(let hostId): .autoConnect(hostId: hostId)
-        }
-    }
-
-    nonisolated static func map(device entry: CloudClientDeviceInfo) -> CloudClientDevice {
-        CloudClientDevice(
-            clientId: entry.clientId,
-            deviceName: entry.deviceName,
-            platform: entry.platform,
-            state: Self.map(deviceState: entry.stateKind),
-            createdAt: entry.createdAt,
-            lastSeenAt: entry.lastSeenAt,
-            isCurrent: entry.isCurrent
-        )
-    }
-
-    nonisolated static func map(host view: CloudDirectoryHostEntry) -> CloudDirectoryHost {
-        CloudDirectoryHost(
-            hostId: view.hostId,
-            displayName: view.displayName,
-            enrolled: view.enrolled,
-            online: view.online,
-            presence: view.presence,
-            observation: view.observation,
-            enrollmentState: view.enrollmentState,
-            pairingEligible: view.pairingEligible,
-            deviceAccess: view.deviceAccess,
-            access: Self.map(access: view.access),
-            agentCount: view.agentCount,
-            connectedClients: view.connectedClients,
-            summaryObservedAtUnixMs: view.summaryObservedAtUnixMs,
-            summaryStale: view.summaryStale
-        )
-    }
-
-    /// Exhaustive Core-to-view mapping for the typed shell classification. The
-    /// view-facing mirrors have no `unknown`, so the Core `unknown` variant
-    /// keeps the previous string fallback.
-    nonisolated static func map(
-        service view: WhaleReinMobile.InstanceServiceKind
-    ) -> InstanceServiceKind {
-        switch view {
-        case .cloud: .cloud
-        case .standalone: .standalone
-        case .unknown: .standalone
-        }
-    }
-
-    nonisolated static func map(account view: WhaleReinMobile.InstanceAccountState) -> InstanceAccountState {
-        switch view {
-        case .notApplicable: .notApplicable
-        case .signedIn: .signedIn
-        case .signedOut: .signedOut
-        case .unknown: .signedOut
-        }
-    }
-
-    nonisolated static func map(
-        deviceAccess view: WhaleReinMobile.InstanceDeviceAccess
-    ) -> InstanceDeviceAccess {
-        switch view {
-        case .unpaired: .unpaired
-        case .ready: .ready
-        case .revocationPending: .revocationPending
-        case .revoked: .revoked
-        case .unavailable: .unavailable
-        case .signInRequired: .signInRequired
-        case .unknown: .unavailable
-        }
-    }
-
-    nonisolated static func map(access view: WhaleReinMobile.CloudHostAccess) -> CloudHostAccess {
-        switch view {
-        case .unavailable: .unavailable
-        case .authorized(let online): .authorized(online: online)
-        case .eligible(let online): .eligible(online: online)
-        }
-    }
-
-    nonisolated static func map(deviceState view: WhaleReinMobile.CloudClientDeviceState) -> CloudDeviceState {
-        switch view {
-        case .active: .active
-        case .pending: .pending
-        case .revoked: .revoked
-        case .unknown: .unknown
+        } catch {
+            throw ShellError(error.coreErrorCode)
         }
     }
 }

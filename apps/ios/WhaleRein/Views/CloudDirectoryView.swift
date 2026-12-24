@@ -3,10 +3,11 @@
 // workspace and computers appear after signing in on the desktop Hub.
 
 import SwiftUI
+import WhaleReinMobile
 
 struct CloudDirectoryView: View {
     let cloud: CloudSignInModel
-    let account: CloudAccount
+    let account: CloudAccountProfile
     let appState: AppStateBridge?
 
     /// One confirmation surface for both destructive directory actions: sign-out
@@ -14,7 +15,7 @@ struct CloudDirectoryView: View {
     /// prompts on one presentation path instead of chaining alert modifiers.
     private enum DirectoryPrompt: Identifiable {
         case signOut
-        case removeHost(CloudDirectoryHost)
+        case removeHost(CloudDirectoryHostEntry)
 
         var id: String {
             switch self {
@@ -190,7 +191,7 @@ struct CloudDirectoryView: View {
         cloud.logoutPending || cloud.errorCode != nil
     }
 
-    private func loadedList(hosts: [CloudDirectoryHost]) -> some View {
+    private func loadedList(hosts: [CloudDirectoryHostEntry]) -> some View {
         let shortIdCounts = hosts.reduce(into: [String: Int]()) { counts, host in
             counts[host.shortHostId, default: 0] += 1
         }
@@ -201,8 +202,8 @@ struct CloudDirectoryView: View {
             .filter { $0.value > 1 }
             .keys
         )
-        let onlineHosts = hosts.filter(CloudSignInModel.isHostOnline)
-        let offlineHosts = hosts.filter { !CloudSignInModel.isHostOnline($0) }
+        let onlineHosts = hosts.filter(\.online)
+        let offlineHosts = hosts.filter { !$0.online }
 
         return List {
             if cloud.logoutPending {

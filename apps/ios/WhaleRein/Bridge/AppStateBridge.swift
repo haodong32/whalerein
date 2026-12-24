@@ -41,7 +41,7 @@ struct LiveReplyState: Sendable {
 
 enum DefaultHostSelectionResult {
     case success
-    case failure(AppErrorCode)
+    case failure(ErrorCode)
     case superseded
 }
 
@@ -124,7 +124,7 @@ final class AppStateBridge {
     /// UI-only Host selection; the Agent filter is owned by Core.
     var selectedHostId: String?
     var hostsLoadStatus: LoadStatus = .idle
-    var hostsLoadError: AppErrorCode?
+    var hostsLoadError: ErrorCode?
     @ObservationIgnored var hostsLoadTask: Task<Void, Never>?
     private struct DefaultHostSelectionRequest {
         let hostId: String
@@ -138,6 +138,9 @@ final class AppStateBridge {
     /// start's single `Bootstrap` and the absence of separate shell/session
     /// loads.
     @ObservationIgnored var actionObserver: ((AppAction) -> Void)?
+    /// Test seam: gate or fail one dispatch before Core sees it. Used to race
+    /// two projection reads and pin the generation fences a model applies.
+    @ObservationIgnored var beforeDispatch: (@MainActor (AppAction) async throws -> Void)?
     /// Test seam: gate or replace a fork dispatch without touching Core.
     @ObservationIgnored var forkSessionOverride: ((String, String) async -> String?)?
     /// Test seam: replace one Standalone pairing submission. Tests publish the
@@ -152,6 +155,25 @@ final class AppStateBridge {
     /// it. Tests use it to hold an in-flight action, observe another session,
     /// or force a deterministic transport failure.
     @ObservationIgnored var beforeScopedDispatch: (@MainActor (AppAction, ScopedConversationTarget) async throws -> Void)?
+
+    // MARK: - Cloud test seams
+    //
+    // Cloud presentation tests script Core's Cloud domain through these narrow
+    // hooks: the production path always dispatches the generated `AppAction`s
+    // and reads `shell.cloud`, so no test double implements a service protocol.
+    /// Scripted projection published in place of `shell.cloud`.
+    @ObservationIgnored var cloudProjectionOverride: (() -> CloudSnapshot?)?
+    @ObservationIgnored var cloudAuthStartOverride: (() async throws -> CloudAuthAttemptInfo)?
+    @ObservationIgnored var cloudAuthCompleteOverride: ((URL) async throws -> Void)?
+    @ObservationIgnored var cloudAuthCancelOverride: (() async -> Void)?
+    @ObservationIgnored var cloudStatusOverride: (() async throws -> Void)?
+    @ObservationIgnored var cloudRefreshStatusOverride: (() async throws -> Void)?
+    @ObservationIgnored var cloudSignOutOverride: (() async throws -> Void)?
+    @ObservationIgnored var cloudHostsOverride: (() async throws -> Void)?
+    @ObservationIgnored var connectCloudOverride: ((String) async throws -> Void)?
+    @ObservationIgnored var cloudDevicesOverride: (() async throws -> Void)?
+    @ObservationIgnored var revokeCloudDeviceOverride: ((String) async throws -> Void)?
+    @ObservationIgnored var removeCloudHostOverride: ((String) async throws -> Void)?
     #endif
 
     /// UI-only conversation view state (disclosure toggles, draft text, in-flight flags).
@@ -244,7 +266,7 @@ final class AppStateBridge {
             }
             return AppStateBridge(controllerHandle: handle)
         } catch let error as FfiError {
-            throw SessionServiceError(Self.appErrorCode(error.code))
+            throw ShellError(error.code)
         }
     }
 
@@ -292,7 +314,7 @@ final class AppStateBridge {
                 try controller.pairingPreflight(uri: uri)
             }.value
         } catch let error as FfiError {
-            throw SessionServiceError(Self.appErrorCode(error.code))
+            throw ShellError(error.code)
         } catch {
             throw error
         }
@@ -314,6 +336,9 @@ final class AppStateBridge {
     private func dispatchRaw(_ action: AppAction) async throws {
         #if DEBUG
         actionObserver?(action)
+        if let beforeDispatch {
+            try await beforeDispatch(action)
+        }
         #endif
         let controller = self.controller
         try await Task.detached(priority: .userInitiated) {
@@ -424,7 +449,7 @@ final class AppStateBridge {
             } catch {
                 let code = (error as? FfiError)?.code ?? .internal
                 lastErrorCode = code
-                outcome = .failure(AppStateBridge.appErrorCode(code))
+                outcome = .failure(code)
             }
             if let pending = pendingDefaultHostSelection {
                 pendingDefaultHostSelection = nil
@@ -462,13 +487,13 @@ final class AppStateBridge {
     }
 
     /// The retained Cloud account carried by the current shell projection.
-    var shellCloudAccount: CloudAccount? {
-        shell?.cloud.account.map(Self.map(account:))
+    var shellCloudAccount: CloudAccountProfile? {
+        shell?.cloud.account
     }
 
     /// The Cloud computer directory carried by the current shell projection.
-    var shellCloudHosts: [CloudDirectoryHost] {
-        (shell?.cloud.directory ?? []).map(Self.map(host:))
+    var shellCloudHosts: [CloudDirectoryHostEntry] {
+        shell?.cloud.directory ?? []
     }
 
     /// True when both stores have published a projection newer than the given
@@ -556,62 +581,6 @@ final class AppStateBridge {
 
     func readDraft(hostId: String, sessionId: String) throws -> String? {
         try controller.readDraft(hostId: hostId, sessionId: sessionId)
-    }
-
-    // MARK: - Error classification
-
-    nonisolated static func appErrorCode(_ error: AppError) -> AppErrorCode {
-        appErrorCode(error.code)
-    }
-
-    nonisolated static func appErrorCode(_ code: ErrorCode) -> AppErrorCode {
-        switch code {
-        case .invalidInput: return .invalidInput
-        case .notPaired: return .notPaired
-        case .notFound: return .unavailable
-        case .revoked: return .revoked
-        case .hostOffline: return .hostOffline
-        case .quotaExhausted: return .quotaExhausted
-        case .deviceQuotaExceeded: return .deviceQuotaExceeded
-        case .removalReviewRequired: return .removalReviewRequired
-        case .timeout: return .timeout
-        case .cancelled: return .cancelled
-        case .conflict, .staleCatalog: return .conflict
-        case .unsupported: return .unsupportedCapability
-        case .protocolIncompatible: return .protocolVersionIncompatible
-        case .unauthorized, .authenticationRequired:
-            return .security
-        case .authorizationExpired:
-            return .authorizationExpired
-        case .notOpen: return .notOpen
-        case .unknownScenario, .selectionRequired: return .invalidInput
-        case .instanceUnavailable, .unavailable: return .unavailable
-        case .approvalDigestMismatch: return .staleApproval
-        case .payloadTooLarge: return .invalidInput
-        case .rateLimited: return .quotaExhausted
-        case .unknownResult: return .timeout
-        case .channelMismatch: return .hostOffline
-        // Standalone transport and invitation outcomes keep their own shell
-        // cases so the pairing flow can give actionable guidance.
-        case .tlsUntrusted: return .tlsUntrusted
-        case .localNetworkDenied: return .localNetworkDenied
-        case .serverMismatch: return .serverMismatch
-        case .invitationExpired: return .invitationExpired
-        case .invitationInvalid: return .invalidInvitation
-        case .insecureDowngrade: return .insecureDowngrade
-        case .hostRejected, .internal, .other:
-            return .internalError
-        }
-    }
-
-    static func errorKey(for error: Error) -> L10nKey {
-        if let serviceError = error as? SessionServiceError {
-            return L10nKey.errorKey(for: serviceError.code)
-        }
-        if let ffiError = error as? FfiError {
-            return L10nKey.errorKey(for: Self.appErrorCode(ffiError.code))
-        }
-        return .errorInternal
     }
 
     nonisolated static func attachmentErrorKey(for error: AppError?) -> L10nKey? {

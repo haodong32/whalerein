@@ -5,19 +5,20 @@
 // rendering.
 
 import Foundation
+import WhaleReinMobile
 
 /// Feedback and switchable hosts for one paired-root Cloud host switcher.
 struct CloudHostSwitcherPresentation: Equatable {
     /// Error state the paired root renders above the session list.
     struct Feedback: Equatable {
-        let errorCode: AppErrorCode
+        let errorCode: ErrorCode
         let errorKey: L10nKey
         /// Quota failures can be resolved from the devices sheet.
         let offersManageDevices: Bool
     }
 
     let feedback: Feedback?
-    let eligibleHosts: [CloudDirectoryHost]
+    let eligibleHosts: [CloudDirectoryHostEntry]
     let connectingHostId: String?
 
     /// True while a Cloud connect is running. The model ignores a second
@@ -35,7 +36,7 @@ struct CloudHostSwitcherPresentation: Equatable {
         feedback = cloud.errorCode.map { code in
             Feedback(
                 errorCode: code,
-                errorKey: L10nKey.errorKey(for: code),
+                errorKey: code.errorKey,
                 offersManageDevices: code == .deviceQuotaExceeded
             )
         }
@@ -53,13 +54,13 @@ struct CloudHostSwitcherPresentation: Equatable {
     }
 
     /// The state label a switcher row shows for an eligible host.
-    func statusKey(for host: CloudDirectoryHost) -> L10nKey {
+    func statusKey(for host: CloudDirectoryHostEntry) -> L10nKey {
         connectingHostId == host.hostId
             ? .conversationConnectionConnecting
             : .cloudHostOnline
     }
 
-    func isSwitchDisabled(for host: CloudDirectoryHost) -> Bool {
+    func isSwitchDisabled(for host: CloudDirectoryHostEntry) -> Bool {
         blocksOtherSwitches
     }
 }

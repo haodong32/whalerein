@@ -8,6 +8,7 @@
 
 import Foundation
 import Testing
+import WhaleReinMobile
 @testable import WhaleRein
 
 @Suite("Cloud restore and revocation regressions")
@@ -18,7 +19,7 @@ struct CloudRestoreAndRevocationTests {
         let (runtime, directory) = try makePatrolRuntime()
         defer { try? FileManager.default.removeItem(at: directory) }
 
-        let fake = FakeCloudAccountService()
+        let fake = ScriptedCloud()
         fake.account = CloudTestFixtures.account
         fake.hosts = []
         runtime.cloudSignIn = CloudTestFixtures.model(fake)
@@ -36,7 +37,7 @@ struct CloudRestoreAndRevocationTests {
 
     @Test("a shell-seeded Cloud restore auto-opens the sole authorized computer")
     func shellSeedRestoreKeepsAutoOpenedHost() async throws {
-        let fake = FakeCloudAccountService()
+        let fake = ScriptedCloud()
         fake.account = CloudTestFixtures.account
         fake.hosts = [CloudTestFixtures.host(id: "auto-host", access: "ready")]
         fake.directoryFresh = true
@@ -55,7 +56,7 @@ struct CloudRestoreAndRevocationTests {
         let (runtime, directory) = try makePatrolRuntime()
         defer { try? FileManager.default.removeItem(at: directory) }
 
-        let fake = FakeCloudAccountService()
+        let fake = ScriptedCloud()
         fake.account = CloudTestFixtures.account
         fake.hosts = []
         runtime.cloudSignIn = CloudTestFixtures.model(fake)
@@ -70,7 +71,7 @@ struct CloudRestoreAndRevocationTests {
 
     @Test("a directory authorization failure ends the signed-in Cloud session in Core")
     func directoryAuthorizationFailureSignsOut() async throws {
-        let fake = FakeCloudAccountService()
+        let fake = ScriptedCloud()
         fake.account = CloudTestFixtures.account
         fake.hosts = [CloudTestFixtures.host(id: "host-a", access: "ready")]
         let cloud = CloudTestFixtures.model(fake)
@@ -79,7 +80,7 @@ struct CloudRestoreAndRevocationTests {
         await cloud.restore(allowAutoRoute: false)
         #expect(cloud.phase.isSignedIn)
 
-        fake.hostsError = SessionServiceError(.security)
+        fake.hostsError = ShellError(.unauthorized)
         await cloud.refreshDirectory()
 
         #expect(cloud.phase == .signedOut)
@@ -94,7 +95,7 @@ struct CloudRestoreAndRevocationTests {
 
     @Test("a connection authorization failure ends the signed-in Cloud session in Core")
     func connectionAuthorizationFailureSignsOut() async throws {
-        let fake = FakeCloudAccountService()
+        let fake = ScriptedCloud()
         fake.account = CloudTestFixtures.account
         fake.landingOverride = .showPicker
         fake.connectGateEnabled = false
@@ -108,7 +109,7 @@ struct CloudRestoreAndRevocationTests {
         await cloud.restore(allowAutoRoute: false)
         let eligible = try #require(cloud.directory.hosts.first { $0.hostId == "host-a" })
 
-        fake.connectError = SessionServiceError(.security)
+        fake.connectError = ShellError(.unauthorized)
         await cloud.connect(eligible)
 
         #expect(cloud.phase == .signedOut)
@@ -119,7 +120,7 @@ struct CloudRestoreAndRevocationTests {
 
     @Test("authorized auto-route opens the sole online host")
     func authorizedAutoRouteOpensHost() async throws {
-        let fake = FakeCloudAccountService()
+        let fake = ScriptedCloud()
         fake.account = CloudTestFixtures.account
         fake.hosts = [CloudTestFixtures.host(id: "host-a", access: "ready")]
         let cloud = CloudTestFixtures.model(fake)
@@ -133,12 +134,12 @@ struct CloudRestoreAndRevocationTests {
 
     @Test("a revoked restored session is verified before any Host auto-opens")
     func revokedRestoreDoesNotAutoOpenHost() async throws {
-        let fake = FakeCloudAccountService()
+        let fake = ScriptedCloud()
         fake.account = CloudTestFixtures.account
         fake.hosts = [CloudTestFixtures.host(id: "host-a", access: "ready")]
         // Core answers a lost session with a signed-out projection and the
         // shell reports the security failure.
-        fake.refreshError = SessionServiceError(.security)
+        fake.refreshError = ShellError(.unauthorized)
         let cloud = CloudTestFixtures.model(fake)
         var opened: [String] = []
         var signedOut = 0
@@ -159,10 +160,10 @@ struct CloudRestoreAndRevocationTests {
 
     @Test("an offline verification failure keeps the restored session and auto-opens its Host")
     func offlineVerificationKeepsRestoredSession() async throws {
-        let fake = FakeCloudAccountService()
+        let fake = ScriptedCloud()
         fake.account = CloudTestFixtures.account
         fake.hosts = [CloudTestFixtures.host(id: "host-a", access: "ready")]
-        fake.refreshError = SessionServiceError(.unavailable)
+        fake.refreshError = ShellError(.unavailable)
         let cloud = CloudTestFixtures.model(fake)
         var opened: [String] = []
         cloud.onOpenHost = { opened.append($0) }
@@ -175,7 +176,7 @@ struct CloudRestoreAndRevocationTests {
 
     @Test("auto-connect records and opens the sole eligible online host")
     func autoConnectRecordsAndOpensHost() async throws {
-        let fake = FakeCloudAccountService()
+        let fake = ScriptedCloud()
         fake.account = CloudTestFixtures.account
         fake.hosts = [CloudTestFixtures.host(id: "host-a", access: "none")]
         fake.connectGateEnabled = false
@@ -193,7 +194,7 @@ struct CloudRestoreAndRevocationTests {
 
     @Test("showAllHosts cancels an in-flight auto-connect before it can open a host")
     func showAllHostsCancelsAutoConnect() async throws {
-        let fake = FakeCloudAccountService()
+        let fake = ScriptedCloud()
         fake.account = CloudTestFixtures.account
         fake.hosts = [CloudTestFixtures.host(id: "host-a", access: "none")]
         fake.connectGateEnabled = true
@@ -217,7 +218,7 @@ struct CloudRestoreAndRevocationTests {
 
     @Test("a stale eligible row cannot start a connect for a removed host")
     func staleEligibleConnectIsIgnored() async throws {
-        let fake = FakeCloudAccountService()
+        let fake = ScriptedCloud()
         fake.account = CloudTestFixtures.account
         fake.landingOverride = .showPicker
         fake.connectGateEnabled = false
@@ -244,7 +245,7 @@ struct CloudRestoreAndRevocationTests {
 
     @Test("a stale authorized row cannot open a host removed from the directory")
     func staleHostOpenIsIgnored() async throws {
-        let fake = FakeCloudAccountService()
+        let fake = ScriptedCloud()
         fake.account = CloudTestFixtures.account
         fake.landingOverride = .showPicker
         fake.hosts = [
@@ -267,14 +268,14 @@ struct CloudRestoreAndRevocationTests {
 
     @Test("a first directory failure owns one unavailable surface, not a banner")
     func firstDirectoryFailureShowsOnlyUnavailable() async throws {
-        let fake = FakeCloudAccountService()
+        let fake = ScriptedCloud()
         fake.account = CloudTestFixtures.account
         fake.hosts = []
         let cloud = CloudTestFixtures.model(fake)
         await cloud.restore(allowAutoRoute: false)
         #expect(cloud.directory == .empty)
 
-        fake.hostsError = SessionServiceError(.timeout)
+        fake.hostsError = ShellError(.timeout)
         await cloud.refreshDirectory()
 
         #expect(cloud.directory == .unavailable(.timeout))
@@ -294,7 +295,7 @@ struct CloudRestoreAndRevocationTests {
 
     @Test("a failed directory refresh blocks Host actions while retaining rows")
     func failedDirectoryRefreshBlocksHostActions() async throws {
-        let fake = FakeCloudAccountService()
+        let fake = ScriptedCloud()
         fake.account = CloudTestFixtures.account
         fake.landingOverride = .showPicker
         fake.connectGateEnabled = false
@@ -308,7 +309,7 @@ struct CloudRestoreAndRevocationTests {
         let authorized = try #require(cloud.directory.hosts.first { $0.hostId == "host-a" })
         let eligible = try #require(cloud.directory.hosts.first { $0.hostId == "host-b" })
 
-        fake.hostsError = SessionServiceError(.timeout)
+        fake.hostsError = ShellError(.timeout)
         await cloud.refreshDirectory()
 
         #expect(!cloud.isDirectoryFresh)
@@ -325,7 +326,7 @@ struct CloudRestoreAndRevocationTests {
 
     @Test("a revoked sign-out failure keeps the account signed in")
     func revokedSignOutFailureKeepsAccount() async throws {
-        let fake = FakeCloudAccountService()
+        let fake = ScriptedCloud()
         fake.account = CloudTestFixtures.account
         fake.hosts = []
         let cloud = CloudTestFixtures.model(fake)
@@ -335,7 +336,7 @@ struct CloudRestoreAndRevocationTests {
 
         // Core keeps the account for a Host/device grant refusal; the shell
         // surfaces the failure instead of signing out on its own.
-        fake.signOutError = SessionServiceError(.revoked)
+        fake.signOutError = ShellError(.revoked)
         await cloud.signOut()
 
         #expect(cloud.phase.isSignedIn)
@@ -344,14 +345,14 @@ struct CloudRestoreAndRevocationTests {
 
     @Test("a transient sign-out failure is surfaced and in-flight state is visible")
     func signOutFailureAndProgressAreVisible() async throws {
-        let fake = FakeCloudAccountService()
+        let fake = ScriptedCloud()
         fake.account = CloudTestFixtures.account
         fake.hosts = []
         let cloud = CloudTestFixtures.model(fake)
 
         await cloud.restore()
         #expect(cloud.phase.isSignedIn)
-        fake.signOutError = SessionServiceError(.timeout)
+        fake.signOutError = ShellError(.timeout)
         await cloud.signOut()
 
         #expect(cloud.phase.isSignedIn)
@@ -364,7 +365,7 @@ struct CloudRestoreAndRevocationTests {
 
         // A service-unavailable sign-out failure is also Cloud reachability,
         // not the generic "feature is not available yet" copy.
-        fake.signOutError = SessionServiceError(.unavailable)
+        fake.signOutError = ShellError(.unavailable)
         await cloud.signOut()
         #expect(cloud.phase.isSignedIn)
         #expect(cloud.signOutErrorCode == .unavailable)
@@ -388,7 +389,7 @@ struct CloudRestoreAndRevocationTests {
 
     @Test("a completed sign-out clears the presentation and reports the pending projection")
     func completedSignOutClearsPresentation() async throws {
-        let fake = FakeCloudAccountService()
+        let fake = ScriptedCloud()
         fake.account = CloudTestFixtures.account
         fake.hosts = [CloudTestFixtures.host(id: "host-a", access: "ready")]
         fake.signOutResult = false
@@ -410,11 +411,8 @@ struct CloudRestoreAndRevocationTests {
 
     @Test("signing in dispatches one Core attempt and opens the system sheet")
     func signInDispatchesOneAttempt() async throws {
-        let fake = FakeCloudAccountService()
-        fake.authStartResult = CloudAuthAttempt(
-            url: URL(string: "https://login.example.test/authorize?state=abc")!,
-            attemptId: "attempt-1"
-        )
+        let fake = ScriptedCloud()
+        fake.authStartResult = CloudAuthAttemptInfo(url: "https://login.example.test/authorize?state=abc", attemptId: "attempt-1")
         let authenticator = FakeCloudAuthenticator()
         let cloud = CloudTestFixtures.model(fake, authenticator: authenticator)
 
@@ -429,13 +427,10 @@ struct CloudRestoreAndRevocationTests {
 
     @Test("a callback with a mismatched OAuth state is forwarded and Core rejects it")
     func mismatchedCallbackStateIsRejectedByCore() async throws {
-        let fake = FakeCloudAccountService()
-        fake.authStartResult = CloudAuthAttempt(
-            url: URL(string: "https://login.example.test/authorize?state=expected")!,
-            attemptId: "attempt-1"
-        )
+        let fake = ScriptedCloud()
+        fake.authStartResult = CloudAuthAttemptInfo(url: "https://login.example.test/authorize?state=expected", attemptId: "attempt-1")
         // Core is the only OAuth state validator: it rejects the exchange.
-        fake.authCompleteError = SessionServiceError(.security)
+        fake.authCompleteError = ShellError(.unauthorized)
         let authenticator = FakeCloudAuthenticator()
         let cloud = CloudTestFixtures.model(fake, authenticator: authenticator)
 
@@ -448,17 +443,14 @@ struct CloudRestoreAndRevocationTests {
             fake.authCompleteRequestCount == 1,
             "the shell forwards the callback instead of pre-validating its state"
         )
-        #expect(cloud.errorCode == .security)
+        #expect(cloud.errorCode == .unauthorized)
         #expect(cloud.phase == .signedOut)
     }
 
     @Test("a callback retires the system sheet before the exchange settles")
     func callbackRetiresSystemAuthentication() async throws {
-        let fake = FakeCloudAccountService()
-        fake.authStartResult = CloudAuthAttempt(
-            url: URL(string: "https://login.example.test/authorize?state=abc")!,
-            attemptId: "attempt-1"
-        )
+        let fake = ScriptedCloud()
+        fake.authStartResult = CloudAuthAttemptInfo(url: "https://login.example.test/authorize?state=abc", attemptId: "attempt-1")
         fake.authCompleteResult = CloudTestFixtures.account
         let authenticator = FakeCloudAuthenticator()
         let cloud = CloudTestFixtures.model(fake, authenticator: authenticator)
@@ -475,7 +467,7 @@ struct CloudRestoreAndRevocationTests {
 
     @Test("cancelling while auth start is pending cannot present a stale sheet")
     func cancelDuringAuthStartStaysCancelled() async throws {
-        let fake = FakeCloudAccountService()
+        let fake = ScriptedCloud()
         fake.authStartGateEnabled = true
         let authenticator = FakeCloudAuthenticator()
         let cloud = CloudTestFixtures.model(fake, authenticator: authenticator)
@@ -484,10 +476,7 @@ struct CloudRestoreAndRevocationTests {
         await fake.waitForAuthStart()
         await cloud.cancelSignIn()
         fake.releaseAuthStart(
-            result: CloudAuthAttempt(
-                url: URL(string: "https://login.example.test/authorize?state=abc")!,
-                attemptId: "attempt-1"
-            )
+            result: CloudAuthAttemptInfo(url: "https://login.example.test/authorize?state=abc", attemptId: "attempt-1")
         )
         await signIn.value
 
@@ -500,7 +489,7 @@ struct CloudRestoreAndRevocationTests {
 
     @Test("sign-out during an in-flight connect does not open a host")
     func signOutDuringConnectDoesNotOpenHost() async throws {
-        let fake = FakeCloudAccountService()
+        let fake = ScriptedCloud()
         fake.account = CloudTestFixtures.account
         fake.landingOverride = .showPicker
         fake.connectGateEnabled = true

@@ -19,13 +19,13 @@ struct CloudDeviceManagementTests {
 
     @Test("device quota failure opens the devices sheet and loads the directory")
     func quotaFailurePresentsDevicesSheet() async throws {
-        let fake = FakeCloudAccountService()
+        let fake = ScriptedCloud()
         fake.account = CloudTestFixtures.account
         fake.hosts = [
             CloudTestFixtures.host(id: "host-a", access: "none"),
             CloudTestFixtures.host(id: "host-b", access: "ready"),
         ]
-        fake.connectError = SessionServiceError(.deviceQuotaExceeded)
+        fake.connectError = ShellError(.deviceQuotaExceeded)
         let listedDevices = [
             CloudTestFixtures.device(id: "client-current", isCurrent: true),
             CloudTestFixtures.device(id: "client-old", name: "Old iPhone"),
@@ -50,7 +50,7 @@ struct CloudDeviceManagementTests {
 
         fake.releaseDevices(
             0,
-            with: .success(CloudDeviceDirectory(
+            with: .success(ScriptedDeviceDirectory(
                 devices: listedDevices,
                 limit: 2,
                 activeCount: 2
@@ -64,13 +64,13 @@ struct CloudDeviceManagementTests {
 
     @Test("revoking a device frees the quota and auto-connects the pending host")
     func revokeFreesSlotAndAutoConnects() async throws {
-        let fake = FakeCloudAccountService()
+        let fake = ScriptedCloud()
         fake.account = CloudTestFixtures.account
         fake.hosts = [
             CloudTestFixtures.host(id: "host-a", access: "none"),
             CloudTestFixtures.host(id: "host-b", access: "ready"),
         ]
-        fake.connectError = SessionServiceError(.deviceQuotaExceeded)
+        fake.connectError = ShellError(.deviceQuotaExceeded)
         fake.devices = [
             CloudTestFixtures.device(id: "client-current", isCurrent: true),
             CloudTestFixtures.device(id: "client-old", name: "Old iPhone"),
@@ -87,7 +87,7 @@ struct CloudDeviceManagementTests {
         await fake.waitForDevicesRequest(1)
         fake.releaseDevices(
             0,
-            with: .success(CloudDeviceDirectory(
+            with: .success(ScriptedDeviceDirectory(
                 devices: fake.devices,
                 limit: 2,
                 activeCount: 2
@@ -108,7 +108,7 @@ struct CloudDeviceManagementTests {
         #expect(cloud.revokingDeviceId == "client-old")
         fake.releaseDevices(
             0,
-            with: .success(CloudDeviceDirectory(
+            with: .success(ScriptedDeviceDirectory(
                 devices: [CloudTestFixtures.device(id: "client-current", isCurrent: true)],
                 limit: 2,
                 activeCount: 1
@@ -131,7 +131,7 @@ struct CloudDeviceManagementTests {
 
     @Test("revoking a device without a pending connect keeps the sheet open")
     func revokeWithoutPendingConnectKeepsSheet() async throws {
-        let fake = FakeCloudAccountService()
+        let fake = ScriptedCloud()
         fake.account = CloudTestFixtures.account
         fake.hosts = []
         fake.devices = [
@@ -148,7 +148,7 @@ struct CloudDeviceManagementTests {
         await fake.waitForDevicesRequest(1)
         fake.releaseDevices(
             0,
-            with: .success(CloudDeviceDirectory(
+            with: .success(ScriptedDeviceDirectory(
                 devices: fake.devices,
                 limit: 2,
                 activeCount: 2
@@ -165,7 +165,7 @@ struct CloudDeviceManagementTests {
         await fake.waitForDevicesRequest(2)
         fake.releaseDevices(
             0,
-            with: .success(CloudDeviceDirectory(
+            with: .success(ScriptedDeviceDirectory(
                 devices: [CloudTestFixtures.device(id: "client-current", isCurrent: true)],
                 limit: 2,
                 activeCount: 1
@@ -182,14 +182,14 @@ struct CloudDeviceManagementTests {
 
     @Test("quota recovery is one Core revocation call; Core owns the retry sequence")
     func quotaRecoveryIsOneCoreCall() async throws {
-        let fake = FakeCloudAccountService()
+        let fake = ScriptedCloud()
         fake.account = CloudTestFixtures.account
         // Two online computers keep restore on the picker.
         fake.hosts = [
             CloudTestFixtures.host(id: "host-a", access: "none"),
             CloudTestFixtures.host(id: "host-b", access: "ready"),
         ]
-        fake.connectError = SessionServiceError(.deviceQuotaExceeded)
+        fake.connectError = ShellError(.deviceQuotaExceeded)
         fake.devices = [
             CloudTestFixtures.device(id: "client-current", isCurrent: true),
             CloudTestFixtures.device(id: "client-old", name: "Old iPhone"),
@@ -225,13 +225,13 @@ struct CloudDeviceManagementTests {
 
     @Test("a failed device read with no rows is unavailable, never the empty state")
     func failedReadIsUnavailableNotEmpty() async throws {
-        let fake = FakeCloudAccountService()
+        let fake = ScriptedCloud()
         fake.account = CloudTestFixtures.account
         fake.hosts = []
         let cloud = CloudTestFixtures.model(fake)
         await cloud.restore()
 
-        fake.devicesError = SessionServiceError(.unavailable)
+        fake.devicesError = ShellError(.unavailable)
         await cloud.loadDevices()
         #expect(cloud.devicesPresentation == .unavailable(.unavailable))
         #expect(cloud.devicesErrorCode == .unavailable)
@@ -250,7 +250,7 @@ struct CloudDeviceManagementTests {
         fake.devices = [revoked]
         await cloud.loadDevices()
         #expect(cloud.devicesPresentation == .empty)
-        fake.devicesError = SessionServiceError(.timeout)
+        fake.devicesError = ShellError(.timeout)
         await cloud.loadDevices()
         #expect(cloud.devicesPresentation == .unavailable(.timeout))
 
@@ -264,7 +264,7 @@ struct CloudDeviceManagementTests {
         fake.devicesError = nil
         await cloud.loadDevices()
         #expect(cloud.devicesPresentation == .list)
-        fake.devicesError = SessionServiceError(.timeout)
+        fake.devicesError = ShellError(.timeout)
         await cloud.loadDevices()
         #expect(cloud.devicesPresentation == .list)
         #expect(cloud.devicesErrorCode == .timeout)
@@ -273,13 +273,13 @@ struct CloudDeviceManagementTests {
 
     @Test("a slow pre-revoke read cannot overwrite the post-revoke device list")
     func slowPreRevokeReadCannotOverwrite() async throws {
-        let fake = FakeCloudAccountService()
+        let fake = ScriptedCloud()
         fake.account = CloudTestFixtures.account
         fake.hosts = [
             CloudTestFixtures.host(id: "host-a", access: "none"),
             CloudTestFixtures.host(id: "host-b", access: "ready"),
         ]
-        fake.connectError = SessionServiceError(.deviceQuotaExceeded)
+        fake.connectError = ShellError(.deviceQuotaExceeded)
         let current = CloudTestFixtures.device(id: "client-current", isCurrent: true)
         let old = CloudTestFixtures.device(id: "client-old", name: "Old iPhone")
         fake.devices = [current, old]
@@ -295,7 +295,7 @@ struct CloudDeviceManagementTests {
         await fake.waitForDevicesRequest(1)
         fake.releaseDevices(
             0,
-            with: .success(CloudDeviceDirectory(devices: [current, old], limit: 2, activeCount: 2))
+            with: .success(ScriptedDeviceDirectory(devices: [current, old], limit: 2, activeCount: 2))
         )
         await waitUntil { !cloud.isLoadingDevices }
         #expect(cloud.devicesPresentation == .list)
@@ -317,7 +317,7 @@ struct CloudDeviceManagementTests {
         // The revocation's post-revoke read finishes first (request 3).
         fake.releaseDevices(
             1,
-            with: .success(CloudDeviceDirectory(devices: [current], limit: 2, activeCount: 1))
+            with: .success(ScriptedDeviceDirectory(devices: [current], limit: 2, activeCount: 1))
         )
         await revoke.value
         #expect(cloud.activeDevices.map(\.clientId) == ["client-current"])
@@ -328,7 +328,7 @@ struct CloudDeviceManagementTests {
         // The slow pre-revoke list now returns; it must be ignored.
         fake.releaseDevices(
             0,
-            with: .success(CloudDeviceDirectory(devices: [current, old], limit: 2, activeCount: 2))
+            with: .success(ScriptedDeviceDirectory(devices: [current, old], limit: 2, activeCount: 2))
         )
         await slow.value
 
@@ -344,7 +344,7 @@ struct CloudDeviceManagementTests {
 
     @Test("a stale device-read failure cannot set an error after a newer success")
     func staleFailureCannotSetErrorAfterNewerSuccess() async throws {
-        let fake = FakeCloudAccountService()
+        let fake = ScriptedCloud()
         fake.account = CloudTestFixtures.account
         fake.hosts = []
         let current = CloudTestFixtures.device(id: "client-current", isCurrent: true)
@@ -365,13 +365,13 @@ struct CloudDeviceManagementTests {
         // The newer read succeeds first; the older read then fails.
         fake.releaseDevices(
             1,
-            with: .success(CloudDeviceDirectory(devices: [current], limit: 3, activeCount: 1))
+            with: .success(ScriptedDeviceDirectory(devices: [current], limit: 3, activeCount: 1))
         )
         await newer.value
         #expect(cloud.devicesErrorCode == nil)
         #expect(!cloud.isLoadingDevices)
 
-        fake.releaseDevices(0, with: .failure(SessionServiceError(.unavailable)))
+        fake.releaseDevices(0, with: .failure(ShellError(.unavailable)))
         await older.value
 
         #expect(cloud.devicesErrorCode == nil, "a stale failure must not raise an error")
@@ -382,7 +382,7 @@ struct CloudDeviceManagementTests {
 
     @Test("a revoked session clears device management state and dismisses the sheet")
     func revokedSessionClearsDeviceManagementState() async throws {
-        let fake = FakeCloudAccountService()
+        let fake = ScriptedCloud()
         fake.account = CloudTestFixtures.account
         fake.hosts = []
         fake.devices = [
@@ -398,7 +398,7 @@ struct CloudDeviceManagementTests {
         await waitUntil { cloud.activeDevices.count == 2 }
         #expect(cloud.isPresentingDevicesSheet)
 
-        fake.devicesError = SessionServiceError(.security)
+        fake.devicesError = ShellError(.unauthorized)
         await cloud.loadDevices()
 
         #expect(cloud.phase == .signedOut)
@@ -411,7 +411,7 @@ struct CloudDeviceManagementTests {
 
     @Test("signing out clears device management state and dismisses the sheet")
     func signOutClearsDeviceManagementState() async throws {
-        let fake = FakeCloudAccountService()
+        let fake = ScriptedCloud()
         fake.account = CloudTestFixtures.account
         fake.hosts = []
         fake.devices = [CloudTestFixtures.device(id: "client-current", isCurrent: true)]
@@ -435,7 +435,7 @@ struct CloudDeviceManagementTests {
 
     @Test("offline host removal refreshes the directory and surfaces failures")
     func removeHostRefreshesDirectoryAndSurfacesFailure() async throws {
-        let fake = FakeCloudAccountService()
+        let fake = ScriptedCloud()
         fake.account = CloudTestFixtures.account
         fake.hosts = [CloudTestFixtures.host(id: "host-a", access: "ready", online: false)]
         let cloud = CloudTestFixtures.model(fake)
@@ -452,7 +452,7 @@ struct CloudDeviceManagementTests {
         #expect(cloud.removingHostId == nil)
         #expect(cloud.errorCode == nil)
 
-        fake.removeHostError = SessionServiceError(.unavailable)
+        fake.removeHostError = ShellError(.unavailable)
         let remaining = try #require(cloud.directory.hosts.first)
         await cloud.removeHost(remaining)
 
@@ -464,7 +464,7 @@ struct CloudDeviceManagementTests {
 
     @Test("a refused removal target explains the console review instead of generic conflict copy")
     func removeHostConflictShowsReviewGuidance() async throws {
-        let fake = FakeCloudAccountService()
+        let fake = ScriptedCloud()
         fake.account = CloudTestFixtures.account
         fake.hosts = [CloudTestFixtures.host(id: "host-a", access: "ready", online: false)]
         let cloud = CloudTestFixtures.model(fake)
@@ -475,7 +475,7 @@ struct CloudDeviceManagementTests {
         // target_mismatch as `.removalReviewRequired`, so iOS renders the Cloud
         // console review guidance directly from the error code without a
         // separate boolean flag.
-        fake.removeHostError = SessionServiceError(.removalReviewRequired)
+        fake.removeHostError = ShellError(.removalReviewRequired)
         await cloud.removeHost(offline)
 
         #expect(cloud.errorCode == .removalReviewRequired)
@@ -490,7 +490,7 @@ struct CloudDeviceManagementTests {
         #expect(cloud.directoryErrorKey == nil)
 
         // Other removal failures keep their normal error mapping.
-        fake.removeHostError = SessionServiceError(.timeout)
+        fake.removeHostError = ShellError(.timeout)
         await cloud.removeHost(offline)
         #expect(cloud.errorCode == .timeout)
         #expect(cloud.directoryErrorKey == .errorTimeout)
@@ -498,13 +498,13 @@ struct CloudDeviceManagementTests {
 
     @Test("a failed device read uses Cloud reachability copy, not Host wording")
     func failedDeviceReadUsesCloudWording() async throws {
-        let fake = FakeCloudAccountService()
+        let fake = ScriptedCloud()
         fake.account = CloudTestFixtures.account
         fake.hosts = []
         let cloud = CloudTestFixtures.model(fake)
         await cloud.restore()
 
-        fake.devicesError = SessionServiceError(.timeout)
+        fake.devicesError = ShellError(.timeout)
         await cloud.loadDevices()
         #expect(cloud.devicesErrorCode == .timeout)
         #expect(
@@ -512,7 +512,7 @@ struct CloudDeviceManagementTests {
             "a Cloud device read timeout must not say 'The Host did not respond in time.'"
         )
 
-        fake.devicesError = SessionServiceError(.unavailable)
+        fake.devicesError = ShellError(.unavailable)
         await cloud.loadDevices()
         #expect(cloud.devicesErrorCode == .unavailable)
         #expect(
@@ -520,15 +520,15 @@ struct CloudDeviceManagementTests {
             "a Cloud device read outage must not say 'This feature is not available yet.'"
         )
 
-        fake.devicesError = SessionServiceError(.hostOffline)
+        fake.devicesError = ShellError(.hostOffline)
         await cloud.loadDevices()
         #expect(cloud.devicesErrorKey == .cloudUnavailable)
 
         // Errors whose shared copy already fits keep it.
-        fake.devicesError = SessionServiceError(.conflict)
+        fake.devicesError = ShellError(.conflict)
         await cloud.loadDevices()
         #expect(cloud.devicesErrorKey == .errorConflict)
-        fake.devicesError = SessionServiceError(.internalError)
+        fake.devicesError = ShellError(.internal)
         await cloud.loadDevices()
         #expect(cloud.devicesErrorKey == .errorInternal)
     }

@@ -16,10 +16,10 @@ extension AppStateBridge {
         sessionId: String
     ) throws -> ScopedConversationTarget {
         guard !hostId.isEmpty, !sessionId.isEmpty else {
-            throw SessionServiceError(.notOpen)
+            throw ShellError(.notOpen)
         }
         guard openHostId == hostId, openSessionId == sessionId else {
-            throw SessionServiceError(.notOpen)
+            throw ShellError(.notOpen)
         }
         // The snapshot can lag the opening (cold launch, reconnect reconciliation)
         // while the open identity is already set; a stale generation would be
@@ -31,7 +31,7 @@ extension AppStateBridge {
               let generation = conversation?.generation,
               generation != 0
         else {
-            throw SessionServiceError(.notOpen)
+            throw ShellError(.notOpen)
         }
         return ScopedConversationTarget(
             session: SessionRef(hostId: hostId, sessionId: sessionId),
@@ -45,7 +45,7 @@ extension AppStateBridge {
     ) throws -> ScopedConversationTarget {
         let target = try rawConversationTarget(hostId: hostId, sessionId: sessionId)
         guard routeMatches(hostId: hostId, sessionId: sessionId) else {
-            throw SessionServiceError(.notOpen)
+            throw ShellError(.notOpen)
         }
         return target
     }
@@ -180,7 +180,7 @@ extension AppStateBridge {
                 try await self.dispatch(.openConversation(session: ref))
             } catch {
                 if self.conversationGeneration == generation {
-                    self.conversationActionError = Self.errorKey(for: error)
+                    self.conversationActionError = error.coreErrorCode.errorKey
                 }
             }
             guard !Task.isCancelled, self.conversationGeneration == generation else { return }
@@ -251,7 +251,7 @@ extension AppStateBridge {
                       self.conversation?.generation == generation,
                       self.conversationRoute == route
                 else { return }
-                self.conversationActionError = Self.errorKey(for: error)
+                self.conversationActionError = error.coreErrorCode.errorKey
             }
         }
         conversationLifecycleTask = task
@@ -370,7 +370,7 @@ extension AppStateBridge {
                 sessionId: sessionId,
                 target: target
             ) else { return }
-            conversationActionError = Self.errorKey(for: error)
+            conversationActionError = error.coreErrorCode.errorKey
         }
     }
 
@@ -390,7 +390,7 @@ extension AppStateBridge {
                 sessionId: sessionId,
                 target: target
             ) else { return }
-            conversationActionError = Self.errorKey(for: error)
+            conversationActionError = error.coreErrorCode.errorKey
         }
     }
 
@@ -409,7 +409,7 @@ extension AppStateBridge {
                 sessionId: sessionId,
                 target: target
             ) else { return }
-            conversationActionError = Self.errorKey(for: error)
+            conversationActionError = error.coreErrorCode.errorKey
         }
     }
 
@@ -444,7 +444,7 @@ extension AppStateBridge {
                 sessionId: sessionId,
                 target: target
             ) else { return }
-            conversationActionError = Self.errorKey(for: error)
+            conversationActionError = error.coreErrorCode.errorKey
         }
     }
 
@@ -467,7 +467,7 @@ extension AppStateBridge {
                 sessionId: sessionId,
                 target: target
             ) else { return }
-            conversationActionError = Self.errorKey(for: error)
+            conversationActionError = error.coreErrorCode.errorKey
         }
     }
 
@@ -486,7 +486,7 @@ extension AppStateBridge {
                 sessionId: sessionId,
                 target: target
             ) else { return }
-            conversationActionError = Self.errorKey(for: error)
+            conversationActionError = error.coreErrorCode.errorKey
         }
     }
 
@@ -508,7 +508,7 @@ extension AppStateBridge {
                 sessionId: sessionId,
                 target: target
             ) else { return }
-            conversationActionError = Self.errorKey(for: error)
+            conversationActionError = error.coreErrorCode.errorKey
         }
     }
 
@@ -530,7 +530,7 @@ extension AppStateBridge {
                 sessionId: sessionId,
                 target: target
             ) else { return }
-            conversationActionError = Self.errorKey(for: error)
+            conversationActionError = error.coreErrorCode.errorKey
         }
     }
 
@@ -552,7 +552,7 @@ extension AppStateBridge {
                 sessionId: sessionId,
                 target: target
             ) else { return }
-            conversationActionError = Self.errorKey(for: error)
+            conversationActionError = error.coreErrorCode.errorKey
         }
     }
 
@@ -571,7 +571,7 @@ extension AppStateBridge {
                 sessionId: sessionId,
                 target: target
             ) else { return }
-            conversationActionError = Self.errorKey(for: error)
+            conversationActionError = error.coreErrorCode.errorKey
         }
     }
 }

@@ -9,8 +9,8 @@ changing it. Rules for day-to-day edits live in
 
 ```
 App/            WhaleReinApp, AppEnvironment, AppRuntime, AppRouter
-Bridge/         AppStateBridge, service adapters, shell/conversation projections
-Domain/         protocols, FeatureSet, shared values, DTOs, errors, Scenario
+Bridge/         AppStateBridge, Core-backed service methods, shell projections
+Domain/         shared values, activation errors, Scenario
 Presentation/   observable screen models, localization, Markdown, viewport state
 Platform/       storage locations, logging, image decoding and scroll adapters
 DesignSystem/   stateless view primitives
@@ -28,6 +28,25 @@ App -> Features -> Domain -> Platform
 - A screen model may import Domain, DesignSystem and its own files.
 - A screen model must not import another screen's model, view or state.
 - A view must not reference a service protocol, call a service, or use `as?`.
+
+## Generated records and errors
+
+The shell consumes Core's UniFFI records directly: `CloudSignInModel` reads
+`CloudSnapshot` (phase, account, directory freshness, landing action, devices
+and removal retry), and `AccountSettingsModel` reads `ShellSnapshot`
+(`serviceKind`, `accountPhase`, `deviceAccessState`, `defaultHost`). There is
+no hand-written Cloud or instance-status mirror type and no
+`CloudAccountService` / `InstanceStatusService` protocol.
+
+Every error Core reports is the generated `ErrorCode`. Its one presentation
+mapping is `ErrorCode.errorKey(surface:)` in
+`Presentation/L10nKeys.swift`, which owns the Cloud sign-in/service wording
+switch. Only failures that can happen before a controller exists keep a shell
+type: the three-case `BootstrapError` (`keychainUnavailable`,
+`configuration`, `bridgeUnavailable(code)`) in `Domain/BootstrapError.swift`.
+Shell guards that raise the same vocabulary wrap the generated code in
+`ShellError`; runtime and model properties carry `ErrorCode?`, never a Swift
+copy of the Core enum.
 - `as? any Service` exists only while `FeatureSet` is assembled.
 
 Boundaries are enforced by `apps/ios/scripts/architecture_gate.py` in CI, not by
