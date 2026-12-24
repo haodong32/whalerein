@@ -105,12 +105,17 @@ Views/
   ConversationView.swift        renders AppStateBridge snapshot state only
 ```
 
-File budgets: `*View.swift` ≤ 300 lines, `*Model.swift` ≤ 500 lines.
-The budget covers the whole file group: a split into `<Name>View+Feature.swift`
-or `<Name>Model+Feature.swift` extension files is counted together with the base
-file, and the architecture gate reports one grouped violation against the base
-path. Groups that predate the rule are frozen in the gate allowlist and must
-shrink as each type is split into files that fit.
+File budgets: `*View.swift` ≤ 300 lines, `*Model.swift` ≤ 500 lines,
+`*Coordinator.swift` ≤ 800 lines, and the `AppRuntime` activation group
+(`AppRuntime.swift` plus every `AppRuntime+Feature.swift` extension) ≤ 1,200
+lines. Each budget covers the whole file group: a split into
+`<Name>View+Feature.swift` or `<Name>Model+Feature.swift` extension files is
+counted together with the base file, and the architecture gate reports one
+grouped violation against the base path. Groups that predate the rule are frozen
+in the gate allowlist and must shrink as each type is split into files that fit;
+`AppRuntime` and coordinator budgets are not allowlistable, so they are enforced
+only by decomposing the type into coordinator and helper types that take the
+runtime as an explicit dependency.
 
 ## Conversation history and viewport
 
