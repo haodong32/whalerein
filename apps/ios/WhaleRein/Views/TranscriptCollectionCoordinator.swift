@@ -11,6 +11,36 @@ import SwiftUI
 import UIKit
 import WhaleReinMobile
 
+/// Monotonic fence for one-shot completions that release state owned by a newer
+/// request.
+///
+/// The older-history prefetch flag and the keyboard animation flag are both
+/// owned by whichever request started last. A completion can arrive after a
+/// newer request began, or after a session reset: clearing the flag there would
+/// release state the newer owner still needs. Tokens are never reused, so a
+/// completion compares its token with the newest one and does nothing when it
+/// lost ownership.
+struct TranscriptCompletionFence {
+    private var generation: UInt64 = 0
+
+    /// Claims ownership for a new in-flight request and returns its token.
+    mutating func begin() -> UInt64 {
+        generation &+= 1
+        return generation
+    }
+
+    /// Drops every in-flight token without claiming a new one, so pending
+    /// completions become no-ops.
+    mutating func invalidate() {
+        generation &+= 1
+    }
+
+    /// Whether `token` still belongs to the newest claim.
+    func isCurrent(_ token: UInt64) -> Bool {
+        token == generation
+    }
+}
+
 extension TranscriptCollectionView {
     @MainActor
     final class Coordinator: NSObject, UICollectionViewDelegate {
@@ -50,9 +80,12 @@ extension TranscriptCollectionView {
         private var isPerformingProgrammaticScroll = false
         private var isAnimatingKeyboard = false
         private var isPrefetchingOlderHistory = false
+        private var keyboardFence = TranscriptCompletionFence()
+        private var prefetchFence = TranscriptCompletionFence()
         private var reportScheduled = false
         private var keyboardObserver: NSObjectProtocol?
         private var jumpAnimator: UIViewPropertyAnimator?
+        private var prewarmTask: Task<Void, Never>?
         private var prewarmedMarkdownIds: Set<String> = []
 
         /// Allows `TranscriptCollectionLayout` to offset-compensate self-sizing
@@ -574,10 +607,15 @@ extension TranscriptCollectionView {
                 || (scrollHost.isUserInteracting && distanceFromTop <= 0)
             guard readerAtTop, distanceFromTop <= 240 else { return }
             isPrefetchingOlderHistory = true
+            // The flag belongs to this request only: a completion that runs
+            // after a session switch must not clear the flag for the new
+            // session, and must not clear a flag a newer request re-took.
+            let token = prefetchFence.begin()
             let bridge = self.bridge
             Task { @MainActor [weak self] in
                 await bridge.loadOlderHistory()
-                self?.isPrefetchingOlderHistory = false
+                guard let self, self.prefetchFence.isCurrent(token) else { return }
+                self.isPrefetchingOlderHistory = false
             }
         }
 
@@ -881,6 +919,12 @@ extension TranscriptCollectionView {
 
             needsPostInteractionConverge = false
             if payload.duration > 0 {
+                // Each animation owns the flag and the convergence work only
+                // until a newer keyboard event starts. An interrupted
+                // animation's completion still arrives after the interruption;
+                // releasing the flag there would re-enable layout paths while
+                // the replacement animation is still running.
+                let token = keyboardFence.begin()
                 isAnimatingKeyboard = true
                 UIView.animate(
                     withDuration: payload.duration,
@@ -891,7 +935,7 @@ extension TranscriptCollectionView {
                         scrollHost.setOffsetY(targetOffsetY, animated: false)
                     }
                 } completion: { [weak self] _ in
-                    guard let self else { return }
+                    guard let self, self.keyboardFence.isCurrent(token) else { return }
                     self.isAnimatingKeyboard = false
                     if self.anchor.state == .pinnedToBottom,
                        !scrollHost.isDragging,
@@ -903,6 +947,11 @@ extension TranscriptCollectionView {
                     self.publishAnchorReports()
                 }
             } else {
+                // A non-animated change supersedes any in-flight animation, so
+                // it drops that animation's token and releases the flag itself:
+                // the superseded completion is a no-op and can no longer do it.
+                keyboardFence.invalidate()
+                isAnimatingKeyboard = false
                 withProgrammaticScroll {
                     scrollHost.setOffsetY(targetOffsetY, animated: false)
                 }
@@ -928,7 +977,14 @@ extension TranscriptCollectionView {
             convergenceScheduled = false
             needsPostInteractionConverge = false
             needsDeferredUpdate = false
+            // Clearing the flag is what unblocks prefetching for the new
+            // session; invalidating the fence keeps the previous session's
+            // in-flight completion from clearing a flag the new session re-took.
+            prefetchFence.invalidate()
             isPrefetchingOlderHistory = false
+            // Stop warming the previous session's Markdown bodies; the detached
+            // parse loop cannot be cancelled otherwise.
+            prewarmTask?.cancel()
             prewarmedMarkdownIds.removeAll()
             _ = perform(anchor.handle(.reset, metrics: .empty))
         }
@@ -951,8 +1007,12 @@ extension TranscriptCollectionView {
                 }
             }
             guard !textsToWarm.isEmpty else { return }
-            Task.detached(priority: .utility) {
+            // Keep a handle so a session switch can stop the remaining parses;
+            // an un-cancellable loop would otherwise keep warming the previous
+            // session's bodies and cache entries after the switch.
+            prewarmTask = Task.detached(priority: .utility) {
                 for text in textsToWarm {
+                    if Task.isCancelled { return }
                     _ = StreamMarkdownEngine.parse(text, options: options)
                 }
             }
