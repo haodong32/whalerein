@@ -119,14 +119,18 @@ enum OnboardingBucketFixtures {
     }
 
     // MARK: - Cloud sign-in model builders
+    //
+    // Core owns every Cloud decision, so a fixture stages the presentation from
+    // the projection Core would publish instead of replaying a local reducer.
+    // The stub service carries that projection; the model reads it on init and
+    // the DEBUG-only `testStagePresentation` seam sets the transient OAuth
+    // phase and localized error the screen renders.
 
     /// Signed-out welcome model. `errorCode` covers the sign-in error banner;
     /// the phase stays `.signedOut` so the welcome page is still rendered.
     static func signedOutModel(errorCode: AppErrorCode? = nil) -> CloudSignInModel {
         let model = makeCloudModel()
-        if let errorCode {
-            model.apply(.signInFailed(errorCode))
-        }
+        model.testStagePresentation(errorCode: errorCode)
         return model
     }
 
@@ -134,48 +138,52 @@ enum OnboardingBucketFixtures {
         let model = makeCloudModel()
         switch phase {
         case .starting:
-            model.apply(.signInStarted)
+            model.testStagePresentation(phase: .starting)
         case .authorizing:
-            model.apply(.signInStarted)
-            model.apply(.authorizing)
+            model.testStagePresentation(phase: .authorizing, authPresented: true)
         case .completing:
-            model.apply(.signInStarted)
-            model.apply(.authorizing)
-            model.apply(.completionStarted)
+            model.testStagePresentation(phase: .completing, authPresented: true)
         case .restoring:
-            model.apply(.restoreStarted)
+            model.testStagePresentation(phase: .restoring)
         case .signedOut, .signedIn:
             break
         }
         return model
     }
 
-    /// Signed-in model with the directory pushed into `state`. A failed refresh
-    /// applied after a loaded read keeps the rows and raises `errorCode`.
+    /// Signed-in model with the directory state Core would project. A failed
+    /// refresh keeps the rows and raises `errorCode` with stale freshness.
     static func directoryModel(
         _ state: CloudDirectoryState,
         errorCode: AppErrorCode? = nil,
         logoutPending: Bool = false
     ) -> CloudSignInModel {
-        let model = makeCloudModel()
-        model.apply(.restored(account: account, logoutPending: logoutPending))
+        var projection = CloudCoreProjection()
+        projection.phase = .signedIn
+        projection.account = account
+        projection.logoutPending = logoutPending
         switch state {
         case .idle:
             break
         case .loading:
-            model.apply(.directoryStarted)
+            // No completed read yet: Core projects empty, not-fresh rows and
+            // the refresh control is disabled while the read is in flight.
+            let model = makeCloudModel(projection: projection)
+            model.isRefreshingDirectory = true
+            return model
         case .empty:
-            model.apply(.directoryLoaded([]))
+            projection.directoryFresh = true
         case .loaded(let hosts):
-            model.apply(.directoryLoaded(hosts))
+            projection.directory = hosts
+            projection.directoryFresh = errorCode == nil
         case .unavailable(let code):
-            model.apply(.directoryStarted)
-            model.apply(.directoryFailed(code))
+            // A failed read with no usable rows: Core projects no directory and
+            // not-fresh. The unavailable surface owns the message; the banner
+            // is reserved for a failed refresh that kept rows.
+            projection.directoryFresh = false
+            return makeCloudModel(projection: projection, directoryError: code)
         }
-        if let errorCode {
-            model.apply(.directoryFailed(errorCode))
-        }
-        return model
+        return makeCloudModel(projection: projection, errorCode: errorCode)
     }
 
     /// Model in the auto-connecting landing state. `CloudAutoConnectingView` is
@@ -188,11 +196,34 @@ enum OnboardingBucketFixtures {
         return model
     }
 
-    static func makeCloudModel() -> CloudSignInModel {
-        CloudSignInModel(
-            service: OnboardingStubCloudService(),
+    static func makeCloudModel(
+        projection: CloudCoreProjection = CloudCoreProjection(),
+        errorCode: AppErrorCode? = nil,
+        directoryError: AppErrorCode? = nil
+    ) -> CloudSignInModel {
+        let model = CloudSignInModel(
+            service: OnboardingStubCloudService(projection: projection),
             fence: CloudSignInFence(instanceId: "cloud-production", activationGeneration: 0)
         )
+        if errorCode != nil || directoryError != nil {
+            model.testStagePresentation(
+                errorCode: errorCode,
+                directoryError: directoryError
+            )
+        }
+        return model
+    }
+
+    /// The Cloud projection a signed-in settings screen renders.
+    static func cloudProjection(
+        account: CloudAccount?,
+        logoutPending: Bool = false
+    ) -> CloudCoreProjection {
+        var projection = CloudCoreProjection()
+        projection.phase = account == nil ? .signedOut : .signedIn
+        projection.account = account
+        projection.logoutPending = logoutPending
+        return projection
     }
 
     // MARK: - Service selection
@@ -767,6 +798,14 @@ private enum OnboardingCameraStandInPreview {
 /// returns a fixed value and is never driven by a test.
 @MainActor
 final class OnboardingStubCloudService: CloudAccountService {
+    /// The projection Core would publish for this fixture. The model reads it
+    /// on init; no snapshot drives a stub operation.
+    var cloudProjection: CloudCoreProjection
+
+    init(projection: CloudCoreProjection = CloudCoreProjection()) {
+        self.cloudProjection = projection
+    }
+
     func cloudAuthStart() async throws -> CloudAuthAttempt {
         CloudAuthAttempt(
             url: URL(string: "https://auth.example.com/authorize?state=fixture-state")!,

@@ -58,6 +58,10 @@ final class CloudSignInModel {
     /// and the freshness; the controller publishes its completion in one
     /// transition, so this never gates a decision.
     var isRefreshingDirectory = false
+    /// A directory read failed while no rows were retained. The unavailable
+    /// surface renders this code; the banner stays reserved for a failed
+    /// refresh that kept rows, matching the previous single-message surface.
+    var directoryReadErrorCode: AppErrorCode?
     /// Presentation-only connect marker: Core publishes the connect result in
     /// one transition, so the row progress is local UI.
     var connectingHostId: String?
@@ -135,6 +139,7 @@ final class CloudSignInModel {
         guard projection.phase == .signedIn else { return .idle }
         if !projection.directory.isEmpty { return .loaded(projection.directory) }
         if isRefreshingDirectory { return .loading }
+        if let directoryReadErrorCode { return .unavailable(directoryReadErrorCode) }
         if let errorCode { return .unavailable(errorCode) }
         return projection.directoryFresh ? .empty : .loading
     }
@@ -202,6 +207,7 @@ final class CloudSignInModel {
         removingHostId = nil
         isLoadingDevices = false
         devicesErrorCode = nil
+        directoryReadErrorCode = nil
     }
 
     // MARK: - Restore
@@ -488,3 +494,29 @@ final class CloudSignInModel {
         (error as? SessionServiceError)?.code ?? .internalError
     }
 }
+
+#if DEBUG
+extension CloudSignInModel {
+    /// Snapshot-fixture seam: stage a deterministic presentation state without
+    /// an OAuth sheet or a Core dispatch.
+    ///
+    /// Debug builds only. The release surface keeps every presentation flag
+    /// private, so a production caller can only reach these states through
+    /// `signIn`/`signOut`/the pushed Core projection.
+    func testStagePresentation(
+        phase: CloudSignInPhase? = nil,
+        errorCode: AppErrorCode? = nil,
+        directoryError: AppErrorCode? = nil,
+        authPresented: Bool = false,
+        isSigningOut: Bool = false,
+        signOutErrorCode: AppErrorCode? = nil
+    ) {
+        transientPhase = phase
+        self.errorCode = errorCode
+        directoryReadErrorCode = directoryError
+        self.authPresented = authPresented
+        self.isSigningOut = isSigningOut
+        self.signOutErrorCode = signOutErrorCode
+    }
+}
+#endif

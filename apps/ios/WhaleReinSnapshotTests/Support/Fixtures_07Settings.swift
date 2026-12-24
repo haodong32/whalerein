@@ -219,12 +219,21 @@ enum SettingsBucketFixtures {
         logoutPending: Bool = false,
         isSigningOut: Bool = false
     ) -> CloudSignInModel {
+        // Core owns the Cloud projection, so the fixture stages the exact
+        // projection the settings surface renders instead of replaying a local
+        // reducer. The bridge parameter stays so every settings fixture uses one
+        // signature; this model performs no dispatch.
+        _ = bridge
         let model = CloudSignInModel(
-            service: bridge,
+            service: OnboardingStubCloudService(
+                projection: OnboardingBucketFixtures.cloudProjection(
+                    account: account,
+                    logoutPending: logoutPending
+                )
+            ),
             fence: CloudSignInFence(instanceId: "cloud-production", activationGeneration: 0)
         )
-        model.apply(.restored(account: account, logoutPending: logoutPending))
-        model.isSigningOut = isSigningOut
+        model.testStagePresentation(isSigningOut: isSigningOut)
         return model
     }
 

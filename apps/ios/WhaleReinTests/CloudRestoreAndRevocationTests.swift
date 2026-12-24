@@ -265,6 +265,33 @@ struct CloudRestoreAndRevocationTests {
         #expect(cloud.autoOpenedHostId == nil)
     }
 
+    @Test("a first directory failure owns one unavailable surface, not a banner")
+    func firstDirectoryFailureShowsOnlyUnavailable() async throws {
+        let fake = FakeCloudAccountService()
+        fake.account = CloudTestFixtures.account
+        fake.hosts = []
+        let cloud = CloudTestFixtures.model(fake)
+        await cloud.restore(allowAutoRoute: false)
+        #expect(cloud.directory == .empty)
+
+        fake.hostsError = SessionServiceError(.timeout)
+        await cloud.refreshDirectory()
+
+        #expect(cloud.directory == .unavailable(.timeout))
+        #expect(
+            cloud.errorCode == nil,
+            "the unavailable surface carries the message; the banner is for retained rows"
+        )
+        #expect(cloud.directoryErrorKey == nil)
+        #expect(!cloud.isDirectoryFresh)
+
+        // A successful read restores the empty surface and clears the failure.
+        fake.hostsError = nil
+        await cloud.refreshDirectory()
+        #expect(cloud.directory == .empty)
+        #expect(cloud.isDirectoryFresh)
+    }
+
     @Test("a failed directory refresh blocks Host actions while retaining rows")
     func failedDirectoryRefreshBlocksHostActions() async throws {
         let fake = FakeCloudAccountService()

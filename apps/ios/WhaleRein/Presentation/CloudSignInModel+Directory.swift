@@ -60,6 +60,7 @@ extension CloudSignInModel {
                 return
             }
             errorCode = nil
+            directoryReadErrorCode = nil
             guard allowAutoRoute, projection.phase == .signedIn else { return }
             await land()
         } catch {
@@ -69,7 +70,16 @@ extension CloudSignInModel {
                 return
             }
             guard projection.phase == .signedIn else { return }
-            errorCode = Self.code(for: error)
+            let code = Self.code(for: error)
+            if projection.directory.isEmpty {
+                // No usable rows: the unavailable surface owns the message.
+                directoryReadErrorCode = code
+                errorCode = nil
+            } else {
+                // Retained rows stay visible; the banner reports the failure.
+                directoryReadErrorCode = nil
+                errorCode = code
+            }
         }
     }
 
