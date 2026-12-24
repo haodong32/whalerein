@@ -217,9 +217,79 @@ fn composer_projection_reflects_every_capability() {
 fn delivery_selection_falls_back_when_the_old_choice_disappears() {
     let caps = capabilities(&["ENQUEUE_AFTER_RUN"], false);
     let projection = CapabilityProjection::from_session(Some(&caps));
-    let selection = projection.delivery_selection(false, Some(AppDeliveryChoice::Steer));
+    let selection = projection.delivery_selection(
+        false,
+        Some(AppDeliveryChoice::Steer),
+        AppDeliveryChoice::Queue,
+    );
     assert_eq!(selection.selected, Some(AppDeliveryChoice::Queue));
     assert_eq!(selection.choices, vec![AppDeliveryChoice::Queue]);
+}
+
+#[test]
+fn effective_running_delivery_is_a_table() {
+    use AppDeliveryChoice::{Queue, Send, Steer};
+    // (preference, advertised running modes, expected)
+    let cases: &[(AppDeliveryChoice, &[AppDeliveryChoice], AppDeliveryChoice)] = &[
+        // The configured preference wins when the source advertises it.
+        (Queue, &[Queue, Steer], Queue),
+        (Steer, &[Queue, Steer], Steer),
+        // A preference the source does not advertise falls back to the
+        // projected default (queue first), never to an unavailable mode.
+        (Steer, &[Queue], Queue),
+        (Send, &[Queue, Steer], Queue),
+        // Only steer advertised: the default is steer.
+        (Queue, &[Steer], Steer),
+        (Steer, &[Steer], Steer),
+        // Nothing advertised: the native queue is the last resort.
+        (Steer, &[], Queue),
+        (Queue, &[], Queue),
+    ];
+    for (preference, choices, expected) in cases {
+        assert_eq!(
+            effective_running_delivery(*preference, choices),
+            *expected,
+            "preference {preference:?} with choices {choices:?}"
+        );
+    }
+}
+
+#[test]
+fn effective_idle_delivery_is_a_table() {
+    use AppDeliveryChoice::{Queue, Send, Steer};
+    let cases: &[(&[AppDeliveryChoice], AppDeliveryChoice)] = &[
+        (&[Queue, Send, Steer], Send),
+        (&[Queue, Send], Send),
+        // Start-if-idle is not advertised: the projected default wins.
+        (&[Queue, Steer], Queue),
+        (&[Queue], Queue),
+        (&[Steer], Steer),
+        (&[Send], Send),
+        // Nothing advertised: the native queue is the last resort.
+        (&[], Queue),
+    ];
+    for (choices, expected) in cases {
+        assert_eq!(
+            effective_idle_delivery(choices),
+            *expected,
+            "choices {choices:?}"
+        );
+    }
+}
+
+#[test]
+fn delivery_selection_projects_the_effective_running_and_idle_modes() {
+    let caps = capabilities(&["START_IF_IDLE", "ENQUEUE_AFTER_RUN", "STEER"], true);
+    let projection = CapabilityProjection::from_session(Some(&caps));
+    let idle = projection.delivery_selection(false, None, AppDeliveryChoice::Steer);
+    assert_eq!(idle.running, Some(AppDeliveryChoice::Steer));
+    assert_eq!(idle.idle, Some(AppDeliveryChoice::Send));
+    let running = projection.delivery_selection(true, None, AppDeliveryChoice::Steer);
+    assert_eq!(running.running, Some(AppDeliveryChoice::Steer));
+    assert_eq!(
+        running.choices,
+        vec![AppDeliveryChoice::Queue, AppDeliveryChoice::Steer]
+    );
 }
 
 #[test]

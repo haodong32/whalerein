@@ -27,7 +27,9 @@ use crate::app_state::error::{AppError, AppResult, ErrorCode};
 use crate::app_state::observer::{
     AppEvent, AppEventReceiver, AppObserver, ObserverHub, SubscriptionHandle,
 };
-use crate::app_state::policy::resolve_delivery;
+use crate::app_state::policy::{
+    effective_idle_delivery, effective_running_delivery, resolve_delivery, CapabilityProjection,
+};
 use crate::app_state::scope::ScopeToken;
 use crate::app_state::snapshot::{
     AccessState, AppAttachmentDescriptor, AppCachedMessageEvidence, AppCommandStatus,
@@ -1167,10 +1169,16 @@ impl AppController {
             AppAction::LoadOlderHistory => self.load_older_history().await,
             AppAction::LoadCachedHistory => self.load_cached_history().await,
             AppAction::SetDelivery { delivery } => self.set_delivery(delivery),
+            AppAction::SetDefaultRunningDelivery { delivery } => {
+                self.set_default_running_delivery(delivery)
+            }
             AppAction::LoadDraft { session } => self.load_draft(&session).await,
             AppAction::SaveDraft { session, text } => self.save_draft(&session, &text).await,
             AppAction::ClearDraft { session } => self.clear_draft(&session).await,
             AppAction::SendMessage { text, delivery } => self.send_message(&text, delivery).await,
+            AppAction::ResendMessage { text, item_id } => {
+                self.resend_message(&text, item_id.as_deref()).await
+            }
             AppAction::Interrupt => self.interrupt().await,
             AppAction::RefreshCommand => self.refresh_command().await,
             AppAction::DiscardLocalItem { item_id } => {

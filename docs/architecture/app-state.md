@@ -121,7 +121,7 @@ reloading it.
 | --- | --- | --- |
 | `ShellStore` | Auth/pairing, Hosts, active Host, recovery signals, retained operations, Cloud account | `AuthState`, `HostRow[]`, `RecoverySignal[]`, retained/pending operations, `CloudSnapshot`, `PairingSnapshot` |
 | `SessionListStore` | Host-scoped inventory, sort, filter, workspace grouping | sorted `SessionRow[]`, `WorkspaceGroupView[]`, cached/archived flags |
-| `ConversationStore` | History + live merge, optimistic sends, queue, approvals, questions | `generation` for the open lifecycle, `TimelineItem[]`, `LivePreview`, composer/delivery, `QueueView`, `ApprovalItem[]`, `QuestionsView` |
+| `ConversationStore` | History + live merge, optimistic sends, queue, approvals, questions, the instance-level running-delivery preference | `generation` for the open lifecycle, `TimelineItem[]`, `LivePreview`, composer/delivery (including the effective running/idle modes), `QueueView`, `ApprovalItem[]`, `QuestionsView` |
 | `SessionManagementStore` | Active catalog/model, session-keyed inspection (details/model), Agents, create/fork/select, retained mutation outcome | `ModelCatalogView`, `ModelPickerView`, `EffectiveModelView`, `inspection` details/model projection, session detail/Agents, mutation states, `retained_mutation` |
 | `AttachmentStore` | Verified downloads, export outcome and described metadata | `AttachmentTransfer[]` with progress and verified result, attachment descriptors |
 | `DiagnosticsStore` | Redacted capture and export | exact document text/bytes, Host report, capture id, sizes, export path |
@@ -147,7 +147,7 @@ shell-side restoration is needed.
 
 | Policy | Decision |
 | --- | --- |
-| Delivery | Queue first when advertised; start-if-idle only while idle; steer only when advertised; a legacy peer gets queue + idle send, never steer. |
+| Delivery | Queue first when advertised; start-if-idle only while idle; steer only when advertised; a legacy peer gets queue + idle send, never steer. The effective running mode is the instance's configured running preference when the source advertises it, else the source's projected default, else queue; the effective idle mode is start-if-idle when advertised, else the projected default, else queue. Both rules live in `policy` and are read by the projection and `ResendMessage`. |
 | Effective effort | An explicit choice wins; otherwise the model's catalog `default_effort`. |
 | Catalog fingerprint | Stable structural identity; a selection is rejected as `stale_catalog` when the loaded catalog no longer contains it. |
 | Timeline merge | Committed items ordered by authored time; optimistic items stay last; reconciliation prefers the committed `delivery_id`, then identical user text. |
@@ -192,6 +192,10 @@ above:
   `ExportDiagnostics`;
 - `RecoverRetainedSend` (Settings/reconnect paths without an open
   conversation) and `ReadHistoryMessage` (one exact scoped reference);
+- `SetDefaultRunningDelivery` (the shell forwards the preference it read from
+  its own configuration; unscoped, so it applies with no open conversation) and
+  `ResendMessage` (Core picks the delivery mode, replaces the failed row only
+  after a queued send is accepted, and restores a lost draft);
 - `LoadCachedMessageCount` for cold-launch routing evidence;
 - `LoadRetainedOperations`, `RecoverPendingCommand`, `DescribeAttachment` and
   every session-management read.

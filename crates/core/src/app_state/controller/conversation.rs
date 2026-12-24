@@ -3,6 +3,15 @@
 use super::*;
 use crate::app_state::stores::op_fence::OpToken;
 
+/// Extra bookkeeping a resend carries through the shared send pipeline.
+struct ResendRequest {
+    /// The failed optimistic row the user retried, when the shell knew it.
+    item_id: Option<String>,
+    /// Whether the Agent was running when the resend started. A queued resend
+    /// discards the stale row only while the original turn still runs.
+    was_running: bool,
+}
+
 pub(super) fn command_handle_failure(handle: &CommandHandle) -> Option<AppError> {
     crate::app_state::stores::conversation::command_handle_failure(handle)
 }
@@ -622,6 +631,15 @@ impl AppController {
         Ok(())
     }
 
+    pub(super) fn set_default_running_delivery(
+        &self,
+        delivery: AppDeliveryChoice,
+    ) -> AppResult<()> {
+        self.shared
+            .update(|state| state.conversation.set_default_running_delivery(delivery));
+        Ok(())
+    }
+
     pub(super) async fn send_message(
         &self,
         text: &str,
@@ -633,14 +651,82 @@ impl AppController {
         }
         let (capabilities, running) = self.capabilities();
         let delivery = resolve_delivery(delivery, capabilities.as_ref(), running)?;
+        self.submit_message(&session, generation, text, delivery, None)
+            .await
+    }
+
+    /// Resend one failed submission through the same pipeline as a composer
+    /// send. Core owns the delivery rule: the running policy while the Agent is
+    /// running, otherwise the idle policy.
+    pub(super) async fn resend_message(&self, text: &str, item_id: Option<&str>) -> AppResult<()> {
+        let (session, generation) = self.session_scope()?;
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(AppError::new(ErrorCode::InvalidInput));
+        }
+        let (capabilities, running) = self.capabilities();
+        let preference = self.default_running_delivery();
+        let projection = CapabilityProjection::from_session(capabilities.as_ref());
+        let choices = projection.delivery_choices(running);
+        let delivery = if running {
+            effective_running_delivery(preference, &choices)
+        } else {
+            effective_idle_delivery(&choices)
+        };
+        self.submit_message(
+            &session,
+            generation,
+            text,
+            delivery,
+            Some(ResendRequest {
+                item_id: item_id.map(str::to_owned),
+                was_running: running,
+            }),
+        )
+        .await
+    }
+
+    fn default_running_delivery(&self) -> AppDeliveryChoice {
+        self.shared
+            .state
+            .lock()
+            .expect("app state")
+            .conversation
+            .default_running_delivery()
+    }
+
+    /// One send implementation shared by the composer and a resend.
+    ///
+    /// `resend` carries the failed row the user retried and the running state
+    /// observed before the submission; it only changes what happens after the
+    /// receipt settles and how a failure recovers the text.
+    async fn submit_message(
+        &self,
+        session: &SessionRef,
+        generation: u64,
+        text: &str,
+        delivery: AppDeliveryChoice,
+        resend: Option<ResendRequest>,
+    ) -> AppResult<()> {
+        let explicit_send = resend.is_none();
+        let can_read_queue = self
+            .capabilities()
+            .0
+            .as_ref()
+            .is_none_or(|caps| caps.pending_queue_read);
         let now = self.shared.clock.now_unix_ms();
         let operation_id = crate::api::Core::new_command_id();
         let Some(client_id) = self.shared.mutate_mut(|state| {
-            if !state.conversation.is_current(generation, &session) {
+            if !state.conversation.is_current(generation, session) {
                 return None;
             }
             state.conversation.set_delivery(delivery);
-            state.conversation.clear_draft();
+            if explicit_send {
+                // The text being sent is the composer draft. A resend's text
+                // comes from a failed row instead and must never clear a draft
+                // the user is still editing.
+                state.conversation.clear_draft();
+            }
             let client_id = state.conversation.begin_send(text, now, delivery);
             state
                 .conversation
@@ -649,7 +735,9 @@ impl AppController {
         }) else {
             return Err(AppError::new(ErrorCode::NotOpen));
         };
-        let _ = self.shared.backend.clear_draft(&session.key()).await;
+        if explicit_send {
+            let _ = self.shared.backend.clear_draft(&session.key()).await;
+        }
         match self
             .shared
             .backend
@@ -662,16 +750,38 @@ impl AppController {
             .await
         {
             Ok(handle) => {
+                // A queued resend never reuses the failed bubble, so the stale
+                // row is dropped only once the replacement is accepted, and only
+                // while the Agent is still running (a queued row behind an
+                // active turn is the case the old shell-side orchestration
+                // handled).
+                let discard_after_accept = resend.as_ref().and_then(|resend| {
+                    if delivery == AppDeliveryChoice::Queue && resend.was_running {
+                        resend.item_id.as_deref()
+                    } else {
+                        None
+                    }
+                });
                 let (result, snapshots) = self.shared.mutate(|state| {
-                    if state.conversation.session() != Some(&session)
+                    if state.conversation.session() != Some(session)
                         || !state.conversation.accepts_send_receipt(&client_id)
                     {
                         return None;
                     }
                     let should_interrupt =
                         state.conversation.apply_send_receipt(&client_id, &handle);
+                    if let Some(item_id) = discard_after_accept {
+                        let status = state.conversation.command_status();
+                        if matches!(
+                            status,
+                            AppCommandStatus::Accepted | AppCommandStatus::Settled
+                        ) && state.conversation.is_local_failed_item(item_id)
+                        {
+                            state.conversation.discard_local_item(item_id);
+                        }
+                    }
                     let conv = state.conversation.snapshot();
-                    super::sync_session_list_from_conversation(state, &session, &conv);
+                    super::sync_session_list_from_conversation(state, session, &conv);
                     Some((state.conversation.command_status(), should_interrupt))
                 });
                 let mut should_interrupt = false;
@@ -680,7 +790,7 @@ impl AppController {
                     self.shared.publish(
                         snapshots,
                         vec![LiveDelta::CommandSettled {
-                            session,
+                            session: session.clone(),
                             status,
                             command_id: Some(handle.command_id.clone()),
                             message_id: handle.message_id.clone(),
@@ -689,11 +799,7 @@ impl AppController {
                 }
                 if should_interrupt {
                     let _ = self.interrupt().await;
-                } else if delivery == AppDeliveryChoice::Queue
-                    && capabilities
-                        .as_ref()
-                        .is_none_or(|caps| caps.pending_queue_read)
-                {
+                } else if delivery == AppDeliveryChoice::Queue && can_read_queue {
                     let _ = self.refresh_queue().await;
                 }
                 Ok(())
@@ -705,14 +811,14 @@ impl AppController {
                 // (and run the deferred interrupt) instead of stranding the
                 // command banner in Submitted forever.
                 let (converged, snapshots) = self.shared.mutate(|state| {
-                    if state.conversation.session() != Some(&session) {
+                    if state.conversation.session() != Some(session) {
                         return None;
                     }
                     let should_interrupt = state
                         .conversation
                         .converge_send_after_live_commit(&client_id)?;
                     let conv = state.conversation.snapshot();
-                    super::sync_session_list_from_conversation(state, &session, &conv);
+                    super::sync_session_list_from_conversation(state, session, &conv);
                     Some(should_interrupt)
                 });
                 if let Some(should_interrupt) = converged {
@@ -736,46 +842,58 @@ impl AppController {
                     _ => None,
                 };
                 let error = AppError::from(error);
-                let kept_draft = self.shared.mutate_mut(|state| {
+                let restore = self.shared.mutate_mut(|state| {
                     // A pause bumps the open generation while keeping the same
                     // conversation and its optimistic send; settle that send
                     // against the same open session. A close/reopen resets
                     // `sends`, so a stale receipt cannot settle the new opening.
-                    let current = state.conversation.session() == Some(&session);
-                    match quota_retry_at {
-                        Some(retry_at) if current => {
-                            if !state.conversation.has_in_flight_send(&client_id) {
-                                return Some((text.to_owned(), false));
-                            }
-                            state
-                                .conversation
-                                .fail_send_quota(&client_id, &error, retry_at, text);
-                            super::sync_conversation_session_list(state, &session);
-                            let draft = state
-                                .conversation
-                                .snapshot()
-                                .draft
-                                .filter(|draft| !draft.is_empty())
-                                .unwrap_or_else(|| text.to_owned());
-                            Some((draft, true))
+                    let same_session = state.conversation.session() == Some(session);
+                    let in_flight =
+                        same_session && state.conversation.has_in_flight_send(&client_id);
+                    if in_flight {
+                        match quota_retry_at {
+                            Some(retry_at) => state.conversation.fail_send_quota(
+                                &client_id,
+                                &error,
+                                retry_at,
+                                explicit_send.then_some(text),
+                            ),
+                            None => state.conversation.fail_send(&client_id, &error),
                         }
-                        Some(_) => {
-                            // The original open generation is gone. Keep the
-                            // typed text for that session rather than a newly
-                            // opened one.
-                            Some((text.to_owned(), false))
-                        }
-                        None => {
-                            if current && state.conversation.has_in_flight_send(&client_id) {
-                                state.conversation.fail_send(&client_id, &error);
-                                super::sync_conversation_session_list(state, &session);
-                            }
-                            None
-                        }
+                        super::sync_conversation_session_list(state, session);
                     }
+                    // Decide whether the submission's text must also survive in
+                    // the composer draft. An explicit send keeps the quota
+                    // path's restore and otherwise leaves the text in the failed
+                    // bubble; a resend restores it whenever no local bubble owns
+                    // it yet, and never overwrites a draft already present.
+                    let wants_draft = if explicit_send {
+                        quota_retry_at.is_some()
+                    } else {
+                        !same_session || !state.conversation.has_local_bubble_owning_text(text)
+                    };
+                    if !wants_draft {
+                        return None;
+                    }
+                    if same_session && state.conversation.draft_is_empty() {
+                        state.conversation.set_draft(Some(text.to_owned()));
+                    }
+                    let draft = if in_flight {
+                        // A user draft typed while the submission was in flight
+                        // wins over the submitted text, as before.
+                        state
+                            .conversation
+                            .draft()
+                            .filter(|draft| !draft.is_empty())
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| text.to_owned())
+                    } else {
+                        text.to_owned()
+                    };
+                    Some((draft, explicit_send && same_session && in_flight))
                 });
-                if let Some((draft, current)) = kept_draft {
-                    if current {
+                if let Some((draft, unconditional)) = restore {
+                    if unconditional {
                         let _ = self.shared.backend.save_draft(&session.key(), &draft).await;
                     } else {
                         let existing = self

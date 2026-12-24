@@ -8146,6 +8146,393 @@ async fn a_quota_block_never_overwrites_a_newer_draft_and_other_failures_set_no_
     );
 }
 
+/// Seed one locally failed composer row and return its item id.
+fn seed_failed_user_row(controller: &AppController, text: &str) -> String {
+    let mut item_id = String::new();
+    controller.update_state(|state| {
+        let client_id = state
+            .conversation
+            .begin_send(text, 1, AppDeliveryChoice::Send);
+        state
+            .conversation
+            .fail_send(&client_id, &AppError::from_code("unavailable"));
+        item_id = client_id;
+    });
+    item_id
+}
+
+fn delivery_capabilities(modes: &[&str]) -> crate::api::SessionCapabilities {
+    crate::api::SessionCapabilities {
+        delivery_modes: modes.iter().map(|mode| (*mode).to_owned()).collect(),
+        interrupt: true,
+        ..crate::api::SessionCapabilities::default()
+    }
+}
+
+#[tokio::test]
+async fn a_running_queue_preference_resend_queues_and_discards_the_failed_row() {
+    let (controller, _) = scenario_controller("conversation.running-tools");
+    assert!(conversation(&controller).running);
+    controller
+        .dispatch(AppAction::SetDefaultRunningDelivery {
+            delivery: AppDeliveryChoice::Queue,
+        })
+        .await
+        .expect("preference");
+    assert_eq!(
+        conversation(&controller).delivery.running,
+        Some(AppDeliveryChoice::Queue)
+    );
+
+    let item_id = seed_failed_user_row(&controller, "retry me");
+    assert!(conversation(&controller)
+        .timeline
+        .iter()
+        .any(|item| item.item_id == item_id && item.state == ItemState::Failed));
+
+    controller
+        .dispatch(AppAction::ResendMessage {
+            text: "retry me".to_owned(),
+            item_id: Some(item_id.clone()),
+        })
+        .await
+        .expect("resend");
+
+    let snapshot = conversation(&controller);
+    assert_eq!(
+        snapshot.command.delivery,
+        Some(AppDeliveryChoice::Queue),
+        "a running Agent with the queue preference queues the resend"
+    );
+    assert!(
+        !snapshot.timeline.iter().any(|item| item.item_id == item_id),
+        "the accepted queued resend replaces the stale failed row"
+    );
+    assert!(
+        snapshot
+            .timeline
+            .iter()
+            .all(|item| item.state != ItemState::Failed),
+        "no failed bubble survives an accepted resend"
+    );
+}
+
+#[tokio::test]
+async fn a_running_steer_preference_resend_steers_in_place() {
+    let (controller, _) = scenario_controller("conversation.running-tools");
+    controller
+        .dispatch(AppAction::SetDefaultRunningDelivery {
+            delivery: AppDeliveryChoice::Steer,
+        })
+        .await
+        .expect("preference");
+    assert_eq!(
+        conversation(&controller).delivery.running,
+        Some(AppDeliveryChoice::Steer)
+    );
+
+    let item_id = seed_failed_user_row(&controller, "retry me");
+    controller
+        .dispatch(AppAction::ResendMessage {
+            text: "retry me".to_owned(),
+            item_id: Some(item_id),
+        })
+        .await
+        .expect("resend");
+
+    let snapshot = conversation(&controller);
+    assert_eq!(
+        snapshot.command.delivery,
+        Some(AppDeliveryChoice::Steer),
+        "a running Agent with the steer preference steers the resend"
+    );
+    let retried: Vec<_> = snapshot
+        .timeline
+        .iter()
+        .filter(|item| {
+            item.blocks.iter().any(|block| {
+                matches!(
+                    &block.payload,
+                    crate::app_state::snapshot::BlockPayload::Text { text } if text == "retry me"
+                )
+            })
+        })
+        .collect();
+    assert_eq!(retried.len(), 1, "the failed bubble is retried in place");
+    assert_eq!(retried[0].state, ItemState::Committed);
+}
+
+#[tokio::test]
+async fn a_resend_falls_back_when_the_source_does_not_offer_the_preference() {
+    let (controller, _) = scenario_controller("conversation.running-tools");
+    // The Host now only advertises the native queue while running.
+    controller.update_state(|state| {
+        state
+            .conversation
+            .apply_capabilities(Some(delivery_capabilities(&["ENQUEUE_AFTER_RUN"])), true)
+    });
+    controller
+        .dispatch(AppAction::SetDefaultRunningDelivery {
+            delivery: AppDeliveryChoice::Steer,
+        })
+        .await
+        .expect("preference");
+
+    let snapshot = conversation(&controller);
+    assert_eq!(
+        snapshot.delivery.running,
+        Some(AppDeliveryChoice::Queue),
+        "the projection falls back to the projected default"
+    );
+    controller
+        .dispatch(AppAction::ResendMessage {
+            text: "fallback".to_owned(),
+            item_id: None,
+        })
+        .await
+        .expect("resend");
+    let snapshot = conversation(&controller);
+    assert_eq!(
+        snapshot.command.delivery,
+        Some(AppDeliveryChoice::Queue),
+        "an unadvertised preference falls back to the projected default"
+    );
+}
+
+#[tokio::test]
+async fn an_idle_resend_uses_the_idle_send_rule() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    assert!(!conversation(&controller).running);
+    controller
+        .dispatch(AppAction::SetDefaultRunningDelivery {
+            delivery: AppDeliveryChoice::Queue,
+        })
+        .await
+        .expect("preference");
+    assert_eq!(
+        conversation(&controller).delivery.idle,
+        Some(AppDeliveryChoice::Send)
+    );
+    controller
+        .dispatch(AppAction::ResendMessage {
+            text: "idle retry".to_owned(),
+            item_id: None,
+        })
+        .await
+        .expect("resend");
+    assert_eq!(
+        conversation(&controller).command.delivery,
+        Some(AppDeliveryChoice::Send),
+        "an idle resend starts a turn instead of queueing"
+    );
+}
+
+#[tokio::test]
+async fn a_rejected_queued_resend_keeps_the_failed_row() {
+    let behavior = crate::app_state::scenario::ScenarioBehavior {
+        send_rejected: true,
+        ..Default::default()
+    };
+    let controller = scenario_controller_with_behavior("conversation.running-tools", behavior);
+    controller
+        .dispatch(AppAction::SetDefaultRunningDelivery {
+            delivery: AppDeliveryChoice::Queue,
+        })
+        .await
+        .expect("preference");
+    let item_id = seed_failed_user_row(&controller, "retry me");
+    controller
+        .dispatch(AppAction::ResendMessage {
+            text: "retry me".to_owned(),
+            item_id: Some(item_id.clone()),
+        })
+        .await
+        .expect("resend");
+
+    let snapshot = conversation(&controller);
+    assert_eq!(
+        snapshot.command.status,
+        AppCommandStatus::Rejected,
+        "the Host rejected the queued resend"
+    );
+    assert!(
+        snapshot
+            .timeline
+            .iter()
+            .any(|item| item.item_id == item_id && item.state == ItemState::Failed),
+        "a rejected resend must keep the only copy of the text"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_queued_resend_restores_the_draft_without_losing_the_text() {
+    let mut backend = BarrierBackend::new();
+    backend.send_failure = SendFailure::Error;
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    let session = SessionRef::new("host", "session-1");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open");
+    controller.update_state(|state| {
+        state.conversation.apply_capabilities(
+            Some(delivery_capabilities(&["ENQUEUE_AFTER_RUN", "STEER"])),
+            true,
+        )
+    });
+    controller
+        .dispatch(AppAction::SetDefaultRunningDelivery {
+            delivery: AppDeliveryChoice::Queue,
+        })
+        .await
+        .expect("preference");
+    backend.send_release.notify_one();
+
+    let error = controller
+        .dispatch(AppAction::ResendMessage {
+            text: "retry me".to_owned(),
+            item_id: None,
+        })
+        .await
+        .expect_err("the send lane fails");
+    assert_eq!(error.code, ErrorCode::Unavailable);
+    let snapshot = conversation(&controller);
+    assert_eq!(
+        snapshot.command.delivery,
+        Some(AppDeliveryChoice::Queue),
+        "the resend used the running queue rule"
+    );
+    assert!(
+        snapshot
+            .timeline
+            .iter()
+            .all(|item| item.state != ItemState::Failed),
+        "a queued submission never inserts an optimistic bubble"
+    );
+    assert_eq!(
+        snapshot.draft.as_deref(),
+        Some("retry me"),
+        "the failed resend returns the text to the composer"
+    );
+    assert_eq!(
+        controller.read_draft(&session).await.expect("read draft"),
+        Some("retry me".to_owned()),
+        "the text is persisted so a reopen cannot lose it"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_resend_never_overwrites_an_existing_draft() {
+    let mut backend = BarrierBackend::new();
+    backend.send_failure = SendFailure::Error;
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    let session = SessionRef::new("host", "session-1");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open");
+    controller.update_state(|state| {
+        state
+            .conversation
+            .apply_capabilities(Some(delivery_capabilities(&["ENQUEUE_AFTER_RUN"])), true)
+    });
+    controller
+        .dispatch(AppAction::SaveDraft {
+            session: session.clone(),
+            text: "work in progress".to_owned(),
+        })
+        .await
+        .expect("save draft");
+    backend.send_release.notify_one();
+
+    controller
+        .dispatch(AppAction::ResendMessage {
+            text: "retry me".to_owned(),
+            item_id: None,
+        })
+        .await
+        .expect_err("the send lane fails");
+    assert_eq!(
+        conversation(&controller).draft.as_deref(),
+        Some("work in progress"),
+        "the user's draft wins over a failed resend's text"
+    );
+    assert_eq!(
+        controller.read_draft(&session).await.expect("read draft"),
+        Some("work in progress".to_owned())
+    );
+}
+
+#[tokio::test]
+async fn a_resend_rejects_empty_text_without_creating_a_submission() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    let before = conversation(&controller).timeline.len();
+    let error = controller
+        .dispatch(AppAction::ResendMessage {
+            text: "   ".to_owned(),
+            item_id: None,
+        })
+        .await
+        .expect_err("empty resend");
+    assert_eq!(error.code, ErrorCode::InvalidInput);
+    let snapshot = conversation(&controller);
+    assert_eq!(snapshot.timeline.len(), before);
+    assert_eq!(snapshot.command.status, AppCommandStatus::Idle);
+}
+
+#[tokio::test]
+async fn set_default_running_delivery_updates_the_projection_and_survives_a_reopen() {
+    let (controller, _) = scenario_controller("conversation.running-tools");
+    let session = SessionRef::new("host-local", "session-running");
+    controller
+        .dispatch(AppAction::CloseConversation)
+        .await
+        .expect("close");
+    assert!(conversation(&controller).session.is_none());
+    // Unscoped: the preference applies with no open conversation.
+    controller
+        .dispatch(AppAction::SetDefaultRunningDelivery {
+            delivery: AppDeliveryChoice::Steer,
+        })
+        .await
+        .expect("preference");
+    assert_eq!(
+        conversation(&controller).delivery.running,
+        Some(AppDeliveryChoice::Queue),
+        "a closed conversation advertises no steer mode from its source yet"
+    );
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("reopen");
+    assert_eq!(
+        conversation(&controller).delivery.running,
+        Some(AppDeliveryChoice::Steer),
+        "the instance preference survives close/open"
+    );
+    controller
+        .dispatch(AppAction::PauseConversation)
+        .await
+        .expect("pause");
+    controller
+        .dispatch(AppAction::ReconnectConversation)
+        .await
+        .expect("reconnect");
+    assert_eq!(
+        conversation(&controller).delivery.running,
+        Some(AppDeliveryChoice::Steer),
+        "the instance preference survives pause and reconnect"
+    );
+}
+
 #[tokio::test]
 async fn cloud_sign_out_clears_cloud_hosts_and_reports_default_host_reset() {
     let mut backend = BarrierBackend::new();

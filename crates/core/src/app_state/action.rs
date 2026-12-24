@@ -162,6 +162,12 @@ pub enum AppAction {
     CancelWait,
     /// Change the composer delivery mode.
     SetDelivery { delivery: AppDeliveryChoice },
+    /// Persist the instance's default delivery mode while the Agent is running.
+    ///
+    /// The shell reads this preference from its own configuration and forwards
+    /// it on activation and whenever the user changes it; Core never reads the
+    /// shell's config file. Unscoped: it applies with no open conversation.
+    SetDefaultRunningDelivery { delivery: AppDeliveryChoice },
     /// Load the persisted composer draft for one session.
     LoadDraft { session: SessionRef },
     /// Persist the composer draft for one session. Empty text clears it.
@@ -172,6 +178,17 @@ pub enum AppAction {
     SendMessage {
         text: String,
         delivery: AppDeliveryChoice,
+    },
+    /// Resend one failed submission through Core's own delivery and draft policy.
+    ///
+    /// `item_id` is the failed optimistic row the user is retrying, when the
+    /// shell knows it. Core decides the delivery mode, discards the stale row
+    /// only after a queued send is proven accepted, and restores the text as the
+    /// persisted draft when the resend fails and no local bubble owns the text.
+    ResendMessage {
+        text: String,
+        #[serde(default)]
+        item_id: Option<String>,
     },
     /// Interrupt the running turn.
     Interrupt,

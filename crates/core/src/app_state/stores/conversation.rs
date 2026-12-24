@@ -132,6 +132,15 @@ pub(crate) struct ConversationStore {
     sends: Vec<Send>,
     interrupting: bool,
     selected_delivery: Option<AppDeliveryChoice>,
+    /// The instance's configured delivery mode while the Agent is running.
+    ///
+    /// Instance-level preference, not conversation state: it is owned by the
+    /// shell's configuration and forwarded through
+    /// `AppAction::SetDefaultRunningDelivery`. `open`, `close`, `pause` and
+    /// reconnect never reset it, and a full identity reset keeps it too: the
+    /// shell re-dispatches it on every bridge activation, so Core never reads
+    /// the shell's config file and the value is never stale after a reset.
+    default_running_delivery: AppDeliveryChoice,
     timeline: Vec<TimelineItem>,
     preview: LivePreview,
     draft: Option<String>,
@@ -178,6 +187,7 @@ impl Default for ConversationStore {
             sends: Vec::new(),
             interrupting: false,
             selected_delivery: None,
+            default_running_delivery: AppDeliveryChoice::Queue,
             timeline: Vec::new(),
             preview: LivePreview::default(),
             draft: None,
@@ -413,7 +423,11 @@ impl ConversationStore {
         let mut history = self.history.clone();
         history.can_load_older =
             is_live && history.has_more && !history.loading && !history.window_capped;
-        let delivery = projection.delivery_selection(running, self.selected_delivery);
+        let delivery = projection.delivery_selection(
+            running,
+            self.selected_delivery,
+            self.default_running_delivery,
+        );
         ConversationSnapshot {
             revision: self.revision,
             generation: self.open_generation,
@@ -766,6 +780,55 @@ impl ConversationStore {
             self.bump();
         }
         true
+    }
+
+    /// Record the instance's configured running-delivery preference.
+    ///
+    /// Any advertised choice is accepted: a preference the current source does
+    /// not offer is not an error, it just falls back through the delivery
+    /// policy. The revision changes only when the effective preference changes.
+    pub(crate) fn set_default_running_delivery(&mut self, delivery: AppDeliveryChoice) -> bool {
+        if self.default_running_delivery == delivery {
+            return false;
+        }
+        self.default_running_delivery = delivery;
+        self.bump();
+        true
+    }
+
+    pub(crate) fn default_running_delivery(&self) -> AppDeliveryChoice {
+        self.default_running_delivery
+    }
+
+    /// The persisted composer draft currently projected for the open session.
+    pub(crate) fn draft(&self) -> Option<&str> {
+        self.draft.as_deref()
+    }
+
+    pub(crate) fn draft_is_empty(&self) -> bool {
+        self.draft.as_deref().is_none_or(str::is_empty)
+    }
+
+    /// Whether `item_id` still names a locally failed optimistic row. Only such
+    /// a row may stand in for a resend's text; a committed row or another state
+    /// belongs to a different attempt.
+    pub(crate) fn is_local_failed_item(&self, item_id: &str) -> bool {
+        self.timeline
+            .iter()
+            .any(|item| item.item_id == item_id && item.state == ItemState::Failed)
+    }
+
+    /// Whether the timeline already owns an uncommitted bubble for `text`.
+    ///
+    /// A pending, failed or uncertain row still renders the text, so a failed
+    /// resend must not also copy it into the composer draft.
+    pub(crate) fn has_local_bubble_owning_text(&self, text: &str) -> bool {
+        self.timeline.iter().any(|item| {
+            matches!(
+                item.state,
+                ItemState::Pending | ItemState::Failed | ItemState::Uncertain
+            ) && text_of(item) == Some(text)
+        })
     }
 
     // -- live events --------------------------------------------------------
@@ -1710,18 +1773,22 @@ impl ConversationStore {
     }
 
     /// A quota block stopped this submission. The attempt fails with the typed
-    /// quota error, the composer text returns as the draft (unless the user has
-    /// already typed something newer) and the retry time is exposed.
+    /// quota error, `restore_text` returns as the draft when the caller still
+    /// owns it (unless the user has already typed something newer) and the
+    /// retry time is exposed. A resend passes `None`: its text comes from a
+    /// failed row, and the controller decides whether it also needs the draft.
     pub(crate) fn fail_send_quota(
         &mut self,
         client_id: &str,
         error: &AppError,
         retry_at_unix_ms: Option<u64>,
-        text: &str,
+        restore_text: Option<&str>,
     ) {
         self.fail_send(client_id, error);
-        if self.draft.is_none() {
-            self.set_draft(Some(text.to_owned()));
+        if let Some(text) = restore_text {
+            if self.draft.is_none() {
+                self.set_draft(Some(text.to_owned()));
+            }
         }
         self.quota = Some(QuotaState { retry_at_unix_ms });
         self.bump();
@@ -4055,6 +4122,90 @@ mod tests {
         let snapshot = store.snapshot();
         assert_eq!(snapshot.delivery.selected, Some(AppDeliveryChoice::Queue));
         assert_eq!(snapshot.delivery.choices.len(), 2);
+    }
+
+    #[test]
+    fn delivery_projects_the_effective_running_and_idle_modes() {
+        let mut store = ConversationStore::default();
+        assert_eq!(
+            store.snapshot().delivery.running,
+            Some(AppDeliveryChoice::Queue),
+            "no source advertised yet: the native queue is the last resort"
+        );
+        store.open(&session());
+        store.apply_capabilities(
+            Some(SessionCapabilities {
+                delivery_modes: vec![
+                    "START_IF_IDLE".into(),
+                    "ENQUEUE_AFTER_RUN".into(),
+                    "STEER".into(),
+                ],
+                interrupt: true,
+                ..SessionCapabilities::default()
+            }),
+            false,
+        );
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.delivery.running, Some(AppDeliveryChoice::Queue));
+        assert_eq!(snapshot.delivery.idle, Some(AppDeliveryChoice::Send));
+
+        assert!(store.set_default_running_delivery(AppDeliveryChoice::Steer));
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.delivery.running, Some(AppDeliveryChoice::Steer));
+        assert_eq!(snapshot.delivery.idle, Some(AppDeliveryChoice::Send));
+        assert_eq!(
+            snapshot.delivery.selected,
+            Some(AppDeliveryChoice::Queue),
+            "the instance preference is not the user's explicit composer choice"
+        );
+    }
+
+    #[test]
+    fn default_running_delivery_survives_open_close_pause_and_reconnect() {
+        let mut store = opened();
+        assert_eq!(store.default_running_delivery(), AppDeliveryChoice::Queue);
+        assert!(store.set_default_running_delivery(AppDeliveryChoice::Steer));
+        let revision = store.revision();
+        assert!(
+            !store.set_default_running_delivery(AppDeliveryChoice::Steer),
+            "re-recording the same preference must not bump the revision"
+        );
+        assert_eq!(store.revision(), revision);
+
+        store.close();
+        assert_eq!(store.default_running_delivery(), AppDeliveryChoice::Steer);
+        store.open(&session());
+        store.apply_capabilities(
+            Some(SessionCapabilities {
+                delivery_modes: vec!["ENQUEUE_AFTER_RUN".into(), "STEER".into()],
+                interrupt: true,
+                ..SessionCapabilities::default()
+            }),
+            true,
+        );
+        assert_eq!(
+            store.snapshot().delivery.running,
+            Some(AppDeliveryChoice::Steer)
+        );
+        store.pause();
+        assert_eq!(store.default_running_delivery(), AppDeliveryChoice::Steer);
+        store.begin_reconnect();
+        assert_eq!(store.default_running_delivery(), AppDeliveryChoice::Steer);
+        assert_eq!(
+            store.snapshot().delivery.running,
+            Some(AppDeliveryChoice::Steer)
+        );
+        store.apply_capabilities(None, false);
+        assert_eq!(
+            store.snapshot().delivery.running,
+            Some(AppDeliveryChoice::Queue),
+            "a source that does not advertise steer falls back to its own default"
+        );
+        assert_eq!(
+            store.default_running_delivery(),
+            AppDeliveryChoice::Steer,
+            "the unsupported preference is retained, not rewritten"
+        );
     }
 
     #[test]

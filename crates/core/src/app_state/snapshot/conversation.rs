@@ -492,7 +492,17 @@ pub struct ComposerCapabilities {
 pub struct DeliverySelection {
     pub choices: Vec<AppDeliveryChoice>,
     pub default_choice: Option<AppDeliveryChoice>,
+    /// The user's last explicit composer choice; it never implies a policy
+    /// decision on its own.
     pub selected: Option<AppDeliveryChoice>,
+    /// Mode a new submission uses while the Agent is running: the instance's
+    /// configured running preference when the source advertises it, otherwise
+    /// the source's projected default mode.
+    #[serde(default)]
+    pub running: Option<AppDeliveryChoice>,
+    /// Mode a new submission uses while the Agent is idle.
+    #[serde(default)]
+    pub idle: Option<AppDeliveryChoice>,
 }
 
 /// A workspace traffic quota block that stopped a command submission.
