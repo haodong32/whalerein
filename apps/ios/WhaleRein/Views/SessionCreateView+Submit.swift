@@ -68,7 +68,8 @@ extension SessionCreateView {
             onRetainedResult?(hostId, sessionId)
             return
         }
-        SessionCreateMemory.save(hostId: hostId, agentId: agentId, cwd: cwd)
+        // Core records the confirmed create's Agent and cwd as the instance's
+        // create preference; the sheet never writes the memory itself.
         openConversation(hostId, sessionId)
         dismiss()
     }

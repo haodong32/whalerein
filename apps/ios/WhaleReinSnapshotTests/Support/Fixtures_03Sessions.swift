@@ -153,7 +153,10 @@ enum SessionBucketFixtures {
                     showsArchived: showsArchived,
                     archivedCount: archivedCount,
                     emptyReason: emptyReason,
-                    suggestedCreateCwd: "/work"
+                    suggestedCreateCwd: "/work",
+                    createAgentId: nil,
+                    createCwd: nil,
+                    createCwdExplicitDefault: false
                 )
             )
         )
@@ -362,12 +365,23 @@ enum SessionBucketFixtures {
         initialAgentId: String? = nil,
         initialCwd: String? = nil,
         rememberAgentDefault: Bool = false
-    ) -> some View {
+    ) async -> some View {
         // The create sheet's Agent/folder selection is seeded through its
-        // initializer (and the persisted create memory for "Agent Default");
-        // its other `@State` fields are not injectable without an app change.
+        // initializer (and Core's instance-scoped create preference for "Agent
+        // Default"); its other `@State` fields are not injectable without an
+        // app change. A confirmed create records the preference.
         if rememberAgentDefault {
-            SessionCreateMemory.save(hostId: hostId, agentId: nil, cwd: nil)
+            _ = await bridge.createSession(
+                hostId: hostId,
+                request: SessionCreateRequest(
+                    cwd: nil,
+                    workspaceId: nil,
+                    agentPreset: nil,
+                    preferredSessionId: nil,
+                    instanceId: nil
+                )
+            )
+            bridge.refresh(.sessionList)
         }
         return SessionCreateView(
             hostId: hostId,

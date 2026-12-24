@@ -802,31 +802,6 @@ struct AppRuntimeTests {
         #expect(!FileManager.default.fileExists(atPath: downloads.path))
     }
 
-    @Test("every identity exit clears the per-host session create memory")
-    func identityExitsClearSessionCreateMemory() async throws {
-        SessionCreateMemory.clearAll()
-        defer { SessionCreateMemory.clearAll() }
-        let (runtime, dir) = try makeRuntime()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        await runtime.launchRestore()
-
-        let hostId = "studio-mac"
-        SessionCreateMemory.save(hostId: hostId, agentId: "dsh", cwd: "/work")
-        runtime.enterRevoked()
-        #expect(
-            SessionCreateMemory.load(hostId: hostId) == nil,
-            "revocation must clear the remembered create directory instead of leaking it to a later identity"
-        )
-
-        SessionCreateMemory.save(hostId: hostId, agentId: "dsh", cwd: "/work")
-        runtime.deviceDidReset()
-        #expect(SessionCreateMemory.load(hostId: hostId) == nil, "a device reset must clear the memory")
-
-        SessionCreateMemory.save(hostId: hostId, agentId: "dsh", cwd: "/work")
-        runtime.cloudDidSignOut()
-        #expect(SessionCreateMemory.load(hostId: hostId) == nil, "sign-out must clear the memory")
-    }
-
     #if DEBUG
     @Test("an unknown scenario id fails instead of falling back to another scenario")
     func scenarioBridgeReturnsNilForUnknownID() throws {

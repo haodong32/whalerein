@@ -108,6 +108,9 @@ class SessionListFeedImplTest {
             archivedCount = 0u,
             emptyReason = null,
             suggestedCreateCwd = "",
+            createAgentId = null,
+            createCwd = null,
+            createCwdExplicitDefault = false,
         )
         var loadDispatches = 0
         bridge.dispatchBefore = { action ->

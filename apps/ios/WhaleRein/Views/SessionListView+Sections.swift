@@ -423,12 +423,9 @@ extension SessionListView {
     }
 
     func openCreateSheet(for host: HostRow) {
-        let remembered = SessionCreateMemory.load(hostId: host.hostId)
-        createContext = SessionCreateContext(
-            hostId: host.hostId,
-            agentId: bridge.agentFilter ?? remembered?.agentId,
-            cwd: remembered?.cwd
-        )
+        // The sheet seeds its Agent/folder from Core's create projection for
+        // this Host; an empty context carries only the target identity.
+        createContext = SessionCreateContext(hostId: host.hostId)
     }
 }
 

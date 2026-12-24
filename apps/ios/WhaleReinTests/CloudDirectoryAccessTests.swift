@@ -172,15 +172,4 @@ struct CloudDirectoryAccessTests {
         #expect(CloudSignInModel.landingRoute(for: [offlineHost]) == .showPicker)
         #expect(CloudSignInModel.landingRoute(for: []) == .showPicker)
     }
-
-    @Test("SessionCreateMemory persists per host and clears on sign-out")
-    func sessionCreateMemoryRoundTrip() {
-        SessionCreateMemory.clearAll()
-        SessionCreateMemory.save(hostId: "host-a", agentId: "dsh", cwd: "/tmp/a")
-        SessionCreateMemory.save(hostId: "host-b", agentId: "codex", cwd: "/tmp/b")
-        #expect(SessionCreateMemory.load(hostId: "host-a") == .init(agentId: "dsh", cwd: "/tmp/a"))
-        #expect(SessionCreateMemory.load(hostId: "host-b") == .init(agentId: "codex", cwd: "/tmp/b"))
-        SessionCreateMemory.clearAll()
-        #expect(SessionCreateMemory.load(hostId: "host-a") == nil)
-    }
 }

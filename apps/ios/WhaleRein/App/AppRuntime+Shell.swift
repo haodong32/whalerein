@@ -836,9 +836,6 @@ extension AppRuntime {
         pendingDeepLink = nil
         discardStandalonePairingSession()
         applySelectedHost(nil)
-        // The per-Host Agent/cwd memory must not outlive the identity either;
-        // revocation previously missed this, leaking it into a later identity.
-        SessionCreateMemory.clearAll()
         isOfflineCached = false
         refreshPairedState(overriding: false)
         revocationForgetError = nil

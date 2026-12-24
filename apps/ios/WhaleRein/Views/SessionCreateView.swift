@@ -88,10 +88,13 @@ struct SessionCreateView: View {
         self.lifecycleIsCurrent = lifecycleIsCurrent
 
         let onlineIds = Self.onlineAgentIds(bridge: bridge, hostId: hostId)
-        let remembered = SessionCreateMemory.load(hostId: hostId)
+        // Core owns the remembered create choice per instance and Host. A sheet
+        // opened for another Host, or one whose list has not loaded yet, gets
+        // no memory and falls back to the Agent heuristics below.
+        let rememberedAgent = bridge?.createAgentId(for: hostId)
         let resolved = Self.resolveAgentId(
             selected: bridge?.sessionHostId == hostId ? bridge?.agentFilter : nil,
-            initial: initialAgentId ?? remembered?.agentId,
+            initial: initialAgentId ?? rememberedAgent,
             onlineAgentIds: onlineIds
         )
         _agentId = State(initialValue: resolved)
@@ -99,17 +102,14 @@ struct SessionCreateView: View {
         let recentCwds = bridge?
             .recentWorkspaces(for: hostId, prioritizing: resolved)
             .map(\.cwd) ?? []
-        let rememberedChoice = SessionCreateMemory.resolveDirectory(
-            remembered: remembered,
-            explicitCwd: initialCwd,
-            recentCwds: recentCwds
+        _directory = State(
+            initialValue: Self.resolveDirectory(
+                initialCwd: initialCwd,
+                rememberedCwd: bridge?.createCwd(for: hostId),
+                rememberedAgentDefault: bridge?.createCwdExplicitDefault(for: hostId) ?? false,
+                recentCwds: recentCwds
+            )
         )
-        switch rememberedChoice {
-        case .folder(let cwd):
-            _directory = State(initialValue: recentCwds.contains(cwd) ? .recent(cwd) : .custom(cwd))
-        case .agentDefault:
-            _directory = State(initialValue: .agentDefault)
-        }
     }
 
     var body: some View {
@@ -165,5 +165,29 @@ struct SessionCreateView: View {
                 customPathSheet
             }
         }
+    }
+
+    /// Seed the create sheet's directory choice.
+    ///
+    /// An explicit folder context (a project drill-down) still wins; otherwise
+    /// a remembered "Use Agent default" choice selects the Agent default row,
+    /// then the remembered/suggested folder, then the recent-workspace list.
+    /// This is a UI-only preference order over Core's projection.
+    static func resolveDirectory(
+        initialCwd: String?,
+        rememberedCwd: String?,
+        rememberedAgentDefault: Bool,
+        recentCwds: [String]
+    ) -> DirectoryChoice {
+        if let initialCwd, !initialCwd.isEmpty {
+            return recentCwds.contains(initialCwd) ? .recent(initialCwd) : .custom(initialCwd)
+        }
+        if rememberedAgentDefault {
+            return .agentDefault
+        }
+        if let rememberedCwd, !rememberedCwd.isEmpty {
+            return recentCwds.contains(rememberedCwd) ? .recent(rememberedCwd) : .custom(rememberedCwd)
+        }
+        return .agentDefault
     }
 }

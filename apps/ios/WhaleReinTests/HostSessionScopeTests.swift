@@ -210,7 +210,10 @@ struct HostSessionScopeTests {
             showsArchived: false,
             archivedCount: 0,
             emptyReason: nil,
-            suggestedCreateCwd: ""
+            suggestedCreateCwd: "",
+            createAgentId: nil,
+            createCwd: nil,
+            createCwdExplicitDefault: false
         )
     }
 

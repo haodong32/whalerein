@@ -182,6 +182,27 @@ extension AppStateBridge {
         return sessionList?.suggestedCreateCwd ?? "/"
     }
 
+    /// Core-projected remembered Agent for a create sheet on this Host. `nil`
+    /// means no usable memory or that the list belongs to another Host.
+    func createAgentId(for hostId: String) -> String? {
+        guard sessionHostId == hostId else { return nil }
+        return sessionList?.createAgentId
+    }
+
+    /// Core-projected remembered cwd for a create sheet on this Host, with
+    /// Core's recent-workspace suggestion as the fallback.
+    func createCwd(for hostId: String) -> String? {
+        guard sessionHostId == hostId else { return nil }
+        return sessionList?.createCwd
+    }
+
+    /// Whether this Host's last confirmed create explicitly used the Agent's
+    /// default directory, which is distinct from having no remembered choice.
+    func createCwdExplicitDefault(for hostId: String) -> Bool {
+        guard sessionHostId == hostId else { return false }
+        return sessionList?.createCwdExplicitDefault ?? false
+    }
+
     /// Core-projected folder name for one session. Views never parse `cwd`.
     func workspaceName(forSessionId id: String) -> String? {
         sessionRows.first { $0.sessionId == id }?.workspaceName

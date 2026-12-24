@@ -279,7 +279,9 @@ struct SessionListView: View {
 }
 struct SessionCreateContext: Identifiable {
     let hostId: String
-    let agentId: String?
-    let cwd: String?
+    /// Explicit project/workspace folder context, when the sheet was opened
+    /// from a project row. It wins over Core's remembered choice.
+    var agentId: String? = nil
+    var cwd: String? = nil
     var id: String { "\(hostId)/\(agentId ?? "")/\(cwd ?? "")" }
 }
