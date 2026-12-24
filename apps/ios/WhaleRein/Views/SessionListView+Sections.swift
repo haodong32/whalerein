@@ -7,9 +7,12 @@ import WhaleReinMobile
 extension SessionListView {
     // MARK: - Host status
 
-    var hostPresentation: ConnectionPresentation {
-        guard let host else { return .connecting }
-        return bridge.sessionConnectionPresentation(hostId: host.hostId)
+    /// Connection badge for the selected Host. The loaded list owns the
+    /// projected badge; while Core still lists another Host the header shows
+    /// the opening state instead of guessing.
+    var hostPresentation: SessionConnectionPresentation {
+        guard let host, bridge.sessionHostId == host.hostId else { return .connecting }
+        return bridge.sessionConnectionPresentation ?? .connecting
     }
 
     var hostIsOnline: Bool {
@@ -95,7 +98,7 @@ extension SessionListView {
     private var agentChipsBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                ForEach(bridge.sessionAgentChips) { chip in
+                ForEach(bridge.sessionAgentChips, id: \.id) { chip in
                     agentChip(chip)
                 }
             }
@@ -104,7 +107,7 @@ extension SessionListView {
         .accessibilityIdentifier("sessions.agentChips")
     }
 
-    private func agentChip(_ chip: SessionAgentChip) -> some View {
+    private func agentChip(_ chip: SessionAgentChipView) -> some View {
         Button {
             Task { await bridge.setSessionAgentFilter(chip.isAll ? nil : chip.id) }
         } label: {
@@ -115,7 +118,7 @@ extension SessionListView {
                         .frame(width: 6, height: 6)
                         .accessibilityHidden(true)
                 }
-                Text(verbatim: chip.title)
+                Text(verbatim: chip.title ?? L10nKey.sessionsFilterAll.string)
                     .font(.subheadline.weight(chip.isSelected ? .semibold : .regular))
                     .lineLimit(1)
                 if chip.needsAttention {
@@ -147,12 +150,7 @@ extension SessionListView {
 
     var projectSectionsContent: some View {
         ProjectSectionsView(
-            sections: AppStateBridge.projectSections(
-                workspaces: bridge.sessionWorkspaces,
-                agents: bridge.sessionAgents,
-                isMultiAgent: bridge.isMultiAgent,
-                agentFilter: bridge.agentFilter
-            ),
+            sections: bridge.sessionProjectSections,
             bridge: bridge,
             selectedId: $selectedId,
             activeProjectScopeCwd: $activeProjectScopeCwd,
@@ -432,7 +430,7 @@ extension SessionListView {
 /// Projects-mode rows, grouped by Agent only when Core reports a Multi-Agent
 /// Host with no active Agent filter.
 struct ProjectSectionsView: View {
-    let sections: [SessionProjectSection]
+    let sections: [SessionProjectSectionView]
     let bridge: AppStateBridge
     @Binding var selectedId: String?
     /// Workspace scope the pushed drill-down owns; the root uses it to tell a
@@ -461,7 +459,7 @@ struct ProjectSectionsView: View {
                 }
             }
         } else {
-            ForEach(sections) { section in
+            ForEach(sections, id: \.id) { section in
                 Section {
                     ForEach(section.projects, id: \.cwd) { project in
                         projectLink(project, agentName: section.agent?.name)

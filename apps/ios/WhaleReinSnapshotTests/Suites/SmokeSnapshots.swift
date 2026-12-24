@@ -92,7 +92,7 @@ final class SmokeSnapshots: XCTestCase {
 
     // MARK: - Fixtures
 
-    private func indicator(_ presentation: ConnectionPresentation) -> some View {
+    private func indicator(_ presentation: SessionConnectionPresentation) -> some View {
         ConnectionStatusIndicator(presentation: presentation)
             .padding(.horizontal, 16)
             .padding(.vertical, 12)

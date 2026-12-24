@@ -208,20 +208,4 @@ final class ConversationScopedStateTests: XCTestCase {
             TranscriptHistoryHeaderVisibility.shows(history: normal, timelineIsEmpty: false)
         )
     }
-
-    func testAgentNameUsesOwningHostCatalog() async throws {
-        let bridge = try AppStateBridge.scenario("sessions.multi-workspace")
-        let hostId = try XCTUnwrap(bridge.shell?.hosts.first?.hostId)
-        await bridge.loadCreateSupport(hostId: hostId)
-        let agent = try XCTUnwrap(bridge.agents(for: hostId).first)
-
-        XCTAssertEqual(
-            bridge.agentName(forInstanceId: agent.agentId, hostId: hostId),
-            agent.name
-        )
-        XCTAssertNil(
-            bridge.agentName(forInstanceId: agent.agentId, hostId: "host-other"),
-            "details for another Host must not borrow this Host's Agent name"
-        )
-    }
 }

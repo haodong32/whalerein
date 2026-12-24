@@ -391,7 +391,7 @@ final class SessionsProjectsModeSnapshots: XCTestCase {
             archivedCount: 1
         )
         let sections = [
-            SessionProjectSection(id: "projects.all", agent: nil, projects: workspaces)
+            SessionProjectSectionView(id: "projects.all", agent: nil, projects: workspaces)
         ]
         assertSnapshotView(
             SessionBucketFixtures.projectSectionsScreen(bridge, sections: sections),

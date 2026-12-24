@@ -102,15 +102,15 @@ struct SessionListView: View {
         return bridge.archivedCount > 0 || bridge.showsArchived
     }
 
-    /// Pinned rows derived from Core's single row source; search never pins.
+    /// Pinned rows from Core's single row source; search never pins.
     var activeSessions: [SessionRow] {
         guard !isSearching else { return [] }
-        return AppStateBridge.pinnedRows(bridge.sessionRows)
+        return bridge.sessionRows.filter(\.pinned)
     }
 
     /// Recent rows minus the pinned section so every session renders once.
     var recentSessions: [SessionRow] {
-        isSearching ? bridge.sessionRows : AppStateBridge.recentRows(bridge.sessionRows)
+        isSearching ? bridge.sessionRows : bridge.sessionRows.filter { !$0.pinned }
     }
 
     /// Feedback and switchable hosts for the paired-root Cloud switcher.

@@ -31,12 +31,11 @@ struct ConversationView: View {
         return current
     }
 
-    private var row: SessionRow? {
-        bridge.sessionRows.first { $0.hostId == hostId && $0.sessionId == sessionId }
-    }
-
+    /// Core resolves the title from the visible switcher row, the detail read
+    /// and the persisted last session; the navigation title captured when the
+    /// conversation opened is only the pre-snapshot fallback.
     var resolvedTitle: String {
-        bridge.conversationTitle(hostId: hostId, sessionId: sessionId) ?? sessionTitle
+        conversation?.title ?? sessionTitle
     }
 
     var body: some View {
@@ -94,25 +93,18 @@ struct ConversationView: View {
     }
 
     private var canFork: Bool {
-        if let conversation {
-            return conversation.composer.canFork
-        }
-        return row?.canFork == true
+        conversation?.canFork == true
     }
 
     // MARK: - Passive connection readout
 
     private var subtitle: String? {
-        guard let conversation else {
-            return bridge.hostStatus(for: hostId, fallbackOnline: false).isOnline
-                ? nil
-                : L10nKey.conversationConnecting.string
-        }
+        guard let conversation else { return nil }
         switch conversation.availability {
         case .live:
             // A single-Agent Host keeps one quiet title line; a multi-Agent Host
             // names the Agent that owns this conversation.
-            guard bridge.sessionList?.isMultiAgent == true else { return nil }
+            guard conversation.isMultiAgent else { return nil }
             return resolvedAgentName(conversation)
         case .reconnecting:
             return L10nKey.conversationConnectionReconnecting.string
@@ -134,12 +126,10 @@ struct ConversationView: View {
     }
 
     private func resolvedAgentName(_ conversation: ConversationSnapshot) -> String? {
-        for candidate in [conversation.agentName, row?.agentName] {
-            if let candidate, !candidate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                return candidate
-            }
-        }
-        return nil
+        guard let name = conversation.agentName,
+              !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return nil }
+        return name
     }
 
     // MARK: - Canvas
@@ -243,8 +233,8 @@ struct ConversationView: View {
     }
 
     private var emptyContext: String {
-        let folder = row?.workspaceName ?? "~"
-        if let agent = row?.agentName, !agent.isEmpty {
+        let folder = conversation?.workspaceName ?? "~"
+        if let agent = conversation?.agentName, !agent.isEmpty {
             return "\(folder) · \(agent)"
         }
         return folder

@@ -8,27 +8,6 @@
 import Foundation
 import WhaleReinMobile
 
-/// One Multi-Agent filter chip derived from Core's Agent summaries.
-struct SessionAgentChip: Identifiable, Equatable, Sendable {
-    /// `agentId`, or `SessionAgentChip.allId` for the synthetic "All" chip.
-    let id: String
-    let title: String
-    let isOnline: Bool
-    let needsAttention: Bool
-    let isSelected: Bool
-    let isAll: Bool
-
-    static let allId = "sessions.filter.all"
-}
-
-/// One Projects-mode section. Agent grouping exists only when Core reports a
-/// Multi-Agent Host and no Agent filter is active.
-struct SessionProjectSection: Identifiable, Equatable, Sendable {
-    let id: String
-    let agent: SessionListAgentSummary?
-    let projects: [WorkspaceSummaryView]
-}
-
 @MainActor
 extension AppStateBridge {
     // MARK: - Hosts & connectivity
@@ -161,14 +140,14 @@ extension AppStateBridge {
     var isLoadingMoreSessions: Bool { sessionList?.loadingMore ?? false }
     var sessionQuery: String { sessionList?.query ?? "" }
 
-    /// Multi-Agent filter chips; empty on single-Agent Hosts.
-    var sessionAgentChips: [SessionAgentChip] {
-        Self.agentChips(
-            agents: sessionAgents,
-            agentFilter: agentFilter,
-            isMultiAgent: isMultiAgent,
-            allTitle: L10nKey.sessionsFilterAll.string
-        )
+    /// Multi-Agent filter chips projected by Core; empty on single-Agent Hosts.
+    var sessionAgentChips: [SessionAgentChipView] {
+        sessionList?.agentChips ?? []
+    }
+
+    /// Projects-mode sections projected by Core.
+    var sessionProjectSections: [SessionProjectSectionView] {
+        sessionList?.projectSections ?? []
     }
 
     /// Core-projected default parent directory for creating a new session.
@@ -203,39 +182,15 @@ extension AppStateBridge {
         return sessionList?.createCwdExplicitDefault ?? false
     }
 
-    /// Core-projected folder name for one session. Views never parse `cwd`.
-    func workspaceName(forSessionId id: String) -> String? {
-        sessionRows.first { $0.sessionId == id }?.workspaceName
-    }
-
-    /// Recent projects offered by the create sheet, with the selected Agent's
-    /// workspaces first. Core owns names, ordering and path normalization.
-    func recentWorkspaces(prioritizing agentId: String?, limit: Int = 8) -> [WorkspaceSummaryView] {
-        let ordered: [WorkspaceSummaryView]
-        if let agentId {
-            ordered = sessionWorkspaces.filter { $0.instanceId == agentId }
-                + sessionWorkspaces.filter { $0.instanceId != agentId }
-        } else {
-            ordered = sessionWorkspaces
+    /// Recent projects offered by the create sheet, ordered by Core for the
+    /// selected Agent. Core owns names, ordering, deduplication and the cap.
+    func recentWorkspaces(for hostId: String, prioritizing agentId: String?) -> [WorkspaceSummaryView] {
+        guard sessionHostId == hostId, let list = sessionList else { return [] }
+        if let agentId,
+           let variant = list.recentWorkspaces.first(where: { $0.agentId == agentId }) {
+            return variant.workspaces
         }
-        var seen = Set<String>()
-        var result: [WorkspaceSummaryView] = []
-        for workspace in ordered where seen.insert(workspace.cwd).inserted {
-            result.append(workspace)
-            if result.count == limit { break }
-        }
-        return result
-    }
-
-    /// Recent folders for a create target are Host-scoped; never show another
-    /// Host's workspaces while its list is the one currently loaded.
-    func recentWorkspaces(
-        for hostId: String,
-        prioritizing agentId: String?,
-        limit: Int = 8
-    ) -> [WorkspaceSummaryView] {
-        guard sessionHostId == hostId else { return [] }
-        return recentWorkspaces(prioritizing: agentId, limit: limit)
+        return list.recentWorkspaces.first { $0.agentId == nil }?.workspaces ?? []
     }
 
     func loadSessions(hostId: String) async {
@@ -297,31 +252,6 @@ extension AppStateBridge {
         await refreshHiddenOpenSessionDetails()
     }
 
-    /// Title for the open conversation from Core's authoritative projections:
-    /// the visible switcher row first, then a loaded detail read and Core's
-    /// persisted last-session title. A filtered-out open row still has a Core
-    /// title even though it is absent from `sessionRows`.
-    func conversationTitle(hostId: String, sessionId: String) -> String? {
-        if let row = sessionRows.first(where: {
-            $0.hostId == hostId && $0.sessionId == sessionId
-        }), let title = Self.nonEmptyTitle(row.title) {
-            return title
-        }
-        if let detail = sessionManagement?.details,
-           detail.hostId == hostId,
-           detail.sessionId == sessionId,
-           let title = Self.nonEmptyTitle(detail.title) {
-            return title
-        }
-        if let last = shell?.lastSession,
-           last.hostId == hostId,
-           last.sessionId == sessionId,
-           let title = Self.nonEmptyTitle(last.title) {
-            return title
-        }
-        return nil
-    }
-
     /// Best-effort refresh of the open conversation's detail projection when
     /// the loaded list hides its row. Core resolves the open row from its
     /// inventory; a detail read carries the source's current title into the
@@ -341,48 +271,14 @@ extension AppStateBridge {
         refresh(.sessionManagement)
     }
 
-    private nonisolated static func nonEmptyTitle(_ title: String) -> String? {
-        title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : title
-    }
-
-    /// Unified connection presentation for the session list surfaces.
-    func sessionConnectionPresentation(hostId: String) -> ConnectionPresentation {
-        guard let host = host(hostId) else { return .connecting }
-        let snapshot = sessionHostId == hostId ? sessionList : nil
-        return Self.sessionConnectionPresentation(
-            hasHostSnapshot: hasHostSnapshot(hostId),
-            rawStatus: hostStatus(for: hostId, fallbackOnline: host.online),
-            snapshot: snapshot
-        )
-    }
-
-    /// Derive the session-list connection badge from the Host's monitor status
-    /// and the current session-list snapshot.
+    /// Connection badge for the session list surfaces, projected by Core for
+    /// the Host the loaded list belongs to.
     ///
-    /// Cached rows (`showingCached == true`) never carry a live Agent inventory,
-    /// so we omit Agent counts until a live response arrives and show
-    /// `.connecting` while initial handshake/sync is still in flight.
-    nonisolated static func sessionConnectionPresentation(
-        hasHostSnapshot: Bool,
-        rawStatus: HostConnectionStatus,
-        snapshot: SessionListSnapshot?
-    ) -> ConnectionPresentation {
-        let inventoryLoaded = snapshot.map {
-            !$0.showingCached
-                && ($0.displayState == .content || $0.displayState == .empty)
-        } ?? false
-        let hasFailed = snapshot?.displayState == .failed || snapshot?.error != nil
-        let awaitingInitialSync: Bool = {
-            guard rawStatus.isOnline, !hasFailed else { return false }
-            if !hasHostSnapshot && !inventoryLoaded { return true }
-            if snapshot?.showingCached == true { return true }
-            return false
-        }()
-        return connectionPresentation(
-            status: awaitingInitialSync ? .connecting : rawStatus,
-            agents: inventoryLoaded ? (snapshot?.agents ?? []) : nil,
-            showingCached: snapshot?.showingCached ?? false
-        )
+    /// The badge joins the Host monitor state with this list's inventory, so
+    /// Core projects it once per transition. While the list still belongs to
+    /// another Host the shell renders the opening state instead of guessing.
+    var sessionConnectionPresentation: SessionConnectionPresentation? {
+        sessionList?.connectionPresentation
     }
 
     // MARK: - Session management
@@ -417,18 +313,6 @@ extension AppStateBridge {
     func agents(for hostId: String) -> [AppSessionAgent] {
         guard let mgmt = sessionManagement, mgmt.agentsHostId == hostId else { return [] }
         return mgmt.agents
-    }
-
-    /// Resolve one Agent display name only from the catalog loaded for the
-    /// owning Host. A non-open session's details must never borrow an Agent
-    /// name from whichever Host happens to be active in management.
-    func agentName(forInstanceId instanceId: String, hostId: String) -> String? {
-        guard !instanceId.isEmpty else { return nil }
-        guard let name = agents(for: hostId)
-            .first(where: { $0.agentId == instanceId })?.name,
-            !name.isEmpty
-        else { return nil }
-        return name
     }
 
     func loadCreateSupport(hostId: String) async {
@@ -610,96 +494,4 @@ extension AppStateBridge {
         return snapshot.displayState
     }
 
-    /// Multi-Agent chips: `[All] [Agent…]` with offline indicators and amber attention.
-    nonisolated static func agentChips(
-        agents: [SessionListAgentSummary],
-        agentFilter: String?,
-        isMultiAgent: Bool,
-        allTitle: String
-    ) -> [SessionAgentChip] {
-        guard isMultiAgent, !agents.isEmpty else { return [] }
-        let all = SessionAgentChip(
-            id: SessionAgentChip.allId,
-            title: allTitle,
-            isOnline: agents.contains(where: \.isOnline),
-            needsAttention: false,
-            isSelected: agentFilter == nil,
-            isAll: true
-        )
-        let chips = agents.map { agent in
-            SessionAgentChip(
-                id: agent.agentId,
-                title: agent.name,
-                isOnline: agent.isOnline,
-                needsAttention: agentFilter != agent.agentId && agent.needsConfirmationCount > 0,
-                isSelected: agentFilter == agent.agentId,
-                isAll: false
-            )
-        }
-        return [all] + chips
-    }
-
-    /// Projects-mode sections. Agent grouping is only shown for a Multi-Agent
-    /// Host with no active Agent filter; otherwise Core's workspace order is
-    /// preserved as one flat section.
-    nonisolated static func projectSections(
-        workspaces: [WorkspaceSummaryView],
-        agents: [SessionListAgentSummary],
-        isMultiAgent: Bool,
-        agentFilter: String?
-    ) -> [SessionProjectSection] {
-        guard isMultiAgent, agentFilter == nil, !agents.isEmpty else {
-            return [SessionProjectSection(id: "projects.all", agent: nil, projects: workspaces)]
-        }
-        var sections = agents.compactMap { agent -> SessionProjectSection? in
-            let projects = workspaces.filter { $0.instanceId == agent.agentId }
-            guard !projects.isEmpty else { return nil }
-            return SessionProjectSection(id: agent.agentId, agent: agent, projects: projects)
-        }
-        let known = Set(agents.map(\.agentId))
-        let remaining = workspaces.filter { !known.contains($0.instanceId) }
-        if !remaining.isEmpty {
-            sections.append(SessionProjectSection(id: "projects.other", agent: nil, projects: remaining))
-        }
-        return sections
-    }
-
-    /// Rows for the pinned active section, in Core's order.
-    nonisolated static func pinnedRows(_ rows: [SessionRow]) -> [SessionRow] {
-        rows.filter { $0.status == .needsConfirmation || $0.status == .running }
-    }
-
-    /// Rows for Recent mode: everything Core returned except the pinned active
-    /// section, so every session renders once.
-    nonisolated static func recentRows(_ rows: [SessionRow]) -> [SessionRow] {
-        let pinned = Set(pinnedRows(rows).map(\.sessionId))
-        return rows.filter { !pinned.contains($0.sessionId) }
-    }
-
-    /// Project one Host and its Agent summaries into the shared presentation.
-    /// A `nil` `agents` inventory means the list has not loaded yet (loading or
-    /// failed), so the status renders as plain Online instead of `0 Agents`.
-    nonisolated static func connectionPresentation(
-        status: HostConnectionStatus,
-        agents: [SessionListAgentSummary]?,
-        showingCached: Bool
-    ) -> ConnectionPresentation {
-        guard let agents else {
-            return ConnectionPresentation.host(
-                status,
-                agentCount: nil,
-                showingCached: showingCached
-            )
-        }
-        let online = agents.filter(\.isOnline).count
-        if status.isOnline, !agents.isEmpty, online == 0 {
-            let name = agents.count == 1 ? agents.first?.name : nil
-            return .agentOffline(name: name)
-        }
-        return ConnectionPresentation.host(
-            status,
-            agentCount: online,
-            showingCached: showingCached
-        )
-    }
 }

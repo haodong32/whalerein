@@ -54,6 +54,16 @@ Cross-platform business state lives in `crates/core/src/app_state`.
 `@Observable` properties, and SwiftUI views render those projections without a
 parallel Swift state machine.
 
+Each page snapshot is self-sufficient: a view reads one store snapshot and never
+joins another store for display data. `SessionListSnapshot` carries the pinned
+row flag, the Multi-Agent chips, the project sections, the recent create-sheet
+workspaces and the connection badge; `ConversationSnapshot` carries the resolved
+title, workspace folder, Multi-Agent flag and fork affordance; and
+`AppSessionInspection.display` carries the details sheet's title, Host, Agent,
+folder, identity and status. Core reconciles the cross-store display fields once
+per transition, so the shell has no defensive fallbacks or "last non-empty
+value" rules of its own.
+
 ## Feature shape
 
 ```

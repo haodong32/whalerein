@@ -358,7 +358,7 @@ enum SessionBucketFixtures {
 
     static func projectSectionsScreen(
         _ bridge: AppStateBridge,
-        sections: [SessionProjectSection],
+        sections: [SessionProjectSectionView],
         canCreateEmpty: Bool = true
     ) -> some View {
         NavigationStack {

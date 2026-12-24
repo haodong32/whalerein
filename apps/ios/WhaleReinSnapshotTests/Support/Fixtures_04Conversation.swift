@@ -303,7 +303,7 @@ enum ConversationFixtures {
 
     /// Matches `SmokeSnapshots` exactly so the three references created by the
     /// infra smoke suite stay valid.
-    static func connectionStatusSurface(_ presentation: ConnectionPresentation) -> some View {
+    static func connectionStatusSurface(_ presentation: SessionConnectionPresentation) -> some View {
         ConnectionStatusIndicator(presentation: presentation)
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
