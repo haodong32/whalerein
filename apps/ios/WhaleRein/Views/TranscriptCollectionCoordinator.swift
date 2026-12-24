@@ -552,7 +552,11 @@ extension TranscriptCollectionView {
         private func scheduleBottomConvergence() {
             guard !pendingConverge else { return }
             pendingConverge = true
-            DispatchQueue.main.async { [weak self] in
+            // Schedule on the main RunLoop common modes rather than
+            // `DispatchQueue.main.async` so deferred post-layout convergence
+            // runs reliably both in live UIKit passes and inside synchronous
+            // RunLoop-pumped renders (such as snapshot tests).
+            RunLoop.main.perform(inModes: [.common]) { [weak self] in
                 self?.flushScheduledConvergence()
             }
         }
@@ -565,8 +569,14 @@ extension TranscriptCollectionView {
         private func flushScheduledConvergence() {
             guard pendingConverge, let scrollHost else { return }
             guard anchor.state == .pinnedToBottom, !scrollHost.isUserInteracting else {
-                if awaitingInitialReveal, scrollHost.viewportHeight > 0 {
-                    revealAfterInitialPin()
+                // Reset `pendingConverge` while still awaiting initial layout
+                // so a later geometry change can schedule the real convergence
+                // and reveal instead of being dropped by the coalesce guard.
+                if anchor.state == .awaitingInitialLayout {
+                    pendingConverge = false
+                    if awaitingInitialReveal, scrollHost.viewportHeight > 0 {
+                        revealAfterInitialPin()
+                    }
                 }
                 return
             }
@@ -591,7 +601,7 @@ extension TranscriptCollectionView {
             guard !didNotifyInitialLayoutReady, let callback = onInitialLayoutReady else { return }
             didNotifyInitialLayoutReady = true
             if deferCallback {
-                DispatchQueue.main.async {
+                RunLoop.main.perform(inModes: [.common]) {
                     callback()
                 }
             } else {
