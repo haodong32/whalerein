@@ -20,6 +20,24 @@ enum AttachmentCardPresentation {
         name.isEmpty ? L10n.conversationAttachment.string : name
     }
 
+    static func isImage(mediaType: String) -> Bool {
+        mediaType.hasPrefix("image/") || mediaType == "image"
+    }
+
+    /// Text-like media types open in the in-app text sheet instead of Quick
+    /// Look. The extension list covers source and log files that Source Agents
+    /// report with a generic media type.
+    static func isText(name: String, mediaType: String) -> Bool {
+        if mediaType.hasPrefix("text/") || mediaType.contains("json") || mediaType.contains("xml") {
+            return true
+        }
+        let extensionName = URL(fileURLWithPath: name).pathExtension.lowercased()
+        return [
+            "md", "markdown", "rs", "swift", "ts", "tsx", "js", "py", "go", "json",
+            "toml", "yaml", "yml", "log", "txt", "sh", "sql", "diff",
+        ].contains(extensionName)
+    }
+
     static func isMarkdown(name: String, mediaType: String) -> Bool {
         let ext = URL(fileURLWithPath: name).pathExtension.lowercased()
         if ext == "md" || ext == "markdown" { return true }

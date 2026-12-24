@@ -6,98 +6,34 @@ import UniformTypeIdentifiers
 import WhaleReinMobile
 
 struct AttachmentBlockView: View {
-    let bridge: AppStateBridge?
-    let mediaType: String
-    let name: String
-    let size: UInt64
-    let available: Bool
-    let attachmentRef: String
-    let hostId: String
-    let sessionId: String
-    var embeddedInBubble: Bool = false
-
+    let embeddedInBubble: Bool
+    @State private var model: AttachmentThumbnailModel
     @State private var previewURL: URL?
     @State private var sheetURL: URL?
     @State private var showsTextSheet = false
-    @State private var localError = false
-    #if DEBUG
-    var beginDownloadOverride: (() async throws -> Void)?
-    #endif
 
-    private var sessionRef: SessionRef { SessionRef(hostId: hostId, sessionId: sessionId) }
-    private var transfer: AttachmentTransfer? {
-        bridge?.attachmentTransfer(for: sessionRef, ref: attachmentRef)
-    }
-    private var isDownloading: Bool {
-        transfer?.state == .queued || transfer?.state == .running
-    }
-    private var displayName: String {
-        AttachmentCardPresentation.displayName(name)
-    }
-    /// The verified local path reported by Core, whether or not the file still
-    /// exists on disk.
-    private var verifiedURL: URL? {
-        guard let transfer, transfer.state == .completed, transfer.verified,
-              let path = transfer.localPath, !path.isEmpty
-        else { return nil }
-        return URL(fileURLWithPath: path)
-    }
-    private var failureMessage: String? {
-        AttachmentCardPresentation.failureMessage(
-            state: transfer?.state,
-            error: transfer?.error,
-            localError: localError
-        )
-    }
-    private var localFileExists: Bool {
-        guard let url = verifiedURL else { return false }
-        return FileManager.default.fileExists(atPath: url.path)
-    }
-    private var openableLocalURL: URL? {
-        guard let url = verifiedURL, localFileExists else { return nil }
-        return url
-    }
-    private var unavailableMessage: String? {
-        AttachmentCardPresentation.unavailableMessage(
-            available: available,
-            localVerified: verifiedURL != nil,
-            localFileExists: localFileExists
-        )
-    }
-    private var isUnavailable: Bool {
-        unavailableMessage != nil
-    }
-    private var accessibilityLabelText: String {
-        AttachmentCardPresentation.accessibilityLabel(
+    init(
+        bridge: AppStateBridge?,
+        mediaType: String,
+        name: String,
+        size: UInt64,
+        available: Bool,
+        attachmentRef: String,
+        hostId: String,
+        sessionId: String,
+        embeddedInBubble: Bool = false
+    ) {
+        self.embeddedInBubble = embeddedInBubble
+        _model = State(initialValue: AttachmentThumbnailModel(
+            bridge: bridge,
+            hostId: hostId,
+            sessionId: sessionId,
+            mediaType: mediaType,
             name: name,
-            failure: failureMessage,
-            unavailable: unavailableMessage,
-            isDownloading: isDownloading
-        )
-    }
-    private var accessibilityHintText: String {
-        AttachmentCardPresentation.accessibilityHint(
-            isDownloading: isDownloading,
-            unavailable: unavailableMessage
-        )
-    }
-    private var progressValueText: String {
-        guard isDownloading, let transfer else { return "" }
-        return AttachmentCardPresentation.progressValue(
-            received: transfer.received,
-            total: transfer.total
-        )
-    }
-    private var isImage: Bool { mediaType.hasPrefix("image/") || mediaType == "image" }
-    private var isText: Bool {
-        mediaType.hasPrefix("text/")
-            || mediaType.contains("json")
-            || mediaType.contains("xml")
-            || ["md", "markdown", "rs", "swift", "ts", "tsx", "js", "py", "go", "json", "toml", "yaml", "yml", "log", "txt", "sh", "sql", "diff"]
-                .contains(extensionName)
-    }
-    private var extensionName: String {
-        URL(fileURLWithPath: name).pathExtension.lowercased()
+            size: size,
+            available: available,
+            attachmentRef: attachmentRef
+        ))
     }
 
     var body: some View {
@@ -105,29 +41,29 @@ struct AttachmentBlockView: View {
             HStack(spacing: 10) {
                 leading
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(verbatim: displayName)
+                    Text(verbatim: model.displayName)
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                    if size > 0 {
-                        Text(verbatim: ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file))
+                    if model.size > 0 {
+                        Text(verbatim: ByteCountFormatter.string(fromByteCount: Int64(model.size), countStyle: .file))
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
-                    if let failureMessage {
+                    if let failureMessage = model.failureMessage {
                         Text(failureMessage)
                             .font(.caption2)
                             .foregroundStyle(.red)
                             .lineLimit(2)
-                            .accessibilityIdentifier("attachment.error.\(attachmentRef)")
+                            .accessibilityIdentifier("attachment.error.\(model.attachmentRef)")
                     }
-                    if let unavailableMessage {
+                    if let unavailableMessage = model.unavailableMessage {
                         Text(unavailableMessage)
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .lineLimit(2)
-                            .accessibilityIdentifier("attachment.unavailable.\(attachmentRef)")
+                            .accessibilityIdentifier("attachment.unavailable.\(model.attachmentRef)")
                     }
                 }
                 Spacer(minLength: 6)
@@ -139,33 +75,36 @@ struct AttachmentBlockView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(isUnavailable)
-        .opacity(isUnavailable ? 0.55 : 1)
-        .accessibilityLabel(Text(accessibilityLabelText))
-        .accessibilityValue(Text(progressValueText))
-        .accessibilityHint(Text(accessibilityHintText))
+        .disabled(model.isUnavailable)
+        .opacity(model.isUnavailable ? 0.55 : 1)
+        .accessibilityLabel(Text(model.accessibilityLabelText))
+        .accessibilityValue(Text(model.progressValue))
+        .accessibilityHint(Text(model.accessibilityHintText))
         .quickLookPreview($previewURL)
         .sheet(isPresented: $showsTextSheet) {
             if let sheetURL {
                 AttachmentPreviewSheet(
                     url: sheetURL,
-                    name: displayName,
-                    mediaType: mediaType,
+                    name: model.displayName,
+                    mediaType: model.mediaType,
                     isMarkdown: AttachmentCardPresentation.isMarkdown(
-                        name: name,
-                        mediaType: mediaType
+                        name: model.name,
+                        mediaType: model.mediaType
                     )
                 )
             }
         }
+        .task(id: model.verifiedPath) {
+            await model.refreshLocalFileExistence()
+        }
         .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("attachment.\(attachmentRef)")
+        .accessibilityIdentifier("attachment.\(model.attachmentRef)")
     }
 
     @ViewBuilder
     private var leading: some View {
-        if isImage, let openableLocalURL {
-            AttachmentThumbnail(url: openableLocalURL)
+        if model.isImage, let openableURL = model.openableURL {
+            AttachmentThumbnail(url: openableURL)
         } else {
             Image(systemName: symbol)
                 .font(.title3)
@@ -178,13 +117,13 @@ struct AttachmentBlockView: View {
 
     @ViewBuilder
     private var trailing: some View {
-        if isDownloading {
+        if model.isDownloading {
             ZStack {
                 Circle()
                     .stroke(Color.secondary.opacity(0.2), lineWidth: 2.5)
-                if let transfer, transfer.total > 0 {
+                if let transfer = model.transfer, transfer.total > 0 {
                     Circle()
-                        .trim(from: 0, to: progressFraction(transfer))
+                        .trim(from: 0, to: model.progressFraction)
                         .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
                         .rotationEffect(.degrees(-90))
                 } else {
@@ -196,11 +135,11 @@ struct AttachmentBlockView: View {
             }
             .frame(width: 26, height: 26)
             .accessibilityLabel(Text(L10n.conversationAttachmentCancel.key))
-        } else if localError || transfer?.state == .failed {
+        } else if model.localError || model.transfer?.state == .failed {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(.red)
-        } else if openableLocalURL != nil {
-            Image(systemName: isImage ? "photo" : isText ? "doc.text" : "arrow.up.forward.app")
+        } else if model.openableURL != nil {
+            Image(systemName: model.isImage ? "photo" : model.isText ? "doc.text" : "arrow.up.forward.app")
                 .foregroundStyle(.secondary)
         } else {
             Image(systemName: "arrow.down.circle")
@@ -209,88 +148,26 @@ struct AttachmentBlockView: View {
     }
 
     private var symbol: String {
-        if isImage { return "photo" }
-        if isText { return extensionName == "md" ? "text.document" : "chevron.left.forwardslash.chevron.right" }
-        if mediaType.contains("pdf") { return "doc.richtext" }
-        if mediaType.hasPrefix("audio/") { return "waveform" }
-        if mediaType.hasPrefix("video/") { return "play.rectangle" }
+        if model.isImage { return "photo" }
+        if model.isText { return extensionName == "md" ? "text.document" : "chevron.left.forwardslash.chevron.right" }
+        if model.mediaType.contains("pdf") { return "doc.richtext" }
+        if model.mediaType.hasPrefix("audio/") { return "waveform" }
+        if model.mediaType.hasPrefix("video/") { return "play.rectangle" }
         return "doc"
     }
 
-    private func progressFraction(_ transfer: AttachmentTransfer) -> Double {
-        guard transfer.total > 0 else { return 0 }
-        return min(max(Double(transfer.received) / Double(transfer.total), 0), 1)
+    private var extensionName: String {
+        URL(fileURLWithPath: model.name).pathExtension.lowercased()
     }
 
     private func activate() {
-        let action = AttachmentCardPresentation.action(
-            isDownloading: isDownloading,
-            localVerified: verifiedURL != nil,
-            localFileExists: localFileExists,
-            sourceAvailable: available
-        )
-        switch action {
-        case .cancelDownload:
-            bridge?.dispatchIgnoringFailure(
-                .cancelAttachment(session: sessionRef, attachmentRef: attachmentRef)
-            )
-        case .openLocalCopy:
-            guard let url = openableLocalURL else { return }
-            if isText {
-                sheetURL = url
-                showsTextSheet = true
-            } else {
-                previewURL = url
-            }
-        case .download, .redownloadMissingLocalCopy:
-            Task { await download(overwrite: true) }
-        case nil:
-            break
-        }
-    }
-
-    func download(overwrite: Bool) async {
-        guard let bridge else { return }
-        localError = false
-        do {
-            let base = try AppStorageLocations.attachmentStagingDirectory(
-                in: bridge.shellInstanceDirectory,
-                hostId: hostId,
-                sessionId: sessionId
-            )
-            let staging = base.appendingPathComponent(
-                AppStorageLocations.attachmentSlot(for: attachmentRef),
-                isDirectory: true
-            )
-            try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
-            #if DEBUG
-            if let beginDownloadOverride {
-                try await beginDownloadOverride()
-            } else {
-                try await bridge.dispatch(.beginAttachmentDownload(
-                    session: SessionRef(hostId: hostId, sessionId: sessionId),
-                    attachmentRef: attachmentRef,
-                    destination: staging.path,
-                    fileName: nil,
-                    overwrite: overwrite,
-                    mediaType: mediaType,
-                    name: name
-                ))
-            }
-            #else
-            try await bridge.dispatch(.beginAttachmentDownload(
-                session: SessionRef(hostId: hostId, sessionId: sessionId),
-                attachmentRef: attachmentRef,
-                destination: staging.path,
-                fileName: nil,
-                overwrite: overwrite,
-                mediaType: mediaType,
-                name: name
-            ))
-            #endif
-            bridge.refresh(.attachments)
-        } catch {
-            localError = true
+        guard let request = model.activate() else { return }
+        switch request {
+        case .quickLook(let url):
+            previewURL = url
+        case .textSheet(let url):
+            sheetURL = url
+            showsTextSheet = true
         }
     }
 }
