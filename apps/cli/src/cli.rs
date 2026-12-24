@@ -101,6 +101,12 @@ enum AccountArgs {
     },
     /// Clear this instance's Cloud sign-in.
     Logout,
+    /// Print a shell completion script for this command grammar.
+    Completion {
+        /// Shell whose completion script is written to stdout.
+        #[arg(value_enum, value_name = "SHELL")]
+        shell: clap_complete::Shell,
+    },
     /// Inspect configuration, sign-in and Device access.
     Status,
     /// Show the Host runtime snapshot and local unfinished command counts.
@@ -171,6 +177,7 @@ impl AccountArgs {
                 action: ProfileAction::Use { name },
             } => (Command::UseProfile { name }, None),
             Self::Logout => (Command::Logout, None),
+            Self::Completion { shell } => (Command::Completion { shell }, None),
             Self::Status => (Command::AccountStatus, None),
             Self::Doctor {
                 host,
@@ -1107,6 +1114,11 @@ pub enum Command {
     /// Clear this instance's Cloud sign-in.
     Logout,
 
+    /// Print a shell completion script for this command grammar.
+    Completion {
+        shell: clap_complete::Shell,
+    },
+
     /// List Hosts for the selected Cloud or Standalone profile.
     Hosts,
     /// Probe one Host and report its authoritative device connection.
@@ -1458,6 +1470,7 @@ impl Command {
             Self::Connect { .. } => "host.connect",
             Self::DefaultHost { .. } => "host.default",
             Self::Logout => "logout",
+            Self::Completion { .. } => "completion",
             Self::Hosts => "host.list",
             Self::HostStatus { .. } => "host.status",
             Self::HostShow => "host.show",
@@ -1756,6 +1769,51 @@ mod tests {
             let (command, _) = cli.into_command();
             assert_eq!(&command.name(), expected, "{args:?}");
         }
+    }
+
+    #[test]
+    fn completion_accepts_every_generator_shell() {
+        for shell in ["bash", "elvish", "fish", "powershell", "zsh"] {
+            let (command, host) = Cli::try_parse_from(["whalerein", "completion", shell])
+                .unwrap()
+                .into_command();
+            assert!(host.is_none());
+            assert!(
+                matches!(command, Command::Completion { shell: parsed } if parsed.to_string() == shell),
+                "{shell}"
+            );
+        }
+        assert!(Cli::try_parse_from(["whalerein", "completion"]).is_err());
+        assert!(Cli::try_parse_from(["whalerein", "completion", "unknown-shell"]).is_err());
+    }
+
+    #[test]
+    fn the_session_placeholder_stays_a_positional_value() {
+        for args in [
+            vec!["session", "show", "-"],
+            vec!["session", "history", "-"],
+            vec!["session", "interrupt", "-"],
+            vec!["session", "send", "-", "hello"],
+            vec!["session", "send", "-", "hello", "--detach"],
+        ] {
+            assert!(
+                Cli::try_parse_from(std::iter::once("whalerein").chain(args.iter().copied()))
+                    .is_ok(),
+                "{args:?}"
+            );
+        }
+        let (command, _) = Cli::try_parse_from(["whalerein", "session", "send", "-", "hello"])
+            .unwrap()
+            .into_command();
+        assert!(
+            matches!(command, Command::Send { session, text, .. } if session == "-" && text == "hello")
+        );
+        // A dash-prefixed session needs the explicit end-of-options marker.
+        assert!(Cli::try_parse_from(["whalerein", "session", "show", "-x"]).is_err());
+        let (command, _) = Cli::try_parse_from(["whalerein", "session", "show", "--", "-x"])
+            .unwrap()
+            .into_command();
+        assert!(matches!(command, Command::Sync { session } if session == "-x"));
     }
 }
 

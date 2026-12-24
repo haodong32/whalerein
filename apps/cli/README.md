@@ -81,6 +81,53 @@ and `session models`, or filters `session list`. If several Agents are
 eligible for creation or model lookup, the CLI requires a selection.
 Session IDs belong to the selected Host.
 
+### Shell completion and shorter session targets
+
+```sh
+# Print a completion script. No profile, sign-in or Host is needed.
+whalerein completion zsh        # also: bash, fish, elvish, powershell
+source <(whalerein completion zsh)
+
+# Pin one session to this terminal instead of retyping its id.
+export WHALEREIN_SESSION=<session-id>
+whalerein session show -
+whalerein session send - "Hello"
+
+# A unique id prefix is expanded against the Host's recent sessions.
+whalerein session show 3f9c
+```
+
+`completion` writes the script to stdout and exits `0`. `--json` is rejected
+with `invalid_argument` (exit `2`) so stdout always has exactly one meaning.
+
+`-` as `<SESSION_ID>` reads `WHALEREIN_SESSION`, which isolates the active
+target per terminal window without a global mutable selection file. An explicit
+session id always wins over the variable. A missing or blank
+`WHALEREIN_SESSION` fails with `invalid_argument` (exit `2`).
+
+An exact session id that is already in the local session inventory is used
+as-is with no extra Host request. Every other session argument first reads
+exactly one bounded page (100 most recent, non-archived sessions) of the
+selected Host, before the command runs:
+
+- an exact id on that page is used as-is;
+- a unique case-insensitive prefix expands to the full id;
+- several prefix matches exit `2` with `invalid_argument` and name up to five
+  sanitized short-id/title candidates;
+- no match forwards the literal argument to the Host, so an older full id that
+  is not on the recent page still works; only the Host then decides `not_found`
+  (exit `3`).
+
+The page read is never paginated, so prefix lookup stays one request. An id the
+local inventory does not know therefore costs one extra session-list request
+before the Host lookup; an exact known id costs none. If that page cannot be
+read within the command's own budget, the literal argument is forwarded
+unchanged so the command itself reports the authoritative error instead of a
+resolution failure. Commands whose `--timeout` leaves under one second skip the
+page read and forward the literal id, so a short observation window keeps its
+full duration. Prefix expansion applies to `<SESSION_ID>` positionals only,
+never to `session create --session-id`.
+
 ## Commands
 
 - `host list` reports directory presence and the latest signed Agent and

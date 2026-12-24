@@ -665,7 +665,8 @@ impl Command {
             | Self::Doctor { .. }
             | Self::App { .. }
             | Self::Connect { .. }
-            | Self::DefaultHost { .. } => CommandSemantics::READ_ONLY,
+            | Self::DefaultHost { .. }
+            | Self::Completion { .. } => CommandSemantics::READ_ONLY,
         }
     }
 }

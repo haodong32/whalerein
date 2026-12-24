@@ -1,0 +1,269 @@
+//! Session selector resolution through the real CLI dispatch path.
+//!
+//! These cases cover the contracts the pure `session_target` unit tests cannot:
+//! `WHALEREIN_SESSION`, the local-inventory fast path, and the single bounded
+//! page a short prefix is expanded against.
+
+use super::coverage_tests::Fixture;
+use super::session_target::SESSION_ENV;
+use super::*;
+use whalerein_core::api::test_support::wire as whalerein_proto;
+
+fn session_row(id: &str, title: &str) -> whalerein_proto::SessionSummary {
+    whalerein_proto::SessionSummary {
+        session_id: id.into(),
+        title: title.into(),
+        cwd: "/work".into(),
+        updated_at_unix_ms: 1,
+        agent_available: true,
+        instance_id: "test-agent".into(),
+        ..Default::default()
+    }
+}
+
+fn seed(f: &Fixture, sessions: Vec<whalerein_proto::SessionSummary>) {
+    f.access.host.lock().unwrap().sessions = sessions;
+}
+
+fn reset_list_calls(f: &Fixture) {
+    let mut host = f.access.host.lock().unwrap();
+    host.list_sessions_calls = 0;
+    host.list_sessions_cursors.clear();
+}
+
+fn list_calls(f: &Fixture) -> usize {
+    f.access.host.lock().unwrap().list_sessions_calls
+}
+
+fn target_session(outcome: &CliOutcome) -> String {
+    outcome.to_json()["data"]["target"]["session_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn error_message(outcome: &CliOutcome) -> String {
+    outcome.to_json()["error"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Run one command that reads `WHALEREIN_SESSION`, restoring the variable after
+/// the test so no later case observes it.
+struct EnvironmentRestore(Option<std::ffi::OsString>);
+
+impl EnvironmentRestore {
+    fn new() -> Self {
+        let previous = std::env::var_os(SESSION_ENV);
+        std::env::remove_var(SESSION_ENV);
+        Self(previous)
+    }
+
+    fn set(&self, value: &str) {
+        std::env::set_var(SESSION_ENV, value);
+    }
+
+    fn clear(&self) {
+        std::env::remove_var(SESSION_ENV);
+    }
+}
+
+impl Drop for EnvironmentRestore {
+    fn drop(&mut self) {
+        match self.0.take() {
+            Some(previous) => std::env::set_var(SESSION_ENV, previous),
+            None => std::env::remove_var(SESSION_ENV),
+        }
+    }
+}
+
+#[tokio::test]
+async fn env_whalerein_session_isolates_target_and_cli_arg_overrides_env() {
+    let f = Fixture::paired().await;
+    let environment = EnvironmentRestore::new();
+
+    // Missing and blank values are local argument errors that name the variable.
+    for absent in [None, Some("   ")] {
+        if let Some(value) = absent {
+            environment.set(value);
+        } else {
+            environment.clear();
+        }
+        let missing = f.run(&["session", "show", "-"]).await;
+        assert_eq!(missing.exit, 2, "{missing:?}");
+        assert_eq!(missing.to_json()["error"]["code"], "invalid_argument");
+        assert!(
+            error_message(&missing).contains("WHALEREIN_SESSION"),
+            "{missing:?}"
+        );
+    }
+    assert_eq!(
+        list_calls(&f),
+        0,
+        "a missing environment value must not reach the Host"
+    );
+
+    // The environment supplies the target for the explicit `-` placeholder;
+    // the unknown value costs exactly one bounded recent page.
+    environment.set("env-session");
+    let from_environment = f.run(&["session", "show", "-"]).await;
+    assert_eq!(from_environment.exit, 0, "{from_environment:?}");
+    assert_eq!(target_session(&from_environment), "env-session");
+    assert_eq!(list_calls(&f), 1);
+    assert_eq!(f.access.host.lock().unwrap().last_list_sessions_limit, 100);
+
+    // An explicit id wins over the environment for the same invocation.
+    let explicit = f.run(&["session", "show", "cli-session"]).await;
+    assert_eq!(explicit.exit, 0, "{explicit:?}");
+    assert_eq!(target_session(&explicit), "cli-session");
+    assert_eq!(list_calls(&f), 2);
+}
+
+#[tokio::test]
+async fn prefix_exact_full_id_skips_list_query() {
+    let f = Fixture::paired().await;
+    // `session-1` is also a strict prefix of `session-10`; the exact local
+    // match must win and run with no inventory request at all.
+    seed(
+        &f,
+        vec![
+            session_row("session-1", "One"),
+            session_row("session-10", "Ten"),
+        ],
+    );
+    let listed = f.run(&["session", "list"]).await;
+    assert_eq!(listed.exit, 0, "{listed:?}");
+    reset_list_calls(&f);
+
+    let exact = f.run(&["session", "show", "session-1"]).await;
+    assert_eq!(exact.exit, 0, "{exact:?}");
+    assert_eq!(target_session(&exact), "session-1");
+    assert_eq!(list_calls(&f), 0);
+}
+
+#[tokio::test]
+async fn prefix_cold_inventory_expands_a_unique_recent_match() {
+    let f = Fixture::paired().await;
+    // Nothing is cached for this profile yet; the page alone proves the target.
+    seed(
+        &f,
+        vec![
+            session_row("session-alpha", "Alpha plan"),
+            session_row("session-beta", "Beta plan"),
+        ],
+    );
+    reset_list_calls(&f);
+
+    let expanded = f.run(&["session", "show", "SESSION-ALP"]).await;
+    assert_eq!(expanded.exit, 0, "{expanded:?}");
+    assert_eq!(target_session(&expanded), "session-alpha");
+
+    let host = f.access.host.lock().unwrap();
+    assert_eq!(host.list_sessions_calls, 1);
+    assert_eq!(host.list_sessions_cursors, [None]);
+    assert_eq!(host.last_list_sessions_limit, 100);
+}
+
+#[tokio::test]
+async fn prefix_page_miss_forwards_the_literal_full_id() {
+    let f = Fixture::paired().await;
+    // The recent page knows nothing about this older full id; the literal
+    // argument must still reach the Host instead of a false prefix failure.
+    reset_list_calls(&f);
+
+    let resolved = f.run(&["session", "show", "session-old-full-id"]).await;
+    assert_eq!(resolved.exit, 0, "{resolved:?}");
+    assert_eq!(target_session(&resolved), "session-old-full-id");
+    assert_eq!(list_calls(&f), 1);
+}
+
+#[tokio::test]
+async fn prefix_unique_match_expands_to_full_id() {
+    let f = Fixture::paired().await;
+    seed(
+        &f,
+        vec![
+            session_row("session-alpha", "Alpha plan"),
+            session_row("session-beta", "Beta plan"),
+        ],
+    );
+    let listed = f.run(&["session", "list"]).await;
+    assert_eq!(listed.exit, 0, "{listed:?}");
+    reset_list_calls(&f);
+
+    // Case-insensitive prefix comparison resolves to the one full id.
+    let expanded = f.run(&["session", "show", "SESSION-ALP"]).await;
+    assert_eq!(expanded.exit, 0, "{expanded:?}");
+    assert_eq!(target_session(&expanded), "session-alpha");
+
+    // Exactly one bounded first page, never a paginated traversal.
+    let host = f.access.host.lock().unwrap();
+    assert_eq!(host.list_sessions_calls, 1);
+    assert_eq!(host.list_sessions_cursors, [None]);
+    assert_eq!(host.last_list_sessions_limit, 100);
+}
+
+#[tokio::test]
+async fn prefix_ambiguous_returns_exit_2_with_sanitized_candidates() {
+    let f = Fixture::paired().await;
+    seed(
+        &f,
+        vec![
+            session_row("session-alpha", "Alpha\u{1b}[31mRed\nline"),
+            session_row("session-alpine", "Alpine"),
+            session_row("session-alps", "Alps"),
+            session_row("session-altitude", "Altitude"),
+            session_row("session-alter", "Alter"),
+            session_row("session-almanac", "Almanac"),
+            session_row("session-beta", "Beta"),
+        ],
+    );
+    let listed = f.run(&["session", "list"]).await;
+    assert_eq!(listed.exit, 0, "{listed:?}");
+    reset_list_calls(&f);
+
+    let ambiguous = f.run(&["session", "show", "session-al"]).await;
+    assert_eq!(ambiguous.exit, 2, "{ambiguous:?}");
+    assert_eq!(
+        ambiguous.to_json()["error"]["code"],
+        "invalid_argument",
+        "{ambiguous:?}"
+    );
+    let message = error_message(&ambiguous);
+    assert!(message.contains("matches 6 recent sessions"), "{message}");
+    assert_eq!(
+        message.matches('(').count(),
+        5,
+        "at most five candidates: {message}"
+    );
+    for forbidden in ['\u{1b}', '\n', '\r', '\t'] {
+        assert!(!message.contains(forbidden), "{message:?}");
+    }
+    assert!(message.contains("Alpha"), "{message}");
+    assert!(message.contains("pass the full session ID"), "{message}");
+    assert_eq!(list_calls(&f), 1);
+    assert_eq!(f.access.host.lock().unwrap().last_list_sessions_limit, 100);
+}
+
+#[tokio::test]
+async fn prefix_no_match_returns_not_found_exit_3() {
+    let f = Fixture::paired().await;
+    seed(&f, vec![session_row("session-beta", "Beta plan")]);
+    {
+        let mut host = f.access.host.lock().unwrap();
+        host.fail_get_session_for = Some((
+            "session-alph".to_owned(),
+            whalerein_proto::ErrorCode::NotFound,
+        ));
+        host.list_sessions_calls = 0;
+    }
+
+    // No recent session matches the prefix, so the literal argument is
+    // forwarded; the Host's not_found keeps the documented exit band.
+    let missing = f.run(&["session", "show", "session-alph"]).await;
+    assert_eq!(missing.exit, 3, "{missing:?}");
+    assert_eq!(missing.to_json()["error"]["code"], "not_found");
+    assert!(!error_message(&missing).is_empty());
+    assert_eq!(list_calls(&f), 1);
+}
