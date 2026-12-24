@@ -141,10 +141,15 @@ use anywhere else, so a full-resolution decode cannot return to a cell body.
 `AppRuntime+Standalone.swift` owns one optional `StandalonePairingFlowSession`.
 On Cloud it prepares the Standalone instance config and opens a temporary bridge
 without persisting `active_instance`; on Standalone it reuses the active bridge.
-Only `PairingModel.onPaired` (Core's completed pairing) reaches
-`switchInstance`, which materializes before opening the bridge and persists the
-selection only after a usable bridge exists. `Presentation/StandalonePairingFlowModel.swift`
-owns the scan/preflight/confirmation flow and exposes one intent surface; the
+Only a confirmed Core pairing reaches `switchInstance`, which materializes
+before opening the bridge and persists the selection only after a usable bridge
+exists. Pairing is projection-driven: the runtime reconciles
+`ShellSnapshot.pairing.outcome` (including the temporary bridge's own
+projection) and only a confirmed `host_id` reaches that path.
+`Presentation/StandalonePairingFlowModel.swift` owns the shell-only duties
+(temporary bridge handoff, CA drawer, scanner session, local link queue) and
+forwards `PairingSubmit`/`PairingDecide`/`PairingCancel`; its one intent surface
+leaves the invitation grammar, the attempt and the typed failure in Core. The
 scanner's AVFoundation session sits behind the `QRCodeCapturing` protocol and the
 pure `QRPayloadRecognizer` so recognition and debouncing are testable without
 camera hardware. Identity-loss transitions discard the session with the identity

@@ -49,14 +49,17 @@ struct QRScannerLogicTests {
         #expect(recognizer.accept("   ", now: now) == .ignored)
     }
 
-    @Test("a malformed pairing payload reports the parse error instead of being dropped")
-    func malformedPairingPayloadReportsError() {
+    @Test("a malformed pairing payload reaches Core instead of being dropped by the scanner")
+    func malformedPairingPayloadIsRoutedToCore() {
+        // Invitation validation is Core's: the scanner only decides whether the
+        // payload targets the pairing route, and `PairingSubmit` projects the
+        // typed parse failure back to the flow.
         var recognizer = QRPayloadRecognizer()
         #expect(
             recognizer.accept(
                 "whalerein://pair?access=https%3A%2F%2Fhost.example&token=short",
                 now: now
-            ) == .invalid(.malformed)
+            ) == .accepted(URL(string: "whalerein://pair?access=https%3A%2F%2Fhost.example&token=short")!)
         )
     }
 

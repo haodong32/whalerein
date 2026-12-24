@@ -137,6 +137,7 @@ extension AppRuntime {
             model: model
         )
         standaloneFlowSession = session
+        installPairingBridgeCallback(bridge)
         presentation.showsStandalonePairing = true
         presentation.standalonePairingIsRoot = mode == .root
         appLog.log(
@@ -224,14 +225,21 @@ extension AppRuntime {
             },
             removeCA: { [weak self] in
                 await self?.applyStandalonePairingCredentialChange(pem: nil) ?? .unavailable
-            },
-            onCompleted: { [weak self] hostId in
-                self?.completedStandalonePairing(hostId: hostId)
-            },
-            onAccessLoss: { [weak self] code in
-                self?.applyUnobservedAccessFailure(code)
             }
         )
+    }
+
+    /// A temporary Standalone bridge is not the runtime's active bridge, so its
+    /// projection changes need the same reconciliation hook the active bridge
+    /// already has. The activation fence keeps a stale bridge's late snapshot
+    /// from acting on a replaced runtime.
+    private func installPairingBridgeCallback(_ pairingBridge: AppStateBridge) {
+        guard pairingBridge !== bridge else { return }
+        let generation = activationGeneration
+        pairingBridge.onProjectionChanged = { [weak self] in
+            guard let self, self.activationGeneration == generation else { return }
+            self.reconcilePairingProjection()
+        }
     }
 
     /// CA import/removal writes the Standalone instance config and reloads only
@@ -264,6 +272,7 @@ extension AppRuntime {
                 return error.appErrorCode
             }
             session.replaceBridge(newBridge, hasCA: hasCA)
+            installPairingBridgeCallback(newBridge)
             oldBridge?.closeConversation()
             await oldBridge?.stopHostMonitorAndWait()
             appLog.log(.notice, .pairing, "standalone.pairing.bridgeReloaded", fields: ["cause": "ca"])
@@ -282,18 +291,22 @@ extension AppRuntime {
         return nil
     }
 
-    /// Called from `PairingModel.onPaired` once Core reports a completed pairing.
-    private func completedStandalonePairing(hostId: String) {
+    /// Called from the projection reconciliation once Core reports a completed
+    /// pairing.
+    ///
+    /// The container is detached before any async commit work starts so one
+    /// retained projection cannot begin a second activation switch.
+    func completedStandalonePairing(hostId: String) {
         guard let session = standaloneFlowSession else { return }
         // The flow keeps a link that arrived behind the fingerprint prompt
         // queued; a completed pairing cannot use it, so report it instead of
         // dropping it silently (the pairing model's queued-link notice used to
         // cover this before the #179 container replaced the invitation surface).
         let discardedQueuedLink = session.model.hasQueuedLink
+        standaloneFlowSession = nil
+        presentation.dismissStandalonePairing()
         guard session.isTemporary else {
             // Already on Standalone: no activation change is needed.
-            standaloneFlowSession = nil
-            presentation.dismissStandalonePairing()
             finishPairing(hostId: hostId)
             if discardedQueuedLink { presentNotice(.pairingLinkDiscarded) }
             return
@@ -313,13 +326,11 @@ extension AppRuntime {
         discardedQueuedLink: Bool
     ) async {
         guard !isRevoked, session.epoch == lifecycleEpoch else {
-            discardStandalonePairingSession()
+            await session.teardown()
             return
         }
         // Destroy the temporary controller before the committed bridge opens the
         // same instance data directory.
-        standaloneFlowSession = nil
-        presentation.dismissStandalonePairing()
         await session.teardown()
         // The only place the flow persists the activation: Core already reported
         // PairingOutcome::Completed, and `switchInstance` persists after it has a

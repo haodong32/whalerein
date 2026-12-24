@@ -5,6 +5,11 @@
 // bridge alone after a CA change, destroy it on back/cancel, and persist the
 // activation only after Core reports a completed pairing. These tests use the
 // real configuration document and real live bridges.
+//
+// Core owns the pairing attempt: the flow only reads `ShellSnapshot.pairing` and
+// forwards `PairingSubmit` / `PairingDecide` / `PairingCancel`. The terminal
+// projection is published here through the DEBUG submit seam so the runtime's
+// real reconciliation path stays under test without a network Host.
 
 import Foundation
 import Testing
@@ -60,23 +65,67 @@ struct StandalonePairingFlowTests {
         return condition()
     }
 
+    private func waitForPrompt(
+        _ model: StandalonePairingFlowModel,
+        timeout: Duration = .seconds(10)
+    ) async -> Bool {
+        await waitUntil(timeout: timeout) { model.prompt != nil }
+    }
+
+    private func waitForOutcome(
+        _ bridge: AppStateBridge,
+        timeout: Duration = .seconds(10)
+    ) async -> Bool {
+        await waitUntil(timeout: timeout) { bridge.shell?.pairing.outcome != nil }
+    }
+
     private func instanceConfigURL(_ runtime: AppRuntime) throws -> URL {
         let config = try #require(runtime.environment.configuration)
         let standalone = try #require(config.instances.first(where: { $0.isStandalone }))
         return standalone.configPath
     }
 
-    private var pairingPrompt: PairingPrompt {
-        PairingPrompt(
+    /// Publish one Core projection the way the Rust attempt would.
+    ///
+    /// This is the DEBUG seam boundary: it replaces only the Rust network
+    /// attempt, while the flow and the runtime still consume a real
+    /// `ShellSnapshot` through the real reconciliation path.
+    private func publishPairing(
+        _ bridge: AppStateBridge,
+        loading: Bool = false,
+        prompt: AppPairingPrompt? = nil,
+        hostId: String? = nil,
+        code: String? = nil,
+        failure: PairingFailure? = nil
+    ) {
+        guard var shell = bridge.shell else {
+            Issue.record("the bridge has no shell projection to update")
+            return
+        }
+        shell.revision += 1
+        shell.pairing = PairingSnapshot(
+            loading: loading,
+            prompt: prompt,
+            outcome: (hostId == nil && code == nil)
+                ? nil
+                : AppPairingOutcome(hostId: hostId, code: code, failure: failure)
+        )
+        bridge.apply(.shell(shell))
+    }
+
+    private var projectedPrompt: AppPairingPrompt {
+        AppPairingPrompt(
             hostId: "studio-mac",
-            accessURL: URL(string: "https://studio-mac.access.whalerein.test")!,
-            fingerprint: "fingerprint",
-            fingerprintDisplay: "Fingerprint",
+            accessUrl: "https://studio-mac.access.whalerein.test",
+            fingerprint: String(repeating: "ab", count: 32),
+            fingerprintDisplay: "ABAB ABAB",
             displayName: "Studio Mac",
             osFamily: "macOS",
-            expiresAt: Date(timeIntervalSince1970: 2_000)
+            expiresAtUnixMs: 2_000_000
         )
     }
+
+    // MARK: - Temporary bridge lifecycle
 
     @Test("entering the flow on Cloud materializes the instance but never persists the switch")
     func temporarySessionDoesNotPersistActiveInstance() async throws {
@@ -130,13 +179,21 @@ struct StandalonePairingFlowTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         #expect(await runtime.beginStandalonePairingFlow() == nil)
         let model = try #require(runtime.standaloneFlowSession?.model)
+        let bridge = try #require(runtime.standaloneFlowSession?.bridge)
         #if DEBUG
-        model.pairing.pairOverride = { _ in throw SessionServiceError(.tlsUntrusted) }
+        model.preflightOverride = { _ in Self.securePreflight }
+        bridge.submitPairingOverride = { _ in
+            self.publishPairing(
+                bridge,
+                code: "tls_untrusted",
+                failure: .unavailable
+            )
+        }
         #endif
 
         await model.submitLink(Self.invitation)
 
-        #expect(model.failureCode == .tlsUntrusted)
+        #expect(await waitUntil { model.failureCode == .tlsUntrusted })
         #expect(model.drawer == .ca)
         #expect(model.prompt == nil)
         #expect(runtime.activeInstance?.id == "cloud-production")
@@ -150,16 +207,23 @@ struct StandalonePairingFlowTests {
         let cloudBridge = try #require(runtime.bridge)
         #expect(await runtime.beginStandalonePairingFlow() == nil)
         let model = try #require(runtime.standaloneFlowSession?.model)
+        let bridge = try #require(runtime.standaloneFlowSession?.bridge)
         #if DEBUG
-        let prompt = pairingPrompt
-        model.pairing.pairOverride = { _ in prompt }
-        model.pairing.decideOverride = { _, _ in }
+        model.preflightOverride = { _ in Self.securePreflight }
+        bridge.submitPairingOverride = { _ in
+            self.publishPairing(bridge, loading: true, prompt: self.projectedPrompt)
+        }
         #endif
 
         await model.submitLink(Self.invitation)
-        #expect(model.prompt != nil, "the fingerprint confirmation must be driven by preflight + prompt")
+        #expect(await waitForPrompt(model), "the fingerprint page must wait for Core's prompt")
+        #expect(runtime.activeInstance?.id == "cloud-production")
 
+        #if DEBUG
+        bridge.submitPairingOverride = nil
+        #endif
         await model.confirm()
+        publishPairing(bridge, hostId: "studio-mac")
 
         #expect(
             await waitUntil { runtime.activeInstance?.id == "standalone" },
@@ -178,20 +242,26 @@ struct StandalonePairingFlowTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         #expect(await runtime.beginStandalonePairingFlow() == nil)
         let model = try #require(runtime.standaloneFlowSession?.model)
+        let bridge = try #require(runtime.standaloneFlowSession?.bridge)
         #if DEBUG
-        let prompt = pairingPrompt
-        model.pairing.pairOverride = { _ in prompt }
-        model.pairing.decideOverride = { _, _ in }
+        model.preflightOverride = { _ in Self.securePreflight }
+        bridge.submitPairingOverride = { _ in
+            self.publishPairing(bridge, loading: true, prompt: self.projectedPrompt)
+        }
         #endif
 
         await model.submitLink(Self.invitation)
-        #expect(model.prompt != nil)
+        #expect(await waitForPrompt(model))
         // A second link arrives while the confirmation page is shown; it is
-        // queued (IOS-01) and cannot be used after this pairing commits.
+        // queued and cannot be used after this pairing commits.
         await model.handleOpenURL(URL(string: Self.secondInvitation)!)
         #expect(model.queuedLinkKey == .pairingLinkQueued)
 
+        #if DEBUG
+        bridge.submitPairingOverride = nil
+        #endif
         await model.confirm()
+        publishPairing(bridge, hostId: "studio-mac")
 
         #expect(
             await waitUntil { runtime.activeInstance?.id == "standalone" },
@@ -235,7 +305,10 @@ struct StandalonePairingFlowTests {
 
         let session = try #require(runtime.standaloneFlowSession, "the deep link must open the container")
         #expect(runtime.presentation.showsStandalonePairing)
-        #expect(session.model.flowErrorKey != nil, "a malformed link must show an inline error")
+        #expect(
+            await waitUntil { session.model.flowErrorKey != nil },
+            "a malformed link must show an inline error from Core's typed parse failure"
+        )
         #expect(runtime.activeInstance?.id == "cloud-production")
 
         await runtime.cancelStandalonePairingFlow()
@@ -254,12 +327,16 @@ struct StandalonePairingFlowTests {
         let documentPath = try #require(runtime.environment.configuration?.documentPath)
         #expect(await runtime.beginStandalonePairingFlow() == nil)
         let model = try #require(runtime.standaloneFlowSession?.model)
+        let firstBridge = try #require(runtime.standaloneFlowSession?.bridge)
         #if DEBUG
-        model.pairing.pairOverride = { _ in throw SessionServiceError(.tlsUntrusted) }
+        model.preflightOverride = { _ in Self.securePreflight }
+        firstBridge.submitPairingOverride = { _ in
+            self.publishPairing(firstBridge, code: "tls_untrusted", failure: .unavailable)
+        }
         #endif
 
         await model.submitLink(Self.invitation)
-        #expect(model.failureCode == .tlsUntrusted)
+        #expect(await waitUntil { model.failureCode == .tlsUntrusted })
         #expect(model.drawer == .ca)
 
         await model.importCA(pem: Self.testCAPEM)
@@ -267,15 +344,22 @@ struct StandalonePairingFlowTests {
         #expect(model.failureCode == nil, "a successful import clears the TLS failure")
         #expect(runtime.activeInstance?.id == "cloud-production")
 
+        // The CA import rebuilds the temporary bridge; the retry publishes its
+        // prompt and then its terminal outcome through the new projection.
+        let retryBridge = try #require(runtime.standaloneFlowSession?.bridge)
         #if DEBUG
-        let prompt = pairingPrompt
-        model.pairing.pairOverride = { _ in prompt }
-        model.pairing.decideOverride = { _, _ in }
+        retryBridge.submitPairingOverride = { _ in
+            self.publishPairing(retryBridge, loading: true, prompt: self.projectedPrompt)
+        }
         #endif
         await model.retry()
-        #expect(model.prompt != nil, "retry must reach the fingerprint page after the CA import")
+        #expect(await waitForPrompt(model), "retry must reach the fingerprint page after the CA import")
 
+        #if DEBUG
+        retryBridge.submitPairingOverride = nil
+        #endif
         await model.confirm()
+        publishPairing(retryBridge, hostId: "studio-mac")
         #expect(
             await waitUntil { runtime.activeInstance?.id == "standalone" },
             "the retried pairing must activate Standalone"
@@ -291,13 +375,15 @@ struct StandalonePairingFlowTests {
         let documentPath = try #require(runtime.environment.configuration?.documentPath)
         #expect(await runtime.beginStandalonePairingFlow() == nil)
         let model = try #require(runtime.standaloneFlowSession?.model)
+        let bridge = try #require(runtime.standaloneFlowSession?.bridge)
         #if DEBUG
-        let prompt = pairingPrompt
-        model.pairing.pairOverride = { _ in prompt }
-        model.pairing.decideOverride = { _, _ in }
+        model.preflightOverride = { _ in Self.securePreflight }
+        bridge.submitPairingOverride = { _ in
+            self.publishPairing(bridge, loading: true, prompt: self.projectedPrompt)
+        }
         #endif
         await model.submitLink(Self.invitation)
-        #expect(model.prompt != nil)
+        #expect(await waitForPrompt(model))
 
         // The container's cancel path is what the fingerprint page's Cancel uses.
         await runtime.cancelStandalonePairingFlow()
@@ -324,6 +410,49 @@ struct StandalonePairingFlowTests {
         #expect(runtime.isRevoked)
     }
 
+    @Test("a projected revoked outcome routes the runtime to the revoked state")
+    func projectedRevokedOutcomeRoutesToRevoked() async throws {
+        let (runtime, directory) = try await makeCloudRuntime()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        #expect(await runtime.beginStandalonePairingFlow() == nil)
+        let model = try #require(runtime.standaloneFlowSession?.model)
+        let bridge = try #require(runtime.standaloneFlowSession?.bridge)
+        #if DEBUG
+        model.preflightOverride = { _ in Self.securePreflight }
+        bridge.submitPairingOverride = { _ in
+            self.publishPairing(bridge, code: "revoked", failure: .revoked)
+        }
+        #endif
+
+        await model.submitLink(Self.invitation)
+
+        #expect(await waitUntil { runtime.isRevoked })
+        #expect(runtime.standaloneFlowSession == nil)
+    }
+
+    @Test("a projected protocol upgrade routes the runtime to the upgrade state")
+    func projectedProtocolUpgradeRoutesToUpgrade() async throws {
+        let (runtime, directory) = try await makeCloudRuntime()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        #expect(await runtime.beginStandalonePairingFlow() == nil)
+        let model = try #require(runtime.standaloneFlowSession?.model)
+        let bridge = try #require(runtime.standaloneFlowSession?.bridge)
+        #if DEBUG
+        model.preflightOverride = { _ in Self.securePreflight }
+        bridge.submitPairingOverride = { _ in
+            self.publishPairing(
+                bridge,
+                code: "protocol_version_incompatible",
+                failure: .protocolVersionIncompatible
+            )
+        }
+        #endif
+
+        await model.submitLink(Self.invitation)
+
+        #expect(await waitUntil { runtime.rootState == .upgradeRequired(.protocolVersionIncompatible) })
+    }
+
     // MARK: - Manual-link drawer
 
     private func makeFlowModel() throws -> StandalonePairingFlowModel {
@@ -332,9 +461,7 @@ struct StandalonePairingFlowTests {
             hasCA: false,
             actions: StandalonePairingFlowActions(
                 importCA: { _ in nil },
-                removeCA: { nil },
-                onCompleted: { _ in },
-                onAccessLoss: { _ in }
+                removeCA: { nil }
             )
         )
     }
@@ -342,33 +469,16 @@ struct StandalonePairingFlowTests {
     @Test("a pairing link opened while the fingerprint page is shown keeps the confirmation")
     func linkDuringConfirmationKeepsPrompt() async throws {
         let model = try makeFlowModel()
-        #if DEBUG
-        let prompt = pairingPrompt
-        var pairCalls = 0
-        model.pairing.pairOverride = { _ in
-            pairCalls += 1
-            if pairCalls == 1 { return prompt }
-            // Core rejects a second `PairingStart` while an attempt is open
-            // (crates/core/src/app_state/controller/shell.rs `pairing_start`).
-            throw SessionServiceError(.conflict)
-        }
-        model.pairing.decideOverride = { _, _ in }
-        #endif
-
         await model.submitLink(Self.invitation)
-        #expect(model.prompt != nil)
+        #expect(await waitForPrompt(model))
+        let projected = model.prompt
 
         await model.handleOpenURL(URL(string: Self.secondInvitation)!)
 
-        #expect(
-            model.prompt != nil,
-            "the fingerprint page must stay while another link is queued"
-        )
+        #expect(model.prompt == projected, "the fingerprint page must stay while another link is queued")
         #expect(model.failureCode == nil, "a queued link must not surface a pairing failure")
         #expect(model.queuedLinkKey == .pairingLinkQueued, "the queued link must stay visible")
-        #if DEBUG
-        #expect(pairCalls == 1, "the queued link must not start a second pairing attempt")
-        #endif
+        await model.cancelConfirmation()
     }
 
     @Test("a second submission while preflight is still running is ignored")
@@ -376,22 +486,9 @@ struct StandalonePairingFlowTests {
         let model = try makeFlowModel()
         let gate = PreflightGate()
         #if DEBUG
-        let prompt = pairingPrompt
-        var pairCalls = 0
         model.preflightOverride = { _ in
             await gate.waitForRelease()
-            return InvitationPreflight(
-                accessOrigin: "https://studio-mac.access.whalerein.test/",
-                hostId: "studio-mac",
-                isInsecureHttp: false,
-                isLocalNetwork: false,
-                conflictsWithBoundOrigin: nil
-            )
-        }
-        model.pairing.pairOverride = { _ in
-            pairCalls += 1
-            if pairCalls == 1 { return prompt }
-            throw SessionServiceError(.conflict)
+            return Self.securePreflight
         }
         #endif
 
@@ -401,8 +498,7 @@ struct StandalonePairingFlowTests {
         #expect(model.isBusy, "an in-flight preflight must disable a second submit")
 
         // With a single-flight flow this returns without starting a second
-        // preflight; it must not suspend on the gate. Bounded so a single-flight
-        // regression fails fast instead of hanging until the global timeout.
+        // preflight; it must not suspend on the gate.
         var secondReturned = false
         let second = Task {
             await model.submit()
@@ -414,23 +510,16 @@ struct StandalonePairingFlowTests {
         await second.value
 
         #expect(bounded, "a second submission must return while preflight is in flight")
-        #expect(model.prompt != nil)
+        #expect(await waitForPrompt(model))
         #expect(model.failureCode == nil)
-        #if DEBUG
-        #expect(pairCalls == 1, "the second tap must not start a second pairing attempt")
-        #endif
+        await model.cancelConfirmation()
     }
 
     @Test("the runtime bridge reload keeps a link that is already queued")
     func replaceBridgePreservesQueuedLink() async throws {
         let model = try makeFlowModel()
-        #if DEBUG
-        let prompt = pairingPrompt
-        model.pairing.pairOverride = { _ in prompt }
-        model.pairing.decideOverride = { _, _ in }
-        #endif
         await model.submitLink(Self.invitation)
-        #expect(model.prompt != nil)
+        #expect(await waitForPrompt(model))
         await model.handleOpenURL(URL(string: Self.secondInvitation)!)
         #expect(model.queuedLinkKey == .pairingLinkQueued)
 
@@ -441,6 +530,7 @@ struct StandalonePairingFlowTests {
             model.queuedLinkKey == .pairingLinkQueued,
             "a bridge reload must not silently drop the queued link"
         )
+        await model.cancelConfirmation()
     }
 
     @Test("a link queued during a CA change is submitted after the reload, not dropped")
@@ -448,15 +538,6 @@ struct StandalonePairingFlowTests {
         let bridge = try AppStateBridge.scenario("conversation.idle-ready")
         let gate = PreflightGate()
         var model: StandalonePairingFlowModel?
-        #if DEBUG
-        let prompt = pairingPrompt
-        var pairCalls = 0
-        let pairOverride: (String) async throws -> PairingPrompt = { _ in
-            pairCalls += 1
-            if pairCalls == 1 { return prompt }
-            throw SessionServiceError(.conflict)
-        }
-        #endif
         let flow = StandalonePairingFlowModel(
             bridge: bridge,
             hasCA: false,
@@ -467,20 +548,12 @@ struct StandalonePairingFlowTests {
                     // bridge while the CA change is in flight, then hands the new
                     // bridge back to the flow.
                     model?.replaceBridge(bridge, hasCA: true)
-                    #if DEBUG
-                    model?.pairing.pairOverride = pairOverride
-                    #endif
                     return nil
                 },
-                removeCA: { nil },
-                onCompleted: { _ in },
-                onAccessLoss: { _ in }
+                removeCA: { nil }
             )
         )
         model = flow
-        #if DEBUG
-        flow.pairing.pairOverride = pairOverride
-        #endif
 
         let importTask = Task { await flow.importCA(pem: Self.testCAPEM) }
         #expect(await waitUntil { flow.isCAWorking }, "the CA change must be in flight")
@@ -491,17 +564,20 @@ struct StandalonePairingFlowTests {
         await importTask.value
 
         #expect(flow.queuedLinkKey == nil, "the queued link must be drained, not dropped")
-        #expect(flow.prompt != nil, "the queued link must start its pairing attempt")
-        #if DEBUG
-        #expect(pairCalls == 1, "the queued link must reach the pairing step once")
-        #endif
+        #expect(await waitForPrompt(flow), "the queued link must start its pairing attempt")
+        await flow.cancelConfirmation()
     }
 
     @Test("typing in the manual-link drawer clears the previous validation error")
     func typingClearsFlowValidationError() async throws {
         let model = try makeFlowModel()
+        let bridge = try #require(model.bridgeForTesting)
         model.updateInvitation(Self.malformedInvitation)
         await model.submit()
+        // No runtime drives this bare flow model, so the test plays the
+        // reconciliation role once Core has published the terminal projection.
+        #expect(await waitForOutcome(bridge))
+        _ = model.applyPairingProjection()
         #expect(model.flowErrorKey != nil)
 
         model.updateInvitation("")
@@ -544,6 +620,16 @@ struct StandalonePairingFlowTests {
         #expect(!chrome.contains("pasteboardError"))
         #expect(chrome.contains("standalone.paste"))
     }
+
+    // MARK: - Fixtures
+
+    private static let securePreflight = InvitationPreflight(
+        accessOrigin: "https://studio-mac.access.whalerein.test/",
+        hostId: "studio-mac",
+        isInsecureHttp: false,
+        isLocalNetwork: false,
+        conflictsWithBoundOrigin: nil
+    )
 
     private static func appSourceRoot() -> URL? {
         var directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()

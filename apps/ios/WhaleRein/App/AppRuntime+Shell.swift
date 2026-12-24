@@ -796,16 +796,11 @@ extension AppRuntime {
 
     func finishPairing(hostId: String) {
         guard !isRevoked else { return }
-        let discardedQueuedLink = pairing.hasQueuedLink
         bridge?.closeConversation()
         conversation = nil
         bootstrapEpoch &+= 1
         bootstrappingGeneration = nil
         bootstrappingEpoch = nil
-        pairing.reset()
-        if discardedQueuedLink {
-            presentNotice(.pairingLinkDiscarded)
-        }
         refreshPairedState(overriding: true)
         prefersInvitationAfterDeviceReset = false
         applySelectedHost(hostId)
@@ -840,7 +835,6 @@ extension AppRuntime {
         conversation = nil
         pendingDeepLink = nil
         discardStandalonePairingSession()
-        pairing.reset()
         applySelectedHost(nil)
         // The per-Host Agent/cwd memory must not outlive the identity either;
         // revocation previously missed this, leaking it into a later identity.
@@ -930,6 +924,7 @@ extension AppRuntime {
     /// session page arrive through this hook.
     func projectionDidChange() {
         guard let bridge else { return }
+        reconcilePairingProjection()
         if let cloud = cloudSignIn {
             if cloud.phase == .signedOut,
                didFinishLaunchRestore,
@@ -957,6 +952,53 @@ extension AppRuntime {
         case .empty(.noHosts) where !bridge.hosts.isEmpty,
              .empty(.noSessions) where !bridge.sessionRows.isEmpty:
             rootState = .ready
+        default:
+            break
+        }
+    }
+
+    /// Reconcile the Standalone pairing flow with Core's projection.
+    ///
+    /// Core owns the attempt, so a confirmed Host or a terminal failure arrives
+    /// as a shell projection instead of a model callback. The flow model turns
+    /// that into presentation and reports the terminal event; the runtime owns
+    /// the activation commit and the access lifecycle.
+    func reconcilePairingProjection() {
+        // The open container can own a temporary in-memory Standalone bridge on
+        // Cloud; its projection is the authoritative pairing section there.
+        guard let pairingBridge = standaloneFlowSession?.bridge ?? bridge else { return }
+        guard let outcome = pairingBridge.shell?.pairing.outcome else {
+            // A new attempt clears the projection; allow the next failure to be
+            // acted on again.
+            handledPairingOutcomeSignature = nil
+            return
+        }
+        if let session = standaloneFlowSession,
+           let event = session.model.applyPairingProjection() {
+            switch event {
+            case let .completed(hostId):
+                handledPairingOutcomeSignature = nil
+                completedStandalonePairing(hostId: hostId)
+                return
+            case .failed:
+                break
+            }
+        }
+        applyPairingAccessFailure(outcome)
+    }
+
+    /// Terminal pairing failures Core cannot observe as a dispatch error map
+    /// onto the access lifecycle. The comparison against the signature keeps one
+    /// retained projection from re-entering the state on every refresh.
+    private func applyPairingAccessFailure(_ outcome: AppPairingOutcome) {
+        let signature = "\(outcome.code ?? ""):\(outcome.failure.map { String(describing: $0) } ?? "")"
+        guard signature != handledPairingOutcomeSignature else { return }
+        handledPairingOutcomeSignature = signature
+        switch outcome.failure {
+        case .revoked:
+            applyUnobservedAccessFailure(.revoked)
+        case .protocolVersionIncompatible:
+            applyUnobservedAccessFailure(.protocolVersionIncompatible)
         default:
             break
         }
@@ -1029,7 +1071,6 @@ extension AppRuntime {
 
     func beginRepairAfterRevocation() {
         guard activeInstance?.isStandalone == true else { return }
-        pairing.reset()
         // Core keeps ShellSnapshot.access until an authoritative healthy load
         // or a confirmed pairing clears it. Repair therefore resets the local
         // root and relies on the pairing flow to clear Core's retained access
@@ -1684,7 +1725,6 @@ extension AppRuntime {
             options: options,
             appLog: appLog
         )
-        pairing = models.pairing
         diagnostics = models.diagnostics
         settings = models.settings
         standaloneHosts = models.standaloneHosts

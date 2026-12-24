@@ -23,7 +23,6 @@ struct QRCodeScannerView: View {
     @State private var previewLayer: CALayer?
     @State private var authorization: QRCameraAuthorization
     @State private var recognizer = QRPayloadRecognizer()
-    @State private var invalidPayloadKey: L10nKey?
     @State private var isCaptureActive = false
     /// Mirrors `isPaused` inside `@State` storage so the long-lived
     /// `capture.begin` callback reads the live pause state rather than the
@@ -116,21 +115,6 @@ struct QRCodeScannerView: View {
             .frame(maxWidth: 340)
             .offset(y: 126)
 
-            if let invalidPayloadKey {
-                Label {
-                    Text(invalidPayloadKey.key)
-                } icon: {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                }
-                .font(.footnote.weight(.medium))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .background(.red.opacity(0.9), in: Capsule())
-                .padding(.top, 16)
-                .frame(maxHeight: .infinity, alignment: .top)
-                .accessibilityIdentifier("standalone.scanner.error")
-            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.black.ignoresSafeArea())
@@ -177,8 +161,6 @@ struct QRCodeScannerView: View {
             switch recognizer.accept(payload) {
             case .accepted(let url):
                 onPairingLink(url)
-            case .invalid(let error):
-                invalidPayloadKey = L10nKey.invitationErrorKey(for: error)
             case .ignored, .duplicate:
                 break
             }

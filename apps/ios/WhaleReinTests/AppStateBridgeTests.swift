@@ -394,22 +394,31 @@ final class AppStateBridgeTests: XCTestCase {
         return bridge.shell?.pairing
     }
 
+    private func promptedPairing(_ bridge: AppStateBridge) async -> PairingSnapshot? {
+        for _ in 0..<400 {
+            if let pairing = bridge.shell?.pairing, pairing.prompt != nil {
+                return pairing
+            }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return bridge.shell?.pairing
+    }
+
     func testPairingPromptAndApprovalCrossTheShellProjection() async throws {
         let bridge = try AppStateBridge.scenario("conversation.idle-ready")
-        let prompt = try await bridge.pair(
-            invitation: "whalerein://pair?v=1&host=host-local&token=t"
+        try await bridge.submitPairing(
+            uri: "whalerein://pair?v=1&access=https%3A%2F%2Faccess.example&host=host-local&token=fixturetoken1234"
         )
+        let promptedSnapshot = await promptedPairing(bridge)
+        let prompted = try XCTUnwrap(promptedSnapshot)
+        let prompt = try XCTUnwrap(prompted.prompt)
         XCTAssertEqual(prompt.hostId, "host-local")
         XCTAssertEqual(prompt.fingerprint, String(repeating: "ab", count: 32))
         XCTAssertFalse(prompt.fingerprintDisplay.isEmpty)
-        XCTAssertEqual(
-            prompt.expiresAt.timeIntervalSince1970,
-            1_700_000_620,
-            accuracy: 0.001
-        )
+        XCTAssertEqual(Double(prompt.expiresAtUnixMs) / 1000, 1_700_000_620, accuracy: 0.001)
         XCTAssertNotNil(bridge.shell?.pairing.prompt)
 
-        try await bridge.decidePairing(
+        await bridge.decidePairing(
             approved: true,
             expectedFingerprint: prompt.fingerprint
         )
@@ -418,41 +427,50 @@ final class AppStateBridgeTests: XCTestCase {
         XCTAssertNil(pairing.prompt)
         XCTAssertEqual(pairing.outcome?.hostId, "host-local")
         XCTAssertNil(pairing.outcome?.code)
+        XCTAssertNil(pairing.outcome?.failure)
     }
 
     func testPairingDeclineReportsCancelled() async throws {
         let bridge = try AppStateBridge.scenario("conversation.idle-ready")
-        _ = try await bridge.pair(
-            invitation: "whalerein://pair?v=1&host=host-local&token=t"
+        try await bridge.submitPairing(
+            uri: "whalerein://pair?v=1&access=https%3A%2F%2Faccess.example&host=host-local&token=fixturetoken1234"
         )
-        try await bridge.decidePairing(approved: false, expectedFingerprint: nil)
+        _ = await promptedPairing(bridge)
+        await bridge.decidePairing(approved: false, expectedFingerprint: nil)
         let settled = await settledPairing(bridge)
         let pairing = try XCTUnwrap(settled)
         XCTAssertNil(pairing.prompt)
         XCTAssertEqual(pairing.outcome?.code, "cancelled")
+        XCTAssertEqual(pairing.outcome?.failure, .cancelled)
         XCTAssertNil(pairing.outcome?.hostId)
     }
 
     func testPairingCancelClearsThePendingPrompt() async throws {
         let bridge = try AppStateBridge.scenario("conversation.idle-ready")
-        _ = try await bridge.pair(
-            invitation: "whalerein://pair?v=1&host=host-local&token=t"
+        try await bridge.submitPairing(
+            uri: "whalerein://pair?v=1&access=https%3A%2F%2Faccess.example&host=host-local&token=fixturetoken1234"
         )
+        _ = await promptedPairing(bridge)
         await bridge.cancelPairing()
         let settled = await settledPairing(bridge)
         let pairing = try XCTUnwrap(settled)
         XCTAssertNil(pairing.prompt)
         XCTAssertEqual(pairing.outcome?.code, "cancelled")
+        XCTAssertEqual(pairing.outcome?.failure, .cancelled)
     }
 
-    func testPairingInputErrorsAreTyped() async throws {
+    func testPairingParseFailureIsProjectedWithATypedFailure() async throws {
         let bridge = try AppStateBridge.scenario("conversation.idle-ready")
-        do {
-            _ = try await bridge.pair(invitation: "")
-            XCTFail("empty invitation must fail")
-        } catch let error as SessionServiceError {
-            XCTAssertEqual(error.code, .invalidInput)
-        }
+        // A parse failure is a projection, never a dispatch error: the shell
+        // renders one typed terminal outcome.
+        try await bridge.submitPairing(uri: "")
+        let settled = await settledPairing(bridge)
+        let pairing = try XCTUnwrap(settled)
+        XCTAssertNil(pairing.prompt)
+        XCTAssertNil(pairing.outcome?.hostId)
+        XCTAssertEqual(pairing.outcome?.code, "invitation_empty")
+        XCTAssertEqual(pairing.outcome?.failure, .empty)
+        XCTAssertFalse(pairing.loading)
     }
 
     func testSessionCreateResolveAgentIdPrefersExplicitSelectionOverInitial() {

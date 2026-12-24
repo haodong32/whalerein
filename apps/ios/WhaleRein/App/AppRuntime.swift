@@ -74,7 +74,6 @@ final class AppRuntime {
     var dataDirectory: URL
     var appLog: AppLog
 
-    var pairing: PairingModel
     var diagnostics: DiagnosticsModel
     var settings: SettingsModel
     /// Settings self-hosted computer list/detail model for the active instance.
@@ -183,6 +182,11 @@ final class AppRuntime {
     @ObservationIgnored var networkPathDrainTask: Task<Void, Never>?
     @ObservationIgnored var launchRestoreTask: Task<Void, Never>?
     @ObservationIgnored var launchRestoreGeneration: UInt64?
+    /// Identity of the last pairing outcome the runtime already translated into
+    /// an access transition. The projection keeps the terminal result until the
+    /// next attempt, so this prevents one failure from re-entering (for example)
+    /// the revoked state on every unrelated shell refresh.
+    @ObservationIgnored var handledPairingOutcomeSignature: String?
 
     #if ENABLE_DEV_TOOLS
     /// App-level replacement hook used when a fixture session must return to
@@ -210,7 +214,6 @@ final class AppRuntime {
     /// app-owned data directory, staging flag, CA presence and bridge ownership
     /// identical across every rebuild.
     struct ActivationModels {
-        let pairing: PairingModel
         let diagnostics: DiagnosticsModel
         let settings: SettingsModel
         let standaloneHosts: StandaloneHostsModel
@@ -231,7 +234,6 @@ final class AppRuntime {
         appLog: AppLog
     ) -> ActivationModels {
         ActivationModels(
-            pairing: PairingModel(bridge: bridge),
             diagnostics: DiagnosticsModel(
                 bridge: bridge,
                 appVersion: environment.appVersion,
@@ -289,7 +291,6 @@ final class AppRuntime {
             options: options,
             appLog: appLog
         )
-        self.pairing = models.pairing
         self.diagnostics = models.diagnostics
         self.settings = models.settings
         self.standaloneHosts = models.standaloneHosts
@@ -310,10 +311,6 @@ final class AppRuntime {
 
     func installCallbacks() {
         let generation = activationGeneration
-        pairing.onPaired = { [weak self] hostId in
-            guard let self, self.activationGeneration == generation else { return }
-            self.finishPairing(hostId: hostId)
-        }
         settings.onDeviceReset = { [weak self] in
             guard let self, self.activationGeneration == generation else { return }
             self.deviceDidReset()
@@ -344,10 +341,6 @@ final class AppRuntime {
         }
         if let access = bridge?.shell?.access {
             applyCoreAccess(access)
-        }
-        pairing.onAccessLoss = { [weak self] code in
-            guard let self, self.activationGeneration == generation else { return }
-            self.applyUnobservedAccessFailure(code)
         }
         standaloneHosts.configure(
             importCA: { [weak self] pem in

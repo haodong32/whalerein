@@ -2,23 +2,27 @@
 //
 // The page renders the Core `InvitationPreflight` facts (canonical server
 // origin, plaintext/local-network flags) together with the confirmed Host
-// fingerprint from the pairing prompt. The insecure-HTTP warning is text + icon,
-// never colour alone.
+// fingerprint from the Core pairing prompt. It reads one immutable projection
+// slice and sends three intents; it never drives a pairing state machine. The
+// insecure-HTTP warning is text + icon, never colour alone.
 
 import SwiftUI
 import WhaleReinMobile
 
 struct PairingConfirmationView: View {
-    @Bindable var pairing: PairingModel
+    /// Confirmed Host prompt from `ShellSnapshot.pairing`.
+    let prompt: PairingPrompt
     /// Side-effect-free invitation facts from Core. `nil` when the caller has
     /// only the post-handshake prompt and no preflight result.
     var preflight: InvitationPreflight? = nil
-    /// Flow-level queued link. The flow owns the queue (it must run preflight
-    /// before any pairing traffic), so it wins over the pairing model's own hint.
+    /// The approval is in flight and the Host is committing.
+    var isConfirming: Bool = false
+    /// Flow-level validation feedback.
+    var errorKey: L10nKey? = nil
+    /// Flow-level queued link: a link that arrived while this page was shown.
     var queuedLinkKey: L10nKey? = nil
-    /// Flow overrides. When `nil` the page drives the pairing model directly.
-    var onConfirm: (() -> Void)? = nil
-    var onDecline: (() -> Void)? = nil
+    var onConfirm: () -> Void
+    var onDecline: () -> Void
     var onCancel: (() -> Void)? = nil
 
     var body: some View {
@@ -56,30 +60,24 @@ struct PairingConfirmationView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
 
-                if let errorKey = pairing.errorKey {
+                if let errorKey {
                     Text(errorKey.key)
                         .foregroundStyle(.red)
                         .accessibilityIdentifier("pairing.error")
                 }
 
-                if let queuedKey = queuedLinkKey ?? pairing.queuedLinkKey {
-                    Text(queuedKey.key)
+                if let queuedLinkKey {
+                    Text(queuedLinkKey.key)
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .accessibilityIdentifier("pairing.linkQueued")
                 }
 
                 VStack(spacing: 12) {
-                    Button {
-                        if let onConfirm {
-                            onConfirm()
-                        } else {
-                            Task { await pairing.confirm() }
-                        }
-                    } label: {
+                    Button(action: onConfirm) {
                         HStack(spacing: 8) {
                             Spacer()
-                            if pairing.isBusy {
+                            if isConfirming {
                                 ProgressView().controlSize(.small)
                             }
                             Text(L10n.pairingConfirm.key)
@@ -89,10 +87,10 @@ struct PairingConfirmationView: View {
                         }
                     }
                     .glassButtonStyle(prominent: true, controlSize: .large)
-                    .disabled(pairing.isBusy)
+                    .disabled(isConfirming)
                     .accessibilityIdentifier("pairing.confirm")
 
-                    if pairing.isBusy {
+                    if isConfirming {
                         Text(L10nKey.pairingOwnerApproval.key)
                             .font(.footnote)
                             .foregroundStyle(.secondary)
@@ -100,19 +98,13 @@ struct PairingConfirmationView: View {
                     }
 
                     if onCancel == nil {
-                        Button(role: .destructive) {
-                            if let onDecline {
-                                onDecline()
-                            } else {
-                                Task { await pairing.decline() }
-                            }
-                        } label: {
+                        Button(role: .destructive, action: onDecline) {
                             Text(L10n.pairingDecline.key)
                                 .fontWeight(.medium)
                                 .frame(maxWidth: .infinity)
                         }
                         .glassButtonStyle(controlSize: .large)
-                        .disabled(pairing.isBusy)
+                        .disabled(isConfirming)
                         .accessibilityIdentifier("pairing.decline")
                     }
                 }
@@ -147,14 +139,13 @@ struct PairingConfirmationView: View {
     /// Directory display metadata is advisory decoration. When Access did not
     /// answer, the opaque Host id remains the only identity shown.
     private var promptHostLabel: String {
-        guard let prompt = pairing.prompt else { return "" }
         let name = prompt.displayName.isEmpty ? prompt.hostId : prompt.displayName
         guard !prompt.osFamily.isEmpty else { return name }
         return "\(name) (\(prompt.osFamily))"
     }
 
     private var promptFingerprint: String {
-        pairing.prompt?.fingerprintDisplay ?? ""
+        prompt.fingerprintDisplay
     }
 
     private func labeledValue(_ label: L10nKey, value: String) -> some View {

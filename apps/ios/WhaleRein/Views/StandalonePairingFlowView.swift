@@ -113,10 +113,12 @@ struct StandalonePairingFlowView: View {
             ProgressView()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .accessibilityIdentifier("standalone.completed")
-        } else if model.prompt != nil {
+        } else if let prompt = model.prompt {
             PairingConfirmationView(
-                pairing: model.pairing,
+                prompt: prompt,
                 preflight: model.preflight,
+                isConfirming: model.isConfirming,
+                errorKey: model.errorKey,
                 queuedLinkKey: model.queuedLinkKey,
                 onConfirm: { Task { await model.confirm() } },
                 onDecline: { Task { await model.decline() } },

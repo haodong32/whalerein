@@ -23,22 +23,6 @@ struct PairingPrompt: Identifiable, Hashable, Sendable {
     let expiresAt: Date
 }
 
-struct Invitation: Hashable, Sendable {
-    let accessURL: URL
-    let token: String
-    let hostHint: String?
-    let expiresAt: Date?
-}
-
-enum InvitationParseError: Error, Equatable, Sendable {
-    case empty
-    case malformed
-    case unsupportedScheme
-    case invalidAccessURL
-    case missingToken
-    case expired
-}
-
 struct DiagnosticsCapture: Hashable, Sendable {
     let text: String
     let bytes: Data

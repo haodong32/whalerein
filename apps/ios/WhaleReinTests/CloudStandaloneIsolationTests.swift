@@ -182,7 +182,7 @@ struct CloudStandaloneIsolationTests {
         for url in unrelatedLinks {
             await standaloneRuntime.handleOpenURL(url)
             #expect(standaloneRuntime.router.presented == nil)
-            #expect(standaloneRuntime.pairing.invitationText.isEmpty)
+            #expect(standaloneRuntime.standaloneFlowSession == nil)
         }
     }
 
@@ -209,7 +209,10 @@ struct CloudStandaloneIsolationTests {
         await runtime.handleOpenURL(malformedPairingURL)
 
         let session = try #require(runtime.standaloneFlowSession)
-        #expect(session.model.flowErrorKey != nil)
+        #expect(
+            await waitUntil { session.model.flowErrorKey != nil },
+            "Core's typed parse failure must reach the flow as inline feedback"
+        )
         #expect(runtime.activeInstance?.id == "cloud-production")
     }
 

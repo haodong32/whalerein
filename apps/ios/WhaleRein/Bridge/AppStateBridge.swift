@@ -111,6 +111,10 @@ final class AppStateBridge {
     @ObservationIgnored var actionObserver: ((AppAction) -> Void)?
     /// Test seam: gate or replace a fork dispatch without touching Core.
     @ObservationIgnored var forkSessionOverride: ((String, String) async -> String?)?
+    /// Test seam: replace one Standalone pairing submission. Tests publish the
+    /// resulting prompt or terminal outcome through `apply(_:)`, so the runtime
+    /// still exercises the real projection reconciliation.
+    @ObservationIgnored var submitPairingOverride: ((String) async throws -> Void)?
     /// Test seams: observe accepted default-Host intents and gate a dispatch
     /// without replacing Core's selection.
     @ObservationIgnored var defaultHostSelectionRequestObserver: ((String) -> Void)?
@@ -139,7 +143,6 @@ final class AppStateBridge {
     var conversationActionError: L10nKey?
     var scrollToBottomNonce: Int = 0
 
-    @ObservationIgnored var pairingWaiters: [UUID: PairingWaiter] = [:]
     @ObservationIgnored var draftSaveTask: Task<Void, Never>?
     @ObservationIgnored var conversationLifecycleTask: Task<Void, Never>?
     @ObservationIgnored var conversationGeneration: UInt64 = 0
@@ -150,12 +153,6 @@ final class AppStateBridge {
     /// that the probe stopped before the assertion ends.
     @ObservationIgnored var isHostMonitorActive = false
     @ObservationIgnored var inFlightModelLoadKey: String?
-
-    struct PairingWaiter {
-        let predicate: (PairingSnapshot) -> Bool
-        let continuation: CheckedContinuation<PairingSnapshot, Error>
-        let timeout: Task<Void, Never>
-    }
 
     private let controllerHandle: ControllerHandle
     private var controller: MobileAppController { controllerHandle.controller }
@@ -613,9 +610,6 @@ final class AppStateBridge {
             }
             if value.attachments.revision >= (attachments?.revision ?? 0) { attachments = value.attachments }
             if value.diagnostics.revision >= (diagnostics?.revision ?? 0) { diagnostics = value.diagnostics }
-        }
-        if let shell {
-            resolvePairingWaiters(shell.pairing)
         }
         onProjectionChanged?()
     }

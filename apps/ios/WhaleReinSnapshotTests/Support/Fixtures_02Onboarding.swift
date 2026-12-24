@@ -1,11 +1,10 @@
 // Deterministic fixtures for the `02-onboarding` golden-snapshot bucket.
 //
-// The onboarding surfaces are driven by three presentation models
-// (`CloudSignInModel`, `PairingModel` and `StandalonePairingFlowModel`) plus one
-// bridge-derived component (`CloudDirectoryHostRow`). The fixtures here build
-// those models directly and push them into a state with their public reduce/event
-// API, so a snapshot never depends on a live Cloud account, a live system auth
-// sheet, camera hardware or a Host.
+// The onboarding surfaces are driven by presentation models
+// (`CloudSignInModel`, `StandalonePairingFlowModel`) plus one bridge-derived
+// component (`CloudDirectoryHostRow`). Pairing prompt/outcome state comes from
+// the Core shell projection, so a snapshot never depends on a live Cloud
+// account, a live system auth sheet, camera hardware or a Host.
 //
 // The directory host-row matrix needs `AppStateBridge` host snapshots because
 // the row treats a Host connection snapshot as authoritative over Cloud
@@ -255,12 +254,6 @@ enum OnboardingBucketFixtures {
         hostId: "host-travel-laptop"
     )
 
-    /// Pairing model with no bridge. The DEBUG override seams replace the Host
-    /// round-trip, so state transitions stay synchronous and deterministic.
-    static func pairingModel() -> PairingModel {
-        PairingModel(bridge: nil)
-    }
-
     /// Fixed preflight facts for the secure fixture origin.
     static let securePreflight = InvitationPreflight(
         accessOrigin: "https://hub.example.com/",
@@ -292,9 +285,7 @@ enum OnboardingBucketFixtures {
             hasCA: false,
             actions: StandalonePairingFlowActions(
                 importCA: { _ in nil },
-                removeCA: { nil },
-                onCompleted: { _ in },
-                onAccessLoss: { _ in }
+                removeCA: { nil }
             )
         )
         #if DEBUG
@@ -509,9 +500,22 @@ enum OnboardingBucketFixtures {
             .background(Color(uiColor: .secondarySystemBackground))
     }
 
-    static func pairingConfirmationSheet(pairing: PairingModel) -> some View {
+    /// Fingerprint page rendered from one immutable projection slice.
+    static func pairingConfirmationSheet(
+        prompt: PairingPrompt = pairingPrompt,
+        preflight: InvitationPreflight? = nil,
+        isConfirming: Bool = false,
+        errorKey: L10nKey? = nil
+    ) -> some View {
         NavigationStack {
-            PairingConfirmationView(pairing: pairing)
+            PairingConfirmationView(
+                prompt: prompt,
+                preflight: preflight,
+                isConfirming: isConfirming,
+                errorKey: errorKey,
+                onConfirm: {},
+                onDecline: {}
+            )
         }
     }
 

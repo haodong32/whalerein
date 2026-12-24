@@ -92,8 +92,14 @@ extension L10nKey {
         }
     }
 
-    static func invitationErrorKey(for error: InvitationParseError) -> L10nKey {
-        switch error {
+    /// One exhaustive presentation mapping for Core's typed pairing failure.
+    ///
+    /// This is the only place the shell turns a pairing outcome into copy; no
+    /// business decision is made here. Attempt-level failures that need an
+    /// action (TLS trust, local network) are derived from the retained legacy
+    /// `code` in `StandalonePairingFlowModel.presentationCode(for:)`.
+    static func pairingFailureKey(for failure: PairingFailure) -> L10nKey {
+        switch failure {
         case .empty:
             return .invitationEmpty
         case .malformed:
@@ -102,10 +108,66 @@ extension L10nKey {
             return .invitationUnsupportedScheme
         case .missingToken:
             return .invitationMissingToken
-        case .invalidAccessURL:
+        case .invalidAccessUrl:
             return .invitationInvalidAccessURL
         case .expired:
             return .invitationExpired
+        case .timeout:
+            return .errorTimeout
+        case .cancelled:
+            return .errorCancelled
+        case .fingerprintMismatch:
+            return .pairingFailed
+        case .invalidInput:
+            return .errorInvalidInput
+        case .hostOffline:
+            return .errorHostOffline
+        case .revoked:
+            return .errorRevoked
+        case .protocolVersionIncompatible:
+            return .errorProtocolIncompatible
+        case .conflict:
+            return .errorConflict
+        case .unavailable:
+            return .errorUnavailable
+        case .notPaired:
+            return .errorNotPaired
+        case .internal:
+            return .errorInternal
+        }
+    }
+
+    /// Conversation-chrome classification for a typed pairing failure.
+    ///
+    /// Exhaustive by design: a new Core variant must be classified here before
+    /// the shell can ship. This is presentation only — no decision is made.
+    static func appErrorCode(for failure: PairingFailure) -> AppErrorCode {
+        switch failure {
+        case .empty, .malformed, .unsupportedScheme, .invalidAccessUrl, .missingToken,
+             .invalidInput:
+            return .invalidInvitation
+        case .expired:
+            return .invitationExpired
+        case .timeout:
+            return .timeout
+        case .cancelled:
+            return .cancelled
+        case .fingerprintMismatch:
+            return .fingerprintMismatch
+        case .hostOffline:
+            return .hostOffline
+        case .revoked:
+            return .revoked
+        case .protocolVersionIncompatible:
+            return .protocolVersionIncompatible
+        case .conflict:
+            return .conflict
+        case .unavailable:
+            return .unavailable
+        case .notPaired:
+            return .notPaired
+        case .internal:
+            return .internalError
         }
     }
 
@@ -162,5 +224,12 @@ extension L10nKey {
 
     static func unreadCountKey(for count: Int) -> L10nKey {
         count == 1 ? .conversationUnreadCount : .conversationUnreadCountPlural
+    }
+}
+
+extension PairingFailure {
+    /// Presentation classification for action cards (retry/CA/local network).
+    var appErrorCode: AppErrorCode {
+        L10nKey.appErrorCode(for: self)
     }
 }
