@@ -319,19 +319,11 @@ impl CloudStore {
         self.directory_read.accepts(token)
     }
 
-    pub(crate) fn directory_host_ids(&self) -> Vec<&str> {
+    pub(crate) fn directory_entries(&self) -> &[CloudDirectoryHostEntry] {
         match &self.identity {
-            CloudIdentity::SignedIn(active) => active
-                .directory
-                .iter()
-                .map(|entry| entry.host_id.as_str())
-                .collect(),
-            CloudIdentity::Ending(ending) => ending
-                .directory
-                .iter()
-                .map(|entry| entry.host_id.as_str())
-                .collect(),
-            CloudIdentity::SignedOut => Vec::new(),
+            CloudIdentity::SignedIn(active) => active.directory.as_slice(),
+            CloudIdentity::Ending(ending) => ending.directory.as_slice(),
+            CloudIdentity::SignedOut => &[],
         }
     }
 

@@ -717,6 +717,16 @@ impl Core {
         self.sync_service()?.load_hosts()
     }
 
+    /// Persist Cloud directory display names onto cached Host rows (best-effort).
+    pub(crate) fn cache_host_display_names(&self, names: &[(String, String)]) {
+        if names.is_empty() {
+            return;
+        }
+        if let Ok(sync) = self.sync_service() {
+            let _ = sync.update_host_display_names(names);
+        }
+    }
+
     /// Alias kept for the architecture's `listHosts()` shape.
     #[cfg(test)]
     pub async fn list_hosts(&self) -> CoreResult<Vec<HostInfo>> {
