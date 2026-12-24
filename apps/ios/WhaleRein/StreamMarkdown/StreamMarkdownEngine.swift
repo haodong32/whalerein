@@ -113,7 +113,17 @@ enum StreamMarkdownEngine {
         return (hits, misses)
     }
 
-    static func resetCacheForTesting() {
+    /// Drops every cached document and resets the cache statistics.
+    ///
+    /// Cached documents are message bodies, and a body belongs to the identity
+    /// (Cloud account or paired instance) that was signed in when it was parsed.
+    /// Identity-scoped data must not outlive the identity: identity exit and
+    /// instance switches call this so a later identity can never be served a
+    /// document parsed on behalf of another one. The statistics are reset
+    /// alongside the documents so they always describe the current cache
+    /// contents; the Rust engine's process-wide warm-up is not identity-scoped
+    /// and is left alone.
+    static func purgeAll() {
         cache.removeAllObjects()
         lock.lock()
         hits = 0
@@ -121,20 +131,32 @@ enum StreamMarkdownEngine {
         lock.unlock()
     }
 
+    static func resetCacheForTesting() {
+        purgeAll()
+    }
+
     /// The cache key must distinguish parse options: a host that disables math
     /// or changes the link allow-list must not receive a stale document.
+    ///
+    /// The body is hashed instead of embedded in the key: a transcript looks a
+    /// document up on every scroll re-render, and interpolating the whole body
+    /// into the key would copy it on every lookup and keep that copy alive for
+    /// as long as the cache entry exists.
     private static func cacheKey(_ text: String, _ options: MarkdownParseOptions) -> NSString {
-        var key = options.streaming ? "1" : "0"
-        key += options.enableMath ? "1" : "0"
-        key += options.enableTables ? "1" : "0"
-        key += options.enableTasklists ? "1" : "0"
-        key += options.enableAlerts ? "1" : "0"
-        key += options.enableDetails ? "1" : "0"
-        key += options.enableHighlight ? "1" : "0"
-        key += "|\(options.enabledLanguages?.joined(separator: ",") ?? "*")"
-        key += "|\(options.allowedLinkSchemes.joined(separator: ","))"
-        key += "|\(options.maxNestingDepth)|\(options.maxHighlightBytes)"
-        key += "\u{1F}\(text)"
-        return key as NSString
+        var prefix = options.streaming ? "1" : "0"
+        prefix += options.enableMath ? "1" : "0"
+        prefix += options.enableTables ? "1" : "0"
+        prefix += options.enableTasklists ? "1" : "0"
+        prefix += options.enableAlerts ? "1" : "0"
+        prefix += options.enableDetails ? "1" : "0"
+        prefix += options.enableHighlight ? "1" : "0"
+        prefix += "|\(options.enabledLanguages?.joined(separator: ",") ?? "*")"
+        prefix += "|\(options.allowedLinkSchemes.joined(separator: ","))"
+        prefix += "|\(options.maxNestingDepth)|\(options.maxHighlightBytes)"
+        // The prefix stays in the key so option variants stay readable and
+        // distinct; the digest only has to separate bodies that share a prefix.
+        var payload = Data(prefix.utf8)
+        payload.append(contentsOf: text.utf8)
+        return "\(prefix)|\(SHA256Digest.hex(payload))" as NSString
     }
 }

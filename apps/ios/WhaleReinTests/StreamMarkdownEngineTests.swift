@@ -218,4 +218,73 @@ struct StreamMarkdownEngineTests {
         _ = StreamMarkdownEngine.parseCommitted(body, options: disabled)
         #expect(StreamMarkdownEngine.cachedDocument(body, options: disabled) != nil)
     }
+
+    @Test("purgeAll drops the identity's cached documents and resets the statistics")
+    func purgeAllClearsIdentityScopedDocuments() {
+        StreamMarkdownEngine.resetCacheForTesting()
+        let body = "A committed body cached for the signed-in identity."
+        _ = StreamMarkdownEngine.parseCommitted(body, options: options())
+        #expect(StreamMarkdownEngine.cachedDocument(body, options: options()) != nil)
+
+        StreamMarkdownEngine.purgeAll()
+
+        #expect(
+            StreamMarkdownEngine.cachedDocument(body, options: options()) == nil,
+            "identity exit must not leave the identity's documents behind"
+        )
+        // Other Swift Testing suites parse through the same process-wide cache
+        // in parallel, so only the statistic reset is read immediately after the
+        // purge; cache-hit proofs elsewhere use one-sided deltas.
+        #expect(StreamMarkdownEngine.cacheStatistics() == (hits: 0, misses: 0))
+
+        _ = StreamMarkdownEngine.parseCommitted(body, options: options())
+        #expect(StreamMarkdownEngine.cachedDocument(body, options: options()) != nil)
+    }
+
+    @Test("option variants never alias in the hashed cache key")
+    func optionVariantsDoNotAlias() {
+        StreamMarkdownEngine.resetCacheForTesting()
+        let body = "| a | b |\n| - | - |\n| 1 | 2 |"
+        var tables = options()
+        tables.enableTables = true
+        tables.enabledLanguages = ["swift"]
+        tables.allowedLinkSchemes = ["https"]
+        var noTables = options()
+        noTables.enableTables = false
+        noTables.enabledLanguages = ["rust"]
+        noTables.allowedLinkSchemes = ["http"]
+
+        _ = StreamMarkdownEngine.parseCommitted(body, options: tables)
+        #expect(StreamMarkdownEngine.cachedDocument(body, options: tables) != nil)
+        #expect(
+            StreamMarkdownEngine.cachedDocument(body, options: noTables) == nil,
+            "a different option set must not be served the other variant's document"
+        )
+
+        _ = StreamMarkdownEngine.parseCommitted(body, options: noTables)
+        #expect(StreamMarkdownEngine.cachedDocument(body, options: noTables) != nil)
+        #expect(StreamMarkdownEngine.cachedDocument(body, options: options(streaming: true)) == nil)
+    }
+
+    @Test("a very large committed body is parsed once and then served from the cache")
+    func largeCommittedBodyCache() {
+        StreamMarkdownEngine.resetCacheForTesting()
+        let paragraph = "Paragraph with **bold**, *soft* and `code` text.\n\n"
+        let body = String(repeating: paragraph, count: 2_500)
+        #expect(body.utf8.count > 100_000)
+
+        let first = StreamMarkdownEngine.parseCommitted(body, options: options())
+        #expect(first.blocks.count >= 2_500)
+        #expect(StreamMarkdownEngine.cachedDocument(body, options: options()) == first)
+
+        // Concurrent suites share the statistics, so the cache-hit proof is a
+        // one-sided delta: only our repeated parse can add the hit in this
+        // window, and nothing in the test target resets the statistics except
+        // this serialized suite.
+        let hitsBefore = StreamMarkdownEngine.cacheStatistics().hits
+        let second = StreamMarkdownEngine.parseCommitted(body, options: options())
+        let hitsAfter = StreamMarkdownEngine.cacheStatistics().hits
+        #expect(second == first)
+        #expect(hitsAfter >= hitsBefore + 1, "the repeated parse must be served from the cache")
+    }
 }
