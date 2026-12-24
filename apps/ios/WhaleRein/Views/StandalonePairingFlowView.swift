@@ -36,7 +36,7 @@ struct StandalonePairingFlowView: View {
         self.hasClipboardStrings = hasClipboardStrings
         self.onCancel = onCancel
         _cameraAuthorization = State(
-            initialValue: (capture ?? AVCaptureQRCodeScanner()).authorization
+            initialValue: capture?.authorization ?? AVCaptureQRCodeScanner.currentAuthorization
         )
     }
 
@@ -93,13 +93,13 @@ struct StandalonePairingFlowView: View {
                     }
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
-                }
-                .fileImporter(
-                    isPresented: $isImportingCA,
-                    allowedContentTypes: caContentTypes,
-                    allowsMultipleSelection: false
-                ) { result in
-                    importSelectedCA(result)
+                    .fileImporter(
+                        isPresented: $isImportingCA,
+                        allowedContentTypes: caContentTypes,
+                        allowsMultipleSelection: false
+                    ) { result in
+                        importSelectedCA(result)
+                    }
                 }
                 .task {
                     model.viewAppeared(hasClipboardStrings: hasClipboardStrings())

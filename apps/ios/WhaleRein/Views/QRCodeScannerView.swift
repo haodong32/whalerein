@@ -17,11 +17,18 @@ struct QRCodeScannerView: View {
     var onRequestManualEntry: () -> Void
     var onAuthorizationChange: ((QRCameraAuthorization) -> Void)? = nil
 
-    @State private var capture: any QRCodeCapturing
+    @Environment(\.scenePhase) private var scenePhase
+    private let injectedCapture: (any QRCodeCapturing)?
+    @State private var ownedCapture: (any QRCodeCapturing)?
+    @State private var previewLayer: CALayer?
     @State private var authorization: QRCameraAuthorization
     @State private var recognizer = QRPayloadRecognizer()
     @State private var invalidPayloadKey: L10nKey?
-    @State private var isScanning = false
+    @State private var isCaptureActive = false
+    /// Mirrors `isPaused` inside `@State` storage so the long-lived
+    /// `capture.begin` callback reads the live pause state rather than the
+    /// struct value captured when capture started.
+    @State private var isRecognitionPaused: Bool
 
     @MainActor
     init(
@@ -31,9 +38,12 @@ struct QRCodeScannerView: View {
         onRequestManualEntry: @escaping () -> Void,
         onAuthorizationChange: ((QRCameraAuthorization) -> Void)? = nil
     ) {
-        let resolved = capture ?? AVCaptureQRCodeScanner()
-        _capture = State(initialValue: resolved)
-        _authorization = State(initialValue: resolved.authorization)
+        self.injectedCapture = capture
+        _authorization = State(
+            initialValue: capture?.authorization ?? AVCaptureQRCodeScanner.currentAuthorization
+        )
+        _previewLayer = State(initialValue: capture?.previewLayer)
+        _isRecognitionPaused = State(initialValue: isPaused)
         self.isPaused = isPaused
         self.onPairingLink = onPairingLink
         self.onRequestManualEntry = onRequestManualEntry
@@ -58,22 +68,29 @@ struct QRCodeScannerView: View {
             onAuthorizationChange?(next)
         }
         .onChange(of: isPaused) { _, paused in
-            if paused {
-                capture.end()
-                isScanning = false
-            } else {
-                beginScanning()
+            isRecognitionPaused = paused
+            // Keep the live camera session running while a half-height sheet
+            // (such as CA setup) is open; `isRecognitionPaused` gates payload
+            // delivery so the viewfinder never flashes black or loses its layer.
+            if !paused {
+                beginCaptureIfReady()
+            }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                beginCaptureIfReady()
+            } else if phase == .background {
+                stopCapture()
             }
         }
         .onDisappear {
-            capture.end()
-            isScanning = false
+            stopCapture()
         }
     }
 
     private var scanner: some View {
         ZStack {
-            CameraPreviewLayerView(layer: capture.previewLayer)
+            CameraPreviewLayerView(layer: previewLayer)
                 .ignoresSafeArea()
 
             // Dark translucent scrim with a clean centered cutout and corner
@@ -118,7 +135,7 @@ struct QRCodeScannerView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.black.ignoresSafeArea())
         .toolbarColorScheme(.dark, for: .navigationBar)
-        .onAppear(perform: beginScanning)
+        .onAppear(perform: beginCaptureIfReady)
         .accessibilityIdentifier("standalone.scanner")
     }
 
@@ -134,17 +151,29 @@ struct QRCodeScannerView: View {
         .padding(32)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task {
+            let capture = resolveCapture()
             authorization = await capture.requestAuthorization()
-            if authorization == .authorized { beginScanning() }
+            if authorization == .authorized { beginCaptureIfReady() }
         }
         .accessibilityIdentifier("standalone.scanner.requesting")
     }
 
-    private func beginScanning() {
-        guard authorization == .authorized, !isPaused, !isScanning else { return }
-        isScanning = true
+    private func resolveCapture() -> any QRCodeCapturing {
+        if let injectedCapture { return injectedCapture }
+        if let ownedCapture { return ownedCapture }
+        let created = AVCaptureQRCodeScanner()
+        ownedCapture = created
+        return created
+    }
+
+    private func beginCaptureIfReady() {
+        guard authorization == .authorized, scenePhase != .background else { return }
+        let capture = resolveCapture()
+        syncPreviewLayer(from: capture)
+        guard !isCaptureActive else { return }
+        isCaptureActive = true
         capture.begin { payload in
-            guard authorization == .authorized, !isPaused else { return }
+            guard authorization == .authorized, !isRecognitionPaused else { return }
             switch recognizer.accept(payload) {
             case .accepted(let url):
                 onPairingLink(url)
@@ -153,6 +182,20 @@ struct QRCodeScannerView: View {
             case .ignored, .duplicate:
                 break
             }
+        }
+        syncPreviewLayer(from: capture)
+    }
+
+    private func stopCapture() {
+        guard let capture = injectedCapture ?? ownedCapture else { return }
+        capture.end()
+        isCaptureActive = false
+        syncPreviewLayer(from: capture)
+    }
+
+    private func syncPreviewLayer(from capture: any QRCodeCapturing) {
+        if previewLayer !== capture.previewLayer {
+            previewLayer = capture.previewLayer
         }
     }
 }
@@ -197,37 +240,22 @@ private struct ScannerCornerBrackets: Shape {
         // Top-left
         path.move(to: CGPoint(x: rect.minX, y: rect.minY + l))
         path.addLine(to: CGPoint(x: rect.minX, y: rect.minY + r))
-        path.addQuadCurve(
-            to: CGPoint(x: rect.minX + r, y: rect.minY),
-            control: CGPoint(x: rect.minX, y: rect.minY)
-        )
+        path.addQuadCurve(to: CGPoint(x: rect.minX + r, y: rect.minY), control: CGPoint(x: rect.minX, y: rect.minY))
         path.addLine(to: CGPoint(x: rect.minX + l, y: rect.minY))
-
         // Top-right
         path.move(to: CGPoint(x: rect.maxX - l, y: rect.minY))
         path.addLine(to: CGPoint(x: rect.maxX - r, y: rect.minY))
-        path.addQuadCurve(
-            to: CGPoint(x: rect.maxX, y: rect.minY + r),
-            control: CGPoint(x: rect.maxX, y: rect.minY)
-        )
+        path.addQuadCurve(to: CGPoint(x: rect.maxX, y: rect.minY + r), control: CGPoint(x: rect.maxX, y: rect.minY))
         path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY + l))
-
         // Bottom-right
         path.move(to: CGPoint(x: rect.maxX, y: rect.maxY - l))
         path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - r))
-        path.addQuadCurve(
-            to: CGPoint(x: rect.maxX - r, y: rect.maxY),
-            control: CGPoint(x: rect.maxX, y: rect.maxY)
-        )
+        path.addQuadCurve(to: CGPoint(x: rect.maxX - r, y: rect.maxY), control: CGPoint(x: rect.maxX, y: rect.maxY))
         path.addLine(to: CGPoint(x: rect.maxX - l, y: rect.maxY))
-
         // Bottom-left
         path.move(to: CGPoint(x: rect.minX + l, y: rect.maxY))
         path.addLine(to: CGPoint(x: rect.minX + r, y: rect.maxY))
-        path.addQuadCurve(
-            to: CGPoint(x: rect.minX, y: rect.maxY - r),
-            control: CGPoint(x: rect.minX, y: rect.maxY)
-        )
+        path.addQuadCurve(to: CGPoint(x: rect.minX, y: rect.maxY - r), control: CGPoint(x: rect.minX, y: rect.maxY))
         path.addLine(to: CGPoint(x: rect.minX, y: rect.maxY - l))
 
         return path
