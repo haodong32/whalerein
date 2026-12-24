@@ -547,6 +547,32 @@ pub trait CoreBackend: Send + Sync + 'static {
         Box::pin(async { Ok(()) })
     }
 
+    /// Read the remembered create-sheet choice for one Host from the local
+    /// cache.
+    ///
+    /// The default `None` keeps read-only and scenario backends
+    /// source-compatible; the live backend reads the instance-scoped SQLite row.
+    fn create_preference(
+        &self,
+        _host_id: &str,
+    ) -> BoxFuture<'_, CoreResult<Option<(String, String)>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Remember the confirmed create-sheet choice for one Host.
+    ///
+    /// Recording is part of the confirmed-create transition, never a separate
+    /// user action. The default keeps read-only and scenario backends
+    /// source-compatible; the live backend persists to the instance cache.
+    fn save_create_preference(
+        &self,
+        _host_id: &str,
+        _agent_id: &str,
+        _cwd: &str,
+    ) -> BoxFuture<'_, CoreResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Forget the local device identity and pairing material.
     fn forget_device(&self) -> BoxFuture<'_, CoreResult<()>> {
         Box::pin(async { Ok(()) })

@@ -1,12 +1,17 @@
 use super::model::effective_effort;
-use super::session_list::{common_parent_path, display_name, session_list_empty_reason};
+use super::session_list::{
+    common_parent_path, display_name, resolve_create_seed, session_list_empty_reason,
+};
 use super::*;
 use crate::api::{
     ModelCatalog, ModelChoice, ModelEffort, ModelEntry, ModelProvider, ModelProviderFailure,
     SessionCapabilities, SessionModel,
 };
 use crate::app_state::snapshot::PairingFailure;
-use crate::app_state::snapshot::{SessionListEmptyReason, SessionRow, SessionStatus};
+use crate::app_state::snapshot::{
+    SessionListAgentSummary, SessionListEmptyReason, SessionRow, SessionStatus,
+    WorkspaceSummaryView,
+};
 
 fn capabilities(modes: &[&str], _running: bool) -> SessionCapabilities {
     SessionCapabilities {
@@ -1204,4 +1209,98 @@ fn invitation_debug_output_never_prints_the_token() {
     let debug = format!("{invitation:?}");
     assert!(!debug.contains("supersecrettoken"), "{debug}");
     assert!(debug.contains("<redacted>"), "{debug}");
+}
+
+fn create_agent(id: &str) -> SessionListAgentSummary {
+    SessionListAgentSummary {
+        agent_id: id.to_owned(),
+        name: id.to_owned(),
+        origin: Some("dsh".to_owned()),
+        is_online: true,
+        needs_confirmation_count: 0,
+    }
+}
+
+fn create_workspace(cwd: &str, instance_id: &str) -> WorkspaceSummaryView {
+    WorkspaceSummaryView {
+        cwd: cwd.to_owned(),
+        name: display_name(cwd),
+        instance_id: instance_id.to_owned(),
+        session_count: 1,
+        active_count: 0,
+        latest_updated_at_unix_ms: 1,
+    }
+}
+
+#[test]
+fn create_seed_resolution_table() {
+    let agents = [create_agent("agent-1"), create_agent("agent-2")];
+    let workspaces = [
+        create_workspace("/work/alpha/a", "agent-1"),
+        create_workspace("/work/alpha/b", "agent-2"),
+    ];
+    let suggested = suggested_create_cwd(&workspaces);
+    assert_eq!(suggested, "/work/alpha/");
+
+    // (remembered (agent, cwd), projected agent, projected cwd, explicit default)
+    type SeedCase<'a> = (
+        Option<(&'a str, &'a str)>,
+        Option<&'a str>,
+        Option<&'a str>,
+        bool,
+    );
+    let cases: Vec<SeedCase<'_>> = vec![
+        // A remembered Agent still in the projected rows wins.
+        (
+            Some(("agent-1", "/work/alpha/a")),
+            Some("agent-1"),
+            Some("/work/alpha/a"),
+            false,
+        ),
+        // A remembered Agent the Host no longer projects is dropped.
+        (
+            Some(("agent-retired", "/work/alpha/a")),
+            None,
+            Some("/work/alpha/a"),
+            false,
+        ),
+        // The remembered directory wins over the recent-workspace suggestion.
+        (
+            Some(("agent-2", "/elsewhere/project")),
+            Some("agent-2"),
+            Some("/elsewhere/project"),
+            false,
+        ),
+        // An explicit "Use Agent default" keeps its distinct flag while the cwd
+        // still suggests the recent-workspace parent for the custom path row.
+        (
+            Some(("agent-1", "")),
+            Some("agent-1"),
+            Some(suggested.as_str()),
+            true,
+        ),
+        // No remembered entry: the recent-workspace fallback applies.
+        (None, None, Some(suggested.as_str()), false),
+    ];
+    for (remembered, agent, cwd, explicit) in cases {
+        let seed = resolve_create_seed(remembered, &agents, Some(suggested.as_str()));
+        assert_eq!(seed.agent_id.as_deref(), agent, "remembered {remembered:?}");
+        assert_eq!(seed.cwd.as_deref(), cwd, "remembered {remembered:?}");
+        assert_eq!(seed.explicit_default, explicit, "remembered {remembered:?}");
+    }
+}
+
+#[test]
+fn create_seed_has_no_cwd_without_a_remembered_or_suggested_directory() {
+    let seed = resolve_create_seed(None, &[], None);
+    assert_eq!(seed.agent_id, None);
+    assert_eq!(seed.cwd, None);
+    assert!(!seed.explicit_default);
+
+    // An explicit default is still distinct from "no memory" when the Host has
+    // no recent workspace to fall back to.
+    let seed = resolve_create_seed(Some(("agent-1", "")), &[create_agent("agent-1")], None);
+    assert_eq!(seed.agent_id.as_deref(), Some("agent-1"));
+    assert_eq!(seed.cwd, None);
+    assert!(seed.explicit_default);
 }

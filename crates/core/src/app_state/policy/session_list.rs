@@ -2,7 +2,8 @@
 
 use crate::api::SessionSummary;
 use crate::app_state::snapshot::{
-    SessionListEmptyReason, SessionRow, SessionStatus, WorkspaceSummaryView,
+    SessionListAgentSummary, SessionListEmptyReason, SessionRow, SessionStatus,
+    WorkspaceSummaryView,
 };
 
 // ---------------------------------------------------------------------------
@@ -354,4 +355,51 @@ pub(crate) fn suggested_create_cwd(workspaces: &[WorkspaceSummaryView]) -> Strin
         .take(8)
         .collect();
     common_parent_path(&recent)
+}
+
+/// Create-sheet seed projected from one Host's remembered create preference.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct CreateSeed {
+    /// The remembered Agent, projected only while its row still exists.
+    pub agent_id: Option<String>,
+    /// The remembered cwd, or the recent-workspace suggestion as a fallback.
+    pub cwd: Option<String>,
+    /// True when the user explicitly chose "Use Agent default", which is not
+    /// the same as having no memory yet.
+    pub explicit_default: bool,
+}
+
+/// Resolve one Host's create-sheet seed.
+///
+/// Recording only happens on a confirmed create, so a remembered Agent is
+/// projected only while the Host still lists it. The directory prefers the
+/// remembered cwd and otherwise falls back to the same recent-workspace
+/// suggestion the custom-path row already uses; with no recent workspace there
+/// is nothing to suggest, which keeps a fresh Host on the Agent default.
+pub(crate) fn resolve_create_seed(
+    remembered: Option<(&str, &str)>,
+    agents: &[SessionListAgentSummary],
+    suggested_cwd: Option<&str>,
+) -> CreateSeed {
+    let explicit_default = remembered.is_some_and(|(_, cwd)| cwd.is_empty());
+    let agent_id = remembered
+        .map(|(agent, _)| agent)
+        .filter(|agent| {
+            !agent.is_empty() && agents.iter().any(|row| row.agent_id.as_str() == *agent)
+        })
+        .map(str::to_owned);
+    let cwd = remembered
+        .map(|(_, cwd)| cwd)
+        .filter(|cwd| !cwd.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            suggested_cwd
+                .filter(|cwd| !cwd.is_empty())
+                .map(str::to_owned)
+        });
+    CreateSeed {
+        agent_id,
+        cwd,
+        explicit_default,
+    }
 }

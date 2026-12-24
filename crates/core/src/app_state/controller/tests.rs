@@ -7327,6 +7327,118 @@ async fn late_create_fork_and_select_model_results_are_fenced_after_scope_change
 }
 
 #[tokio::test]
+async fn a_confirmed_create_records_the_create_preference_for_the_host() {
+    let (controller, _) = scenario_controller("sessions.multi-workspace");
+    controller
+        .dispatch(AppAction::LoadSessions {
+            host_id: "host-local".to_owned(),
+        })
+        .await
+        .expect("load sessions");
+    controller
+        .dispatch(AppAction::CreateSession {
+            host_id: "host-local".to_owned(),
+            request: crate::app_state::snapshot::SessionCreateRequest {
+                cwd: Some("/work/alpha/new".to_owned()),
+                instance_id: Some("agent-1".to_owned()),
+                ..Default::default()
+            },
+        })
+        .await
+        .expect("create");
+    let list = all(&controller).session_list;
+    assert_eq!(list.create_agent_id.as_deref(), Some("agent-1"));
+    assert_eq!(list.create_cwd.as_deref(), Some("/work/alpha/new"));
+    assert!(!list.create_cwd_explicit_default);
+
+    // A fresh list load reads the preference back from the persisted copy
+    // instead of relying on the in-memory projection.
+    controller
+        .dispatch(AppAction::LoadSessions {
+            host_id: "host-local".to_owned(),
+        })
+        .await
+        .expect("reload sessions");
+    let list = all(&controller).session_list;
+    assert_eq!(list.create_agent_id.as_deref(), Some("agent-1"));
+    assert_eq!(list.create_cwd.as_deref(), Some("/work/alpha/new"));
+}
+
+#[tokio::test]
+async fn a_confirmed_create_with_agent_defaults_records_the_explicit_choice() {
+    let (controller, _) = scenario_controller("sessions.multi-workspace");
+    controller
+        .dispatch(AppAction::LoadSessions {
+            host_id: "host-local".to_owned(),
+        })
+        .await
+        .expect("load sessions");
+    controller
+        .dispatch(AppAction::CreateSession {
+            host_id: "host-local".to_owned(),
+            request: crate::app_state::snapshot::SessionCreateRequest {
+                instance_id: Some("agent-1".to_owned()),
+                ..Default::default()
+            },
+        })
+        .await
+        .expect("create");
+    let list = all(&controller).session_list;
+    assert_eq!(list.create_agent_id.as_deref(), Some("agent-1"));
+    assert!(list.create_cwd_explicit_default);
+}
+
+#[tokio::test]
+async fn a_rejected_create_does_not_record_the_create_preference() {
+    let controller = scenario_controller_with_behavior(
+        "sessions.multi-workspace",
+        crate::app_state::scenario::ScenarioBehavior {
+            create_revoked: true,
+            ..Default::default()
+        },
+    );
+    controller
+        .dispatch(AppAction::LoadSessions {
+            host_id: "host-local".to_owned(),
+        })
+        .await
+        .expect("load sessions");
+    controller
+        .dispatch(AppAction::CreateSession {
+            host_id: "host-local".to_owned(),
+            request: crate::app_state::snapshot::SessionCreateRequest {
+                cwd: Some("/work/alpha/new".to_owned()),
+                instance_id: Some("agent-1".to_owned()),
+                ..Default::default()
+            },
+        })
+        .await
+        .expect_err("a rejected create fails");
+    let list = all(&controller).session_list;
+    assert_eq!(list.create_agent_id, None);
+    assert_eq!(list.create_cwd.as_deref(), Some("/work/"));
+    assert!(!list.create_cwd_explicit_default);
+}
+
+#[tokio::test]
+async fn a_fork_does_not_record_the_create_preference() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    controller
+        .dispatch(AppAction::LoadSessions {
+            host_id: "host-local".to_owned(),
+        })
+        .await
+        .expect("load sessions");
+    controller
+        .dispatch(AppAction::ForkSession)
+        .await
+        .expect("fork");
+    let list = all(&controller).session_list;
+    assert_eq!(list.create_agent_id, None);
+    assert!(!list.create_cwd_explicit_default);
+}
+
+#[tokio::test]
 async fn a_late_create_result_does_not_insert_a_row_after_identity_reset() {
     let mut backend = BarrierBackend::new();
     backend.shell_first = Some(paired_host_shell("host-a"));

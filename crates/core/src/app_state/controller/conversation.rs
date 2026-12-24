@@ -1384,8 +1384,19 @@ async fn finish_load_sessions_shared(
         .session_seen_marks(host_id)
         .await
         .unwrap_or_default();
+    // `Some(None)` is an authoritative cache miss; a failed read stays `None`
+    // so it cannot erase a preference another transition just recorded.
+    let create_preference = shared.backend.create_preference(host_id).await.ok();
     if !cached.is_empty() {
         shared.commit(&scope, |state| {
+            if let Some(preference) = create_preference.as_ref() {
+                state.session_list.apply_create_preference(
+                    host_id,
+                    preference
+                        .as_ref()
+                        .map(|(agent_id, cwd)| (agent_id.as_str(), cwd.as_str())),
+                );
+            }
             // Cached rows are the only Agent provenance available on an
             // offline start; seed the memo before any catalog hydration runs.
             for summary in &cached {
@@ -1413,6 +1424,14 @@ async fn finish_load_sessions_shared(
             let mut seen_marks = seen_marks;
             absorb_open_session_seen_shared(shared, host_id, &list, &mut seen_marks).await;
             shared.commit(&scope, |state| {
+                if let Some(preference) = create_preference.as_ref() {
+                    state.session_list.apply_create_preference(
+                        host_id,
+                        preference
+                            .as_ref()
+                            .map(|(agent_id, cwd)| (agent_id.as_str(), cwd.as_str())),
+                    );
+                }
                 for summary in &list.sessions {
                     if !summary.instance_id.is_empty() {
                         state.session_management.record_session_agent(
@@ -1436,6 +1455,14 @@ async fn finish_load_sessions_shared(
         Err(error) => {
             let error = AppError::from(error);
             shared.commit(&scope, |state| {
+                if let Some(preference) = create_preference.as_ref() {
+                    state.session_list.apply_create_preference(
+                        host_id,
+                        preference
+                            .as_ref()
+                            .map(|(agent_id, cwd)| (agent_id.as_str(), cwd.as_str())),
+                    );
+                }
                 state.session_list.fail(page_token, error.clone());
             });
             Err(error)

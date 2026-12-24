@@ -72,6 +72,9 @@ fn a_store_snapshot_reports_its_revision_and_scope() {
             archived_count: 0,
             empty_reason: None,
             suggested_create_cwd: "/".into(),
+            create_agent_id: None,
+            create_cwd: Some("/".into()),
+            create_cwd_explicit_default: false,
         },
         conversation: ConversationSnapshot {
             revision: 0,

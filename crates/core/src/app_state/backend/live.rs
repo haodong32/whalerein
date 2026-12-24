@@ -904,6 +904,26 @@ impl CoreBackend for LiveCoreBackend {
         Box::pin(async move { self.core.clear_draft(&key.host_id, &key.session_id) })
     }
 
+    fn create_preference(
+        &self,
+        host_id: &str,
+    ) -> BoxFuture<'_, CoreResult<Option<(String, String)>>> {
+        let host_id = host_id.to_owned();
+        Box::pin(async move { self.core.create_preference(&host_id) })
+    }
+
+    fn save_create_preference(
+        &self,
+        host_id: &str,
+        agent_id: &str,
+        cwd: &str,
+    ) -> BoxFuture<'_, CoreResult<()>> {
+        let host_id = host_id.to_owned();
+        let agent_id = agent_id.to_owned();
+        let cwd = cwd.to_owned();
+        Box::pin(async move { self.core.save_create_preference(&host_id, &agent_id, &cwd) })
+    }
+
     fn forget_device(&self) -> BoxFuture<'_, CoreResult<()>> {
         Box::pin(async move { self.core.forget_device() })
     }

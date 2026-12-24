@@ -289,6 +289,12 @@ impl AppController {
                 .unwrap_or_default(),
             None => Vec::new(),
         };
+        // The create-sheet seed is Host-scoped local state, so the cache-first
+        // paint carries it too; the data branch reloads it with the first page.
+        let cached_create_preference = match target.as_deref() {
+            Some(host_id) => self.shared.backend.create_preference(host_id).await.ok(),
+            None => None,
+        };
         // One publish carries the cache-derived shell projection AND the cached
         // session page, so the UI never renders an empty list in between. The
         // commit goes through the fence and the bootstrap generation, so none of
@@ -312,6 +318,14 @@ impl AppController {
             state.apply_cache_first(local);
             let page_token = target.as_deref().map(|host_id| {
                 let page_token = state.session_list.begin_load(host_id);
+                if let Some(preference) = cached_create_preference.as_ref() {
+                    state.session_list.apply_create_preference(
+                        host_id,
+                        preference
+                            .as_ref()
+                            .map(|(agent_id, cwd)| (agent_id.as_str(), cwd.as_str())),
+                    );
+                }
                 state.session_list.apply_cached(
                     page_token,
                     host_id,

@@ -144,4 +144,17 @@ pub struct SessionListSnapshot {
     /// Derived by Core from recent workspaces across POSIX, Windows drive,
     /// and UNC paths so platform shells do not re-implement path parsing.
     pub suggested_create_cwd: String,
+    /// The remembered create-sheet Agent for this Host, projected only while
+    /// the Host still lists it. `None` means there is no usable memory.
+    #[serde(default)]
+    pub create_agent_id: Option<String>,
+    /// The remembered create-sheet working directory for this Host, falling
+    /// back to `suggested_create_cwd`. `None` only when neither exists.
+    #[serde(default)]
+    pub create_cwd: Option<String>,
+    /// True when the user explicitly chose "Use Agent default" for this Host on
+    /// the last confirmed create. This is distinct from having no memory, which
+    /// is what the removed shell-side memory encoded separately.
+    #[serde(default)]
+    pub create_cwd_explicit_default: bool,
 }

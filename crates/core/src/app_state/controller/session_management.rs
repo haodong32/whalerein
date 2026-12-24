@@ -776,6 +776,20 @@ impl AppController {
                     })
                     .is_some();
                 if applied {
+                    // Recording is part of the confirmed-create transition; a
+                    // fork never records, and a rejected create never reaches
+                    // this branch. Persistence is best-effort: the created
+                    // Session already exists and must not be reported as failed
+                    // because the local preference could not be written.
+                    if confirmed_create_receipt(&handle).is_some() {
+                        self.record_create_preference(
+                            &token,
+                            host_id,
+                            preferred_agent.as_deref().unwrap_or(""),
+                            created_cwd.as_deref().unwrap_or(""),
+                        )
+                        .await;
+                    }
                     self.insert_created_row(
                         host_id,
                         &handle,
@@ -892,6 +906,31 @@ impl AppController {
         }
     }
 
+    /// Persist the confirmed create-sheet choice and project it immediately.
+    ///
+    /// The projection keeps the create sheet current without reloading the
+    /// list; the persisted row seeds the next session-list load and dies with
+    /// the identity. A read-only or scenario backend may accept the write
+    /// without storing it.
+    async fn record_create_preference(
+        &self,
+        token: &ScopeToken,
+        host_id: &str,
+        agent_id: &str,
+        cwd: &str,
+    ) {
+        let _ = self
+            .shared
+            .backend
+            .save_create_preference(host_id, agent_id, cwd)
+            .await;
+        let _ = self.shared.commit(token, |state| {
+            state
+                .session_list
+                .apply_create_preference(host_id, Some((agent_id, cwd)));
+        });
+    }
+
     /// Insert the row a confirmed create returned, without a list refresh.
     fn insert_created_row(
         &self,
@@ -900,14 +939,9 @@ impl AppController {
         preferred_agent: Option<&str>,
         cwd: Option<String>,
     ) {
-        let Some(receipt) = handle.lifecycle_receipt.as_ref() else {
+        let Some(receipt) = confirmed_create_receipt(handle) else {
             return;
         };
-        if !matches!(receipt.disposition.as_str(), "READY" | "READY_WITH_WARNING")
-            || receipt.session_id.is_empty()
-        {
-            return;
-        }
         let now = crate::util::now_unix_ms();
         let (agent_id, agent) = self.shared.update(|state| {
             let agent_id = state.session_list.resolve_agent_id(preferred_agent);
@@ -1000,4 +1034,15 @@ impl AppController {
                 .insert_created(host_id, &summary, agent.as_ref());
         });
     }
+}
+
+/// The lifecycle receipt of a create whose Session identity was confirmed.
+///
+/// A transport success with a `FAILED`/`UNKNOWN` disposition is not a confirmed
+/// create and must neither insert a row nor record the create preference.
+fn confirmed_create_receipt(handle: &CommandHandle) -> Option<&crate::api::LifecycleReceipt> {
+    handle.lifecycle_receipt.as_ref().filter(|receipt| {
+        !receipt.session_id.is_empty()
+            && matches!(receipt.disposition.as_str(), "READY" | "READY_WITH_WARNING")
+    })
 }

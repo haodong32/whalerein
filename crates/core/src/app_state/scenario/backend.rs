@@ -16,6 +16,8 @@ pub struct ScenarioBackend {
     uncertain_command: Mutex<Option<(String, String, std::time::Instant)>>,
     watch_ended_pending: std::sync::atomic::AtomicBool,
     drafts: Mutex<HashMap<String, String>>,
+    /// Remembered create-sheet choice per Host, mirroring the live cache row.
+    create_preferences: Mutex<HashMap<String, (String, String)>>,
     default_host: Mutex<Option<String>>,
     removed_hosts: Mutex<Vec<String>>,
     identity_reset: std::sync::atomic::AtomicBool,
@@ -167,6 +169,7 @@ impl ScenarioBackend {
             uncertain_command: Mutex::new(None),
             watch_ended_pending: std::sync::atomic::AtomicBool::new(true),
             drafts: Mutex::new(drafts),
+            create_preferences: Mutex::new(HashMap::new()),
             default_host: Mutex::new(default_host),
             removed_hosts: Mutex::new(Vec::new()),
             identity_reset: std::sync::atomic::AtomicBool::new(false),
@@ -466,6 +469,32 @@ impl CoreBackend for ScenarioBackend {
         Box::pin(async { Ok(()) })
     }
 
+    fn create_preference(
+        &self,
+        host_id: &str,
+    ) -> BoxFuture<'_, CoreResult<Option<(String, String)>>> {
+        let value = self
+            .create_preferences
+            .lock()
+            .expect("create preferences")
+            .get(host_id)
+            .cloned();
+        Box::pin(async move { Ok(value) })
+    }
+
+    fn save_create_preference(
+        &self,
+        host_id: &str,
+        agent_id: &str,
+        cwd: &str,
+    ) -> BoxFuture<'_, CoreResult<()>> {
+        self.create_preferences
+            .lock()
+            .expect("create preferences")
+            .insert(host_id.to_owned(), (agent_id.to_owned(), cwd.to_owned()));
+        Box::pin(async { Ok(()) })
+    }
+
     fn forget_device(&self) -> BoxFuture<'_, CoreResult<()>> {
         if self.behavior.forget_device_failure {
             return Box::pin(async { Err(CoreError::Conflict("forget failed".into())) });
@@ -473,6 +502,10 @@ impl CoreBackend for ScenarioBackend {
         self.identity_reset
             .store(true, std::sync::atomic::Ordering::SeqCst);
         self.drafts.lock().expect("drafts").clear();
+        self.create_preferences
+            .lock()
+            .expect("create preferences")
+            .clear();
         *self.default_host.lock().expect("default host") = None;
         Box::pin(async { Ok(()) })
     }
@@ -481,6 +514,10 @@ impl CoreBackend for ScenarioBackend {
         self.identity_reset
             .store(true, std::sync::atomic::Ordering::SeqCst);
         self.drafts.lock().expect("drafts").clear();
+        self.create_preferences
+            .lock()
+            .expect("create preferences")
+            .clear();
         *self.default_host.lock().expect("default host") = None;
         Box::pin(async { Ok(()) })
     }
@@ -491,6 +528,10 @@ impl CoreBackend for ScenarioBackend {
         }
         self.identity_reset
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.create_preferences
+            .lock()
+            .expect("create preferences")
+            .clear();
         *self.default_host.lock().expect("default host") = None;
         Box::pin(async { Ok(()) })
     }
@@ -655,6 +696,10 @@ impl CoreBackend for ScenarioBackend {
             if !removed.contains(&host_id) {
                 removed.push(host_id.clone());
             }
+            self.create_preferences
+                .lock()
+                .expect("create preferences")
+                .remove(&host_id);
             let mut default = self.default_host.lock().expect("default host");
             if default.as_deref() == Some(host_id.as_str()) {
                 *default = None;

@@ -126,6 +126,15 @@ reloading it.
 | `AttachmentStore` | Verified downloads, export outcome and described metadata | `AttachmentTransfer[]` with progress and verified result, attachment descriptors |
 | `DiagnosticsStore` | Redacted capture and export | exact document text/bytes, the structured summary projected from the same captured facts, Host report, capture id, sizes, export path |
 
+`SessionListStore` also owns the instance-scoped create-sheet seed. A confirmed
+create records the request's `(agent_id, cwd)` for that Host in the instance's
+own SQLite cache (`session_create_preferences`), and the snapshot projects
+`create_agent_id`, `create_cwd` and `create_cwd_explicit_default`. The
+remembered Agent is projected only while the Host still lists it, the directory
+falls back to the recent-workspace suggestion, and an explicit "Use Agent
+default" stays distinct from having no memory. Shells render this projection
+instead of keeping a global preference of their own.
+
 `SessionManagementStore` recomputes the model picker from the catalog and the
 passive session model, so the "default effort is really `high`" class of bug is
 decided once.
