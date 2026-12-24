@@ -50,9 +50,7 @@ impl Core {
             Some(whalerein_proto::response_payload::Payload::ModelCatalog(catalog)) => {
                 Ok(catalog.into())
             }
-            _ => Err(CoreError::Internal(
-                "unexpected model catalog response".into(),
-            )),
+            _ => Err(CoreError::ProtocolIncompatible),
         }
     }
 
@@ -96,9 +94,7 @@ impl Core {
             Some(whalerein_proto::response_payload::Payload::SessionModel(model)) => {
                 Ok(model.into())
             }
-            _ => Err(CoreError::Internal(
-                "unexpected session model response".into(),
-            )),
+            _ => Err(CoreError::ProtocolIncompatible),
         }
     }
 
@@ -157,7 +153,7 @@ impl Core {
             Some(whalerein_proto::response_payload::Payload::SessionInfo(_)) => {
                 return Err(CoreError::Unsupported);
             }
-            _ => return Err(CoreError::Internal("unexpected session response".into())),
+            _ => return Err(CoreError::ProtocolIncompatible),
         };
         if agent_id.is_empty() {
             return Err(CoreError::ProtocolIncompatible);
