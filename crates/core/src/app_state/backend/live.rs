@@ -957,6 +957,10 @@ impl CoreBackend for LiveCoreBackend {
         Box::pin(async move { self.core.cloud_auth_start().await.map(cloud_attempt) })
     }
 
+    fn cloud_environment(&self) -> Option<String> {
+        self.core.cloud_environment()
+    }
+
     fn cloud_auth_start_android(
         &self,
         environment: &str,

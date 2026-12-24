@@ -547,6 +547,12 @@ impl CoreBackend for ScenarioBackend {
         Box::pin(async move { Ok(attempt) })
     }
 
+    fn cloud_environment(&self) -> Option<String> {
+        // Scenarios model one opened Cloud instance, so the payload-free
+        // sign-in action resolves an environment exactly like the live path.
+        Some("production".to_owned())
+    }
+
     fn cloud_auth_start_android(
         &self,
         _environment: &str,

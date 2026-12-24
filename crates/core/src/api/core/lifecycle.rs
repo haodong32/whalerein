@@ -374,6 +374,19 @@ impl Core {
         self.config.read().expect("config lock").clone()
     }
 
+    /// The configured Cloud environment this instance was opened for.
+    ///
+    /// Read by the projection layer so the shell dispatches the payload-free
+    /// Cloud sign-in action instead of hard-coding `"production"`. A
+    /// Standalone or headless instance reports `None`.
+    pub(crate) fn cloud_environment(&self) -> Option<String> {
+        self.instance
+            .as_ref()?
+            .cloud
+            .as_ref()
+            .map(|cloud| cloud.environment.clone())
+    }
+
     /// The transport-security policy selected by this instance authority.
     ///
     /// Every URL entry point (persisted profile, invitation, WebSocket

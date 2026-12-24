@@ -644,6 +644,17 @@ pub trait CoreBackend: Send + Sync + 'static {
         ClientService::Standalone
     }
 
+    /// The opened instance's configured Cloud environment, when it is a Cloud
+    /// instance.
+    ///
+    /// [`AppAction::CloudAuthStartFromInstance`] reads it so the shell never
+    /// hard-codes an environment. The default keeps read-only, scenario and
+    /// headless backends source-compatible: the action reports `unsupported`
+    /// instead of opening an attempt.
+    fn cloud_environment(&self) -> Option<String> {
+        None
+    }
+
     /// Begin the native iOS authorization-code flow.
     fn cloud_auth_start(&self) -> BoxFuture<'_, CoreResult<CloudAuthAttemptInfo>> {
         Box::pin(async { Err(crate::api::CoreError::Unsupported) })

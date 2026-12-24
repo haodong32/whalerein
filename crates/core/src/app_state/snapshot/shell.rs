@@ -175,6 +175,106 @@ pub struct CloudConnectOutcome {
     pub fingerprint: String,
 }
 
+/// Typed lifecycle phase of the Cloud domain.
+///
+/// The store derives it from its internal identity state so a shell renders the
+/// phase instead of reconstructing it from `account`, `auth_attempt` and
+/// `logout_pending`. The variants are total over the states the store
+/// distinguishes:
+///
+/// - [`CloudPhase::SignedOut`]: no retained account and no open attempt.
+/// - [`CloudPhase::Starting`]: a native authorization-code attempt is open;
+///   Core holds the PKCE material and the hosted URL.
+/// - [`CloudPhase::SignedIn`]: a verified account is bound to this instance.
+/// - [`CloudPhase::Ending`]: the local account ended and the retained review
+///   rows stay visible; `logout_pending` says whether a remote sign-out still
+///   needs confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
+pub enum CloudPhase {
+    #[default]
+    SignedOut,
+    Starting,
+    SignedIn,
+    Ending,
+}
+
+/// The one Core landing rule's answer for a fresh Cloud directory.
+///
+/// [`CloudLandingAction::classify`] computes it; shells act on it only when
+/// [`CloudSnapshot::directory_fresh`] is set.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
+pub enum CloudLandingAction {
+    /// Zero or several online computers, or a sole online computer that is not
+    /// actionable (including an unrecognized wire value Core classified as
+    /// unavailable).
+    #[default]
+    ShowPicker,
+    /// The sole online computer already has a confirmed device grant; open it.
+    OpenAuthorized { host_id: String },
+    /// The sole online computer is pairing-eligible; connect it through Core.
+    AutoConnect { host_id: String },
+}
+
+impl CloudLandingAction {
+    /// The single landing rule over an already-classified Cloud directory.
+    ///
+    /// Exactly one online computer decides the landing: an authorized
+    /// [`CloudHostAccess::Authorized`][crate::app_state::CloudHostAccess]
+    /// row opens directly and a pairing-eligible row connects through Core.
+    /// Every other shape — zero online computers, more than one, or a sole
+    /// online computer that is [`CloudHostAccess::Unavailable`][crate::app_state::CloudHostAccess]
+    /// (which also covers unknown wire values) — shows the picker.
+    pub fn classify(directory: &[CloudDirectoryHostEntry]) -> Self {
+        let mut online = directory.iter().filter(|entry| entry.online);
+        let Some(sole) = online.next() else {
+            return Self::ShowPicker;
+        };
+        if online.next().is_some() {
+            return Self::ShowPicker;
+        }
+        match sole.access {
+            CloudHostAccess::Authorized { .. } => Self::OpenAuthorized {
+                host_id: sole.host_id.clone(),
+            },
+            CloudHostAccess::Eligible { .. } => Self::AutoConnect {
+                host_id: sole.host_id.clone(),
+            },
+            CloudHostAccess::Unavailable => Self::ShowPicker,
+        }
+    }
+}
+
+/// State of the device-quota connect retry Core owns end to end.
+///
+/// When [`crate::app_state::AppAction::ConnectCloud`] fails on the workspace
+/// device quota, Core remembers the computer. A confirmed
+/// [`crate::app_state::AppAction::CloudRevokeDevice`] retries that connect once,
+/// so the shell renders this projection instead of sequencing the retry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
+pub enum CloudDeviceRemovalRetryState {
+    /// Waiting for the user to remove a device in the workspace.
+    #[default]
+    Waiting,
+    /// A device removal was confirmed and Core is retrying the connect.
+    Connecting,
+}
+
+/// The device-quota connect retry Core is holding for one computer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct CloudDeviceRemovalRetry {
+    /// Computer whose connect hit the workspace device quota.
+    pub host_id: String,
+    /// Whether the shell is waiting for a device removal or Core is retrying.
+    pub state: CloudDeviceRemovalRetryState,
+}
+
 /// Cloud account, sign-in attempt and directory projection.
 ///
 /// The whole Cloud domain lives in `app_state`: shells dispatch
@@ -190,6 +290,9 @@ pub struct CloudSnapshot {
     pub platform: String,
     /// Cloud environment the attempt belongs to (`production`, `staging`, ...).
     pub environment: String,
+    /// Typed lifecycle phase derived from the store identity.
+    #[serde(default)]
+    pub phase: CloudPhase,
     /// Pending native sign-in attempt, when one exists.
     pub auth_attempt: Option<CloudAuthAttemptInfo>,
     /// Verified account retained by this instance.
@@ -202,6 +305,15 @@ pub struct CloudSnapshot {
     pub sessions: Vec<CloudAccountSessionInfo>,
     /// The account's Cloud computer directory.
     pub directory: Vec<CloudDirectoryHostEntry>,
+    /// True once a directory read for the current account and generation
+    /// completed. A stale, superseded or failed read never sets it, so shells
+    /// gate Host actions on it instead of tracking their own freshness.
+    #[serde(default)]
+    pub directory_fresh: bool,
+    /// Landing decision for a fresh directory, from the one Core rule
+    /// [`CloudLandingAction::classify`].
+    #[serde(default)]
+    pub landing: CloudLandingAction,
     /// Registered client devices in the signed-in Cloud workspace.
     pub devices: Vec<CloudClientDeviceInfo>,
     /// Maximum active client devices allowed in this workspace (0 if unknown).
@@ -212,6 +324,10 @@ pub struct CloudSnapshot {
     pub connecting_host_id: Option<String>,
     /// Result of the last confirmed Cloud computer connection.
     pub last_connect: Option<CloudConnectOutcome>,
+    /// Device-quota connect retry Core is holding, waiting for or performing a
+    /// device removal.
+    #[serde(default)]
+    pub removal_retry: Option<CloudDeviceRemovalRetry>,
     /// Result of the last explicit Cloud Host revocation.
     pub last_revocation_state: Option<String>,
     /// Last Cloud failure, scoped by [`CloudSnapshot::error_scope`].

@@ -7,8 +7,9 @@
 use crate::app_state::error::{AppError, ErrorCode};
 use crate::app_state::snapshot::{
     CloudAccountProfile, CloudAccountSessionInfo, CloudAuthAttemptInfo, CloudClientDeviceInfo,
-    CloudClientDeviceState, CloudConnectOutcome, CloudDirectoryHostEntry, CloudHostAccess,
-    CloudSnapshot,
+    CloudClientDeviceState, CloudConnectOutcome, CloudDeviceRemovalRetry,
+    CloudDeviceRemovalRetryState, CloudDirectoryHostEntry, CloudHostAccess, CloudLandingAction,
+    CloudPhase, CloudSnapshot,
 };
 use crate::app_state::stores::op_fence::{OpFence, OpToken};
 
@@ -61,12 +62,28 @@ struct SignedInCloud {
     current_session_id: Option<String>,
     sessions: Vec<CloudAccountSessionInfo>,
     directory: Vec<CloudDirectoryHostEntry>,
+    /// Set only by a directory read that belonged to this account and was the
+    /// newest read when it settled.
+    directory_fresh: bool,
     devices: Vec<CloudClientDeviceInfo>,
     device_limit: u32,
     active_device_count: u32,
     connecting_host_id: Option<String>,
     last_connect: Option<CloudConnectOutcome>,
+    removal_retry: Option<HeldRemovalRetry>,
     last_revocation_state: Option<String>,
+}
+
+/// The pending device-quota connect retry held by the store.
+///
+/// `account_generation` fences a revoke confirmation against the account the
+/// failed connect belonged to: an account transition drops the whole
+/// [`SignedInCloud`], and the generation check keeps a late confirmation from
+/// starting a connect for a different account generation.
+struct HeldRemovalRetry {
+    host_id: String,
+    state: CloudDeviceRemovalRetryState,
+    account_generation: u64,
 }
 
 impl SignedInCloud {
@@ -76,11 +93,13 @@ impl SignedInCloud {
             current_session_id: None,
             sessions: Vec::new(),
             directory: Vec::new(),
+            directory_fresh: false,
             devices: Vec::new(),
             device_limit: 0,
             active_device_count: 0,
             connecting_host_id: None,
             last_connect: None,
+            removal_retry: None,
             last_revocation_state: None,
         }
     }
@@ -150,6 +169,7 @@ impl CloudStore {
             platform: self.platform.clone(),
             environment: self.environment.clone(),
             auth_attempt: self.auth_attempt.clone(),
+            phase: self.phase(),
             loading: self.loading,
             error: self.error.clone(),
             error_scope: self.error_scope.clone(),
@@ -169,15 +189,39 @@ impl CloudStore {
                 out.current_session_id = active.current_session_id.clone();
                 out.sessions = active.sessions.clone();
                 out.directory = project_directory(&active.directory);
+                out.directory_fresh = active.directory_fresh;
                 out.devices = project_devices(&active.devices);
                 out.device_limit = active.device_limit;
                 out.active_device_count = active.active_device_count;
                 out.connecting_host_id = active.connecting_host_id.clone();
                 out.last_connect = active.last_connect.clone();
+                out.removal_retry =
+                    active
+                        .removal_retry
+                        .as_ref()
+                        .map(|retry| CloudDeviceRemovalRetry {
+                            host_id: retry.host_id.clone(),
+                            state: retry.state,
+                        });
                 out.last_revocation_state = active.last_revocation_state.clone();
             }
         }
+        // One rule over the projected directory; shells act on it only while
+        // `directory_fresh` is set.
+        out.landing = CloudLandingAction::classify(&out.directory);
         out
+    }
+
+    /// Typed lifecycle phase. A signed-in identity wins over a pending attempt
+    /// so a re-authorization attempt never hides the retained account, and an
+    /// open attempt wins over the signed-out review state it replaces.
+    fn phase(&self) -> CloudPhase {
+        match &self.identity {
+            CloudIdentity::SignedIn(_) => CloudPhase::SignedIn,
+            CloudIdentity::Ending(_) => CloudPhase::Ending,
+            CloudIdentity::SignedOut if self.auth_attempt.is_some() => CloudPhase::Starting,
+            CloudIdentity::SignedOut => CloudPhase::SignedOut,
+        }
     }
 
     /// Stable identity of the currently signed-in account, when one exists.
@@ -224,12 +268,20 @@ impl CloudStore {
         self.loading = snapshot.loading;
         self.error = snapshot.error;
         self.error_scope = snapshot.error_scope;
+        let directory_fresh = snapshot.directory_fresh;
+        let removal_retry = snapshot.removal_retry;
         self.identity = match snapshot.account {
             Some(account) => CloudIdentity::SignedIn(Box::new(SignedInCloud {
                 account,
                 current_session_id: snapshot.current_session_id,
                 sessions: snapshot.sessions,
                 directory: snapshot.directory,
+                directory_fresh,
+                removal_retry: removal_retry.map(|retry| HeldRemovalRetry {
+                    host_id: retry.host_id,
+                    state: retry.state,
+                    account_generation: self.account_generation,
+                }),
                 devices: snapshot.devices,
                 device_limit: snapshot.device_limit,
                 active_device_count: snapshot.active_device_count,
@@ -362,6 +414,13 @@ impl CloudStore {
     }
 
     pub(crate) fn fail(&mut self, scope: &str, error: AppError) {
+        // A failed directory read proves the retained rows are stale; the rows
+        // stay visible for context but shells must not act on them.
+        if scope == SCOPE_DIRECTORY {
+            if let CloudIdentity::SignedIn(active) = &mut self.identity {
+                active.directory_fresh = false;
+            }
+        }
         self.loading = false;
         self.error = Some(error);
         self.error_scope = scope.to_owned();
@@ -426,6 +485,8 @@ impl CloudStore {
             CloudIdentity::Ending(ending) => ending.review_account.clone(),
             CloudIdentity::SignedOut => None,
         };
+        // Ending the account also ends any pending sign-in attempt.
+        self.auth_attempt = None;
         self.account_generation = self.account_generation.wrapping_add(1);
         self.auth_generation = self.auth_generation.wrapping_add(1);
         self.loading = false;
@@ -513,7 +574,10 @@ impl CloudStore {
         self.error = None;
         self.error_scope.clear();
         match &mut self.identity {
-            CloudIdentity::SignedIn(active) => active.directory = hosts,
+            CloudIdentity::SignedIn(active) => {
+                active.directory = hosts;
+                active.directory_fresh = true;
+            }
             CloudIdentity::Ending(ending) => ending.directory = hosts,
             // A confirmed sign-out has no account to read from. Ignore a
             // response that was already in flight when the account ended.
@@ -545,6 +609,7 @@ impl CloudStore {
             CloudIdentity::SignedIn(active) => {
                 active.connecting_host_id = None;
                 active.last_connect = None;
+                active.removal_retry = None;
                 active.last_revocation_state = None;
             }
             CloudIdentity::Ending(ending) => ending.last_revocation_state = None,
@@ -556,6 +621,16 @@ impl CloudStore {
         self.error = None;
         self.error_scope.clear();
         if let CloudIdentity::SignedIn(active) = &mut self.identity {
+            // An explicit connect for another computer supersedes a held retry.
+            // Connecting the held computer itself keeps the retry (the state
+            // already moved to `Connecting`).
+            if active
+                .removal_retry
+                .as_ref()
+                .is_some_and(|retry| retry.host_id != host_id)
+            {
+                active.removal_retry = None;
+            }
             active.connecting_host_id = Some(host_id.to_owned());
         }
     }
@@ -565,14 +640,20 @@ impl CloudStore {
         if let CloudIdentity::SignedIn(active) = &mut self.identity {
             active.connecting_host_id = None;
             active.last_connect = Some(outcome);
+            // The held retry is consumed by this attempt.
+            active.removal_retry = None;
         }
     }
 
     /// Record a failure on a signed-in Cloud operation. If the error proves
     /// the Cloud account session is no longer valid (`Unauthorized` or
-    /// `AuthenticationRequired`), retire the signed-in shell state atomically.
-    /// `AuthorizationExpired` is excluded because on scoped native routes it
-    /// is a Host pairing refusal that keeps the account signed in.
+    /// `AuthenticationRequired`), retire the signed-in shell state atomically:
+    /// the account reset is Core's, so no shell has to classify a Cloud error
+    /// into a sign-out. `AuthorizationExpired` and `Revoked` are excluded
+    /// because on scoped native routes they are Host/device refusals that keep
+    /// the account signed in; `Revoked` is projected as
+    /// [`AccessState::Revoked`](crate::app_state::AccessState) instead, and the
+    /// identity reset for a removed installation stays in Core.
     pub(crate) fn fail_signed_in(&mut self, scope: &str, error: AppError) {
         if matches!(
             error.code,
@@ -584,10 +665,47 @@ impl CloudStore {
     }
 
     pub(crate) fn connect_failed(&mut self, error: AppError) {
-        if let CloudIdentity::SignedIn(active) = &mut self.identity {
-            active.connecting_host_id = None;
+        match &mut self.identity {
+            CloudIdentity::SignedIn(active) => {
+                let host_id = active.connecting_host_id.take();
+                // A quota failure is recoverable Core owns: remember the
+                // computer for one generation-fenced retry after a confirmed
+                // device removal. Any other failure consumes the held retry.
+                active.removal_retry = if error.code == ErrorCode::DeviceQuotaExceeded {
+                    host_id.map(|host_id| HeldRemovalRetry {
+                        host_id,
+                        state: CloudDeviceRemovalRetryState::Waiting,
+                        account_generation: self.account_generation,
+                    })
+                } else {
+                    None
+                };
+            }
+            CloudIdentity::Ending(_) | CloudIdentity::SignedOut => {}
         }
         self.fail_signed_in(SCOPE_CONNECT, error);
+    }
+
+    /// Start the held device-quota retry for the account generation it was
+    /// recorded in.
+    ///
+    /// Returns the computer to reconnect exactly once. A retry that is not
+    /// waiting anymore (already consuming, another account generation, or no
+    /// held connect) returns `None`, so a concurrent confirmation cannot start
+    /// a second connect.
+    pub(crate) fn begin_removal_retry(&mut self) -> Option<String> {
+        let generation = self.account_generation;
+        let CloudIdentity::SignedIn(active) = &mut self.identity else {
+            return None;
+        };
+        let retry = active.removal_retry.as_mut()?;
+        if retry.state != CloudDeviceRemovalRetryState::Waiting
+            || retry.account_generation != generation
+        {
+            return None;
+        }
+        retry.state = CloudDeviceRemovalRetryState::Connecting;
+        Some(retry.host_id.clone())
     }
 
     pub(crate) fn set_last_revocation(&mut self, state: Option<String>) {
@@ -734,6 +852,13 @@ mod tests {
         pairing_eligible: bool,
         online: bool,
     ) -> CloudDirectoryHostEntry {
+        let access = CloudHostAccess::classify(
+            enrollment_state,
+            device_access,
+            enrolled,
+            pairing_eligible,
+            online,
+        );
         CloudDirectoryHostEntry {
             host_id: host_id.to_owned(),
             display_name: format!("Host {host_id}"),
@@ -748,9 +873,7 @@ mod tests {
             enrollment_state: enrollment_state.to_owned(),
             pairing_eligible,
             device_access: device_access.to_owned(),
-            // Overwritten by the store projection; proves the store is the
-            // single projection point.
-            access: CloudHostAccess::Unavailable,
+            access,
         }
     }
 
@@ -1007,5 +1130,230 @@ mod tests {
             access: crate::app_state::snapshot::CloudHostAccess::Authorized { online: true },
         }]);
         assert_eq!(store.snapshot().directory.len(), 1);
+    }
+
+    #[test]
+    fn the_phase_is_total_over_the_store_identity() {
+        let mut store = CloudStore::default();
+        assert_eq!(store.snapshot().phase, CloudPhase::SignedOut);
+
+        store.attempt(
+            "ios",
+            "production",
+            CloudAuthAttemptInfo {
+                url: "https://login.example.test/authorize".to_owned(),
+                attempt_id: "attempt".to_owned(),
+            },
+        );
+        assert_eq!(store.snapshot().phase, CloudPhase::Starting);
+
+        store.account(account("a"));
+        assert_eq!(store.snapshot().phase, CloudPhase::SignedIn);
+        // A retained pending sign-out keeps the review rows as `Ending`.
+        store.signed_out(true);
+        assert_eq!(store.snapshot().phase, CloudPhase::Ending);
+        store.signed_out(false);
+        assert_eq!(store.snapshot().phase, CloudPhase::SignedOut);
+    }
+
+    #[test]
+    fn the_landing_rule_is_one_table_over_the_directory() {
+        use CloudLandingAction::{AutoConnect, OpenAuthorized, ShowPicker};
+
+        let cases: &[(&str, Vec<CloudDirectoryHostEntry>, CloudLandingAction)] = &[
+            ("empty directory", vec![], ShowPicker),
+            (
+                "only an offline authorized computer",
+                vec![directory_entry(
+                    "a", "enrolled", "ready", true, false, false,
+                )],
+                ShowPicker,
+            ),
+            (
+                "sole online authorized computer",
+                vec![directory_entry(
+                    "a", "enrolled", "granted", true, false, true,
+                )],
+                OpenAuthorized {
+                    host_id: "a".to_owned(),
+                },
+            ),
+            (
+                "sole online pairing-eligible computer",
+                vec![directory_entry("a", "enrolled", "absent", true, true, true)],
+                AutoConnect {
+                    host_id: "a".to_owned(),
+                },
+            ),
+            (
+                "sole online revoked computer",
+                vec![directory_entry(
+                    "a", "enrolled", "revoked", true, true, true,
+                )],
+                ShowPicker,
+            ),
+            (
+                // An unknown wire value falls back to the enrolled/pairing
+                // evidence; here nothing is actionable, so the shell must ask.
+                "sole online unknown-wire computer",
+                vec![directory_entry(
+                    "a",
+                    "enrolled",
+                    "future_grant",
+                    false,
+                    false,
+                    true,
+                )],
+                ShowPicker,
+            ),
+            (
+                "two online computers",
+                vec![
+                    directory_entry("a", "enrolled", "granted", true, false, true),
+                    directory_entry("b", "enrolled", "absent", true, true, true),
+                ],
+                ShowPicker,
+            ),
+            (
+                "one online and one offline computer",
+                vec![
+                    directory_entry("a", "enrolled", "granted", true, false, true),
+                    directory_entry("b", "enrolled", "granted", true, false, false),
+                ],
+                OpenAuthorized {
+                    host_id: "a".to_owned(),
+                },
+            ),
+        ];
+
+        for (name, directory, expected) in cases {
+            assert_eq!(
+                CloudLandingAction::classify(directory),
+                *expected,
+                "landing case: {name}"
+            );
+        }
+
+        // The store projects the same rule over its classified rows.
+        let mut store = CloudStore::default();
+        store.account(account("a"));
+        store.directory(vec![directory_entry(
+            "host", "enrolled", "absent", true, true, true,
+        )]);
+        assert_eq!(
+            store.snapshot().landing,
+            AutoConnect {
+                host_id: "host".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn directory_freshness_only_tracks_the_current_account() {
+        let mut store = CloudStore::default();
+        assert!(!store.snapshot().directory_fresh);
+
+        store.account(account("a"));
+        store.directory(vec![directory_entry(
+            "host", "enrolled", "ready", true, false, true,
+        )]);
+        assert!(store.snapshot().directory_fresh);
+
+        // A failed refresh proves the retained rows are stale; they stay
+        // visible for context.
+        store.fail(SCOPE_DIRECTORY, AppError::from_code("unavailable"));
+        let snapshot = store.snapshot();
+        assert!(!snapshot.directory_fresh);
+        assert_eq!(snapshot.directory.len(), 1);
+
+        store.directory(vec![directory_entry(
+            "host", "enrolled", "ready", true, false, true,
+        )]);
+        assert!(store.snapshot().directory_fresh);
+
+        // A new account can never inherit the previous account's freshness.
+        store.account(account("b"));
+        assert!(!store.snapshot().directory_fresh);
+        assert!(store.snapshot().directory.is_empty());
+    }
+
+    #[test]
+    fn a_quota_failure_holds_one_generation_fenced_retry() {
+        let mut store = CloudStore::default();
+        store.account(account("a"));
+        store.connect_started("host-1");
+        store.connect_failed(AppError::from_code("device_quota_exceeded"));
+
+        let snapshot = store.snapshot();
+        assert_eq!(
+            snapshot.removal_retry,
+            Some(CloudDeviceRemovalRetry {
+                host_id: "host-1".to_owned(),
+                state: CloudDeviceRemovalRetryState::Waiting,
+            })
+        );
+        assert!(snapshot.connecting_host_id.is_none());
+
+        assert_eq!(store.begin_removal_retry().as_deref(), Some("host-1"));
+        assert_eq!(
+            store.snapshot().removal_retry.expect("retry").state,
+            CloudDeviceRemovalRetryState::Connecting
+        );
+        // A second confirmation cannot start a second connect.
+        assert!(store.begin_removal_retry().is_none());
+
+        store.connect_finished(CloudConnectOutcome {
+            operation_id: None,
+            host_id: "host-1".to_owned(),
+            device_id: "device".to_owned(),
+            fingerprint: "fingerprint".to_owned(),
+        });
+        assert!(store.snapshot().removal_retry.is_none());
+        assert_eq!(snapshot.phase, CloudPhase::SignedIn);
+    }
+
+    #[test]
+    fn a_non_quota_connect_failure_holds_no_retry() {
+        let mut store = CloudStore::default();
+        store.account(account("a"));
+        store.connect_started("host-1");
+        store.connect_failed(AppError::from_code("host_offline"));
+        assert!(store.snapshot().removal_retry.is_none());
+
+        store.connect_started("host-1");
+        store.connect_failed(AppError::from_code("device_quota_exceeded"));
+        // An explicit connect for another computer supersedes the held retry.
+        store.connect_started("host-2");
+        assert!(store.snapshot().removal_retry.is_none());
+        // A new account drops it with the whole signed-in projection.
+        store.connect_failed(AppError::from_code("device_quota_exceeded"));
+        assert!(store.snapshot().removal_retry.is_some());
+        store.account(account("b"));
+        assert!(store.snapshot().removal_retry.is_none());
+    }
+
+    #[test]
+    fn an_authorization_failure_ends_the_local_account() {
+        // An expired or rejected Cloud session clears the local account, so no
+        // shell has to classify the error and sign out on its own.
+        for code in ["unauthorized", "authentication_required"] {
+            let mut store = CloudStore::default();
+            store.account(account("a"));
+            store.fail_signed_in(SCOPE_ACCOUNT, AppError::from_code(code));
+            let snapshot = store.snapshot();
+            assert_eq!(snapshot.phase, CloudPhase::SignedOut, "code: {code}");
+            assert!(snapshot.account.is_none());
+            assert_eq!(snapshot.error_scope, SCOPE_ACCOUNT);
+        }
+
+        // A revoked Host/device grant is not a session loss: the account stays
+        // signed in and Core projects `AccessState::Revoked` for the shell.
+        let mut store = CloudStore::default();
+        store.account(account("a"));
+        store.fail_signed_in(SCOPE_DIRECTORY, AppError::from_code("revoked"));
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.phase, CloudPhase::SignedIn);
+        assert!(snapshot.account.is_some());
+        assert_eq!(snapshot.error_scope, SCOPE_DIRECTORY);
     }
 }

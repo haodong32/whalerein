@@ -956,6 +956,25 @@ impl AppController {
     }
 
     pub(super) async fn cloud_auth_start(&self, android: bool, environment: &str) -> AppResult<()> {
+        self.start_cloud_auth_attempt(android, environment).await
+    }
+
+    /// Start the iOS native sign-in with the opened instance's environment.
+    ///
+    /// The shell dispatches this payload-free action, so the environment is
+    /// derived from the instance configuration instead of being hard-coded on
+    /// the client. A Standalone or headless backend reports `unsupported`
+    /// before any attempt state exists.
+    pub(super) async fn cloud_auth_start_from_instance(&self) -> AppResult<()> {
+        let environment = self
+            .shared
+            .backend
+            .cloud_environment()
+            .ok_or_else(|| AppError::new(ErrorCode::Unsupported))?;
+        self.start_cloud_auth_attempt(false, &environment).await
+    }
+
+    async fn start_cloud_auth_attempt(&self, android: bool, environment: &str) -> AppResult<()> {
         if environment.len() > 64 || environment.chars().any(char::is_control) {
             return Err(AppError::new(ErrorCode::InvalidInput));
         }
@@ -1431,6 +1450,17 @@ impl AppController {
             // retires the local identity; no signed-in shell state may remain.
             self.retire_removed_installation().await;
             return Ok(());
+        }
+        // A confirmed removal satisfies the device-quota connect retry Core
+        // remembered. Core retries that exact computer once, generation-fenced
+        // by the Cloud store, so the shell never sequences remove-then-connect.
+        let retried = self
+            .shared
+            .update(|state| state.shell.cloud_begin_removal_retry());
+        if let Some(host_id) = retried {
+            // The projection already carries the scoped connect failure; the
+            // revocation itself was accepted.
+            self.connect_cloud(&host_id).await?;
         }
         match self.shared.backend.cloud_devices().await {
             Ok((devices, limit, active_count)) => {

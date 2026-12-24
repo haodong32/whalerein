@@ -104,6 +104,19 @@ impl ShellStore {
         self.identity.cloud.has_seen_account()
     }
 
+    /// Start the held device-quota connect retry, returning its computer.
+    ///
+    /// The Cloud store owns the generation fence; this is the shell-level entry
+    /// point the Cloud controller uses after a confirmed device removal.
+    pub(crate) fn cloud_begin_removal_retry(&mut self) -> Option<String> {
+        let started = self.identity.cloud.begin_removal_retry();
+        if started.is_some() {
+            // The `Connecting` projection must publish before the retry awaits.
+            self.bump();
+        }
+        started
+    }
+
     fn bump(&mut self) {
         self.revision += 1;
     }

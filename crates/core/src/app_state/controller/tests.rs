@@ -4122,6 +4122,285 @@ async fn cloud_actions_project_attempt_account_sessions_and_directory() {
     assert!(shell(&controller).cloud.account.is_none());
 }
 
+fn cloud_directory_host(
+    host_id: &str,
+    device_access: &str,
+    online: bool,
+) -> crate::app_state::snapshot::CloudDirectoryHostEntry {
+    crate::app_state::snapshot::CloudDirectoryHostEntry {
+        host_id: host_id.to_owned(),
+        display_name: format!("Host {host_id}"),
+        agent_count: 0,
+        connected_clients: 0,
+        summary_observed_at_unix_ms: 0,
+        summary_stale: false,
+        enrolled: true,
+        online,
+        presence: if online { "online" } else { "offline" }.to_owned(),
+        observation: "observed".to_owned(),
+        enrollment_state: "enrolled".to_owned(),
+        pairing_eligible: true,
+        device_access: device_access.to_owned(),
+        access: crate::app_state::snapshot::CloudHostAccess::default(),
+    }
+}
+
+#[tokio::test]
+async fn the_payload_free_cloud_sign_in_resolves_the_instance_environment() {
+    let mut backend = BarrierBackend::new();
+    backend.service = crate::api::ClientService::WhaleReinCloud;
+    backend.cloud_environment = Some("staging".to_owned());
+    backend.cloud_attempt = Some(crate::app_state::snapshot::CloudAuthAttemptInfo {
+        url: "https://login.example.test/authorize".to_owned(),
+        attempt_id: "attempt-1".to_owned(),
+    });
+    let controller = AppController::new(Arc::new(backend));
+
+    controller
+        .dispatch(AppAction::CloudAuthStartFromInstance)
+        .await
+        .expect("instance-derived auth start");
+    let cloud = shell(&controller).cloud;
+    assert_eq!(cloud.platform, "ios");
+    assert_eq!(cloud.environment, "staging");
+    assert_eq!(cloud.phase, crate::app_state::CloudPhase::Starting);
+    assert_eq!(
+        cloud.auth_attempt.expect("attempt").attempt_id.as_str(),
+        "attempt-1"
+    );
+
+    // A backend without a configured Cloud environment rejects the action
+    // before creating any attempt state.
+    let standalone = AppController::new(Arc::new(BarrierBackend::new()));
+    let error = standalone
+        .dispatch(AppAction::CloudAuthStartFromInstance)
+        .await
+        .expect_err("no instance environment");
+    assert_eq!(error.code, ErrorCode::Unsupported);
+    assert!(shell(&standalone).cloud.auth_attempt.is_none());
+}
+
+#[tokio::test]
+async fn a_confirmed_device_removal_retries_the_quota_blocked_connect_in_core() {
+    let mut backend = BarrierBackend::new();
+    backend.service = crate::api::ClientService::WhaleReinCloud;
+    backend.cloud_account =
+        std::sync::Mutex::new(Some(crate::app_state::scenario::scenario_cloud_account()));
+    backend.cloud_directory = Some(vec![cloud_directory_host("host-1", "absent", true)]);
+    backend.cloud_connect = Some(crate::app_state::snapshot::CloudConnectOutcome {
+        operation_id: None,
+        host_id: "host-1".to_owned(),
+        device_id: "device-1".to_owned(),
+        fingerprint: "ab".repeat(32),
+    });
+    *backend.cloud_device_rows.lock().expect("devices") = vec![
+        crate::app_state::snapshot::CloudClientDeviceInfo {
+            client_id: "device-old".to_owned(),
+            device_name: "Old iPhone".to_owned(),
+            platform: "ios".to_owned(),
+            state: "active".to_owned(),
+            created_at: String::new(),
+            last_seen_at: String::new(),
+            is_current: false,
+            state_kind: crate::app_state::CloudClientDeviceState::Active,
+        },
+        crate::app_state::snapshot::CloudClientDeviceInfo {
+            client_id: "device-new".to_owned(),
+            device_name: "This iPhone".to_owned(),
+            platform: "ios".to_owned(),
+            state: "active".to_owned(),
+            created_at: String::new(),
+            last_seen_at: String::new(),
+            is_current: true,
+            state_kind: crate::app_state::CloudClientDeviceState::Active,
+        },
+    ];
+    let backend = Arc::new(backend);
+    let calls = Arc::clone(&backend);
+    let controller = AppController::new(backend);
+
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=x&state=y".to_owned(),
+        })
+        .await
+        .expect("sign in");
+    controller
+        .dispatch(AppAction::CloudDirectory)
+        .await
+        .expect("directory");
+    assert!(shell(&controller).cloud.directory_fresh);
+
+    *calls.cloud_failure.lock().expect("cloud failure") =
+        Some(crate::api::CoreError::DeviceQuotaExceeded);
+    let error = controller
+        .dispatch(AppAction::ConnectCloud {
+            host_id: "host-1".to_owned(),
+        })
+        .await
+        .expect_err("workspace device quota");
+    assert_eq!(error.code, ErrorCode::DeviceQuotaExceeded);
+    let cloud = shell(&controller).cloud;
+    assert_eq!(
+        cloud.removal_retry,
+        Some(crate::app_state::CloudDeviceRemovalRetry {
+            host_id: "host-1".to_owned(),
+            state: crate::app_state::CloudDeviceRemovalRetryState::Waiting,
+        })
+    );
+    assert!(cloud.last_connect.is_none());
+    assert_eq!(
+        calls
+            .cloud_connect_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+
+    // One Core revocation confirmation retries the connect; the shell issues
+    // no second ConnectCloud.
+    controller
+        .dispatch(AppAction::CloudRevokeDevice {
+            client_id: "device-old".to_owned(),
+        })
+        .await
+        .expect("device removed and connect retried");
+    let cloud = shell(&controller).cloud;
+    assert!(cloud.removal_retry.is_none());
+    assert_eq!(
+        cloud.last_connect.expect("retried connect").host_id,
+        "host-1"
+    );
+    assert_eq!(
+        calls
+            .cloud_connect_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "Core retries exactly once after the confirmed removal"
+    );
+}
+
+#[tokio::test]
+async fn an_expired_cloud_session_ends_the_local_account_in_core() {
+    let mut backend = BarrierBackend::new();
+    backend.service = crate::api::ClientService::WhaleReinCloud;
+    backend.cloud_account =
+        std::sync::Mutex::new(Some(crate::app_state::scenario::scenario_cloud_account()));
+    let backend = Arc::new(backend);
+    let calls = Arc::clone(&backend);
+    let controller = AppController::new(backend);
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=x&state=y".to_owned(),
+        })
+        .await
+        .expect("sign in");
+    assert!(shell(&controller).cloud.account.is_some());
+
+    *calls.cloud_failure.lock().expect("cloud failure") = Some(crate::api::CoreError::Unauthorized);
+    // The shell never classifies this failure; Core retires the local account
+    // in the same transition that reports it.
+    let error = controller
+        .dispatch(AppAction::CloudDirectory)
+        .await
+        .expect_err("expired session");
+    assert_eq!(error.code, ErrorCode::Unauthorized);
+    let cloud = shell(&controller).cloud;
+    assert_eq!(cloud.phase, crate::app_state::CloudPhase::SignedOut);
+    assert!(cloud.account.is_none());
+    assert_eq!(
+        cloud.error_scope,
+        crate::app_state::stores::cloud::SCOPE_DIRECTORY
+    );
+}
+
+#[tokio::test]
+async fn a_stale_directory_read_never_marks_the_projection_fresh() {
+    let mut backend = BarrierBackend::new();
+    backend.service = crate::api::ClientService::WhaleReinCloud;
+    backend.cloud_account =
+        std::sync::Mutex::new(Some(crate::app_state::scenario::scenario_cloud_account()));
+    backend.cloud_dir_hold_first = true;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    backend.cloud_dir_entered = Some(Arc::clone(&entered));
+    backend.cloud_dir_release = Some(Arc::clone(&release));
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back(Ok(vec![cloud_directory_host("host-stale", "ready", true)]));
+    backend.cloud_dir_sequence = Some(std::sync::Mutex::new(queue));
+    let backend = Arc::new(backend);
+    let calls = Arc::clone(&backend);
+    let controller = AppController::new(backend);
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=x&state=y".to_owned(),
+        })
+        .await
+        .expect("sign in");
+    assert!(!shell(&controller).cloud.directory_fresh);
+
+    // The first read is held while a newer read applies. When the older result
+    // finally arrives Core drops it instead of marking the projection fresh.
+    let stale = {
+        let controller = controller.clone();
+        tokio::spawn(async move { controller.dispatch(AppAction::CloudDirectory).await })
+    };
+    entered.notified().await;
+    calls
+        .cloud_dir_sequence
+        .as_ref()
+        .expect("sequence")
+        .lock()
+        .expect("sequence")
+        .push_back(Ok(vec![cloud_directory_host("host-new", "ready", true)]));
+    controller
+        .dispatch(AppAction::CloudDirectory)
+        .await
+        .expect("newer directory");
+    let snapshot = shell(&controller).cloud;
+    assert!(snapshot.directory_fresh);
+    assert_eq!(snapshot.directory[0].host_id, "host-new");
+
+    release.notify_waiters();
+    stale.await.expect("stale task").expect("stale read");
+    let snapshot = shell(&controller).cloud;
+    assert!(snapshot.directory_fresh);
+    assert_eq!(snapshot.directory[0].host_id, "host-new");
+}
+
+#[tokio::test]
+async fn a_failed_directory_read_clears_freshness() {
+    let mut backend = BarrierBackend::new();
+    backend.service = crate::api::ClientService::WhaleReinCloud;
+    backend.cloud_account =
+        std::sync::Mutex::new(Some(crate::app_state::scenario::scenario_cloud_account()));
+    backend.cloud_directory = Some(vec![cloud_directory_host("host-1", "ready", true)]);
+    let backend = Arc::new(backend);
+    let calls = Arc::clone(&backend);
+    let controller = AppController::new(backend);
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=x&state=y".to_owned(),
+        })
+        .await
+        .expect("sign in");
+    controller
+        .dispatch(AppAction::CloudDirectory)
+        .await
+        .expect("directory");
+    assert!(shell(&controller).cloud.directory_fresh);
+
+    *calls.cloud_failure.lock().expect("cloud failure") =
+        Some(crate::api::CoreError::Unavailable("offline".to_owned()));
+    let error = controller
+        .dispatch(AppAction::CloudDirectory)
+        .await
+        .expect_err("failed refresh");
+    assert_eq!(error.code, ErrorCode::Unavailable);
+    let snapshot = shell(&controller).cloud;
+    assert!(!snapshot.directory_fresh);
+    assert_eq!(snapshot.directory.len(), 1, "rows stay for context");
+}
+
 #[tokio::test]
 async fn cloud_sign_out_and_relogin_clear_stale_host_connection_snapshots() {
     let (controller, _backend) = scenario_controller("conversation.idle-ready");
@@ -5335,6 +5614,9 @@ struct BarrierBackend {
         >,
     >,
     cloud_directory: Option<Vec<crate::app_state::snapshot::CloudDirectoryHostEntry>>,
+    /// Configured Cloud environment reported by the opened instance.
+    cloud_environment: Option<String>,
+    cloud_attempt: Option<crate::app_state::snapshot::CloudAuthAttemptInfo>,
     cloud_refresh_entered: Option<Arc<tokio::sync::Notify>>,
     cloud_refresh_release: Option<Arc<tokio::sync::Notify>>,
     cloud_connect_entered: Option<Arc<tokio::sync::Notify>>,
@@ -5509,6 +5791,8 @@ impl BarrierBackend {
             cloud_dir_calls: std::sync::atomic::AtomicUsize::new(0),
             cloud_dir_sequence: None,
             cloud_directory: None,
+            cloud_environment: None,
+            cloud_attempt: None,
             cloud_refresh_entered: None,
             cloud_refresh_release: None,
             cloud_connect_entered: None,
@@ -5944,6 +6228,18 @@ impl CoreBackend for BarrierBackend {
             }
             account.ok_or(crate::api::CoreError::Unsupported)
         })
+    }
+    fn cloud_environment(&self) -> Option<String> {
+        self.cloud_environment.clone()
+    }
+    fn cloud_auth_start(
+        &self,
+    ) -> crate::app_state::backend::BoxFuture<
+        '_,
+        crate::api::CoreResult<crate::app_state::snapshot::CloudAuthAttemptInfo>,
+    > {
+        let attempt = self.cloud_attempt.clone();
+        Box::pin(async move { attempt.ok_or(crate::api::CoreError::Unsupported) })
     }
     fn cloud_sign_out(
         &self,

@@ -97,9 +97,22 @@ pub enum AppAction {
     PairingCancel,
 
     /// Begin the native iOS Cloud sign-in for one environment.
+    ///
+    /// Retained for clients that still pass an environment explicitly. iOS
+    /// dispatches [`AppAction::CloudAuthStartFromInstance`] instead, which lets
+    /// Core derive the environment from the opened instance.
     CloudAuthStart { environment: String },
     /// Begin the native Android Cloud sign-in for one environment.
     CloudAuthStartAndroid { environment: String },
+    /// Begin the native iOS Cloud sign-in for the opened instance.
+    ///
+    /// Core reads the instance's configured Cloud environment, validates it
+    /// and projects it into the `environment` field of
+    /// [`CloudSnapshot`](crate::app_state::CloudSnapshot); the payload-free
+    /// action keeps every shell from hard-coding `"production"`. An opened
+    /// instance without a Cloud environment rejects the action with
+    /// `unsupported` before any attempt state exists.
+    CloudAuthStartFromInstance,
     /// Recover a lost Cloud exchange from the pending attempt.
     CloudAuthRecover,
     /// Complete the pending Cloud attempt from its callback URL.

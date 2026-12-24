@@ -1129,6 +1129,7 @@ impl AppController {
             AppAction::CloudAuthStartAndroid { environment } => {
                 self.cloud_auth_start(true, &environment).await
             }
+            AppAction::CloudAuthStartFromInstance => self.cloud_auth_start_from_instance().await,
             AppAction::CloudAuthRecover => self.cloud_auth_recover().await,
             AppAction::CloudAuthComplete { callback_url } => {
                 self.cloud_auth_complete(&callback_url).await

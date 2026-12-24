@@ -277,14 +277,49 @@ Cloud is a section of the shell projection rather than a seventh store:
 `ShellSnapshot.cloud` carries the pending native sign-in attempt, the verified
 account, the local sign-out state, the current app session, the account app
 sessions, the computer directory and a scoped `AppError`. Every Cloud intent is
-an `AppAction` (`CloudAuthStart`, `CloudAuthStartAndroid`, `CloudAuthRecover`,
-`CloudAuthComplete`, `CloudAuthCancel`, `RefreshCloudAccount`, `CloudSignOut`,
-`CloudAccountSessions`, `CloudRevokeSession`, `CloudRevokeAllSessions`,
-`CloudDirectory`, `ConnectCloud`, `RevokeCloudHost`). The Rust controller calls
-`CoreBackend`, applies the transition and decides when a revoked or expired
-session clears the local account, when a remote sign-out stays pending, and
-when a confirmed connect refreshes the directory. Attempt identity, PKCE
-material and credentials never leave Core.
+an `AppAction` (`CloudAuthStartFromInstance`, `CloudAuthStart`,
+`CloudAuthStartAndroid`, `CloudAuthRecover`, `CloudAuthComplete`,
+`CloudAuthCancel`, `RefreshCloudAccount`, `CloudSignOut`, `CloudAccountSessions`,
+`CloudRevokeSession`, `CloudRevokeAllSessions`, `CloudDirectory`,
+`CloudRevokeDevice`, `CloudRemoveHost`, `ConnectCloud`, `RevokeCloudHost`). The Rust controller
+calls `CoreBackend`, applies the transition and decides when an expired session
+clears the local account, when a remote sign-out stays pending, and when a
+confirmed connect refreshes the directory. Attempt identity, PKCE material and
+credentials never leave Core.
+
+`CloudAuthStartFromInstance` carries no environment: Core reads the opened
+instance's configured Cloud environment, validates it and projects it into
+`CloudSnapshot.environment`, so an iOS shell never hard-codes `"production"`.
+`CloudAuthStart { environment }` and `CloudAuthStartAndroid { environment }`
+stay for clients that still pass one explicitly, and Core's
+`cloud_auth_complete` remains the only OAuth `state` validator.
+
+Beyond the records themselves, `CloudSnapshot` projects the Cloud *decisions*
+a shell would otherwise re-derive:
+
+- `phase` (`CloudPhase`: `signed_out`, `starting`, `signed_in`, `ending`) is
+  the typed lifecycle state of the store identity; `logout_pending`
+  distinguishes an `ending` account whose remote sign-out still needs
+  confirmation.
+- `directory_fresh` is set only by a directory read that belonged to the
+  current account and was the newest read when it settled. A stale or failed
+  read leaves the retained rows visible but clears the flag, so shells gate
+  Host actions on it instead of tracking their own freshness.
+- `landing` (`CloudLandingAction`) is the one rule
+  `CloudLandingAction::classify` over a projected directory: exactly one online
+  computer with a confirmed grant opens directly, one pairing-eligible
+  computer connects through Core, and every other shape (zero or several online
+  computers, or a sole online computer that is unavailable — including an
+  unrecognized wire value) shows the picker. Shells perform the projected
+  action only while `directory_fresh` is set.
+- `removal_retry` (`CloudDeviceRemovalRetry` with `waiting`/`connecting`) is
+  the device-quota connect retry Core owns end to end: a `ConnectCloud` failure
+  on the workspace device quota remembers the computer, and a confirmed
+  `CloudRevokeDevice` retries that connect once under an account-generation
+  fence. The shell renders the block and issues only the removal.
+
+These fields are additive to the mobile contract; Android and the headless CLI
+keep rendering the same actions and records.
 
 ## Pairing domain
 
