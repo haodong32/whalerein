@@ -8,6 +8,7 @@ import WhaleReinMobile
 struct ConversationTranscriptView: View {
     let bridge: AppStateBridge
     let reasoningVisible: Bool
+    var wrapCodeLines: Bool = false
     let hostId: String
     let sessionId: String
     let scrollToBottomTrigger: Int
@@ -20,6 +21,7 @@ struct ConversationTranscriptView: View {
         TranscriptCollectionView(
             bridge: bridge,
             reasoningVisible: reasoningVisible,
+            wrapCodeLines: wrapCodeLines,
             hostId: hostId,
             sessionId: sessionId,
             scrollToBottomTrigger: scrollToBottomTrigger,

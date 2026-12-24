@@ -9,6 +9,23 @@
 import SwiftUI
 import WhaleReinMobile
 
+/// Per-block code wrap mode.
+///
+/// Seeded once from the host configuration and toggled locally afterwards: a
+/// block never writes back to the shared configuration, so switching one block
+/// to scrolling cannot change the default for the next one.
+struct StreamMarkdownCodeWrap: Equatable {
+    private(set) var isWrapped: Bool
+
+    init(configuration: StreamMarkdownConfiguration) {
+        isWrapped = configuration.defaultWrapCodeLines
+    }
+
+    mutating func toggle() {
+        isWrapped.toggle()
+    }
+}
+
 struct StreamMarkdownCodeLine: Identifiable {
     let number: Int
     let text: String

@@ -17,18 +17,40 @@ struct StreamMarkdownCodeBlockView: View {
     let context: StreamMarkdownRenderContext
     let codeOrdinal: Int
 
-    @State private var isWrapped = false
+    @State private var wrap: StreamMarkdownCodeWrap
     @State private var isExpanded = false
-    @State private var isFullscreen = false
-    @State private var didCopy = false
+    // Internal rather than private so the full-screen reader split into
+    // `CodeBlockView+Fullscreen.swift` can share the same block state.
+    @State var isFullscreen = false
+    @State var didCopy = false
     @State private var copyResetTask: Task<Void, Never>?
 
-    private var theme: StreamMarkdownTheme { context.theme }
+    /// Seeds the per-block wrap mode from the host configuration exactly once.
+    /// The explicit initializer is required because `@State` is private and the
+    /// default must come from the injected configuration, not from a literal.
+    init(
+        language: String?,
+        content: String,
+        spans: [MarkdownHighlightSpan],
+        isClosed: Bool,
+        context: StreamMarkdownRenderContext,
+        codeOrdinal: Int
+    ) {
+        self.language = language
+        self.content = content
+        self.spans = spans
+        self.isClosed = isClosed
+        self.context = context
+        self.codeOrdinal = codeOrdinal
+        _wrap = State(initialValue: StreamMarkdownCodeWrap(configuration: context.configuration))
+    }
+
+    var theme: StreamMarkdownTheme { context.theme }
     private var configuration: StreamMarkdownConfiguration { context.configuration }
-    private var copy: StreamMarkdownCopy { configuration.copy }
+    var copy: StreamMarkdownCopy { configuration.copy }
     private var threshold: Int { max(1, configuration.foldCodeLineThreshold) }
 
-    private var languageLabel: String {
+    var languageLabel: String {
         guard let language, !language.isEmpty else { return copy.codeBlockTitle }
         return language
     }
@@ -40,7 +62,7 @@ struct StreamMarkdownCodeBlockView: View {
 
     /// Spans from the Rust IR, or a host fallback highlighter when the language
     /// has no registered lexer.
-    private var resolvedSpans: [MarkdownHighlightSpan] {
+    var resolvedSpans: [MarkdownHighlightSpan] {
         if !spans.isEmpty { return spans }
         return configuration.fallbackHighlighter?(content, language) ?? []
     }
@@ -54,7 +76,7 @@ struct StreamMarkdownCodeBlockView: View {
             Divider().overlay(theme.border)
             if let custom = configuration.customCodeBlockView?(language, content) {
                 custom.padding(theme.codePadding)
-            } else if isDiff || isWrapped {
+            } else if isDiff || wrap.isWrapped {
                 wrappedBody
             } else {
                 scrollBody
@@ -84,11 +106,11 @@ struct StreamMarkdownCodeBlockView: View {
             Spacer(minLength: 0)
             if !isDiff {
                 controlButton(
-                    systemImage: isWrapped ? "arrow.left.and.right" : "text.alignleft",
-                    label: isWrapped ? copy.scrollLines : copy.wrapLines
+                    systemImage: wrap.isWrapped ? "arrow.left.and.right" : "text.alignleft",
+                    label: wrap.isWrapped ? copy.scrollLines : copy.wrapLines
                 ) {
                     configuration.onInlineLayoutToggle?()
-                    isWrapped.toggle()
+                    wrap.toggle()
                 }
             }
             controlButton(systemImage: "arrow.up.left.and.arrow.down.right", label: copy.fullScreen) {
@@ -219,33 +241,6 @@ struct StreamMarkdownCodeBlockView: View {
         .accessibilityLabel(Text(verbatim: isExpanded ? copy.collapseCode : copy.expandCode(lineCount: lines.count)))
     }
 
-    // MARK: - Full screen
-
-    private var fullscreenReader: some View {
-        NavigationStack {
-            ScrollView([.vertical, .horizontal]) {
-                Text(theme.highlightedCode(content, spans: resolvedSpans))
-                    .font(theme.codeFont)
-                    .textSelection(.enabled)
-                    .padding()
-            }
-            .navigationTitle(languageLabel)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(copy.close) { isFullscreen = false }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button {
-                        copyContent()
-                    } label: {
-                        Label(didCopy ? copy.copied : copy.copyCode, systemImage: didCopy ? "checkmark" : "doc.on.doc")
-                    }
-                }
-            }
-        }
-    }
-
     // MARK: - Visible content
 
     private var scrollText: (content: String, spans: [MarkdownHighlightSpan], lineCount: Int) {
@@ -284,7 +279,7 @@ struct StreamMarkdownCodeBlockView: View {
 
     private var gutterWidth: CGFloat { layout.gutterWidth }
 
-    private func copyContent() {
+    func copyContent() {
         if let onCopyCode = configuration.onCopyCode { onCopyCode(content) } else { StreamMarkdownPasteboard.copy(content) }
         didCopy = true
         copyResetTask?.cancel()

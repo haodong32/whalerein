@@ -33,6 +33,12 @@ final class Bucket07SettingsSnapshots: XCTestCase {
     override func setUp() {
         super.setUp()
         SnapshotBuildInfo07.install()
+        SettingsBucketFixtures.installWrapCodeLinesDefault(false)
+    }
+
+    override func tearDown() {
+        SettingsBucketFixtures.removeWrapCodeLinesDefault()
+        super.tearDown()
     }
 
     private func parentSessions() throws -> some View {
@@ -174,6 +180,24 @@ final class Bucket07SettingsSnapshots: XCTestCase {
             component: "settings",
             state: "standalone",
             variant: .largeFont
+        )
+    }
+
+    /// Proves the new Preferences toggle renders its on state, not just that
+    /// the row exists: the fixture pins `@AppStorage` before rendering.
+    func test_cloudSignedIn_wrapCodeLinesEnabled() throws {
+        assertSnapshotSheet(
+            background: try parentSessions(),
+            sheet: try SettingsBucketFixtures.cloudSettingsScreen(
+                account: SettingsBucketFixtures.cloudAccount,
+                wrapCodeLines: true
+            ),
+            detent: .large,
+            showGrabber: false,
+            bucket: .settings,
+            kind: .screen,
+            component: "settings",
+            state: "cloud-signed-in-wrap-code-lines"
         )
     }
 }

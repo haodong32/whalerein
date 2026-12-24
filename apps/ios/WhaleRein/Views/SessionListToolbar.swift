@@ -114,6 +114,8 @@ struct SessionListToolbar: ToolbarContent {
             Image(systemName: "square.and.pencil")
         }
         .disabled(!hostIsOnline(host) || !bridge.canCreateSession(hostId: host.hostId))
+        // `⌘+N` is the standard "new item" shortcut on iPad and Mac Catalyst.
+        .keyboardShortcut("n", modifiers: .command)
         .accessibilityLabel(Text(L10n.sessionsCreateTitle.key))
         .accessibilityIdentifier("sessions.create")
     }

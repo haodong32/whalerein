@@ -214,6 +214,21 @@ struct SessionListView: View {
         }
         .searchable(text: $searchText, prompt: Text(L10nKey.sessionsSearch.key))
         .refreshable { await onRefresh() }
+        .background {
+            // `⌘+R` mirrors pull-to-refresh. The control is zero-sized and
+            // transparent: it exists only to own the hardware-keyboard
+            // shortcut, and it is absent while a Host overlay makes refreshing
+            // meaningless.
+            if hostsPresentation == .content {
+                Button(L10n.commonRetry.key) {
+                    Task { await onRefresh() }
+                }
+                .keyboardShortcut("r", modifiers: .command)
+                .frame(width: 0, height: 0)
+                .opacity(0)
+                .accessibilityHidden(true)
+            }
+        }
         .task(id: searchText) { await submitSearch() }
         .onAppear {
             // The root list is the visible screen again, so no project

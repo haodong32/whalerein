@@ -9,6 +9,7 @@ import WhaleReinMobile
 struct TranscriptCollectionView: UIViewRepresentable {
     let bridge: AppStateBridge
     let reasoningVisible: Bool
+    var wrapCodeLines: Bool = false
     let hostId: String
     let sessionId: String
     let scrollToBottomTrigger: Int
@@ -69,6 +70,7 @@ struct TranscriptCollectionView: UIViewRepresentable {
         context.coordinator.update(
             bridge: bridge,
             reasoningVisible: reasoningVisible,
+            wrapCodeLines: wrapCodeLines,
             hostId: hostId,
             sessionId: sessionId,
             scrollToBottomTrigger: scrollToBottomTrigger,

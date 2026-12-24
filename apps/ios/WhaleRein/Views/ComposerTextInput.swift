@@ -1,0 +1,204 @@
+// UIKit text input for the composer.
+//
+// Split from the SwiftUI wrapper in `ComposerTextView.swift` to stay inside the
+// 300-line view budget. This file owns the `UITextView` subclass: native
+// insets, the aligned placeholder, deterministic 1...N line measurement and the
+// hardware-keyboard shortcuts.
+
+import SwiftUI
+import UIKit
+
+/// Hardware-keyboard shortcut for the composer text view.
+///
+/// The resolution rule is a pure function so the two contracts that matter can
+/// be unit-tested without a first responder: plain Return still inserts a
+/// newline, and `Esc` can never be mapped to the stop/cancel action.
+enum ComposerKeyCommand: Equatable {
+    case submit
+    case escape
+
+    static func resolve(
+        input: String,
+        modifierFlags: UIKeyModifierFlags
+    ) -> ComposerKeyCommand? {
+        if input == "\r", modifierFlags == .command { return .submit }
+        if input == UIKeyCommand.inputEscape, modifierFlags.isEmpty { return .escape }
+        return nil
+    }
+}
+
+/// `UITextView` subclass that owns an aligned placeholder label, native
+/// internal insets, and deterministic 1...N line height measurement.
+final class ComposerUITextView: UITextView {
+    struct MeasuredLayout: Equatable {
+        let height: CGFloat
+        let shouldScroll: Bool
+    }
+
+    private let placeholderLabel: UILabel = {
+        let label = UILabel()
+        label.textColor = .placeholderText
+        label.numberOfLines = 1
+        label.lineBreakMode = .byTruncatingTail
+        label.isUserInteractionEnabled = false
+        label.isAccessibilityElement = false
+        return label
+    }()
+
+    /// Hardware-keyboard `⌘+Return` handler supplied by the SwiftUI wrapper.
+    var onSubmit: (() -> Void)?
+    /// Hardware-keyboard `Esc` handler supplied by the SwiftUI wrapper.
+    var onEscape: (() -> Void)?
+
+    /// Hardware-keyboard shortcuts. Both commands are always registered; the
+    /// handler ignores them while `markedTextRange != nil` so a Pinyin/CJK
+    /// composition can consume Return and Escape without side effects.
+    override var keyCommands: [UIKeyCommand]? {
+        let submit = UIKeyCommand(
+            title: L10n.composerShortcutSubmit.string,
+            action: #selector(handleSubmitKeyCommand),
+            input: "\r",
+            modifierFlags: .command
+        )
+        let escape = UIKeyCommand(
+            title: L10n.composerShortcutDismiss.string,
+            action: #selector(handleEscapeKeyCommand),
+            input: UIKeyCommand.inputEscape,
+            modifierFlags: []
+        )
+        return (super.keyCommands ?? []) + [submit, escape]
+    }
+
+    @objc private func handleSubmitKeyCommand() {
+        handleKeyCommand(.submit, isComposing: isComposingText)
+    }
+
+    @objc private func handleEscapeKeyCommand() {
+        handleKeyCommand(.escape, isComposing: isComposingText)
+    }
+
+    var isComposingText: Bool { markedTextRange != nil }
+
+    /// Applies one shortcut decision and reports whether it was handled.
+    /// Extracted from the responder overrides so tests can exercise the
+    /// composition gate without a live IME or keyboard.
+    @discardableResult
+    func handleKeyCommand(_ command: ComposerKeyCommand, isComposing: Bool) -> Bool {
+        // Composition always wins: never submit or dismiss mid-composition.
+        guard !isComposing else { return false }
+        switch command {
+        case .submit:
+            guard let onSubmit else { return false }
+            onSubmit()
+        case .escape:
+            // Escape only ends editing. It must never interrupt a running
+            // Agent turn; callers cannot route it into a cancel action.
+            if let onEscape {
+                onEscape()
+            } else {
+                resignFirstResponder()
+            }
+        }
+        return true
+    }
+
+    var placeholder: String = "" {
+        didSet {
+            placeholderLabel.text = placeholder
+            accessibilityPlaceholderHint = placeholder
+            setNeedsLayout()
+        }
+    }
+
+    private var accessibilityPlaceholderHint: String = "" {
+        didSet {
+            updateAccessibilityHint()
+        }
+    }
+
+    init(textInsets: UIEdgeInsets = ComposerTextView.defaultInsets) {
+        super.init(frame: .zero, textContainer: nil)
+        let bodyFont = UIFont.preferredFont(forTextStyle: .body)
+        font = bodyFont
+        adjustsFontForContentSizeCategory = true
+        textColor = .label
+        backgroundColor = .clear
+        isScrollEnabled = false
+        showsHorizontalScrollIndicator = false
+        alwaysBounceHorizontal = false
+        textContainer.lineFragmentPadding = 0
+        textContainerInset = textInsets
+
+        placeholderLabel.font = bodyFont
+        placeholderLabel.adjustsFontForContentSizeCategory = true
+        addSubview(placeholderLabel)
+        updatePlaceholderVisibility()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var text: String! {
+        didSet {
+            updatePlaceholderVisibility()
+        }
+    }
+
+    override var font: UIFont? {
+        didSet {
+            placeholderLabel.font = font
+            setNeedsLayout()
+        }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let x = textContainerInset.left + textContainer.lineFragmentPadding
+        let y = textContainerInset.top
+        let availableWidth = max(
+            bounds.width - x - textContainerInset.right - textContainer.lineFragmentPadding,
+            0
+        )
+        let lineHeight = ceil((font ?? UIFont.preferredFont(forTextStyle: .body)).lineHeight)
+        placeholderLabel.frame = CGRect(x: x, y: y, width: availableWidth, height: lineHeight)
+    }
+
+    func updatePlaceholderVisibility() {
+        let empty = (text ?? "").isEmpty && markedTextRange == nil
+        placeholderLabel.isHidden = !empty
+        updateAccessibilityHint()
+    }
+
+    func measuredLayout(
+        forWidth width: CGFloat,
+        minHeight: CGFloat,
+        maxLines: Int
+    ) -> MeasuredLayout {
+        let activeFont = font ?? UIFont.preferredFont(forTextStyle: .body)
+        let maxHeight = ceil(
+            activeFont.lineHeight * CGFloat(max(maxLines, 1))
+                + textContainerInset.top
+                + textContainerInset.bottom
+        )
+        let fitted = sizeThatFits(CGSize(width: max(width, 1), height: .greatestFiniteMagnitude))
+        let clampedHeight = min(max(ceil(fitted.height), minHeight), maxHeight)
+        let shouldScroll = fitted.height > maxHeight + 0.5
+        return MeasuredLayout(height: clampedHeight, shouldScroll: shouldScroll)
+    }
+
+    func applyScrollBehavior(shouldScroll: Bool) {
+        if isScrollEnabled != shouldScroll {
+            isScrollEnabled = shouldScroll
+        }
+        if !shouldScroll, contentOffset != .zero {
+            contentOffset = .zero
+        }
+    }
+
+    private func updateAccessibilityHint() {
+        let empty = (text ?? "").isEmpty
+        accessibilityHint = empty ? accessibilityPlaceholderHint : nil
+    }
+}

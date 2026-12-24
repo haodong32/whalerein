@@ -49,6 +49,7 @@ extension TranscriptCollectionView {
         private var hostId: String
         private var sessionId: String
         private var reasoningVisible = false
+        private var wrapCodeLines = false
         private let isNearBottomBinding: Binding<Bool>
         private let hasUnreadBelowBinding: Binding<Bool>
 
@@ -67,6 +68,7 @@ extension TranscriptCollectionView {
 
         private var lastConversationRevision: UInt64?
         private var lastReasoningVisible: Bool?
+        private var lastWrapCodeLines: Bool?
         private var lastShowsWorking = false
         private var lastIsRunning = false
         private var lastScrollTrigger = 0
@@ -133,6 +135,7 @@ extension TranscriptCollectionView {
                 cell.backgroundConfiguration = .clear()
                 let bridge = self.bridge
                 let reasoningVisible = self.reasoningVisible
+                let wrapCodeLines = self.wrapCodeLines
                 let hostId = self.hostId
                 let sessionId = self.sessionId
                 cell.contentConfiguration = UIHostingConfiguration {
@@ -140,6 +143,7 @@ extension TranscriptCollectionView {
                         bridge: bridge,
                         item: row.item,
                         reasoningVisible: reasoningVisible,
+                        wrapCodeLines: wrapCodeLines,
                         hostId: hostId,
                         sessionId: sessionId,
                         showsTimeDivider: row.showsTimeDivider,
@@ -165,9 +169,11 @@ extension TranscriptCollectionView {
                 guard let self else { return }
                 cell.backgroundConfiguration = .clear()
                 let bridge = self.bridge
+                let wrapCodeLines = self.wrapCodeLines
                 cell.contentConfiguration = UIHostingConfiguration {
                     WorkingPreviewView(
                         bridge: bridge,
+                        wrapCodeLines: wrapCodeLines,
                         onInlineLayoutToggle: { [weak self] in
                             self?.handleInlineLayoutToggle()
                         }
@@ -205,6 +211,7 @@ extension TranscriptCollectionView {
         func update(
             bridge: AppStateBridge,
             reasoningVisible: Bool,
+            wrapCodeLines: Bool = false,
             hostId: String,
             sessionId: String,
             scrollToBottomTrigger: Int,
@@ -213,8 +220,12 @@ extension TranscriptCollectionView {
             guard collectionView != nil, let dataSource else { return }
 
             let sessionChanged = self.hostId != hostId || self.sessionId != sessionId
+            // Compare against the last applied value (not the stored one) so a
+            // wrap change deferred during a drag still reconfigures on replay.
+            let wrapChanged = !sessionChanged && hasAppliedRows && wrapCodeLines != lastWrapCodeLines
             self.bridge = bridge
             self.reasoningVisible = reasoningVisible
+            self.wrapCodeLines = wrapCodeLines
             self.hostId = hostId
             self.sessionId = sessionId
             if let onInitialLayoutReady {
@@ -248,6 +259,7 @@ extension TranscriptCollectionView {
                !needsDeferredUpdate,
                conversation?.revision == lastConversationRevision,
                reasoningVisible == lastReasoningVisible,
+               wrapCodeLines == lastWrapCodeLines,
                showsWorking == lastShowsWorking,
                isRunning == lastIsRunning {
                 if forceScroll {
@@ -268,10 +280,22 @@ extension TranscriptCollectionView {
                 currentRowIds: rowIds,
                 expandedBlockIds: bridge.expandedBlockIds
             )
+            // A code-wrap preference change re-renders every message cell so
+            // visible code blocks pick up the new default. Reconfiguring is
+            // required: an unchanged snapshot alone would leave the hosting
+            // configurations (and their per-block state) in place.
+            var changedRows = projection.changedRows
+            if wrapChanged {
+                var seen = Set(changedRows)
+                for rowId in projection.rowIds {
+                    guard case .message = rowId, seen.insert(rowId).inserted else { continue }
+                    changedRows.append(rowId)
+                }
+            }
             let currentIds = dataSource.snapshot().itemIdentifiers
             let isPureTailAppend = projection.rowIds.count >= currentIds.count
                 && Array(projection.rowIds.prefix(currentIds.count)) == currentIds
-                && projection.changedRows.isEmpty
+                && changedRows.isEmpty
 
             // Never fight an active finger drag with a non-tail structural
             // snapshot (e.g. older-history prepend arriving mid-drag). Defer
@@ -288,6 +312,7 @@ extension TranscriptCollectionView {
 
             lastConversationRevision = conversation?.revision
             lastReasoningVisible = reasoningVisible
+            lastWrapCodeLines = wrapCodeLines
             lastShowsWorking = showsWorking
             lastIsRunning = isRunning
 
@@ -306,12 +331,12 @@ extension TranscriptCollectionView {
                 && anchor.state == .readingHistory
                 && !isPureTailAppend
 
-            if currentIds != projection.rowIds || !projection.changedRows.isEmpty {
+            if currentIds != projection.rowIds || !changedRows.isEmpty {
                 var snapshot = NSDiffableDataSourceSnapshot<Int, TranscriptRowID>()
                 snapshot.appendSections([0])
                 snapshot.appendItems(projection.rowIds, toSection: 0)
-                if !projection.changedRows.isEmpty {
-                    snapshot.reconfigureItems(projection.changedRows)
+                if !changedRows.isEmpty {
+                    snapshot.reconfigureItems(changedRows)
                 }
                 if projection.isPrepend {
                     pagination.applyPrependPreservingOffset(snapshot: snapshot, dataSource: dataSource)
@@ -534,6 +559,7 @@ extension TranscriptCollectionView {
             update(
                 bridge: bridge,
                 reasoningVisible: reasoningVisible,
+                wrapCodeLines: wrapCodeLines,
                 hostId: hostId,
                 sessionId: sessionId,
                 scrollToBottomTrigger: lastScrollTrigger,
@@ -569,6 +595,7 @@ extension TranscriptCollectionView {
             hasAppliedRows = false
             lastConversationRevision = nil
             lastReasoningVisible = nil
+            lastWrapCodeLines = nil
             lastShowsWorking = false
             lastIsRunning = false
             lastLiveLength = 0

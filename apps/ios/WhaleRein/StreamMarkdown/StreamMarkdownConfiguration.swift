@@ -85,6 +85,10 @@ struct StreamMarkdownConfiguration {
     var foldTableRowThreshold = 30
     /// Whether the code reader shows a line-number gutter.
     var showLineNumbers = true
+    /// Whether code blocks start in soft-wrap mode instead of horizontal
+    /// scrolling. Each block still owns its own local toggle; this value only
+    /// seeds that state, so a per-block toggle never changes the default.
+    var defaultWrapCodeLines = false
     /// Formula renderer; `nil` renders formulas as monospaced source text.
     var mathRenderer: MathRenderer?
     /// Optional host view that takes over a code block (for example Mermaid).

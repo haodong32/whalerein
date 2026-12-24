@@ -9,7 +9,9 @@ struct ApprovalCardView: View {
     var pager: PendingSlotPager? = nil
 
     @State private var showsSheet = false
-    @State private var feedback = 0
+    /// Distinct haptics: allowing is a success, rejecting is a warning.
+    @State private var allowFeedback = 0
+    @State private var rejectFeedback = 0
 
     private var isPending: Bool {
         approval.actionable
@@ -22,10 +24,10 @@ struct ApprovalCardView: View {
         isPending && !bridge.isResolvingApproval(approval.approvalId) && isOnline
     }
     private var previewDetail: String {
-        if !approval.toolName.isEmpty { return approval.toolName }
-        if !approval.reviewAction.isEmpty { return approval.reviewAction }
-        if !approval.reason.isEmpty { return approval.reason }
-        return L10n.approvalTitle.string
+        ApprovalCardPresentation.previewDetail(for: approval)
+    }
+    private var secondaryPreviewDetail: String? {
+        ApprovalCardPresentation.secondaryPreviewDetail(for: approval)
     }
 
     var body: some View {
@@ -46,6 +48,13 @@ struct ApprovalCardView: View {
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(.primary)
                             .lineLimit(1)
+                        if let secondaryPreviewDetail {
+                            Text(verbatim: secondaryPreviewDetail)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
                     }
                     Spacer(minLength: 4)
                     if isResolving {
@@ -69,7 +78,8 @@ struct ApprovalCardView: View {
         .liquidGlass(in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("approval.\(approval.approvalId)")
-        .sensoryFeedback(.success, trigger: feedback)
+        .sensoryFeedback(.success, trigger: allowFeedback)
+        .sensoryFeedback(.warning, trigger: rejectFeedback)
         .sheet(isPresented: $showsSheet) {
             approvalSheet
         }
@@ -94,27 +104,33 @@ struct ApprovalCardView: View {
                 Section {
                     if !approval.toolName.isEmpty {
                         LabeledContent(L10n.conversationToolFallback.key) {
-                            Text(verbatim: approval.toolName).font(.body.monospaced())
+                            Text(verbatim: approval.toolName)
+                                .font(.body.monospaced())
+                                .textSelection(.enabled)
                         }
                     }
                     if !approval.reviewAction.isEmpty {
-                        Text(verbatim: approval.reviewAction).font(.subheadline)
+                        Text(verbatim: approval.reviewAction)
+                            .font(.subheadline)
+                            .textSelection(.enabled)
                     }
                     if !approval.reviewTarget.isEmpty {
                         Text(verbatim: approval.reviewTarget)
                             .font(.footnote.monospaced())
                             .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
                     }
                     if !approval.reviewImpact.isEmpty {
                         Text(verbatim: approval.reviewImpact)
                             .font(.footnote)
                             .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
                     }
                 }
                 if isPending {
                     Section {
                         Button(role: .destructive) {
-                            feedback += 1
+                            rejectFeedback += 1
                             Task {
                                 await bridge.resolveApproval(id: approval.approvalId, allow: false)
                                 if bridge.conversationActionError == nil { showsSheet = false }
@@ -140,7 +156,7 @@ struct ApprovalCardView: View {
                             ProgressView()
                         } else {
                             Button(L10n.approvalAllowOnce.key) {
-                                feedback += 1
+                                allowFeedback += 1
                                 Task {
                                     await bridge.resolveApproval(id: approval.approvalId, allow: true)
                                     if bridge.conversationActionError == nil { showsSheet = false }

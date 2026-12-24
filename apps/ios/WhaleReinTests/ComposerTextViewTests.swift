@@ -131,4 +131,66 @@ final class ComposerTextViewTests: XCTestCase {
         }
         wait(for: [endExpectation], timeout: 1.0)
     }
+
+    // MARK: - Hardware keyboard shortcuts
+
+    func testSubmitShortcutIsIgnoredWhileIMECompositionIsActive() {
+        let textView = ComposerUITextView(textInsets: ComposerTextView.defaultInsets)
+        var submissions = 0
+        textView.onSubmit = { submissions += 1 }
+
+        XCTAssertFalse(textView.handleKeyCommand(.submit, isComposing: true))
+        XCTAssertEqual(submissions, 0)
+
+        XCTAssertTrue(textView.handleKeyCommand(.submit, isComposing: false))
+        XCTAssertEqual(submissions, 1)
+    }
+
+    func testEscapeShortcutDismissesFocusWithoutSubmittingOrStopping() {
+        let textView = ComposerUITextView(textInsets: ComposerTextView.defaultInsets)
+        var submissions = 0
+        var dismissals = 0
+        textView.onSubmit = { submissions += 1 }
+        // ComposerView wires this to `focused = false`; Escape has no path to
+        // the interrupt/stop action, so a running turn is never cancelled.
+        textView.onEscape = { dismissals += 1 }
+
+        XCTAssertTrue(textView.handleKeyCommand(.escape, isComposing: false))
+        XCTAssertEqual(dismissals, 1)
+        XCTAssertEqual(submissions, 0)
+
+        // Composition always wins: the IME keeps Escape while marked text exists.
+        XCTAssertFalse(textView.handleKeyCommand(.escape, isComposing: true))
+        XCTAssertEqual(dismissals, 1)
+    }
+
+    func testShortcutResolutionLeavesPlainReturnToTheTextSystem() {
+        XCTAssertEqual(
+            ComposerKeyCommand.resolve(input: "\r", modifierFlags: .command),
+            .submit
+        )
+        XCTAssertNil(
+            ComposerKeyCommand.resolve(input: "\r", modifierFlags: []),
+            "Plain Return must insert a newline, not submit"
+        )
+        XCTAssertEqual(
+            ComposerKeyCommand.resolve(input: UIKeyCommand.inputEscape, modifierFlags: []),
+            .escape
+        )
+        XCTAssertNil(
+            ComposerKeyCommand.resolve(input: UIKeyCommand.inputEscape, modifierFlags: .command)
+        )
+    }
+
+    func testTextViewRegistersSubmitAndEscapeKeyCommands() {
+        let textView = ComposerUITextView(textInsets: ComposerTextView.defaultInsets)
+        let commands = textView.keyCommands ?? []
+
+        XCTAssertTrue(commands.contains {
+            $0.input == "\r" && $0.modifierFlags == .command
+        })
+        XCTAssertTrue(commands.contains {
+            $0.input == UIKeyCommand.inputEscape && $0.modifierFlags.isEmpty
+        })
+    }
 }

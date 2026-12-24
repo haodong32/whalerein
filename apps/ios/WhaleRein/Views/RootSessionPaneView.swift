@@ -12,6 +12,7 @@ struct RootSessionPaneView: View {
 
     @State private var selectedSessionId: String?
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    @AppStorage(MarkdownPreferences.wrapCodeLinesKey) private var wrapCodeLines = false
 
     private var actions: RootFlowPresentation {
         RootFlowPresentation(app: app)
@@ -112,6 +113,7 @@ struct RootSessionPaneView: View {
                 sessionId: active.sessionId,
                 sessionTitle: active.title,
                 reasoningVisible: app.reasoningVisible,
+                wrapCodeLines: wrapCodeLines,
                 isCached: app.isOfflineCached,
                 onToggleReasoning: { app.setReasoningVisible(!app.reasoningVisible) },
                 onShowDetails: {

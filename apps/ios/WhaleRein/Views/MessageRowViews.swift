@@ -7,6 +7,9 @@ struct MessageRowView: View {
     let bridge: AppStateBridge
     let item: TimelineItem
     let reasoningVisible: Bool
+    /// Whether code blocks in this row start wrapped. Threaded from the app
+    /// root so the cell never subscribes to `UserDefaults`.
+    var wrapCodeLines: Bool = false
     let hostId: String
     let sessionId: String
     var showsTimeDivider: Bool = false
@@ -304,7 +307,12 @@ struct MessageRowView: View {
     private func blockView(_ block: TimelineBlock) -> some View {
         switch block.payload {
         case .text(let text):
-            MarkdownView(text: text, messageId: item.itemId, onInlineLayoutToggle: onInlineLayoutToggle)
+            MarkdownView(
+                text: text,
+                messageId: item.itemId,
+                defaultWrapCodeLines: wrapCodeLines,
+                onInlineLayoutToggle: onInlineLayoutToggle
+            )
         case .notice(_, _, let summary):
             if let summary, !summary.isEmpty {
                 Text(verbatim: summary)

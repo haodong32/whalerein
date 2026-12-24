@@ -113,6 +113,19 @@ enum SettingsBucketFixtures {
         workspaceId: "workspace-fixture-07"
     )
 
+    // MARK: - Preference storage
+
+    /// The Preferences "Wrap code lines by default" toggle binds to
+    /// `@AppStorage`, so every settings golden pins the backing default instead
+    /// of inheriting whatever state the simulator happens to hold.
+    static func installWrapCodeLinesDefault(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: MarkdownPreferences.wrapCodeLinesKey)
+    }
+
+    static func removeWrapCodeLinesDefault() {
+        UserDefaults.standard.removeObject(forKey: MarkdownPreferences.wrapCodeLinesKey)
+    }
+
     /// Deterministic Core scenario bridge. `settings.baseline` and
     /// `diagnostics.baseline` are catalog presentation ids only (Core's
     /// scenario backend does not define them), so the conversation fixture is
@@ -246,9 +259,11 @@ enum SettingsBucketFixtures {
         account: CloudAccountProfile?,
         logoutPending: Bool = false,
         isSigningOut: Bool = false,
-        hosts: [HostRow]? = nil
+        hosts: [HostRow]? = nil,
+        wrapCodeLines: Bool = false
     ) throws -> some View {
         SnapshotBuildInfo07.install()
+        installWrapCodeLinesDefault(wrapCodeLines)
         let bridge = try scenarioBridge()
         if let hosts { applyHosts(bridge, hosts: hosts) }
         return SettingsView(
@@ -276,9 +291,11 @@ enum SettingsBucketFixtures {
     }
 
     static func standaloneSettingsScreen(
-        hosts: [HostRow]
+        hosts: [HostRow],
+        wrapCodeLines: Bool = false
     ) throws -> some View {
         SnapshotBuildInfo07.install()
+        installWrapCodeLinesDefault(wrapCodeLines)
         let bridge = try scenarioBridge()
         applyHosts(bridge, hosts: hosts)
         return SettingsView(

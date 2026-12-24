@@ -73,6 +73,8 @@ enum L10nKey: String, CaseIterable, Sendable {
     case conversationPreview = "conversation.preview"
     case conversationStop = "conversation.stop"
     case conversationSend = "conversation.send"
+    case composerShortcutSubmit = "composer.shortcut.submit"
+    case composerShortcutDismiss = "composer.shortcut.dismiss"
     case conversationDeliverySend = "conversation.delivery.send"
     case conversationDeliverySteer = "conversation.delivery.steer"
     case conversationDeliveryQueue = "conversation.delivery.queue"
@@ -300,6 +302,8 @@ enum L10nKey: String, CaseIterable, Sendable {
     case settingsAppSection = "settings.appSection"
     case settingsReasoning = "settings.reasoning"
     case settingsReasoningNote = "settings.reasoningNote"
+    case settingsWrapCodeLines = "settings.wrapCodeLines"
+    case settingsWrapCodeLinesNote = "settings.wrapCodeLinesNote"
     case conversationLoadingEarlier = "conversation.loadingEarlier"
     case conversationLoadEarlier = "conversation.loadEarlier"
     case conversationWindowCapped = "conversation.windowCapped"
@@ -705,6 +709,8 @@ enum L10n {
     static let conversationPreview = L10nKey.conversationPreview
     static let conversationStop = L10nKey.conversationStop
     static let conversationSend = L10nKey.conversationSend
+    static let composerShortcutSubmit = L10nKey.composerShortcutSubmit
+    static let composerShortcutDismiss = L10nKey.composerShortcutDismiss
     static let conversationDeliverySend = L10nKey.conversationDeliverySend
     static let conversationDeliverySteer = L10nKey.conversationDeliverySteer
     static let conversationDeliveryQueue = L10nKey.conversationDeliveryQueue
@@ -892,6 +898,8 @@ enum L10n {
     static let settingsAppSection = L10nKey.settingsAppSection
     static let settingsReasoning = L10nKey.settingsReasoning
     static let settingsReasoningNote = L10nKey.settingsReasoningNote
+    static let settingsWrapCodeLines = L10nKey.settingsWrapCodeLines
+    static let settingsWrapCodeLinesNote = L10nKey.settingsWrapCodeLinesNote
     static let conversationLoadingEarlier = L10nKey.conversationLoadingEarlier
     static let conversationLoadEarlier = L10nKey.conversationLoadEarlier
     static let conversationWindowCapped = L10nKey.conversationWindowCapped
