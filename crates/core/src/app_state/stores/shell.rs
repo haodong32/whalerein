@@ -381,11 +381,42 @@ impl ShellStore {
                 )
             })
             .collect::<Vec<HostRow>>();
-        id.connections = status
-            .connections
-            .into_iter()
-            .map(|connection| (connection.host_id.clone(), connection))
-            .collect();
+        // Merge connection snapshots rather than blindly replacing `id.connections`:
+        // during a concurrent cold-start bootstrap, `load_shell_with` can sample
+        // `Connecting` (or empty) before `start_host_monitor` delivers `Connected`.
+        // Replacing the map outright would regress a live `Connected` state back
+        // to `Connecting` with no further transition event to recover it.
+        if account_changed {
+            let present: HashSet<&str> =
+                id.hosts.iter().map(|host| host.host_id.as_str()).collect();
+            id.connections = status
+                .connections
+                .into_iter()
+                .filter(|connection| present.contains(connection.host_id.as_str()))
+                .map(|connection| (connection.host_id.clone(), connection))
+                .collect();
+        } else {
+            let present: HashSet<&str> =
+                id.hosts.iter().map(|host| host.host_id.as_str()).collect();
+            id.connections
+                .retain(|host_id, _| present.contains(host_id.as_str()));
+            for connection in status.connections {
+                if !present.contains(connection.host_id.as_str()) {
+                    continue;
+                }
+                match id.connections.get(&connection.host_id) {
+                    None => {
+                        id.connections
+                            .insert(connection.host_id.clone(), connection);
+                    }
+                    Some(existing) if connection.since_unix_ms > existing.since_unix_ms => {
+                        id.connections
+                            .insert(connection.host_id.clone(), connection);
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
         if status.default_host.is_some() {
             id.default_host_reset_reason = None;
         }
@@ -556,17 +587,22 @@ impl ShellStore {
     /// bumps the shell revision the observers compare.
     pub(crate) fn cloud_mutate<T>(&mut self, change: impl FnOnce(&mut CloudStore) -> T) -> T {
         let out = change(&mut self.identity.cloud);
-        let dir_ids: HashSet<String> = self
+        let dir_entries: HashMap<String, String> = self
             .identity
             .cloud
-            .directory_host_ids()
-            .into_iter()
-            .map(str::to_owned)
+            .directory_entries()
+            .iter()
+            .map(|entry| (entry.host_id.clone(), entry.display_name.clone()))
             .collect();
-        if !dir_ids.is_empty() {
+        if !dir_entries.is_empty() {
             for row in &mut self.identity.hosts {
-                if dir_ids.contains(&row.host_id) {
+                if let Some(name) = dir_entries.get(&row.host_id) {
                     row.in_cloud_directory = true;
+                    if !name.trim().is_empty()
+                        && (row.display_name.trim().is_empty() || row.display_name == row.host_id)
+                    {
+                        row.display_name = name.clone();
+                    }
                 }
             }
         }
@@ -1232,5 +1268,134 @@ mod tests {
             ..ShellStatus::default()
         });
         assert_eq!(store.snapshot().hosts[0].display_name, "Studio Mac");
+    }
+
+    #[test]
+    fn cloud_directory_backfills_missing_host_display_name() {
+        let mut store = ShellStore::default();
+        store.apply(ShellStatus {
+            paired: true,
+            signed_in: true,
+            service: "whalerein_cloud".into(),
+            hosts: vec![HostInfo {
+                host_id: "ab5bd018fe7959e26".into(),
+                display_name: String::new(),
+                online: true,
+                ..HostInfo::default()
+            }],
+            cloud: crate::app_state::snapshot::CloudSnapshot {
+                account: Some(crate::app_state::snapshot::CloudAccountProfile {
+                    account_id: "acct-1".into(),
+                    issuer: "https://app.example.com".into(),
+                    subject: "sub-1".into(),
+                    email: "dev@example.com".into(),
+                    workspace_id: "ws-1".into(),
+                }),
+                ..crate::app_state::snapshot::CloudSnapshot::default()
+            },
+            ..ShellStatus::default()
+        });
+        assert_eq!(store.snapshot().hosts[0].display_name, "ab5bd018fe7959e26");
+
+        // When `cloud_directory` resolves after `refresh_shell`, it must
+        // backfill the human display name without waiting for another shell read.
+        store.cloud_mutate(|cloud| {
+            cloud.directory(vec![crate::app_state::snapshot::CloudDirectoryHostEntry {
+                host_id: "ab5bd018fe7959e26".into(),
+                display_name: "Studio Mac".into(),
+                agent_count: 1,
+                connected_clients: 1,
+                summary_observed_at_unix_ms: 0,
+                summary_stale: false,
+                enrolled: true,
+                online: true,
+                presence: "online".into(),
+                observation: "observed".into(),
+                enrollment_state: "enrolled".into(),
+                pairing_eligible: false,
+                device_access: "granted".into(),
+            }]);
+        });
+        assert_eq!(store.snapshot().hosts[0].display_name, "Studio Mac");
+        assert!(store.snapshot().hosts[0].in_cloud_directory);
+    }
+
+    #[test]
+    fn shell_apply_does_not_regress_live_connection_snapshot() {
+        let mut store = ShellStore::default();
+        let host = HostInfo {
+            host_id: "h1".into(),
+            display_name: "Studio Mac".into(),
+            online: true,
+            ..HostInfo::default()
+        };
+        store.apply(ShellStatus {
+            paired: true,
+            hosts: vec![host.clone()],
+            ..ShellStatus::default()
+        });
+        store.apply_connection(ConnectionSnapshot {
+            host_id: "h1".into(),
+            state: crate::api::ConnectionState::Connected,
+            code: None,
+            since_unix_ms: 2_000,
+        });
+        assert_eq!(
+            store.snapshot().hosts[0].connection_state.as_deref(),
+            Some("connected")
+        );
+
+        // A concurrent shell load that sampled empty or older `Connecting`
+        // must not regress the live `Connected` state.
+        store.apply(ShellStatus {
+            paired: true,
+            hosts: vec![host.clone()],
+            connections: vec![],
+            ..ShellStatus::default()
+        });
+        assert_eq!(
+            store.snapshot().hosts[0].connection_state.as_deref(),
+            Some("connected")
+        );
+
+        store.apply(ShellStatus {
+            paired: true,
+            hosts: vec![host.clone()],
+            connections: vec![ConnectionSnapshot {
+                host_id: "h1".into(),
+                state: crate::api::ConnectionState::Connecting,
+                code: None,
+                since_unix_ms: 1_500,
+            }],
+            ..ShellStatus::default()
+        });
+        assert_eq!(
+            store.snapshot().hosts[0].connection_state.as_deref(),
+            Some("connected")
+        );
+
+        // A strictly newer snapshot IS accepted, and removing the Host drops it.
+        store.apply(ShellStatus {
+            paired: true,
+            hosts: vec![host],
+            connections: vec![ConnectionSnapshot {
+                host_id: "h1".into(),
+                state: crate::api::ConnectionState::Reconnecting,
+                code: None,
+                since_unix_ms: 3_000,
+            }],
+            ..ShellStatus::default()
+        });
+        assert_eq!(
+            store.snapshot().hosts[0].connection_state.as_deref(),
+            Some("reconnecting")
+        );
+
+        store.apply(ShellStatus {
+            paired: true,
+            hosts: vec![],
+            ..ShellStatus::default()
+        });
+        assert!(store.snapshot().hosts.is_empty());
     }
 }
