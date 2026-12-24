@@ -380,7 +380,8 @@ async fn accepted_command_result_query_rejection_remains_unknown() {
                 command_id: String::new(),
                 status: whalerein_proto::OnlineStatus::Rejected as i32,
                 expires_at_unix_ms: query.expires_at_unix_ms,
-error_code: 0, },
+                error_code: 0,
+            },
         )
     }))
     .await;

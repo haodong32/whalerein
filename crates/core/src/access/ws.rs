@@ -1152,10 +1152,9 @@ impl DeviceWsClient {
                 Ok(whalerein_proto::ErrorCode::PayloadTooLarge) => {
                     (413, whalerein_proto::ErrorCode::PayloadTooLarge)
                 }
-                Ok(whalerein_proto::ErrorCode::ProtocolVersionIncompatible) => (
-                    400,
-                    whalerein_proto::ErrorCode::ProtocolVersionIncompatible,
-                ),
+                Ok(whalerein_proto::ErrorCode::ProtocolVersionIncompatible) => {
+                    (400, whalerein_proto::ErrorCode::ProtocolVersionIncompatible)
+                }
                 Ok(whalerein_proto::ErrorCode::InvalidArgument) => {
                     (400, whalerein_proto::ErrorCode::InvalidArgument)
                 }

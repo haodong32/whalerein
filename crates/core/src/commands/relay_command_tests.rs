@@ -98,7 +98,8 @@ async fn start_relay_server(
                         status: whalerein_proto::OnlineStatus::HostOffline as i32,
                         command_id: submitted.command_id,
                         expires_at_unix_ms: submitted.expires_at_unix_ms,
-error_code: 0, },
+                        error_code: 0,
+                    },
                 )
             }
             ("POST", path) if path.ends_with("/heartbeat") => MockResponse::empty(204),
@@ -518,7 +519,8 @@ async fn a_referenced_result_above_the_admitted_bound_is_not_downloaded() {
                     status: whalerein_proto::OnlineStatus::Received as i32,
                     command_id: request.command_id.clone(),
                     expires_at_unix_ms: request.expires_at_unix_ms,
-error_code: 0, };
+                    error_code: 0,
+                };
                 *handler_submitted.lock().unwrap() = Some(request);
                 MockResponse::json(200, &receipt)
             }
