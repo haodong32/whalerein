@@ -260,7 +260,7 @@ struct RootView: View {
                     startFork(hostId: active.hostId, sessionId: active.sessionId)
                 }
             )
-            .id(active)
+            .id("\(active.hostId)/\(active.sessionId)")
         } else {
             ConversationRootPlaceholderView(app: app)
         }

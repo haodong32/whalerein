@@ -43,10 +43,16 @@ struct TranscriptScrollMetrics: Equatable {
     var contentOffsetY: CGFloat = 0
     /// The reader is dragging, tracking or decelerating.
     var isUserInteracting: Bool = false
+    /// Whether the reader's finger is actively dragging (`UIScrollView.isDragging`).
+    /// When `nil` (tests that only set `isUserInteracting`), falls back to
+    /// `isUserInteracting`.
+    var isDragging: Bool? = nil
     /// The projection has at least one row, so bottom anchoring is meaningful.
     var hasRows: Bool = false
 
     static let empty = TranscriptScrollMetrics()
+
+    var effectiveIsDragging: Bool { isDragging ?? isUserInteracting }
 
     var isViewportValid: Bool { viewportHeight > 0 }
 
@@ -79,6 +85,10 @@ enum TranscriptAnchorEvent: Equatable {
     case jumpRequested
     /// Reader tapped to expand or collapse an inline work/tool disclosure.
     case readerToggledExpansion
+    /// Reader tapped the status bar to scroll to the top.
+    case scrolledToTop
+    /// Re-sample distance and near-bottom reports without altering scroll intent.
+    case refreshReports
     case animationEnded
     case willBeginDragging
     case didScroll
@@ -124,6 +134,9 @@ struct TranscriptScrollAnchor: Equatable {
     private(set) var isNearBottom = true
     private(set) var hasUnreadBelow = false
     private(set) var distanceFromBottom: CGFloat = 0
+    /// True after a downward fling whose projected target is at the bottom,
+    /// so intermediate deceleration frames do not immediately undo the pin.
+    private var deceleratingToBottom = false
 
     /// Applies one event and returns the scroll action the coordinator must take.
     mutating func handle(
@@ -136,6 +149,7 @@ struct TranscriptScrollAnchor: Equatable {
             state = .awaitingInitialLayout
             isNearBottom = true
             hasUnreadBelow = false
+            deceleratingToBottom = false
             return .none
 
         case .rowsReady:
@@ -147,7 +161,7 @@ struct TranscriptScrollAnchor: Equatable {
                 // arrive without a tail-id change. A dropped convergence here
                 // would strand the transcript above the bottom until the next
                 // gesture, so a ready update re-pins just like a geometry change.
-                guard !metrics.isUserInteracting else {
+                guard !metrics.effectiveIsDragging else {
                     refreshReports(metrics)
                     return .none
                 }
@@ -165,7 +179,7 @@ struct TranscriptScrollAnchor: Equatable {
         case .layoutGeometryChanged:
             // Geometry changes while the reader owns the position must never
             // move it; the same is true mid-jump, where the animation owns it.
-            guard !metrics.isUserInteracting else {
+            guard !metrics.effectiveIsDragging else {
                 refreshReports(metrics)
                 return .none
             }
@@ -227,6 +241,7 @@ struct TranscriptScrollAnchor: Equatable {
             }
 
         case .readerToggledExpansion:
+            deceleratingToBottom = false
             switch state {
             case .awaitingInitialLayout:
                 return .none
@@ -240,7 +255,27 @@ struct TranscriptScrollAnchor: Equatable {
                 return .none
             }
 
+        case .scrolledToTop:
+            deceleratingToBottom = false
+            switch state {
+            case .awaitingInitialLayout:
+                return .none
+            case .jumpingToBottom:
+                state = .readingHistory
+                refreshReports(metrics)
+                return .cancelProgrammaticScroll
+            case .pinnedToBottom, .readingHistory:
+                state = .readingHistory
+                refreshReports(metrics)
+                return .none
+            }
+
+        case .refreshReports:
+            refreshReports(metrics)
+            return .none
+
         case .animationEnded:
+            deceleratingToBottom = false
             guard state == .jumpingToBottom else { return .none }
             state = .pinnedToBottom
             isNearBottom = true
@@ -248,6 +283,7 @@ struct TranscriptScrollAnchor: Equatable {
             return metrics.distanceFromBottom > Self.reconcileThreshold ? .convergeImmediately : .none
 
         case .willBeginDragging:
+            deceleratingToBottom = false
             // A gesture outranks an in-flight programmatic scroll. The anchor
             // stays in `jumpingToBottom` until the next scroll sample decides
             // between pinned and reading, so the drag is never fought.
@@ -259,8 +295,13 @@ struct TranscriptScrollAnchor: Equatable {
                 case .awaitingInitialLayout:
                     break
                 case .pinnedToBottom:
-                    if metrics.distanceFromBottom > Self.pinThreshold {
+                    if deceleratingToBottom && !metrics.effectiveIsDragging {
+                        if metrics.distanceFromBottom <= Self.pinThreshold {
+                            deceleratingToBottom = false
+                        }
+                    } else if metrics.distanceFromBottom > Self.pinThreshold {
                         state = .readingHistory
+                        deceleratingToBottom = false
                     }
                 case .jumpingToBottom:
                     state = metrics.distanceFromBottom <= Self.pinThreshold
@@ -271,15 +312,18 @@ struct TranscriptScrollAnchor: Equatable {
                         state = .pinnedToBottom
                     }
                 }
-            } else if state == .pinnedToBottom {
-                // Strict pinned invariant: a non-user scroll event must never
-                // mark the viewport as away from the bottom; converge instead.
-                isNearBottom = true
-                if metrics.distanceFromBottom > Self.convergedThreshold {
-                    return .scheduleConverge
+            } else {
+                deceleratingToBottom = false
+                if state == .pinnedToBottom {
+                    // Strict pinned invariant: a non-user scroll event must never
+                    // mark the viewport as away from the bottom; converge instead.
+                    isNearBottom = true
+                    if metrics.distanceFromBottom > Self.convergedThreshold {
+                        return .scheduleConverge
+                    }
+                    hasUnreadBelow = false
+                    return .none
                 }
-                hasUnreadBelow = false
-                return .none
             }
             refreshReports(metrics)
             return .none
@@ -292,9 +336,16 @@ struct TranscriptScrollAnchor: Equatable {
                     + metrics.adjustedBottomInset
                     - (targetOffsetY + metrics.viewportHeight)
             )
-            state = velocityY >= 0 && targetDistance <= Self.pinThreshold
-                ? .pinnedToBottom
-                : .readingHistory
+            if velocityY > 0 && targetDistance <= Self.pinThreshold {
+                state = .pinnedToBottom
+                deceleratingToBottom = metrics.distanceFromBottom > Self.pinThreshold
+            } else if velocityY == 0 && targetDistance <= Self.convergedThreshold {
+                state = .pinnedToBottom
+                deceleratingToBottom = false
+            } else {
+                state = .readingHistory
+                deceleratingToBottom = false
+            }
             refreshReports(metrics)
             return .none
         }
@@ -373,6 +424,8 @@ protocol TranscriptScrollHost: AnyObject {
     var contentOffsetY: CGFloat { get }
     /// Dragging, tracking or decelerating.
     var isUserInteracting: Bool { get }
+    /// Actively dragging with a finger on screen.
+    var isDragging: Bool { get }
     var isDecelerating: Bool { get }
     func layoutNow()
     func scrollToRowBottom(_ index: Int, animated: Bool)
@@ -443,6 +496,19 @@ enum TranscriptBottomConvergence {
     }
 }
 
+/// Clamped offset shift for bottom inset changes (keyboard or composer resize)
+/// while the reader is browsing history (`readingHistory`).
+enum TranscriptBottomDeltaOffset {
+    static func targetOffset(
+        oldOffsetY: CGFloat,
+        bottomInsetDelta: CGFloat,
+        minOffset: CGFloat,
+        maxOffset: CGFloat
+    ) -> CGFloat {
+        min(maxOffset, max(minOffset, oldOffsetY + bottomInsetDelta))
+    }
+}
+
 /// Offset choice for a snapshot that changed the rows above the reader while
 /// keeping a row that was already on screen.
 enum TranscriptOffsetPreservation {
@@ -486,10 +552,12 @@ enum TranscriptVisibleRowAnchor {
         oldRowIds: [TranscriptRowID],
         survivingRowIds: Set<TranscriptRowID>,
         oldOffsetY: CGFloat,
+        visibleTopInset: CGFloat = 0,
         frame: (TranscriptRowID) -> CGRect?
     ) -> Selection? {
+        let visibleTop = oldOffsetY + visibleTopInset
         for rowId in oldRowIds where survivingRowIds.contains(rowId) {
-            guard let frame = frame(rowId), frame.maxY > oldOffsetY + 0.5 else { continue }
+            guard let frame = frame(rowId), frame.maxY > visibleTop + 0.5 else { continue }
             return Selection(rowId: rowId, inViewport: frame.minY - oldOffsetY)
         }
         return nil
@@ -507,6 +575,7 @@ enum TranscriptHeadTrimAnchor {
         oldRowIds: [TranscriptRowID],
         newRowIds: [TranscriptRowID],
         oldOffsetY: CGFloat,
+        visibleTopInset: CGFloat = 0,
         frame: (TranscriptRowID) -> CGRect?
     ) -> TranscriptVisibleRowAnchor.Selection? {
         let surviving = Set(newRowIds)
@@ -514,6 +583,7 @@ enum TranscriptHeadTrimAnchor {
             oldRowIds: oldRowIds,
             survivingRowIds: surviving,
             oldOffsetY: oldOffsetY,
+            visibleTopInset: visibleTopInset,
             frame: frame
         ) {
             return visible
@@ -533,6 +603,8 @@ enum TranscriptHeadTrimAnchor {
 }
 
 extension TranscriptScrollHost {
+    var isDragging: Bool { isUserInteracting }
+
     var bottomOffsetY: CGFloat {
         max(-adjustedTopInset, contentHeight - viewportHeight + adjustedBottomInset)
     }

@@ -29,10 +29,10 @@ struct TranscriptCollectionView: UIViewRepresentable {
     }
 
     func makeUIView(context: Context) -> TranscriptUIKitCollectionView {
-        var config = UICollectionLayoutListConfiguration(appearance: .plain)
-        config.showsSeparators = false
-        config.backgroundColor = .clear
-        let layout = UICollectionViewCompositionalLayout.list(using: config)
+        let layout = TranscriptCollectionLayout.makeListLayout()
+        layout.shouldCompensateAboveViewportSelfSizing = { [weak coordinator = context.coordinator] in
+            coordinator?.shouldCompensateAboveViewportSelfSizing ?? false
+        }
         let collectionView = TranscriptUIKitCollectionView(frame: .zero, collectionViewLayout: layout)
         collectionView.backgroundColor = .clear
         collectionView.alwaysBounceVertical = true
@@ -43,7 +43,7 @@ struct TranscriptCollectionView: UIViewRepresentable {
             bottom: TranscriptUIKitCollectionView.baseBottomContentInset,
             right: 0
         )
-        collectionView.applyBottomContentInset(bottomContentInset)
+        _ = collectionView.applyBottomContentInset(bottomContentInset)
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
             collectionView.topEdgeEffect.style = .soft
@@ -54,12 +54,18 @@ struct TranscriptCollectionView: UIViewRepresentable {
         collectionView.onLayoutGeometryChanged = { [weak coordinator = context.coordinator] in
             coordinator?.handleLayoutGeometryChanged()
         }
+        collectionView.onViewportWidthChanged = { [weak coordinator = context.coordinator] in
+            coordinator?.handleViewportWidthChanged()
+        }
         context.coordinator.configure(collectionView: collectionView)
         return collectionView
     }
 
     func updateUIView(_ collectionView: TranscriptUIKitCollectionView, context: Context) {
-        collectionView.applyBottomContentInset(bottomContentInset)
+        let bottomInsetDelta = collectionView.applyBottomContentInset(bottomContentInset)
+        if abs(bottomInsetDelta) > 0.5 {
+            context.coordinator.handleComposerBottomInsetDelta(bottomInsetDelta)
+        }
         context.coordinator.update(
             bridge: bridge,
             reasoningVisible: reasoningVisible,
@@ -85,11 +91,13 @@ final class TranscriptUIKitCollectionView: UICollectionView {
     static let baseBottomContentInset: CGFloat = 8
 
     var onLayoutGeometryChanged: (() -> Void)?
+    var onViewportWidthChanged: (() -> Void)?
     private var geometrySampler = TranscriptGeometrySampler()
+    private var lastViewportWidth: CGFloat?
     private var baseExtraBottomInset: CGFloat = 0
     private var keyboardBottomOverlap: CGFloat = 0
-    private var activeKeyboardEndFrame: CGRect?
-    private var activeKeyboardScreenBounds: CGRect = .zero
+    private var activeKeyboardEndFrameInWindow: CGRect?
+    private var activeKeyboardReferenceBounds: CGRect = .zero
     private var contentSizeObservation: NSKeyValueObservation?
 
     override init(frame: CGRect, collectionViewLayout layout: UICollectionViewLayout) {
@@ -109,7 +117,7 @@ final class TranscriptUIKitCollectionView: UICollectionView {
 
     /// Computes exact geometric overlap between the keyboard frame and this
     /// collection view in window coordinates so we never double-count when
-    /// SwiftUI has already shrunk the bounds above the keyboard.
+    /// the view does not extend behind the keyboard.
     static func keyboardOverlap(
         collectionFrameInWindow: CGRect,
         keyboardEndFrame: CGRect,
@@ -126,49 +134,76 @@ final class TranscriptUIKitCollectionView: UICollectionView {
         return max(0, intersection.height)
     }
 
+    /// Extra keyboard bottom inset above `safeAreaInsets.bottom`. Because
+    /// `UIScrollView.adjustedContentInset.bottom` already includes
+    /// `safeAreaInsets.bottom` (e.g. the 34pt home indicator), subtracting it
+    /// prevents double-counting when the keyboard covers the home indicator.
+    static func extraKeyboardInset(
+        collectionFrameInWindow: CGRect,
+        keyboardEndFrame: CGRect,
+        referenceBounds: CGRect,
+        bottomSafeAreaInset: CGFloat
+    ) -> CGFloat {
+        let overlap = keyboardOverlap(
+            collectionFrameInWindow: collectionFrameInWindow,
+            keyboardEndFrame: keyboardEndFrame,
+            screenBounds: referenceBounds
+        )
+        return max(0, overlap - max(0, bottomSafeAreaInset))
+    }
+
     /// Keeps the transcript and its scroll indicator clear of the floating
     /// composer while the collection view extends edge-to-edge behind it.
-    func applyBottomContentInset(_ extraBottomInset: CGFloat) {
+    /// Returns the net change in `contentInset.bottom`.
+    @discardableResult
+    func applyBottomContentInset(_ extraBottomInset: CGFloat) -> CGFloat {
         baseExtraBottomInset = max(0, extraBottomInset)
-        recomputeBottomContentInset(notify: true)
+        return recomputeBottomContentInset(notify: true)
     }
 
-    /// Tracks the latest keyboard end frame and updates any overlap not already
-    /// absorbed by SwiftUI shrinking `bounds`. Re-evaluated in `layoutSubviews`
-    /// so SwiftUI's subsequent keyboard layout pass never double-counts height.
-    func updateKeyboardFrame(_ endFrame: CGRect?, screenBounds: CGRect) {
-        activeKeyboardEndFrame = endFrame
-        activeKeyboardScreenBounds = screenBounds
-        refreshKeyboardBottomOverlap(notify: false)
+    /// Tracks the latest keyboard end frame (in window coordinates) and updates
+    /// the extra bottom inset above `safeAreaInsets.bottom`. Returns the net
+    /// change in `contentInset.bottom` so the coordinator can shift
+    /// `contentOffset.y` in lockstep with the keyboard animation.
+    @discardableResult
+    func updateKeyboardFrame(_ endFrameInWindow: CGRect?, referenceBounds: CGRect) -> CGFloat {
+        activeKeyboardEndFrameInWindow = endFrameInWindow
+        activeKeyboardReferenceBounds = referenceBounds
+        return refreshKeyboardBottomOverlap(notify: false)
     }
 
-    private func refreshKeyboardBottomOverlap(notify: Bool) {
-        let overlap: CGFloat
-        if let endFrame = activeKeyboardEndFrame {
+    @discardableResult
+    private func refreshKeyboardBottomOverlap(notify: Bool) -> CGFloat {
+        let extraInset: CGFloat
+        if let endFrame = activeKeyboardEndFrameInWindow {
             let frameInWindow = convert(bounds, to: nil)
-            overlap = Self.keyboardOverlap(
+            extraInset = Self.extraKeyboardInset(
                 collectionFrameInWindow: frameInWindow,
                 keyboardEndFrame: endFrame,
-                screenBounds: activeKeyboardScreenBounds
+                referenceBounds: activeKeyboardReferenceBounds,
+                bottomSafeAreaInset: safeAreaInsets.bottom
             )
         } else {
-            overlap = 0
+            extraInset = 0
         }
-        guard abs(keyboardBottomOverlap - overlap) > 0.5 else { return }
-        keyboardBottomOverlap = overlap
-        recomputeBottomContentInset(notify: notify)
+        guard abs(keyboardBottomOverlap - extraInset) > 0.5 else { return 0 }
+        keyboardBottomOverlap = extraInset
+        return recomputeBottomContentInset(notify: notify)
     }
 
-    private func recomputeBottomContentInset(notify: Bool) {
+    @discardableResult
+    private func recomputeBottomContentInset(notify: Bool) -> CGFloat {
         let target = Self.baseBottomContentInset + baseExtraBottomInset + keyboardBottomOverlap
-        guard abs(contentInset.bottom - target) > 0.5
+        let delta = target - contentInset.bottom
+        guard abs(delta) > 0.5
             || abs(verticalScrollIndicatorInsets.bottom - target) > 0.5
-        else { return }
+        else { return 0 }
         contentInset.bottom = target
         verticalScrollIndicatorInsets.bottom = target
         if notify {
             sampleLayoutGeometry()
         }
+        return delta
     }
 
     override func didMoveToWindow() {
@@ -178,8 +213,20 @@ final class TranscriptUIKitCollectionView: UICollectionView {
     }
 
     override func layoutSubviews() {
+        let widthChanged: Bool
+        if let previousWidth = lastViewportWidth, bounds.width > 0 {
+            widthChanged = abs(bounds.width - previousWidth) > 0.5
+        } else {
+            widthChanged = false
+        }
+        if bounds.width > 0 {
+            lastViewportWidth = bounds.width
+        }
+        if widthChanged {
+            onViewportWidthChanged?()
+        }
         super.layoutSubviews()
-        refreshKeyboardBottomOverlap(notify: false)
+        _ = refreshKeyboardBottomOverlap(notify: false)
         sampleLayoutGeometry()
     }
 

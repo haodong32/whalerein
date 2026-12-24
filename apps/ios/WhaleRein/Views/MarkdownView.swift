@@ -13,6 +13,7 @@ struct MarkdownView: View {
     let text: String
     let messageId: String
     var isStreaming = false
+    var onInlineLayoutToggle: (() -> Void)? = nil
 
     var body: some View {
         StreamMarkdownView(
@@ -29,6 +30,7 @@ struct MarkdownView: View {
         configuration.copy = .whaleRein
         configuration.onCopyCode = { PlatformPasteboard.setString($0) }
         configuration.onCopyLatex = { PlatformPasteboard.setString($0) }
+        configuration.onInlineLayoutToggle = onInlineLayoutToggle
         configuration.accessibilityIdentifier = { role, ordinal in
             switch role {
             case .codeHeader: return "code.header.\(messageId)-\(ordinal)"

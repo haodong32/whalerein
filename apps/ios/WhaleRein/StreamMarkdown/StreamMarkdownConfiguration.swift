@@ -98,6 +98,10 @@ struct StreamMarkdownConfiguration {
     var onCopyCode: ((String) -> Void)?
     /// Clipboard sink for the formula long-press copy action.
     var onCopyLatex: ((String) -> Void)?
+    /// Called when the reader toggles an inline disclosure or layout mode
+    /// (code fold/wrap, table expand, `<details>`) so a hosting transcript
+    /// can release bottom-pinning before self-sizing runs.
+    var onInlineLayoutToggle: (() -> Void)?
     /// Accessibility identifiers for code/table controls, keyed by role and
     /// 1-based document-order ordinal.
     var accessibilityIdentifier: ((StreamMarkdownAccessibilityRole, Int) -> String?)?

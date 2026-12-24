@@ -150,7 +150,13 @@ struct StreamMarkdownDetailsBlockView: View {
     private var theme: StreamMarkdownTheme { context.theme }
 
     var body: some View {
-        DisclosureGroup(isExpanded: $isExpanded) {
+        DisclosureGroup(isExpanded: Binding(
+            get: { isExpanded },
+            set: { next in
+                if next != isExpanded { context.configuration.onInlineLayoutToggle?() }
+                isExpanded = next
+            }
+        )) {
             VStack(alignment: .leading, spacing: 4) {
                 StreamMarkdownBlockListView(
                     context: context,
