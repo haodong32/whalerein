@@ -16,6 +16,7 @@ use crate::runtime::Runtime;
 use crate::service::{
     self, CloudEnvironment, Mode, ServiceConfig, ServiceRuntime, StandaloneServerConfig,
 };
+use crate::sleep_guard::SleepGuard;
 
 /// One source the tray has discovered, cached so the UI can attach it later.
 pub struct Discovered {
@@ -101,6 +102,8 @@ pub struct AppState {
     cloud_wake: tokio::sync::Notify,
     sign_in: Mutex<SignInAttempt>,
     products: crate::products::ProductRegistry,
+    /// Holds the OS idle-sleep assertion while the keep-awake contract is met.
+    sleep_guard: Arc<SleepGuard>,
 }
 
 #[derive(Default)]
@@ -133,6 +136,11 @@ fn cloud_account_is_current(current: Option<&Account>, expected: &Account) -> bo
 
 impl AppState {
     pub fn new() -> Self {
+        Self::with_sleep_guard(Arc::new(SleepGuard::platform()))
+    }
+
+    /// Compose the process state around an already-built sleep guard.
+    fn with_sleep_guard(sleep_guard: Arc<SleepGuard>) -> Self {
         Self {
             runtime: Mutex::new(None),
             startup_error: Mutex::new(None),
@@ -144,6 +152,7 @@ impl AppState {
             cloud_wake: tokio::sync::Notify::new(),
             sign_in: Mutex::new(SignInAttempt::default()),
             products: crate::products::ProductRegistry::new(),
+            sleep_guard,
         }
     }
 
@@ -231,6 +240,55 @@ impl AppState {
 
     pub fn service_settings(&self) -> service::ServiceSettings {
         self.service().settings()
+    }
+
+    /// Persist the keep-awake-while-sharing preference and apply it immediately.
+    ///
+    /// The toggle is explicit opt-in. A failed save leaves both memory and the
+    /// OS state untouched, and the returned value is the effective setting.
+    pub fn set_prevent_sleep(&self, enabled: bool) -> Result<bool, String> {
+        let mut selection = self.selection()?;
+        selection.config.prevent_sleep = enabled;
+        service::save_config(&selection.data_dir, &selection.config)?;
+        self.service().configured = selection.config;
+        self.sync_sleep_guard();
+        Ok(self.service_settings().prevent_sleep)
+    }
+
+    /// Recompute the keep-awake contract and apply it to the sleep guard.
+    ///
+    /// The contract is `prevent_sleep` AND a configured service (Cloud signed
+    /// in, or a Standalone server enrolled) AND at least one shared Agent.
+    /// Sharing is read synchronously from the Hub's checked catalog instead of
+    /// the asynchronous `source_views` discovery: `source_views` reports the
+    /// same checked flag for registered Agents and always reports
+    /// `remote_enabled == false` for unregistered candidates, so the tray's
+    /// short tick does not need a second discovery round-trip.
+    ///
+    /// Returns whether an OS assertion is now held. Every caller can rely on a
+    /// false contract releasing the assertion, including a missing runtime.
+    pub(crate) fn sync_sleep_guard(&self) -> bool {
+        let (enabled, service_ready) = {
+            let service = self.service();
+            let ready = match service.configured.mode {
+                Mode::Cloud => service.account.is_some(),
+                // The persisted self-hosted profile is the enrollment; the
+                // Cloud-only `enrolled` flag never tracks Standalone.
+                Mode::Standalone => service.configured.standalone().is_some(),
+            };
+            (service.configured.prevent_sleep, ready)
+        };
+        let sharing = self
+            .hub()
+            .ok()
+            .and_then(|hub| hub.owner_catalog().ok())
+            .is_some_and(|catalog| catalog.iter().any(|instance| instance.checked));
+        self.sleep_guard.sync(enabled, service_ready && sharing)
+    }
+
+    /// Whether the guard currently holds an OS idle-sleep assertion.
+    pub(crate) fn sleep_guard_active(&self) -> bool {
+        self.sleep_guard.is_held()
     }
 
     /// The Access origin of the persisted self-hosted binding, regardless of the
@@ -885,6 +943,8 @@ impl AppState {
     /// Stop remote admission and release the Host lock. Local agent processes
     /// are not ours to stop.
     pub fn shutdown(&self) {
+        // An idle-sleep assertion must never outlive the Hub process.
+        self.sleep_guard.release();
         if let Some(runtime) = self.take_runtime() {
             runtime.shutdown();
         }
@@ -894,6 +954,7 @@ impl AppState {
     /// process exits. The synchronous `shutdown` remains for non-interactive
     /// process exit and tests, where blocking on the runtime is unsafe.
     pub async fn shutdown_gracefully(&self) {
+        self.sleep_guard.release();
         if let Some(runtime) = self.take_runtime() {
             runtime.shutdown_gracefully().await;
         }
@@ -1348,6 +1409,14 @@ mod cloud_journey;
 
 #[cfg(test)]
 impl AppState {
+    /// Build state whose sleep guard uses an injected backend, so a test never
+    /// touches a real OS power assertion.
+    pub(crate) fn new_with_sleep_backend(
+        backend: Arc<dyn crate::sleep_guard::SleepBackend>,
+    ) -> Self {
+        Self::with_sleep_guard(Arc::new(SleepGuard::new(backend)))
+    }
+
     /// Replace the persisted service selection for a test.
     pub(crate) fn set_service_runtime(&self, runtime: ServiceRuntime) {
         *self.service() = runtime;
@@ -2710,5 +2779,199 @@ mod harness_tests {
             enrollment_error_message(&CloudError::Network),
             "Could not connect this Hub to Cloud. Retrying automatically."
         );
+    }
+
+    /// Service shapes the keep-awake contract distinguishes.
+    #[derive(Clone, Copy)]
+    enum SleepService {
+        CloudSignedIn,
+        CloudSignedOut,
+        StandaloneEnrolled,
+        StandaloneUnenrolled,
+    }
+
+    const SLEEP_INSTALLATION: &str = "sleep-test-installation";
+
+    /// State wired to a running Hub, a temporary `service.json` directory and a
+    /// fake sleep backend, so a test never creates a real power assertion.
+    async fn sleep_harness(
+        service: SleepService,
+    ) -> (
+        AppState,
+        Arc<crate::sleep_guard::fake::FakeSleepBackend>,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = whalerein_hub::Hub::open(whalerein_hub::HubConfig::new(dir.path().join("host")))
+            .unwrap();
+        let (authority, mode) = match service {
+            SleepService::CloudSignedIn | SleepService::CloudSignedOut => (
+                whalerein_hub::AuthorityId::cloud("account", "workspace").unwrap(),
+                whalerein_hub::ServiceMode::Cloud,
+            ),
+            SleepService::StandaloneEnrolled | SleepService::StandaloneUnenrolled => (
+                whalerein_hub::AuthorityId::standalone(SLEEP_INSTALLATION).unwrap(),
+                whalerein_hub::ServiceMode::Standalone,
+            ),
+        };
+        hub.set_authority(authority, mode).unwrap();
+        let identity = Arc::new(whalerein_hub::transport::crypto::HostIdentity::generate());
+        let runtime = Runtime::start_async(hub, identity, None, SLEEP_INSTALLATION, None).await;
+
+        let configured = match service {
+            SleepService::CloudSignedIn | SleepService::CloudSignedOut => ServiceConfig {
+                mode: Mode::Cloud,
+                ..ServiceConfig::default()
+            },
+            SleepService::StandaloneEnrolled => ServiceConfig {
+                mode: Mode::Standalone,
+                standalone: Some(crate::test_support::local_profile()),
+                ..ServiceConfig::default()
+            },
+            SleepService::StandaloneUnenrolled => ServiceConfig {
+                mode: Mode::Standalone,
+                ..ServiceConfig::default()
+            },
+        };
+        let signed_in = matches!(service, SleepService::CloudSignedIn);
+        let backend = Arc::new(crate::sleep_guard::fake::FakeSleepBackend::default());
+        let state = AppState::new_with_sleep_backend(backend.clone());
+        state.set_service_runtime(ServiceRuntime {
+            data_dir: dir.path().to_path_buf(),
+            installation_id: SLEEP_INSTALLATION.to_string(),
+            host_name: Some("Sleep Test Hub".to_string()),
+            fingerprint: None,
+            configured,
+            account: signed_in.then(|| crate::auth::test_account("owner@example.test")),
+            enrolled: signed_in,
+            error: None,
+        });
+        state.set_runtime(runtime);
+        (state, backend, dir)
+    }
+
+    /// Register one synthetic Agent and turn its sharing switch on.
+    async fn share_one_agent(state: &AppState) {
+        use whalerein_hub::synthetic::{SyntheticAdapter, SyntheticInstanceSpec};
+
+        state
+            .hub()
+            .unwrap()
+            .register_adapter(Arc::new(SyntheticAdapter::new(vec![
+                SyntheticInstanceSpec::new(
+                    "synthetic-sleep",
+                    "Synthetic · sleep",
+                    "synthetic-sleep-fingerprint",
+                    whalerein_hub::StoreKind::Isolated,
+                ),
+            ])))
+            .unwrap();
+        crate::commands::source_views(state).await.unwrap();
+        state
+            .toggle_owner_agent("synthetic-sleep", true)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn signed_out_and_unenrolled_services_never_hold_an_assertion() {
+        // A signed-out Cloud Hub cannot even share an Agent, so the toggle must
+        // stay inert.
+        let (signed_out, backend, _dir) = sleep_harness(SleepService::CloudSignedOut).await;
+        signed_out.set_prevent_sleep(true).unwrap();
+        signed_out.sync_sleep_guard();
+        assert!(!signed_out.sleep_guard_active());
+        assert_eq!(backend.acquire_count(), 0);
+        assert_eq!(backend.release_count(), 0);
+
+        // An unenrolled Standalone Hub *can* mark an Agent shared, but the
+        // service gate alone must keep the assertion released.
+        let (unenrolled, backend, _dir) = sleep_harness(SleepService::StandaloneUnenrolled).await;
+        share_one_agent(&unenrolled).await;
+        unenrolled.set_prevent_sleep(true).unwrap();
+        unenrolled.sync_sleep_guard();
+        assert!(
+            !unenrolled.sleep_guard_active(),
+            "an unenrolled service must not hold an assertion"
+        );
+        assert_eq!(backend.acquire_count(), 0);
+        assert_eq!(backend.release_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_shared_enrolled_service_holds_and_disabling_releases() {
+        let (state, backend, dir) = sleep_harness(SleepService::StandaloneEnrolled).await;
+        share_one_agent(&state).await;
+
+        assert!(state.set_prevent_sleep(true).unwrap());
+        assert!(state.sleep_guard_active());
+        assert_eq!(backend.acquire_count(), 1);
+        // The preference is durable.
+        let persisted = service::load_config(dir.path()).unwrap().unwrap();
+        assert!(persisted.prevent_sleep);
+
+        // Repeated syncs are idempotent.
+        state.sync_sleep_guard();
+        assert_eq!(backend.acquire_count(), 1);
+
+        assert!(!state.set_prevent_sleep(false).unwrap());
+        assert!(!state.sleep_guard_active());
+        assert_eq!(backend.release_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn unsharing_or_unenrolling_releases_the_assertion() {
+        let (state, backend, _dir) = sleep_harness(SleepService::CloudSignedIn).await;
+        share_one_agent(&state).await;
+        state.set_prevent_sleep(true).unwrap();
+        assert!(state.sleep_guard_active());
+
+        state
+            .toggle_owner_agent("synthetic-sleep", false)
+            .await
+            .unwrap();
+        state.sync_sleep_guard();
+        assert!(!state.sleep_guard_active());
+        assert_eq!(backend.release_count(), 1);
+
+        // Sharing again with the toggle still on reacquires.
+        state
+            .toggle_owner_agent("synthetic-sleep", true)
+            .await
+            .unwrap();
+        state.sync_sleep_guard();
+        assert!(state.sleep_guard_active());
+        assert_eq!(backend.acquire_count(), 2);
+
+        // Signing out (the account disappears) releases.
+        state.service().account = None;
+        state.sync_sleep_guard();
+        assert!(!state.sleep_guard_active());
+        assert_eq!(backend.release_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn standalone_unenroll_releases_the_assertion() {
+        let (state, backend, _dir) = sleep_harness(SleepService::StandaloneEnrolled).await;
+        share_one_agent(&state).await;
+        state.set_prevent_sleep(true).unwrap();
+        assert!(state.sleep_guard_active());
+
+        state.service().configured.standalone = None;
+        state.sync_sleep_guard();
+        assert!(!state.sleep_guard_active());
+        assert_eq!(backend.release_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn shutdown_releases_a_held_assertion() {
+        let (state, backend, _dir) = sleep_harness(SleepService::StandaloneEnrolled).await;
+        share_one_agent(&state).await;
+        state.set_prevent_sleep(true).unwrap();
+        assert!(state.sleep_guard_active());
+
+        state.shutdown();
+        assert!(!state.sleep_guard_active());
+        assert_eq!(backend.release_count(), 1);
     }
 }

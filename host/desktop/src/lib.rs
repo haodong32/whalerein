@@ -10,6 +10,7 @@ mod commands;
 mod products;
 mod runtime;
 mod service;
+mod sleep_guard;
 mod state;
 mod tray;
 mod windows;

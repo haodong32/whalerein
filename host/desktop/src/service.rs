@@ -131,6 +131,10 @@ pub struct ServiceConfig {
     pub mode: Mode,
     #[serde(default)]
     pub environment: CloudEnvironment,
+    /// Hold an idle-system-sleep assertion while this Hub shares an Agent.
+    /// Explicit opt-in: an older `service.json` without the key stays off.
+    #[serde(default)]
+    pub prevent_sleep: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub standalone: Option<StandaloneServerConfig>,
     /// Deprecated `host:port` relay from a pre-redesign `service.json`.
@@ -147,6 +151,7 @@ impl Default for ServiceConfig {
         Self {
             mode: Mode::Cloud,
             environment: CloudEnvironment::Production,
+            prevent_sleep: false,
             standalone: None,
             legacy_standalone_relay: None,
         }
@@ -460,6 +465,8 @@ pub struct ServiceSettings {
     pub cloud_environment: String,
     pub allow_environment_selection: bool,
     pub account_email: Option<String>,
+    /// Whether the owner opted into keeping the host awake while sharing.
+    pub prevent_sleep: bool,
     /// Deprecated relay address, kept only for downgrade compatibility.
     pub standalone_relay: Option<String>,
     /// `service.json` still holds an old relay and no self-hosted profile.
@@ -507,6 +514,7 @@ impl ServiceRuntime {
             cloud_environment: self.configured.environment.as_str().to_string(),
             allow_environment_selection: allow_environment_selection(),
             account_email: self.account.as_ref().map(|value| value.email().to_string()),
+            prevent_sleep: self.configured.prevent_sleep,
             standalone_relay: self
                 .configured
                 .legacy_standalone_relay()
@@ -876,6 +884,7 @@ OVHgG+hy6do2uQOy09l48IkmNlv6q9DNXDCkwYx9pPJmuAI3P9Mh7I5c0z4=
                     cloud_environment: "production".to_string(),
                     allow_environment_selection: false,
                     account_email: None,
+                    prevent_sleep: false,
                     standalone_relay: None,
                     legacy_standalone_relay: false,
                     standalone: None,
@@ -961,6 +970,38 @@ OVHgG+hy6do2uQOy09l48IkmNlv6q9DNXDCkwYx9pPJmuAI3P9Mh7I5c0z4=
     }
 
     #[test]
+    fn prevent_sleep_is_off_by_default_and_round_trips_through_service_json() {
+        assert!(!ServiceConfig::default().prevent_sleep);
+        assert!(!ServiceRuntime::default().settings().prevent_sleep);
+
+        let dir = tempfile::tempdir().unwrap();
+        // A service.json written before the toggle existed must load disabled.
+        std::fs::write(
+            dir.path().join(SERVICE_FILE),
+            br#"{"mode":"cloud","environment":"production"}"#,
+        )
+        .unwrap();
+        let legacy = load_config(dir.path()).unwrap().unwrap();
+        assert!(!legacy.prevent_sleep);
+
+        let enabled = ServiceConfig {
+            prevent_sleep: true,
+            ..ServiceConfig::default()
+        };
+        save_config(dir.path(), &enabled).unwrap();
+        let loaded = load_config(dir.path()).unwrap().unwrap();
+        assert!(loaded.prevent_sleep);
+        assert_eq!(loaded, enabled);
+
+        let projected = ServiceRuntime {
+            configured: loaded,
+            installation_id: "installation-1".to_string(),
+            ..ServiceRuntime::default()
+        };
+        assert!(projected.settings().prevent_sleep);
+    }
+
+    #[test]
     fn service_settings_project_the_runtime_selection() {
         let _guard = crate::test_support::env_lock();
         let runtime = ServiceRuntime {
@@ -971,6 +1012,7 @@ OVHgG+hy6do2uQOy09l48IkmNlv6q9DNXDCkwYx9pPJmuAI3P9Mh7I5c0z4=
             configured: ServiceConfig {
                 mode: Mode::Standalone,
                 environment: CloudEnvironment::Staging,
+                prevent_sleep: true,
                 standalone: Some(StandaloneServerConfig {
                     display_name: "Lab Mac".to_string(),
                     ..server()
@@ -1000,6 +1042,7 @@ OVHgG+hy6do2uQOy09l48IkmNlv6q9DNXDCkwYx9pPJmuAI3P9Mh7I5c0z4=
         assert_eq!(settings.host_id.as_deref(), Some("host-1"));
         assert_eq!(settings.fingerprint.as_deref(), Some("fingerprint-1"));
         assert!(settings.enrolled);
+        assert!(settings.prevent_sleep);
         assert_eq!(settings.error.as_deref(), Some("reconnecting"));
         assert_eq!(
             settings.allow_environment_selection,
@@ -1478,6 +1521,7 @@ OVHgG+hy6do2uQOy09l48IkmNlv6q9DNXDCkwYx9pPJmuAI3P9Mh7I5c0z4=
             &ServiceConfig {
                 mode: Mode::Cloud,
                 environment: CloudEnvironment::Staging,
+                prevent_sleep: false,
                 standalone: None,
                 legacy_standalone_relay: None,
             },
