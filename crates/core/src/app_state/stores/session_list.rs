@@ -191,6 +191,29 @@ impl SessionListStore {
             .filter(|row| row.host_id == host_id)
     }
 
+    /// Resolve one row exactly as the session switcher currently shows it.
+    ///
+    /// Applies the same Agent/workspace/query/archive filters as
+    /// [`Self::snapshot`], so a page projection that mirrors a visible row never
+    /// disagrees with the row the user opened.
+    pub(crate) fn visible_row(&self, host_id: &str, session_id: &str) -> Option<&SessionRow> {
+        self.rows.iter().find(|row| {
+            row.host_id == host_id
+                && row.session_id == session_id
+                && row.matches_filters(
+                    self.agent_filter.as_deref(),
+                    self.cwd_filter.as_deref(),
+                    &self.query,
+                    self.shows_archived,
+                )
+        })
+    }
+
+    /// Whether the loaded list describes a Multi-Agent Host.
+    pub(crate) fn is_multi_agent(&self) -> bool {
+        self.agents.len() > 1
+    }
+
     pub(crate) fn host_id(&self) -> &str {
         &self.host_id
     }

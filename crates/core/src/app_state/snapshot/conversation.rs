@@ -537,6 +537,26 @@ pub struct ConversationSnapshot {
     /// Product presentation key of the owning Agent (`codex`, `dsh`, ...).
     #[serde(default)]
     pub agent_origin: Option<String>,
+    /// Resolved display title for the navigation bar.
+    ///
+    /// Core resolves it from the visible switcher row, the loaded session
+    /// detail read and the persisted last-session title, so the timeline screen
+    /// no longer joins the session list, management and shell stores.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Folder name of the session's working directory, from the visible
+    /// switcher row. `None` when the session has no workspace.
+    #[serde(default)]
+    pub workspace_name: Option<String>,
+    /// True when the owning Host exposes more than one Agent, which is when the
+    /// timeline subtitle names the owning Agent.
+    #[serde(default)]
+    pub is_multi_agent: bool,
+    /// Fork is offered for this conversation. Mirrors
+    /// `composer.can_fork` for the open conversation and stays false until the
+    /// snapshot describes a session.
+    #[serde(default)]
+    pub can_fork: bool,
     /// Whether the Agent is actively running a turn in this session.
     #[serde(default)]
     pub running: bool,

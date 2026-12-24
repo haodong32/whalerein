@@ -12,9 +12,9 @@ use crate::app_state::policy::{
     catalog_view, effective_model_view, is_choice_contained, picker_view,
 };
 use crate::app_state::snapshot::{
-    AppRetainedMutation, AppSessionAgent, AppSessionDetail, AppSessionInspection,
-    CreateSessionView, ForkSessionView, LoadStatus, ModelSelectionView, MutationStatus,
-    RetainedMutationKind, SessionManagementSnapshot, SessionRef,
+    AppRetainedMutation, AppSessionAgent, AppSessionDetail, AppSessionDisplay,
+    AppSessionInspection, CreateSessionView, ForkSessionView, LoadStatus, ModelSelectionView,
+    MutationStatus, RetainedMutationKind, SessionManagementSnapshot, SessionRef,
 };
 use crate::app_state::stores::conversation::command_view;
 use crate::app_state::stores::op_fence::{OpFence, OpToken};
@@ -92,6 +92,9 @@ pub(crate) struct SessionManagementStore {
     inspection_model_error: Option<AppError>,
     inspection_selection: ModelSelectionView,
     inspection_selection_fence: OpFence,
+    /// Complete display projection for the inspected session page. Refreshed by
+    /// [`crate::app_state::stores::AppState::reconcile_inspection_display`].
+    inspection_display: AppSessionDisplay,
     agents: Vec<AppSessionAgent>,
     agents_host_id: String,
     agents_fence: OpFence,
@@ -328,6 +331,7 @@ impl SessionManagementStore {
         self.support_fence.invalidate();
         self.scope = Scope::default();
         self.inspection_target = None;
+        self.inspection_display = AppSessionDisplay::default();
         self.inspection_catalog = None;
         self.inspection_catalog_status = LoadStatus::Idle;
         self.inspection_catalog_error = None;
@@ -430,6 +434,7 @@ impl SessionManagementStore {
             self.inspection_model_fence.invalidate();
             self.inspection_selection_fence.invalidate();
             self.inspection_target = None;
+            self.inspection_display = AppSessionDisplay::default();
             self.inspection_catalog = None;
             self.inspection_catalog_status = LoadStatus::Idle;
             self.inspection_catalog_error = None;
@@ -596,6 +601,7 @@ impl SessionManagementStore {
             .or_else(|| effective_model_view(None, model));
         AppSessionInspection {
             session: target.clone(),
+            display: self.inspection_display.clone(),
             details: self.details.clone(),
             details_status: self.details_status,
             details_error: self.details_error.clone(),
@@ -608,6 +614,40 @@ impl SessionManagementStore {
             session_model_status: model_status,
             session_model_error: model_error.cloned(),
             selection: selection.clone(),
+        }
+    }
+
+    /// The session the inspection projection currently describes.
+    pub(crate) fn inspection_target(&self) -> Option<&SessionRef> {
+        self.inspection_target.as_ref()
+    }
+
+    /// The last loaded detail read for the inspected session.
+    pub(crate) fn details(&self) -> Option<&AppSessionDetail> {
+        self.details.as_ref()
+    }
+
+    /// Resolve one Agent display name only from the catalog loaded for the
+    /// owning Host, mirroring the details sheet's Host scoping.
+    pub(crate) fn agent_name(&self, host_id: &str, instance_id: &str) -> Option<String> {
+        if instance_id.is_empty() || self.agents_host_id != host_id {
+            return None;
+        }
+        self.agents
+            .iter()
+            .find(|agent| agent.agent_id == instance_id)
+            .map(|agent| agent.name.clone())
+            .filter(|name| !name.is_empty())
+    }
+
+    /// Replace the inspected session's display projection.
+    ///
+    /// Bumps only on a changed projection, so the management snapshot keeps its
+    /// own update granularity.
+    pub(crate) fn set_inspection_display(&mut self, display: AppSessionDisplay) {
+        if self.inspection_display != display {
+            self.inspection_display = display;
+            self.bump();
         }
     }
 
@@ -837,6 +877,7 @@ impl SessionManagementStore {
             return;
         }
         self.inspection_target = Some(session.clone());
+        self.inspection_display = AppSessionDisplay::default();
         let cache_key = if !session.host_id.is_empty() && !session.session_id.is_empty() {
             Some((session.host_id.clone(), session.session_id.clone()))
         } else {

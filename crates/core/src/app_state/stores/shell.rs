@@ -642,6 +642,11 @@ impl ShellStore {
         }
     }
 
+    /// The persisted last session, for sibling display projections.
+    pub(crate) fn last_session(&self) -> Option<&LastSessionRef> {
+        self.identity.last_session.as_ref()
+    }
+
     /// Core's single active Host answer for the current identity.
     pub(crate) fn active_host_id(&self) -> Option<&str> {
         self.identity.active_host.as_deref().filter(|active| {

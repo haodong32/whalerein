@@ -267,6 +267,10 @@ impl Shared {
         // The session-list connection badge joins the shell's Host monitor with
         // the list's inventory state; reconcile it at the same single point.
         state.reconcile_session_list_connection();
+        // Page snapshots stay self-sufficient: the timeline and details pages
+        // project the display fields they used to join from sibling stores.
+        state.reconcile_conversation_display();
+        state.reconcile_inspection_display();
         let mut snapshots = Vec::new();
         for (index, scope) in SCOPES.iter().enumerate() {
             if crate::app_state::stores::revision_of(&state, *scope) != before[index] {

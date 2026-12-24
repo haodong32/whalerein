@@ -103,6 +103,22 @@ struct Send {
     owns_turn: bool,
 }
 
+/// Cross-store display evidence for the open conversation.
+///
+/// The timeline screen renders one snapshot, so Core resolves the title,
+/// workspace folder and Multi-Agent flag the shell used to join from the
+/// session-list, management and shell stores. Refreshed once per transition by
+/// [`crate::app_state::stores::AppState::reconcile_conversation_display`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct ConversationDisplay {
+    /// Resolved navigation-bar title.
+    pub title: Option<String>,
+    /// Folder name of the working directory shown in the empty state.
+    pub workspace_name: Option<String>,
+    /// True when the Host exposes more than one Agent.
+    pub is_multi_agent: bool,
+}
+
 /// The session's executing turn, as far as this client can attribute it.
 #[derive(Debug, Clone, Default)]
 struct Turn {
@@ -125,6 +141,7 @@ pub(crate) struct ConversationStore {
     availability: ConversationAvailability,
     agent_name: Option<String>,
     agent_origin: Option<String>,
+    display: ConversationDisplay,
     capabilities: Option<SessionCapabilities>,
     turn: Turn,
     /// Submissions for the open conversation, in submission order. Terminal
@@ -186,6 +203,7 @@ impl Default for ConversationStore {
             availability: ConversationAvailability::Live,
             agent_name: None,
             agent_origin: None,
+            display: ConversationDisplay::default(),
             capabilities: None,
             turn: Turn::default(),
             sends: Vec::new(),
@@ -433,6 +451,7 @@ impl ConversationStore {
             self.selected_delivery,
             self.default_running_delivery,
         );
+        let can_fork = self.session.is_some() && composer.can_fork;
         ConversationSnapshot {
             revision: self.revision,
             generation: self.open_generation,
@@ -442,6 +461,10 @@ impl ConversationStore {
             availability: self.availability,
             agent_name: self.agent_name.clone(),
             agent_origin: self.agent_origin.clone(),
+            title: self.display.title.clone(),
+            workspace_name: self.display.workspace_name.clone(),
+            is_multi_agent: self.display.is_multi_agent,
+            can_fork,
             running,
             working,
             timeline: self.timeline.clone(),
@@ -545,6 +568,7 @@ impl ConversationStore {
         self.availability = ConversationAvailability::Live;
         self.agent_name = None;
         self.agent_origin = None;
+        self.display = ConversationDisplay::default();
         self.capabilities = None;
         self.turn = Turn::default();
         self.sends.clear();
@@ -607,6 +631,17 @@ impl ConversationStore {
         let origin = origin.filter(|origin| !origin.trim().is_empty());
         if self.agent_origin != origin {
             self.agent_origin = origin;
+            self.bump();
+        }
+    }
+
+    /// Replace the cross-store display evidence resolved for this conversation.
+    ///
+    /// Bumps only when the projected display actually changes, so an unrelated
+    /// transition never republishes the timeline.
+    pub(crate) fn set_display(&mut self, display: ConversationDisplay) {
+        if self.display != display {
+            self.display = display;
             self.bump();
         }
     }

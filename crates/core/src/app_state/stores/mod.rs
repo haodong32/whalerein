@@ -213,6 +213,134 @@ impl AppState {
         self.session_list.reconcile_host_connection(host.as_ref());
     }
 
+    /// Reconcile the open conversation's display fields from the stores the
+    /// timeline screen used to join.
+    ///
+    /// The title keeps the precedence the shell applied itself: the visible
+    /// switcher row, then the loaded session detail read, then the persisted
+    /// last-session title. The workspace folder and the Multi-Agent flag come
+    /// from the same session list, so the timeline page renders one snapshot.
+    pub(crate) fn reconcile_conversation_display(&mut self) {
+        use crate::app_state::stores::conversation::ConversationDisplay;
+
+        let Some(session) = self.conversation.session().cloned() else {
+            self.conversation
+                .set_display(ConversationDisplay::default());
+            return;
+        };
+        let visible = self
+            .session_list
+            .visible_row(&session.host_id, &session.session_id);
+        let non_empty = |title: &String| !title.trim().is_empty();
+        let title = visible
+            .map(|row| row.title.clone())
+            .filter(non_empty)
+            .or_else(|| {
+                self.session_management
+                    .details()
+                    .filter(|details| {
+                        details.host_id == session.host_id
+                            && details.session_id == session.session_id
+                    })
+                    .map(|details| details.title.clone())
+                    .filter(non_empty)
+            })
+            .or_else(|| {
+                self.shell
+                    .last_session()
+                    .filter(|last| {
+                        last.host_id == session.host_id && last.session_id == session.session_id
+                    })
+                    .map(|last| last.title.clone())
+                    .filter(non_empty)
+            });
+        let display = ConversationDisplay {
+            title,
+            workspace_name: visible.and_then(|row| row.workspace_name.clone()),
+            is_multi_agent: self.session_list.is_multi_agent(),
+        };
+        self.conversation.set_display(display);
+    }
+
+    /// Reconcile the inspected session page's display fields.
+    ///
+    /// Resolves the title, workspace path, Agent name/origin, Host name and
+    /// status once so the details sheet renders one snapshot instead of joining
+    /// the session list, shell Hosts and Agent catalog.
+    pub(crate) fn reconcile_inspection_display(&mut self) {
+        use crate::app_state::snapshot::{AppSessionDisplay, SessionStatus};
+
+        let Some(target) = self.session_management.inspection_target().cloned() else {
+            self.session_management
+                .set_inspection_display(AppSessionDisplay::default());
+            return;
+        };
+        let visible = self
+            .session_list
+            .visible_row(&target.host_id, &target.session_id);
+        let detail = self.session_management.details().filter(|details| {
+            details.host_id == target.host_id && details.session_id == target.session_id
+        });
+        let host_name = self
+            .shell
+            .host_row(&target.host_id)
+            .map(|host| {
+                if host.display_name.is_empty() {
+                    host.host_id
+                } else {
+                    host.display_name
+                }
+            })
+            .unwrap_or_else(|| target.host_id.clone());
+        let agent_name = visible.and_then(|row| {
+            row.agent_name
+                .clone()
+                .filter(|name| !name.is_empty())
+                .or_else(|| {
+                    self.session_management
+                        .agent_name(&target.host_id, &row.instance_id)
+                })
+        });
+        let display = AppSessionDisplay {
+            title: visible
+                .map(|row| row.title.clone())
+                .filter(|title| !title.is_empty())
+                .or_else(|| {
+                    detail
+                        .map(|detail| detail.title.clone())
+                        .filter(|title| !title.is_empty())
+                })
+                .unwrap_or_default(),
+            host_name,
+            agent_name,
+            cwd: visible
+                .map(|row| row.cwd.clone())
+                .filter(|cwd| !cwd.is_empty())
+                .or_else(|| detail.map(|detail| detail.cwd.clone()))
+                .unwrap_or_default(),
+            instance_id: visible
+                .map(|row| row.instance_id.clone())
+                .unwrap_or_default(),
+            origin: visible
+                .and_then(|row| row.agent_origin.clone())
+                .or_else(|| detail.map(|detail| detail.origin.clone()))
+                .unwrap_or_default(),
+            parent_session_id: detail
+                .map(|detail| detail.parent_session_id.clone())
+                .unwrap_or_default(),
+            status: visible.map(|row| row.status).unwrap_or(SessionStatus::Idle),
+            created_at_unix_ms: visible
+                .map(|row| row.created_at_unix_ms)
+                .or_else(|| detail.map(|detail| detail.created_at_unix_ms))
+                .unwrap_or_default(),
+            updated_at_unix_ms: visible
+                .map(|row| row.updated_at_unix_ms)
+                .or_else(|| detail.map(|detail| detail.updated_at_unix_ms))
+                .unwrap_or_default(),
+        };
+        self.session_management.set_inspection_display(display);
+    }
+
     /// Drop projections belonging to `removed_hosts` from every store.
     ///
     /// Uses exhaustive destructuring so adding a new store is a compile error
@@ -552,6 +680,312 @@ mod tests {
             snapshot.revision > revision,
             "a changed badge must republish the session list"
         );
+    }
+
+    /// Load one page for `host` with the given rows and Agent catalog.
+    fn load_page(
+        state: &mut AppState,
+        host: &str,
+        rows: Vec<SessionSummary>,
+        agents: &[crate::app_state::snapshot::SessionListAgentSummary],
+    ) {
+        let token = state.session_list.begin_load(host);
+        state.session_list.apply_page(
+            token,
+            host,
+            &SessionList {
+                sessions: rows,
+                source: "remote".to_owned(),
+                complete: true,
+                next_cursor: None,
+                archived_count: 0,
+                workspaces: Vec::new(),
+            },
+            &std::collections::HashMap::new(),
+            agents,
+            false,
+        );
+    }
+
+    fn display_agent(id: &str, name: &str) -> crate::app_state::snapshot::SessionListAgentSummary {
+        crate::app_state::snapshot::SessionListAgentSummary {
+            agent_id: id.to_owned(),
+            name: name.to_owned(),
+            origin: Some("dsh".to_owned()),
+            is_online: true,
+            needs_confirmation_count: 0,
+        }
+    }
+
+    #[test]
+    fn conversation_display_resolves_the_title_workspace_and_multi_agent_flag() {
+        use crate::app_state::snapshot::LastSessionRef;
+
+        let mut state = AppState::default();
+        state.shell.apply(ShellStatus {
+            paired: true,
+            hosts: vec![HostInfo {
+                host_id: "host".to_owned(),
+                display_name: "Host".to_owned(),
+                online: true,
+                ..HostInfo::default()
+            }],
+            last_session: Some(LastSessionRef {
+                host_id: "host".to_owned(),
+                session_id: "session".to_owned(),
+                title: "Persisted title".to_owned(),
+            }),
+            ..ShellStatus::default()
+        });
+        load_page(
+            &mut state,
+            "host",
+            vec![summary("session")],
+            &[
+                display_agent("agent-1", "DSH"),
+                display_agent("agent-2", "Codex"),
+            ],
+        );
+        let session = SessionRef::new("host", "session");
+        state.conversation.open(&session);
+        state.session_management.set_scope("host", Some("session"));
+        state.reconcile_conversation_display();
+
+        // The visible switcher row wins over every fallback.
+        let snapshot = state.conversation_snapshot();
+        assert_eq!(snapshot.title.as_deref(), Some("session session"));
+        assert_eq!(snapshot.workspace_name.as_deref(), Some("work"));
+        assert!(snapshot.is_multi_agent);
+
+        // A filtered-out row falls back to the loaded detail read.
+        assert!(state.session_list.set_cwd_filter(Some("/elsewhere")));
+        let token = state.session_management.begin_details(&session);
+        let mut detail =
+            crate::app_state::snapshot::AppSessionDetail::from_summary("host", summary("session"));
+        detail.title = "Detail title".to_owned();
+        state.session_management.apply_details(token, detail);
+        state.reconcile_conversation_display();
+        let snapshot = state.conversation_snapshot();
+        assert_eq!(snapshot.title.as_deref(), Some("Detail title"));
+        assert_eq!(
+            snapshot.workspace_name, None,
+            "a hidden row contributes no workspace folder"
+        );
+
+        // With no visible row and a blank detail title the persisted last
+        // session supplies the title; a blank last-session title is not
+        // authoritative either.
+        let token = state.session_management.begin_details(&session);
+        let mut blank =
+            crate::app_state::snapshot::AppSessionDetail::from_summary("host", summary("session"));
+        blank.title = "   ".to_owned();
+        state.session_management.apply_details(token, blank);
+        state.shell.set_last_session(Some(LastSessionRef {
+            host_id: "host".to_owned(),
+            session_id: "session".to_owned(),
+            title: "Persisted title".to_owned(),
+        }));
+        state.reconcile_conversation_display();
+        assert_eq!(
+            state.conversation_snapshot().title.as_deref(),
+            Some("Persisted title")
+        );
+        state.shell.set_last_session(Some(LastSessionRef {
+            host_id: "host".to_owned(),
+            session_id: "session".to_owned(),
+            title: "   ".to_owned(),
+        }));
+        state.reconcile_conversation_display();
+        assert_eq!(state.conversation_snapshot().title, None);
+    }
+
+    #[test]
+    fn conversation_fork_capability_follows_the_composer_projection() {
+        let mut state = AppState::default();
+        let session = SessionRef::new("host", "session");
+        state.conversation.open(&session);
+        state.reconcile_conversation_display();
+        assert!(!state.conversation_snapshot().can_fork);
+
+        state.conversation.apply_capabilities(
+            Some(crate::api::SessionCapabilities {
+                session_fork: true,
+                ..crate::api::SessionCapabilities::default()
+            }),
+            false,
+        );
+        assert!(state.conversation_snapshot().can_fork);
+    }
+
+    #[test]
+    fn inspection_display_resolves_every_details_sheet_field() {
+        use crate::app_state::snapshot::{AppSessionDetail, SessionStatus};
+
+        let mut state = AppState::default();
+        state.shell.apply(ShellStatus {
+            paired: true,
+            hosts: vec![HostInfo {
+                host_id: "host".to_owned(),
+                display_name: "Local Host".to_owned(),
+                online: true,
+                ..HostInfo::default()
+            }],
+            ..ShellStatus::default()
+        });
+        let mut row = summary("session");
+        row.title = "Visible title".to_owned();
+        row.cwd = "/work/alpha".to_owned();
+        row.instance_id = "agent-1".to_owned();
+        let created_at = row.created_at_unix_ms;
+        let updated_at = row.updated_at_unix_ms;
+        load_page(
+            &mut state,
+            "host",
+            vec![row],
+            &[display_agent("agent-1", "DSH")],
+        );
+
+        let target = SessionRef::new("host", "session");
+        state.session_management.set_scope("host", Some("session"));
+        state.session_management.begin_details(&target);
+        state.reconcile_inspection_display();
+
+        let inspection = state
+            .session_management_snapshot()
+            .inspection
+            .expect("inspection");
+        let display = inspection.display;
+        assert_eq!(display.title, "Visible title");
+        assert_eq!(display.host_name, "Local Host");
+        assert_eq!(display.agent_name.as_deref(), Some("DSH"));
+        assert_eq!(display.cwd, "/work/alpha");
+        assert_eq!(display.instance_id, "agent-1");
+        assert_eq!(display.origin, "dsh");
+        assert_eq!(display.status, SessionStatus::Idle);
+        assert_eq!(display.created_at_unix_ms, created_at);
+        assert_eq!(display.updated_at_unix_ms, updated_at);
+        assert!(display.parent_session_id.is_empty());
+
+        // A filtered-out row falls back to the authoritative detail read for
+        // every field the sheet renders, and a missing Host name falls back to
+        // the Host id.
+        assert!(state.session_list.set_cwd_filter(Some("/elsewhere")));
+        let token = state.session_management.begin_details(&target);
+        let mut detail = AppSessionDetail::from_summary(
+            "host",
+            crate::api::SessionSummary {
+                session_id: "session".to_owned(),
+                title: "Detail title".to_owned(),
+                cwd: "/work/beta".to_owned(),
+                created_at_unix_ms: 11,
+                updated_at_unix_ms: 12,
+                parent_session_id: "parent".to_owned(),
+                origin: "codex".to_owned(),
+                ..summary("session")
+            },
+        );
+        detail.title = "Detail title".to_owned();
+        state.session_management.apply_details(token, detail);
+        state.reconcile_inspection_display();
+
+        let display = state
+            .session_management_snapshot()
+            .inspection
+            .expect("inspection")
+            .display;
+        assert_eq!(display.title, "Detail title");
+        assert_eq!(display.host_name, "Local Host");
+        assert_eq!(display.agent_name, None);
+        assert_eq!(display.cwd, "/work/beta");
+        assert_eq!(display.origin, "codex");
+        assert_eq!(display.parent_session_id, "parent");
+        assert_eq!(display.instance_id, "");
+        assert_eq!(display.created_at_unix_ms, 11);
+        assert_eq!(display.updated_at_unix_ms, 12);
+
+        // A Host Core no longer knows falls back to the Host id.
+        state.shell.remove_host("host");
+        state.reconcile_inspection_display();
+        assert_eq!(
+            state
+                .session_management_snapshot()
+                .inspection
+                .expect("inspection")
+                .display
+                .host_name,
+            "host"
+        );
+    }
+
+    #[test]
+    fn inspection_display_resolves_the_agent_name_from_the_host_catalog() {
+        let mut state = AppState::default();
+        state.shell.apply(ShellStatus {
+            paired: true,
+            hosts: vec![HostInfo {
+                host_id: "host".to_owned(),
+                display_name: "Host".to_owned(),
+                online: true,
+                ..HostInfo::default()
+            }],
+            ..ShellStatus::default()
+        });
+        // The list page carries no Agent catalog, so the row has no Agent name;
+        // the create-support probe supplies the Host's catalog afterwards.
+        let mut row = summary("session");
+        row.instance_id = "agent-1".to_owned();
+        load_page(&mut state, "host", vec![row], &[]);
+        let target = SessionRef::new("host", "session");
+        state.session_management.set_scope("host", Some("session"));
+        state.session_management.begin_details(&target);
+        let source_instance = |agent_id: &str, name: &str| crate::api::SourceInstance {
+            agent_id: agent_id.to_owned(),
+            product: "dsh".to_owned(),
+            name: name.to_owned(),
+            profile: "default".to_owned(),
+            status: "online".to_owned(),
+            conflict: false,
+            sessions: 1,
+            clients: 1,
+            last_seen_unix_ms: 0,
+            current_instance_id: None,
+            availability: crate::api::SourceAvailability::Online,
+            capabilities: crate::api::SessionCapabilities::default(),
+            checked: true,
+            store_scope: "shared".to_owned(),
+        };
+        // The catalog belongs to another Host, so its Agent name must not leak
+        // into this Host's details page.
+        let load = state.session_management.begin_agents("other-host");
+        state.session_management.apply_agents(
+            load,
+            "other-host",
+            vec![source_instance("agent-1", "Leaked").into()],
+        );
+        state.reconcile_inspection_display();
+        assert_eq!(
+            state
+                .session_management_snapshot()
+                .inspection
+                .expect("inspection")
+                .display
+                .agent_name,
+            None
+        );
+
+        let load = state.session_management.begin_agents("host");
+        state.session_management.apply_agents(
+            load,
+            "host",
+            vec![source_instance("agent-1", "DSH").into()],
+        );
+        state.reconcile_inspection_display();
+        let display = state
+            .session_management_snapshot()
+            .inspection
+            .expect("inspection")
+            .display;
+        assert_eq!(display.agent_name.as_deref(), Some("DSH"));
     }
 
     /// Apply one session page with a single row carrying `running` and

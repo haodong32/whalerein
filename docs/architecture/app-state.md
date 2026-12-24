@@ -155,8 +155,8 @@ reloading it.
 | --- | --- | --- |
 | `ShellStore` | Auth/pairing, Hosts, active Host, landing state, recovery signals, retained operations, Cloud account | `AuthState`, `ShellLandingState` (including Core's active Host and the Policy A landing session), `HostRow[]`, `RecoverySignal[]`, retained/pending operations, `CloudSnapshot`, `PairingSnapshot` |
 | `SessionListStore` | Host-scoped inventory, sort, filter, workspace grouping | sorted `SessionRow[]`, `WorkspaceGroupView[]`, cached/archived flags |
-| `ConversationStore` | History + live merge, optimistic sends, queue, approvals, questions, the instance-level running-delivery preference | `generation` for the open lifecycle, `TimelineItem[]`, `LivePreview`, composer/delivery (including the effective running/idle modes), `QueueView`, `ApprovalItem[]`, `QuestionsView` |
-| `SessionManagementStore` | Active catalog/model, session-keyed inspection (details/model), Agents, create/fork/select, retained mutation outcome | `ModelCatalogView`, `ModelPickerView`, `EffectiveModelView`, `inspection` details/model projection, session detail/Agents, mutation states, `retained_mutation` |
+| `ConversationStore` | History + live merge, optimistic sends, queue, approvals, questions, the instance-level running-delivery preference, the page's cross-store display fields | `generation` for the open lifecycle, `TimelineItem[]`, `LivePreview`, composer/delivery (including the effective running/idle modes), resolved `title`/`workspace_name`/`is_multi_agent`/`can_fork`, `QueueView`, `ApprovalItem[]`, `QuestionsView` |
+| `SessionManagementStore` | Active catalog/model, session-keyed inspection (display/details/model), Agents, create/fork/select, retained mutation outcome | `ModelCatalogView`, `ModelPickerView`, `EffectiveModelView`, `inspection` display/details/model projection, session detail/Agents, mutation states, `retained_mutation` |
 | `AttachmentStore` | Verified downloads, export outcome and described metadata | `AttachmentTransfer[]` with progress and verified result, attachment descriptors |
 | `DiagnosticsStore` | Redacted capture and export | exact document text/bytes, the structured summary projected from the same captured facts, Host report, capture id, sizes, export path |
 
@@ -199,6 +199,21 @@ model inspection for a session are projected into a session-keyed `inspection`
 slot, independent of the active open conversation's scope, so inspecting
 another session never displaces the composer's model or selection and no
 shell-side restoration is needed.
+
+Page snapshots are self-sufficient. The timeline screen used to join the open
+conversation with the session list (`is_multi_agent`, the row's workspace
+folder and Agent name), the management snapshot (the detail read's title) and
+the shell (the persisted last-session title, Host status). Core now resolves
+those fields on every transition and folds them into `ConversationSnapshot`:
+`title`, `workspace_name`, `is_multi_agent` and `can_fork`, with the same
+precedence the shell applied (visible switcher row, then the detail read, then
+the persisted last session). The details sheet likewise used to join
+`sessionRows` + `inspection` + `hosts` + `agents`; `AppSessionInspection.display`
+now carries the resolved title, Host name, Agent name/origin, working
+directory, instance/parent identity, status and timestamps. Both projections
+are reconciled once per transition like the connection badge, and the store
+granularity is unchanged: each page store still publishes only its own
+snapshot.
 
 ## Typed classifications
 
