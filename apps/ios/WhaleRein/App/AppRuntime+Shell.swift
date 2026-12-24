@@ -1043,7 +1043,7 @@ extension AppRuntime {
                 // paired Host (for example another generation removed it).
                 guard isPaired else { return }
                 cloudDidSignOut()
-                Task { [weak self] in await self?.cloudSignIn?.refreshDirectory() }
+                Task { [weak self] in await self?.cloudSignIn?.directory.refreshDirectory() }
             case .paired, .unknown:
                 break
             @unknown default:

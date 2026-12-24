@@ -166,7 +166,7 @@ struct SessionListView: View {
             )
             SessionListCloudFeedbackSection(
                 feedback: cloudSwitcher.feedback,
-                onManageDevices: { cloud?.openDevicesSheet() }
+                onManageDevices: { cloud?.directory.openDevicesSheet() }
             )
             SessionListContentSectionsView(
                 bridge: bridge,

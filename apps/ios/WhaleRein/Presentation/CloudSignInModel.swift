@@ -234,25 +234,6 @@ final class CloudSignInModel {
         }
     }
 
-    /// Explicit refresh of the directory. Never changes the signed-in account.
-    ///
-    /// The signed-in screens act on the composed `directory` child; this hook
-    /// stays on the parent for the runtime's projection-driven refresh.
-    func refreshDirectory() async {
-        await directory.refreshDirectory()
-    }
-
-    /// Composition forwarder for the paired-root surfaces that hold the sign-in
-    /// model rather than the directory child. Both intents are the directory
-    /// model's; the signed-in screens act on the child directly.
-    func connect(_ host: CloudDirectoryHostEntry) async {
-        await directory.connect(host)
-    }
-
-    func openDevicesSheet() {
-        directory.openDevicesSheet()
-    }
-
     /// Verifies the retained session against Cloud. An offline failure keeps the
     /// local session (Core keeps the account); a session loss surfaces as a
     /// signed-out projection and Core owns the reset.

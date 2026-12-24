@@ -87,7 +87,7 @@ struct SessionListToolbar: ToolbarContent {
                         ? candidate.shortHostId
                         : SessionListPresentation.cleanHostName(candidate.displayName)
                     Button {
-                        Task { await cloud.connect(candidate) }
+                        Task { await cloud.directory.connect(candidate) }
                     } label: {
                         Text(verbatim: label)
                         Text(switcher.statusKey(for: candidate).key)
