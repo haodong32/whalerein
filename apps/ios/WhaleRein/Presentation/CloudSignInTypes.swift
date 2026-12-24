@@ -9,6 +9,8 @@ struct CloudSignInFence: Equatable, Sendable {
     let activationGeneration: UInt64
 }
 
+/// Transient OAuth presentation phases owned by the system-sheet glue. The
+/// signed-in/signed-out phase itself is Core's (`CloudCorePhase`).
 enum CloudSignInPhase: Equatable, Sendable {
     case signedOut
     case restoring
@@ -48,11 +50,4 @@ enum CloudDevicesPresentation: Equatable, Sendable {
     case empty
     case list
     case unavailable(AppErrorCode)
-}
-
-/// Automatic landing decision after Cloud directory loads.
-enum CloudLandingRoute: Equatable, Sendable {
-    case openAuthorized(CloudDirectoryHost)
-    case autoConnect(CloudDirectoryHost)
-    case showPicker
 }

@@ -157,10 +157,11 @@ struct CloudDevicesSheet: View {
     }
 }
 
-/// Hosts the devices sheet for a signed-in Cloud root and owns the shared
-/// dismissal rule: closing the sheet discards a pending post-removal connect.
-/// Both the directory and the paired workbench present it, so quota recovery
-/// and account-menu management behave identically from either root.
+/// Hosts the devices sheet for a signed-in Cloud root. Closing the sheet is
+/// presentation only: a device-quota retry Core holds stays with Core, and the
+/// next confirmed removal performs it. Both the directory and the paired
+/// workbench present it, so quota recovery and account-menu management behave
+/// identically from either root.
 struct CloudDevicesSheetPresentation: ViewModifier {
     let cloud: CloudSignInModel?
 
@@ -168,12 +169,7 @@ struct CloudDevicesSheetPresentation: ViewModifier {
         content.sheet(
             isPresented: Binding(
                 get: { cloud?.isPresentingDevicesSheet ?? false },
-                set: { presented in
-                    cloud?.isPresentingDevicesSheet = presented
-                    if !presented {
-                        cloud?.pendingConnectHostAfterDeviceRemoval = nil
-                    }
-                }
+                set: { cloud?.isPresentingDevicesSheet = $0 }
             )
         ) {
             if let cloud {

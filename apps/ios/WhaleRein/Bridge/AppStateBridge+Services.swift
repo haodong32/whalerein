@@ -110,8 +110,34 @@ extension AppStateBridge: CloudAccountService, InstanceStatusService {
 
     // MARK: - CloudAccountService
 
+    /// Core's pushed Cloud projection. The presentation renders the phase,
+    /// directory freshness, landing decision and quota retry from here; this
+    /// is a pure read of the last published shell snapshot.
+    var cloudProjection: CloudCoreProjection {
+        guard let cloud = shell?.cloud else { return CloudCoreProjection() }
+        return CloudCoreProjection(
+            phase: Self.map(phase: cloud.phase),
+            account: cloud.account.map(Self.map(account:)),
+            logoutPending: cloud.logoutPending,
+            environment: cloud.environment,
+            directory: cloud.directory.map(Self.map(host:)),
+            directoryFresh: cloud.directoryFresh,
+            landing: Self.map(landing: cloud.landing),
+            connectingHostId: cloud.connectingHostId,
+            removalRetry: cloud.removalRetry.map {
+                CloudRemovalRetry(hostId: $0.hostId, connecting: $0.state == .connecting)
+            },
+            lastConnectHostId: cloud.lastConnect?.hostId,
+            devices: cloud.devices.map(Self.map(device:)),
+            deviceLimit: cloud.deviceLimit,
+            activeDeviceCount: cloud.activeDeviceCount
+        )
+    }
+
     func cloudAuthStart() async throws -> CloudAuthAttempt {
-        try await dispatchMapped(.cloudAuthStart(environment: "production"))
+        // Core derives the environment from the opened instance; the shell
+        // never hard-codes one.
+        try await dispatchMapped(.cloudAuthStartFromInstance)
         refresh(.shell)
         guard let attempt = shell?.cloud.authAttempt,
               let url = URL(string: attempt.url),
@@ -187,17 +213,7 @@ extension AppStateBridge: CloudAccountService, InstanceStatusService {
         try await dispatchMapped(.cloudDevices)
         refresh(.shell)
         let cloud = shell?.cloud
-        let devices = (cloud?.devices ?? []).map { entry in
-            CloudClientDevice(
-                clientId: entry.clientId,
-                deviceName: entry.deviceName,
-                platform: entry.platform,
-                state: Self.map(deviceState: entry.stateKind),
-                createdAt: entry.createdAt,
-                lastSeenAt: entry.lastSeenAt,
-                isCurrent: entry.isCurrent
-            )
-        }
+        let devices = (cloud?.devices ?? []).map(Self.map(device:))
         return CloudDeviceDirectory(
             devices: devices,
             limit: cloud?.deviceLimit ?? 0,
@@ -242,6 +258,37 @@ extension AppStateBridge: CloudAccountService, InstanceStatusService {
             issuer: view.issuer,
             subject: view.subject,
             workspaceId: view.workspaceId
+        )
+    }
+
+    nonisolated static func map(phase view: WhaleReinMobile.CloudPhase) -> CloudCorePhase {
+        switch view {
+        case .signedOut: .signedOut
+        case .starting: .starting
+        case .signedIn: .signedIn
+        case .ending: .ending
+        }
+    }
+
+    nonisolated static func map(
+        landing view: WhaleReinMobile.CloudLandingAction
+    ) -> CloudCoreLandingAction {
+        switch view {
+        case .showPicker: .showPicker
+        case .openAuthorized(let hostId): .openAuthorized(hostId: hostId)
+        case .autoConnect(let hostId): .autoConnect(hostId: hostId)
+        }
+    }
+
+    nonisolated static func map(device entry: CloudClientDeviceInfo) -> CloudClientDevice {
+        CloudClientDevice(
+            clientId: entry.clientId,
+            deviceName: entry.deviceName,
+            platform: entry.platform,
+            state: Self.map(deviceState: entry.stateKind),
+            createdAt: entry.createdAt,
+            lastSeenAt: entry.lastSeenAt,
+            isCurrent: entry.isCurrent
         )
     }
 

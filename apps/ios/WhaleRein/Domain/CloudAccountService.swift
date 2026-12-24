@@ -124,9 +124,69 @@ struct CloudDeviceDirectory: Equatable, Sendable {
     let activeCount: UInt32
 }
 
+/// Typed lifecycle phase of Core's Cloud domain.
+enum CloudCorePhase: Equatable, Sendable {
+    case signedOut
+    /// Core holds an open native authorization-code attempt.
+    case starting
+    case signedIn
+    /// The local account ended; `logoutPending` says whether Cloud still has
+    /// to confirm the remote sign-out.
+    case ending
+}
+
+/// Core's landing rule for a fresh directory. The rule itself lives in Rust
+/// (`CloudLandingAction::classify`); the presentation only performs it.
+enum CloudCoreLandingAction: Equatable, Sendable {
+    case showPicker
+    case openAuthorized(hostId: String)
+    case autoConnect(hostId: String)
+}
+
+/// The device-quota connect retry Core holds while the user removes a device.
+struct CloudRemovalRetry: Equatable, Sendable {
+    /// Computer whose connect hit the workspace device quota.
+    let hostId: String
+    /// True while Core is retrying the connect after a confirmed removal.
+    let connecting: Bool
+}
+
+/// Core's projected Cloud state.
+///
+/// Production reads the pushed `ShellSnapshot.cloud`; the presentation never
+/// derives the phase, the directory freshness, the landing decision or the
+/// quota-retry sequence from raw Host fields.
+struct CloudCoreProjection: Equatable, Sendable {
+    var phase: CloudCorePhase = .signedOut
+    var account: CloudAccount?
+    var logoutPending = false
+    /// Configured Cloud environment of the opened instance.
+    var environment = ""
+    var directory: [CloudDirectoryHost] = []
+    /// A directory read for the current account completed.
+    var directoryFresh = false
+    var landing: CloudCoreLandingAction = .showPicker
+    /// Computer currently being connected through Core.
+    var connectingHostId: String?
+    var removalRetry: CloudRemovalRetry?
+    /// Host of the last confirmed connect, when Core reported one.
+    var lastConnectHostId: String?
+    var devices: [CloudClientDevice] = []
+    var deviceLimit: UInt32 = 0
+    var activeDeviceCount: UInt32 = 0
+}
+
 /// Cloud account operations, implemented by `AppStateBridge` over Rust Core.
 @MainActor
 protocol CloudAccountService: AnyObject {
+    /// Core's current Cloud projection. A sync read: it never performs I/O.
+    var cloudProjection: CloudCoreProjection { get }
+
+    /// Start the native iOS sign-in for the opened instance.
+    ///
+    /// Core derives and validates the environment from the instance
+    /// configuration and projects it into `cloudProjection.environment`; the
+    /// shell never passes an environment.
     func cloudAuthStart() async throws -> CloudAuthAttempt
     func cloudAuthComplete(callbackURL: URL) async throws -> CloudAccount
     func cloudAuthCancel() async

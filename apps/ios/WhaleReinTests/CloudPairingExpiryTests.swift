@@ -47,7 +47,6 @@ struct CloudPairingExpiryTests {
         cloud.onOpenHost = { opened.append($0) }
         await cloud.restore(allowAutoRoute: false)
         let host = try #require(cloud.directory.hosts.first)
-        let epoch = cloud.connectionEpoch
 
         fake.connectError = expiryError()
         await cloud.connect(host)
@@ -57,7 +56,6 @@ struct CloudPairingExpiryTests {
         #expect(cloud.errorCode == .authorizationExpired)
         #expect(!cloud.logoutPending)
         #expect(signedOut == 0, "a pairing expiry is not a session revocation")
-        #expect(cloud.connectionEpoch == epoch, "no session reset epoch may be started")
         #expect(cloud.directory.hosts.map(\.hostId) == ["host-a"])
         #expect(cloud.isDirectoryFresh)
         #expect(cloud.isConnectingHostId == nil)
@@ -71,7 +69,6 @@ struct CloudPairingExpiryTests {
         #expect(opened == ["host-a"], "retry after expiry must open the computer")
         #expect(cloud.errorCode == nil)
         #expect(cloud.phase.isSignedIn)
-        #expect(cloud.connectionEpoch == epoch)
     }
 
     @Test("an auto-connect expiry keeps the account signed in and shows the connect failure")
@@ -121,8 +118,8 @@ struct CloudPairingExpiryTests {
 
         #expect(cloud.phase == .signedOut)
         #expect(cloud.account == nil)
-        #expect(cloud.errorCode == .revoked)
-        #expect(cloud.logoutPending)
+        #expect(cloud.errorCode == nil, "Core owns the reset; no shell error remains")
+        #expect(!cloud.logoutPending)
         #expect(signedOut == 1, "session loss must still end the signed-in Cloud UI")
         #expect(cloud.directory == .idle)
     }

@@ -1,5 +1,10 @@
-// Regressions for cold-start Cloud auto-open precedence, post-await route
-// fencing and Cloud sign-in state transitions.
+// Regressions for cold-start Cloud landing, session loss and sign-in sheet
+// presentation.
+//
+// Core owns the attempt, the verified account, the landing rule, directory
+// freshness and the account reset on an authorization failure. These tests pin
+// the thin presentation that remains: the ASWebAuthenticationSession glue, the
+// one-shot landing action and the sign-out/error surface.
 
 import Foundation
 import Testing
@@ -33,22 +38,16 @@ struct CloudRestoreAndRevocationTests {
     func shellSeedRestoreKeepsAutoOpenedHost() async throws {
         let fake = FakeCloudAccountService()
         fake.account = CloudTestFixtures.account
-        let host = CloudTestFixtures.host(id: "auto-host", access: "ready")
+        fake.hosts = [CloudTestFixtures.host(id: "auto-host", access: "ready")]
+        fake.directoryFresh = true
         let cloud = CloudTestFixtures.model(fake)
 
-        // Cold start seeds the account and directory from Core's cache-first
-        // publish; the shell only auto-routes when the seeded projection names a
-        // sole authorized computer.
-        await cloud.applyShellRestore(
-            account: CloudTestFixtures.account,
-            logoutPending: false,
-            directory: [host],
-            allowAutoRoute: true
-        )
+        await cloud.applyShellRestore(allowAutoRoute: true)
 
         #expect(cloud.autoOpenedHostId == "auto-host")
         #expect(cloud.account?.accountId == CloudTestFixtures.account.accountId)
         #expect(cloud.directory.hosts.map(\.hostId) == ["auto-host"])
+        #expect(cloud.environment == "production")
     }
 
     @Test("cold launch without an auto-route uses the paired shell fallback")
@@ -69,274 +68,53 @@ struct CloudRestoreAndRevocationTests {
         #expect(runtime.bridge?.selectedHostId == shellHost)
     }
 
-    @Test("an older directory refresh failure cannot overwrite a newer success")
-    func olderDirectoryFailureDoesNotOverwriteNewerSuccess() async throws {
-        let fake = FakeCloudAccountService()
-        fake.account = CloudTestFixtures.account
-        fake.hosts = [CloudTestFixtures.host(id: "host-old")]
-        let cloud = CloudTestFixtures.model(fake)
-        await cloud.restore()
-        #expect(cloud.directory.hosts.map(\.hostId) == ["host-old"])
-
-        fake.hostsGateEnabled = true
-        let older = Task { await cloud.refreshDirectory() }
-        await fake.waitForHostsRequest(2)
-        let newer = Task { await cloud.refreshDirectory() }
-        await fake.waitForHostsRequest(3)
-
-        fake.releaseHosts(1, with: .success([CloudTestFixtures.host(id: "host-new")]))
-        await newer.value
-        #expect(cloud.directory.hosts.map(\.hostId) == ["host-new"])
-
-        fake.releaseHosts(0, with: .failure(SessionServiceError(.hostOffline)))
-        await older.value
-        #expect(
-            cloud.directory.hosts.map(\.hostId) == ["host-new"],
-            "a stale refresh result must not replace the newer directory"
-        )
-    }
-
-    @Test("a directory authorization failure ends the signed-in Cloud session")
+    @Test("a directory authorization failure ends the signed-in Cloud session in Core")
     func directoryAuthorizationFailureSignsOut() async throws {
         let fake = FakeCloudAccountService()
         fake.account = CloudTestFixtures.account
-        fake.hosts = []
+        fake.hosts = [CloudTestFixtures.host(id: "host-a", access: "ready")]
         let cloud = CloudTestFixtures.model(fake)
-        var signedOut = false
-        cloud.onSignedOut = { signedOut = true }
-        await cloud.restore()
-        #expect(cloud.account != nil)
+        var signedOut = 0
+        cloud.onSignedOut = { signedOut += 1 }
+        await cloud.restore(allowAutoRoute: false)
+        #expect(cloud.phase.isSignedIn)
 
         fake.hostsError = SessionServiceError(.security)
         await cloud.refreshDirectory()
 
         #expect(cloud.phase == .signedOut)
+        #expect(cloud.account == nil)
+        #expect(signedOut == 1, "Core's reset is surfaced once")
+        #expect(
+            cloud.errorCode == nil,
+            "the shell never classifies the failure; Core already reset the account"
+        )
         #expect(cloud.directory == .idle)
-        #expect(signedOut, "an expired or revoked Cloud session must leave the signed-in UI")
     }
 
-    @Test("a connection authorization failure ends the signed-in Cloud session")
+    @Test("a connection authorization failure ends the signed-in Cloud session in Core")
     func connectionAuthorizationFailureSignsOut() async throws {
         let fake = FakeCloudAccountService()
         fake.account = CloudTestFixtures.account
-        fake.hosts = [CloudTestFixtures.host(id: "host-a", access: "none")]
+        fake.landingOverride = .showPicker
         fake.connectGateEnabled = false
+        fake.hosts = [
+            CloudTestFixtures.host(id: "host-a", access: "none"),
+            CloudTestFixtures.host(id: "host-b", access: "ready"),
+        ]
         let cloud = CloudTestFixtures.model(fake)
-        var signedOut = false
-        cloud.onSignedOut = { signedOut = true }
-        await cloud.restore()
-        let host = try #require(cloud.directory.hosts.first)
+        var signedOut = 0
+        cloud.onSignedOut = { signedOut += 1 }
+        await cloud.restore(allowAutoRoute: false)
+        let eligible = try #require(cloud.directory.hosts.first { $0.hostId == "host-a" })
 
         fake.connectError = SessionServiceError(.security)
-        await cloud.connect(host)
+        await cloud.connect(eligible)
 
         #expect(cloud.phase == .signedOut)
-        #expect(cloud.directory == .idle)
-        #expect(signedOut, "an authorization failure while connecting must end the session")
-    }
-
-    @Test("an older connect cannot replace a newer explicit host open")
-    func explicitHostOpenWinsOverOlderConnect() async throws {
-        let fake = FakeCloudAccountService()
-        fake.account = CloudTestFixtures.account
-        fake.hosts = [
-            CloudTestFixtures.host(id: "host-a", access: "none"),
-            CloudTestFixtures.host(id: "host-b", access: "ready"),
-        ]
-        let cloud = CloudTestFixtures.model(fake)
-        var opened: [String] = []
-        cloud.onOpenHost = { opened.append($0) }
-        await cloud.restore()
-        let eligible = try #require(cloud.directory.hosts.first { $0.hostId == "host-a" })
-        let authorized = try #require(cloud.directory.hosts.first { $0.hostId == "host-b" })
-
-        let connect = Task { await cloud.connect(eligible) }
-        await fake.waitForConnectStart()
-        cloud.openHost(authorized)
-        fake.releaseConnect(hostId: "host-a")
-        await connect.value
-
-        #expect(opened == ["host-b"], "the later explicit open must win over the older connect")
-    }
-
-    @Test("a host removed from the directory cannot be opened from a stale row")
-    func staleHostOpenIsIgnored() async throws {
-        let fake = FakeCloudAccountService()
-        fake.account = CloudTestFixtures.account
-        fake.hosts = [
-            CloudTestFixtures.host(id: "host-a", access: "ready"),
-            CloudTestFixtures.host(id: "host-b", access: "ready"),
-        ]
-        let cloud = CloudTestFixtures.model(fake)
-        var opened: [String] = []
-        cloud.onOpenHost = { opened.append($0) }
-        await cloud.restore()
-        let stale = try #require(cloud.directory.hosts.first { $0.hostId == "host-a" })
-
-        fake.hosts = [CloudTestFixtures.host(id: "host-b", access: "ready")]
-        await cloud.refreshDirectory()
-        cloud.openHost(stale)
-
-        #expect(opened.isEmpty)
-    }
-
-    @Test("a stale eligible row cannot start a connect for a removed host")
-    func staleEligibleConnectIsIgnored() async throws {
-        let fake = FakeCloudAccountService()
-        fake.account = CloudTestFixtures.account
-        fake.hosts = [
-            CloudTestFixtures.host(id: "host-a", access: "none"),
-            CloudTestFixtures.host(id: "host-b", access: "ready"),
-        ]
-        fake.connectGateEnabled = false
-        let cloud = CloudTestFixtures.model(fake)
-        var opened: [String] = []
-        cloud.onOpenHost = { opened.append($0) }
-        await cloud.restore()
-        let stale = try #require(cloud.directory.hosts.first { $0.hostId == "host-a" })
-
-        fake.hosts = [CloudTestFixtures.host(id: "host-b", access: "ready")]
-        await cloud.refreshDirectory()
-        await cloud.connect(stale)
-
-        #expect(fake.connectHostIds.isEmpty)
-        #expect(opened.isEmpty)
-    }
-
-    @Test("a connect stays busy until its post-connect directory refresh settles")
-    func connectStaysBusyUntilDirectoryRefresh() async throws {
-        let fake = FakeCloudAccountService()
-        fake.account = CloudTestFixtures.account
-        fake.hosts = [
-            CloudTestFixtures.host(id: "host-a", access: "none"),
-            CloudTestFixtures.host(id: "host-b", access: "ready"),
-        ]
-        let cloud = CloudTestFixtures.model(fake)
-        await cloud.restore()
-        let eligible = try #require(cloud.directory.hosts.first { $0.hostId == "host-a" })
-        fake.hostsGateEnabled = true
-
-        let connect = Task { await cloud.connect(eligible) }
-        await fake.waitForConnectStart()
-        fake.releaseConnect(hostId: "host-a")
-        await fake.waitForHostsRequest(2)
-
-        #expect(
-            cloud.isConnectingHostId == "host-a",
-            "the connect action must not re-enable rows while its directory refresh is still pending"
-        )
-
-        fake.releaseHosts(0, with: .success(fake.hosts))
-        await connect.value
-        #expect(cloud.isConnectingHostId == nil)
-    }
-
-    @Test("a Host removed while connecting is not opened or kept busy")
-    func removedHostDuringConnectIsNotOpened() async throws {
-        let fake = FakeCloudAccountService()
-        fake.account = CloudTestFixtures.account
-        fake.hosts = [
-            CloudTestFixtures.host(id: "host-a", access: "none"),
-            CloudTestFixtures.host(id: "host-b", access: "ready"),
-        ]
-        fake.connectGateEnabled = true
-        let cloud = CloudTestFixtures.model(fake)
-        var opened: [String] = []
-        cloud.onOpenHost = { opened.append($0) }
-        await cloud.restore()
-        let eligible = try #require(cloud.directory.hosts.first { $0.hostId == "host-a" })
-
-        let connect = Task { await cloud.connect(eligible) }
-        await fake.waitForConnectStart()
-        fake.hosts = [CloudTestFixtures.host(id: "host-b", access: "ready")]
-        fake.releaseConnect(hostId: "host-a")
-        await connect.value
-
-        #expect(opened.isEmpty, "a removed Host must not be opened after connect")
-        #expect(cloud.isConnectingHostId == nil)
-    }
-
-    @Test("a failed directory refresh blocks Host open and connect while retaining rows")
-    func failedDirectoryRefreshBlocksHostActions() async throws {
-        let fake = FakeCloudAccountService()
-        fake.account = CloudTestFixtures.account
-        fake.hosts = [
-            CloudTestFixtures.host(id: "host-a", access: "none"),
-            CloudTestFixtures.host(id: "host-b", access: "ready"),
-        ]
-        fake.connectGateEnabled = false
-        let cloud = CloudTestFixtures.model(fake)
-        var opened: [String] = []
-        cloud.onOpenHost = { opened.append($0) }
-        await cloud.restore()
-        let eligible = try #require(cloud.directory.hosts.first { $0.hostId == "host-a" })
-        let authorized = try #require(cloud.directory.hosts.first { $0.hostId == "host-b" })
-
-        fake.hostsError = SessionServiceError(.hostOffline)
-        await cloud.refreshDirectory()
-
-        #expect(cloud.directory.hosts.map(\.hostId) == ["host-a", "host-b"])
-        #expect(!cloud.isRefreshingDirectory)
-        cloud.openHost(authorized)
-        await cloud.connect(eligible)
-
-        #expect(opened.isEmpty)
-        #expect(fake.connectHostIds.isEmpty)
-    }
-
-    @Test("a failed post-connect directory refresh prevents opening the Host")
-    func failedPostConnectRefreshDoesNotOpenHost() async throws {
-        let fake = FakeCloudAccountService()
-        fake.account = CloudTestFixtures.account
-        fake.hosts = [
-            CloudTestFixtures.host(id: "host-a", access: "none"),
-            CloudTestFixtures.host(id: "host-b", access: "ready"),
-        ]
-        fake.connectGateEnabled = true
-        let cloud = CloudTestFixtures.model(fake)
-        var opened: [String] = []
-        cloud.onOpenHost = { opened.append($0) }
-        await cloud.restore()
-        let eligible = try #require(cloud.directory.hosts.first { $0.hostId == "host-a" })
-
-        let connect = Task { await cloud.connect(eligible) }
-        await fake.waitForConnectStart()
-        fake.hostsError = SessionServiceError(.hostOffline)
-        fake.releaseConnect(hostId: "host-a")
-        await connect.value
-
-        #expect(opened.isEmpty)
-        #expect(cloud.isConnectingHostId == nil)
-        #expect(cloud.directory.hosts.map(\.hostId) == ["host-a", "host-b"])
-    }
-
-    @Test("a connect opens only the Host Core confirmed")
-    func connectOpensOnlyConfirmedHost() async throws {
-        let fake = FakeCloudAccountService()
-        fake.account = CloudTestFixtures.account
-        fake.hosts = [
-            CloudTestFixtures.host(id: "host-a", access: "none"),
-            CloudTestFixtures.host(id: "host-b", access: "ready"),
-        ]
-        fake.connectGateEnabled = false
-        let service = ConfirmedHostOverrideService(base: fake)
-        service.confirmedHostId = "host-b"
-        let cloud = CloudSignInModel(
-            service: service,
-            fence: CloudSignInFence(instanceId: "instance-1", activationGeneration: 0),
-            fenceIsCurrent: { true }
-        )
-        var opened: [String] = []
-        cloud.onOpenHost = { opened.append($0) }
-        await cloud.restore()
-        let eligible = try #require(cloud.directory.hosts.first { $0.hostId == "host-a" })
-
-        await cloud.connect(eligible)
-
-        #expect(fake.connectHostIds == ["host-a"])
-        #expect(opened.isEmpty)
-        #expect(cloud.isConnectingHostId == nil)
-        #expect(cloud.directory.hosts.map(\.hostId) == ["host-a", "host-b"])
+        #expect(cloud.account == nil)
+        #expect(signedOut == 1)
+        #expect(cloud.errorCode == nil)
     }
 
     @Test("authorized auto-route opens the sole online host")
@@ -358,37 +136,25 @@ struct CloudRestoreAndRevocationTests {
         let fake = FakeCloudAccountService()
         fake.account = CloudTestFixtures.account
         fake.hosts = [CloudTestFixtures.host(id: "host-a", access: "ready")]
-        fake.refreshError = SessionServiceError(.revoked)
+        // Core answers a lost session with a signed-out projection and the
+        // shell reports the security failure.
+        fake.refreshError = SessionServiceError(.security)
         let cloud = CloudTestFixtures.model(fake)
         var opened: [String] = []
-        cloud.onOpenHost = { opened.append($0) }
-
-        await cloud.restore()
-
-        #expect(cloud.phase == .signedOut)
-        #expect(cloud.account == nil)
-        #expect(
-            opened.isEmpty,
-            "A retained session that Cloud reports revoked must not auto-open its computer"
-        )
-        #expect(cloud.autoOpenedHostId == nil)
-    }
-
-    @Test("a revoked status read during restore signs out locally")
-    func revokedStatusDuringRestoreSignsOut() async throws {
-        let fake = FakeCloudAccountService()
-        fake.account = CloudTestFixtures.account
-        fake.statusError = SessionServiceError(.revoked)
-        let cloud = CloudTestFixtures.model(fake)
         var signedOut = 0
+        cloud.onOpenHost = { opened.append($0) }
         cloud.onSignedOut = { signedOut += 1 }
 
         await cloud.restore()
 
         #expect(cloud.phase == .signedOut)
-        #expect(cloud.logoutPending)
-        #expect(cloud.errorCode == .revoked)
+        #expect(cloud.account == nil)
         #expect(signedOut == 1)
+        #expect(
+            opened.isEmpty,
+            "A retained session that Cloud reports revoked must not auto-open its computer"
+        )
+        #expect(cloud.autoOpenedHostId == nil)
     }
 
     @Test("an offline verification failure keeps the restored session and auto-opens its Host")
@@ -449,28 +215,89 @@ struct CloudRestoreAndRevocationTests {
         #expect(cloud.account != nil)
     }
 
-    @Test("a failed sign-out during auto-connect clears the connecting presentation")
-    func failedSignOutDuringAutoConnectClearsProgress() async throws {
+    @Test("a stale eligible row cannot start a connect for a removed host")
+    func staleEligibleConnectIsIgnored() async throws {
         let fake = FakeCloudAccountService()
         fake.account = CloudTestFixtures.account
-        fake.hosts = [CloudTestFixtures.host(id: "host-a", access: "none")]
-        fake.connectGateEnabled = true
-        fake.signOutError = SessionServiceError(.unavailable)
+        fake.landingOverride = .showPicker
+        fake.connectGateEnabled = false
+        fake.hosts = [
+            CloudTestFixtures.host(id: "host-a", access: "none"),
+            CloudTestFixtures.host(id: "host-b", access: "ready"),
+        ]
         let cloud = CloudTestFixtures.model(fake)
+        await cloud.restore(allowAutoRoute: false)
+        let stale = try #require(cloud.directory.hosts.first { $0.hostId == "host-a" })
 
-        let restore = Task { await cloud.restore() }
-        await fake.waitForConnectStart()
-        #expect(cloud.autoConnectingHostName != nil)
+        // A newer projection no longer contains the row.
+        fake.hosts = [CloudTestFixtures.host(id: "host-b", access: "ready")]
+        cloud.applyShellDirectory()
 
-        await cloud.signOut()
+        await cloud.connect(stale)
 
-        #expect(cloud.autoConnectingHostName == nil)
-        fake.releaseConnect()
-        await restore.value
+        #expect(
+            fake.connectHostIds.isEmpty,
+            "a row absent from Core's projected directory must never start a connect"
+        )
+        #expect(cloud.errorCode == nil)
     }
 
-    @Test("a revoked sign-out failure leaves the signed-in UI")
-    func revokedSignOutFailureLeavesSignedInUI() async throws {
+    @Test("a stale authorized row cannot open a host removed from the directory")
+    func staleHostOpenIsIgnored() async throws {
+        let fake = FakeCloudAccountService()
+        fake.account = CloudTestFixtures.account
+        fake.landingOverride = .showPicker
+        fake.hosts = [
+            CloudTestFixtures.host(id: "host-a", access: "ready"),
+            CloudTestFixtures.host(id: "host-b", access: "ready"),
+        ]
+        let cloud = CloudTestFixtures.model(fake)
+        var opened: [String] = []
+        cloud.onOpenHost = { opened.append($0) }
+        await cloud.restore(allowAutoRoute: false)
+        let stale = try #require(cloud.directory.hosts.first { $0.hostId == "host-a" })
+
+        fake.hosts = [CloudTestFixtures.host(id: "host-b", access: "ready")]
+        cloud.applyShellDirectory()
+        cloud.openHost(stale)
+
+        #expect(opened.isEmpty)
+        #expect(cloud.autoOpenedHostId == nil)
+    }
+
+    @Test("a failed directory refresh blocks Host actions while retaining rows")
+    func failedDirectoryRefreshBlocksHostActions() async throws {
+        let fake = FakeCloudAccountService()
+        fake.account = CloudTestFixtures.account
+        fake.landingOverride = .showPicker
+        fake.connectGateEnabled = false
+        fake.hosts = [
+            CloudTestFixtures.host(id: "host-a", access: "ready"),
+            CloudTestFixtures.host(id: "host-b", access: "none"),
+        ]
+        let cloud = CloudTestFixtures.model(fake)
+        await cloud.restore(allowAutoRoute: false)
+        #expect(cloud.isDirectoryFresh)
+        let authorized = try #require(cloud.directory.hosts.first { $0.hostId == "host-a" })
+        let eligible = try #require(cloud.directory.hosts.first { $0.hostId == "host-b" })
+
+        fake.hostsError = SessionServiceError(.timeout)
+        await cloud.refreshDirectory()
+
+        #expect(!cloud.isDirectoryFresh)
+        #expect(cloud.directory.hosts.count == 2, "rows stay visible for context")
+        #expect(cloud.directoryErrorKey == L10nKey.errorKey(for: .timeout))
+
+        var opened: [String] = []
+        cloud.onOpenHost = { opened.append($0) }
+        cloud.openHost(authorized)
+        await cloud.connect(eligible)
+        #expect(opened.isEmpty)
+        #expect(fake.connectHostIds.isEmpty)
+    }
+
+    @Test("a revoked sign-out failure keeps the account signed in")
+    func revokedSignOutFailureKeepsAccount() async throws {
         let fake = FakeCloudAccountService()
         fake.account = CloudTestFixtures.account
         fake.hosts = []
@@ -478,12 +305,14 @@ struct CloudRestoreAndRevocationTests {
 
         await cloud.restore()
         #expect(cloud.phase.isSignedIn)
+
+        // Core keeps the account for a Host/device grant refusal; the shell
+        // surfaces the failure instead of signing out on its own.
         fake.signOutError = SessionServiceError(.revoked)
         await cloud.signOut()
 
-        #expect(!cloud.phase.isSignedIn)
-        #expect(cloud.logoutPending)
-        #expect(cloud.errorCode == .revoked)
+        #expect(cloud.phase.isSignedIn)
+        #expect(cloud.signOutErrorCode == .revoked)
     }
 
     @Test("a transient sign-out failure is surfaced and in-flight state is visible")
@@ -530,55 +359,91 @@ struct CloudRestoreAndRevocationTests {
         #expect(cloud.signOutErrorCode == nil)
     }
 
-    @Test("a superseded auto-connect cannot clear a newer connecting presentation")
-    func staleAutoConnectDoesNotClearNewerProgress() async throws {
+    @Test("a completed sign-out clears the presentation and reports the pending projection")
+    func completedSignOutClearsPresentation() async throws {
         let fake = FakeCloudAccountService()
         fake.account = CloudTestFixtures.account
-        fake.hosts = [CloudTestFixtures.host(id: "host-a", access: "none")]
-        fake.connectGateEnabled = true
-        let cloud = CloudTestFixtures.model(fake)
-
-        let first = Task { await cloud.restore() }
-        await fake.waitForConnectStart()
-        #expect(cloud.autoConnectingHostName == "Computer host-a")
-
-        cloud.markSignedOutLocally(pending: false)
-        fake.hosts = [CloudTestFixtures.host(id: "host-b", access: "none")]
-        let second = Task { await cloud.restore() }
-        await fake.waitForConnectStart(count: 2)
-        #expect(cloud.autoConnectingHostName == "Computer host-b")
-
-        fake.releaseConnect(hostId: "host-a")
-        await first.value
-        #expect(cloud.autoConnectingHostName == "Computer host-b")
-
-        fake.releaseConnect(hostId: "host-b")
-        await second.value
-        #expect(cloud.autoConnectingHostName == nil)
-    }
-
-    @Test("a stale verify failure cannot revoke after a clean local sign-out")
-    func staleVerifyFailureCannotRevokeCleanSignOut() async throws {
-        let fake = FakeCloudAccountService()
-        fake.account = CloudTestFixtures.account
-        fake.refreshError = SessionServiceError(.revoked)
-        fake.refreshGateEnabled = true
+        fake.hosts = [CloudTestFixtures.host(id: "host-a", access: "ready")]
+        fake.signOutResult = false
         let cloud = CloudTestFixtures.model(fake)
         var signedOut = 0
         cloud.onSignedOut = { signedOut += 1 }
 
-        let restore = Task { await cloud.restore() }
-        await fake.waitForRefreshStart()
-        #expect(cloud.account != nil)
-
-        cloud.markSignedOutLocally(pending: false)
-        fake.releaseRefresh()
-        await restore.value
+        await cloud.restore(allowAutoRoute: false)
+        await cloud.signOut()
 
         #expect(cloud.phase == .signedOut)
-        #expect(cloud.errorCode == nil)
-        #expect(cloud.logoutPending == false)
-        #expect(signedOut == 0)
+        #expect(cloud.account == nil)
+        #expect(cloud.logoutPending, "Core could not confirm the remote sign-out")
+        #expect(signedOut == 1)
+        #expect(cloud.autoOpenedHostId == nil)
+    }
+
+    // MARK: - Sign-in sheet glue
+
+    @Test("signing in dispatches one Core attempt and opens the system sheet")
+    func signInDispatchesOneAttempt() async throws {
+        let fake = FakeCloudAccountService()
+        fake.authStartResult = CloudAuthAttempt(
+            url: URL(string: "https://login.example.test/authorize?state=abc")!,
+            attemptId: "attempt-1"
+        )
+        let authenticator = FakeCloudAuthenticator()
+        let cloud = CloudTestFixtures.model(fake, authenticator: authenticator)
+
+        await cloud.signIn()
+
+        #expect(fake.authStartRequestCount == 1)
+        #expect(authenticator.completion != nil)
+        #expect(cloud.phase == .authorizing)
+        #expect(cloud.isAuthPresented)
+        #expect(cloud.isBusy)
+    }
+
+    @Test("a callback with a mismatched OAuth state is forwarded and Core rejects it")
+    func mismatchedCallbackStateIsRejectedByCore() async throws {
+        let fake = FakeCloudAccountService()
+        fake.authStartResult = CloudAuthAttempt(
+            url: URL(string: "https://login.example.test/authorize?state=expected")!,
+            attemptId: "attempt-1"
+        )
+        // Core is the only OAuth state validator: it rejects the exchange.
+        fake.authCompleteError = SessionServiceError(.security)
+        let authenticator = FakeCloudAuthenticator()
+        let cloud = CloudTestFixtures.model(fake, authenticator: authenticator)
+
+        await cloud.signIn()
+        let callback = try #require(URL(string: "whalerein://auth/callback?code=x&state=other"))
+        authenticator.finish(callbackURL: callback)
+        await waitUntil { !cloud.isBusy }
+
+        #expect(
+            fake.authCompleteRequestCount == 1,
+            "the shell forwards the callback instead of pre-validating its state"
+        )
+        #expect(cloud.errorCode == .security)
+        #expect(cloud.phase == .signedOut)
+    }
+
+    @Test("a callback retires the system sheet before the exchange settles")
+    func callbackRetiresSystemAuthentication() async throws {
+        let fake = FakeCloudAccountService()
+        fake.authStartResult = CloudAuthAttempt(
+            url: URL(string: "https://login.example.test/authorize?state=abc")!,
+            attemptId: "attempt-1"
+        )
+        fake.authCompleteResult = CloudTestFixtures.account
+        let authenticator = FakeCloudAuthenticator()
+        let cloud = CloudTestFixtures.model(fake, authenticator: authenticator)
+
+        await cloud.signIn()
+        let callback = try #require(URL(string: "whalerein://auth/callback?code=x&state=abc"))
+        await cloud.receiveCallback(callback)
+
+        #expect(!cloud.isAuthPresented)
+        #expect(authenticator.cancelCount == 1)
+        #expect(fake.authCompleteRequestCount == 1)
+        #expect(cloud.phase.isSignedIn)
     }
 
     @Test("cancelling while auth start is pending cannot present a stale sheet")
@@ -593,7 +458,7 @@ struct CloudRestoreAndRevocationTests {
         await cloud.cancelSignIn()
         fake.releaseAuthStart(
             result: CloudAuthAttempt(
-                url: URL(string: "https://example.com/auth")!,
+                url: URL(string: "https://login.example.test/authorize?state=abc")!,
                 attemptId: "attempt-1"
             )
         )
@@ -601,346 +466,64 @@ struct CloudRestoreAndRevocationTests {
 
         #expect(cloud.phase == .signedOut)
         #expect(!cloud.isAuthPresented)
-        #expect(authenticator.completion == nil)
-        #expect(fake.authCancelCount >= 1)
-    }
-
-    @Test("a URL callback retires the system sheet before it can undo sign-in")
-    func callbackRetiresSystemAuthentication() async throws {
-        let fake = FakeCloudAccountService()
-        fake.authStartResult = CloudAuthAttempt(
-            url: URL(string: "https://example.com/auth?state=state-attempt-1")!,
-            attemptId: "attempt-1"
-        )
-        fake.authCompleteResult = CloudTestFixtures.account
-        let authenticator = FakeCloudAuthenticator()
-        let cloud = CloudTestFixtures.model(fake, authenticator: authenticator)
-
-        await cloud.signIn()
-        #expect(cloud.phase == .authorizing)
-        await cloud.receiveCallback(
-            URL(string: "whalerein://auth/callback?code=ok&state=state-attempt-1")!
-        )
-
-        #expect(cloud.phase == .signedIn(CloudTestFixtures.account))
-        #expect(!cloud.isAuthPresented)
-        #expect(authenticator.cancelCount == 1)
-        #expect(fake.authCompleteRequestCount == 1)
-
-        authenticator.finish(error: NSError(domain: "test", code: 1))
-        try await Task.sleep(for: .milliseconds(20))
-
-        #expect(cloud.phase == .signedIn(CloudTestFixtures.account))
-        #expect(fake.authCancelCount == 0)
-    }
-
-    @Test("a callback for a different auth attempt cannot complete the current one")
-    func staleCallbackStateIsIgnored() async throws {
-        let fake = FakeCloudAccountService()
-        fake.authStartResult = CloudAuthAttempt(
-            url: URL(string: "https://example.com/auth?state=state-attempt-current")!,
-            attemptId: "attempt-current"
-        )
-        fake.authCompleteResult = CloudTestFixtures.account
-        let authenticator = FakeCloudAuthenticator()
-        let cloud = CloudTestFixtures.model(fake, authenticator: authenticator)
-
-        await cloud.signIn()
-        await cloud.receiveCallback(
-            URL(string: "whalerein://auth/callback?code=stale&state=state-attempt-old")!
-        )
-
-        #expect(cloud.phase == .authorizing)
-        #expect(fake.authCompleteRequestCount == 0)
-    }
-
-    @Test("a system callback with the wrong auth state fails instead of hanging")
-    func mismatchedSystemCallbackFails() async throws {
-        let fake = FakeCloudAccountService()
-        fake.authStartResult = CloudAuthAttempt(
-            url: URL(string: "https://example.com/auth?state=state-attempt-current")!,
-            attemptId: "attempt-current"
-        )
-        let authenticator = FakeCloudAuthenticator()
-        let cloud = CloudTestFixtures.model(fake, authenticator: authenticator)
-
-        await cloud.signIn()
-        authenticator.finish(
-            callbackURL: URL(
-                string: "whalerein://auth/callback?code=old&state=state-attempt-old"
-            )!
-        )
-        try await Task.sleep(for: .milliseconds(20))
-
-        #expect(cloud.phase == .signedOut)
-        #expect(!cloud.isBusy)
-        #expect(fake.authCancelCount == 1)
-        #expect(fake.authCompleteRequestCount == 0)
-    }
-
-    @Test("an authorization URL without OAuth state fails instead of hanging")
-    func authorizationURLWithoutStateFails() async throws {
-        let fake = FakeCloudAccountService()
-        fake.authStartResult = CloudAuthAttempt(
-            url: URL(string: "https://example.com/auth")!,
-            attemptId: "attempt-no-state"
-        )
-        let authenticator = FakeCloudAuthenticator()
-        let cloud = CloudTestFixtures.model(fake, authenticator: authenticator)
-
-        await cloud.signIn()
-
-        #expect(cloud.phase == .signedOut)
-        #expect(!cloud.isBusy)
-        #expect(fake.authCancelCount == 1)
-        #expect(authenticator.completion == nil)
-    }
-
-    @Test("a late completion from a cancelled attempt cannot fail the next attempt")
-    func staleAuthenticationCompletionCannotFailNextAttempt() async throws {
-        let fake = FakeCloudAccountService()
-        fake.authStartResult = CloudAuthAttempt(
-            url: URL(string: "https://example.com/auth?state=state-attempt-1")!,
-            attemptId: "attempt-1"
-        )
-        let authenticator = FakeCloudAuthenticator()
-        let cloud = CloudTestFixtures.model(fake, authenticator: authenticator)
-
-        await cloud.signIn()
-        let firstCompletion = authenticator.completion
-        await cloud.cancelSignIn()
-
-        fake.authStartResult = CloudAuthAttempt(
-            url: URL(string: "https://example.com/auth?state=state-attempt-2")!,
-            attemptId: "attempt-2"
-        )
-        await cloud.signIn()
-        #expect(cloud.phase == .authorizing)
-        let cancelsBeforeLateCompletion = fake.authCancelCount
-
-        firstCompletion?(nil, NSError(domain: "test", code: 1))
-        try await Task.sleep(for: .milliseconds(20))
-
-        #expect(cloud.phase == .authorizing)
-        #expect(fake.authCancelCount == cancelsBeforeLateCompletion)
+        #expect(cloud.wasCancelled)
+        #expect(authenticator.completion == nil, "a cancelled attempt never opens the sheet")
+        #expect(fake.authCancelCount > 0)
     }
 
     @Test("sign-out during an in-flight connect does not open a host")
     func signOutDuringConnectDoesNotOpenHost() async throws {
         let fake = FakeCloudAccountService()
         fake.account = CloudTestFixtures.account
-        fake.hosts = []
+        fake.landingOverride = .showPicker
         fake.connectGateEnabled = true
-        let cloud = CloudTestFixtures.model(fake)
-        var opened: [String] = []
-        cloud.onOpenHost = { opened.append($0) }
-
-        await cloud.restore()
-        #expect(cloud.account != nil)
-        fake.hosts = [CloudTestFixtures.host(id: "host-a", access: "none")]
-        await cloud.refreshDirectory()
-        let target = try #require(cloud.directory.hosts.first)
-
-        let connect = Task { await cloud.connect(target) }
-        await fake.waitForConnectStart()
-        #expect(cloud.isConnectingHostId == "host-a")
-
-        await cloud.signOut()
-        #expect(cloud.phase == .signedOut)
-        #expect(cloud.isConnectingHostId == nil)
-
-        fake.releaseConnect()
-        await connect.value
-
-        #expect(opened.isEmpty)
-        #expect(cloud.isConnectingHostId == nil)
-    }
-
-    @Test("a stale sign-out completion cannot sign out a newer sign-in attempt")
-    func staleSignOutCannotSignOutNextAttempt() async throws {
-        let fake = FakeCloudAccountService()
-        fake.account = CloudTestFixtures.account
-        fake.hosts = []
-        let authenticator = FakeCloudAuthenticator()
-        let cloud = CloudTestFixtures.model(fake, authenticator: authenticator)
-        var signedOut = false
-        cloud.onSignedOut = { signedOut = true }
-        await cloud.restore()
-        #expect(cloud.account != nil)
-
-        fake.signOutGateEnabled = true
-        let oldSignOut = Task { await cloud.signOut() }
-        await fake.waitForSignOutStart()
-        cloud.markSignedOutLocally(pending: false)
-        fake.authStartResult = CloudAuthAttempt(
-            url: URL(string: "https://example.com/auth?state=state-attempt-new")!,
-            attemptId: "attempt-new"
-        )
-        let signIn = Task { await cloud.signIn() }
-        try await Task.sleep(for: .milliseconds(20))
-        #expect(cloud.phase == .authorizing)
-
-        fake.releaseSignOut()
-        await oldSignOut.value
-        await signIn.value
-
-        #expect(cloud.phase == .authorizing)
-        #expect(!signedOut)
-        await cloud.cancelSignIn()
-    }
-
-    @Test("a local sign-out cancels an in-flight system authentication sheet")
-    func localSignOutCancelsSystemAuthentication() async throws {
-        let fake = FakeCloudAccountService()
-        fake.authStartResult = CloudAuthAttempt(
-            url: URL(string: "https://example.com/auth?state=state-attempt-live")!,
-            attemptId: "attempt-live"
-        )
-        let authenticator = FakeCloudAuthenticator()
-        let cloud = CloudTestFixtures.model(fake, authenticator: authenticator)
-
-        await cloud.signIn()
-        #expect(cloud.phase == .authorizing)
-        cloud.markSignedOutLocally(pending: false)
-
-        #expect(cloud.phase == .signedOut)
-        #expect(!cloud.isAuthPresented)
-        #expect(authenticator.cancelCount == 1)
-
-        authenticator.finish(error: NSError(domain: "test", code: 1))
-        try await Task.sleep(for: .milliseconds(20))
-        #expect(cloud.phase == .signedOut)
-    }
-
-    @Test("Host directory actions are ignored while a sign-out is pending")
-    func directoryActionsIgnoredDuringSignOut() async throws {
-        let fake = FakeCloudAccountService()
-        fake.account = CloudTestFixtures.account
         fake.hosts = [
             CloudTestFixtures.host(id: "host-a", access: "none"),
             CloudTestFixtures.host(id: "host-b", access: "ready"),
         ]
-        fake.connectGateEnabled = false
         let cloud = CloudTestFixtures.model(fake)
         var opened: [String] = []
         cloud.onOpenHost = { opened.append($0) }
-        await cloud.restore()
+        await cloud.restore(allowAutoRoute: false)
         let eligible = try #require(cloud.directory.hosts.first { $0.hostId == "host-a" })
-        let authorized = try #require(cloud.directory.hosts.first { $0.hostId == "host-b" })
 
-        fake.signOutGateEnabled = true
-        let signOut = Task { await cloud.signOut() }
-        await fake.waitForSignOutStart()
-        cloud.openHost(authorized)
-        await cloud.connect(eligible)
+        let connect = Task { await cloud.connect(eligible) }
+        await fake.waitForConnectStart()
+        await cloud.signOut()
+        fake.releaseConnect(hostId: "host-a")
+        await connect.value
 
         #expect(opened.isEmpty)
-        #expect(fake.connectHostIds.isEmpty)
-
-        fake.releaseSignOut()
-        await signOut.value
-        #expect(cloud.phase == .signedOut)
     }
 
-    @Test("a local sign-out clears a pending sign-out's single-flight flag")
-    func localSignOutSupersedesPendingSignOut() async throws {
-        let fake = FakeCloudAccountService()
-        fake.account = CloudTestFixtures.account
-        fake.hosts = []
-        fake.authCompleteResult = CloudTestFixtures.account
-        let authenticator = FakeCloudAuthenticator()
-        let cloud = CloudTestFixtures.model(fake, authenticator: authenticator)
-        await cloud.restore()
-        #expect(cloud.account != nil)
-
-        fake.signOutGateEnabled = true
-        let oldSignOut = Task { await cloud.signOut() }
-        await fake.waitForSignOutStart()
-        cloud.markSignedOutLocally(pending: false)
-
-        fake.authStartResult = CloudAuthAttempt(
-            url: URL(string: "https://example.com/auth?state=state-attempt-resume")!,
-            attemptId: "attempt-resume"
-        )
-        let signIn = Task { await cloud.signIn() }
-        try await Task.sleep(for: .milliseconds(20))
-        #expect(cloud.phase == .authorizing)
-        authenticator.finish(
-            callbackURL: URL(
-                string: "whalerein://auth/callback?code=ok&state=state-attempt-resume"
-            )!
-        )
-        try await Task.sleep(for: .milliseconds(20))
-        #expect(cloud.phase == .signedIn(CloudTestFixtures.account))
-        await signIn.value
-
-        fake.signOutGateEnabled = false
-        await cloud.signOut()
-        #expect(cloud.phase == .signedOut)
-
-        fake.releaseSignOut()
-        await oldSignOut.value
-        #expect(cloud.phase == .signedOut)
+    private func waitUntil(
+        _ condition: @MainActor () -> Bool,
+        attempts: Int = 100
+    ) async {
+        for _ in 0..<attempts {
+            if condition() { return }
+            await Task.yield()
+            try? await Task.sleep(for: .milliseconds(10))
+        }
     }
 }
 
+@Suite("Cloud sign-in dispatch over the Core bridge")
 @MainActor
-private final class ConfirmedHostOverrideService: CloudAccountService {
-    private let base: FakeCloudAccountService
-    var confirmedHostId: String?
+struct CloudInstanceSignInBridgeTests {
+    @Test("the bridge dispatches the payload-free sign-in and Core resolves the environment")
+    func bridgeDispatchesTheInstanceSignIn() async throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
 
-    init(base: FakeCloudAccountService) {
-        self.base = base
-    }
+        let attempt = try await bridge.cloudAuthStart()
 
-    func cloudAuthStart() async throws -> CloudAuthAttempt {
-        try await base.cloudAuthStart()
-    }
-
-    func cloudAuthComplete(callbackURL: URL) async throws -> CloudAccount {
-        try await base.cloudAuthComplete(callbackURL: callbackURL)
-    }
-
-    func cloudAuthCancel() async {
-        await base.cloudAuthCancel()
-    }
-
-    func cloudStatus() async throws -> CloudAccountStatus {
-        try await base.cloudStatus()
-    }
-
-    func cloudRefreshStatus() async throws -> CloudAccount {
-        try await base.cloudRefreshStatus()
-    }
-
-    func cloudSignOut() async throws -> Bool {
-        try await base.cloudSignOut()
-    }
-
-    func cloudHosts() async throws -> [CloudDirectoryHost] {
-        try await base.cloudHosts()
-    }
-
-    func connectCloud(hostId: String) async throws -> CloudConnectResult {
-        let confirmed = try await base.connectCloud(hostId: hostId)
-        guard let confirmedHostId else { return confirmed }
-        return CloudConnectResult(
-            operationId: confirmed.operationId,
-            hostId: confirmedHostId,
-            deviceId: confirmed.deviceId,
-            fingerprint: confirmed.fingerprint
-        )
-    }
-
-    func cloudDevices() async throws -> CloudDeviceDirectory {
-        try await base.cloudDevices()
-    }
-
-    func revokeCloudDevice(clientId: String) async throws {
-        try await base.revokeCloudDevice(clientId: clientId)
-    }
-
-    func removeCloudHost(hostId: String) async throws {
-        try await base.removeCloudHost(hostId: hostId)
+        #expect(!attempt.attemptId.isEmpty)
+        #expect(bridge.shell?.cloud.environment == "production")
+        #expect(bridge.shell?.cloud.platform == "ios")
+        // A scenario keeps its seeded account; a real signed-out instance
+        // projects `starting` while the attempt is open.
+        #expect(bridge.shell?.cloud.authAttempt?.attemptId == attempt.attemptId)
+        #expect(bridge.cloudProjection.environment == "production")
+        #expect(bridge.cloudProjection.account != nil)
     }
 }

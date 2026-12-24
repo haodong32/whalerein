@@ -190,16 +190,11 @@ extension AppRuntime {
     /// this performs no network read.
     private func seedCloudFromShell(_ bridge: AppStateBridge) async {
         guard let cloud = cloudSignIn, cloud.phase == .signedOut else {
-            cloudSignIn?.applyShellDirectory(bridge.shellCloudHosts)
+            cloudSignIn?.applyShellDirectory()
             return
         }
-        guard let account = bridge.shellCloudAccount else { return }
-        await cloud.applyShellRestore(
-            account: account,
-            logoutPending: bridge.shell?.cloud.logoutPending ?? false,
-            directory: bridge.shellCloudHosts,
-            allowAutoRoute: false
-        )
+        guard bridge.shellCloudAccount != nil else { return }
+        await cloud.applyShellRestore(allowAutoRoute: false)
     }
 
     /// Route the paired root from the projection that is already published,
@@ -938,22 +933,19 @@ extension AppRuntime {
         guard let bridge else { return }
         reconcileLandingProjection()
         reconcilePairingProjection()
-        if let cloud = cloudSignIn {
+        // The revoked screen's Forget flow owns the Cloud model reset, so a
+        // pushed shell projection must not end the presentation underneath it.
+        if let cloud = cloudSignIn, !isRevoked {
             if cloud.phase == .signedOut,
                didFinishLaunchRestore,
-               let account = bridge.shellCloudAccount {
+               bridge.shellCloudAccount != nil {
                 let generation = activationGeneration
                 Task { @MainActor [weak self] in
                     guard let self, self.activationGeneration == generation else { return }
-                    await cloud.applyShellRestore(
-                        account: account,
-                        logoutPending: bridge.shell?.cloud.logoutPending ?? false,
-                        directory: bridge.shellCloudHosts,
-                        allowAutoRoute: false
-                    )
+                    await cloud.applyShellRestore(allowAutoRoute: false)
                 }
             } else {
-                cloud.applyShellDirectory(bridge.shellCloudHosts)
+                cloud.applyShellDirectory()
             }
         }
         guard didFinishLaunchRestore, !isRevoked, !isAccessBlocked else { return }

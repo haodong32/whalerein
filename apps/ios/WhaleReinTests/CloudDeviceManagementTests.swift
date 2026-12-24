@@ -26,12 +26,14 @@ struct CloudDeviceManagementTests {
             CloudTestFixtures.host(id: "host-b", access: "ready"),
         ]
         fake.connectError = SessionServiceError(.deviceQuotaExceeded)
-        fake.devices = [
+        let listedDevices = [
             CloudTestFixtures.device(id: "client-current", isCurrent: true),
             CloudTestFixtures.device(id: "client-old", name: "Old iPhone"),
         ]
-        fake.deviceLimit = 2
-        fake.activeDeviceCount = 2
+        // The first device read is Core's, so the projection starts empty.
+        fake.devices = []
+        fake.deviceLimit = 0
+        fake.activeDeviceCount = 0
         fake.devicesGateEnabled = true
         let cloud = CloudTestFixtures.model(fake)
         await cloud.restore()
@@ -41,7 +43,7 @@ struct CloudDeviceManagementTests {
 
         #expect(cloud.errorCode == .deviceQuotaExceeded)
         #expect(cloud.isPresentingDevicesSheet)
-        #expect(cloud.pendingConnectHostAfterDeviceRemoval?.hostId == "host-a")
+        #expect(cloud.removalRetryHostId == "host-a")
         await fake.waitForDevicesRequest(1)
         #expect(cloud.isLoadingDevices)
         #expect(cloud.devicesPresentation == .loading)
@@ -49,7 +51,7 @@ struct CloudDeviceManagementTests {
         fake.releaseDevices(
             0,
             with: .success(CloudDeviceDirectory(
-                devices: fake.devices,
+                devices: listedDevices,
                 limit: 2,
                 activeCount: 2
             ))
@@ -96,13 +98,9 @@ struct CloudDeviceManagementTests {
 
         fake.connectError = nil
         fake.connectGateEnabled = false
-        fake.onRevokeCloudDevice = { id in
-            fake.devices.removeAll { $0.clientId == id }
-            fake.activeDeviceCount = 1
-            fake.hosts = [
-                CloudTestFixtures.host(id: "host-a", access: "ready"),
-                CloudTestFixtures.host(id: "host-b", access: "ready"),
-            ]
+        fake.onRevokeCloudDevice = { [weak fake] id in
+            fake?.devices.removeAll { $0.clientId == id }
+            fake?.activeDeviceCount = 1
         }
         let old = try #require(cloud.activeDevices.first { !$0.isCurrent })
         let revoke = Task { await cloud.revokeDevice(old) }
@@ -119,10 +117,13 @@ struct CloudDeviceManagementTests {
         await revoke.value
 
         #expect(fake.revokedDeviceIds == ["client-old"])
-        #expect(fake.connectHostIds == ["host-a", "host-a"])
+        #expect(
+            fake.connectHostIds == ["host-a", "host-a"],
+            "Core retries the held connect inside the confirmed removal"
+        )
         #expect(opened == ["host-a"])
         #expect(!cloud.isPresentingDevicesSheet)
-        #expect(cloud.pendingConnectHostAfterDeviceRemoval == nil)
+        #expect(cloud.removalRetryHostId == nil)
         #expect(cloud.activeDeviceCount == 1)
         #expect(cloud.activeDevices.map(\.clientId) == ["client-current"])
         #expect(cloud.isConnectingHostId == nil)
@@ -177,6 +178,49 @@ struct CloudDeviceManagementTests {
         #expect(cloud.isPresentingDevicesSheet)
         #expect(cloud.activeDeviceCount == 1)
         #expect(cloud.activeDevices.map(\.clientId) == ["client-current"])
+    }
+
+    @Test("quota recovery is one Core revocation call; Core owns the retry sequence")
+    func quotaRecoveryIsOneCoreCall() async throws {
+        let fake = FakeCloudAccountService()
+        fake.account = CloudTestFixtures.account
+        // Two online computers keep restore on the picker.
+        fake.hosts = [
+            CloudTestFixtures.host(id: "host-a", access: "none"),
+            CloudTestFixtures.host(id: "host-b", access: "ready"),
+        ]
+        fake.connectError = SessionServiceError(.deviceQuotaExceeded)
+        fake.devices = [
+            CloudTestFixtures.device(id: "client-current", isCurrent: true),
+            CloudTestFixtures.device(id: "client-old", name: "Old iPhone"),
+        ]
+        fake.deviceLimit = 2
+        fake.activeDeviceCount = 2
+        let cloud = CloudTestFixtures.model(fake)
+        var opened: [String] = []
+        cloud.onOpenHost = { opened.append($0) }
+        await cloud.restore()
+        let eligible = try #require(cloud.directory.hosts.first { $0.hostId == "host-a" })
+
+        await cloud.connect(eligible)
+        #expect(cloud.removalRetryHostId == "host-a")
+        #expect(fake.connectHostIds == ["host-a"])
+
+        fake.connectError = nil
+        fake.connectGateEnabled = false
+        let old = try #require(cloud.activeDevices.first { !$0.isCurrent })
+        // The shell dispatches the removal once and renders Core's projection;
+        // it never issues a second connect of its own.
+        await cloud.revokeDevice(old)
+
+        #expect(fake.revokedDeviceIds == ["client-old"])
+        #expect(
+            fake.connectHostIds == ["host-a", "host-a"],
+            "exactly one retry, performed by Core after the confirmed removal"
+        )
+        #expect(opened == ["host-a"])
+        #expect(cloud.removalRetryHostId == nil)
+        #expect(!cloud.isPresentingDevicesSheet)
     }
 
     @Test("a failed device read with no rows is unavailable, never the empty state")
@@ -263,13 +307,9 @@ struct CloudDeviceManagementTests {
 
         fake.connectError = nil
         fake.connectGateEnabled = false
-        fake.onRevokeCloudDevice = { id in
-            fake.devices.removeAll { $0.clientId == id }
-            fake.activeDeviceCount = 1
-            fake.hosts = [
-                CloudTestFixtures.host(id: "host-a", access: "ready"),
-                CloudTestFixtures.host(id: "host-b", access: "ready"),
-            ]
+        fake.onRevokeCloudDevice = { [weak fake] id in
+            fake?.devices.removeAll { $0.clientId == id }
+            fake?.activeDeviceCount = 1
         }
         let revoke = Task { await cloud.revokeDevice(old) }
         await fake.waitForDevicesRequest(3)
@@ -356,8 +396,6 @@ struct CloudDeviceManagementTests {
         cloud.openDevicesSheet()
         await fake.waitForDevicesRequest(1)
         await waitUntil { cloud.activeDevices.count == 2 }
-        cloud.pendingConnectHostAfterDeviceRemoval =
-            CloudTestFixtures.host(id: "host-a", access: "none")
         #expect(cloud.isPresentingDevicesSheet)
 
         fake.devicesError = SessionServiceError(.security)
@@ -365,7 +403,7 @@ struct CloudDeviceManagementTests {
 
         #expect(cloud.phase == .signedOut)
         #expect(!cloud.isPresentingDevicesSheet)
-        #expect(cloud.pendingConnectHostAfterDeviceRemoval == nil)
+        #expect(cloud.removalRetryHostId == nil)
         #expect(cloud.devices.isEmpty)
         #expect(cloud.devicesErrorCode == nil)
         #expect(cloud.devicesPresentation == .empty)
@@ -384,14 +422,12 @@ struct CloudDeviceManagementTests {
         cloud.openDevicesSheet()
         await fake.waitForDevicesRequest(1)
         await waitUntil { cloud.activeDevices.count == 1 }
-        cloud.pendingConnectHostAfterDeviceRemoval =
-            CloudTestFixtures.host(id: "host-a", access: "none")
 
         await cloud.signOut()
 
         #expect(cloud.phase == .signedOut)
         #expect(!cloud.isPresentingDevicesSheet)
-        #expect(cloud.pendingConnectHostAfterDeviceRemoval == nil)
+        #expect(cloud.removalRetryHostId == nil)
         #expect(cloud.devices.isEmpty)
         #expect(cloud.devicesErrorCode == nil)
         #expect(cloud.isLoadingDevices == false)

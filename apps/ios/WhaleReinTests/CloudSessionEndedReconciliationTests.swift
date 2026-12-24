@@ -146,10 +146,9 @@ struct CloudSessionEndedReconciliationTests {
         #expect(runtime.conversation == nil)
         #expect(cloud.phase.isSignedIn, "the signed-in account survives a Host pairing loss")
         #expect(cloud.account == account)
-        // Core's landing now owns the root transition, so the shell no longer
+        // Core's landing owns the root transition, so the shell no longer
         // re-reads the directory for it: the Cloud projection stays on the
         // account Core retained while the pairing is gone.
-        #expect(cloud.account == account)
     }
 
     @Test("a remote Standalone forget routes a paired runtime back to invitation")

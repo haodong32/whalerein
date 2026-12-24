@@ -106,6 +106,10 @@ final class FakeCloudAuthenticator: CloudWebAuthenticator {
 @MainActor
 final class FakeCloudAccountService: CloudAccountService {
     var account: CloudAccount?
+    /// Configured Cloud environment Core resolves from the opened instance.
+    var environment = "production"
+    /// Set when Core has an open authorization-code attempt.
+    var authInProgress = false
     var refreshAccount: CloudAccount?
     var refreshError: Error?
     var refreshGateEnabled = false
@@ -113,6 +117,16 @@ final class FakeCloudAccountService: CloudAccountService {
     var logoutPending = false
     var statusError: Error?
     var hosts: [CloudDirectoryHost] = []
+    /// Core's directory freshness: set by a completed read, cleared by a
+    /// failed read or an account transition.
+    var directoryFresh = false
+    /// Overrides the landing rule when a test scripts an explicit Core answer.
+    var landingOverride: CloudCoreLandingAction?
+    /// Computer Core projects as connecting.
+    var projectedConnectingHostId: String?
+    /// Device-quota connect retry Core holds, when a test scripts one.
+    var removalRetry: CloudRemovalRetry?
+    private(set) var lastConnect: CloudConnectResult?
     var signOutResult = true
     var signOutError: Error?
     var signOutGateEnabled = false
@@ -164,8 +178,59 @@ final class FakeCloudAccountService: CloudAccountService {
     private var pendingSignOut: Result<Void, Error>?
     private var signOutStartWaiters: [(Int, CheckedContinuation<Void, Never>)] = []
 
+    /// Core's projected Cloud state, modeled from this fake's scripted
+    /// responses. The real landing rule, freshness and retry sequence live in
+    /// Rust; this mirror only feeds the fake Core boundary, exactly like the
+    /// typed-access mirror above.
+    var cloudProjection: CloudCoreProjection {
+        CloudCoreProjection(
+            phase: account != nil ? .signedIn : (authInProgress ? .starting : .signedOut),
+            account: account,
+            logoutPending: logoutPending,
+            environment: environment,
+            directory: hosts,
+            directoryFresh: directoryFresh,
+            landing: landingOverride ?? Self.landing(for: hosts),
+            connectingHostId: projectedConnectingHostId,
+            removalRetry: removalRetry,
+            lastConnectHostId: lastConnect?.hostId,
+            devices: devices,
+            deviceLimit: deviceLimit,
+            activeDeviceCount: activeDeviceCount
+        )
+    }
+
+    /// Mirror of Core's one landing rule for the fake boundary.
+    static func landing(for hosts: [CloudDirectoryHost]) -> CloudCoreLandingAction {
+        let online = hosts.filter(\.online)
+        guard online.count == 1, let sole = online.first else { return .showPicker }
+        switch sole.access {
+        case .authorized: return .openAuthorized(hostId: sole.hostId)
+        case .eligible: return .autoConnect(hostId: sole.hostId)
+        case .unavailable: return .showPicker
+        }
+    }
+
+    /// Model Core's own account reset for a security failure.
+    private func coreWouldSignOut(_ error: Error) -> Bool {
+        (error as? SessionServiceError)?.code == .security
+    }
+
+    private func signOutLocally() {
+        account = nil
+        logoutPending = false
+        hosts = []
+        directoryFresh = false
+        devices = []
+        deviceLimit = 0
+        activeDeviceCount = 0
+        projectedConnectingHostId = nil
+        removalRetry = nil
+    }
+
     func cloudAuthStart() async throws -> CloudAuthAttempt {
         authStartRequestCount += 1
+        authInProgress = true
         if authStartGateEnabled {
             if let waiter = authStartStartedContinuation {
                 authStartStartedContinuation = nil
@@ -180,18 +245,28 @@ final class FakeCloudAccountService: CloudAccountService {
             }
         }
         if let authStartResult { return authStartResult }
+        authInProgress = false
         throw SessionServiceError(.unavailable)
     }
 
     func cloudAuthComplete(callbackURL: URL) async throws -> CloudAccount {
         authCompleteRequestCount += 1
-        if let authCompleteError { throw authCompleteError }
-        if let authCompleteResult { return authCompleteResult }
+        authInProgress = false
+        if let authCompleteError {
+            if coreWouldSignOut(authCompleteError) { signOutLocally() }
+            throw authCompleteError
+        }
+        if let authCompleteResult {
+            // A completed exchange binds the account, exactly like Core.
+            account = authCompleteResult
+            return authCompleteResult
+        }
         throw SessionServiceError(.unavailable)
     }
 
     func cloudAuthCancel() async {
         authCancelCount += 1
+        authInProgress = false
     }
 
     func waitForAuthStart() async {
@@ -223,7 +298,10 @@ final class FakeCloudAccountService: CloudAccountService {
     }
 
     func cloudStatus() async throws -> CloudAccountStatus {
-        if let statusError { throw statusError }
+        if let statusError {
+            if coreWouldSignOut(statusError) { signOutLocally() }
+            throw statusError
+        }
         return CloudAccountStatus(account: account, logoutPending: logoutPending)
     }
 
@@ -238,8 +316,14 @@ final class FakeCloudAccountService: CloudAccountService {
                 refreshContinuation = continuation
             }
         }
-        if let refreshError { throw refreshError }
-        if let refreshAccount { return refreshAccount }
+        if let refreshError {
+            if coreWouldSignOut(refreshError) { signOutLocally() }
+            throw refreshError
+        }
+        if let refreshAccount {
+            account = refreshAccount
+            return refreshAccount
+        }
         if let account { return account }
         throw SessionServiceError(.unavailable)
     }
@@ -285,9 +369,15 @@ final class FakeCloudAccountService: CloudAccountService {
             try await withCheckedThrowingContinuation { continuation in
                 signOutContinuation = continuation
             }
-            return signOutResult
         }
-        if let signOutError { throw signOutError }
+        if let signOutError {
+            if coreWouldSignOut(signOutError) { signOutLocally() }
+            throw signOutError
+        }
+        // A completed sign-out clears the local account even when Cloud still
+        // has to confirm the remote revocation (`logoutPending`).
+        signOutLocally()
+        logoutPending = !signOutResult
         return signOutResult
     }
 
@@ -323,7 +413,15 @@ final class FakeCloudAccountService: CloudAccountService {
                 hostsContinuations.append(continuation)
             }
         }
-        if let hostsError { throw hostsError }
+        if let hostsError {
+            if coreWouldSignOut(hostsError) {
+                signOutLocally()
+            } else {
+                directoryFresh = false
+            }
+            throw hostsError
+        }
+        directoryFresh = true
         return hosts
     }
 
@@ -351,17 +449,26 @@ final class FakeCloudAccountService: CloudAccountService {
         for (_, waiter) in started {
             waiter.resume()
         }
-        if let connectError { throw connectError }
+        if let connectError {
+            projectedConnectingHostId = nil
+            if (connectError as? SessionServiceError)?.code == .deviceQuotaExceeded {
+                removalRetry = CloudRemovalRetry(hostId: hostId, connecting: false)
+            }
+            if coreWouldSignOut(connectError) { signOutLocally() }
+            throw connectError
+        }
         if !connectGateEnabled {
-            return CloudConnectResult(
-                operationId: nil,
-                hostId: hostId,
-                deviceId: "device-1",
-                fingerprint: "fingerprint-1"
+            return applyConnect(
+                CloudConnectResult(
+                    operationId: nil,
+                    hostId: hostId,
+                    deviceId: "device-1",
+                    fingerprint: "fingerprint-1"
+                )
             )
         }
         if let pending = pendingConnectResults.removeValue(forKey: hostId) {
-            return pending
+            return applyConnect(pending)
         }
         return try await withCheckedThrowingContinuation { continuation in
             connectContinuations[hostId] = continuation
@@ -388,7 +495,7 @@ final class FakeCloudAccountService: CloudAccountService {
             fingerprint: "fingerprint-1"
         )
         if let continuation = connectContinuations.removeValue(forKey: resolvedHostId) {
-            continuation.resume(returning: resolved)
+            continuation.resume(returning: applyConnect(resolved))
         } else {
             pendingConnectResults[resolvedHostId] = resolved
         }
@@ -408,7 +515,10 @@ final class FakeCloudAccountService: CloudAccountService {
                 devicesContinuations.append(continuation)
             }
         }
-        if let devicesError { throw devicesError }
+        if let devicesError {
+            if coreWouldSignOut(devicesError) { signOutLocally() }
+            throw devicesError
+        }
         return CloudDeviceDirectory(
             devices: devices,
             limit: deviceLimit,
@@ -429,6 +539,12 @@ final class FakeCloudAccountService: CloudAccountService {
     ) {
         guard devicesContinuations.indices.contains(index) else { return }
         let continuation = devicesContinuations.remove(at: index)
+        // Core's successful read becomes the projected device list.
+        if case .success(let directory) = result {
+            devices = directory.devices
+            deviceLimit = directory.limit
+            activeDeviceCount = directory.activeCount
+        }
         continuation.resume(with: result)
     }
 
@@ -445,7 +561,25 @@ final class FakeCloudAccountService: CloudAccountService {
             }
         }
         if let revokeDeviceError { throw revokeDeviceError }
+        devices.removeAll { $0.clientId == clientId }
+        activeDeviceCount = UInt32(devices.filter(\.isActive).count)
         onRevokeCloudDevice?(clientId)
+        // Core retries a held device-quota connect inside the confirmed
+        // removal. Model that so the fake boundary matches the real sequence.
+        if let retry = removalRetry {
+            removalRetry = nil
+            // Core retries through its connect path, so the fake records the
+            // backend call just like any other connect.
+            connectHostIds.append(retry.hostId)
+            _ = try? applyConnect(
+                CloudConnectResult(
+                    operationId: nil,
+                    hostId: retry.hostId,
+                    deviceId: "device-1",
+                    fingerprint: "fingerprint-1"
+                )
+            )
+        }
     }
 
     func waitForRevokeStart(count: Int = 1) async {
@@ -466,7 +600,42 @@ final class FakeCloudAccountService: CloudAccountService {
     func removeCloudHost(hostId: String) async throws {
         removedHostIds.append(hostId)
         if let removeHostError { throw removeHostError }
+        hosts.removeAll { $0.hostId == hostId }
+        directoryFresh = true
         onRemoveCloudHost?(hostId)
+    }
+
+    /// Model Core's post-connect directory refresh: the confirmed grant turns
+    /// the row authorized, so the landing rule now answers `openAuthorized`.
+    @discardableResult
+    private func applyConnect(_ result: CloudConnectResult) -> CloudConnectResult {
+        projectedConnectingHostId = nil
+        removalRetry = nil
+        // Core's landing rule is recomputed over the refreshed directory; a
+        // scripted landing is only the pre-connect answer.
+        landingOverride = nil
+        lastConnect = result
+        hosts = hosts.map { host in
+            guard host.hostId == result.hostId else { return host }
+            return CloudDirectoryHost(
+                hostId: host.hostId,
+                displayName: host.displayName,
+                enrolled: true,
+                online: host.online,
+                presence: host.presence,
+                observation: host.observation,
+                enrollmentState: "enrolled",
+                pairingEligible: host.pairingEligible,
+                deviceAccess: "granted",
+                access: .authorized(online: host.online),
+                agentCount: host.agentCount,
+                connectedClients: host.connectedClients,
+                summaryObservedAtUnixMs: host.summaryObservedAtUnixMs,
+                summaryStale: host.summaryStale
+            )
+        }
+        directoryFresh = true
+        return result
     }
 }
 

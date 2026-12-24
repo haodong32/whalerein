@@ -3,8 +3,8 @@
 // Core owns the truth table (`CloudHostAccess::classify`, covered by a
 // table-driven Rust test) and projects one typed value per directory row. The
 // Swift layer only maps that value exhaustively, so it can no longer drift from
-// Central's device-grant rules. This suite pins the mapping and the landing
-// decisions that consume it.
+// Central's device-grant rules. This suite pins the mapping; the landing rule
+// itself lives in Rust (`CloudLandingAction::classify`).
 
 import Foundation
 import Testing
@@ -156,20 +156,81 @@ struct CloudDirectoryAccessTests {
         #expect(revokedOnline.access == .unavailable)
         #expect(CloudSignInModel.isHostOnline(revokedOnline) == true)
     }
+}
 
-    @MainActor
-    @Test("landingRoute auto-opens or auto-connects a sole online host and shows picker otherwise")
-    func landingRouteDecisions() {
-        let onlineAuth = host(access: .authorized(online: true))
-        let onlineEligible = host(access: .eligible(online: true), enrolled: false, eligible: true)
-        let onlineUnavailable = host(access: .unavailable, eligible: false)
-        let offlineHost = host(access: .authorized(online: false), online: false)
+/// The landing decision is Core's. These tests script each `CloudCoreLandingAction`
+/// the projection can carry and assert the presentation performs exactly that
+/// action — and nothing when Core says the picker.
+@Suite("Cloud landing projection")
+@MainActor
+struct CloudLandingProjectionTests {
+    private func model(
+        landing: CloudCoreLandingAction,
+        hosts: [CloudDirectoryHost]
+    ) -> (cloud: CloudSignInModel, fake: FakeCloudAccountService) {
+        let fake = FakeCloudAccountService()
+        fake.account = CloudTestFixtures.account
+        fake.landingOverride = landing
+        fake.connectGateEnabled = false
+        fake.hosts = hosts
+        let cloud = CloudTestFixtures.model(fake)
+        return (cloud, fake)
+    }
 
-        #expect(CloudSignInModel.landingRoute(for: [onlineAuth, offlineHost]) == .openAuthorized(onlineAuth))
-        #expect(CloudSignInModel.landingRoute(for: [onlineEligible, offlineHost]) == .autoConnect(onlineEligible))
-        #expect(CloudSignInModel.landingRoute(for: [onlineAuth, onlineEligible]) == .showPicker)
-        #expect(CloudSignInModel.landingRoute(for: [onlineUnavailable]) == .showPicker)
-        #expect(CloudSignInModel.landingRoute(for: [offlineHost]) == .showPicker)
-        #expect(CloudSignInModel.landingRoute(for: []) == .showPicker)
+    @Test("Core's openAuthorized landing opens that computer without a connect")
+    func openAuthorizedLandingOpens() async throws {
+        let host = CloudTestFixtures.host(id: "host-a", access: "ready")
+        let (cloud, fake) = model(landing: .openAuthorized(hostId: "host-a"), hosts: [host])
+        var opened: [String] = []
+        cloud.onOpenHost = { opened.append($0) }
+
+        await cloud.restore()
+
+        #expect(opened == ["host-a"])
+        #expect(cloud.autoOpenedHostId == "host-a")
+        #expect(fake.connectHostIds.isEmpty)
+    }
+
+    @Test("Core's autoConnect landing connects that computer and opens the confirmed row")
+    func autoConnectLandingConnects() async throws {
+        let host = CloudTestFixtures.host(id: "host-a", access: "none")
+        let (cloud, fake) = model(landing: .autoConnect(hostId: "host-a"), hosts: [host])
+        var opened: [String] = []
+        cloud.onOpenHost = { opened.append($0) }
+
+        await cloud.restore()
+
+        #expect(fake.connectHostIds == ["host-a"])
+        #expect(opened == ["host-a"])
+    }
+
+    @Test("Core's showPicker landing performs no action")
+    func showPickerLandingDoesNothing() async throws {
+        let hosts = [
+            CloudTestFixtures.host(id: "host-a", access: "ready"),
+            CloudTestFixtures.host(id: "host-b", access: "none"),
+        ]
+        let (cloud, fake) = model(landing: .showPicker, hosts: hosts)
+        var opened: [String] = []
+        cloud.onOpenHost = { opened.append($0) }
+
+        await cloud.restore()
+
+        #expect(opened.isEmpty)
+        #expect(fake.connectHostIds.isEmpty)
+        #expect(cloud.directory.hosts.count == 2)
+    }
+
+    @Test("a stale directory never acts on a landing action")
+    func staleDirectoryDoesNotLand() async throws {
+        let host = CloudTestFixtures.host(id: "host-a", access: "ready")
+        let (cloud, fake) = model(landing: .openAuthorized(hostId: "host-a"), hosts: [host])
+        fake.directoryFresh = false
+        var opened: [String] = []
+        cloud.onOpenHost = { opened.append($0) }
+
+        await cloud.applyShellRestore(allowAutoRoute: true)
+
+        #expect(opened.isEmpty, "Core marks a stale directory not fresh; the shell must not land")
     }
 }

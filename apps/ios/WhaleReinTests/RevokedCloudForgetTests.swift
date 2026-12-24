@@ -122,15 +122,11 @@ struct RevokedInstallationForgetTests {
         let account = try #require(runtime.cloudSignIn?.account)
         let cloud = try #require(runtime.cloudSignIn)
 
-        // An authorization failure while connecting (or loading the directory)
-        // ends the model's Cloud session and raises the revoked state. Core
-        // then clears the local identity and revoked block on ForgetLocalDevice
-        // while retaining the signed-in Cloud account.
-        cloud.endAuthorizedSession()
+        // The installation is globally revoked, so the shell raises its revoked
+        // state. Core keeps the Cloud account signed in; ForgetLocalDevice
+        // clears only the local identity and revoked block.
         runtime.enterRevoked()
-        #expect(cloud.account == nil)
-        #expect(cloud.errorCode == .revoked)
-        #expect(cloud.logoutPending)
+        #expect(cloud.account == account)
         #expect(runtime.isRevoked)
 
         await runtime.forgetAfterRevocation()
@@ -164,8 +160,7 @@ struct RevokedCloudRecoveryModelTests {
         let cloud = CloudTestFixtures.model(fake)
         // The model is still signed in with a loaded directory when the Host
         // reports the revocation (observed through the shell access state).
-        cloud.apply(.restored(account: CloudTestFixtures.account, logoutPending: false))
-        cloud.apply(.directoryLoaded(fake.hosts))
+        await cloud.restore(allowAutoRoute: false)
         #expect(cloud.phase.isSignedIn)
         #expect(cloud.directory.hosts.map(\.hostId) == ["host-stale"])
 
@@ -192,13 +187,17 @@ struct RevokedCloudRecoveryModelTests {
         fake.account = CloudTestFixtures.account
         fake.hosts = []
         let cloud = CloudTestFixtures.model(fake)
-        cloud.apply(.restored(account: CloudTestFixtures.account, logoutPending: false))
-        cloud.apply(.directoryLoaded([]))
-        cloud.endAuthorizedSession()
-        #expect(cloud.account == nil)
-        #expect(cloud.errorCode == .revoked)
-        #expect(cloud.logoutPending)
+        await cloud.restore(allowAutoRoute: false)
+        #expect(cloud.phase.isSignedIn)
 
+        // Core answers a lost session with a signed-out projection; the
+        // presentation follows it instead of classifying the error itself.
+        fake.account = nil
+        cloud.applyShellDirectory()
+        #expect(cloud.account == nil)
+        #expect(cloud.phase == .signedOut)
+
+        fake.account = CloudTestFixtures.account
         fake.hosts = [CloudTestFixtures.host(id: "host-a", access: "none")]
         await cloud.resumeAfterDeviceReset()
 

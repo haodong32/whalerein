@@ -1,124 +1,75 @@
-// Directory browsing, connect and host-open presentation for
+// Directory browsing, landing, connect and host-open presentation for
 // `CloudSignInModel`. Split out of the main file to keep both inside the
-// architecture gate's per-file budget; access is module-internal because the
-// state machine lives in `CloudSignInModel.swift`.
+// architecture gate's per-file budget; the sign-in glue and the projection
+// sync live in `CloudSignInModel.swift`.
+//
+// Core owns the landing rule (`CloudSnapshot.landing`), directory freshness,
+// the confirmed connect and the device-quota retry. This extension performs
+// Core's landing decision, renders the device-management sheet and dispatches
+// user intents; it never sequences a retry or derives a Host decision.
 
 import Foundation
 
 @MainActor
 extension CloudSignInModel {
 
-    /// Cold start seeds from Core's cache-first shell publish instead of
-    /// re-reading `/client/me` and the directory: the dispatch that publishes
-    /// the cached Hosts carries the retained account and, once the control
-    /// branch lands, the Cloud directory in the same projection.
-    func applyShellRestore(
-        account: CloudAccount?,
-        logoutPending: Bool,
-        directory hosts: [CloudDirectoryHost],
-        allowAutoRoute: Bool
-    ) async {
-        guard prepareForShellRestore() else { return }
-        let epoch = connectionEpoch
-        apply(.restored(account: account, logoutPending: logoutPending))
-        guard let account else { return }
-        if !hosts.isEmpty {
-            apply(.directoryLoaded(hosts))
-        }
-        guard allowAutoRoute, !hasAttemptedAutoRoute, !hosts.isEmpty else { return }
-        hasAttemptedAutoRoute = true
-        switch Self.landingRoute(for: hosts) {
-        case .openAuthorized(let host):
-            autoOpenedHostId = host.hostId
-            onOpenHost?(host.hostId)
-        case .autoConnect(let host):
-            let token = autoConnectGeneration
-            autoConnectingHostName = host.displayName.isEmpty ? host.hostId : host.displayName
-            await connect(host, autoRouteToken: token)
-            if connectionIsCurrent(epoch: epoch, account: account) {
-                autoConnectingHostName = nil
-            }
-        case .showPicker:
-            break
-        }
-    }
-
-    /// Apply the Cloud directory from a newer shell publish. A user-initiated
-    /// directory read that is already fresh or in flight owns the state.
-    func applyShellDirectory(_ hosts: [CloudDirectoryHost]) {
-        guard !isSigningOut, phase.isSignedIn else { return }
-        guard !hosts.isEmpty, !state.directoryRefreshing, !state.directoryFresh else { return }
-        apply(.directoryLoaded(hosts))
-    }
-
     static func isHostOnline(_ host: CloudDirectoryHost) -> Bool {
         host.online
     }
 
-    static func landingRoute(for hosts: [CloudDirectoryHost]) -> CloudLandingRoute {
-        let onlineHosts = hosts.filter(isHostOnline)
-        guard onlineHosts.count == 1, let sole = onlineHosts.first else {
-            return .showPicker
-        }
-        switch sole.access {
-        case .authorized:
-            return .openAuthorized(sole)
-        case .eligible(online: true):
-            return .autoConnect(sole)
-        case .eligible, .unavailable:
-            return .showPicker
+    /// Perform Core's landing decision once for the current projection.
+    ///
+    /// A completed directory read is the only landing trigger, so a failed
+    /// connect cannot loop: Core decides, the presentation acts once.
+    func land() async {
+        guard projection.phase == .signedIn, projection.directoryFresh else { return }
+        switch projection.landing {
+        case .showPicker:
+            return
+        case .openAuthorized(let hostId):
+            guard let host = projection.directory.first(where: { $0.hostId == hostId }) else {
+                return
+            }
+            open(hostId: host.hostId)
+        case .autoConnect(let hostId):
+            guard let host = projection.directory.first(where: { $0.hostId == hostId }) else {
+                return
+            }
+            let token = autoRouteFence
+            autoConnectingHostName = Self.displayLabel(for: host)
+            await connect(host)
+            guard stillCurrent(), autoRouteFence == token else { return }
+            autoConnectingHostName = nil
         }
     }
 
-    func showAllHosts() {
-        guard !isSigningOut else { return }
-        autoConnectingHostName = nil
-        autoConnectGeneration &+= 1
-    }
-
+    /// Refresh Core's Cloud directory.
+    ///
+    /// `allowAutoRoute` is set only by the launch/sign-in entry points: they act
+    /// on the projection the read publishes. A pushed projection
+    /// (`applyShellDirectory`) never routes on its own.
     func loadDirectory(allowAutoRoute: Bool = false) async {
-        guard !isSigningOut, let account = phase.account else { return }
-        let epoch = connectionEpoch
-        directoryGeneration &+= 1
-        let directory = directoryGeneration
-        apply(.directoryStarted)
+        guard !isSigningOut, projection.phase == .signedIn else { return }
+        isRefreshingDirectory = true
+        defer { isRefreshingDirectory = false }
         do {
-            let hosts = try await service.cloudHosts()
-            guard stillCurrent(),
-                  connectionEpoch == epoch,
-                  directoryGeneration == directory,
-                  phase.account == account
-            else { return }
-            apply(.directoryLoaded(hosts))
-            if allowAutoRoute && !hasAttemptedAutoRoute {
-                hasAttemptedAutoRoute = true
-                switch Self.landingRoute(for: hosts) {
-                case .openAuthorized(let host):
-                    autoOpenedHostId = host.hostId
-                    onOpenHost?(host.hostId)
-                case .autoConnect(let host):
-                    let token = autoConnectGeneration
-                    autoConnectingHostName = host.displayName.isEmpty ? host.hostId : host.displayName
-                    await connect(host, autoRouteToken: token)
-                    if connectionIsCurrent(epoch: epoch, account: account) {
-                        autoConnectingHostName = nil
-                    }
-                case .showPicker:
-                    break
-                }
+            _ = try await service.cloudHosts()
+            guard stillCurrent() else { return }
+            if syncProjection() {
+                onSignedOut?()
+                return
             }
+            errorCode = nil
+            guard allowAutoRoute, projection.phase == .signedIn else { return }
+            await land()
         } catch {
-            guard stillCurrent(),
-                  connectionEpoch == epoch,
-                  directoryGeneration == directory,
-                  phase.account == account
-            else { return }
-            let code = Self.code(for: error)
-            if Self.isAuthorizationFailure(code) {
-                endAuthorizedSession()
-            } else {
-                apply(.directoryFailed(code))
+            guard stillCurrent() else { return }
+            if syncProjection() {
+                onSignedOut?()
+                return
             }
+            guard projection.phase == .signedIn else { return }
+            errorCode = Self.code(for: error)
         }
     }
 
@@ -126,209 +77,234 @@ extension CloudSignInModel {
     /// the open callback; connecting is a separate Core-confirmed action.
     func openHost(_ host: CloudDirectoryHost) {
         guard !isSigningOut,
-              state.directoryFresh,
-              case .signedIn = phase,
-              case .authorized = host.access,
-              let current = directory.hosts.first(where: {
-                  $0.hostId == host.hostId
-              }),
-              case .authorized = current.access
+              projection.phase == .signedIn,
+              projection.directoryFresh,
+              case .authorized = Self.access(of: host.hostId, in: projection.directory)
         else { return }
-        autoConnectGeneration &+= 1
-        hostOpenGeneration &+= 1
-        autoOpenedHostId = host.hostId
-        onOpenHost?(host.hostId)
+        open(hostId: host.hostId)
     }
 
-    /// Connects an eligible computer through Core and opens it as soon as Core
-    /// confirms enrollment and the device grant.
-    func connect(_ host: CloudDirectoryHost, autoRouteToken: UInt64? = nil) async {
+    /// The user asked for the full picker: stop rendering auto-connect progress
+    /// and invalidate its open callback. Core still owns the connect.
+    func showAllHosts() {
+        guard !isSigningOut else { return }
+        autoRouteFence &+= 1
+        autoConnectingHostName = nil
+    }
+
+    /// Connects an eligible computer through Core and opens it once Core's
+    /// projection reports the confirmed grant.
+    func connect(_ host: CloudDirectoryHost) async {
         guard !isSigningOut,
-              state.directoryFresh,
-              case .signedIn(let account) = phase,
-              let current = directory.hosts.first(where: {
-                  $0.hostId == host.hostId
-              }),
-              current.access == .eligible(online: true)
+              projection.phase == .signedIn,
+              projection.directoryFresh,
+              isConnectingHostId == nil,
+              Self.access(of: host.hostId, in: projection.directory) == .eligible(online: true)
         else { return }
-        guard isConnectingHostId == nil else { return }
-        let epoch = connectionEpoch
-        let openGeneration = hostOpenGeneration
-        apply(.connectStarted(host.hostId))
+        let epoch = autoRouteFence
+        connectingHostId = host.hostId
+        errorCode = nil
+        defer { connectingHostId = nil }
         do {
-            let confirmed = try await service.connectCloud(hostId: host.hostId)
-            guard connectionIsCurrent(epoch: epoch, account: account) else {
+            _ = try await service.connectCloud(hostId: host.hostId)
+            guard stillCurrent() else { return }
+            if syncProjection() {
+                onSignedOut?()
                 return
             }
-            await loadDirectory(allowAutoRoute: false)
-            guard connectionIsCurrent(epoch: epoch, account: account) else {
-                return
-            }
-            apply(.connectFinished)
-            guard state.directoryFresh,
-                  confirmed.hostId == host.hostId,
-                  let current = directory.hosts.first(where: {
-                      $0.hostId == confirmed.hostId
-                  })
-            else {
-                return
-            }
-            if case .unavailable = current.access { return }
-            if let autoRouteToken, autoRouteToken != autoConnectGeneration {
-                return
-            }
-            guard openGeneration == hostOpenGeneration else { return }
-            if autoRouteToken != nil {
-                autoOpenedHostId = host.hostId
-            }
-            onOpenHost?(host.hostId)
+            // Core refreshed the directory after the confirmed grant; opening
+            // is the same landing rule over the new projection.
+            guard autoRouteFence == epoch,
+                  case .openAuthorized(let hostId) = projection.landing,
+                  hostId == host.hostId
+            else { return }
+            open(hostId: hostId)
         } catch {
-            guard connectionIsCurrent(epoch: epoch, account: account) else {
+            guard stillCurrent() else { return }
+            if syncProjection() {
+                onSignedOut?()
                 return
             }
             let code = Self.code(for: error)
-            if Self.isAuthorizationFailure(code) {
-                endAuthorizedSession()
-            } else {
-                apply(.connectFailed(code))
-                if code == .deviceQuotaExceeded {
-                    pendingConnectHostAfterDeviceRemoval = host
-                    isPresentingDevicesSheet = true
-                    Task { await loadDevices() }
-                }
+            errorCode = code
+            if code == .deviceQuotaExceeded {
+                // Core remembers the computer and retries the connect once the
+                // user removes a device; this only opens the recovery sheet.
+                // The device read must not block the connect's result.
+                isPresentingDevicesSheet = true
+                Task { await loadDevices() }
             }
         }
     }
 
+    // MARK: - Device management
+
     func resetDeviceManagementState() {
-        devicesGeneration &+= 1
-        devices = []
-        deviceLimit = 0
-        activeDeviceCount = 0
+        devicesFence &+= 1
         isLoadingDevices = false
         revokingDeviceId = nil
         devicesErrorCode = nil
         isPresentingDevicesSheet = false
-        pendingConnectHostAfterDeviceRemoval = nil
         removingHostId = nil
     }
 
-    /// Active devices shown by the signed-in device sheet.
-    var activeDevices: [CloudClientDevice] {
-        devices.filter(\.isActive)
-    }
-
-    /// What the signed-in device sheet renders for the current read state.
-    /// A failed read with no rows is `unavailable`, never `empty`, so an
-    /// offline or failing directory does not masquerade as an empty workspace.
-    var devicesPresentation: CloudDevicesPresentation {
-        if !activeDevices.isEmpty { return .list }
-        if let devicesErrorCode { return .unavailable(devicesErrorCode) }
-        return isLoadingDevices ? .loading : .empty
-    }
-
     func openDevicesSheet() {
-        guard case .signedIn = phase, !isSigningOut else { return }
+        guard projection.phase == .signedIn, !isSigningOut else { return }
         isPresentingDevicesSheet = true
         Task { await loadDevices() }
     }
 
     func loadDevices() async {
-        _ = await fetchDevices()
-    }
-
-    /// Reads the signed-in device directory and publishes it only while this is
-    /// still the newest device read for the current connection and account.
-    ///
-    /// Returns the read directory when it was applied; a superseded or fenced
-    /// read returns nil. Revocation-triggered refreshes use the same fence as
-    /// plain refreshes so a slow pre-revoke response can never overwrite a
-    /// post-revoke list or clear a newer read's loading state.
-    @discardableResult
-    private func fetchDevices() async -> CloudDeviceDirectory? {
-        guard case .signedIn(let account) = phase, !isSigningOut else { return nil }
-        let epoch = connectionEpoch
-        devicesGeneration &+= 1
-        let generation = devicesGeneration
+        guard projection.phase == .signedIn, !isSigningOut else { return }
+        devicesFence &+= 1
+        let fence = devicesFence
         isLoadingDevices = true
         devicesErrorCode = nil
         do {
-            let directory = try await service.cloudDevices()
-            guard connectionIsCurrent(epoch: epoch, account: account),
-                  devicesGeneration == generation
-            else { return nil }
-            devices = directory.devices
-            deviceLimit = directory.limit
-            activeDeviceCount = directory.activeCount
+            _ = try await service.cloudDevices()
+            guard stillCurrent(), devicesFence == fence else { return }
             isLoadingDevices = false
-            return directory
-        } catch {
-            guard connectionIsCurrent(epoch: epoch, account: account),
-                  devicesGeneration == generation
-            else { return nil }
-            isLoadingDevices = false
-            let code = Self.code(for: error)
-            if Self.isAuthorizationFailure(code) {
+            if syncProjection() {
                 isPresentingDevicesSheet = false
-                endAuthorizedSession()
-            } else {
-                devicesErrorCode = code
+                onSignedOut?()
             }
-            return nil
+        } catch {
+            guard stillCurrent(), devicesFence == fence else { return }
+            isLoadingDevices = false
+            if syncProjection() {
+                isPresentingDevicesSheet = false
+                onSignedOut?()
+                return
+            }
+            guard projection.phase == .signedIn else { return }
+            devicesErrorCode = Self.code(for: error)
         }
     }
 
+    /// Revoke one signed-in device.
+    ///
+    /// When Core holds a device-quota connect retry, this dispatch is the whole
+    /// recovery: Core retries the connect inside the confirmed removal and
+    /// publishes the result. The presentation only renders progress and acts on
+    /// the resulting landing projection.
     func revokeDevice(_ device: CloudClientDevice) async {
-        guard case .signedIn(let account) = phase, !isSigningOut else { return }
-        guard revokingDeviceId == nil else { return }
-        let epoch = connectionEpoch
+        guard projection.phase == .signedIn, !isSigningOut, revokingDeviceId == nil else {
+            return
+        }
         revokingDeviceId = device.clientId
         devicesErrorCode = nil
-        defer { revokingDeviceId = nil }
+        // Core performs the held retry inside the confirmed removal. Capture
+        // the computer it will reconnect so this can open the result.
+        let retryHostId = projection.removalRetry?.hostId
+        if let retryHostId {
+            // Show the held retry as an in-progress connect while the removal
+            // and Core's retry run. The sequence itself stays in Core.
+            autoConnectingHostName = Self.displayLabel(
+                forHostId: retryHostId,
+                in: projection.directory
+            )
+        }
+        defer {
+            revokingDeviceId = nil
+            autoConnectingHostName = nil
+        }
+        devicesFence &+= 1
+        let fence = devicesFence
         do {
             try await service.revokeCloudDevice(clientId: device.clientId)
-            guard connectionIsCurrent(epoch: epoch, account: account) else { return }
-            // The post-revoke list goes through the shared device fence: a
-            // slower pre-revoke refresh that returns later is dropped.
-            _ = await fetchDevices()
-            guard connectionIsCurrent(epoch: epoch, account: account) else { return }
-            if let pendingHost = pendingConnectHostAfterDeviceRemoval,
-               deviceLimit == 0 || activeDeviceCount < deviceLimit
-            {
-                pendingConnectHostAfterDeviceRemoval = nil
+            guard stillCurrent() else { return }
+            if syncProjection() {
                 isPresentingDevicesSheet = false
-                await connect(pendingHost)
+                onSignedOut?()
+                return
+            }
+            guard devicesFence == fence else { return }
+            _ = await refreshDevicesQuietly()
+            isLoadingDevices = false
+            guard stillCurrent(), devicesFence == fence else { return }
+            guard let retryHostId, projection.removalRetry == nil else { return }
+            isPresentingDevicesSheet = false
+            // Core retried the held connect; open exactly that computer once
+            // Core reports it confirmed.
+            if projection.lastConnectHostId == retryHostId,
+               projection.directoryFresh,
+               case .authorized = Self.access(of: retryHostId, in: projection.directory) {
+                open(hostId: retryHostId)
             }
         } catch {
-            guard connectionIsCurrent(epoch: epoch, account: account) else { return }
-            let code = Self.code(for: error)
-            if Self.isAuthorizationFailure(code) {
+            guard stillCurrent(), devicesFence == fence else { return }
+            if syncProjection() {
                 isPresentingDevicesSheet = false
-                endAuthorizedSession()
-            } else {
-                devicesErrorCode = code
+                onSignedOut?()
+                return
             }
+            guard projection.phase == .signedIn else { return }
+            devicesErrorCode = Self.code(for: error)
         }
     }
 
     func removeHost(_ host: CloudDirectoryHost) async {
-        guard case .signedIn(let account) = phase, !isSigningOut else { return }
-        guard removingHostId == nil else { return }
-        let epoch = connectionEpoch
+        guard projection.phase == .signedIn, !isSigningOut, removingHostId == nil else {
+            return
+        }
         removingHostId = host.hostId
         defer { removingHostId = nil }
         do {
             try await service.removeCloudHost(hostId: host.hostId)
-            guard connectionIsCurrent(epoch: epoch, account: account) else { return }
-            await loadDirectory(allowAutoRoute: false)
-        } catch {
-            guard connectionIsCurrent(epoch: epoch, account: account) else { return }
-            let code = Self.code(for: error)
-            if Self.isAuthorizationFailure(code) {
-                endAuthorizedSession()
-            } else {
-                apply(.errorRaised(code))
+            guard stillCurrent() else { return }
+            if syncProjection() {
+                onSignedOut?()
+                return
             }
+            await loadDirectory()
+        } catch {
+            guard stillCurrent() else { return }
+            if syncProjection() {
+                onSignedOut?()
+                return
+            }
+            guard projection.phase == .signedIn else { return }
+            errorCode = Self.code(for: error)
         }
+    }
+
+    // MARK: - Internals
+
+    /// Called by `land`/`connect` after Core confirms the grant.
+    private func open(hostId: String) {
+        autoRouteFence &+= 1
+        autoOpenedHostId = hostId
+        onOpenHost?(hostId)
+    }
+
+    /// Refresh the device list for the recovery flow without surfacing a second
+    /// error over the removal result.
+    private func refreshDevicesQuietly() async -> Bool {
+        do {
+            _ = try await service.cloudDevices()
+            guard stillCurrent() else { return false }
+            if syncProjection() { onSignedOut?() }
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private static func access(
+        of hostId: String,
+        in directory: [CloudDirectoryHost]
+    ) -> CloudHostAccess? {
+        directory.first(where: { $0.hostId == hostId })?.access
+    }
+
+    private static func displayLabel(for host: CloudDirectoryHost) -> String {
+        host.displayName.isEmpty ? host.hostId : host.displayName
+    }
+
+    private static func displayLabel(
+        forHostId hostId: String,
+        in directory: [CloudDirectoryHost]
+    ) -> String {
+        directory.first(where: { $0.hostId == hostId }).map(displayLabel(for:)) ?? hostId
     }
 }
