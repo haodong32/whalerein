@@ -626,13 +626,6 @@ def _bucket_section(bucket, records):
     )
 
 
-def _kind_breakdown(records):
-    counts = Counter(record["kind"] for record in records)
-    return " · ".join(
-        f"{KIND_SHORT[kind]} {counts.get(kind, 0)}" for kind in KINDS if kind in counts
-    )
-
-
 def _status_breakdown(records):
     counts = Counter(record["status"] for record in records)
     changed = counts.get("changed", 0) + counts.get("failed", 0)

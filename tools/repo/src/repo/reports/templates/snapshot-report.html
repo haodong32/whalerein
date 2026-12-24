@@ -497,16 +497,6 @@ body[data-size="l"] { --flow-h:430px; --flow-w:244px; --flow-desktop-w:380px; }
 .flow-sheet-chip:hover { background:var(--color-base-200);
   border-color:color-mix(in oklab, var(--color-base-content) 30%, transparent); }
 .flow-sheet-glyph { opacity:.55; font-size:.75rem; }
-.flow-connector { flex:0 0 88px; display:flex; flex-direction:column;
-  align-items:center; justify-content:center; gap:4px;
-  margin-top:calc(var(--flow-h,340px) * 0.48); padding:0 6px;
-  color:color-mix(in oklab, var(--color-base-content) 42%, transparent); }
-.flow-edge-label { padding:2px 8px; border-radius:999px;
-  border:1px solid var(--color-base-300); background:var(--color-base-100);
-  color:var(--color-base-content); font-size:.625rem; font-weight:600;
-  text-align:center; white-space:nowrap; max-width:96px; overflow:hidden;
-  text-overflow:ellipsis; box-shadow:0 2px 6px rgba(0,0,0,.05); }
-.flow-connector-svg { width:64px; height:16px; display:block; }
 /* Lightbox continuity sections inside inspector */
 .lb-continuity { display:flex; flex-direction:column; gap:14px; font-size:.75rem; }
 .lb-cont-row { display:flex; flex-direction:column; gap:6px; }
@@ -787,7 +777,7 @@ $sections
         // Cubic Bezier midpoint at t=0.5.
         midX = 0.125 * x1 + 0.375 * cx1 + 0.375 * cx2 + 0.125 * x2;
         midY = 0.125 * y1 + 0.375 * y1 + 0.375 * y2 + 0.125 * y2;
-        angle = Math.atan2(y2 - y2, x2 - cx2);
+        angle = goingRight ? 0 : Math.PI;
       }
       var path = document.createElementNS(NS, 'path');
       path.setAttribute('d', d);
@@ -1393,7 +1383,6 @@ $sections
   });
 
   var lightbox = byId('lightbox');
-  var lbShell = lightbox ? lightbox.querySelector('.lb-shell') : null;
   var stage = byId('lb-stage');
   var continuityNode = byId('lb-continuity');
   var titleNode = byId('lb-title');
@@ -1518,13 +1507,16 @@ $sections
     updateDownload(source);
   }
 
-  function jumpLightboxTo(anchor) {
-    var target = byAnchor.get(anchor);
+  function selectLightboxItem(target) {
     if (!target) return;
     current = target;
     currentView = (current.status === 'changed' || current.status === 'failed') &&
       (current.actual || current.diff) ? 'actual' : 'single';
     renderLightbox();
+  }
+
+  function jumpLightboxTo(anchor) {
+    selectLightboxItem(byAnchor.get(anchor));
   }
 
   function renderContinuity(item) {
@@ -1609,7 +1601,6 @@ $sections
       });
     }
     continuityNode.hidden = !hasRows;
-    if (lbShell) lbShell.dataset.hasContinuity = hasRows ? 'true' : 'false';
   }
 
   function renderLightbox() {
@@ -1677,10 +1668,7 @@ $sections
         });
       }
     }
-    current = item;
-    currentView = (item.status === 'changed' || item.status === 'failed') &&
-      (item.actual || item.diff) ? 'actual' : 'single';
-    renderLightbox();
+    selectLightboxItem(item);
     if (!lightbox.open) lightbox.showModal();
   }
 
@@ -1689,10 +1677,7 @@ $sections
     var position = orderedAnchors.indexOf(current.anchor);
     var next = position + delta;
     if (next >= 0 && next < orderedAnchors.length) {
-      current = byAnchor.get(orderedAnchors[next]);
-      currentView = (current.status === 'changed' || current.status === 'failed') &&
-        (current.actual || current.diff) ? 'actual' : 'single';
-      renderLightbox();
+      selectLightboxItem(byAnchor.get(orderedAnchors[next]));
     }
   }
 
