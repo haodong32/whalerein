@@ -5,11 +5,6 @@ import Foundation
 import Network
 import WhaleReinMobile
 
-private struct PairingLifecycle: Equatable {
-    let epoch: UInt64
-    let generation: UInt64
-}
-
 @MainActor
 extension AppRuntime {
     func start() async {
@@ -625,31 +620,7 @@ extension AppRuntime {
             newBridge?.shell?.lastSession?.hostId
                 ?? newBridge?.shell?.defaultHost
         )
-        pairing = PairingModel(bridge: newBridge)
-        diagnostics = DiagnosticsModel(
-            bridge: newBridge,
-            appVersion: environment.appVersion,
-            stagingDirectory: AppStorageLocations.diagnosticsStagingDirectory(
-                in: rootDir,
-                instanceId: active.id
-            )
-        )
-        settings = SettingsModel(
-            bridge: newBridge,
-            appVersion: environment.appVersion,
-            dataDirectory: rootDir,
-            isStaging: options.staging || active.environment == .staging,
-            isFixtureBacked: false,
-            onDeviceReset: {},
-            appLog: appLog
-        )
-        standaloneHosts = StandaloneHostsModel(
-            bridge: newBridge,
-            hasCA: active.hasStandaloneCA
-        )
-        accountSettings = newBridge != nil ? AccountSettingsModel(bridge: newBridge) : nil
-        cloudSignIn = makeCloudSignIn(bridge: newBridge, instance: active)
-        installCallbacks()
+        rebuildActivationModels(for: active, bridge: newBridge)
         await launchRestore()
         reconcileSceneAfterRuntimeReplacement(generation: generation)
         return true
@@ -666,7 +637,7 @@ extension AppRuntime {
         // A late create/fork/notice/retained completion must never navigate an
         // unpaired, signed-out, revoked or access-blocked runtime.
         guard !isRevoked, isPaired, !isAccessBlocked else { return }
-        bridge?.dataDirectory = AppStorageLocations.shellInstanceDirectory(
+        bridge?.shellInstanceDirectory = AppStorageLocations.shellInstanceDirectory(
             for: activeInstance,
             rootDirectory: environment.dataDirectory,
             fileManager: fileManager
@@ -842,82 +813,69 @@ extension AppRuntime {
         Task { await bootstrapConversation() }
     }
 
-    func deviceDidReset() {
+    /// Single identity-exit transition for device reset, Cloud sign-out and
+    /// revocation. Every exit clears the same identity-scoped state; the
+    /// parameters carry the intentional differences:
+    /// - `forcing`: a device reset runs even when the runtime is already revoked
+    ///   (the user is forgetting a revoked device), while sign-out and
+    ///   revocation stay idempotent no-ops then.
+    /// - `rootState`: reset and sign-out route back through `.restoring` so the
+    ///   unpaired/welcome root decides what comes next; revocation is terminal.
+    /// - `prefersInvitation`: a Standalone reset prefers the invitation root,
+    ///   sign-out clears the flag, revocation leaves it unchanged.
+    private func endIdentitySession(
+        rootState: RootState,
+        prefersInvitation: Bool?,
+        forcing: Bool
+    ) {
+        // Files, cached message bodies and decoded pixels belong to the identity
+        // that fetched them, so an idempotent exit still clears them.
         clearIdentityScopedFiles()
+        guard forcing || !isRevoked else { return }
         lifecycleEpoch &+= 1
-        discardStandalonePairingSession()
         notice = nil
         bridge?.closeConversation()
         bridge?.stopHostMonitor()
         conversation = nil
         pendingDeepLink = nil
+        discardStandalonePairingSession()
         pairing.reset()
         applySelectedHost(nil)
+        // The per-Host Agent/cwd memory must not outlive the identity either;
+        // revocation previously missed this, leaking it into a later identity.
         SessionCreateMemory.clearAll()
         isOfflineCached = false
         refreshPairedState(overriding: false)
         revocationForgetError = nil
+        if let prefersInvitation {
+            prefersInvitationAfterDeviceReset = prefersInvitation
+        }
+        self.rootState = rootState
+        didBootstrap = false
+        bootstrapEpoch &+= 1
+        bootstrappingGeneration = nil
+        bootstrappingEpoch = nil
+        dismissOwnedSheets()
+        dismissSheet()
+    }
+
+    func deviceDidReset() {
         // A reset can only route into the Standalone pairing root from
         // Standalone. A Cloud instance returns to the account welcome/directory
         // root.
-        prefersInvitationAfterDeviceReset = activeInstance?.isStandalone == true
-        didBootstrap = false
-        bootstrapEpoch &+= 1
-        bootstrappingGeneration = nil
-        bootstrappingEpoch = nil
-        rootState = .restoring
-        dismissOwnedSheets()
-        dismissSheet()
+        endIdentitySession(
+            rootState: .restoring,
+            prefersInvitation: activeInstance?.isStandalone == true,
+            forcing: true
+        )
     }
 
     func cloudDidSignOut() {
-        clearIdentityScopedFiles()
-        guard !isRevoked else { return }
-        lifecycleEpoch &+= 1
-        discardStandalonePairingSession()
-        notice = nil
-        bridge?.closeConversation()
-        bridge?.stopHostMonitor()
-        conversation = nil
-        pendingDeepLink = nil
-        pairing.reset()
-        applySelectedHost(nil)
-        SessionCreateMemory.clearAll()
-        isOfflineCached = false
-        refreshPairedState(overriding: false)
-        revocationForgetError = nil
-        prefersInvitationAfterDeviceReset = false
-        didBootstrap = false
-        bootstrapEpoch &+= 1
-        bootstrappingGeneration = nil
-        bootstrappingEpoch = nil
-        rootState = .restoring
-        dismissOwnedSheets()
-        dismissSheet()
+        endIdentitySession(rootState: .restoring, prefersInvitation: false, forcing: false)
     }
 
     func enterRevoked() {
-        clearIdentityScopedFiles()
-        guard !isRevoked else { return }
-        lifecycleEpoch &+= 1
-        notice = nil
-        bridge?.closeConversation()
-        bridge?.stopHostMonitor()
-        conversation = nil
-        pendingDeepLink = nil
-        discardStandalonePairingSession()
-        pairing.reset()
-        applySelectedHost(nil)
-        isOfflineCached = false
-        refreshPairedState(overriding: false)
-        rootState = .revoked
-        revocationForgetError = nil
-        didBootstrap = false
-        bootstrapEpoch &+= 1
-        bootstrappingGeneration = nil
-        bootstrappingEpoch = nil
-        dismissOwnedSheets()
-        dismissSheet()
+        endIdentitySession(rootState: .revoked, prefersInvitation: nil, forcing: false)
     }
 
     /// Project Core's authoritative shell access state into the single root
@@ -1572,18 +1530,23 @@ extension AppRuntime {
 
     /// Replacement installs a new activation. Notices, pending links and
     /// pairing prompts belong to the old one and must not survive the swap.
-    /// Files and decoded pixels belong to the identity that fetched them. On
-    /// revocation, sign-out or device reset the instance's attachment tree and
-    /// the process-wide image cache must not outlive that identity.
+    /// Files, decoded pixels and cached message bodies belong to the identity
+    /// that fetched them. On revocation, sign-out or device reset the instance's
+    /// attachment tree, the process-wide image cache and the rendered markdown
+    /// cache must not outlive that identity.
     private func clearIdentityScopedFiles() {
-        if let dataDirectory = bridge?.dataDirectory {
-            let downloads = dataDirectory.appendingPathComponent(
+        if let shellInstanceDirectory = bridge?.shellInstanceDirectory {
+            let downloads = shellInstanceDirectory.appendingPathComponent(
                 AppStorageLocations.attachmentsDirectoryName,
                 isDirectory: true
             )
             try? FileManager.default.removeItem(at: downloads)
         }
         ImagePipeline.shared.purge()
+        // Committed message bodies rendered by the markdown engine are user
+        // content cached process-wide; they must not outlive the identity that
+        // fetched them.
+        StreamMarkdownEngine.purgeAll()
     }
 
     /// A cold launch with no signed-in Cloud account or paired Host cannot own
@@ -1665,10 +1628,15 @@ extension AppRuntime {
         lifecycleEpoch &+= 1
         let generation = activationGeneration
         clearActivationScopedPresentation(preservingStandaloneFlow: preservingStandaloneFlow)
+        // Rendered message bodies belong to the instance whose transcripts
+        // produced them; a switch must not render them for the new instance.
+        StreamMarkdownEngine.purgeAll()
         bridge = newBridge
         bootstrapError = nil
         activeInstance = target
-        dataDirectory = target.dataDirectory
+        // The app-owned root, never Core's exclusive instance `data_dir`: this
+        // value is only rendered as a developer path.
+        dataDirectory = environment.dataDirectory
         didFinishLaunchRestore = false
         rootState = .restoring
         conversation = nil
@@ -1680,34 +1648,34 @@ extension AppRuntime {
                 ?? newBridge.shell?.defaultHost
         )
         defaultRunningDelivery = config.defaultRunningDelivery
-        pairing = PairingModel(bridge: newBridge)
-        diagnostics = DiagnosticsModel(
-            bridge: newBridge,
-            appVersion: environment.appVersion,
-            stagingDirectory: AppStorageLocations.diagnosticsStagingDirectory(
-                in: environment.dataDirectory,
-                instanceId: target.id
-            )
-        )
-        settings = SettingsModel(
-            bridge: newBridge,
-            appVersion: environment.appVersion,
-            dataDirectory: target.dataDirectory,
-            isStaging: options.staging || target.environment == .staging,
-            isFixtureBacked: environment.usesFixtures,
-            onDeviceReset: {},
-            appLog: appLog
-        )
-            standaloneHosts = StandaloneHostsModel(
-                bridge: newBridge,
-                hasCA: target.hasStandaloneCA
-            )
-        accountSettings = AccountSettingsModel(bridge: newBridge)
-        cloudSignIn = makeCloudSignIn(bridge: newBridge, instance: target)
-        installCallbacks()
+        rebuildActivationModels(for: target, bridge: newBridge)
         await launchRestore()
         reconcileSceneAfterRuntimeReplacement(generation: generation)
         return nil
+    }
+
+    /// Rebuild the six per-activation presentation models after the runtime
+    /// replaced its bridge. Configuration retry, instance switch and fixture
+    /// scenario application share this one path (a cold start uses the same
+    /// `AppRuntime.makeActivationModels` builder) so their parameters cannot
+    /// diverge again. Callers keep their own activation bookkeeping (generation
+    /// bumps, root state, bootstrap flags); this helper owns only the models and
+    /// their callbacks.
+    private func rebuildActivationModels(for instance: AppInstance?, bridge: AppStateBridge?) {
+        let models = AppRuntime.makeActivationModels(
+            instance: instance,
+            bridge: bridge,
+            environment: environment,
+            options: options,
+            appLog: appLog
+        )
+        pairing = models.pairing
+        diagnostics = models.diagnostics
+        settings = models.settings
+        standaloneHosts = models.standaloneHosts
+        accountSettings = models.accountSettings
+        cloudSignIn = makeCloudSignIn(bridge: bridge, instance: instance)
+        installCallbacks()
     }
 
     func makeCloudSignIn(
@@ -1754,31 +1722,7 @@ extension AppRuntime {
             newBridge.shell?.lastSession?.hostId
                 ?? newBridge.shell?.defaultHost
         )
-        pairing = PairingModel(bridge: newBridge)
-        diagnostics = DiagnosticsModel(
-            bridge: newBridge,
-            appVersion: environment.appVersion,
-            stagingDirectory: AppStorageLocations.diagnosticsStagingDirectory(
-                in: environment.dataDirectory,
-                instanceId: activeInstance?.id
-            )
-        )
-        settings = SettingsModel(
-            bridge: newBridge,
-            appVersion: environment.appVersion,
-            dataDirectory: environment.dataDirectory,
-            isStaging: options.staging || activeInstance?.environment == .staging,
-            isFixtureBacked: environment.usesFixtures,
-            onDeviceReset: {},
-            appLog: appLog
-        )
-        standaloneHosts = StandaloneHostsModel(
-            bridge: newBridge,
-            hasCA: activeInstance?.hasStandaloneCA ?? false
-        )
-        accountSettings = AccountSettingsModel(bridge: newBridge)
-        cloudSignIn = makeCloudSignIn(bridge: newBridge, instance: activeInstance)
-        installCallbacks()
+        rebuildActivationModels(for: activeInstance, bridge: newBridge)
         await start()
         reconcileSceneAfterRuntimeReplacement(generation: generation)
         return true

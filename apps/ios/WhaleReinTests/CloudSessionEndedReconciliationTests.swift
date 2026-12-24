@@ -42,7 +42,7 @@ struct CloudSessionEndedReconciliationTests {
             activeInstance: activeInstance
         )
         let bridge = try AppStateBridge.fixture(json)
-        bridge.dataDirectory = directory
+        bridge.shellInstanceDirectory = directory
         let environment = AppEnvironment(
             appVersion: "0.1.0-test",
             dataDirectory: directory,
@@ -227,7 +227,7 @@ struct CloudSessionEndedReconciliationTests {
             await AppRuntime.bootstrap(arguments: [], dataDirectory: directory)
         )
         let bridge = try #require(runtime.bridge)
-        let downloads = bridge.dataDirectory.appendingPathComponent(
+        let downloads = bridge.shellInstanceDirectory.appendingPathComponent(
             AppStorageLocations.attachmentsDirectoryName,
             isDirectory: true
         )
@@ -257,7 +257,7 @@ struct CloudSessionEndedReconciliationTests {
         )
         defer { try? FileManager.default.removeItem(at: directory) }
         let bridge = try #require(runtime.bridge)
-        let downloads = bridge.dataDirectory.appendingPathComponent(
+        let downloads = bridge.shellInstanceDirectory.appendingPathComponent(
             AppStorageLocations.attachmentsDirectoryName,
             isDirectory: true
         )
@@ -285,7 +285,7 @@ struct CloudSessionEndedReconciliationTests {
         )
         defer { try? FileManager.default.removeItem(at: directory) }
         let bridge = try #require(runtime.bridge)
-        let downloads = bridge.dataDirectory.appendingPathComponent(
+        let downloads = bridge.shellInstanceDirectory.appendingPathComponent(
             AppStorageLocations.attachmentsDirectoryName,
             isDirectory: true
         )

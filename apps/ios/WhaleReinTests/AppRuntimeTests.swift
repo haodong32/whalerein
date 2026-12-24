@@ -32,7 +32,7 @@ struct AppRuntimeTests {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let config = AppComposition.makeFixtureConfigurationStore(dataDirectory: dir)
         let bridge = try AppStateBridge.scenario(scenarioId)
-        bridge.dataDirectory = dir
+        bridge.shellInstanceDirectory = dir
         let env = AppEnvironment(
             appVersion: "0.1.0-test",
             dataDirectory: dir,
@@ -87,7 +87,7 @@ struct AppRuntimeTests {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let config = AppComposition.makeFixtureConfigurationStore(dataDirectory: dir)
         let bridge = try AppStateBridge.fixture(json)
-        bridge.dataDirectory = dir
+        bridge.shellInstanceDirectory = dir
         let env = AppEnvironment(
             appVersion: "0.1.0-test",
             dataDirectory: dir,
@@ -256,7 +256,7 @@ struct AppRuntimeTests {
         let binding = StubAppConfigurationBinding(configuration: .fixture(documentURL: document))
         let store = try AppConfigurationStore(documentPath: document.path, binding: binding)
         let bridge = try AppStateBridge.scenario("sessions.multi-workspace")
-        bridge.dataDirectory = dir
+        bridge.shellInstanceDirectory = dir
         let env = AppEnvironment(
             appVersion: "0.1.0-test",
             dataDirectory: dir,
@@ -773,7 +773,7 @@ struct AppRuntimeTests {
         let (runtime, dir) = try makeFixtureRuntime(json: json)
         defer { try? FileManager.default.removeItem(at: dir) }
         await runtime.launchRestore()
-        let dataDirectory = try #require(runtime.bridge?.dataDirectory)
+        let dataDirectory = try #require(runtime.bridge?.shellInstanceDirectory)
         let downloads = dataDirectory.appendingPathComponent("downloads", isDirectory: true)
         try FileManager.default.createDirectory(at: downloads, withIntermediateDirectories: true)
         let file = downloads.appendingPathComponent("host-local/session-idle/report.txt")
@@ -787,6 +787,45 @@ struct AppRuntimeTests {
 
         #expect(!FileManager.default.fileExists(atPath: downloads.path))
     }
+
+    @Test("every identity exit clears the per-host session create memory")
+    func identityExitsClearSessionCreateMemory() async throws {
+        SessionCreateMemory.clearAll()
+        defer { SessionCreateMemory.clearAll() }
+        let (runtime, dir) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        await runtime.launchRestore()
+
+        let hostId = "studio-mac"
+        SessionCreateMemory.save(hostId: hostId, agentId: "dsh", cwd: "/work")
+        runtime.enterRevoked()
+        #expect(
+            SessionCreateMemory.load(hostId: hostId) == nil,
+            "revocation must clear the remembered create directory instead of leaking it to a later identity"
+        )
+
+        SessionCreateMemory.save(hostId: hostId, agentId: "dsh", cwd: "/work")
+        runtime.deviceDidReset()
+        #expect(SessionCreateMemory.load(hostId: hostId) == nil, "a device reset must clear the memory")
+
+        SessionCreateMemory.save(hostId: hostId, agentId: "dsh", cwd: "/work")
+        runtime.cloudDidSignOut()
+        #expect(SessionCreateMemory.load(hostId: hostId) == nil, "sign-out must clear the memory")
+    }
+
+    #if DEBUG
+    @Test("an unknown scenario id fails instead of falling back to another scenario")
+    func scenarioBridgeReturnsNilForUnknownID() throws {
+        let scenario = Scenario(
+            id: "does.not.exist",
+            category: .conversation,
+            title: "Unknown",
+            notes: "Not a Core scenario."
+        )
+
+        #expect(AppComposition.makeScenarioBridge(for: scenario) == nil)
+    }
+    #endif
 
     @Test("a revoked send routes the runtime to the revoked state")
     func revokedSendRoutesToRevoked() async throws {

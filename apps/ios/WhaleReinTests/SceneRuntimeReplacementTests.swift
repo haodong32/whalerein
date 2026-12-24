@@ -98,8 +98,12 @@ struct SceneRuntimeReplacementTests {
         await runtime.launchRestore()
         await runtime.handleScenePhase(.background)
 
+        // Apply a real Core scenario: `Scenario.normal` names the live runtime
+        // rather than a built-in scenario id, and a fixture switch must fail
+        // explicitly when Core has no such scenario (no silent fallback).
+        let scenario = try #require(ScenarioCatalog.all.first { $0.id == "sessions.multi-workspace" })
         let resume = runtime.scenePhaseDidChange(.active)
-        let applied = await runtime.apply(Scenario.normal)
+        let applied = await runtime.apply(scenario)
         await resume.value
 
         #expect(applied)

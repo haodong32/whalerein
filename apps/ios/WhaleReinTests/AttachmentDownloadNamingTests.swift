@@ -16,7 +16,7 @@ struct AttachmentDownloadNamingTests {
         defer { try? FileManager.default.removeItem(at: root) }
 
         let bridge = try AppStateBridge.scenario("conversation.idle-ready")
-        bridge.dataDirectory = root
+        bridge.shellInstanceDirectory = root
         let session = SessionRef(hostId: "host-local", sessionId: "session-idle")
         let reference = "att-path"
         let view = AttachmentBlockView(
@@ -90,7 +90,7 @@ struct AttachmentDownloadNamingTests {
           "sessions": []
         }
         """)
-        bridge.dataDirectory = root
+        bridge.shellInstanceDirectory = root
         var view = AttachmentBlockView(
             bridge: bridge,
             mediaType: "application/pdf",

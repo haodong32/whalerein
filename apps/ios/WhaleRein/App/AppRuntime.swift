@@ -204,6 +204,59 @@ final class AppRuntime {
     @ObservationIgnored var sceneResumeProbe: (() async -> Void)?
     #endif
 
+    /// The six per-activation presentation models rebuilt whenever the runtime
+    /// replaces its `AppStateBridge` (cold start, configuration retry, instance
+    /// switch or fixture scenario). Constructing them in one place keeps the
+    /// app-owned data directory, staging flag, CA presence and bridge ownership
+    /// identical across every rebuild.
+    struct ActivationModels {
+        let pairing: PairingModel
+        let diagnostics: DiagnosticsModel
+        let settings: SettingsModel
+        let standaloneHosts: StandaloneHostsModel
+        let accountSettings: AccountSettingsModel?
+    }
+
+    /// Build the per-activation models for `bridge`.
+    ///
+    /// `environment.dataDirectory` is the app-owned root and is used for every
+    /// displayed/staged path; Core's exclusive instance `data_dir` must never be
+    /// passed here. `accountSettings` requires a bridge, so it stays nil when
+    /// there is none.
+    static func makeActivationModels(
+        instance: AppInstance?,
+        bridge: AppStateBridge?,
+        environment: AppEnvironment,
+        options: LaunchOptions,
+        appLog: AppLog
+    ) -> ActivationModels {
+        ActivationModels(
+            pairing: PairingModel(bridge: bridge),
+            diagnostics: DiagnosticsModel(
+                bridge: bridge,
+                appVersion: environment.appVersion,
+                stagingDirectory: AppStorageLocations.diagnosticsStagingDirectory(
+                    in: environment.dataDirectory,
+                    instanceId: instance?.id
+                )
+            ),
+            settings: SettingsModel(
+                bridge: bridge,
+                appVersion: environment.appVersion,
+                dataDirectory: environment.dataDirectory,
+                isStaging: options.staging || instance?.environment == .staging,
+                isFixtureBacked: environment.usesFixtures,
+                onDeviceReset: {},
+                appLog: appLog
+            ),
+            standaloneHosts: StandaloneHostsModel(
+                bridge: bridge,
+                hasCA: instance?.hasStandaloneCA ?? false
+            ),
+            accountSettings: bridge.map { AccountSettingsModel(bridge: $0) }
+        )
+    }
+
     init(
         environment: AppEnvironment,
         options: LaunchOptions = LaunchOptions(),
@@ -225,29 +278,22 @@ final class AppRuntime {
         self.reasoningVisible = environment.configuration?.configuration.reasoningVisible ?? false
         self.defaultRunningDelivery = environment.configuration?.defaultRunningDelivery ?? .queue
 
-        self.pairing = PairingModel(bridge: bridge)
-        self.diagnostics = DiagnosticsModel(
+        // The shared builder is static because a designated initializer cannot
+        // call the instance rebuild helper before every stored property exists;
+        // the rebuild helper used by the runtime-replacement paths builds the
+        // exact same set.
+        let models = AppRuntime.makeActivationModels(
+            instance: environment.activeInstance,
             bridge: bridge,
-            appVersion: environment.appVersion,
-            stagingDirectory: AppStorageLocations.diagnosticsStagingDirectory(
-                in: environment.dataDirectory,
-                instanceId: environment.activeInstance?.id
-            )
-        )
-        self.settings = SettingsModel(
-            bridge: bridge,
-            appVersion: environment.appVersion,
-            dataDirectory: environment.dataDirectory,
-            isStaging: options.staging || environment.activeInstance?.environment == .staging,
-            isFixtureBacked: environment.usesFixtures,
-            onDeviceReset: {},
+            environment: environment,
+            options: options,
             appLog: appLog
         )
-        self.standaloneHosts = StandaloneHostsModel(
-            bridge: bridge,
-            hasCA: environment.activeInstance?.hasStandaloneCA ?? false
-        )
-        self.accountSettings = bridge != nil ? AccountSettingsModel(bridge: bridge) : nil
+        self.pairing = models.pairing
+        self.diagnostics = models.diagnostics
+        self.settings = models.settings
+        self.standaloneHosts = models.standaloneHosts
+        self.accountSettings = models.accountSettings
         self.cloudSignIn = nil
         self.launchInterval = AppSignposts.beginLaunch()
         self.cloudSignIn = makeCloudSignIn(bridge: bridge, instance: environment.activeInstance)
@@ -357,8 +403,6 @@ final class AppRuntime {
             let fixtureDir = (try? AppStorageLocations.makeFixtureDataDirectory(fileManager: fileManager)) ?? rootDir
             let config = AppComposition.makeFixtureConfigurationStore(dataDirectory: fixtureDir)
             let active = config.activeInstance
-            let bridge = AppComposition.makeScenarioBridge(for: scenario)
-            bridge?.dataDirectory = active.shellDirectory
             let env = AppEnvironment(
                 appVersion: appVersion,
                 dataDirectory: fixtureDir,
@@ -375,6 +419,27 @@ final class AppRuntime {
                     return b
                 }
             )
+            guard let bridge = AppComposition.makeScenarioBridge(for: scenario) else {
+                // A requested scenario Core cannot construct must fail loudly:
+                // continuing with no bridge would hide the broken scenario id
+                // behind an empty root. The scenario id is developer launch
+                // input, never user content.
+                log.log(
+                    .error,
+                    .runtime,
+                    "app.scenario.failed",
+                    fields: ["scenario": scenario.id]
+                )
+                return AppRuntime(
+                    environment: env,
+                    options: options,
+                    bridge: nil,
+                    bootstrapError: .configuration,
+                    appLog: log,
+                    fileManager: fileManager
+                )
+            }
+            bridge.shellInstanceDirectory = active.shellDirectory
             return AppRuntime(
                 environment: env,
                 options: options,

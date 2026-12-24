@@ -463,7 +463,7 @@ func makePatrolRuntime(
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     let configuration = AppComposition.makeFixtureConfigurationStore(dataDirectory: directory)
     let bridge = try AppStateBridge.scenario("sessions.multi-workspace")
-    bridge.dataDirectory = directory
+    bridge.shellInstanceDirectory = directory
     let environment = AppEnvironment(
         appVersion: "0.1.0-test",
         dataDirectory: directory,

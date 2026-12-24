@@ -76,7 +76,7 @@ enum AppComposition {
                 }
                 return keychain
             }
-            bridge.dataDirectory = instance.shellDirectory
+            bridge.shellInstanceDirectory = instance.shellDirectory
             return bridge
         } catch let error as SessionServiceError {
             throw error
@@ -86,9 +86,12 @@ enum AppComposition {
     }
 
     #if DEBUG
+    /// Debug scenario bridge. A scenario Core cannot construct is an explicit
+    /// failure: callers must surface `nil` instead of silently rendering a
+    /// different scenario, which used to hide a broken scenario id behind a
+    /// fake `conversation.idle-ready` conversation.
     static func makeScenarioBridge(for scenario: Scenario) -> AppStateBridge? {
-        return (try? AppStateBridge.scenario(scenario.id))
-            ?? (try? AppStateBridge.scenario("conversation.idle-ready"))
+        try? AppStateBridge.scenario(scenario.id)
     }
     #endif
 }

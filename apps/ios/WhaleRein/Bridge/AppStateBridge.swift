@@ -87,8 +87,11 @@ final class AppStateBridge {
     @ObservationIgnored private var terminalAuthorityHosts: Set<String> = []
     @ObservationIgnored private var hasTerminalAuthorityBaseline = false
 
-    /// App-owned root directory for staged attachment downloads on the active instance.
-    var dataDirectory: URL = AppStorageLocations.applicationSupportDirectory()
+    /// Shell-owned per-instance directory (`AppInstance.shellDirectory`) for
+    /// staged attachment downloads. It is deliberately outside Core's exclusive
+    /// instance `data_dir`, so this name must not be read as a Core path: Core
+    /// only writes the destination paths the shell hands it.
+    var shellInstanceDirectory: URL = AppStorageLocations.applicationSupportDirectory()
     /// UI-only Host selection; the Agent filter is owned by Core.
     var selectedHostId: String?
     var hostsLoadStatus: LoadStatus = .idle

@@ -254,7 +254,7 @@ struct AttachmentBlockView: View {
         localError = false
         do {
             let base = try AppStorageLocations.attachmentStagingDirectory(
-                in: bridge.dataDirectory,
+                in: bridge.shellInstanceDirectory,
                 hostId: hostId,
                 sessionId: sessionId
             )
