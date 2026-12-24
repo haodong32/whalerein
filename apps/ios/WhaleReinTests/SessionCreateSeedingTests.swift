@@ -34,7 +34,6 @@ struct SessionCreateSeedingTests {
                 instanceId: agentId
             )
         )
-        bridge.refresh(.sessionList)
         return created
     }
 

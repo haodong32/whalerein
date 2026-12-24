@@ -60,8 +60,6 @@ extension RootView {
             }
             return
         }
-        bridge.refresh(.sessionManagement)
-        bridge.refresh(.sessionList)
         if app.presentation.forkingSessionId == forkKey {
             app.presentation.forkingSessionId = nil
         }

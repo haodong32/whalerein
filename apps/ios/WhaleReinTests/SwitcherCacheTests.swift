@@ -42,12 +42,10 @@ struct SwitcherCacheTests {
         #expect(bridge.archivedCount == 1)
 
         try await bridge.dispatch(.setShowsArchived(showsArchived: true))
-        bridge.refresh(.sessionList)
         #expect(bridge.showsArchived == true)
         #expect(bridge.sessionRows.contains { $0.archived })
 
         try await bridge.dispatch(.setShowsArchived(showsArchived: false))
-        bridge.refresh(.sessionList)
         #expect(bridge.showsArchived == false)
     }
 
@@ -130,7 +128,6 @@ struct SwitcherCacheTests {
         let (bridge, _) = try await loadedBridge()
 
         try await bridge.dispatch(.searchSessions(query: "Beta"))
-        bridge.refresh(.sessionList)
 
         #expect(bridge.sessionQuery == "Beta")
         #expect(bridge.sessionRows.map(\.sessionId) == ["session-c"])

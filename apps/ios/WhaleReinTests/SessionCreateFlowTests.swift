@@ -50,7 +50,6 @@ struct SessionCreateFlowTests {
         await bridge.loadSessions(hostId: hostId)
         await bridge.loadCreateSupport(hostId: hostId)
         try await bridge.dispatch(.searchSessions(query: "Alpha"))
-        bridge.refresh(.sessionList)
         #expect(bridge.sessionRows.map(\.sessionId) == ["session-a", "session-b"])
         // A prior confirmed create in /work/beta recorded Core's Host-scoped
         // preference; the next sheet restores that folder even though the
@@ -62,7 +61,6 @@ struct SessionCreateFlowTests {
             openConversation: { _, _ in }
         )
         await seeded.submit()
-        bridge.refresh(.sessionList)
         #expect(bridge.createCwd(for: hostId) == "/work/beta")
 
         var opened: (hostId: String, sessionId: String)?

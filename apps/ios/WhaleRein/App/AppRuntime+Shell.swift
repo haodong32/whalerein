@@ -90,7 +90,6 @@ extension AppRuntime {
             return
         }
         guard generation == activationGeneration else { return }
-        bridge.refresh(.shell)
 
         // Fixtures need the deterministic cache/authoritative publish before the
         // root is routed. A live launch never waits here: the cache-first
@@ -102,7 +101,6 @@ extension AppRuntime {
                 sessionRevision: sessionRevision
             )
             guard generation == activationGeneration else { return }
-            bridge.refresh(.shell)
         }
 
         if let access = bridge.shell?.access {
@@ -154,7 +152,6 @@ extension AppRuntime {
                 applySelectedHost(autoOpenedHostId)
             }
             guard generation == activationGeneration else { return }
-            bridge.refresh(.shell)
             if let access = bridge.shell?.access { applyCoreAccess(access) }
             switch bridge.shell?.access {
             case .revoked?, .upgradeRequired?:
@@ -178,7 +175,6 @@ extension AppRuntime {
         if let hostId = selectedHostId {
             await loadSessionsForRuntime(hostId: hostId)
             guard generation == activationGeneration else { return }
-            bridge.refresh(.shell)
             if let access = bridge.shell?.access { applyCoreAccess(access) }
             guard !isAccessBlocked else { return }
         }
@@ -387,7 +383,6 @@ extension AppRuntime {
         applySelectedHost(host.hostId)
 
         await loadSessionsForRuntime(hostId: host.hostId)
-        bridge?.refresh(.shell)
         if let access = bridge?.shell?.access {
             applyCoreAccess(access)
         }
@@ -731,7 +726,6 @@ extension AppRuntime {
         }
         await loadSessionsForRuntime(hostId: hostId)
         guard generation == activationGeneration else { return }
-        bridge.refresh(.shell)
         if let access = bridge.shell?.access {
             applyCoreAccess(access)
         }
@@ -785,7 +779,6 @@ extension AppRuntime {
         applySelectedHost(hostId)
         await loadSessionsForRuntime(hostId: hostId)
         guard generation == activationGeneration, let bridge else { return }
-        bridge.refresh(.shell)
         if let access = bridge.shell?.access {
             applyCoreAccess(access)
         }

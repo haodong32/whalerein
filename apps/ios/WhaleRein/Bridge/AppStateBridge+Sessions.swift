@@ -29,11 +29,9 @@ extension AppStateBridge {
             guard let self else { return }
             do {
                 try await self.dispatch(.refreshShell)
-                self.refresh(.shell)
                 self.hostsLoadError = nil
                 self.hostsLoadStatus = .ready
             } catch {
-                self.refresh(.shell)
                 self.hostsLoadError = error.appErrorCode
                 if self.hosts.isEmpty {
                     self.hostsLoadStatus = .failed
@@ -195,7 +193,6 @@ extension AppStateBridge {
 
     func loadSessions(hostId: String) async {
         await dispatchBestEffort(.loadSessions(hostId: hostId))
-        refresh(.sessionList)
         await refreshHiddenOpenSessionDetails()
     }
 
@@ -205,7 +202,6 @@ extension AppStateBridge {
     func loadSessionsFor(hostId: String, cwd: String?) async {
         let normalized = cwd?.isEmpty == true ? nil : cwd
         await dispatchBestEffort(.loadSessionsFor(hostId: hostId, cwd: normalized))
-        refresh(.sessionList)
         await refreshHiddenOpenSessionDetails()
     }
 
@@ -214,7 +210,6 @@ extension AppStateBridge {
             return
         }
         await dispatchBestEffort(.loadMoreSessions(hostId: list.hostId))
-        refresh(.sessionList)
     }
 
     func setSessionAgentFilter(_ agentId: String?) async {
@@ -223,7 +218,6 @@ extension AppStateBridge {
         let normalized = agentId?.isEmpty == true ? nil : agentId
         guard normalized != sessionList?.agentFilter else { return }
         await dispatchBestEffort(.setSessionAgentFilter(hostId: hostId, agentId: normalized))
-        refresh(.sessionList)
         await refreshHiddenOpenSessionDetails()
     }
 
@@ -233,7 +227,6 @@ extension AppStateBridge {
         let normalized = cwd?.isEmpty == true ? nil : cwd
         guard normalized != sessionList?.cwdFilter else { return }
         await dispatchBestEffort(.setSessionWorkspaceFilter(hostId: hostId, cwd: normalized))
-        refresh(.sessionList)
         await refreshHiddenOpenSessionDetails()
     }
 
@@ -241,14 +234,12 @@ extension AppStateBridge {
         Task { [weak self] in
             guard let self else { return }
             await self.dispatchBestEffort(.setShowsArchived(showsArchived: shows))
-            self.refresh(.sessionList)
             await self.refreshHiddenOpenSessionDetails()
         }
     }
 
     func searchSessions(_ query: String) async {
         await dispatchBestEffort(.searchSessions(query: query))
-        refresh(.sessionList)
         await refreshHiddenOpenSessionDetails()
     }
 
@@ -268,7 +259,6 @@ extension AppStateBridge {
         await dispatchBestEffort(.loadSessionDetails(
             session: SessionRef(hostId: hostId, sessionId: sessionId)
         ))
-        refresh(.sessionManagement)
     }
 
     /// Connection badge for the session list surfaces, projected by Core for
@@ -317,17 +307,14 @@ extension AppStateBridge {
 
     func loadCreateSupport(hostId: String) async {
         await dispatchBestEffort(.loadSessionCreateAgents(hostId: hostId))
-        refresh(.sessionManagement)
     }
 
     func loadSessionAgents(hostId: String) async {
         await dispatchBestEffort(.loadSessionAgents(hostId: hostId))
-        refresh(.sessionManagement)
     }
 
     func loadSessionDetails(hostId: String, sessionId: String) async {
         await dispatchBestEffort(.loadSessionDetails(session: SessionRef(hostId: hostId, sessionId: sessionId)))
-        refresh(.sessionManagement)
     }
 
     func loadSessionModel(
@@ -365,7 +352,6 @@ extension AppStateBridge {
         } else {
             await dispatchBestEffort(.loadSessionModel(session: ref))
         }
-        refresh(.sessionManagement)
     }
 
     func selectModel(
@@ -381,14 +367,12 @@ extension AppStateBridge {
             model: model,
             effort: effort
         ))
-        refresh(.sessionManagement)
     }
 
     @discardableResult
     func createSession(hostId: String, request: SessionCreateRequest) async -> String? {
         do {
             try await dispatch(.createSession(hostId: hostId, request: request))
-            refresh(.sessionManagement)
             let management = sessionManagement
             if let sessionId = management?.create.sessionId, !sessionId.isEmpty {
                 return sessionId
@@ -404,7 +388,6 @@ extension AppStateBridge {
             lastErrorCode = failureCode
             return nil
         } catch {
-            refresh(.sessionManagement)
             lastErrorCode = (error as? FfiError)?.code ?? .internal
             return nil
         }
@@ -424,10 +407,8 @@ extension AppStateBridge {
         do {
             try await dispatch(.forkSessionAt(session: SessionRef(hostId: hostId, sessionId: sessionId)))
         } catch {
-            refresh(.sessionManagement)
             return nil
         }
-        refresh(.sessionManagement)
         let management = sessionManagement
         if let fork = management?.fork,
            fork.status == .confirmed,

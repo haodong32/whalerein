@@ -243,7 +243,6 @@ final class AppStateBridgeTests: XCTestCase {
         defer { bridge.actionObserver = nil }
 
         await bridge.setDefaultRunningDelivery(.steer)
-        bridge.refresh(.conversation)
 
         XCTAssertEqual(forwarded, [.steer], "the shell forwards the configured preference")
         XCTAssertEqual(
@@ -302,7 +301,6 @@ final class AppStateBridgeTests: XCTestCase {
         gate.release()
         let supersededCode = await superseded.value
         let latestCode = await latest.value
-        bridge.refresh(.shell)
 
         XCTAssertNil(
             supersededCode,
@@ -385,7 +383,6 @@ final class AppStateBridgeTests: XCTestCase {
 
     private func settledPairing(_ bridge: AppStateBridge) async -> PairingSnapshot? {
         for _ in 0..<400 {
-            bridge.refresh(.shell)
             if let pairing = bridge.shell?.pairing, pairing.outcome != nil {
                 return pairing
             }

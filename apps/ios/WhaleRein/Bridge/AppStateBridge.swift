@@ -384,7 +384,6 @@ final class AppStateBridge {
             let outcome: DefaultHostSelectionResult
             do {
                 try await dispatch(.selectDefaultHost(hostId: current.hostId))
-                refresh(.shell)
                 outcome = .success
             } catch {
                 let code = (error as? FfiError)?.code ?? .internal

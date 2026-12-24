@@ -43,7 +43,6 @@ final class Composer05ViewSnapshots: XCTestCase {
         delivery: AppDeliveryChoice = .queue
     ) async -> some View {
         await bridge.setDefaultRunningDelivery(delivery)
-        bridge.refresh(.conversation)
         return ComposerSnapshotFixtures.fullWidthSurface(
             ComposerHost(bridge: bridge)
         )

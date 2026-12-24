@@ -17,12 +17,10 @@ extension AppStateBridge: CloudAccountService, InstanceStatusService {
         }
         #endif
         try await dispatchMapped(.forgetDevice)
-        refresh(.shell)
     }
 
     func forgetLocalDevice() async throws {
         try await dispatchMapped(.forgetLocalDevice)
-        refresh(.shell)
     }
 
     func revokeDevice() async throws {
@@ -33,7 +31,6 @@ extension AppStateBridge: CloudAccountService, InstanceStatusService {
 
     func diagnosticsCapture(refresh: Bool, appVersion: String) async throws -> DiagnosticsCapture {
         try await dispatchMapped(refresh ? .refreshDiagnostics : .loadDiagnostics)
-        self.refresh(.diagnostics)
         guard let snapshot = diagnostics,
               !snapshot.documentText.isEmpty,
               let summary = snapshot.structured else {
@@ -138,7 +135,6 @@ extension AppStateBridge: CloudAccountService, InstanceStatusService {
         // Core derives the environment from the opened instance; the shell
         // never hard-codes one.
         try await dispatchMapped(.cloudAuthStartFromInstance)
-        refresh(.shell)
         guard let attempt = shell?.cloud.authAttempt,
               let url = URL(string: attempt.url),
               !attempt.attemptId.isEmpty else {
@@ -149,7 +145,6 @@ extension AppStateBridge: CloudAccountService, InstanceStatusService {
 
     func cloudAuthComplete(callbackURL: URL) async throws -> CloudAccount {
         try await dispatchMapped(.cloudAuthComplete(callbackUrl: callbackURL.absoluteString))
-        refresh(.shell)
         guard let account = shell?.cloud.account else {
             throw SessionServiceError(.unavailable)
         }
@@ -158,12 +153,10 @@ extension AppStateBridge: CloudAccountService, InstanceStatusService {
 
     func cloudAuthCancel() async {
         await dispatchBestEffort(.cloudAuthCancel)
-        refresh(.shell)
     }
 
     func cloudStatus() async throws -> CloudAccountStatus {
         try await dispatchMapped(.refreshShell)
-        refresh(.shell)
         guard let cloud = shell?.cloud else {
             throw SessionServiceError(.unavailable)
         }
@@ -174,9 +167,7 @@ extension AppStateBridge: CloudAccountService, InstanceStatusService {
     }
 
     func cloudRefreshStatus() async throws -> CloudAccount {
-        defer { refresh(.shell) }
         try await dispatchMapped(.refreshCloudAccount)
-        refresh(.shell)
         guard let account = shell?.cloud.account else {
             throw SessionServiceError(.security)
         }
@@ -185,19 +176,16 @@ extension AppStateBridge: CloudAccountService, InstanceStatusService {
 
     func cloudSignOut() async throws -> Bool {
         try await dispatchMapped(.cloudSignOut)
-        refresh(.shell)
         return !(shell?.cloud.logoutPending ?? false)
     }
 
     func cloudHosts() async throws -> [CloudDirectoryHost] {
         try await dispatchMapped(.cloudDirectory)
-        refresh(.shell)
         return (shell?.cloud.directory ?? []).map(Self.map(host:))
     }
 
     func connectCloud(hostId: String) async throws -> CloudConnectResult {
         try await dispatchMapped(.connectCloud(hostId: hostId))
-        refresh(.shell)
         guard let connected = shell?.cloud.lastConnect else {
             throw SessionServiceError(.conflict)
         }
@@ -211,7 +199,6 @@ extension AppStateBridge: CloudAccountService, InstanceStatusService {
 
     func cloudDevices() async throws -> CloudDeviceDirectory {
         try await dispatchMapped(.cloudDevices)
-        refresh(.shell)
         let cloud = shell?.cloud
         let devices = (cloud?.devices ?? []).map(Self.map(device:))
         return CloudDeviceDirectory(
@@ -223,12 +210,10 @@ extension AppStateBridge: CloudAccountService, InstanceStatusService {
 
     func revokeCloudDevice(clientId: String) async throws {
         try await dispatchMapped(.cloudRevokeDevice(clientId: clientId))
-        refresh(.shell)
     }
 
     func removeCloudHost(hostId: String) async throws {
         try await dispatchMapped(.cloudRemoveHost(hostId: hostId))
-        refresh(.shell)
     }
 
     // MARK: - Standalone hosts
@@ -238,7 +223,6 @@ extension AppStateBridge: CloudAccountService, InstanceStatusService {
     /// another remaining Host when one exists.
     func removeStandaloneHost(hostId: String) async throws {
         try await dispatchMapped(.removeStandaloneHost(hostId: hostId))
-        refresh(.shell)
     }
 
     // MARK: - Helpers

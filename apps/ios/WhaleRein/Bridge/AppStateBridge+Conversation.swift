@@ -178,17 +178,13 @@ extension AppStateBridge {
             guard let self, !Task.isCancelled, self.conversationGeneration == generation else { return }
             do {
                 try await self.dispatch(.openConversation(session: ref))
-                self.refresh(.conversation)
-                self.refresh(.sessionManagement)
             } catch {
-                self.refresh(.conversation)
                 if self.conversationGeneration == generation {
                     self.conversationActionError = Self.errorKey(for: error)
                 }
             }
             guard !Task.isCancelled, self.conversationGeneration == generation else { return }
             await self.dispatchBestEffort(.loadDraft(session: ref))
-            self.refresh(.conversation)
             guard self.conversationGeneration == generation,
                   self.openHostId == hostId,
                   self.openSessionId == sessionId
@@ -232,7 +228,6 @@ extension AppStateBridge {
             await self.flushCurrentDraftAndWait(nextHostId: nil, nextSessionId: nil)
             guard !Task.isCancelled else { return }
             await self.dispatchBestEffort(.pauseConversation)
-            self.refresh(.conversation)
         }
         conversationLifecycleTask = task
         await task.value
@@ -250,14 +245,12 @@ extension AppStateBridge {
             guard let self, !Task.isCancelled else { return }
             do {
                 try await self.dispatch(.reconnectConversation)
-                self.refresh(.conversation)
             } catch {
                 guard self.openHostId == hostId,
                       self.openSessionId == sessionId,
                       self.conversation?.generation == generation,
                       self.conversationRoute == route
                 else { return }
-                self.refresh(.conversation)
                 self.conversationActionError = Self.errorKey(for: error)
             }
         }
@@ -282,9 +275,6 @@ extension AppStateBridge {
             await previous?.value
             guard let self, self.conversationGeneration == generation else { return }
             await self.dispatchBestEffort(.closeConversation)
-            if self.conversationGeneration == generation {
-                self.refresh(.conversation)
-            }
         }
     }
 
@@ -362,8 +352,6 @@ extension AppStateBridge {
             target = resolved
             try await dispatch(.sendMessage(text: text, delivery: delivery), in: resolved)
             guard isCurrentScopedTarget(resolved) else { return }
-            refresh(.conversation)
-            refresh(.sessionList)
         } catch {
             let fallbackTarget = target ?? failedSendTarget(
                 hostId: hostId,
@@ -382,7 +370,6 @@ extension AppStateBridge {
                 sessionId: sessionId,
                 target: target
             ) else { return }
-            refresh(.conversation)
             conversationActionError = Self.errorKey(for: error)
         }
     }
@@ -397,15 +384,12 @@ extension AppStateBridge {
             let resolved = try conversationTarget(hostId: hostId, sessionId: sessionId)
             target = resolved
             try await dispatch(.interrupt, in: resolved)
-            refresh(.conversation)
-            refresh(.sessionList)
         } catch {
             guard shouldSurfaceActionError(
                 hostId: hostId,
                 sessionId: sessionId,
                 target: target
             ) else { return }
-            refresh(.conversation)
             conversationActionError = Self.errorKey(for: error)
         }
     }
@@ -419,7 +403,6 @@ extension AppStateBridge {
             let resolved = try conversationTarget(hostId: hostId, sessionId: sessionId)
             target = resolved
             try await dispatch(.discardLocalItem(itemId: itemId), in: resolved)
-            refresh(.conversation)
         } catch {
             guard shouldSurfaceActionError(
                 hostId: hostId,
@@ -455,15 +438,12 @@ extension AppStateBridge {
             let item = itemId.flatMap { $0.isEmpty ? nil : $0 }
             try await dispatch(.resendMessage(text: trimmed, itemId: item), in: resolved)
             guard isCurrentScopedTarget(resolved) else { return }
-            refresh(.conversation)
-            refresh(.sessionList)
         } catch {
             guard shouldSurfaceActionError(
                 hostId: hostId,
                 sessionId: sessionId,
                 target: target
             ) else { return }
-            refresh(.conversation)
             conversationActionError = Self.errorKey(for: error)
         }
     }
@@ -481,7 +461,6 @@ extension AppStateBridge {
             } else {
                 try await dispatch(.recoverSend, in: resolved)
             }
-            refresh(.conversation)
         } catch {
             guard shouldSurfaceActionError(
                 hostId: hostId,
@@ -501,7 +480,6 @@ extension AppStateBridge {
             let resolved = try conversationTarget(hostId: hostId, sessionId: sessionId)
             target = resolved
             try await dispatch(.loadOlderHistory, in: resolved)
-            refresh(.conversation)
         } catch {
             guard shouldSurfaceActionError(
                 hostId: hostId,
@@ -524,16 +502,12 @@ extension AppStateBridge {
             let resolved = try conversationTarget(hostId: hostId, sessionId: sessionId)
             target = resolved
             try await dispatch(allow ? .approve(approvalId: id) : .reject(approvalId: id), in: resolved)
-            refresh(.conversation)
-            refresh(.sessionList)
         } catch {
             guard shouldSurfaceActionError(
                 hostId: hostId,
                 sessionId: sessionId,
                 target: target
             ) else { return }
-            refresh(.conversation)
-            refresh(.sessionList)
             conversationActionError = Self.errorKey(for: error)
         }
     }
@@ -550,16 +524,12 @@ extension AppStateBridge {
             let resolved = try conversationTarget(hostId: hostId, sessionId: sessionId)
             target = resolved
             try await dispatch(.answerQuestions(batchId: batchId, answers: answers), in: resolved)
-            refresh(.conversation)
-            refresh(.sessionList)
         } catch {
             guard shouldSurfaceActionError(
                 hostId: hostId,
                 sessionId: sessionId,
                 target: target
             ) else { return }
-            refresh(.conversation)
-            refresh(.sessionList)
             conversationActionError = Self.errorKey(for: error)
         }
     }
@@ -576,16 +546,12 @@ extension AppStateBridge {
             let resolved = try conversationTarget(hostId: hostId, sessionId: sessionId)
             target = resolved
             try await dispatch(.cancelQuestion(batchId: batchId), in: resolved)
-            refresh(.conversation)
-            refresh(.sessionList)
         } catch {
             guard shouldSurfaceActionError(
                 hostId: hostId,
                 sessionId: sessionId,
                 target: target
             ) else { return }
-            refresh(.conversation)
-            refresh(.sessionList)
             conversationActionError = Self.errorKey(for: error)
         }
     }
@@ -599,7 +565,6 @@ extension AppStateBridge {
             let resolved = try conversationTarget(hostId: hostId, sessionId: sessionId)
             target = resolved
             try await dispatch(.queueAction(itemId: itemId, action: action, text: text), in: resolved)
-            refresh(.conversation)
         } catch {
             guard shouldSurfaceActionError(
                 hostId: hostId,

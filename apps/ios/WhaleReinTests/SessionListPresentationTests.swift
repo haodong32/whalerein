@@ -352,7 +352,6 @@ struct SessionListPresentationTests {
         await bridge.loadSessions(hostId: hostId)
 
         try await bridge.dispatch(.searchSessions(query: "Old experiment"))
-        bridge.refresh(.sessionList)
 
         #expect(bridge.sessionList?.displayState == SessionListDisplayState.empty)
         #expect(bridge.sessionList?.emptyReason == SessionListEmptyReason.archivedOnly)

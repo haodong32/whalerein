@@ -405,7 +405,6 @@ enum SessionBucketFixtures {
                     instanceId: nil
                 )
             )
-            bridge.refresh(.sessionList)
         }
         return SessionCreateView(
             hostId: hostId,
