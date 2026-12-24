@@ -1951,6 +1951,7 @@ async fn decode_success<T: DeserializeOwned>(response: Response) -> CoreResult<T
 fn shared_rejection(status: StatusCode, code: Option<&str>) -> Option<CoreError> {
     match code {
         Some("client_upgrade_required") => Some(CoreError::ProtocolIncompatible),
+        Some("device_revoked") => Some(CoreError::Revoked),
         _ if status == StatusCode::UPGRADE_REQUIRED => Some(CoreError::ProtocolIncompatible),
         _ if matches!(
             status,
