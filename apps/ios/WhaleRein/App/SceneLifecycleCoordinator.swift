@@ -37,8 +37,9 @@ final class SceneLifecycleCoordinator {
         if transition.phase == .background {
             switch backgroundExecution.beginBackgroundAssertion(
                 name: "com.whalerein.ios.scene.background",
-                expiration: { [weak self] in
-                    self?.backgroundAssertionDidExpire()
+                expiration: { [weak self, weak runtime] in
+                    guard let self, runtime != nil else { return }
+                    self.backgroundAssertionDidExpire()
                 }
             ) {
             case .granted(let granted):
@@ -60,7 +61,7 @@ final class SceneLifecycleCoordinator {
             assertion = nil
         }
         let previous = runtime.sceneTransitionTask
-        let task = Task { [weak self] in
+        let task = Task { [weak self, weak runtime] in
             defer {
                 if let assertion {
                     backgroundExecution.endBackgroundAssertion(assertion)
@@ -69,7 +70,7 @@ final class SceneLifecycleCoordinator {
             // Serialize transitions: the async half of an older notification
             // completes before the next accepted one starts.
             await previous?.value
-            guard let self, self.runtime.activationGeneration == activation else { return }
+            guard let self, let runtime, runtime.activationGeneration == activation else { return }
             await self.performSceneTransition(transition)
         }
         runtime.sceneTransitionTask = task
@@ -154,8 +155,8 @@ final class SceneLifecycleCoordinator {
         runtime.deferredForegroundOpen = nil
         guard bridge.host(active.hostId) != nil else { return }
         let generation = runtime.activationGeneration
-        Task { @MainActor [weak self] in
-            guard let self, self.runtime.activationGeneration == generation else { return }
+        Task { @MainActor [weak runtime] in
+            guard let runtime, runtime.activationGeneration == generation else { return }
             await bridge.openConversation(
                 hostId: active.hostId,
                 sessionId: active.sessionId,

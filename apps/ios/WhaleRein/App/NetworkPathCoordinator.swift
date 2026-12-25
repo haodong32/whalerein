@@ -28,14 +28,14 @@ final class NetworkPathCoordinator {
     func startNetworkPathMonitor() {
         guard runtime.pathMonitor == nil else { return }
         let monitor = NWPathMonitor()
-        monitor.pathUpdateHandler = { [weak self] path in
+        monitor.pathUpdateHandler = { [weak runtime] path in
             let satisfied = path.status == .satisfied
             let signature = path.availableInterfaces
                 .map { "\($0.type)" }
                 .sorted()
                 .joined(separator: ",")
-            Task { @MainActor [weak self] in
-                await self?.runtime.handleNetworkPathChange(
+            Task { @MainActor [weak runtime] in
+                await runtime?.handleNetworkPathChange(
                     isSatisfied: satisfied,
                     interfaceSignature: signature
                 )
