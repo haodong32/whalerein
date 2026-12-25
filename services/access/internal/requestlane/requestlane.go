@@ -114,8 +114,16 @@ func (s *Service) Submit(ctx context.Context, message ws.ServerMessage) {
 		return
 	}
 	requestID = request.GetRequestId()
-	if !validResourceID(requestID) ||
-		(request.GetCommandId() != "" && !validResourceID(request.GetCommandId())) ||
+	if !validResourceID(requestID) {
+		// The body decoded but cannot name a valid request identity. The
+		// transport correlation still carries the submission's identity (the
+		// same address the pre-decode refusals use), so answer the refusal
+		// there instead of silently dropping it and leaving the Device to time
+		// out. Nothing addressable still drops.
+		s.rejectReceipt(ctx, parsed.HostID, parsed.DeviceID, message.Correlation, whalereinv1.ErrorCode_invalid_argument)
+		return
+	}
+	if (request.GetCommandId() != "" && !validResourceID(request.GetCommandId())) ||
 		!validWireIdentifier(request.GetChannelId(), maxChannelIdentifierBytes) ||
 		!validWireIdentifier(request.GetTraceId(), maxTraceIdentifierBytes) ||
 		request.GetKind() != whalereinv1.RequestKind_REQUEST_KIND_COMMAND {

@@ -972,7 +972,7 @@ impl AppController {
     fn fail_cloud_auth(
         &self,
         generation: u64,
-        scope: &str,
+        scope: crate::app_state::snapshot::CloudErrorScope,
         error: AppError,
         clear_attempt: bool,
     ) -> bool {
@@ -991,7 +991,12 @@ impl AppController {
         applied
     }
 
-    fn fail_cloud_account_read(&self, token: &ScopeToken, scope: &str, error: AppError) -> bool {
+    fn fail_cloud_account_read(
+        &self,
+        token: &ScopeToken,
+        scope: crate::app_state::snapshot::CloudErrorScope,
+        error: AppError,
+    ) -> bool {
         self.shared
             .commit(token, |state| {
                 state.mutate_cloud(|cloud| cloud.fail_signed_in(scope, error));
@@ -1001,7 +1006,11 @@ impl AppController {
 
     /// Capture a result token and publish the operation's loading state in one
     /// transition, so the token and the operation start in the same scope.
-    fn begin_cloud_operation(&self, scope: AccountScope, cloud_scope: &str) -> ScopeToken {
+    fn begin_cloud_operation(
+        &self,
+        scope: AccountScope,
+        cloud_scope: crate::app_state::snapshot::CloudErrorScope,
+    ) -> ScopeToken {
         self.shared.mutate_mut(|state| {
             let token = state.account_scope(scope);
             state.mutate_cloud(|cloud| cloud.begin(cloud_scope));
@@ -1014,7 +1023,10 @@ impl AppController {
     /// A successful read may still settle into the retained signed-out review
     /// state, while its failure belongs only to the signed-in account that
     /// issued the read, so the two results carry different account scopes.
-    fn begin_cloud_read(&self, cloud_scope: &str) -> AppResult<(ScopeToken, ScopeToken)> {
+    fn begin_cloud_read(
+        &self,
+        cloud_scope: crate::app_state::snapshot::CloudErrorScope,
+    ) -> AppResult<(ScopeToken, ScopeToken)> {
         self.shared.mutate_mut(|state| {
             // A pure signed-out shell has no account to read or revoke for.
             // A retained pending-sign-out review state keeps its review scope:
@@ -1299,22 +1311,47 @@ impl AppController {
     }
 
     pub(super) async fn cloud_account_sessions(&self) -> AppResult<()> {
-        let (token, failure_token) =
-            self.begin_cloud_read(crate::app_state::stores::cloud::SCOPE_SESSIONS)?;
+        let (token, failure_token, read_token) =
+            self.shared.mutate_mut(|state| -> AppResult<_> {
+                if state.shell.cloud_account_key().is_none()
+                    && state.shell.cloud_review_account_key().is_none()
+                {
+                    return Err(AppError::new(ErrorCode::Unauthorized));
+                }
+                let success = state.account_scope(AccountScope::ReadOrReview);
+                let failure = state.account_scope(AccountScope::SignedIn);
+                let read = state.mutate_cloud(|cloud| cloud.begin_sessions_read());
+                Ok((success, failure, read))
+            })?;
         match self.shared.backend.cloud_account_sessions().await {
             Ok(sessions) => {
                 self.shared.commit(&token, |state| {
-                    state.mutate_cloud(|cloud| cloud.sessions(sessions));
+                    state.mutate_cloud(|cloud| {
+                        if cloud.sessions_read_applies(read_token) {
+                            cloud.sessions(sessions);
+                        }
+                    });
                 });
                 Ok(())
             }
             Err(error) => {
                 let error = AppError::from(error);
-                if !self.fail_cloud_account_read(
-                    &failure_token,
-                    crate::app_state::stores::cloud::SCOPE_SESSIONS,
-                    error.clone(),
-                ) {
+                let applied = self
+                    .shared
+                    .commit(&failure_token, |state| {
+                        state.mutate_cloud(|cloud| {
+                            if !cloud.sessions_read_applies(read_token) {
+                                return false;
+                            }
+                            cloud.fail_signed_in(
+                                crate::app_state::stores::cloud::SCOPE_SESSIONS,
+                                error.clone(),
+                            );
+                            true
+                        })
+                    })
+                    .unwrap_or(false);
+                if !applied {
                     return Ok(());
                 }
                 Err(error)
@@ -1484,26 +1521,45 @@ impl AppController {
     }
 
     pub(super) async fn cloud_devices(&self) -> AppResult<()> {
-        let token = self.shared.mutate_mut(|state| -> AppResult<ScopeToken> {
+        let (token, read_token) = self.shared.mutate_mut(|state| -> AppResult<_> {
             if state.shell.cloud_account_key().is_none() {
                 return Err(AppError::new(ErrorCode::Unauthorized));
             }
-            Ok(state.scope(AccountScope::SignedIn))
+            let token = state.scope(AccountScope::SignedIn);
+            let read = state.mutate_cloud(|cloud| cloud.begin_devices_read());
+            Ok((token, read))
         })?;
         match self.shared.backend.cloud_devices().await {
             Ok((devices, limit, active_count)) => {
                 self.shared.commit(&token, |state| {
-                    state.mutate_cloud(|cloud| cloud.devices(devices, limit, active_count));
+                    state.mutate_cloud(|cloud| {
+                        if cloud.devices_read_applies(read_token) {
+                            cloud.devices(devices, limit, active_count);
+                        }
+                    });
                 });
                 Ok(())
             }
             Err(error) => {
                 let error = AppError::from(error);
-                self.fail_cloud_account_read(
-                    &token,
-                    crate::app_state::stores::cloud::SCOPE_DEVICES,
-                    error.clone(),
-                );
+                let applied = self
+                    .shared
+                    .commit(&token, |state| {
+                        state.mutate_cloud(|cloud| {
+                            if !cloud.devices_read_applies(read_token) {
+                                return false;
+                            }
+                            cloud.fail_signed_in(
+                                crate::app_state::stores::cloud::SCOPE_DEVICES,
+                                error.clone(),
+                            );
+                            true
+                        })
+                    })
+                    .unwrap_or(false);
+                if !applied {
+                    return Ok(());
+                }
                 Err(error)
             }
         }
@@ -1538,11 +1594,14 @@ impl AppController {
             return Ok(());
         }
         // A confirmed removal satisfies the device-quota connect retry Core
-        // remembered. Core retries that exact computer once, generation-fenced
-        // by the Cloud store, so the shell never sequences remove-then-connect.
-        let retried = self
-            .shared
-            .update(|state| state.shell.cloud_begin_removal_retry());
+        // remembered. Fence the device list immediately—before any quota-retry
+        // connect—so an older in-flight listing cannot restore the removed
+        // device while the retry is running or if the retry fails.
+        let (retried, read_token) = self.shared.update(|state| {
+            let retried = state.shell.cloud_begin_removal_retry();
+            let read_token = state.mutate_cloud(|cloud| cloud.fence_devices_read());
+            (retried, read_token)
+        });
         if let Some(host_id) = retried {
             // The projection already carries the scoped connect failure; the
             // revocation itself was accepted.
@@ -1551,7 +1610,11 @@ impl AppController {
         match self.shared.backend.cloud_devices().await {
             Ok((devices, limit, active_count)) => {
                 self.shared.commit(&token, |state| {
-                    state.mutate_cloud(|cloud| cloud.devices(devices, limit, active_count));
+                    state.mutate_cloud(|cloud| {
+                        if cloud.devices_read_applies(read_token) {
+                            cloud.devices(devices, limit, active_count);
+                        }
+                    });
                 });
                 Ok(())
             }
@@ -1570,14 +1633,24 @@ impl AppController {
                     self.retire_removed_installation().await;
                     return Ok(());
                 }
-                self.shared.commit(&token, |state| {
-                    state.mutate_cloud(|cloud| {
-                        cloud.fail(
-                            crate::app_state::stores::cloud::SCOPE_DEVICES,
-                            error.clone(),
-                        )
-                    });
-                });
+                let applied = self
+                    .shared
+                    .commit(&token, |state| {
+                        state.mutate_cloud(|cloud| {
+                            if !cloud.devices_read_applies(read_token) {
+                                return false;
+                            }
+                            cloud.fail(
+                                crate::app_state::stores::cloud::SCOPE_DEVICES,
+                                error.clone(),
+                            );
+                            true
+                        })
+                    })
+                    .unwrap_or(false);
+                if !applied {
+                    return Ok(());
+                }
                 Err(error)
             }
         }
@@ -1634,7 +1707,11 @@ impl AppController {
         Ok(())
     }
 
-    pub(super) fn apply_cloud_failure(&self, scope: &str, error: AppError) {
+    pub(super) fn apply_cloud_failure(
+        &self,
+        scope: crate::app_state::snapshot::CloudErrorScope,
+        error: AppError,
+    ) {
         self.shared.update(|state| {
             state.mutate_cloud(|cloud| cloud.fail_signed_in(scope, error));
         });

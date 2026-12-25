@@ -90,7 +90,8 @@ pub enum EndpointError {
     Credentials,
     /// The value does not parse as an absolute URL.
     Invalid,
-    /// The value has an unusable port (for example one above 65535).
+    /// The value has an unusable port: an empty port after a colon (`host:`),
+    /// or one above 65535.
     InvalidPort,
     /// The parsed URL has no host or cannot be a base URL.
     MissingHost,
@@ -241,10 +242,19 @@ pub fn has_explicit_authority(value: &str) -> bool {
 ///
 /// No scheme, HTTPS or origin rule is applied here; callers choose the policy
 /// with [`validate_secure_http_url`], [`validate_origin_url`] and friends.
+///
+/// An empty port spelling (`host:`) is rejected here rather than normalized
+/// away: the URL parser would silently treat it as the scheme's default port,
+/// leaving values that [`same_origin`]/[`same_websocket_endpoint`] refuse to
+/// treat as reflexive. Every endpoint parser funnels through this function, so
+/// rejecting at this boundary keeps parsing and identity comparisons agreeing.
 pub fn parse_raw(value: &str) -> Result<Url, EndpointError> {
     explicit_authority(value)?;
     if contains_control_or_whitespace(value) {
         return Err(EndpointError::Control);
+    }
+    if raw_authority_has_empty_port(value) {
+        return Err(EndpointError::InvalidPort);
     }
     Url::parse(value).map_err(|error| {
         if error == url::ParseError::InvalidPort {
@@ -535,19 +545,24 @@ pub fn same_origin(left: &str, right: &str) -> bool {
 }
 
 /// Whether `attempted` downgrades the same authority that `bound` serves over
-/// HTTPS to plaintext HTTP.
+/// a secure transport to a plaintext one.
 ///
 /// The comparison is host plus effective port, so `https://access.test:8443`
 /// followed by `http://access.test:8443` is a downgrade, while a different host
 /// or port is a different server (the caller reports a mismatch instead). A
 /// single trailing dot only marks a DNS name absolute, so `access.test.` is
 /// compared as the same authority as `access.test` and cannot bypass the guard.
+/// The secure and plaintext sets each cover both HTTP and WebSocket schemes, so
+/// an `https://` Access origin replaced by a same-authority `ws://` invitation
+/// endpoint (or a `wss://` origin replaced by `http://`) is a downgrade too;
+/// callers that compare same-family pairs (`http`/`https` or `ws`/`wss`) see
+/// exactly the same results as before.
 /// The grammar never rewrites a scheme on its own: a caller that replaces a
 /// bound Access origin checks this first and refuses with
 /// [`EndpointError::InsecureDowngrade`].
 pub fn downgrade_conflict(attempted: &Url, bound: &Url) -> bool {
-    let scheme_downgrade = (bound.scheme() == "https" && attempted.scheme() == "http")
-        || (bound.scheme() == "wss" && attempted.scheme() == "ws");
+    let scheme_downgrade = is_secure_transport_scheme(bound.scheme())
+        && is_plaintext_transport_scheme(attempted.scheme());
     if !scheme_downgrade {
         return false;
     }
@@ -558,6 +573,14 @@ pub fn downgrade_conflict(attempted: &Url, bound: &Url) -> bool {
         || (bound.port_or_known_default() == Some(443)
             && attempted.port_or_known_default() == Some(80));
     same_authority_host(bound_host, attempted_host) && same_or_default_port
+}
+
+fn is_secure_transport_scheme(scheme: &str) -> bool {
+    matches!(scheme, "https" | "wss")
+}
+
+fn is_plaintext_transport_scheme(scheme: &str) -> bool {
+    matches!(scheme, "http" | "ws")
 }
 
 /// Whether two URL host spellings name the same authority.
@@ -609,9 +632,9 @@ fn comparable_endpoint(value: &str) -> Option<Url> {
 
 /// Whether the raw authority spells its port as an empty value (`host:`).
 ///
-/// The URL parser treats that as the scheme's default port, so identity checks
-/// must reject the spelling instead of silently equating it with the same host
-/// written without a port.
+/// The URL parser treats that as the scheme's default port, so [`parse_raw`]
+/// rejects the spelling and identity checks keep rejecting it instead of
+/// silently equating it with the same host written without a port.
 fn raw_authority_has_empty_port(value: &str) -> bool {
     let Some((_, rest)) = value.split_once("://") else {
         return false;
@@ -1113,6 +1136,75 @@ mod tests {
         }
     }
 
+    /// An empty port (`host:`) is not a valid endpoint spelling: URL parsing
+    /// silently treats it as the scheme's default port, so the parse boundary
+    /// must reject it the same way identity comparisons already do. Otherwise a
+    /// value accepted by `parse_origin`/`parse_websocket_url` (and stored or
+    /// echoed back) is not reflexive under `same_origin`/
+    /// `same_websocket_endpoint`.
+    #[test]
+    fn empty_port_spellings_are_rejected_by_parsers_like_identity_helpers() {
+        for value in [
+            "https://example.test:",
+            "https://example.test:/path",
+            "https://example.test:?x=1",
+            "http://127.0.0.1:",
+            "https://[::1]:",
+            "wss://relay.example.test:/v1/ws",
+            "ws://127.0.0.1:/v1/ws",
+        ] {
+            assert_eq!(
+                parse_raw(value),
+                Err(EndpointError::InvalidPort),
+                "parse_raw accepted an empty port: {value:?}"
+            );
+            assert_eq!(
+                parse_origin(value),
+                Err(EndpointError::InvalidPort),
+                "parse_origin accepted an empty port: {value:?}"
+            );
+            assert_eq!(
+                parse_websocket_url(value),
+                Err(EndpointError::InvalidPort),
+                "parse_websocket_url accepted an empty port: {value:?}"
+            );
+            assert_eq!(
+                normalized_websocket_url(value),
+                Err(EndpointError::InvalidPort),
+                "normalized_websocket_url accepted an empty port: {value:?}"
+            );
+            assert_eq!(
+                parse_http_endpoint(value, LoopbackHttp::Aliases),
+                Err(EndpointError::InvalidPort),
+                "parse_http_endpoint accepted an empty port: {value:?}"
+            );
+        }
+        // Whatever the parsers accept must be reflexive under the identity
+        // helpers; parsed values no longer include the rejected spellings.
+        for value in [
+            "https://example.test",
+            "https://example.test:443",
+            "https://example.test.:8443",
+            "https://[::1]:8443",
+            "http://127.0.0.1:8080",
+            "wss://relay.example.test/v1/ws",
+            "wss://relay.example.test:8443/v1/ws",
+        ] {
+            if parse_origin(value).is_ok() {
+                assert!(
+                    same_origin(value, value),
+                    "parsed origin is not reflexive: {value:?}"
+                );
+            }
+            if parse_websocket_url(value).is_ok() {
+                assert!(
+                    same_websocket_endpoint(value, value),
+                    "parsed WebSocket endpoint is not reflexive: {value:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn loopback_policy_covers_the_ipv4_loopback_range() {
         for host in ["127.0.0.1", "127.0.0.2", "127.0.0.3", "127.255.255.255"] {
@@ -1331,6 +1423,46 @@ mod tests {
         assert!(downgrade_conflict(&ws_downgrade, &ws_bound));
         // A plaintext bound origin is never "downgraded" again.
         assert!(!downgrade_conflict(&downgrade, &downgrade));
+    }
+
+    #[test]
+    fn downgrade_conflict_covers_cross_family_https_to_ws() {
+        // Pairing compares an invitation's `ws=` endpoint against its
+        // `access=` origin. An `https://` Access origin followed by a
+        // same-authority plaintext `ws://` endpoint is a downgrade even when
+        // both spell the same explicit port: the default-port pair was already
+        // caught, but `:8443` (or `:443`) previously bypassed the guard and
+        // was accepted by `parse_pairing_uri`.
+        for (bound, attempted) in [
+            ("https://access.test:8443", "ws://access.test:8443/v1/ws"),
+            ("https://access.test:443", "ws://access.test:443/v1/ws"),
+            ("https://access.test", "ws://access.test/v1/ws"),
+            ("https://access.test.:8443", "ws://ACCESS.test:8443/v1/ws"),
+            ("wss://access.test", "http://access.test"),
+        ] {
+            let bound = Url::parse(bound).unwrap();
+            let attempted = Url::parse(attempted).unwrap();
+            assert!(
+                downgrade_conflict(&attempted, &bound),
+                "{bound} -> {attempted} must be refused as a plaintext downgrade"
+            );
+        }
+        // A secure replacement, a different authority, or two plaintext
+        // endpoints are not downgrades of the bound secure origin.
+        for (bound, attempted) in [
+            ("https://access.test:8443", "ws://access.test:9443/v1/ws"),
+            ("https://access.test:8443", "ws://other.test:8443/v1/ws"),
+            ("https://access.test", "wss://access.test/v1/ws"),
+            ("http://access.test:8443", "ws://access.test:8443/v1/ws"),
+            ("wss://access.test", "https://access.test:443"),
+        ] {
+            let bound = Url::parse(bound).unwrap();
+            let attempted = Url::parse(attempted).unwrap();
+            assert!(
+                !downgrade_conflict(&attempted, &bound),
+                "{bound} -> {attempted} is not a downgrade"
+            );
+        }
     }
 
     #[test]

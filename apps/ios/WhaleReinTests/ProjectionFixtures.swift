@@ -113,7 +113,7 @@ enum ProjectionFixtures {
             removalRetry: removalRetry,
             lastRevocationState: nil,
             error: nil,
-            errorScope: ""
+            errorScope: nil
         )
     }
 }

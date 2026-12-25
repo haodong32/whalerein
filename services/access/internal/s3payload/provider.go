@@ -111,7 +111,10 @@ func (s *Service) createUpload(ctx context.Context, key string, digest []byte) (
 
 // presignPart signs the exact length and MD5 the receiver declared. The fake
 // provider verifies both, and a real provider rejects altered headers.
-func (s *Service) presignPart(ctx context.Context, key, uploadID string, part PartIntent, ttl time.Duration) (PartGrant, error) {
+// issuedAt is the clock sample the TTL was computed from; the reported expiry
+// is anchored to it rather than to the post-signing clock so the grant never
+// advertises more lifetime than the object reservation holds.
+func (s *Service) presignPart(ctx context.Context, key, uploadID string, part PartIntent, ttl time.Duration, issuedAt time.Time) (PartGrant, error) {
 	callCtx, cancel := s.providerContext(ctx, s.config.ReadTimeout)
 	defer cancel()
 	md5 := base64.StdEncoding.EncodeToString(part.MD5)
@@ -141,7 +144,7 @@ func (s *Service) presignPart(ctx context.Context, key, uploadID string, part Pa
 			"Content-Length": formatInt64(part.Bytes),
 			"Content-MD5":    md5,
 		},
-		ExpiresAt: s.now().UTC().Add(ttl),
+		ExpiresAt: issuedAt.Add(ttl),
 	}, nil
 }
 

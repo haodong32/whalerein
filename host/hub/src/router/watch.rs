@@ -426,6 +426,12 @@ fn map_event(context: &WatchContext, event: SourceEvent) -> Option<RoutedEvent> 
             if alias.retired || !alias.active {
                 return None;
             }
+            // A new pending question flips the session's `needs_confirmation`
+            // catalog state, exactly like a pending approval. Connected clients
+            // only learn about that through the catalog hint, so announce it
+            // here instead of waiting for a reconcile that cannot see the
+            // delta (the alias already exists before its next pass).
+            let _ = context.catalog_changes.send(());
             let digest = question_digest(&alias.public_id, alias.version);
             Some(RoutedEvent::QuestionRequested {
                 instance: context.instance.clone(),
@@ -466,6 +472,9 @@ fn map_event(context: &WatchContext, event: SourceEvent) -> Option<RoutedEvent> 
                     context
                         .store
                         .complete_question(&context.authority, &row.public_id, "resolved");
+                // Clearing the pending question clears `needs_confirmation` in
+                // the device-visible catalog; notify like `ApprovalResolved`.
+                let _ = context.catalog_changes.send(());
             }
             Some(RoutedEvent::QuestionResolved {
                 question: PublicQuestionId::from_hex(row.public_id).ok()?,
@@ -693,6 +702,169 @@ mod tests {
                 .expect("after resolve")
                 .is_empty(),
             "natively resolved approvals/questions must clear needs_confirmation"
+        );
+    }
+
+    /// A pending approval or question changes the session's confirmation
+    /// state, which is part of the device-visible catalog (`needs_confirmation`
+    /// in `SessionList`). Connected clients only learn about it through the
+    /// best-effort catalog invalidation, so every event that flips that state
+    /// must announce the change for the session list to refresh.
+    #[test]
+    fn watch_approval_and_question_lifecycle_announces_catalog_changes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(Store::open(&dir.path().join("hub.sqlite")).expect("store"));
+        let registry = Arc::new(Registry::new(Arc::clone(&store)));
+        let authority = "authority-catalog";
+        let reg = "reg-catalog";
+        let inc = "inc-catalog";
+        let agent_id = "agent-catalog";
+
+        store
+            .insert_instance(
+                authority,
+                &InstanceIdentity {
+                    product_key: "synthetic".into(),
+                    registration: reg.into(),
+                    incarnation: inc.into(),
+                    label: "Agent".into(),
+                    store: StoreKind::Isolated,
+                },
+                agent_id,
+                "fp-catalog",
+                &std::collections::BTreeSet::new(),
+                Availability::Online,
+            )
+            .expect("insert instance");
+        store
+            .set_instance_checked(authority, agent_id, true, 1)
+            .expect("check");
+        let generation = store
+            .instance_by_public(authority, agent_id)
+            .expect("get instance")
+            .expect("instance row")
+            .visibility_generation;
+        store
+            .upsert_created_session(
+                authority,
+                reg,
+                generation,
+                inc,
+                &SessionSummary {
+                    native_id: NativeSessionId("native-catalog".into()),
+                    title: "Catalog".into(),
+                    cwd: None,
+                    updated_at_unix_ms: 1,
+                    verified_target: true,
+                    scope: ScopeProof {
+                        store_id: Some("store-1".into()),
+                        proved_membership: true,
+                        evidence: "test".into(),
+                    },
+                    running: false,
+                    queued_prompts: 0,
+                    archived: false,
+                    needs_confirmation: false,
+                },
+                None,
+            )
+            .expect("upsert session");
+        let session = store
+            .session_by_native(authority, reg, "native-catalog")
+            .expect("get session")
+            .expect("session row");
+        let public = PublicSessionId::from_hex(session.public_id.clone()).expect("public id");
+        let (catalog_changes, mut catalog_rx) = tokio::sync::broadcast::channel(16);
+        let context = WatchContext {
+            store: Arc::clone(&store),
+            registry: Arc::clone(&registry),
+            catalog_changes,
+            authority: authority.into(),
+            grant_id: "grant-catalog".into(),
+            instance: agent_id.into(),
+            session: public.clone(),
+            native: "native-catalog".into(),
+            incarnation: inc.into(),
+            generation,
+        };
+
+        let approval = ApprovalRequest {
+            native_id: "native-approval-catalog".into(),
+            session: NativeSessionId("native-catalog".into()),
+            turn: None,
+            tool_name: "bash".into(),
+            call_id: "c1".into(),
+            reason: "check".into(),
+            version: 1,
+            expires_at_unix_ms: now_unix_ms() + 60_000,
+            native_guard: "g1".into(),
+        };
+        assert!(map_event(&context, SourceEvent::ApprovalRequested(approval)).is_some());
+        assert!(store
+            .sessions_needing_confirmation(authority)
+            .expect("pending approval")
+            .contains(public.as_str()));
+        assert!(
+            catalog_rx.try_recv().is_ok(),
+            "a new pending approval must invalidate the session catalog"
+        );
+        while catalog_rx.try_recv().is_ok() {}
+        assert!(map_event(
+            &context,
+            SourceEvent::ApprovalResolved {
+                native_id: "native-approval-catalog".into(),
+            }
+        )
+        .is_some());
+        assert!(store
+            .sessions_needing_confirmation(authority)
+            .expect("resolved approval")
+            .is_empty());
+        assert!(
+            catalog_rx.try_recv().is_ok(),
+            "a natively resolved approval must invalidate the session catalog"
+        );
+        while catalog_rx.try_recv().is_ok() {}
+
+        let question = QuestionRequest {
+            native_id: "native-question-catalog".into(),
+            session: NativeSessionId("native-catalog".into()),
+            turn: None,
+            prompt: "pick".into(),
+            options: vec![QuestionOption {
+                id: "1".into(),
+                label: "One".into(),
+            }],
+            allows_free_text: false,
+            answers: Some(1),
+            version: 1,
+            expires_at_unix_ms: now_unix_ms() + 60_000,
+            native_guard: "g2".into(),
+        };
+        assert!(map_event(&context, SourceEvent::QuestionRequested(question)).is_some());
+        assert!(store
+            .sessions_needing_confirmation(authority)
+            .expect("pending question")
+            .contains(public.as_str()));
+        assert!(
+            catalog_rx.try_recv().is_ok(),
+            "a new pending question must invalidate the session catalog like an approval does"
+        );
+        while catalog_rx.try_recv().is_ok() {}
+        assert!(map_event(
+            &context,
+            SourceEvent::QuestionResolved {
+                native_id: "native-question-catalog".into(),
+            }
+        )
+        .is_some());
+        assert!(store
+            .sessions_needing_confirmation(authority)
+            .expect("resolved question")
+            .is_empty());
+        assert!(
+            catalog_rx.try_recv().is_ok(),
+            "a natively resolved question must invalidate the session catalog like an approval does"
         );
     }
 }

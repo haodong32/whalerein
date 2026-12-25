@@ -134,13 +134,20 @@ def render(data):
             cov_label = (
                 f"{min(values):.2f}–{max(values):.2f}% ({measured}/{len(coverage)} packages)"
             )
+        # Every observed non-passing outcome belongs in the module summary.
+        # Omitting interrupted/cancelled/todo/not-run statuses made a module
+        # with no passing cases read "0 passed".
         outcome = (
             " · ".join(
                 f"{counts.get(key, 0)} {label}"
                 for key, label in (
                     ("failed", "failed"),
-                    ("skipped", "skipped"),
+                    ("interrupted", "interrupted"),
+                    ("cancelled", "cancelled"),
                     ("blocked", "blocked"),
+                    ("skipped", "skipped"),
+                    ("todo", "todo"),
+                    ("not_run", "not run"),
                 )
                 if counts.get(key, 0)
             )

@@ -7,6 +7,7 @@
     loading = false,
     loadingLabel,
     disabled,
+    type,
     'aria-busy': busy,
     children,
     class: className = '',
@@ -19,7 +20,13 @@
     loadingLabel?: string;
   } = $props();
 
-  const attributes = $derived(loading ? { ...rest, onclick: undefined } : rest);
+  const attributes = $derived.by((): Button.RootProps => {
+    const base = loading ? { ...rest, onclick: undefined } : rest;
+    // Bits UI leaves the native button type unset, which makes it a submit
+    // control inside forms; default to "button" unless the consumer chooses.
+    if (base.href !== undefined) return base as Button.RootProps;
+    return { ...base, type: type ?? 'button' } as Button.RootProps;
+  });
 </script>
 
 <Button.Root

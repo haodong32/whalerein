@@ -436,7 +436,7 @@ impl AppController {
         else {
             return Ok(());
         };
-        self.apply_send_follow(&session, generation, result)
+        self.apply_send_follow(&session, generation, result).await
     }
 
     /// Retry only the reply-content read for a settled send.
@@ -461,7 +461,7 @@ impl AppController {
         else {
             return Ok(());
         };
-        self.apply_send_follow(&session, generation, result)
+        self.apply_send_follow(&session, generation, result).await
     }
 
     /// Recover one retained send under its original identity.
@@ -520,7 +520,7 @@ impl AppController {
         self.shared
             .update(|state| state.shell.apply_operation(view));
         if let Some(generation) = open_generation {
-            self.apply_send_follow(&session, generation, result)
+            self.apply_send_follow(&session, generation, result).await
         } else {
             Ok(())
         }
@@ -579,7 +579,11 @@ impl AppController {
     }
 
     /// Apply one recovered receipt plus its exact reply content, if readable.
-    pub(super) fn apply_send_follow(
+    ///
+    /// Recovery can be the first proof that the Host accepted a send the user
+    /// had already asked to stop. The deferred stop belongs to the accepted
+    /// submission, so it is dispatched once the recovered receipt is applied.
+    pub(super) async fn apply_send_follow(
         &self,
         session: &SessionRef,
         generation: u64,
@@ -601,13 +605,22 @@ impl AppController {
             }
             super::sync_conversation_session_list(state, session);
             let command = state.conversation.command_view().clone();
+            // Capture the receipt settlement before the claim, because
+            // `begin_interrupt` resets the command banner to `Submitted` while
+            // the interrupt RPC is in flight.
+            let status = state.conversation.command_status();
+            // The recovered receipt can be the proof that arms the stop; claim
+            // it in the same transition so no other proof path can also claim.
+            let claimed = state.conversation.claim_deferred_interrupt();
             Some((
-                state.conversation.command_status(),
+                status,
                 command.command_id,
                 command.message_id,
+                claimed,
+                state.conversation.generation(),
             ))
         });
-        if let Some((status, command_id, message_id)) = settled {
+        if let Some((status, command_id, message_id, claimed, current_generation)) = settled {
             self.shared.publish(
                 snapshots,
                 vec![LiveDelta::CommandSettled {
@@ -617,6 +630,11 @@ impl AppController {
                     message_id,
                 }],
             );
+            if claimed {
+                let _ = self
+                    .dispatch_deferred_interrupt(session, current_generation)
+                    .await;
+            }
         }
         Ok(())
     }
@@ -769,8 +787,7 @@ impl AppController {
                     {
                         return None;
                     }
-                    let should_interrupt =
-                        state.conversation.apply_send_receipt(&client_id, &handle);
+                    state.conversation.apply_send_receipt(&client_id, &handle);
                     if let Some(item_id) = discard_after_accept {
                         let status = state.conversation.command_status();
                         if matches!(
@@ -781,13 +798,24 @@ impl AppController {
                             state.conversation.discard_local_item(item_id);
                         }
                     }
+                    // Capture the receipt settlement before the claim, because
+                    // `begin_interrupt` resets the command banner to
+                    // `Submitted` while the interrupt RPC is in flight.
+                    let status = state.conversation.command_status();
+                    // The accepted receipt is the proof; claim the deferred
+                    // stop in the same transition as the receipt application.
+                    let claimed = state.conversation.claim_deferred_interrupt();
                     let conv = state.conversation.snapshot();
                     super::sync_session_list_from_conversation(state, session, &conv);
-                    Some((state.conversation.command_status(), should_interrupt))
+                    Some((status, claimed, state.conversation.generation()))
                 });
                 let mut should_interrupt = false;
-                if let Some((status, deferred_interrupt)) = result {
-                    should_interrupt = deferred_interrupt;
+                let mut deferred_generation = None;
+                if let Some((status, claimed, current_generation)) = result {
+                    should_interrupt = claimed;
+                    deferred_generation = Some(current_generation);
+                    // The deferred dispatch keeps the captured target; clone
+                    // the session before moving it into the settled delta.
                     self.shared.publish(
                         snapshots,
                         vec![LiveDelta::CommandSettled {
@@ -799,7 +827,11 @@ impl AppController {
                     );
                 }
                 if should_interrupt {
-                    let _ = self.interrupt().await;
+                    if let Some(current_generation) = deferred_generation {
+                        let _ = self
+                            .dispatch_deferred_interrupt(session, current_generation)
+                            .await;
+                    }
                 } else if delivery == AppDeliveryChoice::Queue && can_read_queue {
                     let _ = self.refresh_queue().await;
                 }
@@ -815,17 +847,25 @@ impl AppController {
                     if state.conversation.session() != Some(session) {
                         return None;
                     }
-                    let should_interrupt = state
+                    if !state
                         .conversation
-                        .converge_send_after_live_commit(&client_id)?;
+                        .converge_send_after_live_commit(&client_id)
+                    {
+                        return None;
+                    }
+                    // The live commit proves the send; claim any deferred stop
+                    // it carries in the same transition.
+                    let claimed = state.conversation.claim_deferred_interrupt();
                     let conv = state.conversation.snapshot();
                     super::sync_session_list_from_conversation(state, session, &conv);
-                    Some(should_interrupt)
+                    Some((claimed, state.conversation.generation()))
                 });
-                if let Some(should_interrupt) = converged {
+                if let Some((claimed, current_generation)) = converged {
                     self.shared.publish(snapshots, Vec::new());
-                    if should_interrupt {
-                        let _ = self.interrupt().await;
+                    if claimed {
+                        let _ = self
+                            .dispatch_deferred_interrupt(session, current_generation)
+                            .await;
                     }
                     return Ok(());
                 }
@@ -960,8 +1000,18 @@ impl AppController {
 
     pub(super) async fn interrupt(&self) -> AppResult<()> {
         let (session, generation) = self.session_scope()?;
+        self.interrupt_at(&session, generation).await
+    }
+
+    /// A user stop tap: dispatch now, or defer while a turn-starting send is
+    /// still in flight so its completion path can carry the stop.
+    pub(super) async fn interrupt_at(
+        &self,
+        session: &SessionRef,
+        generation: u64,
+    ) -> AppResult<()> {
         let dispatch_now = self.shared.mutate_mut(|state| {
-            if !state.conversation.is_current(generation, &session) {
+            if !state.conversation.is_current(generation, session) {
                 return false;
             }
             state.conversation.request_interrupt()
@@ -969,23 +1019,43 @@ impl AppController {
         if !dispatch_now {
             return Ok(());
         }
+        self.run_interrupt_rpc(session, generation).await
+    }
+
+    /// Send the stop RPC for a deferred stop that was already claimed.
+    ///
+    /// The caller must have claimed the stop with
+    /// `claim_deferred_interrupt()` in the same transition that applied its
+    /// proof. The captured `session`/`generation` target the conversation the
+    /// stop was requested for, never whichever conversation happens to be open
+    /// when the deferred work runs.
+    pub(super) async fn dispatch_deferred_interrupt(
+        &self,
+        session: &SessionRef,
+        generation: u64,
+    ) -> AppResult<()> {
+        self.run_interrupt_rpc(session, generation).await
+    }
+
+    /// Shared RPC/finish half of both the user tap and the deferred dispatch.
+    async fn run_interrupt_rpc(&self, session: &SessionRef, generation: u64) -> AppResult<()> {
         match self.shared.backend.interrupt(&session.key()).await {
             Ok(handle) => {
                 let failure = command_handle_failure(&handle);
                 let (status, snapshots) = self.shared.mutate(|state| {
-                    if !state.conversation.is_current(generation, &session) {
+                    if !state.conversation.is_current(generation, session) {
                         return None;
                     }
                     state.conversation.finish_interrupt(&handle);
                     let conv = state.conversation.snapshot();
-                    super::sync_session_list_from_conversation(state, &session, &conv);
+                    super::sync_session_list_from_conversation(state, session, &conv);
                     Some(state.conversation.command_status())
                 });
                 if let Some(status) = status {
                     self.shared.publish(
                         snapshots,
                         vec![LiveDelta::CommandSettled {
-                            session,
+                            session: session.clone(),
                             status,
                             command_id: Some(handle.command_id.clone()),
                             message_id: handle.message_id.clone(),
@@ -1000,7 +1070,7 @@ impl AppController {
             Err(error) => {
                 let error = AppError::from(error);
                 self.shared
-                    .update_conversation(generation, &session, |conv| conv.fail_command(&error));
+                    .update_conversation(generation, session, |conv| conv.fail_command(&error));
                 Err(error)
             }
         }

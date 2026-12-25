@@ -125,6 +125,12 @@ func TestDeleteExpiredPairingTokensReconcilesBeforeDeleting(t *testing.T) {
 						return pgconn.CommandTag{}, errStoreUnit
 					}
 					return deleteTag(2), nil
+				case strings.Contains(sql, "pairing_evidence"):
+					*steps = append(*steps, "evidence")
+					if mode == "evidence-failure" {
+						return pgconn.CommandTag{}, errStoreUnit
+					}
+					return deleteTag(3), nil
 				default:
 					*steps = append(*steps, "tokens")
 					if mode == "tokens-failure" {
@@ -140,9 +146,9 @@ func TestDeleteExpiredPairingTokensReconcilesBeforeDeleting(t *testing.T) {
 	t.Run("reconciles first and removes expired rows", func(t *testing.T) {
 		db, steps := build(t, "ok")
 		deleted, err := newStore(db).DeleteExpiredPairingTokens(context.Background(), at)
-		// operations=2 and tokens=4 are both reported so the cleanup drain sees
-		// the complete bounded work.
-		if err != nil || deleted != 6 || len(*steps) != 3 || (*steps)[0] != "reconcile" || (*steps)[1] != "operations" || (*steps)[2] != "tokens" {
+		// operations=2, tokens=4 and evidence=3 are all reported so the cleanup
+		// drain sees the complete bounded work.
+		if err != nil || deleted != 9 || len(*steps) != 4 || (*steps)[0] != "reconcile" || (*steps)[1] != "operations" || (*steps)[2] != "tokens" || (*steps)[3] != "evidence" {
 			t.Fatalf("deleted=%d err=%v steps=%v", deleted, err, *steps)
 		}
 	})
@@ -154,16 +160,23 @@ func TestDeleteExpiredPairingTokensReconcilesBeforeDeleting(t *testing.T) {
 		}
 	})
 
-	t.Run("operation deletion failure stops token deletion", func(t *testing.T) {
+	t.Run("operation deletion failure stops token and evidence deletion", func(t *testing.T) {
 		db, steps := build(t, "operations-failure")
 		if _, err := newStore(db).DeleteExpiredPairingTokens(context.Background(), at); !errors.Is(err, errStoreUnit) || len(*steps) != 2 || (*steps)[1] != "operations" {
 			t.Fatalf("err=%v steps=%v", err, *steps)
 		}
 	})
 
-	t.Run("token deletion failure is reported", func(t *testing.T) {
+	t.Run("token deletion failure is reported before evidence cleanup", func(t *testing.T) {
 		db, steps := build(t, "tokens-failure")
-		if _, err := newStore(db).DeleteExpiredPairingTokens(context.Background(), at); !errors.Is(err, errStoreUnit) || len(*steps) != 3 {
+		if _, err := newStore(db).DeleteExpiredPairingTokens(context.Background(), at); !errors.Is(err, errStoreUnit) || len(*steps) != 3 || (*steps)[2] != "tokens" {
+			t.Fatalf("err=%v steps=%v", err, *steps)
+		}
+	})
+
+	t.Run("evidence deletion failure is reported", func(t *testing.T) {
+		db, steps := build(t, "evidence-failure")
+		if _, err := newStore(db).DeleteExpiredPairingTokens(context.Background(), at); !errors.Is(err, errStoreUnit) || len(*steps) != 4 || (*steps)[3] != "evidence" {
 			t.Fatalf("err=%v steps=%v", err, *steps)
 		}
 	})

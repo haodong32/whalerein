@@ -1411,14 +1411,16 @@ async fn sign_out_clears_every_cached_regional_permit() {
 
 #[tokio::test]
 async fn terminal_revocation_responses_remove_pending_signouts() {
-    let server = MockServer::start(Arc::new(|request| {
-        let status = match request.path.as_str() {
-            "/api/v1/client/sessions/unauthorized/revoke" => 401,
-            "/api/v1/client/sessions/missing/revoke" => 404,
-            "/api/v1/client/sessions/gone/revoke" => 410,
-            _ => 503,
-        };
-        MockResponse::empty(status)
+    let server = MockServer::start(Arc::new(|request| match request.path.as_str() {
+        "/api/v1/client/sessions/unauthorized/revoke" => MockResponse::empty(401),
+        // The documented idempotent answer for a session row that no longer
+        // exists.
+        "/api/v1/client/sessions/missing/revoke" => MockResponse::json(
+            404,
+            &json!({"code": "session_not_found", "message": "session is unavailable"}),
+        ),
+        "/api/v1/client/sessions/gone/revoke" => MockResponse::empty(410),
+        _ => MockResponse::empty(503),
     }))
     .await;
     let directory = tempfile::tempdir().unwrap();
@@ -1445,6 +1447,56 @@ async fn terminal_revocation_responses_remove_pending_signouts() {
 }
 
 #[tokio::test]
+async fn retry_remote_signout_requires_the_documented_not_found_code() {
+    // The shared account client treats only a 404 carrying the documented
+    // `session_not_found` problem as proof the session is already gone
+    // (CA-1/#182). The durable pending-signout retry must not retire its only
+    // revocation credential on an unlabelled 404 (wrong base path or a proxy
+    // error page): that would leave the remote App session live with nothing
+    // left to retry.
+    let server = MockServer::start(Arc::new(|request| match request.path.as_str() {
+        "/api/v1/client/sessions/known-missing/revoke" => MockResponse::json(
+            404,
+            &json!({"code": "session_not_found", "message": "session is unavailable"}),
+        ),
+        "/api/v1/client/sessions/unlabelled-missing/revoke" => {
+            MockResponse::json(404, &json!({"error": "not found"}))
+        }
+        _ => MockResponse::empty(503),
+    }))
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let (instance, secrets, _) = native_test_instance(directory.path());
+    let client = native_test_client(&instance, &secrets, &server, true).await;
+    client
+        .save(&AccountState {
+            logouts: ["known-missing", "unlabelled-missing"]
+                .into_iter()
+                .map(|id| Logout {
+                    id: id.into(),
+                    revocation: "fixture".into(),
+                })
+                .collect(),
+            ..AccountState::default()
+        })
+        .unwrap();
+
+    client.retry_remote_signout().await.unwrap();
+
+    let remaining: Vec<String> = load_state(&secrets)
+        .unwrap()
+        .logouts
+        .into_iter()
+        .map(|logout| logout.id.clone())
+        .collect();
+    assert_eq!(
+        remaining,
+        vec!["unlabelled-missing"],
+        "only the documented session_not_found 404 resolves a revocation"
+    );
+}
+
+#[tokio::test]
 async fn retry_remote_signout_accepts_202_revoked_and_keeps_nonterminal_responses_pending() {
     let server = MockServer::start(Arc::new(|request| {
         let id = request
@@ -1457,7 +1509,8 @@ async fn retry_remote_signout_accepts_202_revoked_and_keeps_nonterminal_response
             "accepted-202" => MockResponse::json(202, &json!({"state": "revoked"})),
             "pending-202" => MockResponse::json(202, &json!({"state": "pending"})),
             "unauthorized" => MockResponse::empty(401),
-            "missing" => MockResponse::empty(404),
+            "missing" => MockResponse::json(404, &json!({"code": "session_not_found"})),
+            "unlabelled-missing" => MockResponse::empty(404),
             "failed-500" => MockResponse::empty(500),
             "unavailable-503" => MockResponse::empty(503),
             "malformed-202" => MockResponse::empty(202),
@@ -1474,6 +1527,7 @@ async fn retry_remote_signout_accepts_202_revoked_and_keeps_nonterminal_response
         "pending-202",
         "unauthorized",
         "missing",
+        "unlabelled-missing",
         "failed-500",
         "unavailable-503",
         "malformed-202",
@@ -1503,11 +1557,54 @@ async fn retry_remote_signout_accepts_202_revoked_and_keeps_nonterminal_response
         remaining,
         vec![
             "pending-202",
+            "unlabelled-missing",
             "failed-500",
             "unavailable-503",
             "malformed-202"
         ],
-        "200/202 revoked and 401/404 are terminal; pending, server failures and unreadable 202 bodies stay pending"
+        "200/202 revoked, 401/410 and 404 session_not_found are terminal; pending, unlabelled-404, server failures and unreadable 202 bodies stay pending"
+    );
+}
+
+#[tokio::test]
+async fn local_logout_keeps_the_pending_journal_bounded() {
+    // The account state blob lives in Keychain/Keystore with tight size
+    // limits, so the durable sign-out journal has a hard bound. Every path
+    // that moves the active session into the journal must enforce it, not only
+    // the login-rejection path.
+    let server = MockServer::start(Arc::new(|_| MockResponse::empty(503))).await;
+    let directory = tempfile::tempdir().unwrap();
+    let (instance, secrets, _) = native_test_instance(directory.path());
+    let client = native_test_client(&instance, &secrets, &server, true).await;
+    let queued: Vec<Logout> = (0..MAX_PENDING_LOGOUTS)
+        .map(|index| Logout {
+            id: format!("queued-{index}"),
+            revocation: "fixture".into(),
+        })
+        .collect();
+    let active = seed_session(&client, "current-session");
+    client
+        .save(&AccountState {
+            active: Some(active),
+            logouts: queued,
+            ..AccountState::default()
+        })
+        .unwrap();
+
+    assert!(!client.logout().await.unwrap());
+
+    let state = load_state(&secrets).unwrap();
+    assert!(
+        state.logouts.len() <= MAX_PENDING_LOGOUTS,
+        "the pending sign-out journal grew to {} entries",
+        state.logouts.len()
+    );
+    assert!(
+        state
+            .logouts
+            .iter()
+            .any(|logout| logout.id == "current-session"),
+        "the newest sign-out must be retained"
     );
 }
 

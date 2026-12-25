@@ -361,6 +361,16 @@ func (r *Registry) unsubscribe(conn *Conn, channel string) {
 	}
 }
 
+// subscribed reports whether one live connection currently owns a channel
+// subscription. Final delivery uses it after a fence move to distinguish a
+// queued frame whose scope was dropped from one on an unaffected Host scope.
+func (r *Registry) subscribed(conn *Conn, channel string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	_, ok := r.connChannels[conn][channel]
+	return ok
+}
+
 // publish fans one body out to the channel's client subscribers and to every
 // matching Access-side subscription. Reliable messages are acknowledged and
 // retried per connection.
@@ -482,15 +492,18 @@ func (r *Registry) publishHostRequestAcknowledged(ctx context.Context, channel s
 	)
 	for {
 		var subscribers []*Conn
+		var subscriberFences map[*Conn]uint64
 		var waitCh chan struct{}
 		for {
 			r.mu.RLock()
 			subscribers = subscribers[:0]
+			subscriberFences = make(map[*Conn]uint64, len(r.channels[channel]))
 			for conn := range r.channels[channel] {
 				if conn.isClosed() {
 					continue
 				}
 				subscribers = append(subscribers, conn)
+				subscriberFences[conn] = r.fences[principalKey(conn.principal)]
 			}
 			waitCh = r.subChanged
 			r.mu.RUnlock()
@@ -548,7 +561,7 @@ func (r *Registry) publishHostRequestAcknowledged(ctx context.Context, channel s
 		}
 		waits := make([]publishAckWait, 0, len(subscribers))
 		for _, conn := range subscribers {
-			ack, ok := conn.deliverWithAck(channel, body, correlation, true, deadline, errorCode, true)
+			ack, ok := conn.deliverWithAck(subscriberFences[conn], channel, body, correlation, true, deadline, errorCode, true)
 			if !ok || ack == nil {
 				continue
 			}
@@ -634,16 +647,20 @@ func (r *Registry) publishFromWithCode(publisher Publisher, connectionID uint64,
 }
 
 func (r *Registry) publishFromWithHint(publisher Publisher, connectionID uint64, channel string, body []byte, correlation string, reliable bool, deadline time.Time, errorCode uint32, hint ReplyHint) {
+	type subscriber struct {
+		conn  *Conn
+		fence uint64
+	}
 	r.mu.RLock()
-	subscribers := make([]*Conn, 0, len(r.channels[channel]))
+	subscribers := make([]subscriber, 0, len(r.channels[channel]))
 	for conn := range r.channels[channel] {
-		subscribers = append(subscribers, conn)
+		subscribers = append(subscribers, subscriber{conn: conn, fence: r.fences[principalKey(conn.principal)]})
 	}
 	inbound := r.inbound
 	r.mu.RUnlock()
-	for _, conn := range subscribers {
-		if !conn.isClosed() {
-			conn.deliverHinted(channel, body, correlation, reliable, deadline, errorCode, hint)
+	for _, subscriber := range subscribers {
+		if !subscriber.conn.isClosed() {
+			subscriber.conn.deliverHinted(subscriber.fence, channel, body, correlation, reliable, deadline, errorCode, hint)
 		}
 	}
 	if inbound != nil && publisher.Kind != "" {
@@ -836,6 +853,7 @@ func (r *Registry) publishBoundDevicePresence(principal Principal, online bool) 
 	r.mu.RLock()
 	subscribed := r.channels[channel]
 	var targets []*Conn
+	fences := make(map[*Conn]uint64)
 	for conn := range r.conns {
 		if conn.principal.Kind != KindHost || conn.principal.HostID != principal.HostID {
 			continue
@@ -844,10 +862,11 @@ func (r *Registry) publishBoundDevicePresence(principal Principal, online bool) 
 			continue
 		}
 		targets = append(targets, conn)
+		fences[conn] = r.fences[principalKey(conn.principal)]
 	}
 	r.mu.RUnlock()
 	for _, conn := range targets {
-		conn.deliver(channel, body, "", true, deadline, 0)
+		conn.deliver(fences[conn], channel, body, "", true, deadline, 0)
 	}
 }
 

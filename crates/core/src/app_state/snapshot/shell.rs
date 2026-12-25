@@ -4,8 +4,9 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     AppCachedMessageEvidence, AppCommandView, AppMessageRead, AppSendReply, CloudClientDeviceState,
-    CloudHostAccess, HostConnectionState, InstanceAccountState, InstanceDeviceAccess,
-    InstanceServiceKind, PushSnapshot, RetainedOperationKind, SessionRef, TimelineItem,
+    CloudErrorScope, CloudHostAccess, CloudHostDisplayState, HostConnectionState,
+    InstanceAccountState, InstanceDeviceAccess, InstanceServiceKind, PushSnapshot,
+    RetainedOperationKind, SessionRef, TimelineItem,
 };
 use crate::app_state::error::{AppError, ErrorCode};
 
@@ -146,6 +147,23 @@ pub struct CloudDirectoryHostEntry {
     /// reconstructing the permission decision from the raw strings.
     #[serde(default)]
     pub access: CloudHostAccess,
+    /// The row's display state, resolved once by Core by joining Cloud
+    /// access/presence with this device's Host connection snapshot.
+    ///
+    /// Shells render this enum directly instead of joining `ShellSnapshot.hosts`.
+    #[serde(default)]
+    pub display_state: CloudHostDisplayState,
+    /// The row's displayed online signal (`display_state == Online`), resolved
+    /// once by Core.
+    #[serde(default)]
+    pub displayed_online: bool,
+    /// Whether the removal affordance is offered for this row.
+    ///
+    /// Removing a computer this device can currently reach would strand the
+    /// open installation, so removal is offered exactly while the row is not
+    /// displayed online.
+    #[serde(default)]
+    pub can_remove: bool,
 }
 
 /// One registered client device in the signed-in Cloud workspace.
@@ -332,9 +350,9 @@ pub struct CloudSnapshot {
     pub last_revocation_state: Option<String>,
     /// Last Cloud failure, scoped by [`CloudSnapshot::error_scope`].
     pub error: Option<AppError>,
-    /// `auth`, `account`, `signout`, `sessions`, `revoke`, `directory`,
-    /// `devices` or `connect`.
-    pub error_scope: String,
+    /// Typed Cloud surface that produced [`CloudSnapshot::error`].
+    #[serde(default)]
+    pub error_scope: Option<CloudErrorScope>,
 }
 
 /// One confirmed Host prompt awaiting the user's pairing decision.

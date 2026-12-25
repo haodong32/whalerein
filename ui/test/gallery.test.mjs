@@ -67,6 +67,15 @@ async function eventually(check, message, timeout = 5000) {
   throw new Error(`${message}: ${last instanceof Error ? last.message : String(last)}`);
 }
 
+function firstAriaLine(locator) {
+  return locator.ariaSnapshot().then((snapshot) => snapshot.split('\n')[0].trim());
+}
+
+async function unnamedDialogs(page) {
+  const result = await new AxeBuilder({ page }).withRules(['aria-dialog-name']).analyze();
+  return result.violations.map((violation) => violation.id);
+}
+
 function tokens(page) {
   return page.evaluate(() => {
     const style = getComputedStyle(document.documentElement);
@@ -533,14 +542,27 @@ test('AC-01.overlays interactive components render their floating surface', asyn
   });
   try {
     await visit(page, 'Popover');
-    await page.getByRole('button', { name: 'Workspace details' }).click();
+    const popoverTrigger = page.getByRole('button', { name: 'Workspace details' });
+    await popoverTrigger.click();
     await page.getByText('Hosts used: 1 of 3').waitFor();
     await page.keyboard.press('Escape');
+    await page.getByText('Hosts used: 1 of 3').waitFor({ state: 'hidden' });
+    await eventually(
+      async () => popoverTrigger.evaluate((element) => element === document.activeElement),
+      'Popover did not restore focus to its trigger'
+    );
 
     await visit(page, 'DropdownMenu');
-    await page.getByRole('button', { name: 'Workspace actions' }).click();
+    const menuTrigger = page.getByRole('button', { name: 'Workspace actions' });
+    await menuTrigger.click();
     await page.getByRole('menuitem', { name: 'Rename' }).waitFor();
     await page.getByRole('menuitem', { name: 'Rename' }).click();
+    await page.getByRole('menu').waitFor({ state: 'hidden' });
+    assert.equal(
+      await menuTrigger.evaluate((element) => element === document.activeElement),
+      true,
+      'DropdownMenu did not restore focus to its trigger'
+    );
 
     await visit(page, 'Tooltip');
     await page.getByRole('button', { name: 'About removal' }).hover();
@@ -553,11 +575,18 @@ test('AC-01.overlays interactive components render their floating surface', asyn
     await page.getByRole('alertdialog').waitFor({ state: 'hidden' });
     await page.getByRole('button', { name: 'Open alert dialog' }).click();
     await page.getByRole('button', { name: 'Remove Device' }).click();
+    await page.getByRole('button', { name: 'Removing…' }).waitFor({ state: 'visible' });
+    assert.equal(
+      await page.getByRole('alertdialog').isVisible(),
+      true,
+      'AlertDialog closed while the removal was still busy'
+    );
 
     await visit(page, 'Dialog');
     await page.getByRole('button', { name: 'Open dialog' }).click();
     await page.getByRole('dialog').waitFor();
     await page.getByRole('button', { name: 'Save changes' }).click();
+    await page.getByRole('dialog').waitFor({ state: 'hidden' });
   } finally {
     await context.close();
   }
@@ -591,14 +620,17 @@ test('AC-01.inputs combobox, date pickers and file upload expose their states', 
     await page.locator('.wr-date-popover [role="button"][data-value="2026-05-14"]').click();
 
     await visit(page, 'FileUpload');
-    await page
-      .locator('input[type="file"]')
-      .first()
-      .setInputFiles({
-        name: 'workspace.pdf',
-        mimeType: 'application/pdf',
-        buffer: Buffer.from('fixture')
-      });
+    const picker = page.locator('main .wr-upload input[type="file"]').first();
+    assert.equal(
+      await picker.getAttribute('accept'),
+      '.pdf,.png,.jpg',
+      'FileUpload did not forward the accept restriction its hint promises'
+    );
+    await picker.setInputFiles({
+      name: 'workspace.pdf',
+      mimeType: 'application/pdf',
+      buffer: Buffer.from('fixture')
+    });
     await page.getByText('workspace.pdf').waitFor();
     await page.getByRole('button', { name: 'Clear files' }).click();
   } finally {
@@ -634,6 +666,13 @@ test('AC-01.date-labels date components expose the supplied label as the calenda
       'DatePicker ignored its label'
     );
     await page.keyboard.press('Escape');
+    await eventually(
+      async () =>
+        page
+          .getByRole('button', { name: 'Start date', exact: true })
+          .evaluate((element) => element === document.activeElement),
+      'DatePicker did not restore focus to its trigger'
+    );
 
     await visit(page, 'DateRangePicker');
     await page.getByRole('button', { name: 'Date range', exact: true }).click();
@@ -642,6 +681,14 @@ test('AC-01.date-labels date components expose the supplied label as the calenda
       await page.getByRole('application').getAttribute('aria-label'),
       'Date range May 2026',
       'DateRangePicker ignored its label'
+    );
+    await page.keyboard.press('Escape');
+    await eventually(
+      async () =>
+        page
+          .getByRole('button', { name: 'Date range', exact: true })
+          .evaluate((element) => element === document.activeElement),
+      'DateRangePicker did not restore focus to its trigger'
     );
   } finally {
     await context.close();
@@ -810,6 +857,71 @@ test('AC-01.controls-upload-form FileUpload remove button does not submit a cons
   }
 });
 
+test('AC-01.controls-button-form Button defaults to type="button" and does not submit a consumer form', async () => {
+  const { context, page } = await openPage(harness.browser, {
+    viewport: { width: 1280, height: 900 }
+  });
+  try {
+    await visit(page, 'Form');
+    const form = page.locator('form.form-review');
+    const submissions = page.getByTestId('form-submissions');
+    const secondary = form.getByRole('button', { name: 'Secondary action' });
+    assert.equal(await submissions.textContent(), '0', 'The form fixture already submitted');
+
+    await secondary.click();
+    await eventually(
+      async () => (await page.getByTestId('secondary-clicks').textContent()) === '1',
+      'Button click handler did not run'
+    );
+    await page.waitForTimeout(100);
+    assert.equal(
+      await submissions.textContent(),
+      '0',
+      'default Button submitted its consumer form'
+    );
+    assert.equal(await secondary.getAttribute('type'), 'button', 'Button is missing type="button"');
+  } finally {
+    await context.close();
+  }
+});
+
+test('AC-01.controls-upload-focus FileUpload returns focus to its picker after clearing files', async () => {
+  const { context, page } = await openPage(harness.browser, {
+    viewport: { width: 1280, height: 900 }
+  });
+  try {
+    await visit(page, 'Form');
+    const form = page.locator('form.form-review');
+    const picker = form.locator('input[type="file"]');
+    await picker.setInputFiles({
+      name: 'workspace.pdf',
+      mimeType: 'application/pdf',
+      buffer: Buffer.from('fixture')
+    });
+    await form.getByText('workspace.pdf').waitFor();
+
+    const clear = form.getByRole('button', { name: 'Clear files' });
+    await clear.focus();
+    await page.keyboard.press('Enter');
+    await eventually(
+      async () => (await form.getByText('workspace.pdf').count()) === 0,
+      'FileUpload did not clear the selected file'
+    );
+    await eventually(
+      async () =>
+        page.evaluate(
+          () =>
+            document.activeElement instanceof HTMLInputElement &&
+            document.activeElement.type === 'file' &&
+            document.activeElement.closest('.wr-upload') !== null
+        ),
+      'FileUpload lost focus after clearing files'
+    );
+  } finally {
+    await context.close();
+  }
+});
+
 test('AC-01.controls-pin-once PinInput announces the code once through its textbox', async () => {
   const { context, page } = await openPage(harness.browser, {
     viewport: { width: 1280, height: 900 }
@@ -854,6 +966,225 @@ test('AC-01.controls-pin-once PinInput announces the code once through its textb
   }
 });
 
+test('AC-01.controls-time-valuetext TimeField hour segments announce the rendered 12/24-hour value', async () => {
+  const { context, page } = await openPage(harness.browser, {
+    viewport: { width: 1280, height: 900 }
+  });
+  try {
+    await visit(page, 'TimeField');
+    const start = page.getByRole('group', { name: 'Start time' });
+    const hour = start.locator('[data-segment="hour"]');
+    assert.equal(await hour.getAttribute('aria-valuenow'), '9', '24-hour hour is not 9');
+    assert.equal(
+      await hour.getAttribute('aria-valuetext'),
+      '9',
+      '24-hour hour announced a day period'
+    );
+    const disabledHour = page
+      .getByRole('group', { name: 'Disabled time' })
+      .locator('[data-segment="hour"]');
+    assert.equal(
+      await disabledHour.getAttribute('aria-valuetext'),
+      '17',
+      'disabled 24-hour hour announced a day period'
+    );
+
+    const afternoonHour = page
+      .getByRole('group', { name: 'Afternoon time' })
+      .locator('[data-segment="hour"]');
+    assert.equal(
+      await afternoonHour.getAttribute('aria-valuenow'),
+      '2',
+      '12-hour hour reported its 24-hour value'
+    );
+    assert.equal(
+      await afternoonHour.getAttribute('aria-valuetext'),
+      '2 PM',
+      '12-hour hour did not announce its day period'
+    );
+
+    await hour.focus();
+    await page.keyboard.press('ArrowUp');
+    await eventually(
+      async () => (await hour.getAttribute('aria-valuetext')) === '10',
+      'hour valuetext did not follow ArrowUp'
+    );
+  } finally {
+    await context.close();
+  }
+});
+
+test('AC-01.controls-field Field and Input associate labels, help and native states', async () => {
+  const { context, page } = await openPage(harness.browser, {
+    viewport: { width: 1280, height: 900 }
+  });
+  try {
+    await visit(page, 'Field');
+    const name = page.getByRole('textbox', { name: 'Workspace name', exact: true });
+    assert.equal(await name.inputValue(), 'Personal workspace');
+    assert.equal(await name.getAttribute('aria-describedby'), 'workspace-help');
+    assert.equal(await name.getAttribute('aria-invalid'), 'false');
+    assert.equal(await page.locator('label[for="workspace"]').textContent(), 'Workspace name');
+    assert.equal(
+      await page.locator('#workspace-help').textContent(),
+      'Visible to workspace members.'
+    );
+    const email = page.getByRole('textbox', { name: 'Email address', exact: true });
+    assert.equal(await email.getAttribute('aria-invalid'), 'true');
+    assert.equal(await email.getAttribute('aria-describedby'), 'email-help');
+    assert.equal(await page.locator('#email-help').textContent(), 'Enter a valid email address.');
+
+    await visit(page, 'Input');
+    assert.equal(await page.getByRole('textbox', { name: 'Disabled email' }).isDisabled(), true);
+    assert.equal(
+      await page.getByRole('textbox', { name: 'Read-only email' }).getAttribute('readonly'),
+      ''
+    );
+    assert.equal(await page.getByRole('spinbutton', { name: 'Quantity' }).inputValue(), '100');
+    assert.equal(await page.getByRole('searchbox', { name: 'Search' }).inputValue(), 'onboarding');
+    assert.equal(
+      await page.getByRole('textbox', { name: 'Password' }).getAttribute('type'),
+      'password'
+    );
+    assert.equal(
+      await page.getByRole('textbox', { name: 'Invalid email' }).getAttribute('aria-invalid'),
+      'true'
+    );
+  } finally {
+    await context.close();
+  }
+});
+
+test('AC-01.controls-choice-semantics RadioGroup, Checkbox, Switch and Slider expose state and keyboard control', async () => {
+  const { context, page } = await openPage(harness.browser, {
+    viewport: { width: 1280, height: 900 }
+  });
+  try {
+    await visit(page, 'RadioGroup');
+    const group = page.getByRole('radiogroup', { name: 'Workspace' });
+    const personal = group.getByRole('radio', { name: 'Personal workspace' });
+    const team = group.getByRole('radio', { name: 'Design team' });
+    const archived = group.getByRole('radio', { name: 'Archived workspace' });
+    assert.equal(await personal.getAttribute('aria-checked'), 'true');
+    assert.equal(await team.getAttribute('aria-checked'), 'false');
+    assert.equal(await archived.isDisabled(), true, 'disabled radio option is not disabled');
+    await group.getByText('Design team', { exact: true }).click();
+    await eventually(
+      async () => (await team.getAttribute('aria-checked')) === 'true',
+      'RadioGroup label click did not select the option'
+    );
+    assert.equal(await personal.getAttribute('aria-checked'), 'false');
+    assert.equal(await team.evaluate((element) => element === document.activeElement), true);
+    await page.keyboard.press('ArrowUp');
+    await eventually(
+      async () => (await personal.getAttribute('aria-checked')) === 'true',
+      'ArrowUp did not move RadioGroup selection'
+    );
+    assert.equal(await personal.evaluate((element) => element === document.activeElement), true);
+
+    await visit(page, 'Checkbox');
+    const unchecked = page.getByRole('checkbox', { name: 'Unchecked' });
+    assert.equal(await unchecked.getAttribute('aria-checked'), 'false');
+    await page.getByText('Unchecked', { exact: true }).click();
+    await eventually(
+      async () => (await unchecked.getAttribute('aria-checked')) === 'true',
+      'Checkbox label click did not toggle exactly once'
+    );
+    await unchecked.focus();
+    await page.keyboard.press('Space');
+    await eventually(
+      async () => (await unchecked.getAttribute('aria-checked')) === 'false',
+      'Space did not toggle Checkbox'
+    );
+    assert.equal(
+      await page.getByRole('checkbox', { name: 'Partially selected' }).getAttribute('aria-checked'),
+      'mixed',
+      'indeterminate Checkbox is not exposed as mixed'
+    );
+    assert.equal(
+      await page.getByRole('checkbox', { name: 'Disabled' }).isDisabled(),
+      true,
+      'disabled Checkbox is not disabled'
+    );
+
+    await visit(page, 'Switch');
+    const offSwitch = page.getByRole('switch', { name: 'Notifications off' });
+    assert.equal(await offSwitch.getAttribute('aria-checked'), 'false');
+    await page.getByText('Notifications off', { exact: true }).click();
+    await eventually(
+      async () => (await offSwitch.getAttribute('aria-checked')) === 'true',
+      'Switch label click did not toggle the switch'
+    );
+    await offSwitch.focus();
+    await page.keyboard.press('Space');
+    await eventually(
+      async () => (await offSwitch.getAttribute('aria-checked')) === 'false',
+      'Space did not toggle Switch'
+    );
+    assert.equal(
+      await page.getByRole('switch', { name: 'Unavailable' }).isDisabled(),
+      true,
+      'disabled Switch is not disabled'
+    );
+
+    await visit(page, 'Slider');
+    const capacity = page.getByRole('slider', { name: 'Capacity 48%' });
+    assert.equal(await capacity.getAttribute('aria-valuenow'), '48');
+    assert.equal(await capacity.getAttribute('aria-valuemin'), '0');
+    assert.equal(await capacity.getAttribute('aria-valuemax'), '100');
+    await capacity.focus();
+    await page.keyboard.press('ArrowRight');
+    await eventually(
+      async () => (await capacity.getAttribute('aria-valuenow')) === '49',
+      'ArrowRight did not increment Slider'
+    );
+    await page.keyboard.press('End');
+    await eventually(
+      async () => (await capacity.getAttribute('aria-valuenow')) === '100',
+      'End did not clamp Slider to its maximum'
+    );
+    const disabledSlider = page.getByRole('slider', { name: 'Unavailable capacity' });
+    assert.equal(await disabledSlider.getAttribute('aria-valuenow'), '58');
+    assert.equal(await disabledSlider.getAttribute('aria-disabled'), 'true');
+    assert.equal(await disabledSlider.getAttribute('tabindex'), '-1');
+
+    const threshold = page.getByRole('slider', { name: 'Threshold' });
+    assert.equal(await threshold.getAttribute('aria-valuenow'), '50');
+    await threshold.focus();
+    await page.keyboard.press('ArrowRight');
+    await eventually(
+      async () => (await threshold.getAttribute('aria-valuenow')) === '60',
+      'ArrowRight did not advance Slider by its step'
+    );
+    await page.keyboard.press('Home');
+    await eventually(
+      async () => (await threshold.getAttribute('aria-valuenow')) === '0',
+      'Home did not clamp Slider to its minimum'
+    );
+    await page.keyboard.press('ArrowLeft');
+    await page.waitForTimeout(100);
+    assert.equal(
+      await threshold.getAttribute('aria-valuenow'),
+      '0',
+      'Slider went below its minimum'
+    );
+    await page.keyboard.press('End');
+    await eventually(
+      async () => (await threshold.getAttribute('aria-valuenow')) === '100',
+      'End did not clamp Slider to its maximum'
+    );
+    await page.keyboard.press('ArrowRight');
+    await page.waitForTimeout(100);
+    assert.equal(
+      await threshold.getAttribute('aria-valuenow'),
+      '100',
+      'Slider exceeded its maximum'
+    );
+  } finally {
+    await context.close();
+  }
+});
+
 test('AC-01.alert-dialog-busy AlertDialog keeps focus inside and blocks cancellation while busy', async () => {
   const { context, page } = await openPage(harness.browser, {
     viewport: { width: 1280, height: 900 }
@@ -869,12 +1200,27 @@ test('AC-01.alert-dialog-busy AlertDialog keeps focus inside and blocks cancella
         return active instanceof HTMLElement && active.closest('[role="alertdialog"]') !== null;
       });
     await eventually(focusIsInsideDialog, 'AlertDialog did not move focus inside on open');
+    await eventually(
+      async () =>
+        (await page.evaluate(() => document.activeElement?.textContent?.trim())) === 'Cancel',
+      'AlertDialog did not focus Cancel on open'
+    );
 
     await page.getByRole('button', { name: 'Remove Device' }).click();
     await page.getByRole('button', { name: 'Removing…' }).waitFor({ state: 'visible' });
     await page.waitForTimeout(100);
     assert.equal(await focusIsInsideDialog(), true, 'AlertDialog lost focus while busy');
+    assert.equal(
+      await dialog.getAttribute('aria-busy'),
+      'true',
+      'busy AlertDialog did not expose aria-busy'
+    );
     const cancel = page.getByRole('button', { name: 'Cancel' });
+    assert.equal(
+      await cancel.getAttribute('type'),
+      'button',
+      'AlertDialog Cancel is missing type="button"'
+    );
     assert.equal(
       await cancel.getAttribute('aria-disabled'),
       'true',
@@ -888,6 +1234,13 @@ test('AC-01.alert-dialog-busy AlertDialog keeps focus inside and blocks cancella
       true,
       'busy AlertDialog closed when Cancel was activated'
     );
+    await page.keyboard.press('Space');
+    await page.waitForTimeout(150);
+    assert.equal(
+      await dialog.isVisible(),
+      true,
+      'busy AlertDialog closed when Cancel was activated with Space'
+    );
     await cancel.evaluate((element) => element.click());
     await page.waitForTimeout(150);
     assert.equal(await dialog.isVisible(), true, 'busy AlertDialog closed when Cancel was clicked');
@@ -896,6 +1249,267 @@ test('AC-01.alert-dialog-busy AlertDialog keeps focus inside and blocks cancella
     assert.equal(await dialog.isVisible(), true, 'busy AlertDialog closed on Escape');
     await page.keyboard.press('Tab');
     assert.equal(await focusIsInsideDialog(), true, 'Tab moved focus out of the busy AlertDialog');
+  } finally {
+    await context.close();
+  }
+});
+
+test('AC-01.dialog-busy Dialog blocks every dismissal path while busy and still closes programmatically', async () => {
+  const { context, page } = await openPage(harness.browser, {
+    viewport: { width: 1280, height: 900 }
+  });
+  try {
+    await visit(page, 'Dialog');
+    const trigger = page.getByRole('button', { name: 'Start busy save' });
+    await trigger.click();
+    const dialog = page.getByRole('dialog');
+    await dialog.waitFor({ state: 'visible' });
+    const close = page.getByRole('button', { name: 'Close dialog' });
+    assert.equal(
+      await close.getAttribute('type'),
+      'button',
+      'Dialog close control is missing type="button"'
+    );
+
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(150);
+    assert.equal(await dialog.isVisible(), true, 'busy Dialog closed on Escape');
+
+    await page.mouse.click(4, 4);
+    await page.waitForTimeout(200);
+    assert.equal(await dialog.isVisible(), true, 'busy Dialog closed on overlay click');
+
+    assert.equal(
+      await close.getAttribute('aria-disabled'),
+      'true',
+      'busy Dialog did not expose the close control as disabled'
+    );
+    const closeBox = await close.boundingBox();
+    assert.ok(closeBox, 'busy Dialog close control is not visible');
+    await page.mouse.click(closeBox.x + closeBox.width / 2, closeBox.y + closeBox.height / 2);
+    await page.waitForTimeout(150);
+    assert.equal(
+      await dialog.isVisible(),
+      true,
+      'busy Dialog closed when the close control was clicked'
+    );
+
+    await close.focus();
+    await page.keyboard.press('Enter');
+    await page.waitForTimeout(150);
+    assert.equal(
+      await dialog.isVisible(),
+      true,
+      'busy Dialog closed on Enter in the close control'
+    );
+    await page.keyboard.press('Space');
+    await page.waitForTimeout(150);
+    assert.equal(
+      await dialog.isVisible(),
+      true,
+      'busy Dialog closed on Space in the close control'
+    );
+
+    const focusInsideDialog = () =>
+      page.evaluate(
+        () =>
+          document.activeElement instanceof HTMLElement &&
+          document.activeElement.closest('[role="dialog"]') !== null
+      );
+    assert.equal(await focusInsideDialog(), true, 'busy Dialog lost focus');
+    await page.keyboard.press('Tab');
+    assert.equal(await focusInsideDialog(), true, 'Tab moved focus out of the busy Dialog');
+    assert.equal(
+      await page.evaluate(() => document.activeElement?.textContent?.trim()),
+      'Finish saving',
+      'Tab was blocked on the busy close control instead of reaching the next action'
+    );
+
+    assert.equal(
+      await dialog.getAttribute('aria-busy'),
+      'true',
+      'busy Dialog did not expose aria-busy'
+    );
+
+    // Completing the operation from the consumer can still close the dialog.
+    await page.getByRole('button', { name: 'Finish saving' }).click();
+    await dialog.waitFor({ state: 'hidden' });
+    await eventually(
+      async () =>
+        (await page.evaluate(() => document.activeElement?.textContent?.trim())) ===
+        'Start busy save',
+      'busy Dialog did not restore focus to the control that opened it'
+    );
+    await eventually(
+      async () =>
+        (await page.evaluate(() => getComputedStyle(document.body).overflow)) !== 'hidden',
+      'busy Dialog left the page scroll locked'
+    );
+  } finally {
+    await context.close();
+  }
+});
+
+test('AC-01.overlay-names floating surfaces expose their consumer label as the accessible name', async () => {
+  const { context, page } = await openPage(harness.browser, {
+    viewport: { width: 1280, height: 900 }
+  });
+  try {
+    await visit(page, 'Popover');
+    await page.getByRole('button', { name: 'Workspace details' }).click();
+    await page.getByText('Hosts used: 1 of 3').waitFor();
+    assert.match(
+      await firstAriaLine(page.getByRole('dialog')),
+      /^- dialog "Workspace details":?$/,
+      'Popover dialog is unnamed'
+    );
+    assert.deepEqual(await unnamedDialogs(page), [], 'Popover dialog failed the name rule');
+    await page.keyboard.press('Escape');
+
+    await visit(page, 'DatePicker');
+    await page.getByRole('button', { name: 'Start date', exact: true }).click();
+    await page.locator('.wr-date-popover').waitFor({ state: 'visible' });
+    assert.match(
+      await firstAriaLine(page.getByRole('dialog')),
+      /^- dialog "Start date":?$/,
+      'DatePicker dialog is unnamed'
+    );
+    assert.deepEqual(await unnamedDialogs(page), [], 'DatePicker dialog failed the name rule');
+    await page.keyboard.press('Escape');
+
+    await visit(page, 'DateRangePicker');
+    await page.getByRole('button', { name: 'Date range', exact: true }).click();
+    await page.locator('.wr-date-popover').waitFor({ state: 'visible' });
+    assert.match(
+      await firstAriaLine(page.getByRole('dialog')),
+      /^- dialog "Date range":?$/,
+      'DateRangePicker dialog is unnamed'
+    );
+    assert.deepEqual(await unnamedDialogs(page), [], 'DateRangePicker dialog failed the name rule');
+    await page.keyboard.press('Escape');
+
+    await visit(page, 'DropdownMenu');
+    await page.getByRole('button', { name: 'Workspace actions' }).click();
+    await page.getByRole('menu').waitFor();
+    assert.match(
+      await firstAriaLine(page.getByRole('menu')),
+      /^- menu "Workspace actions":?$/,
+      'DropdownMenu menu is unnamed'
+    );
+    await page.keyboard.press('Escape');
+
+    await visit(page, 'Select');
+    await page.getByRole('combobox', { name: 'Workspace', exact: true }).click();
+    await page.getByRole('listbox').waitFor();
+    assert.match(
+      await firstAriaLine(page.getByRole('listbox')),
+      /^- listbox "Workspace":?$/,
+      'Select listbox is unnamed'
+    );
+    await page.keyboard.press('Escape');
+
+    await visit(page, 'Combobox');
+    await page.getByRole('combobox', { name: 'Find workspace' }).click();
+    await page.keyboard.type('a');
+    await page.getByRole('listbox').waitFor();
+    assert.match(
+      await firstAriaLine(page.getByRole('listbox')),
+      /^- listbox "Find workspace":?$/,
+      'Combobox listbox is unnamed'
+    );
+    await page.keyboard.press('Escape');
+  } finally {
+    await context.close();
+  }
+});
+
+test('AC-01.select-disabled-options disabled Select and Combobox options expose their disabled state', async () => {
+  const { context, page } = await openPage(harness.browser, {
+    viewport: { width: 1280, height: 900 }
+  });
+  try {
+    await visit(page, 'Select');
+    await page.getByRole('combobox', { name: 'Workspace', exact: true }).click();
+    await page.getByRole('option', { name: 'Archived workspace' }).waitFor();
+    assert.equal(
+      await page.getByRole('option', { name: 'Archived workspace' }).getAttribute('aria-disabled'),
+      'true',
+      'disabled Select option did not expose aria-disabled'
+    );
+    assert.equal(
+      await page.getByRole('option', { name: 'Personal workspace' }).getAttribute('aria-disabled'),
+      null,
+      'enabled Select option was marked disabled'
+    );
+    const selectContrast = await new AxeBuilder({ page }).withRules(['color-contrast']).analyze();
+    assert.deepEqual(
+      selectContrast.violations.map((violation) => violation.id),
+      [],
+      'disabled Select option text was evaluated as active text'
+    );
+    await page.keyboard.press('Escape');
+
+    await visit(page, 'Combobox');
+    await page.getByRole('combobox', { name: 'Find workspace' }).click();
+    await page.keyboard.type('a');
+    await page.getByRole('option', { name: 'Archived workspace' }).waitFor();
+    assert.equal(
+      await page.getByRole('option', { name: 'Archived workspace' }).getAttribute('aria-disabled'),
+      'true',
+      'disabled Combobox option did not expose aria-disabled'
+    );
+    assert.equal(
+      await page.getByRole('option', { name: 'Design team' }).getAttribute('aria-disabled'),
+      null,
+      'enabled Combobox option was marked disabled'
+    );
+    const comboboxContrast = await new AxeBuilder({ page }).withRules(['color-contrast']).analyze();
+    assert.deepEqual(
+      comboboxContrast.violations.map((violation) => violation.id),
+      [],
+      'disabled Combobox option text was evaluated as active text'
+    );
+    await page.keyboard.press('Escape');
+  } finally {
+    await context.close();
+  }
+});
+
+test('AC-01.controls-tooltip-role Tooltip exposes role="tooltip" and describes its trigger', async () => {
+  const { context, page } = await openPage(harness.browser, {
+    viewport: { width: 1280, height: 900 }
+  });
+  try {
+    await visit(page, 'Tooltip');
+    const trigger = page.getByRole('button', { name: 'About removal' });
+    await trigger.hover();
+    await page.getByText('Only confirmed enforcement revokes access.').waitFor();
+    const tooltip = page.getByRole('tooltip');
+    assert.equal(await tooltip.count(), 1, 'Tooltip content is not exposed with role="tooltip"');
+    const tooltipId = await tooltip.getAttribute('id');
+    assert.ok(tooltipId, 'Tooltip content is missing an id');
+    assert.equal(
+      await trigger.getAttribute('aria-describedby'),
+      tooltipId,
+      'Tooltip trigger is not described by the floating content'
+    );
+
+    await page.keyboard.press('Escape');
+    await tooltip.waitFor({ state: 'hidden' });
+    await eventually(
+      async () => (await trigger.getAttribute('aria-describedby')) === null,
+      'Tooltip trigger kept aria-describedby after closing'
+    );
+
+    await trigger.focus();
+    await tooltip.waitFor({ state: 'visible' });
+    assert.equal(
+      await trigger.getAttribute('aria-describedby'),
+      tooltipId,
+      'keyboard focus did not associate the tooltip'
+    );
+    await trigger.blur();
+    await tooltip.waitFor({ state: 'hidden' });
   } finally {
     await context.close();
   }
@@ -922,6 +1536,25 @@ test('AC-01.toasts success, error and loading toasts render and dismiss', async 
     await page.getByText('Removing Device…').first().waitFor();
     assert.equal((await page.getByText('Removing Device…').count()) > 0, true);
     await page.waitForTimeout(300);
+  } finally {
+    await context.close();
+  }
+});
+
+test('AC-01.toast-loading-persists pending loading toast stays visible until its operation settles', async () => {
+  const { context, page } = await openPage(harness.browser, {
+    viewport: { width: 1280, height: 900 }
+  });
+  try {
+    await visit(page, 'Toaster');
+    await page.getByRole('button', { name: 'Loading toast' }).click();
+    await page.getByText('Removing Device…').first().waitFor();
+    await page.waitForTimeout(4500);
+    assert.equal(
+      await page.getByText('Removing Device…').count(),
+      1,
+      'Loading toast auto-dismissed while its operation was still pending'
+    );
   } finally {
     await context.close();
   }

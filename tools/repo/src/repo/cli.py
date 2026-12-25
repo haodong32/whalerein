@@ -7,6 +7,7 @@ import json
 import re
 import signal
 import sys
+import tempfile
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -23,6 +24,39 @@ from .projects import load_projects
 from .reports.html import render
 from .reports.model import atomic_write, read_report
 from .verification import VerificationError
+
+
+def _node_snapshot_summary(path):
+    """Return the per-file test counts from the node reporter event stream."""
+    try:
+        lines = Path(path).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict) or not event.get("summary") or not event.get("file"):
+            continue
+        counts = event.get("counts")
+        if isinstance(counts, dict) and isinstance(counts.get("tests"), int):
+            return counts
+    return None
+
+
+def _hub_snapshot_prerequisite(output):
+    """Return an install hint when the Hub runner is blocked by missing setup."""
+    text = output or ""
+    lowered = text.lower()
+    if "executable doesn't exist at" in lowered and "playwright" in lowered:
+        return (
+            "Playwright Chromium is not installed; run "
+            "pnpm --filter @whalerein/ui exec playwright install chromium"
+        )
+    if "cannot find package '@playwright/test'" in lowered:
+        return "Hub UI dependencies are not installed; run pnpm install --frozen-lockfile"
+    return None
 
 
 class Parser(argparse.ArgumentParser):
@@ -480,6 +514,10 @@ def dispatch(args, root, runner):
 
             if args.bundle_images and args.embed_images:
                 raise UsageError("--bundle-images and --embed-images are mutually exclusive")
+            if (args.port != 0 or args.no_open) and not args.serve:
+                raise UsageError("--port and --no-open require --serve")
+            if args.serve and not 0 <= args.port <= 65535:
+                raise UsageError("--port must be between 0 and 65535")
             outcome = snapshot_html.render(
                 root,
                 output=args.output,
@@ -724,26 +762,88 @@ def dispatch(args, root, runner):
 
             from .reports import snapshot_html
 
-            command = [
-                "node",
-                "--test",
-                "--test-concurrency=1",
-                "--test-reporter=spec",
-                *(["--test-name-pattern", args.only] if args.only else []),
-                "test/snapshots/index.test.mjs",
-            ]
+            if args.list_only:
+                raise UsageError(
+                    "hub-snapshot does not support --list (Node static case listing is "
+                    "unsupported); use --only TEXT"
+                )
+            if (
+                args.coverage
+                or args.parallel is not None
+                or args.integration_timeout is not None
+                or args.output is not None
+            ):
+                raise UsageError(
+                    "hub-snapshot supports --only and --record; coverage, parallel, "
+                    "integration-timeout and output do not apply"
+                )
             env = dict(os.environ)
             env["WHALEREIN_SNAPSHOT_REPO_ROOT"] = str(root)
-            if args.record or env.get("RECORD_SNAPSHOTS") == "1":
+            record = env.get("RECORD_SNAPSHOTS", "").strip().lower() in {
+                "1",
+                "true",
+                "yes",
+                "on",
+            }
+            if args.record or record:
                 env["WHALEREIN_SNAPSHOT_RECORD"] = "1"
-            completed = runner.run(command, root / "host/desktop/ui", env=env)
+            reporter = Path(__file__).resolve().parent / "assets" / "node-reporter.mjs"
+            with tempfile.TemporaryDirectory(prefix="whalerein-hub-snapshot-") as directory:
+                events_path = Path(directory) / "events.jsonl"
+                command = [
+                    "node",
+                    "--test",
+                    "--test-concurrency=1",
+                    "--test-reporter=spec",
+                    "--test-reporter-destination=stdout",
+                    "--test-reporter",
+                    str(reporter),
+                    "--test-reporter-destination",
+                    str(events_path),
+                    "--test-force-exit",
+                    # The documented --only contract is a literal, case-sensitive
+                    # substring; Node treats the pattern as a regular expression.
+                    *(["--test-name-pattern", re.escape(args.only)] if args.only else []),
+                    "test/snapshots/index.test.mjs",
+                ]
+                completed = runner.run(command, root / "host/desktop/ui", env=env)
+                counts = _node_snapshot_summary(events_path)
             gallery = snapshot_html.render(root)
             runner.out.info("Snapshot gallery: " + gallery["html"])
-            return {
+            data = {
                 "target": target.name,
                 "returncode": completed.returncode,
                 "gallery": gallery,
-            }, completed.returncode
+            }
+            if completed.missing:
+                runner.out.error("required tool not found: node")
+                return data, 3
+            if completed.returncode != 0:
+                diagnostic = sanitize(completed.tail(4000))
+                prerequisite = _hub_snapshot_prerequisite(completed.output)
+                if prerequisite is not None:
+                    runner.out.error(prerequisite)
+                    if diagnostic:
+                        runner.out.detail(diagnostic)
+                    return data, 3
+                runner.out.error(
+                    diagnostic or f"hub snapshot run exited with {completed.returncode}"
+                )
+                # Keep the CLI exit vocabulary stable: Node's timeout/signal
+                # codes are retained in `data.returncode`, never leaked as the
+                # process status.
+                return data, 130 if completed.returncode == 130 else 1
+            if counts is None:
+                runner.out.error("hub snapshot run produced no test result summary")
+                return data, 1
+            tested = counts.get("tests", 0)
+            if tested == 0:
+                if args.only:
+                    runner.out.error(f"No test cases match --only {args.only!r}")
+                    return data, 2
+                runner.out.error("hub snapshot run executed no test cases")
+                return data, 1
+            return data, 0
         if kind == "ios":
             if any(
                 (

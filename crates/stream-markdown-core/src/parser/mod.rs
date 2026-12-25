@@ -23,6 +23,39 @@ use crate::ir::{
 use crate::options::ParseOptions;
 use crate::stable_id::StableIdAllocator;
 
+// Test-only accounting for the builder's event-suffix and nesting-depth work,
+// so the deep-nesting regression can assert a deterministic bound instead of
+// relying on wall time.
+#[cfg(test)]
+thread_local! {
+    static EVENT_SCAN_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FRAME_SCAN_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_builder_work() {
+    EVENT_SCAN_WORK.with(|work| work.set(0));
+    FRAME_SCAN_WORK.with(|work| work.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn take_builder_work() -> (usize, usize) {
+    (
+        EVENT_SCAN_WORK.with(|work| work.replace(0)),
+        FRAME_SCAN_WORK.with(|work| work.replace(0)),
+    )
+}
+
+#[cfg(test)]
+fn record_event_scan_work(events: usize) {
+    EVENT_SCAN_WORK.with(|work| work.set(work.get().saturating_add(events)));
+}
+
+#[cfg(test)]
+fn record_frame_scan_work(frames: usize) {
+    FRAME_SCAN_WORK.with(|work| work.set(work.get().saturating_add(frames)));
+}
+
 /// Parse Markdown into the arena IR. Never fails.
 pub(crate) fn parse_markdown(
     text: &str,
@@ -57,6 +90,7 @@ fn parse_fragment(
         fragments: preprocessed.details,
         placeholder_namespace: preprocessed.placeholder_namespace,
         base_depth,
+        open_depth: 0,
         details_depth,
         inline: None,
         code: None,
@@ -192,6 +226,10 @@ struct Builder<'a> {
     fragments: Vec<details::DetailFragment>,
     placeholder_namespace: Option<String>,
     base_depth: u16,
+    /// Non-flattened frames on the stack that consume the nesting budget.
+    /// Maintained on push/pop so `depth` is O(1) instead of scanning every
+    /// open frame on each container start.
+    open_depth: u16,
     details_depth: u8,
     inline: Option<InlineState>,
     code: Option<CodeState>,
@@ -210,12 +248,21 @@ impl<'a> Builder<'a> {
                 .into_offset_iter()
                 .map(|(event, range)| (event.into_static(), range))
                 .collect();
+        // `is_closed = false` only applies to the trailing, unterminated
+        // block, so the paragraph handler needs to know it is last. That flag
+        // is true from the last non-`End` event onwards; compute the boundary
+        // once instead of rescanning the remaining suffix per event, which
+        // was quadratic on long runs of starts or ends (deep nesting).
+        let last_content_from = events
+            .iter()
+            .rposition(|(event, _)| !matches!(event, Event::End(_)))
+            .unwrap_or(0);
+        #[cfg(test)]
+        record_event_scan_work(events.len());
         for (index, (event, range)) in events.iter().enumerate() {
             // `is_closed = false` only applies to the trailing, unterminated
             // block, so the paragraph handler needs to know it is last.
-            let last_content = events[index + 1..]
-                .iter()
-                .all(|(event, _)| matches!(event, Event::End(_)));
+            let last_content = index >= last_content_from;
             self.handle(event, range, text, last_content);
         }
     }
@@ -313,20 +360,22 @@ impl<'a> Builder<'a> {
                 } else {
                     None
                 };
-                self.frames.push(Frame::Quote {
+                let flattened = self.at_nesting_capacity();
+                self.push_frame(Frame::Quote {
                     alert,
-                    flattened: self.at_nesting_capacity(),
+                    flattened,
                     children: Vec::new(),
                 });
             }
             Tag::List(start) => {
                 self.flush_implicit_paragraph();
-                self.frames.push(Frame::List {
+                let flattened = self.at_nesting_capacity();
+                self.push_frame(Frame::List {
                     ordered: start.is_some(),
                     start_index: start
                         .map(|value| u32::try_from(value).unwrap_or(u32::MAX))
                         .unwrap_or(1),
-                    flattened: self.at_nesting_capacity(),
+                    flattened,
                     items: Vec::new(),
                     children: Vec::new(),
                 });
@@ -340,7 +389,7 @@ impl<'a> Builder<'a> {
                         ..
                     })
                 );
-                self.frames.push(Frame::Item {
+                self.push_frame(Frame::Item {
                     checked: None,
                     flattened,
                     children: Vec::new(),
@@ -348,9 +397,10 @@ impl<'a> Builder<'a> {
             }
             Tag::FootnoteDefinition(label) => {
                 self.flush_implicit_paragraph();
-                self.frames.push(Frame::Footnote {
+                let flattened = self.at_nesting_capacity();
+                self.push_frame(Frame::Footnote {
                     label: label.to_string(),
-                    flattened: self.at_nesting_capacity(),
+                    flattened,
                     children: Vec::new(),
                 });
             }
@@ -371,7 +421,7 @@ impl<'a> Builder<'a> {
             }
             Tag::Table(alignments) => {
                 self.flush_implicit_paragraph();
-                self.frames.push(Frame::Table(TableState {
+                self.push_frame(Frame::Table(TableState {
                     alignments: alignments
                         .iter()
                         .map(|value| table_alignment(*value))
@@ -419,20 +469,20 @@ impl<'a> Builder<'a> {
             TagEnd::Heading(_) => self.finish_inline(),
             TagEnd::BlockQuote(_) | TagEnd::List(_) | TagEnd::FootnoteDefinition => {
                 self.flush_implicit_paragraph_for(last_content);
-                if let Some(frame) = self.frames.pop() {
+                if let Some(frame) = self.pop_frame() {
                     self.close_frame(frame);
                 }
             }
             TagEnd::Item => {
                 self.flush_implicit_paragraph_for(last_content);
-                if let Some(frame) = self.frames.pop() {
+                if let Some(frame) = self.pop_frame() {
                     self.close_frame(frame);
                 }
             }
             TagEnd::CodeBlock => self.finish_code_block(),
             TagEnd::HtmlBlock => self.finish_html_block(),
             TagEnd::Table => {
-                if let Some(Frame::Table(table)) = self.frames.pop() {
+                if let Some(Frame::Table(table)) = self.pop_frame() {
                     self.emit_block(MarkdownBlockKind::Table {
                         alignments: table.alignments,
                         headers: table.headers,
@@ -886,15 +936,34 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// Push a container frame, charging the nesting budget it consumes.
+    ///
+    /// Over-deep containers stay on the stack (flattened) until their end
+    /// event, so counting open frames by scanning the stack on every start
+    /// was quadratic on a long run of markers. Keeping the count in sync
+    /// here and in [`Self::pop_frame`] makes `depth` O(1) with identical
+    /// semantics.
+    fn push_frame(&mut self, frame: Frame) {
+        if frame.counts_toward_nesting() && !frame.is_flattened() {
+            self.open_depth = self.open_depth.saturating_add(1);
+        }
+        self.frames.push(frame);
+    }
+
+    /// Pop a container frame and release the nesting budget it consumed.
+    fn pop_frame(&mut self) -> Option<Frame> {
+        let frame = self.frames.pop()?;
+        if frame.counts_toward_nesting() && !frame.is_flattened() {
+            self.open_depth = self.open_depth.saturating_sub(1);
+        }
+        Some(frame)
+    }
+
     /// Container nesting depth of the current position.
     fn depth(&self) -> u16 {
-        let open = self
-            .frames
-            .iter()
-            .filter(|frame| frame.counts_toward_nesting() && !frame.is_flattened())
-            .count();
-        self.base_depth
-            .saturating_add(u16::try_from(open).unwrap_or(u16::MAX))
+        #[cfg(test)]
+        record_frame_scan_work(1);
+        self.base_depth.saturating_add(self.open_depth)
     }
 
     fn at_nesting_capacity(&self) -> bool {
@@ -903,7 +972,7 @@ impl<'a> Builder<'a> {
 
     fn finish(mut self, unclosed_code: bool) -> MarkdownDocument {
         self.flush_implicit_paragraph_for(true);
-        while let Some(frame) = self.frames.pop() {
+        while let Some(frame) = self.pop_frame() {
             self.close_frame(frame);
         }
         if unclosed_code {
@@ -978,6 +1047,12 @@ fn table_alignment(alignment: Alignment) -> TableAlignment {
 /// count the preceding backslash run instead of trusting the event text.
 fn is_raw_single_dollar(source: &str, range: &Range<usize>) -> bool {
     let bytes = source.as_bytes();
+    // Most Text events are not a single `$`. Check that before counting the
+    // preceding backslash run; doing the scan first made every event of a long
+    // backslash run quadratic even though no dollar was involved.
+    if range.start + 1 != range.end || bytes.get(range.start) != Some(&b'$') {
+        return false;
+    }
     let preceding_backslashes = bytes
         .get(..range.start)
         .unwrap_or_default()
@@ -985,9 +1060,9 @@ fn is_raw_single_dollar(source: &str, range: &Range<usize>) -> bool {
         .rev()
         .take_while(|byte| **byte == b'\\')
         .count();
-    range.start + 1 == range.end
-        && bytes.get(range.start) == Some(&b'$')
-        && preceding_backslashes % 2 == 0
+    #[cfg(test)]
+    math::record_backslash_run_work(preceding_backslashes);
+    preceding_backslashes % 2 == 0
 }
 
 /// First token of a fenced code block info string, raw (never lower cased).
@@ -1051,8 +1126,12 @@ fn remap_block_ids(kind: &mut MarkdownBlockKind, offset: u32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{fence_language, link_allowed, table_alignment};
+    use super::{
+        details, fence_language, link_allowed, math, reset_builder_work, table_alignment,
+        take_builder_work,
+    };
     use crate::ir::TableAlignment;
+    use crate::{LanguageRegistry, ParseOptions, StreamMarkdownEngine};
     use pulldown_cmark::Alignment;
 
     fn schemes() -> Vec<String> {
@@ -1098,5 +1177,209 @@ mod tests {
         assert_eq!(table_alignment(Alignment::Left), TableAlignment::Left);
         assert_eq!(table_alignment(Alignment::Center), TableAlignment::Center);
         assert_eq!(table_alignment(Alignment::Right), TableAlignment::Right);
+    }
+
+    /// Deeply nested list/quote markers used to cost O(n²) in three places:
+    /// the per-event `last_content` suffix scan, the per-container `depth`
+    /// stack scan, and the per-marker thematic/setext line scan. A 160 KB
+    /// nested-marker line took ~17 s on an M-series laptop and a 40 KB line
+    /// ~1 s, contradicting the documented linear parsing model.
+    ///
+    /// Assert the raw work instead of wall time so the regression is
+    /// deterministic on a loaded CI host: every counter must stay linear in
+    /// the input length, covering nested lists, nested quotes, a flat-list
+    /// control and the streaming prefixes a host re-parses while appending.
+    #[test]
+    fn deeply_nested_markers_do_linear_work() {
+        let engine = StreamMarkdownEngine::new(LanguageRegistry::new());
+        let cases = [
+            // 20k markers = a 40 KB single line; previously ~1 s.
+            ("nested-list", "- ".repeat(20_000) + "x", 17usize),
+            ("nested-quote", "> ".repeat(20_000) + "x", 17usize),
+            // Linear control: flattened sibling items, ~80 KB.
+            ("flat-list-control", "- x\n".repeat(20_000), 20_001usize),
+        ];
+        for (name, input, expected_blocks) in cases {
+            reset_builder_work();
+            math::reset_marker_scan_work();
+            let document = engine.parse_markdown(&input, &ParseOptions::default());
+            let (event_work, frame_work) = take_builder_work();
+            let marker_work = math::take_marker_scan_work();
+            assert_eq!(document.blocks.len(), expected_blocks, "{name}");
+            assert_linear_work(name, input.len(), event_work, frame_work, marker_work);
+        }
+        // The host re-parses each growing prefix while streaming, so a
+        // quadratic parser is paid again on every append. Each prefix must
+        // stay within the same linear budget on its own.
+        for markers in [5_000usize, 10_000, 20_000] {
+            let input = "- ".repeat(markers) + "x";
+            reset_builder_work();
+            math::reset_marker_scan_work();
+            let options = ParseOptions {
+                streaming: true,
+                ..ParseOptions::default()
+            };
+            let document = engine.parse_markdown(&input, &options);
+            let (event_work, frame_work) = take_builder_work();
+            let marker_work = math::take_marker_scan_work();
+            assert_eq!(document.blocks.len(), 17, "streaming prefix {markers}");
+            assert_linear_work(
+                &format!("streaming-prefix-{markers}"),
+                input.len(),
+                event_work,
+                frame_work,
+                marker_work,
+            );
+        }
+    }
+
+    fn assert_linear_work(
+        name: &str,
+        bytes: usize,
+        event_work: usize,
+        frame_work: usize,
+        marker_work: usize,
+    ) {
+        // `- ` markers produce a few events per byte; the three budgets are
+        // deliberately loose (8x) but far below the quadratic pre-fix work.
+        let budget = bytes * 8;
+        let mut exceeded = Vec::new();
+        if event_work > budget {
+            exceeded.push(format!("event-suffix scan examined {event_work} events"));
+        }
+        if frame_work > budget {
+            exceeded.push(format!("nesting-depth scan examined {frame_work} frames"));
+        }
+        if marker_work > budget {
+            exceeded.push(format!("thematic/setext scan examined {marker_work} bytes"));
+        }
+        assert!(
+            exceeded.is_empty(),
+            "{name}: {} for {bytes} input bytes (budget {budget})",
+            exceeded.join("; ")
+        );
+    }
+
+    /// Hostile `<details>` and backslash inputs used to be quadratic in the
+    /// pre-pass even after the marker fixes: nested tags rescanned the open
+    /// element stack for every start and closing tag, a cross-line inline code
+    /// window re-checked every earlier span for every `<details` candidate, and
+    /// long backslash runs re-counted the preceding run in both the LaTeX
+    /// delimiter rewrite and the raw-single-dollar parity check.
+    ///
+    /// Assert the raw work instead of wall time so the regression is
+    /// deterministic on a loaded CI host: every counter must stay linear in the
+    /// input length. The 32k/80k wall-clock backstop lives in
+    /// `tests/adversarial_input.rs`.
+    #[test]
+    fn hostile_html_and_backslash_prepasses_do_linear_work() {
+        let engine = StreamMarkdownEngine::new(LanguageRegistry::new());
+        let n = 4_000usize;
+        let cases = [
+            (
+                "details-open-close",
+                "<details>".repeat(n) + &"</details>".repeat(n),
+                9usize,
+                ParseOptions::default(),
+            ),
+            (
+                "details-div-nested",
+                format!("<details>{}</details>", "<div>".repeat(n)),
+                2,
+                ParseOptions::default(),
+            ),
+            (
+                "details-p-nested",
+                format!(
+                    "<details><p>{}{}",
+                    "<details>".repeat(n),
+                    "</details>".repeat(n + 1)
+                ),
+                2,
+                ParseOptions::default(),
+            ),
+            (
+                "details-unmatched-close",
+                format!(
+                    "<details><div>{}{}</details>",
+                    "<div>".repeat(n),
+                    "</span>".repeat(n)
+                ),
+                2,
+                ParseOptions::default(),
+            ),
+            (
+                "details-code-crossline",
+                format!("{}`{}\n`", "`a`".repeat(n), "<details>".repeat(n)),
+                1,
+                ParseOptions::default(),
+            ),
+            (
+                "backslash-run-math",
+                "\\".repeat(n),
+                1,
+                ParseOptions::default(),
+            ),
+            (
+                "backslash-run-math-off",
+                "\\".repeat(n),
+                1,
+                ParseOptions {
+                    enable_math: false,
+                    ..ParseOptions::default()
+                },
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (name, input, expected_blocks, options) in cases {
+            reset_builder_work();
+            math::reset_scan_work();
+            math::reset_marker_scan_work();
+            math::reset_span_scan_work();
+            math::reset_backslash_run_work();
+            details::reset_summary_scan_work();
+            let document = engine.parse_markdown(&input, &options);
+            let (event_work, frame_work) = take_builder_work();
+            let scan_work = math::take_scan_work();
+            let marker_work = math::take_marker_scan_work();
+            let span_work = math::take_span_scan_work();
+            let backslash_work = math::take_backslash_run_work();
+            let summary_work = details::take_summary_scan_work();
+            assert_eq!(document.blocks.len(), expected_blocks, "{name}");
+            // Nested `<details>` bodies recurse up to `MAX_DETAILS_DEPTH` (8),
+            // so scans that run once per pre-pass level (and the two
+            // classification passes per level) keep a 64x linear budget. The
+            // three scans fixed here run only once per tag/candidate and stay
+            // within 16x input bytes when linear, versus hundreds of times the
+            // input before the fix.
+            let linear_budget = input.len() * 16;
+            let per_level_budget = input.len() * 64;
+            let mut exceeded = Vec::new();
+            for (label, work, budget) in [
+                ("event-suffix scan", event_work, per_level_budget),
+                ("nesting-depth scan", frame_work, per_level_budget),
+                ("raw closer/HTML scan", scan_work, per_level_budget),
+                ("thematic/setext scan", marker_work, per_level_budget),
+                ("inline-code span search", span_work, linear_budget),
+                ("backslash parity scan", backslash_work, linear_budget),
+                ("details summary stack scan", summary_work, linear_budget),
+            ] {
+                if work > budget {
+                    exceeded.push(format!("{label} examined {work} units (budget {budget})"));
+                }
+            }
+            if !exceeded.is_empty() {
+                failures.push(format!(
+                    "{name} ({} bytes): {}",
+                    input.len(),
+                    exceeded.join("; ")
+                ));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "quadratic work on hostile HTML/backslash input:\n{}",
+            failures.join("\n")
+        );
     }
 }

@@ -80,7 +80,9 @@ the consuming app; it applies its saved preference before rendering.
 `Button` accepts `loading` to show a spinner, retain the variant's surface, and
 disable repeat actions. Provide `loadingLabel` while idle and loading to reserve
 width for both labels. The visible label determines the button height and can
-wrap when space is limited.
+wrap when space is limited. Buttons default to `type="button"`, so they do not
+submit a surrounding form unless the consumer passes `type="submit"` or
+`type="reset"`.
 
 ## Components
 
@@ -104,11 +106,27 @@ readonly, required, autocomplete and validation attributes). Leading/trailing
 snippets share an 8 px gap and a 12 px outer inset. `Field` supplies stable label,
 help and error associations through its child snippet.
 
+`TimeField` labels its group and segments from `label`. Hour segments expose the
+rendered 12- or 24-hour value as `aria-valuenow`/`aria-valuetext` and include the
+day period only when the clock renders an AM/PM segment.
+
 Dialog and AlertDialog are 440 px wide and adapt to narrow viewports. Both
 hug content and cap their height to the viewport. AlertDialog focuses Cancel,
 keeps focus inside and does not close merely because an async confirmation
 started. Consumers close it after their operation succeeds and provide a
-persistent `error` if it fails. `busy` blocks cancellation while submitting.
+persistent `error` if it fails. `busy` blocks cancellation while submitting and
+marks the surface `aria-busy`.
+
+`Dialog` accepts `busy` so an async action can block Escape, overlay clicks and
+close-control activation until it settles. While busy, focus stays inside the
+dialog, the close control is exposed as disabled, and the content carries
+`aria-busy`; the consumer can still close the dialog by setting `open` to
+`false` when the operation completes. `onEscapeKeydown` and `onInteractOutside`
+let a consumer veto a dismissal for another reason. `Popover`, `DropdownMenu`,
+`Select`, `Combobox` and the date pickers pass their `label` to the floating
+surface so assistive technology announces a named dialog, menu or listbox.
+`Tooltip` exposes its floating content as `role="tooltip"` and describes its
+trigger with `aria-describedby` while open.
 
 Tooltip/Popover draw the rounded panel and arrow as one SVG silhouette, with a
 matching backdrop clip. ResizeObserver measures content; Bits UI's actual
@@ -118,11 +136,16 @@ avoid the doubled translucent seam of separate panel and arrow layers.
 Notice is persistent by default. Set `live` only for meaningful dynamic changes.
 Supply translated accessible names, dismiss labels and visible messages from
 the consuming app. FileUpload uses the browser file picker and FileList; it does
-not upload, validate server-side policy or claim completion.
+not upload, validate server-side policy or claim completion. Pass `accept` so
+the picker matches the hint copy. Clearing selected files returns focus to the
+file picker.
 
 Use `toast.success`, `toast.error`, `toast.loading` and `toast.promise` from
 svelte-sonner. Required decisions and unresolved enforcement failures belong
 in Notice or Dialog. Never announce successful revocation before enforcement.
+svelte-sonner applies its default lifetime to `toast.loading` too; pass
+`duration: Infinity` (or resolve the pending toast through `toast.promise`) for
+work such as enforcement confirmation that must stay visible until it settles.
 
 ## Development and verification
 

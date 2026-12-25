@@ -199,6 +199,54 @@ test('Signed-out Cloud pauses Agent sharing until the owner signs in', async (t)
   await expect(page.getByText('Sign in to change which agents are shared.')).toHaveCount(0);
 });
 
+test('Un-enrolled Standalone pauses Agent sharing until a server is connected', async (t) => {
+  const page = await windowTest(t, { scenario: 'standalone-unset' });
+  await expect(
+    page.getByText('Connect a self-hosted server to change which agents are shared.')
+  ).toBeVisible();
+  // Both unchecked and checked rows stay paused symmetrically until a server is bound.
+  const off = page.getByRole('switch', { name: 'Remote control for DSH · Default profile' });
+  await expect(off).toBeVisible();
+  await expect(off).toBeDisabled();
+  const checked = page.getByRole('switch', { name: 'Remote control for Codex · Studio Mac' });
+  await expect(checked).toBeChecked();
+  await expect(checked).toBeDisabled();
+  await expect(page.locator('li.agent').filter({ hasText: 'Codex · Studio Mac' })).toContainText(
+    'Paused until server connected'
+  );
+  // The Cloud sign-in copy must not describe an un-enrolled Standalone Hub.
+  await expect(page.getByText('Sign in to change which agents are shared.')).toHaveCount(0);
+});
+
+test('Un-enrolled Standalone unlocks Agent sharing after enrollment', async (t) => {
+  const page = await windowTest(t, { scenario: 'standalone-unset' });
+  const checked = page.getByRole('switch', { name: 'Remote control for Codex · Studio Mac' });
+  await expect(checked).toBeChecked();
+  await expect(checked).toBeDisabled();
+
+  await button(page, 'Connect server…').click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog.getByRole('heading', { name: 'Connect a self-hosted server' })).toBeVisible();
+  await page.getByLabel('Host enrollment code').fill(enrollCode('https://access.example.test'));
+  await expect(page.getByText(/Server recognized:/)).toBeVisible();
+  await button(page, 'Connect and verify').click();
+  await waitForCall(page, 'enroll_standalone_server', {
+    displayName: 'Studio Mac',
+    hasCa: false
+  });
+  await button(page, 'Done').click();
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+
+  // A bound self-hosted server gives sharing a durable authority again.
+  await expect(
+    page.getByText('Connect a self-hosted server to change which agents are shared.')
+  ).toHaveCount(0);
+  await expect(checked).toBeEnabled();
+  await checked.click();
+  await waitForCall(page, 'set_source_remote_enabled', { id: 'codex_studio', enabled: false });
+  await expect(checked).not.toBeChecked();
+});
+
 test('AC-06/15/24 sign-out confirms live device impact and completes if disable is unavailable', async (t) => {
   const page = await windowTest(t, { scenario: 'cloud', owner: 'devices' });
   await page.evaluate(() => window.__whaleReinHubMock.setNativeConfirmation(false));
@@ -393,6 +441,16 @@ test('Settings surfaces initial source and runtime load failures with retry', as
   await runtime.evaluate(() => window.__whaleReinHubMock.setRuntimeSnapshotFailure(false));
   await button(runtime, 'Retry').click();
   await expect(runtime.getByRole('alert')).toHaveCount(0);
+});
+
+test('A runtime read failure does not report the Cloud relay as offline', async (t) => {
+  const page = await windowTest(t, { scenario: 'runtime-error' });
+  // The account and settings shell loaded; only the canonical runtime snapshot
+  // failed. The account line must not invent a relay state it did not observe.
+  await expect(button(page, 'Sign out')).toBeVisible();
+  await expect(page.getByRole('alert')).toContainText('Runtime snapshot unavailable.');
+  await expect(page.getByText('Relay offline', { exact: true })).toHaveCount(0);
+  assert.equal((await calls(page, 'runtime_snapshot')).length > 0, true);
 });
 
 test('AC-16 Hub source contains no WebView alert dialog or custom appearance control', async () => {
@@ -709,6 +767,36 @@ test('Diagnostic projections redact authorization headers and token fields', asy
     );
   }
   assert.equal(result.visible, 'token_count=3 monkey=banana sort_key=name');
+});
+
+test('Text projections count Unicode characters, not UTF-16 code units', async (t) => {
+  const page = await fixturePage(t);
+  await page.route('**/unicode-contract', (route) =>
+    route.fulfill({ contentType: 'text/html', body: '' })
+  );
+  await page.goto(harness.baseURL + '/unicode-contract');
+  const result = await page.evaluate(async (moduleUrl) => {
+    window.__TAURI_INTERNALS__ = {
+      transformCallback() {
+        return 1;
+      },
+      async invoke() {
+        return {};
+      }
+    };
+    const { safeText } = await import(moduleUrl);
+    return {
+      exact: safeText('😀'.repeat(120)),
+      capped: safeText('😀'.repeat(130)),
+      keptAscii: safeText('a'.repeat(120)),
+      mixed: safeText('a'.repeat(119) + '😀😀', 120)
+    };
+  }, '/' + harness.bridgeModule);
+  assert.equal(result.exact, '😀'.repeat(120));
+  assert.equal(result.capped, '😀'.repeat(120));
+  assert.equal(result.keptAscii, 'a'.repeat(120));
+  // Truncation stops on a character boundary instead of splitting a surrogate pair.
+  assert.equal(result.mixed, 'a'.repeat(119) + '😀');
 });
 
 test('Disconnect closes the live connection and keeps the device paired', async (t) => {
@@ -1679,6 +1767,53 @@ test('Advanced renames the Hub, keeps the CA state and disconnects the server', 
   await expect(connection.getByText('No self-hosted server connected')).toBeVisible();
 });
 
+test('Display names accept 120 Unicode characters and reject control characters', async (t) => {
+  const page = await windowTest(t, { route: '/advanced', scenario: 'standalone' });
+  const connection = page.getByRole('region', { name: 'Connection' });
+  const name = page.getByLabel('Display name');
+  const save = button(page, 'Save name');
+  const emoji = '😀'.repeat(70);
+
+  // Rust counts Unicode scalar values, so 70 emoji are 70 of the 120 characters.
+  await name.fill(emoji);
+  await expect(save).toBeEnabled();
+  await save.click();
+  await waitForCall(page, 'update_standalone_display_name', { name: emoji });
+  await expect(connection).toContainText(emoji);
+
+  // The boundary is characters, not UTF-16 code units (120 emoji = 240 units).
+  await name.fill('😀'.repeat(120));
+  await expect(save).toBeEnabled();
+  await name.fill('😀'.repeat(121));
+  await expect(save).toBeDisabled();
+  await expect(connection.getByRole('alert')).toContainText('120 characters or fewer');
+
+  // C1 controls are rejected by the backend; U+0085 is Unicode whitespace and
+  // collapses exactly like Rust's split_whitespace normalization.
+  await name.fill('A\u009fB');
+  await expect(save).toBeDisabled();
+  await expect(connection.getByRole('alert')).toContainText('120 characters or fewer');
+  await name.fill('A\u0085B');
+  await expect(save).toBeEnabled();
+  await expect(connection.getByRole('alert')).toHaveCount(0);
+  await save.click();
+  await waitForCall(page, 'update_standalone_display_name', { name: 'A B' });
+  await expect(connection).toContainText('Display name · A B');
+
+  // The enrollment dialog shares the same predicate.
+  const enroll = await windowTest(t, { scenario: 'signed-out' });
+  await openEnrollDialog(enroll);
+  await enroll.getByLabel('Host enrollment code').fill(enrollCode('https://access.example.test'));
+  await expect(enroll.getByText(/Server recognized:/)).toBeVisible();
+  const enrollName = enroll.getByLabel("This computer's display name");
+  await enrollName.fill('😀'.repeat(70));
+  await expect(button(enroll, 'Connect and verify')).toBeEnabled();
+  await enrollName.fill('😀'.repeat(121));
+  await expect(button(enroll, 'Connect and verify')).toBeDisabled();
+  await enrollName.fill('A\u009fB');
+  await expect(button(enroll, 'Connect and verify')).toBeDisabled();
+});
+
 test('A deprecated host:port relay prompts re-enrollment in Settings, Advanced and Pairing', async (t) => {
   const settings = await windowTest(t, { scenario: 'standalone-legacy' });
   await expect(settings.getByText('Older relay configuration', { exact: true })).toBeVisible();
@@ -1700,6 +1835,59 @@ test('A deprecated host:port relay prompts re-enrollment in Settings, Advanced a
   await expect(pairing.getByText(/old relay address/)).toBeVisible();
   await button(pairing, 'Open Advanced settings').click();
   await waitForCall(pairing, 'open_advanced_window', null);
+});
+
+test('Switching back to Standalone reuses the dormant enrollment', async (t) => {
+  const page = await windowTest(t, {
+    route: '/advanced',
+    scenario: 'standalone',
+    owner: 'devices'
+  });
+  const connection = page.getByRole('region', { name: 'Connection' });
+  await expect(connection).toContainText('https://access.example.test');
+  await button(page, 'Use Cloud').click();
+  await waitForCall(page, 'confirm_native', {
+    title: 'Use WhaleRein Cloud?',
+    message:
+      'This computer will stop using the self-hosted server. 2 connected devices will disconnect.'
+  });
+  await waitForCall(page, 'switch_service_mode', { mode: 'cloud', cloudEnvironment: 'production' });
+  await expect(connection).toContainText('WhaleRein Cloud');
+
+  await button(page, 'Switch to Standalone').click();
+  await waitForCall(page, 'confirm_native', {
+    title: 'Switch to Standalone?',
+    message: 'This computer will use a self-hosted WhaleRein Access server.'
+  });
+  await waitForCall(page, 'switch_service_mode', {
+    mode: 'standalone',
+    cloudEnvironment: 'production'
+  });
+  // The one-time enrollment stays dormant while Cloud is selected and is
+  // reused on return: there is nothing left to enroll.
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(connection).toContainText('https://access.example.test');
+  await expect(connection).toContainText('Display name · Studio Mac');
+});
+
+test('Cloud account state does not leak into the Standalone Settings view', async (t) => {
+  const page = await windowTest(t, { route: '/advanced', scenario: 'cloud', owner: 'devices' });
+  await button(page, 'Switch to Standalone').click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog.getByRole('heading', { name: 'Connect a self-hosted server' })).toBeVisible();
+  await button(page, 'Cancel').click();
+  await expect(dialog).toHaveCount(0);
+  await page.evaluate(() => {
+    window.location.hash = '#/settings';
+  });
+  await expect(
+    page.getByRole('heading', { name: 'Self-hosted server', exact: true })
+  ).toBeVisible();
+  await expect(page.getByText('operator@example.test')).toHaveCount(0);
+  // No self-hosted server is bound yet, so Standalone has no device list; the
+  // dormant Cloud account must not render its devices into this view.
+  await expect(page.getByRole('region', { name: 'Devices' })).toHaveCount(0);
+  await expect(page.getByText('Work phone')).toHaveCount(0);
 });
 
 test('Self-hosted enrollment runs the three-step diagnostics and pairs the first phone', async (t) => {
@@ -1797,6 +1985,26 @@ test('Enrollment accepts manual URL and token entry and validates pasted CA text
   await expect(page.getByText('Self-hosted server connected', { exact: true })).toBeVisible();
 });
 
+test('Manual enrollment only reports an error once both fields are present', async (t) => {
+  const page = await windowTest(t, { scenario: 'signed-out' });
+  await openEnrollDialog(page);
+  await button(page, 'Enter the URL and token manually').click();
+  // Switching modes builds an empty whalerein:// URI; that must not be reported
+  // as an invalid single enrollment code before the owner types anything.
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await page.getByLabel('Server URL').fill('https://access.example.test');
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await page.getByLabel('Enrollment token').fill('not-a-token');
+  await expect(page.getByRole('alert')).toHaveText(
+    'Enter a valid server URL and enrollment token.'
+  );
+  await expect(button(page, 'Connect and verify')).toBeDisabled();
+  await page.getByLabel('Enrollment token').fill(ENROLL_TOKEN);
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await expect(page.getByText(/Server recognized:/)).toBeVisible();
+  await expect(button(page, 'Connect and verify')).toBeEnabled();
+});
+
 test('A reverse proxy that drops the WebSocket upgrade gets a specific hint', async (t) => {
   const page = await windowTest(t, { scenario: 'signed-out' });
   await page.evaluate(() => window.__whaleReinHubMock.setEnrollOutcome('ws_fail'));
@@ -1875,6 +2083,66 @@ test('A failed local enrollment request keeps the form and can be retried', asyn
   await expect(button(page, 'Connect and verify')).toBeEnabled();
   await button(page, 'Connect and verify').click();
   await expect(page.getByText('Self-hosted server connected', { exact: true })).toBeVisible();
+});
+
+test('Enrollment verdicts always describe the code currently in the field', async (t) => {
+  const page = await windowTest(t, { scenario: 'signed-out' });
+  await openEnrollDialog(page);
+  const codeInput = page.getByLabel('Host enrollment code');
+  await codeInput.fill(enrollCode('https://access.example.test'));
+  await expect(page.getByText(/Server recognized:/)).toBeVisible();
+  await page.evaluate(() => window.__whaleReinHubMock.holdNextEnrollParse());
+  await codeInput.fill(enrollCode('http://192.168.1.10:8080'));
+  // While the replacement is being parsed, the previous verdict must not
+  // enable the action or describe the old origin.
+  await expect(button(page, 'Connect and verify')).toBeDisabled();
+  await expect(page.getByText(/Server recognized:/)).toHaveCount(0);
+  await page.evaluate(() => window.__whaleReinHubMock.releaseEnrollParse());
+  await expect(page.getByText('Unencrypted HTTP connection', { exact: true })).toBeVisible();
+  await expect(button(page, 'Connect anyway')).toBeEnabled();
+
+  // An invalid replacement can never be submitted under the previous verdict.
+  await page.evaluate(() => window.__whaleReinHubMock.holdNextEnrollParse());
+  await codeInput.fill('not-an-enrollment-code');
+  await expect(page.getByText(/This is not a valid enrollment code/)).toHaveCount(0);
+  await expect(button(page, 'Connect and verify')).toBeDisabled();
+  await page.evaluate(() => window.__whaleReinHubMock.releaseEnrollParse());
+  await expect(page.getByText(/This is not a valid enrollment code/)).toBeVisible();
+  await expect(button(page, 'Connect and verify')).toBeDisabled();
+  assert.equal((await calls(page, 'enroll_standalone_server')).length, 0);
+});
+
+test('Enrollment cannot be dismissed while the server check is pending', async (t) => {
+  const page = await windowTest(t, { scenario: 'signed-out' });
+  const dialog = await openEnrollDialog(page);
+  await page.getByLabel('Host enrollment code').fill(enrollCode('https://access.example.test'));
+  await expect(page.getByText(/Server recognized:/)).toBeVisible();
+  await page.evaluate(() => window.__whaleReinHubMock.holdNextEnroll());
+  await button(page, 'Connect and verify').click();
+  await expect(page.getByText('Checking the server')).toBeVisible();
+  await expect(button(page, 'Cancel')).toBeDisabled();
+
+  // Escape and the dialog's close control must honor the same busy state as the
+  // disabled Cancel button: dismissing mid-check would discard the result and
+  // let a late response land in a reopened form.
+  await page.mouse.click(4, 4);
+  await page.waitForTimeout(250);
+  await expect(dialog).toBeVisible();
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(250);
+  await expect(dialog).toBeVisible();
+  await dialog.getByRole('button', { name: 'Close' }).click();
+  await page.waitForTimeout(250);
+  await expect(dialog).toBeVisible();
+  await dialog.getByRole('button', { name: 'Close' }).focus();
+  await page.keyboard.press('Enter');
+  await page.waitForTimeout(250);
+  await expect(dialog).toBeVisible();
+  await expect(page.getByText('Checking the server')).toBeVisible();
+
+  await page.evaluate(() => window.__whaleReinHubMock.releaseEnroll());
+  await expect(page.getByText('Self-hosted server connected', { exact: true })).toBeVisible();
+  await expect(dialog).toBeVisible();
 });
 
 test('Pairing window shows the server origin and copies the invite link', async (t) => {

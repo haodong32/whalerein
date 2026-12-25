@@ -27,6 +27,7 @@
       sideOffset={6}
       align="end"
       collisionPadding={12}
+      aria-label={label}
     >
       {@render children()}
     </DropdownMenu.Content>

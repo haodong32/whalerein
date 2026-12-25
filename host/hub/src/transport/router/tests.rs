@@ -6945,6 +6945,137 @@ async fn an_expired_approval_resolve_is_approval_expired() {
     );
 }
 
+/// A crash between durable approval admission and the native resolution leaves
+/// the alias reserved as decided. Reopening the Hub must release that
+/// reservation so the still-pending native approval is listed and actionable
+/// again instead of disappearing from every client.
+#[tokio::test]
+async fn restart_releases_an_interrupted_approval_reservation_and_reopens_the_card() {
+    let (hub, router, _device) = fixture().await;
+    let device_id = DeviceId::parse(PHONE).unwrap();
+    let request = crate::ApprovalRequest {
+        native_id: "approval-restart".into(),
+        session: crate::NativeSessionId("native-1".into()),
+        turn: None,
+        tool_name: "shell".into(),
+        call_id: "call-restart".into(),
+        reason: "run".into(),
+        version: 1,
+        expires_at_unix_ms: crate::util::now_unix_ms() + 60_000,
+        native_guard: "guard".into(),
+    };
+    let spec = crate::synthetic::SyntheticInstanceSpec::new(
+        "reg-restart",
+        "Restart",
+        "fp-restart",
+        crate::StoreKind::Isolated,
+    )
+    .with_approval(request)
+    .with_send()
+    .with_session(crate::synthetic::session(
+        "native-1", "One", true, true, None,
+    ));
+    let adapter = attach_spec(&hub, spec).await;
+    let instance = hub
+        .catalog(&device_id)
+        .expect("catalog")
+        .instances
+        .into_iter()
+        .next()
+        .expect("attached agent");
+    let session = hub
+        .sessions(&device_id, &instance.public_id)
+        .expect("sessions")
+        .sessions
+        .first()
+        .expect("session")
+        .session_id
+        .clone();
+    let pending = hub
+        .approvals(&device_id, Some(&session))
+        .await
+        .expect("pending approvals");
+    let approval = pending.first().expect("pending approval").clone();
+
+    // Model a process stopping after the durable reservation and before the
+    // native resolution completes.
+    let authority = AuthorityId::cloud("acct", "ws").unwrap();
+    let grant = hub
+        .store()
+        .active_grant_for_device(authority.as_str(), PHONE)
+        .expect("grant lookup")
+        .expect("active grant");
+    let instance_row = hub
+        .store()
+        .instance_by_public(authority.as_str(), &instance.public_id)
+        .expect("instance lookup")
+        .expect("instance row");
+    let entry = crate::store::NewJournal {
+        grant_id: &grant.grant_id,
+        operation_id: "op-approval-restart",
+        digest: "digest",
+        kind: "approve",
+        instance_public: Some(&instance.public_id),
+        public_session: Some(session.as_str()),
+        incarnation: Some(instance_row.incarnation.as_str()),
+    };
+    assert!(matches!(
+        hub.store()
+            .admit_approval(
+                authority.as_str(),
+                &entry,
+                approval.approval_id.as_str(),
+                "approve",
+                crate::util::now_unix_ms(),
+            )
+            .expect("admit approval"),
+        crate::store::ApprovalAdmission::Inserted
+    ));
+    assert!(
+        hub.approvals(&device_id, Some(&session))
+            .await
+            .expect("approvals while admitted")
+            .is_empty(),
+        "an admitted decision is hidden while the original execution is in flight"
+    );
+
+    let state_dir = hub.config().state_dir.clone();
+    hub.close();
+    drop(router);
+    drop(hub);
+
+    let reopened = Hub::open(HubConfig::new(state_dir)).expect("reopen");
+    reopened.register_adapter(adapter.clone()).expect("adapter");
+    let candidate = adapter.candidate("reg-restart").expect("candidate");
+    let reattached = reopened
+        .attach_candidate("synthetic", &candidate)
+        .await
+        .expect("reattach");
+    assert_eq!(reattached.public_id, instance.public_id);
+    reopened
+        .refresh_inventory(&reattached.public_id)
+        .await
+        .expect("refresh");
+    let recovered = reopened
+        .command_result(&device_id, "op-approval-restart")
+        .expect("command result")
+        .expect("journal row");
+    assert_eq!(recovered.state, crate::store::JournalState::Unknown);
+    let reopened_approvals = reopened
+        .approvals(&device_id, Some(&session))
+        .await
+        .expect("approvals after restart");
+    assert_eq!(
+        reopened_approvals.len(),
+        1,
+        "the still-pending native approval must be listed again after a restart"
+    );
+    assert_eq!(
+        reopened_approvals[0].approval_id, approval.approval_id,
+        "the stable public approval id is reused"
+    );
+}
+
 #[tokio::test]
 async fn a_watched_question_is_listed_and_answered() {
     let (hub, router, mut device) = fixture().await;

@@ -52,7 +52,23 @@
   const sessionExpired = $derived(signIn?.state === 'expired');
   const waiting = $derived(signIn?.state === 'waiting');
   const email = $derived(settings?.accountEmail);
-  const sharingPaused = $derived(sessionExpired || (!standalone && !email));
+  // Sharing writes need a durable authority for the selected mode: an active
+  // Cloud session, or a bound self-hosted server.
+  const standaloneUnbound = $derived(
+    settings !== null && settings.mode === 'standalone' && settings.standalone === null
+  );
+  const cloudPaused = $derived(!standalone && (sessionExpired || !email));
+  const sharingPaused = $derived(cloudPaused || standaloneUnbound);
+  const pauseCopy = $derived(
+    standaloneUnbound
+      ? 'Connect a self-hosted server to change which agents are shared.'
+      : sessionExpired
+        ? 'Sign in again to change which agents are shared.'
+        : 'Sign in to change which agents are shared.'
+  );
+  const pausedRowStatus = $derived(
+    standaloneUnbound ? 'Paused until server connected' : 'Paused until signed in'
+  );
 
   async function refresh() {
     const request = ++revision;
@@ -399,11 +415,7 @@
       <section aria-labelledby="agents-heading">
         <h2 id="agents-heading" class="group-heading">Agents</h2>
         {#if sharingPaused && agents.length > 0}
-          <p class="group-detail" role="status">
-            {sessionExpired
-              ? 'Sign in again to change which agents are shared.'
-              : 'Sign in to change which agents are shared.'}
-          </p>
+          <p class="group-detail" role="status">{pauseCopy}</p>
         {/if}
         {#if agentsLoadError && !settings.error}
           <Notice tone="danger" live>
@@ -431,6 +443,7 @@
               <SourceRow
                 {agent}
                 paused={sharingPaused}
+                pausedStatus={pausedRowStatus}
                 busy={pendingSourceId !== null || refreshing}
                 pending={pendingSourceId === agent.id}
                 error={sourceErrors[agent.id]}
@@ -492,7 +505,7 @@
           </ul>
         {/if}
       </section>
-      {#if owner && email}
+      {#if !standalone && owner && email}
         <OwnerConnections {owner} allowRevoke={false} onChange={refresh} />
       {/if}
     {/if}

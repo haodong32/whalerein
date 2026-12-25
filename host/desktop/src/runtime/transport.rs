@@ -24,7 +24,7 @@ use whalerein_hub::transport::router::HostRouter;
 use whalerein_hub::transport::ws::{self, WsConfig};
 use whalerein_hub::Hub;
 
-use crate::service::StandaloneServerConfig;
+use crate::service::{self, StandaloneServerConfig};
 use crate::state;
 
 /// Everything the runtime needs to start the relay loop once.
@@ -110,6 +110,12 @@ fn cloud_transport(
         false => None,
     };
     let router = HostRouter::new(Arc::clone(hub), &host_id, identity.clone());
+    // `HostReady` carries the Host-owned directory metadata that Access exposes
+    // to pairing previews and the Cloud Host directory. A Cloud Hub has no
+    // persisted profile name (enrollment reported `host_name()`), so report
+    // this machine and OS instead of leaving the legacy environment fallback
+    // empty; the Standalone composition projects its bound profile the same way.
+    router.set_host_directory(service::host_name(), service::os_family());
     // The runtime owns the process diagnostics ring and metrics; the router
     // only reads them, so `/debug/state`, `/metrics` and the Host snapshot
     // report the same errors and Cloud counters.
@@ -607,6 +613,21 @@ mod tests {
         assert_eq!(config.port, 443);
         assert_eq!(config.path, "/v1/ws");
         assert_eq!(config.endpoint_url(), "wss://access.example.test:443/v1/ws");
+    }
+
+    #[test]
+    fn cloud_transport_reports_the_local_host_directory() {
+        let fixture = Fixture::new();
+        let start = fixture.start(Some(&credential()), None, "transport-test");
+        let router = start.router.expect("configured cloud relay");
+        assert_eq!(
+            router.host_directory(),
+            (
+                crate::service::host_name(),
+                crate::service::os_family().to_string()
+            ),
+            "a Cloud Hub must report this machine's name and OS to the Access directory"
+        );
     }
 
     #[test]

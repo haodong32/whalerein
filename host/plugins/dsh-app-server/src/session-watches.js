@@ -133,8 +133,11 @@ export function createSessionWatches(controller, previewTrace) {
         // queued before the snapshot; flush any question change that arrived
         // during opening after the snapshot it belongs to.
         entry.ready = true
-        const firstSeq = snapshot.records?.[0]?.event?.seq ?? seq
-        if (fromSeq !== undefined && (fromSeq > seq || (snapshot.hasMore && fromSeq < firstSeq - 1))) {
+        // The opening snapshot below is delivered without records because
+        // history always travels through the byte-bounded page path. Only a
+        // client already at the delivered cursor can resume without missing
+        // the events between its position and this baseline.
+        if (fromSeq !== undefined && fromSeq !== seq) {
           gap('resume_unavailable')
         }
         // Watch establishes the live cursor; history is always transferred

@@ -63,6 +63,17 @@ The project compiles the generated `WhaleReinMobile.swift` into a dedicated
 there; the app and test targets import the resulting `WhaleReinMobile` module.
 The generated project and bindings stay untracked.
 
+The binding-input fingerprint in `apps/ios/scripts/prepare-bindings.py` hashes
+whole input directories — `crates/core`, `crates/cloud-account`, `crates/crypto`,
+`crates/endpoint`, `crates/stream-markdown-core`, `proto` and `.cargo` — plus
+the Cargo files, `contracts/client-environment/catalog.json` and the binding
+scripts. Tests, fixtures and documentation under those paths (for example
+`proto/v1/WIRE.md`) are part of the fingerprint, so a docs- or test-only edit
+there still triggers a full XCFramework rebuild. The iOS CI change decision
+mirrors the same list in `tools/repo/src/repo/runners/ios.py`. Narrowing the
+fingerprint to runtime sources and schema is a follow-up; until then, batch
+such edits and expect a rebuild.
+
 The deployment target is iOS 18.0. The project targets both iPhone and iPad
 (`TARGETED_DEVICE_FAMILY = "1,2"`) and enables Mac Catalyst for the app and test
 targets. `DEVELOPER_DIR` must point at a full Xcode installation; a
@@ -246,11 +257,29 @@ Perceptual comparison is disabled because the library's
 CoreImage/Metal `CILabDeltaE` fast path amplifies tiny Display P3 dither into
 synthetic mismatch metrics and flakes under load; the deterministic sRGB
 byte-count path is used instead. Baseline
-PNGs are tracked by Git LFS (`*.png`), so a CI checkout that runs the Snapshot
-plan must set `lfs: true`. The plan is not yet a required CI gate. The harness
-API and directory ownership are fixed by
+PNGs are tracked by Git LFS (`*.png`), and ordinary CI checkouts skip snapshot
+baselines. No CI job currently runs the Snapshot plan; it is a local on-demand
+check and not a required gate. The harness API and directory ownership are fixed by
 `.local-docs/plans/2026-12-20-golden-snapshot-contract.md`; suites live in
 `WhaleReinSnapshotTests/Suites/` and fixtures in `Support/`.
+
+Alert goldens are device- and render-dependent: verify and record them on the
+reference host's **iPhone 17 Golden** simulator
+(`4B73584A-4700-43A6-A18B-FEEB5564FAA4`). The same baselines fail on other
+simulators (for example iPhone 17e), which is an environment constraint, not a
+UI regression. `assertSnapshotAlert` captures the alert's labels and buttons
+but not its Liquid-Glass card, so on dense Settings content the copy can visibly
+overlap the rows behind it while production renders the alert normally;
+`assertSnapshotSheet` does not model full sheet chrome, and an autofocused
+medium-detent sheet can expand during capture.
+
+On the Golden baseline, the full verify run during the 2026-12-25 patrol reports
+248 total / 232 passed / 16 failed, all pre-existing or harness-related:
+`07-settings` `diagnostics/idle-loading` embeds the live Core revision,
+`05-composer-controls` `pending-queue-edit` hits the medium-sheet capture limit,
+and 14 composer-area goldens predate `#187`. Do not re-record these during a
+regression-freeze run; they need a separate golden-refresh pass after a pinned
+Core-revision seam and a stable sheet capture exist.
 
 ## Local integration stack
 
@@ -276,12 +305,16 @@ PRs finish quickly. Heavy native verification runs on `run-full-ci`,
 iOS CI lane or `./repo` runs the full matrix, and its `Unit` plan compiles the
 prod `Release` configuration for the Release surface scan and runs
 `verify-build-channels.sh`, so developer-tool code cannot reach `main`. A
-revision that only touches the XCFramework inputs (`crates/*`, `proto/`,
-`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`,
-`contracts/client-environment/`) also takes the full matrix on those events: its
-`Unit` lane proves the Rust bindings still compile for iOS, while the Release
-scan and UI shards keep the app-level checks authoritative for every shared
-input. The required gate waits for a macOS runner when a full run is selected
+revision that only touches the XCFramework inputs (`crates/core`,
+`crates/cloud-account`, `crates/crypto`, `crates/endpoint`,
+`crates/stream-markdown-core`, `proto`, `Cargo.toml`, `Cargo.lock`,
+`rust-toolchain.toml`, `.cargo`, `contracts/client-environment/catalog.json` and
+the binding scripts) also takes the full matrix on those events: its `Unit` lane
+proves the Rust bindings still compile for iOS, while the Release scan and UI
+shards keep the app-level checks authoritative for every shared input. The
+input list is directory-based, so tests, fixtures and `proto/` documentation
+such as `proto/v1/WIRE.md` count as binding inputs and trigger a rebuild too.
+The required gate waits for a macOS runner when a full run is selected
 and the account already runs five macOS jobs elsewhere, so a full revision can
 take tens of minutes to report on a busy day. See
 [CI test tiers](testing.md#ci-test-tiers).
@@ -297,6 +330,9 @@ other instance, including Staging and production, keeps the Keychain store.
 Drafts and cached conversation data are encrypted by Core and
 scoped to the profile, Host and session. A confirmed revocation clears the
 affected authorization, cache and drafts while preserving the device identity.
+The signed-in directory self-heal for a globally revoked Device is the
+exception: Core forgets that dead local identity so the next pairing uses a
+fresh one.
 Diagnostics are redacted by Core and shared only after an explicit user
 confirmation.
 

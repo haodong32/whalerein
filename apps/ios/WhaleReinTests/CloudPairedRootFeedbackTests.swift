@@ -127,6 +127,24 @@ struct CloudHostSwitcherPresentationTests {
         #expect(presentation.eligibleHosts.map(\.hostId) == ["host-b"])
     }
 
+    @Test("a failed empty-directory read still surfaces on the paired root via Core's scoped error")
+    func emptyDirectoryReadFailureSurfacesOnPairedRoot() async throws {
+        let fake = ScriptedCloud()
+        fake.account = CloudTestFixtures.account
+        fake.hosts = []
+        fake.hostsError = ShellError(.timeout)
+        let cloud = CloudTestFixtures.model(fake)
+        await cloud.restore()
+
+        #expect(cloud.errorCode == nil, "empty-directory failures stay off the retained-rows banner")
+        #expect(cloud.directoryFailureCode == .timeout)
+
+        let presentation = CloudHostSwitcherPresentation(cloud: cloud, pairedHostIds: [])
+        #expect(presentation.eligibleHosts.isEmpty)
+        #expect(presentation.feedback?.errorCode == .timeout)
+        #expect(presentation.feedback?.offersManageDevices == false)
+    }
+
     @Test("the connecting host shows progress and blocks concurrent switches")
     func connectingHostShowsProgressAndBlocksOthers() async throws {
         let fake = ScriptedCloud()

@@ -73,6 +73,10 @@ type Frame struct {
 	Channel      string
 	Correlation  string
 	Body         []byte
+	// deliveryFence is the principal fence epoch captured when a server-authored
+	// delivery was queued. It is transport-local metadata (never encoded) used to
+	// re-check queued bytes at final delivery after a revocation moved the fence.
+	deliveryFence uint64
 }
 
 // Encode renders the frame as a canonical protobuf whalerein.v1.WsFrame.

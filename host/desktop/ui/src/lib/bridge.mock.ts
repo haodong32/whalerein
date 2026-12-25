@@ -76,6 +76,12 @@ interface HubMockControl {
   releaseCodexConnect(): void;
   holdNextCodexRestart(): void;
   releaseCodexRestart(): void;
+  /** Hold the next enrollment URI parse response open at its captured result. */
+  holdNextEnrollParse(): void;
+  releaseEnrollParse(): void;
+  /** Hold the next enrollment response open while the three-step check runs. */
+  holdNextEnroll(): void;
+  releaseEnroll(): void;
   holdNextPairingStatus(): void;
   releasePairingStatus(): void;
   /**
@@ -105,7 +111,13 @@ declare global {
 }
 
 type BridgeHoldKind =
-  'codex-connect' | 'codex-restart' | 'pairing-status' | 'owner-snapshot' | 'window-close';
+  | 'codex-connect'
+  | 'codex-restart'
+  | 'parse-enroll'
+  | 'enroll'
+  | 'pairing-status'
+  | 'owner-snapshot'
+  | 'window-close';
 
 interface BridgeHold {
   promise: Promise<void>;
@@ -290,6 +302,11 @@ export function createMockBridge(): HubBridge {
         }
       : null;
   const service = initialServiceSettings(scenario, params.get('debug') === '1');
+  // Production keeps a Standalone enrollment dormant while Cloud is selected,
+  // and a Cloud account survives a Standalone detour; the fixture mirrors both
+  // so mode switches exercise the same projections as `AppState`.
+  let dormantStandalone = service.mode === 'standalone' ? service.standalone : null;
+  let dormantAccountEmail = service.mode === 'cloud' ? service.accountEmail : null;
   let signIn = projectSignInView({ state: scenario === 'session-expired' ? 'expired' : 'idle' });
   let nativeConfirmation = true;
   let remoteDisableUnavailable = false;
@@ -311,6 +328,8 @@ export function createMockBridge(): HubBridge {
   > = {
     'codex-connect': { pending: null, release: null },
     'codex-restart': { pending: null, release: null },
+    'parse-enroll': { pending: null, release: null },
+    enroll: { pending: null, release: null },
     'pairing-status': { pending: null, release: null },
     'owner-snapshot': { pending: null, release: null },
     'window-close': { pending: null, release: null }
@@ -584,21 +603,38 @@ export function createMockBridge(): HubBridge {
       ensureNetwork();
       if (!service.allowEnvironmentSelection && cloudEnvironment !== 'production')
         throw new HubBridgeError('Cloud is locked to Production.');
+      if (service.mode === mode && service.cloudEnvironment === cloudEnvironment) return;
       if (cloudEnvironment !== service.cloudEnvironment) {
         service.accountEmail = null;
+        dormantAccountEmail = null;
         signIn = projectSignInView({ state: 'idle' });
       }
+      // Switching authority clears live channels and device presence.
+      if (service.mode !== mode) clients = [];
       service.mode = mode;
       service.cloudEnvironment = cloudEnvironment;
       service.error = undefined;
       if (mode === 'standalone') {
-        // Entering Standalone always starts a new enrollment: the deprecated
-        // relay profile and any previous server binding do not carry over.
-        service.standalone = null;
-        service.legacyStandaloneRelay = false;
-        service.standaloneRelay = null;
-        cloud = initialCloud('standalone-unset');
+        // Switching to Cloud keeps a self-hosted enrollment dormant instead of
+        // deleting the one-time server secret; switching back reuses it.
+        if (service.accountEmail) dormantAccountEmail = service.accountEmail;
+        service.accountEmail = null;
+        service.standalone = dormantStandalone;
+        dormantStandalone = null;
+        signIn = projectSignInView({ state: 'idle' });
+        cloud = initialCloud(
+          service.standalone
+            ? 'standalone'
+            : service.legacyStandaloneRelay
+              ? 'standalone-legacy'
+              : 'standalone-unset'
+        );
       } else {
+        dormantStandalone = service.standalone;
+        service.standalone = null;
+        service.accountEmail = dormantAccountEmail;
+        dormantAccountEmail = null;
+        signIn = projectSignInView({ state: service.accountEmail ? 'signedIn' : 'idle' });
         cloud = initialCloud(service.accountEmail ? 'cloud' : 'signed-out');
       }
       notify();
@@ -618,7 +654,10 @@ export function createMockBridge(): HubBridge {
       // arguments. Only the projected `hasToken` flag ever leaves this method.
       record('parse_standalone_enroll_uri');
       await wait();
-      return projectEnrollUriInfo(parseEnrollUri(raw));
+      const info = projectEnrollUriInfo(parseEnrollUri(raw));
+      // Capture the parsed verdict, then model an IPC reply that arrives late.
+      await waitForHold('parse-enroll');
+      return info;
     },
     async enrollStandaloneServer(input) {
       // Same rule as the parser: never record the enroll URI or CA contents.
@@ -656,8 +695,12 @@ export function createMockBridge(): HubBridge {
           server: null
         });
       }
-      const displayName = input.displayName.trim().slice(0, 120) || 'WhaleRein Hub';
+      const displayName =
+        Array.from(input.displayName.trim()).slice(0, 120).join('') || 'WhaleRein Hub';
       const steps = enrollStepWire(enrollOutcome, parsed.accessOrigin);
+      // Model the three-step network check taking a while: the outcome is
+      // already decided, but the window has not received it yet.
+      await waitForHold('enroll');
       if (enrollOutcome !== 'ok') return projectEnrollResult({ steps, server: null });
       service.mode = 'standalone';
       service.accountEmail = null;
@@ -673,6 +716,7 @@ export function createMockBridge(): HubBridge {
         authorityId: 'standalone:host-test-1',
         caConfigured: Boolean(input.caPem?.trim())
       };
+      dormantStandalone = null;
       cloud = initialCloud('standalone');
       notify();
       return projectEnrollResult({ steps, server: service });
@@ -687,7 +731,7 @@ export function createMockBridge(): HubBridge {
       if (!trimmed) throw new HubBridgeError('Enter a display name.');
       if (!service.standalone)
         throw new HubBridgeError('No self-hosted server is connected to this Hub.');
-      const displayName = trimmed.slice(0, 120);
+      const displayName = Array.from(trimmed).slice(0, 120).join('');
       service.standalone = { ...service.standalone, displayName };
       service.hostName = displayName;
       notify();
@@ -699,6 +743,7 @@ export function createMockBridge(): HubBridge {
       if (disconnectFailure)
         throw new HubBridgeError('The self-hosted server could not be disconnected. Try again.');
       service.standalone = null;
+      dormantStandalone = null;
       service.legacyStandaloneRelay = false;
       service.standaloneRelay = null;
       service.error = undefined;
@@ -828,6 +873,23 @@ export function createMockBridge(): HubBridge {
       record('set_source_remote_enabled', { id, enabled });
       await new Promise((resolve) => setTimeout(resolve, 140));
       ensureNetwork();
+      // Mirror the backend entry guards: sharing changes need a durable
+      // authority for the selected mode (an active Cloud session or a bound
+      // self-hosted server).
+      if (service.mode === 'standalone' && service.standalone === null) {
+        throw new HubBridgeError(
+          enabled
+            ? 'Connect a self-hosted server before enabling remote control.'
+            : 'Connect a self-hosted server before changing remote control.'
+        );
+      }
+      if (service.mode === 'cloud' && service.accountEmail === null) {
+        throw new HubBridgeError(
+          enabled
+            ? 'Sign in to WhaleRein Cloud before enabling remote control.'
+            : 'Sign in to WhaleRein Cloud before changing remote control.'
+        );
+      }
       const agent = agents.find((item) => item.id === id);
       if (!agent) {
         throw new HubBridgeError(
@@ -1047,6 +1109,18 @@ export function createMockBridge(): HubBridge {
     },
     releaseCodexRestart() {
       releaseHeld('codex-restart');
+    },
+    holdNextEnrollParse() {
+      holdNext('parse-enroll');
+    },
+    releaseEnrollParse() {
+      releaseHeld('parse-enroll');
+    },
+    holdNextEnroll() {
+      holdNext('enroll');
+    },
+    releaseEnroll() {
+      releaseHeld('enroll');
     },
     holdNextPairingStatus() {
       holdNext('pairing-status');

@@ -242,8 +242,7 @@ struct CloudDirectoryView: View {
                             host: host,
                             hostIdLabel: shortIdCounts[shortId] == 1 ? shortId : host.hostId,
                             showDisambiguator: duplicateNames.contains(host.displayName),
-                            onRequestRemove: { prompt = .removeHost($0) },
-                            appState: appState
+                            onRequestRemove: { prompt = .removeHost($0) }
                         )
                     }
                 }
@@ -257,8 +256,7 @@ struct CloudDirectoryView: View {
                             host: host,
                             hostIdLabel: shortIdCounts[shortId] == 1 ? shortId : host.hostId,
                             showDisambiguator: duplicateNames.contains(host.displayName),
-                            onRequestRemove: { prompt = .removeHost($0) },
-                            appState: appState
+                            onRequestRemove: { prompt = .removeHost($0) }
                         )
                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                             Button(role: .destructive) {

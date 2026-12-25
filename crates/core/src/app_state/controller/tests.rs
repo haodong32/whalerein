@@ -3114,6 +3114,10 @@ async fn a_late_cloud_directory_does_not_cross_into_a_new_account() {
         pairing_eligible: false,
         device_access: "granted".into(),
         access: crate::app_state::snapshot::CloudHostAccess::Authorized { online: true },
+
+        display_state: Default::default(),
+        displayed_online: false,
+        can_remove: false,
     }]);
     *backend.cloud_account.lock().expect("cloud account") =
         Some(crate::app_state::scenario::scenario_cloud_account());
@@ -3187,6 +3191,10 @@ async fn a_late_cloud_directory_cannot_apply_an_intermediate_account_after_an_ab
         pairing_eligible: false,
         device_access: "granted".into(),
         access: crate::app_state::snapshot::CloudHostAccess::Authorized { online: true },
+
+        display_state: Default::default(),
+        displayed_online: false,
+        can_remove: false,
     }]);
     *backend.cloud_account.lock().expect("cloud account") = Some(account_a.clone());
     let backend = Arc::new(backend);
@@ -3272,6 +3280,10 @@ async fn shell_driven_aba_switch_fences_a_pending_account_read() {
         pairing_eligible: false,
         device_access: "granted".into(),
         access: crate::app_state::snapshot::CloudHostAccess::Authorized { online: true },
+
+        display_state: Default::default(),
+        displayed_online: false,
+        can_remove: false,
     }]);
     *backend.cloud_account.lock().expect("cloud account") = Some(account_a.clone());
     let backend = Arc::new(backend);
@@ -3369,6 +3381,8 @@ async fn an_older_cloud_directory_failure_does_not_overwrite_a_newer_success() {
         Ok(vec![crate::app_state::snapshot::CloudDirectoryHostEntry {
             host_id: "host-new".into(),
             display_name: "New Host".into(),
+            displayed_online: false,
+            can_remove: false,
             ..Default::default()
         }]),
     ])));
@@ -3457,6 +3471,9 @@ async fn connecting_a_host_absent_from_the_cloud_directory_rejects_without_backe
     backend.cloud_directory = Some(vec![crate::app_state::snapshot::CloudDirectoryHostEntry {
         host_id: "host-loaded".into(),
         display_name: "Loaded Host".into(),
+        display_state: Default::default(),
+        displayed_online: false,
+        can_remove: false,
         ..Default::default()
     }]);
     *backend.cloud_account.lock().expect("cloud account") =
@@ -3497,6 +3514,9 @@ async fn a_signed_out_cloud_directory_refresh_requires_sign_in() {
     backend.cloud_directory = Some(vec![crate::app_state::snapshot::CloudDirectoryHostEntry {
         host_id: "host-a".into(),
         display_name: "Host A".into(),
+        display_state: Default::default(),
+        displayed_online: false,
+        can_remove: false,
         ..Default::default()
     }]);
     *backend.cloud_account.lock().expect("cloud account") =
@@ -3545,6 +3565,9 @@ async fn connecting_a_host_in_a_pending_sign_out_review_rejects_without_backend_
         host_id: "host-a".into(),
         display_name: "Host A".into(),
         enrolled: true,
+        display_state: Default::default(),
+        displayed_online: false,
+        can_remove: false,
         ..Default::default()
     }]);
     backend.cloud_connect = Some(crate::app_state::snapshot::CloudConnectOutcome {
@@ -3696,6 +3719,9 @@ async fn a_connect_refresh_cannot_be_overwritten_by_an_older_directory_failure()
     backend.cloud_directory = Some(vec![crate::app_state::snapshot::CloudDirectoryHostEntry {
         host_id: "host-loaded".into(),
         display_name: "Loaded Host".into(),
+        display_state: Default::default(),
+        displayed_online: false,
+        can_remove: false,
         ..Default::default()
     }]);
     backend.cloud_connect = Some(crate::app_state::snapshot::CloudConnectOutcome {
@@ -3717,6 +3743,8 @@ async fn a_connect_refresh_cannot_be_overwritten_by_an_older_directory_failure()
         state.mutate_cloud(|cloud| {
             cloud.directory(vec![crate::app_state::snapshot::CloudDirectoryHostEntry {
                 host_id: "host-a".into(),
+                displayed_online: false,
+                can_remove: false,
                 ..Default::default()
             }]);
         });
@@ -3806,6 +3834,9 @@ async fn a_late_cloud_connect_does_not_cross_into_a_new_account() {
     });
     backend.cloud_directory = Some(vec![crate::app_state::snapshot::CloudDirectoryHostEntry {
         host_id: "host-a".into(),
+        display_state: Default::default(),
+        displayed_online: false,
+        can_remove: false,
         ..Default::default()
     }]);
     *backend.cloud_account.lock().expect("cloud account") =
@@ -4142,6 +4173,10 @@ fn cloud_directory_host(
         pairing_eligible: true,
         device_access: device_access.to_owned(),
         access: crate::app_state::snapshot::CloudHostAccess::default(),
+
+        display_state: Default::default(),
+        displayed_online: false,
+        can_remove: false,
     }
 }
 
@@ -4309,7 +4344,7 @@ async fn an_expired_cloud_session_ends_the_local_account_in_core() {
     assert!(cloud.account.is_none());
     assert_eq!(
         cloud.error_scope,
-        crate::app_state::stores::cloud::SCOPE_DIRECTORY
+        Some(crate::app_state::stores::cloud::SCOPE_DIRECTORY)
     );
 }
 
@@ -4522,7 +4557,7 @@ async fn cloud_failures_are_scoped_to_the_operation_that_failed() {
     assert!(cloud.error.is_some());
     assert_eq!(
         cloud.error_scope,
-        crate::app_state::stores::cloud::SCOPE_REVOKE
+        Some(crate::app_state::stores::cloud::SCOPE_REVOKE)
     );
 }
 
@@ -4548,7 +4583,7 @@ async fn a_revoked_cloud_refresh_clears_the_local_account() {
     );
     assert_eq!(
         cloud.error_scope,
-        crate::app_state::stores::cloud::SCOPE_ACCOUNT
+        Some(crate::app_state::stores::cloud::SCOPE_ACCOUNT)
     );
 }
 
@@ -4577,7 +4612,7 @@ async fn a_lost_cloud_completion_keeps_the_pending_attempt_for_recovery() {
     let cloud = shell(&controller).cloud;
     assert_eq!(
         cloud.error_scope,
-        crate::app_state::stores::cloud::SCOPE_AUTH
+        Some(crate::app_state::stores::cloud::SCOPE_AUTH)
     );
     assert!(
         cloud.auth_attempt.is_some(),
@@ -5624,6 +5659,10 @@ struct BarrierBackend {
     cloud_connect: Option<crate::app_state::snapshot::CloudConnectOutcome>,
     cloud_connect_calls: std::sync::atomic::AtomicUsize,
     cloud_sessions_calls: std::sync::atomic::AtomicUsize,
+    cloud_sessions_entered: Option<Arc<tokio::sync::Notify>>,
+    cloud_sessions_release: Option<Arc<tokio::sync::Notify>>,
+    cloud_sessions_hold_call: Option<usize>,
+    cloud_sessions_rows: std::sync::Mutex<Vec<crate::app_state::snapshot::CloudAccountSessionInfo>>,
     cloud_revoke_calls: std::sync::atomic::AtomicUsize,
     cloud_auth_entered: Option<Arc<tokio::sync::Notify>>,
     cloud_auth_release: Option<Arc<tokio::sync::Notify>>,
@@ -5633,6 +5672,9 @@ struct BarrierBackend {
     cloud_account: std::sync::Mutex<Option<crate::app_state::snapshot::CloudAccountProfile>>,
     cloud_device_rows: std::sync::Mutex<Vec<crate::app_state::snapshot::CloudClientDeviceInfo>>,
     cloud_devices_calls: std::sync::atomic::AtomicUsize,
+    cloud_devices_entered: Option<Arc<tokio::sync::Notify>>,
+    cloud_devices_release: Option<Arc<tokio::sync::Notify>>,
+    cloud_devices_hold_call: Option<usize>,
     cloud_revoke_device_calls: std::sync::atomic::AtomicUsize,
     /// Treat a revoke of a client not marked current as ending this session.
     cloud_revoke_device_ends_session: std::sync::atomic::AtomicBool,
@@ -5666,6 +5708,10 @@ struct BarrierBackend {
     >,
     queue_calls: std::sync::atomic::AtomicUsize,
     interrupt_calls: std::sync::atomic::AtomicUsize,
+    /// Session identities passed to `interrupt`, in call order.
+    interrupt_sessions: std::sync::Mutex<Vec<String>>,
+    interrupt_entered: Option<Arc<tokio::sync::Notify>>,
+    interrupt_release: Option<Arc<tokio::sync::Notify>>,
     download_release: Arc<tokio::sync::Notify>,
     download_calls: std::sync::atomic::AtomicUsize,
     select_entered: Arc<tokio::sync::Notify>,
@@ -5800,6 +5846,10 @@ impl BarrierBackend {
             cloud_connect: None,
             cloud_connect_calls: std::sync::atomic::AtomicUsize::new(0),
             cloud_sessions_calls: std::sync::atomic::AtomicUsize::new(0),
+            cloud_sessions_entered: None,
+            cloud_sessions_release: None,
+            cloud_sessions_hold_call: None,
+            cloud_sessions_rows: std::sync::Mutex::new(Vec::new()),
             cloud_revoke_calls: std::sync::atomic::AtomicUsize::new(0),
             cloud_auth_entered: None,
             cloud_auth_release: None,
@@ -5809,6 +5859,9 @@ impl BarrierBackend {
             cloud_account: std::sync::Mutex::new(None),
             cloud_device_rows: std::sync::Mutex::new(Vec::new()),
             cloud_devices_calls: std::sync::atomic::AtomicUsize::new(0),
+            cloud_devices_entered: None,
+            cloud_devices_release: None,
+            cloud_devices_hold_call: None,
             cloud_revoke_device_calls: std::sync::atomic::AtomicUsize::new(0),
             cloud_revoke_device_ends_session: std::sync::atomic::AtomicBool::new(false),
             cloud_revoke_device_session_ended: std::sync::atomic::AtomicBool::new(false),
@@ -5837,6 +5890,9 @@ impl BarrierBackend {
             queue_results: std::sync::Mutex::new(std::collections::VecDeque::new()),
             queue_calls: std::sync::atomic::AtomicUsize::new(0),
             interrupt_calls: std::sync::atomic::AtomicUsize::new(0),
+            interrupt_sessions: std::sync::Mutex::new(Vec::new()),
+            interrupt_entered: None,
+            interrupt_release: None,
             download_release: Arc::new(tokio::sync::Notify::new()),
             download_calls: std::sync::atomic::AtomicUsize::new(0),
             select_entered: Arc::new(tokio::sync::Notify::new()),
@@ -6304,12 +6360,30 @@ impl CoreBackend for BarrierBackend {
         '_,
         crate::api::CoreResult<Vec<crate::app_state::snapshot::CloudAccountSessionInfo>>,
     > {
-        self.cloud_sessions_calls
+        let call = self
+            .cloud_sessions_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if let Some(error) = self.take_cloud_failure() {
-            return Box::pin(async move { Err(error) });
-        }
-        Box::pin(async { Ok(Vec::new()) })
+        let failure = self.take_cloud_failure();
+        let rows = self
+            .cloud_sessions_rows
+            .lock()
+            .expect("cloud session rows")
+            .clone();
+        let hold = self.cloud_sessions_hold_call == Some(call);
+        let entered = self.cloud_sessions_entered.clone();
+        let release = self.cloud_sessions_release.clone();
+        Box::pin(async move {
+            if hold {
+                if let (Some(entered), Some(release)) = (entered, release) {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+            }
+            if let Some(error) = failure {
+                return Err(error);
+            }
+            Ok(rows)
+        })
     }
     fn cloud_revoke_session(
         &self,
@@ -6380,24 +6454,37 @@ impl CoreBackend for BarrierBackend {
             u32,
         )>,
     > {
-        self.cloud_devices_calls
+        let call = self
+            .cloud_devices_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if let Some(error) = self.take_cloud_failure() {
-            return Box::pin(async move { Err(error) });
-        }
-        if self
+        let failure = self.take_cloud_failure();
+        let ended = self
             .cloud_revoke_device_session_ended
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            return Box::pin(async { Err(crate::api::CoreError::AuthenticationRequired) });
-        }
+            .load(std::sync::atomic::Ordering::SeqCst);
         let rows = self
             .cloud_device_rows
             .lock()
             .expect("cloud device rows")
             .clone();
-        let active = rows.iter().filter(|row| row.state == "active").count() as u32;
-        Box::pin(async move { Ok((rows, 5, active)) })
+        let hold = self.cloud_devices_hold_call == Some(call);
+        let entered = self.cloud_devices_entered.clone();
+        let release = self.cloud_devices_release.clone();
+        Box::pin(async move {
+            if hold {
+                if let (Some(entered), Some(release)) = (entered, release) {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+            }
+            if let Some(error) = failure {
+                return Err(error);
+            }
+            if ended {
+                return Err(crate::api::CoreError::AuthenticationRequired);
+            }
+            let active = rows.iter().filter(|row| row.state == "active").count() as u32;
+            Ok((rows, 5, active))
+        })
     }
     fn revoke_cloud_device(
         &self,
@@ -6850,7 +6937,7 @@ impl CoreBackend for BarrierBackend {
     }
     fn recover_retained_send(
         &self,
-        _operation_id: &str,
+        operation_id: &str,
         _follow: bool,
     ) -> crate::app_state::backend::BoxFuture<
         '_,
@@ -6858,7 +6945,14 @@ impl CoreBackend for BarrierBackend {
     > {
         let entered = self.recovery_entered.clone();
         let release = self.recovery_release.clone();
-        let result = self.recovery_result.clone();
+        // A fixture may leave the operation identity empty so the recovery
+        // result binds to the identity the controller actually recorded.
+        let mut result = self.recovery_result.clone();
+        if let Some(result) = result.as_mut() {
+            if result.operation_id.is_empty() {
+                result.operation_id = operation_id.to_owned();
+            }
+        }
         Box::pin(async move {
             if let (Some(entered), Some(release)) = (entered, release) {
                 entered.notify_one();
@@ -6958,7 +7052,17 @@ impl CoreBackend for BarrierBackend {
         self.interrupt_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let session_id = key.session_id.clone();
+        self.interrupt_sessions
+            .lock()
+            .expect("interrupt sessions")
+            .push(session_id.clone());
+        let entered = self.interrupt_entered.clone();
+        let release = self.interrupt_release.clone();
         Box::pin(async move {
+            if let (Some(entered), Some(release)) = (entered, release) {
+                entered.notify_one();
+                release.notified().await;
+            }
             Ok(crate::api::CommandHandle {
                 command_id: format!("cmd-interrupt-{session_id}"),
                 request_id: format!("req-interrupt-{session_id}"),
@@ -8643,6 +8747,9 @@ async fn a_late_cloud_directory_still_applies_after_a_device_forget() {
     backend.cloud_dir_release = Some(Arc::clone(&release));
     backend.cloud_directory = Some(vec![crate::app_state::snapshot::CloudDirectoryHostEntry {
         host_id: "host-cloud".into(),
+        display_state: Default::default(),
+        displayed_online: false,
+        can_remove: false,
         ..Default::default()
     }]);
     *backend.cloud_account.lock().expect("cloud account") =
@@ -9828,6 +9935,489 @@ async fn an_older_slow_queue_refresh_cannot_overwrite_a_newer_refresh() {
     );
 }
 
+#[tokio::test]
+async fn a_recovered_send_receipt_still_dispatches_the_deferred_interrupt() {
+    let mut backend = BarrierBackend::new();
+    backend.send_failure = SendFailure::Timeout;
+    backend.recovery_result = Some(crate::app_state::backend::SendFollowResult {
+        operation_id: String::new(),
+        session: crate::api::SessionKey {
+            host_id: "host".to_owned(),
+            session_id: "session-1".to_owned(),
+        },
+        reply: None,
+        receipt: Some(crate::api::CommandHandle {
+            request_id: "req-recovered".to_owned(),
+            command_id: "cmd-recovered".to_owned(),
+            status: crate::api::OnlineStatus::Succeeded,
+            message_id: Some("msg-session-1".to_owned()),
+            delivery_id: None,
+            model_selection: None,
+            lifecycle_receipt: None,
+            question_receipt: None,
+        }),
+        message: None,
+        read_error: None,
+    });
+    let backend = Arc::new(backend);
+    let controller = Arc::new(AppController::new(backend.clone()));
+    let session = SessionRef::new("host", "session-1");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open");
+
+    let send_controller = Arc::clone(&controller);
+    let send_task = tokio::spawn(async move {
+        send_controller
+            .dispatch(AppAction::SendMessage {
+                text: "in flight".into(),
+                delivery: AppDeliveryChoice::Send,
+            })
+            .await
+    });
+    backend.send_entered.notified().await;
+
+    // The user taps stop while the send receipt is still in flight. The
+    // interrupt is deferred until the accepted submission receipt arrives.
+    controller
+        .dispatch(AppAction::Interrupt)
+        .await
+        .expect("defer interrupt");
+    assert_eq!(
+        backend
+            .interrupt_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the deferred interrupt must wait for the send receipt"
+    );
+
+    // The command lane loses the receipt, so the send becomes uncertain.
+    backend.send_release.notify_one();
+    let error = send_task
+        .await
+        .expect("join send")
+        .expect_err("send times out");
+    assert_eq!(error.code, ErrorCode::Timeout);
+    assert_eq!(
+        backend
+            .interrupt_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "an uncertain send has not been accepted yet"
+    );
+
+    let operation_id = conversation(&controller)
+        .timeline
+        .iter()
+        .find_map(|item| item.operation_id.clone())
+        .expect("optimistic send operation identity");
+
+    // The user asks the shell to check the uncertain send. Recovery proves the
+    // Host accepted it, so the stop the user already requested must now reach
+    // the Host exactly once.
+    controller
+        .dispatch(AppAction::RecoverRetainedSend {
+            operation_id,
+            follow: true,
+        })
+        .await
+        .expect("recover retained send");
+
+    let conv = conversation(&controller);
+    assert_eq!(
+        conv.command.status,
+        AppCommandStatus::Settled,
+        "the recovered accepted receipt must settle the command"
+    );
+    assert_eq!(
+        backend
+            .interrupt_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the deferred stop must be dispatched once recovery proves the receipt"
+    );
+}
+
+#[tokio::test]
+async fn a_live_commit_after_an_uncertain_send_still_dispatches_the_deferred_interrupt() {
+    let mut backend = BarrierBackend::new();
+    backend.send_failure = SendFailure::Timeout;
+    let backend = Arc::new(backend);
+    let controller = Arc::new(AppController::new(backend.clone()));
+    let session = SessionRef::new("host", "session-1");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open");
+    let generation = controller
+        .shared
+        .state
+        .lock()
+        .expect("state")
+        .conversation
+        .generation();
+
+    let send_controller = Arc::clone(&controller);
+    let send_task = tokio::spawn(async move {
+        send_controller
+            .dispatch(AppAction::SendMessage {
+                text: "in flight".into(),
+                delivery: AppDeliveryChoice::Send,
+            })
+            .await
+    });
+    backend.send_entered.notified().await;
+
+    // The user taps stop while the send receipt is still in flight.
+    controller
+        .dispatch(AppAction::Interrupt)
+        .await
+        .expect("defer interrupt");
+    assert_eq!(
+        backend
+            .interrupt_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the deferred interrupt must wait for the send receipt"
+    );
+
+    // The command lane loses the receipt first; the accepted send is then
+    // proven only by the user message committing on the live event lane.
+    backend.send_release.notify_one();
+    let error = send_task
+        .await
+        .expect("join send")
+        .expect_err("send times out");
+    assert_eq!(error.code, ErrorCode::Timeout);
+    commit_user_message(&controller, &session, generation, "in flight");
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+
+    assert!(
+        conversation(&controller)
+            .timeline
+            .iter()
+            .any(|item| item.item_id == "msg-session-1" && item.state == ItemState::Committed),
+        "the live commit must reconcile the optimistic bubble"
+    );
+    assert_eq!(
+        backend
+            .interrupt_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the deferred stop must be dispatched once the live commit proves the receipt"
+    );
+}
+
+#[tokio::test]
+async fn a_deferred_stop_targets_its_own_conversation_after_a_switch() {
+    let backend = Arc::new(BarrierBackend::new());
+    let controller = Arc::new(AppController::new(backend.clone()));
+    let session_a = SessionRef::new("host", "session-a");
+    let session_b = SessionRef::new("host", "session-b");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session_a.clone(),
+        })
+        .await
+        .expect("open a");
+
+    let send_controller = Arc::clone(&controller);
+    let send_task = tokio::spawn(async move {
+        send_controller
+            .dispatch(AppAction::SendMessage {
+                text: "in flight".into(),
+                delivery: AppDeliveryChoice::Send,
+            })
+            .await
+    });
+    backend.send_entered.notified().await;
+    controller
+        .dispatch(AppAction::Interrupt)
+        .await
+        .expect("defer interrupt");
+
+    // The user opens another conversation while the send receipt is being
+    // published, before the deferred stop is dispatched.
+    let switched = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let switcher = Arc::clone(&controller);
+    let flag = Arc::clone(&switched);
+    let target = session_b.clone();
+    let _subscription = controller.subscribe(Arc::new(move |_event| {
+        if flag.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        switcher
+            .shared
+            .update(|state| state.conversation.open(&target));
+    }));
+
+    backend.send_release.notify_one();
+    send_task.await.expect("join send").expect("send ok");
+
+    assert_eq!(
+        backend
+            .interrupt_sessions
+            .lock()
+            .expect("interrupt sessions")
+            .clone(),
+        vec!["session-a"],
+        "the deferred stop must target the conversation it was requested for"
+    );
+}
+
+#[tokio::test]
+async fn a_converged_deferred_stop_targets_its_own_conversation_after_a_switch() {
+    let mut backend = BarrierBackend::new();
+    backend.send_failure = SendFailure::Timeout;
+    let backend = Arc::new(backend);
+    let controller = Arc::new(AppController::new(backend.clone()));
+    let session_a = SessionRef::new("host", "session-a");
+    let session_b = SessionRef::new("host", "session-b");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session_a.clone(),
+        })
+        .await
+        .expect("open a");
+    let generation = controller
+        .shared
+        .state
+        .lock()
+        .expect("state")
+        .conversation
+        .generation();
+
+    let send_controller = Arc::clone(&controller);
+    let send_task = tokio::spawn(async move {
+        send_controller
+            .dispatch(AppAction::SendMessage {
+                text: "in flight".into(),
+                delivery: AppDeliveryChoice::Send,
+            })
+            .await
+    });
+    backend.send_entered.notified().await;
+    controller
+        .dispatch(AppAction::Interrupt)
+        .await
+        .expect("defer interrupt");
+    // The Host commits the user message while the command lane is still in
+    // flight; the receipt is then lost and only convergence can settle it.
+    commit_user_message(&controller, &session_a, generation, "in flight");
+
+    let switched = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let switcher = Arc::clone(&controller);
+    let flag = Arc::clone(&switched);
+    let target = session_b.clone();
+    let _subscription = controller.subscribe(Arc::new(move |_event| {
+        if flag.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        switcher
+            .shared
+            .update(|state| state.conversation.open(&target));
+    }));
+
+    backend.send_release.notify_one();
+    send_task
+        .await
+        .expect("join send")
+        .expect("a live-committed send converges instead of failing");
+
+    assert_eq!(
+        backend
+            .interrupt_sessions
+            .lock()
+            .expect("interrupt sessions")
+            .clone(),
+        vec!["session-a"],
+        "a converged deferred stop must target the conversation it was requested for"
+    );
+}
+
+#[tokio::test]
+async fn a_claimed_deferred_stop_publishes_the_receipt_status_before_interrupting() {
+    let mut backend = BarrierBackend::new();
+    let interrupt_entered = Arc::new(tokio::sync::Notify::new());
+    let interrupt_release = Arc::new(tokio::sync::Notify::new());
+    backend.interrupt_entered = Some(Arc::clone(&interrupt_entered));
+    backend.interrupt_release = Some(Arc::clone(&interrupt_release));
+    let backend = Arc::new(backend);
+    let controller = Arc::new(AppController::new(backend.clone()));
+    let session = SessionRef::new("host", "session-1");
+    let deltas = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&deltas);
+    let _subscription = controller.subscribe(Arc::new(move |event: AppEvent| {
+        if let AppEvent::Delta(delta) = event {
+            recorded.lock().expect("deltas").push(delta);
+        }
+    }));
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open");
+
+    let send_controller = Arc::clone(&controller);
+    let send_task = tokio::spawn(async move {
+        send_controller
+            .dispatch(AppAction::SendMessage {
+                text: "in flight".into(),
+                delivery: AppDeliveryChoice::Send,
+            })
+            .await
+    });
+    backend.send_entered.notified().await;
+    controller
+        .dispatch(AppAction::Interrupt)
+        .await
+        .expect("defer interrupt");
+    backend.send_release.notify_one();
+    interrupt_entered.notified().await;
+
+    // The receipt settlement delta must carry the receipt status even when the
+    // deferred stop was claimed in the same transition.
+    let statuses: Vec<AppCommandStatus> = deltas
+        .lock()
+        .expect("deltas")
+        .iter()
+        .filter_map(|delta| match delta {
+            LiveDelta::CommandSettled { status, .. } => Some(*status),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        statuses,
+        vec![AppCommandStatus::Settled],
+        "the receipt settlement delta must keep the receipt status"
+    );
+    // While the interrupt RPC is in flight the command banner is Submitted
+    // and the claimed stop is visible.
+    let inflight = conversation(&controller);
+    assert_eq!(
+        inflight.command.status,
+        AppCommandStatus::Submitted,
+        "the claimed stop keeps the banner submitted while its RPC is in flight"
+    );
+    assert!(
+        inflight.composer.interrupting,
+        "the claimed stop must be visible while its RPC is in flight"
+    );
+
+    interrupt_release.notify_one();
+    send_task.await.expect("join send").expect("send ok");
+    let settled = conversation(&controller);
+    assert_eq!(settled.command.status, AppCommandStatus::Settled);
+    assert!(!settled.composer.interrupting);
+}
+
+#[tokio::test]
+async fn a_live_commit_and_a_recovered_receipt_dispatch_one_deferred_interrupt() {
+    let mut backend = BarrierBackend::new();
+    backend.send_failure = SendFailure::Timeout;
+    backend.recovery_result = Some(crate::app_state::backend::SendFollowResult {
+        operation_id: String::new(),
+        session: crate::api::SessionKey {
+            host_id: "host".to_owned(),
+            session_id: "session-1".to_owned(),
+        },
+        reply: None,
+        receipt: Some(crate::api::CommandHandle {
+            request_id: "req-recovered".to_owned(),
+            command_id: "cmd-recovered".to_owned(),
+            status: crate::api::OnlineStatus::Succeeded,
+            message_id: Some("msg-session-1".to_owned()),
+            delivery_id: None,
+            model_selection: None,
+            lifecycle_receipt: None,
+            question_receipt: None,
+        }),
+        message: None,
+        read_error: None,
+    });
+    let backend = Arc::new(backend);
+    let controller = Arc::new(AppController::new(backend.clone()));
+    let session = SessionRef::new("host", "session-1");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open");
+    let generation = controller
+        .shared
+        .state
+        .lock()
+        .expect("state")
+        .conversation
+        .generation();
+
+    let send_controller = Arc::clone(&controller);
+    let send_task = tokio::spawn(async move {
+        send_controller
+            .dispatch(AppAction::SendMessage {
+                text: "in flight".into(),
+                delivery: AppDeliveryChoice::Send,
+            })
+            .await
+    });
+    backend.send_entered.notified().await;
+    controller
+        .dispatch(AppAction::Interrupt)
+        .await
+        .expect("defer interrupt");
+    backend.send_release.notify_one();
+    let error = send_task
+        .await
+        .expect("join send")
+        .expect_err("send times out");
+    assert_eq!(error.code, ErrorCode::Timeout);
+
+    let operation_id = conversation(&controller)
+        .timeline
+        .iter()
+        .find_map(|item| item.operation_id.clone())
+        .expect("uncertain send operation identity");
+
+    // The live commit proves the send and schedules the deferred stop; the
+    // recovery path proves the same send again before that stop is claimed.
+    commit_user_message(&controller, &session, generation, "in flight");
+    controller
+        .dispatch(AppAction::RecoverRetainedSend {
+            operation_id,
+            follow: true,
+        })
+        .await
+        .expect("recover retained send");
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+
+    assert_eq!(
+        backend
+            .interrupt_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "two proofs of the same deferred stop must dispatch one interrupt RPC"
+    );
+    assert_eq!(
+        backend
+            .interrupt_sessions
+            .lock()
+            .expect("interrupt sessions")
+            .clone(),
+        vec!["session-1"]
+    );
+}
+
 fn commit_user_message(
     controller: &AppController,
     session: &SessionRef,
@@ -9975,6 +10565,10 @@ async fn a_late_cloud_directory_cannot_cross_into_another_accounts_pending_sign_
         pairing_eligible: false,
         device_access: "granted".into(),
         access: crate::app_state::snapshot::CloudHostAccess::Authorized { online: true },
+
+        display_state: Default::default(),
+        displayed_online: false,
+        can_remove: false,
     }]);
     *backend.cloud_account.lock().expect("cloud account") = Some(account_a);
     let backend = Arc::new(backend);
@@ -10923,6 +11517,18 @@ fn cloud_shell_status(
     }
 }
 
+fn cloud_account_session(
+    session_id: &str,
+    state: &str,
+) -> crate::app_state::snapshot::CloudAccountSessionInfo {
+    crate::app_state::snapshot::CloudAccountSessionInfo {
+        session_id: session_id.into(),
+        instance_id: "ios".into(),
+        expires_at: 1_800_000_000,
+        state: state.into(),
+    }
+}
+
 fn cloud_client_device(
     client_id: &str,
     is_current: bool,
@@ -11052,6 +11658,221 @@ async fn revoking_another_cloud_device_keeps_the_signed_in_shell_and_refreshes_d
 }
 
 #[tokio::test]
+async fn an_older_cloud_sessions_read_cannot_revive_a_revoked_session() {
+    let account = crate::app_state::scenario::scenario_cloud_account();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut backend = BarrierBackend::new();
+    backend.shell_first = Some(cloud_shell_status(account.clone()));
+    *backend.cloud_account.lock().expect("cloud account") = Some(account);
+    *backend
+        .cloud_sessions_rows
+        .lock()
+        .expect("cloud session rows") = vec![
+        cloud_account_session("session-1", "active"),
+        cloud_account_session("session-2", "active"),
+    ];
+    backend.cloud_sessions_entered = Some(Arc::clone(&entered));
+    backend.cloud_sessions_release = Some(Arc::clone(&release));
+    backend.cloud_sessions_hold_call = Some(1);
+    let backend = Arc::new(backend);
+    let controller = Arc::new(AppController::new(backend.clone()));
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("cloud shell");
+    controller
+        .dispatch(AppAction::CloudAccountSessions)
+        .await
+        .expect("initial sessions");
+    assert_eq!(
+        shell(&controller)
+            .cloud
+            .sessions
+            .iter()
+            .map(|session| session.state.as_str())
+            .collect::<Vec<_>>(),
+        vec!["active", "active"]
+    );
+
+    // An in-flight pre-revoke sessions read starts before the revocation.
+    let older = {
+        let controller = Arc::clone(&controller);
+        tokio::spawn(async move { controller.dispatch(AppAction::CloudAccountSessions).await })
+    };
+    entered.notified().await;
+    controller
+        .dispatch(AppAction::CloudRevokeSession {
+            session_id: "session-2".into(),
+        })
+        .await
+        .expect("revoke session");
+    let revoked = shell(&controller).cloud.sessions;
+    assert_eq!(
+        revoked
+            .iter()
+            .find(|session| session.session_id == "session-2")
+            .map(|session| session.state.as_str()),
+        Some("revoked"),
+        "the revocation must mark the session revoked"
+    );
+
+    release.notify_one();
+    older.await.expect("join older read").expect("older read");
+
+    let cloud = shell(&controller).cloud;
+    assert_eq!(
+        cloud
+            .sessions
+            .iter()
+            .find(|session| session.session_id == "session-2")
+            .map(|session| session.state.as_str()),
+        Some("revoked"),
+        "a slower pre-revoke read must not revive the revoked session"
+    );
+}
+
+#[tokio::test]
+async fn an_older_cloud_devices_read_cannot_restore_a_revoked_device() {
+    let account = crate::app_state::scenario::scenario_cloud_account();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut backend = BarrierBackend::new();
+    backend.shell_first = Some(cloud_shell_status(account.clone()));
+    *backend.cloud_account.lock().expect("cloud account") = Some(account);
+    backend.cloud_directory = Some(vec![cloud_directory_host("host-1", "absent", true)]);
+    *backend.cloud_device_rows.lock().expect("cloud device rows") = vec![
+        cloud_client_device("device-current", true),
+        cloud_client_device("device-other", false),
+    ];
+    backend.cloud_devices_entered = Some(Arc::clone(&entered));
+    backend.cloud_devices_release = Some(Arc::clone(&release));
+    backend.cloud_devices_hold_call = Some(1);
+    let backend = Arc::new(backend);
+    let controller = Arc::new(AppController::new(backend.clone()));
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("cloud shell");
+    controller
+        .dispatch(AppAction::CloudDirectory)
+        .await
+        .expect("cloud directory");
+    controller
+        .dispatch(AppAction::CloudDevices)
+        .await
+        .expect("initial devices");
+
+    // An in-flight pre-revoke device read starts before the revocation.
+    let older = {
+        let controller = Arc::clone(&controller);
+        tokio::spawn(async move { controller.dispatch(AppAction::CloudDevices).await })
+    };
+    entered.notified().await;
+    controller
+        .dispatch(AppAction::CloudRevokeDevice {
+            client_id: "device-other".into(),
+        })
+        .await
+        .expect("revoke device");
+    let refreshed = shell(&controller).cloud.devices;
+    assert_eq!(
+        refreshed
+            .iter()
+            .map(|device| device.client_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["device-current"],
+        "the post-revoke read must remove the revoked device"
+    );
+
+    release.notify_one();
+    older.await.expect("join older read").expect("older read");
+
+    let cloud = shell(&controller).cloud;
+    assert_eq!(
+        cloud
+            .devices
+            .iter()
+            .map(|device| device.client_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["device-current"],
+        "a slower pre-revoke read must not restore the revoked device"
+    );
+}
+
+#[tokio::test]
+async fn a_revoke_whose_quota_retry_connect_fails_still_fences_older_devices_reads() {
+    let account = crate::app_state::scenario::scenario_cloud_account();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut backend = BarrierBackend::new();
+    backend.shell_first = Some(cloud_shell_status(account.clone()));
+    *backend.cloud_account.lock().expect("cloud account") = Some(account);
+    backend.cloud_directory = Some(vec![cloud_directory_host("host-1", "absent", true)]);
+    *backend.cloud_device_rows.lock().expect("cloud device rows") = vec![
+        cloud_client_device("device-current", true),
+        cloud_client_device("device-other", false),
+    ];
+    backend.cloud_devices_entered = Some(Arc::clone(&entered));
+    backend.cloud_devices_release = Some(Arc::clone(&release));
+    backend.cloud_devices_hold_call = Some(0);
+    let backend = Arc::new(backend);
+    let controller = Arc::new(AppController::new(backend.clone()));
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("cloud shell");
+    controller
+        .dispatch(AppAction::CloudDirectory)
+        .await
+        .expect("cloud directory");
+    // Prime a quota-blocked connect so revocation triggers a connect retry.
+    *backend.cloud_failure.lock().expect("cloud failure") =
+        Some(crate::api::CoreError::DeviceQuotaExceeded);
+    let err = controller
+        .dispatch(AppAction::ConnectCloud {
+            host_id: "host-1".into(),
+        })
+        .await
+        .expect_err("quota exceeded");
+    assert_eq!(err.code, ErrorCode::DeviceQuotaExceeded);
+    assert!(shell(&controller).cloud.removal_retry.is_some());
+
+    // Start a pre-revoke device listing that holds the old two-device snapshot.
+    let older = {
+        let controller = Arc::clone(&controller);
+        tokio::spawn(async move { controller.dispatch(AppAction::CloudDevices).await })
+    };
+    entered.notified().await;
+
+    // Revocation succeeds, then the quota-retry connect fails (`cloud_connect`
+    // is unset -> `Unsupported`) before the post-revoke devices refresh runs.
+    // The fence must already be advanced.
+    let retry_err = controller
+        .dispatch(AppAction::CloudRevokeDevice {
+            client_id: "device-other".into(),
+        })
+        .await
+        .expect_err("retry connect failure");
+    assert_eq!(retry_err.code, ErrorCode::Unsupported);
+    assert_eq!(
+        backend
+            .cloud_connect_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "revocation must have succeeded and retried the quota-blocked connect"
+    );
+
+    release.notify_one();
+    older.await.expect("join older read").expect("older read");
+
+    assert!(
+        shell(&controller).cloud.devices.is_empty(),
+        "a pre-revoke listing must not restore revoked devices even if the quota retry connect fails"
+    );
+}
+
+#[tokio::test]
 async fn a_revoke_that_ends_the_current_session_signs_out_without_a_current_marker() {
     let account = crate::app_state::scenario::scenario_cloud_account();
     let mut backend = BarrierBackend::new();
@@ -11130,6 +11951,8 @@ async fn cloud_authentication_loss_on_operations_returns_the_shell_to_signed_out
             host_id: "host-cloud".into(),
             display_name: "Cloud Host".into(),
             device_access: "ready".into(),
+            displayed_online: false,
+            can_remove: false,
             ..Default::default()
         }]);
         let backend = Arc::new(backend);
@@ -11187,6 +12010,8 @@ async fn revoke_cloud_host_authentication_loss_signs_out_the_shell() {
             host_id: "host-cloud".into(),
             display_name: "Cloud Host".into(),
             device_access: "ready".into(),
+            displayed_online: false,
+            can_remove: false,
             ..Default::default()
         }]);
         let backend = Arc::new(backend);
@@ -11222,7 +12047,7 @@ async fn revoke_cloud_host_authentication_loss_signs_out_the_shell() {
         assert!(cloud.error.is_some());
         assert_eq!(
             cloud.error_scope,
-            crate::app_state::stores::cloud::SCOPE_REVOKE
+            Some(crate::app_state::stores::cloud::SCOPE_REVOKE)
         );
         assert!(
             shell(&controller).hosts.is_empty(),
@@ -11244,6 +12069,9 @@ async fn revoke_cloud_host_non_auth_failure_keeps_the_signed_in_shell() {
         host_id: "host-cloud".into(),
         display_name: "Cloud Host".into(),
         device_access: "ready".into(),
+        display_state: Default::default(),
+        displayed_online: false,
+        can_remove: false,
         ..Default::default()
     }]);
     let backend = Arc::new(backend);
@@ -11273,7 +12101,7 @@ async fn revoke_cloud_host_non_auth_failure_keeps_the_signed_in_shell() {
     );
     assert_eq!(
         cloud.error_scope,
-        crate::app_state::stores::cloud::SCOPE_REVOKE
+        Some(crate::app_state::stores::cloud::SCOPE_REVOKE)
     );
     assert_eq!(
         shell(&controller)
@@ -11299,6 +12127,9 @@ async fn a_pairing_authorization_expiry_keeps_the_signed_in_shell() {
         host_id: "host-cloud".into(),
         display_name: "Cloud Host".into(),
         device_access: "eligible".into(),
+        display_state: Default::default(),
+        displayed_online: false,
+        can_remove: false,
         ..Default::default()
     }]);
     let backend = Arc::new(backend);
@@ -11328,7 +12159,7 @@ async fn a_pairing_authorization_expiry_keeps_the_signed_in_shell() {
     );
     assert_eq!(
         cloud.error_scope,
-        crate::app_state::stores::cloud::SCOPE_CONNECT
+        Some(crate::app_state::stores::cloud::SCOPE_CONNECT)
     );
 }
 
@@ -11388,6 +12219,8 @@ async fn a_revoked_cloud_installation_requires_local_forget_from_the_revoked_sta
                 online: true,
                 pairing_eligible: true,
                 device_access: "absent".into(),
+                displayed_online: false,
+                can_remove: false,
                 ..Default::default()
             }],
             ..Default::default()
@@ -11420,6 +12253,9 @@ async fn a_revoked_cloud_installation_requires_local_forget_from_the_revoked_sta
         online: true,
         pairing_eligible: true,
         device_access: "absent".into(),
+        display_state: Default::default(),
+        displayed_online: false,
+        can_remove: false,
         ..Default::default()
     }]);
     backend.cloud_connect_revoked = true;

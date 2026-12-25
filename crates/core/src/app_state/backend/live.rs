@@ -74,6 +74,11 @@ fn cloud_directory_host(value: crate::api::AccountHost) -> CloudDirectoryHostEnt
         // `CloudStore::snapshot` owns the final classification from these raw
         // fields; the wire record starts from the conservative default.
         access: CloudHostAccess::default(),
+        // `ShellStore::snapshot` resolves the display state, online signal,
+        // and removal affordance against this device's Host projection.
+        display_state: Default::default(),
+        displayed_online: false,
+        can_remove: false,
     }
 }
 

@@ -21,17 +21,18 @@ func TestSubmitMapsStableRequestFailuresToReceiptStatuses(t *testing.T) {
 		failure       error
 		wantErrCode   uint32
 		wantRejection bool
+		wantErrorCode whalereinv1.ErrorCode
 	}{
-		{"expired request or reference", requests.ErrExpired, ReplyConflict, false},
-		{"missing referenced object", requests.ErrNotFound, ReplyNotFound, false},
-		{"conflicting request identity", requests.ErrConflict, ReplyConflict, false},
-		{"same command id with a different payload digest", requests.ErrDigestMismatch, ReplyConflict, false},
-		{"temporary unavailability", requests.ErrUnavailable, ReplyUnavailable, false},
-		{"forbidden scope", requests.ErrForbidden, 0, true},
-		{"invalid reference or input", requests.ErrInvalidRequest, 0, true},
-		{"unsupported application protocol version", requests.ErrProtocolVersion, 0, true},
-		{"forwarded request exceeds the transport budget", requests.ErrRequestTooLarge, 0, true},
-		{"unclassified infrastructure failure", errors.New("db down"), ReplyUnavailable, false},
+		{"expired request or reference", requests.ErrExpired, ReplyConflict, false, whalereinv1.ErrorCode_error_code_unspecified},
+		{"missing referenced object", requests.ErrNotFound, ReplyNotFound, false, whalereinv1.ErrorCode_error_code_unspecified},
+		{"conflicting request identity", requests.ErrConflict, ReplyConflict, false, whalereinv1.ErrorCode_error_code_unspecified},
+		{"same command id with a different payload digest", requests.ErrDigestMismatch, ReplyConflict, false, whalereinv1.ErrorCode_error_code_unspecified},
+		{"temporary unavailability", requests.ErrUnavailable, ReplyUnavailable, false, whalereinv1.ErrorCode_error_code_unspecified},
+		{"forbidden scope", requests.ErrForbidden, 0, true, whalereinv1.ErrorCode_forbidden},
+		{"invalid reference or input", requests.ErrInvalidRequest, 0, true, whalereinv1.ErrorCode_invalid_argument},
+		{"unsupported application protocol version", requests.ErrProtocolVersion, 0, true, whalereinv1.ErrorCode_protocol_version_incompatible},
+		{"forwarded request exceeds the transport budget", requests.ErrRequestTooLarge, 0, true, whalereinv1.ErrorCode_payload_too_large},
+		{"unclassified infrastructure failure", errors.New("db down"), ReplyUnavailable, false, whalereinv1.ErrorCode_error_code_unspecified},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reqs := &fakeRequests{err: tc.failure}
@@ -51,6 +52,9 @@ func TestSubmitMapsStableRequestFailuresToReceiptStatuses(t *testing.T) {
 				}
 				if len(pub.receiptErrors) != 0 {
 					t.Fatalf("rejection also published receipt errors: %v", pub.receiptErrors)
+				}
+				if got := pub.receipts[0].GetErrorCode(); got != tc.wantErrorCode {
+					t.Fatalf("rejection error_code = %v, want %v", got, tc.wantErrorCode)
 				}
 				return
 			}

@@ -1083,6 +1083,12 @@ impl Conversation {
         }
     }
 
+    /// Whether one committed identity was already delivered to this viewer,
+    /// including a silent cold baseline or a replayed history range.
+    pub(crate) fn was_delivered(&self, message_id: &str) -> bool {
+        !message_id.is_empty() && self.delivered.contains(message_id)
+    }
+
     fn note_delivered(&mut self, message_id: &str) -> bool {
         if !self.delivered.insert(message_id.to_owned()) {
             return false;

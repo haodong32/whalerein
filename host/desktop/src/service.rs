@@ -29,8 +29,11 @@ pub const STANDALONE_CA_FILE: &str = "standalone-ca.pem";
 pub const STANDALONE_CA_LIMIT: usize = 256 * 1024;
 /// Upper bound on the Hub display name the owner may type.
 pub const DISPLAY_NAME_LIMIT: usize = 120;
-/// Access caps the enrollment `displayName` at 64 bytes. The wire value is
-/// clamped so a name the UI accepted never fails enrollment.
+/// Wire byte budget for an enrollment `displayName` and the `HostReady`
+/// directory summary: Access caps enrollment at 64 bytes, HostReady truncates
+/// its directory name to 64 bytes, and Cloud enrollment accepts at most 64
+/// runes. Every Host name sent to a peer is clamped to this budget so an
+/// accepted name never fails enrollment or disagrees with the directory.
 pub const ENROLL_DISPLAY_NAME_LIMIT: usize = 64;
 
 /// Standalone (local-only) or Cloud service mode.
@@ -319,14 +322,29 @@ pub fn enrollment_client(
     .map_err(|error| error.to_string())
 }
 
+/// Trim and validate one raw OS machine name and clamp it to the enrollment
+/// wire budget.
+///
+/// The machine name is sent as the Cloud enrollment `displayName` (Cloud
+/// rejects more than 64 runes) and as the `HostReady` directory name (the
+/// relay summary truncates it to 64 bytes), so the raw hostname is clamped to
+/// that same 64-byte budget at its source. Every consumer then reports the
+/// same usable value that the remote peer accepts; owner-typed names keep the
+/// larger [`DISPLAY_NAME_LIMIT`] through [`normalize_display_name`].
+fn normalize_host_name(raw: &str) -> Option<String> {
+    let name = raw.trim();
+    if name.is_empty() || name.chars().any(char::is_control) {
+        return None;
+    }
+    Some(enroll_display_name(name))
+}
+
 pub fn host_name() -> String {
     hostname::get()
         .ok()
         .as_deref()
         .and_then(std::ffi::OsStr::to_str)
-        .map(str::trim)
-        .filter(|name| !name.is_empty() && !name.chars().any(char::is_control))
-        .map(|name| name.chars().take(DISPLAY_NAME_LIMIT).collect())
+        .and_then(normalize_host_name)
         .unwrap_or_else(|| "WhaleRein Hub".to_string())
 }
 
@@ -400,7 +418,7 @@ pub fn normalize_display_name(value: &str) -> Result<String, String> {
     Ok(name)
 }
 
-/// Clamp the enrollment display name to the byte budget Access enforces.
+/// Clamp a Host name to the enrollment/directory wire budget (64 bytes).
 pub fn enroll_display_name(name: &str) -> String {
     let mut clamped = String::new();
     for character in name.chars() {
@@ -1386,7 +1404,37 @@ OVHgG+hy6do2uQOy09l48IkmNlv6q9DNXDCkwYx9pPJmuAI3P9Mh7I5c0z4=
         let name = host_name();
         assert!(!name.is_empty());
         assert!(name.chars().count() <= DISPLAY_NAME_LIMIT);
+        assert!(name.len() <= ENROLL_DISPLAY_NAME_LIMIT);
         assert!(!name.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn host_names_fit_the_wire_display_name_budget() {
+        // The OS hostname is sent as the Cloud enrollment `displayName` (at
+        // most 64 runes) and as the HostReady directory name (truncated to 64
+        // bytes), so a longer machine name must be clamped at its source.
+        let ascii = normalize_host_name(&"a".repeat(80)).expect("usable host name");
+        assert_eq!(ascii, "a".repeat(ENROLL_DISPLAY_NAME_LIMIT));
+        assert!(ascii.len() <= ENROLL_DISPLAY_NAME_LIMIT);
+
+        let multibyte = normalize_host_name(&"é".repeat(40)).expect("usable host name");
+        assert!(
+            multibyte.len() <= ENROLL_DISPLAY_NAME_LIMIT,
+            "a multi-byte hostname must stay within the 64-byte wire budget, got {} bytes",
+            multibyte.len()
+        );
+        assert_eq!(
+            multibyte,
+            "é".repeat(32),
+            "clamping must not split a character"
+        );
+
+        assert_eq!(
+            normalize_host_name("  Lab   Mac  "),
+            Some("Lab   Mac".to_string())
+        );
+        assert_eq!(normalize_host_name("   "), None);
+        assert_eq!(normalize_host_name("bad\u{7}name"), None);
     }
 
     #[test]

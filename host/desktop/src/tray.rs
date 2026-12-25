@@ -31,6 +31,10 @@ struct Device {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TrayState {
     standalone: bool,
+    /// A self-hosted server profile is bound for the selected Standalone mode.
+    /// An un-enrolled Standalone Hub only has the installation-id placeholder
+    /// authority, which cannot store sharing state durably (DESKTOP-4).
+    standalone_bound: bool,
     signed_in: bool,
     waiting: bool,
     can_reopen_browser: bool,
@@ -91,6 +95,7 @@ impl TrayState {
         }
         Self {
             standalone: settings.mode == "standalone",
+            standalone_bound: settings.standalone.is_some(),
             signed_in: settings.account_email.is_some(),
             waiting: login.state == SignInState::Waiting,
             can_reopen_browser: login.url.is_some(),
@@ -119,6 +124,17 @@ impl TrayState {
             .count()
     }
 
+    /// Whether the selected service authority accepts sharing toggles: a bound
+    /// self-hosted server in Standalone mode, or an active account session in
+    /// Cloud mode.
+    fn allow_sharing(&self) -> bool {
+        if self.standalone {
+            self.standalone_bound
+        } else {
+            self.signed_in
+        }
+    }
+
     fn tooltip(&self) -> String {
         let shared = self
             .sources
@@ -131,10 +147,16 @@ impl TrayState {
             "Signing in"
         } else if !self.signed_in {
             "Signed out"
-        } else if self.cloud_status == "ready" {
-            "Connected"
         } else {
-            "Connecting"
+            match self.cloud_status.as_str() {
+                "ready" => "Connected",
+                "connecting" => "Connecting",
+                "degraded" => "Reconnecting",
+                // A stopped relay (transport failure) or a disabled Cloud
+                // selection (no relay composed yet) is not a connection in
+                // progress; report it the same way the Hub windows do.
+                _ => "Relay offline",
+            }
         };
         // Only claim "awake" while the OS assertion is actually held.
         let awake = if self.sleep_guard_active {
@@ -362,7 +384,7 @@ fn menu_plan(view: &TrayState) -> Vec<MenuNode> {
     }
 
     rows.push(MenuNode::Separator);
-    let entries: Vec<MenuNode> = agent_entries(&view.sources, view.standalone || view.signed_in)
+    let entries: Vec<MenuNode> = agent_entries(&view.sources, view.allow_sharing())
         .into_iter()
         .map(agent_node)
         .collect();
@@ -834,7 +856,7 @@ mod harness_tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::test_support::standalone_app;
+    use crate::test_support::{enrolled_standalone_app, standalone_app};
 
     fn sample_source(id: &str, product: &str, status: &str, remote_enabled: bool) -> SourceView {
         SourceView {
@@ -858,6 +880,7 @@ mod harness_tests {
     fn view() -> TrayState {
         TrayState {
             standalone: false,
+            standalone_bound: false,
             signed_in: false,
             waiting: false,
             can_reopen_browser: false,
@@ -909,6 +932,26 @@ mod harness_tests {
         assert!(state.tooltip().contains("Connected"));
         state.cloud_status = "connecting".to_string();
         assert!(state.tooltip().contains("Connecting"));
+    }
+
+    #[test]
+    fn tooltip_reports_every_canonical_cloud_state() {
+        let mut state = view();
+        state.signed_in = true;
+        for (cloud, expected) in [
+            ("ready", "Connected"),
+            ("connecting", "Connecting"),
+            ("degraded", "Reconnecting"),
+            ("stopped", "Relay offline"),
+            ("disabled", "Relay offline"),
+        ] {
+            state.cloud_status = cloud.to_string();
+            let tooltip = state.tooltip();
+            assert!(
+                tooltip.starts_with(&format!("WhaleRein Hub · {expected}")),
+                "Cloud state {cloud:?} must not be reported as a connection in progress: {tooltip}"
+            );
+        }
     }
 
     #[test]
@@ -995,6 +1038,14 @@ mod harness_tests {
         let (app, _runtime) = standalone_app().await;
         let read = TrayState::read(&app.handle()).await;
         assert!(read.standalone);
+        assert!(
+            !read.standalone_bound,
+            "an un-enrolled Standalone Hub has no bound self-hosted server"
+        );
+        assert!(
+            !read.allow_sharing(),
+            "sharing waits for a bound self-hosted server"
+        );
         assert!(!read.signed_in);
         assert!(!read.waiting);
         assert!(read.sources.is_empty());
@@ -1024,6 +1075,10 @@ mod harness_tests {
         assert!(waiting.waiting);
         assert!(waiting.can_reopen_browser);
         assert!(waiting.tooltip().contains("Signing in"));
+        assert!(
+            !waiting.allow_sharing(),
+            "a Cloud session that is signing in keeps sharing paused"
+        );
     }
 
     #[tokio::test]
@@ -1051,7 +1106,7 @@ mod harness_tests {
     #[tokio::test]
     async fn tray_share_and_unshare_toggle_the_discovered_source() {
         use whalerein_hub::synthetic::{SyntheticAdapter, SyntheticInstanceSpec};
-        let (app, _runtime) = standalone_app().await;
+        let (app, _runtime) = enrolled_standalone_app().await;
         let state = app.state();
         state
             .hub()
@@ -1113,7 +1168,28 @@ mod harness_tests {
         assert_eq!(read.email.as_deref(), Some("owner@example.test"));
         assert_eq!(read.cloud_status, "disabled");
         assert!(!read.standalone);
-        assert!(read.tooltip().contains("Connecting"));
+        // A Cloud-selected Hub still on the placeholder authority has no relay
+        // composed; the windows report that canonical state as "Relay offline"
+        // (HUBUI-1), so the tray tooltip must not claim a connection is in
+        // progress.
+        assert!(read.tooltip().contains("Relay offline"));
+        assert!(!read.tooltip().contains("Connecting"));
+        assert!(
+            read.allow_sharing(),
+            "a signed-in Cloud Hub can change sharing"
+        );
+    }
+
+    #[tokio::test]
+    async fn tray_read_knows_when_the_standalone_server_is_bound() {
+        let (app, _runtime) = enrolled_standalone_app().await;
+        let read = TrayState::read(&app.handle()).await;
+        assert!(read.standalone);
+        assert!(read.standalone_bound);
+        assert!(
+            read.allow_sharing(),
+            "a bound Standalone Hub can change sharing"
+        );
     }
 
     #[test]
@@ -1214,6 +1290,7 @@ mod menu_plan_tests {
     fn view() -> TrayState {
         TrayState {
             standalone: false,
+            standalone_bound: false,
             signed_in: false,
             waiting: false,
             can_reopen_browser: false,
@@ -1402,6 +1479,50 @@ mod menu_plan_tests {
         assert!(lines
             .iter()
             .any(|line| line.contains("check share:b | dsh · b | true | false")));
+    }
+
+    #[test]
+    fn unenrolled_standalone_pauses_agent_sharing_until_bound() {
+        // TrayState::read maps an un-enrolled Standalone Hub to
+        // `standalone = true, standalone_bound = false`; sharing stays paused
+        // symmetrically until a self-hosted server is bound.
+        let mut state = view();
+        state.standalone = true;
+        state.sources = vec![
+            source("legacy", "dsh", "ready", true),
+            source("off", "dsh", "off", false),
+        ];
+        let lines = plan_lines(&menu_plan(&state), 0);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "check share:off | dsh · off | false | false"),
+            "an un-enrolled Standalone Hub must pause sharing: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "check unshare:legacy | dsh · legacy | false | true"),
+            "an un-enrolled Standalone Hub must pause checked rows too: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn bound_standalone_enables_agent_sharing() {
+        let mut state = view();
+        state.standalone = true;
+        state.standalone_bound = true;
+        state.sources = vec![
+            source("a", "dsh", "ready", true),
+            source("b", "dsh", "off", false),
+        ];
+        let lines = plan_lines(&menu_plan(&state), 0);
+        assert!(lines
+            .iter()
+            .any(|line| line == "check unshare:a | dsh · a | true | true"));
+        assert!(lines
+            .iter()
+            .any(|line| line == "check share:b | dsh · b | true | false"));
     }
 
     #[test]

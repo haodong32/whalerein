@@ -231,6 +231,7 @@ func TestSplitMigrationPreamble(t *testing.T) {
 		"005_foreign_host_removals.sql",
 		"006_device_key_fences.sql",
 		"007_standalone_host_enrollment.sql",
+		"008_pairing_cleanup_indexes.sql",
 	} {
 		raw := migrationTestSQL(t, name)
 		gotPragmas, gotBody := splitMigrationPreamble(raw)

@@ -38,6 +38,9 @@
   const origin = $derived(settings ? serverOrigin(settings) : '');
   const displayName = $derived(settings ? serverDisplayName(settings) : '');
   const caConfigured = $derived(settings?.standalone?.caConfigured === true);
+  // The input has no code-unit maxlength (that would cut Unicode names at 60
+  // characters), so explain why Save is disabled while the draft is invalid.
+  const nameInvalid = $derived(nameDirty && normalizeDisplayName(nameDraft) === null);
 
   async function refresh() {
     const request = ++currentRequest;
@@ -67,7 +70,7 @@
       const title = standalone ? 'Use WhaleRein Cloud?' : 'Switch to Standalone?';
       const message = standalone
         ? 'This computer will stop using the self-hosted server.'
-        : 'This computer will use a self-hosted WhaleRein Access server that you enroll next.';
+        : 'This computer will use a self-hosted WhaleRein Access server.';
       if (!(await bridge.confirmNative(title, message + liveDeviceImpact(owner.clients.length))))
         return;
       await bridge.switchServiceMode(mode, settings.cloudEnvironment);
@@ -243,20 +246,23 @@
               <form class="inset-row rename-form" onsubmit={rename}>
                 <div class="row-copy">
                   <label for="display-name">Display name</label>
-                  {#if renameError}<small id="rename-error" role="alert">{renameError}</small>{/if}
+                  {#if renameError || nameInvalid}
+                    <small id="rename-error" role="alert">
+                      {renameError || 'Enter a display name of 120 characters or fewer.'}
+                    </small>
+                  {/if}
                 </div>
                 <div class="row-copy rename-field">
                   <Input
                     id="display-name"
                     bind:value={nameDraft}
                     autocomplete="off"
-                    maxlength={120}
                     disabled={busy}
                     oninput={() => {
                       nameDirty = true;
                     }}
-                    aria-describedby={renameError ? 'rename-error' : undefined}
-                    aria-invalid={Boolean(renameError)}
+                    aria-describedby={renameError || nameInvalid ? 'rename-error' : undefined}
+                    aria-invalid={Boolean(renameError || nameInvalid)}
                   />
                 </div>
                 <Button

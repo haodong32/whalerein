@@ -65,6 +65,6 @@ extension CloudSnapshot {
         removalRetry: nil,
         lastRevocationState: nil,
         error: nil,
-        errorScope: ""
+        errorScope: nil
     )
 }

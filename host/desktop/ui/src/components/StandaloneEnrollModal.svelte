@@ -35,6 +35,11 @@
   let caFileName = $state('');
   let caError = $state('');
   let parsed = $state<EnrollUriInfo | null>(null);
+  // The exact input the current `parsed` verdict belongs to. Derived state only
+  // trusts the verdict while the field still holds that value, so a stale
+  // parse can never enable Connect, show an old origin or suppress the HTTP
+  // warning after the owner edits the code.
+  let parsedFor = $state<string | null>(null);
   let busy = $state(false);
   let result = $state<EnrollResult | null>(null);
   let error = $state('');
@@ -43,14 +48,22 @@
   let nameInput = $state<HTMLInputElement | null>(null);
   let parseSeq = 0;
 
-  const enrollmentUri = $derived(manual ? composeEnrollUri(accessUrl, token) : code.trim());
+  const rawEnrollment = $derived(manual ? composeEnrollUri(accessUrl, token) : code);
+  const enrollmentUri = $derived(rawEnrollment.trim());
+  // Manual URL and token fields are not a code until both are present; do not
+  // validate the half-built URI while the owner is still typing. A composed
+  // empty URI is syntactically complete but semantically invalid.
+  const manualIncomplete = $derived(manual && (!accessUrl.trim() || !token.trim()));
+  const currentParsed = $derived(parsedFor === rawEnrollment ? parsed : null);
   const steps = $derived(result ? enrollStepViews(result.steps) : []);
   const succeeded = $derived(result ? enrollSucceeded(result) : false);
-  const insecure = $derived(parsed?.isValid === true && parsed.isInsecureHttp);
-  const parsedOrigin = $derived(parsed?.isValid ? parsed.accessOrigin : '');
-  const showInvalid = $derived(enrollmentUri.length > 0 && parsed !== null && !parsed.isValid);
+  const insecure = $derived(currentParsed?.isValid === true && currentParsed.isInsecureHttp);
+  const parsedOrigin = $derived(currentParsed?.isValid ? currentParsed.accessOrigin : '');
+  const showInvalid = $derived(
+    enrollmentUri.length > 0 && currentParsed !== null && !currentParsed.isValid
+  );
   const canSubmit = $derived(
-    !busy && parsed?.isValid === true && normalizeDisplayName(displayName) !== null
+    !busy && currentParsed?.isValid === true && normalizeDisplayName(displayName) !== null
   );
 
   $effect(() => {
@@ -67,21 +80,33 @@
   $effect(() => {
     // Track the fields that build the enrollment code; the token never leaves
     // this component except as the one-shot URI handed to the bridge.
-    const raw = manual ? composeEnrollUri(accessUrl, token) : code;
-    void refreshParsed(raw);
+    if (manualIncomplete) {
+      parseSeq += 1;
+      parsed = null;
+      parsedFor = null;
+      return;
+    }
+    void refreshParsed(rawEnrollment);
   });
 
   async function refreshParsed(raw: string) {
     const seq = ++parseSeq;
+    parsed = null;
+    parsedFor = null;
     if (!raw.trim()) {
-      parsed = null;
       return;
     }
     try {
       const info = await bridge.parseStandaloneEnrollUri(raw);
-      if (seq === parseSeq) parsed = info;
+      if (seq === parseSeq) {
+        parsed = info;
+        parsedFor = raw;
+      }
     } catch {
-      if (seq === parseSeq) parsed = null;
+      if (seq === parseSeq) {
+        parsed = null;
+        parsedFor = null;
+      }
     }
   }
 
@@ -96,6 +121,7 @@
     caFileName = '';
     caError = '';
     parsed = null;
+    parsedFor = null;
     busy = false;
     result = null;
     error = '';
@@ -158,7 +184,7 @@
       nameInput?.focus();
       return;
     }
-    if (!parsed?.isValid) return;
+    if (!currentParsed?.isValid) return;
     const ca = caPem.trim();
     if (ca && !validCaPem(ca)) {
       caOpen = true;
@@ -195,7 +221,37 @@
       toast.error(safeDetail(cause));
     }
   }
+
+  /**
+   * Refuse every dismissal path while the single-use enrollment check is in
+   * flight. The shared Dialog's Escape, overlay and close control do not know
+   * about `busy`, and letting them close the modal would reset the form and
+   * let the late result land in a reopened modal.
+   */
+  function guardBusyDismiss(event: Event) {
+    if (!open || !busy) return;
+    const target = event.target instanceof Element ? event.target : null;
+    if (event.type === 'keydown') {
+      const key = (event as KeyboardEvent).key;
+      const onCloseControl = target?.closest('[data-dialog-close]') != null;
+      // Escape dismisses anywhere; Enter/Space activate a focused close control.
+      if (key !== 'Escape' && !(onCloseControl && (key === 'Enter' || key === ' '))) return;
+    } else {
+      // Keep controls inside the form usable; only the close control and
+      // clicks outside the dialog are dismissals.
+      const insideDialog = target?.closest('[role="dialog"]');
+      if (insideDialog && !target?.closest('[data-dialog-close]')) return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+  }
 </script>
+
+<svelte:window
+  onkeydowncapture={guardBusyDismiss}
+  onclickcapture={guardBusyDismiss}
+  onpointerdowncapture={guardBusyDismiss}
+/>
 
 <Dialog
   bind:open
@@ -275,8 +331,9 @@
 
       {#if showInvalid}
         <p class="enroll-error" id="enroll-code-error" role="alert">
-          This is not a valid enrollment code. Paste the complete code printed by whalerein-access
-          enroll-host.
+          {manual
+            ? 'Enter a valid server URL and enrollment token.'
+            : 'This is not a valid enrollment code. Paste the complete code printed by whalerein-access enroll-host.'}
         </p>
       {:else if parsedOrigin}
         <p class="enroll-hint">

@@ -227,11 +227,16 @@ class Runner:
                 )
                 process.wait(timeout=remaining_timeout)
             except BaseException as failure:
+                stop = signal.SIGTERM
+                if isinstance(failure, KeyboardInterrupt):
+                    # A background runner inherits SIG_IGN for SIGINT, and its
+                    # targets inherit that too, so SIGINT would not stop them.
+                    # Keep SIGINT for foreground Ctrl-C so launchers can shut
+                    # down gracefully, but use SIGTERM when SIGINT is ignored.
+                    if signal.getsignal(signal.SIGINT) is not signal.SIG_IGN:
+                        stop = signal.SIGINT
                 try:
-                    os.killpg(
-                        process.pid,
-                        signal.SIGINT if isinstance(failure, KeyboardInterrupt) else signal.SIGTERM,
-                    )
+                    os.killpg(process.pid, stop)
                 except ProcessLookupError:
                     pass
                 try:

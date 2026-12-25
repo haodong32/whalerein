@@ -1,7 +1,10 @@
 """Cancellation and selection must preserve execution intent and observed facts."""
 
 import json
+import signal
 import sys
+import threading
+from contextlib import contextmanager
 
 import pytest
 from conftest import FakeRunner, ok
@@ -11,6 +14,18 @@ from repo.process import Runner
 from repo.projects import Project
 from repo.reports.model import summary
 from repo.runners import go, node, rust
+
+
+@contextmanager
+def _sigint_disposition(handler):
+    """Pin the inherited SIGINT handling around a runner call."""
+    if threading.current_thread() is not threading.main_thread():
+        pytest.skip("SIGINT dispositions can only be changed from the main thread")
+    previous = signal.signal(signal.SIGINT, handler)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
 
 
 def test_interruption_returns_observed_output_and_cleanup_output(tmp_path, out):
@@ -28,10 +43,40 @@ print(json.dumps({'Action':'pass','Package':'sample','Test':'TestObserved'}),flu
 time.sleep(30)
 """
     runner = Runner(out, progress=Interrupt())
-    result = runner.run([sys.executable, "-c", script], tmp_path, quiet=True)
+    # Foreground Ctrl-C keeps the target's SIGINT cleanup handler.
+    with _sigint_disposition(signal.default_int_handler):
+        result = runner.run([sys.executable, "-c", script], tmp_path, quiet=True)
     assert result.returncode == 130
     assert "TestObserved" in result.stdout
     assert "cleanup completed" in result.stderr
+
+
+def test_cancellation_uses_sigterm_when_sigint_is_inherited_ignored(tmp_path, out):
+    """Background runners ignore SIGINT and targets inherit it; cancel with SIGTERM."""
+
+    class Interrupt:
+        def event(self, event):
+            if event.get("event") == "finish":
+                raise KeyboardInterrupt
+
+    marker = tmp_path / "signal"
+    script = (
+        "import json,pathlib,signal,sys,time\n"
+        f"marker=pathlib.Path({str(marker)!r})\n"
+        "def stop(*args):\n"
+        "    marker.write_text('sigterm')\n"
+        "    raise SystemExit(0)\n"
+        "signal.signal(signal.SIGTERM,stop)\n"
+        "print(json.dumps({'Action':'pass','Package':'sample','Test':'TestObserved'}),flush=True)\n"
+        "time.sleep(5)\n"
+        "marker.write_text('completed')\n"
+    )
+    runner = Runner(out, progress=Interrupt())
+    with _sigint_disposition(signal.SIG_IGN):
+        result = runner.run([sys.executable, "-c", script], tmp_path, quiet=True)
+    assert result.returncode == 130
+    assert "TestObserved" in result.stdout
+    assert marker.read_text() == "sigterm"
 
 
 @pytest.mark.parametrize("phase", ["listing", "execution"])

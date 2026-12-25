@@ -16,6 +16,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from ..diagnostics import redact, sanitize
+from . import blocked_missing_tool
 from .coverage import THRESHOLD, CoverageResult
 
 DOM_WRAPPER = "state"
@@ -160,6 +161,8 @@ def collect(project, runner, execute=False, only=None, coverage=False):
         argv.append("jacocoTestCoverageVerification")
     result = runner.run(argv, cwd, env=gradle_env(), quiet=True, timeout=1800)
     scope["exit_code"] = result.returncode
+    if result.missing:
+        return blocked_missing_tool(scope, "gradle")
     cases = parse_junit_results(results)
     if not execute:
         if only is not None:

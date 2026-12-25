@@ -11,6 +11,7 @@
   let {
     agent,
     paused = false,
+    pausedStatus = 'Paused until signed in',
     pending = false,
     busy = false,
     error = '',
@@ -21,6 +22,7 @@
   }: {
     agent: Agent;
     paused?: boolean;
+    pausedStatus?: string;
     pending?: boolean;
     busy?: boolean;
     error?: string;
@@ -42,11 +44,12 @@
   const pluginAction = $derived(agent.appServer?.repairable ? appServer?.action : null);
   const product = $derived(agent.product.toLowerCase());
   const isCodex = $derived(product === 'codex');
+  const switchDisabled = $derived(busy || !agent.canToggle || paused);
   const status = $derived(
     pending
       ? 'Working…'
       : paused && agent.remoteEnabled
-        ? 'Paused until signed in'
+        ? pausedStatus
         : (appServer?.detail ?? agentStatusLabel(agent.status))
   );
   // The model computes a short next step or reason for every status (not only
@@ -162,7 +165,7 @@
           {#if !agent.readOnly || agent.remoteEnabled}
             <Switch
               checked={agent.remoteEnabled}
-              disabled={busy || paused || !agent.canToggle}
+              disabled={switchDisabled}
               onCheckedChange={(enabled) => onToggle(agent, enabled)}
               aria-label={agent.readOnly
                 ? `Share sessions for ${agent.label}`

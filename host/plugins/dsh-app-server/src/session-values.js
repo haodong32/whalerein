@@ -7,6 +7,8 @@ export const PAGE_BUDGET = MAX_FRAME_BYTES - 16 * 1024
 
 export const addressOf = sessionId => ({ kind: 'session', sessionId })
 export const fingerprint = value => createHash('sha256').update(JSON.stringify(value)).digest('hex')
+const FINGERPRINT = /^[0-9a-f]{64}$/
+export const isFingerprint = value => typeof value === 'string' && FINGERPRINT.test(value)
 
 export function requiredString(value, name) {
   if (typeof value !== 'string' || value.length === 0) {
@@ -32,12 +34,14 @@ export function cursorFor(value) {
 
 /**
  * Decode the canonical cursor representation. Callers still validate its kind,
- * owner and position against the native session or inventory.
+ * owner and position against the native session or inventory. When `length`
+ * is supplied, the decoded tuple must have exactly that arity.
  */
-export function readCursor(value) {
+export function readCursor(value, length) {
   try {
     const decoded = JSON.parse(Buffer.from(value, 'base64url').toString())
-    if (value.length <= 1024 && Array.isArray(decoded) && cursorFor(decoded) === value) return decoded
+    if (value.length <= 1024 && Array.isArray(decoded)
+        && (length === undefined || decoded.length === length) && cursorFor(decoded) === value) return decoded
   } catch {
     // Malformed cursor.
   }

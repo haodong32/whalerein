@@ -275,7 +275,7 @@ func TestManagedPairingStoreMaintainsOriginalScopeDuringCommit(t *testing.T) {
 	tx := &scriptedTx{queryRowFn: func(_ context.Context, sql string, _ ...any) pgx.Row {
 		return syntheticRow{fill: func(v ...any) {
 			switch {
-			case strings.Contains(sql, "COALESCE"):
+			case strings.Contains(sql, "COALESCE") && !strings.Contains(sql, "external_enrollments"):
 				*v[0].(*int64) = 0
 			case strings.Contains(sql, "pairing_outcomes") && !strings.Contains(sql, "external_enrollments"):
 				*v[0].(*bool) = false

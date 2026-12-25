@@ -23,6 +23,12 @@ import (
 // ErrRouteAttachRefused means Central definitively refused the proved route.
 var ErrRouteAttachRefused = errors.New("route: attach refused")
 
+// ErrRouteAttachPending means a repeated readiness observation was already
+// recorded in the Host directory but its exact route is not open. The queued
+// attach retry or a fresh HostReady owns establishing the route, so the caller
+// must not advance enrollment readiness for this duplicate push.
+var ErrRouteAttachPending = errors.New("route: readiness recorded but the route is not open")
+
 // ControlClient is the route authority seam. Register is a no-op on the sync
 // channel because the hello registers the incarnation; it remains so the
 // early-attach bootstrap retry keeps its existing shape.
@@ -137,6 +143,11 @@ func (s *Service) clock() time.Time {
 }
 
 // Attach validates a Host's signed readiness and forwards managed observations.
+// A nil return means the exact route generation is open (or standalone
+// readiness was recorded). A repeated or superseded observation whose directory
+// summary is already recorded returns ErrRouteAttachPending unless that exact
+// route is open, so callers never advance enrollment readiness ahead of the
+// attach a queued or refused retry still owns.
 func (s *Service) Attach(ctx context.Context, hostID string, ready *whalereinv1.HostReady) error {
 	if s.Control == nil {
 		if s.StandaloneKey == nil {
@@ -182,8 +193,20 @@ func (s *Service) Attach(ctx context.Context, hostID string, ready *whalereinv1.
 	}
 	if s.Summary != nil {
 		newObservation, err := s.Summary(ctx, hostID, ready.GetRouteGeneration(), summary, now)
-		if err != nil || !newObservation {
+		if err != nil {
 			return err
+		}
+		if !newObservation {
+			// The directory already holds this signed summary: a retried push,
+			// a duplicate delivery, or an older observation racing a newer one.
+			// That only says the directory needs no update. It does not prove a
+			// route: report success solely when the exact generation is already
+			// open locally. A queued or refused attach must keep its original
+			// outcome so HostReady cannot advance enrollment readiness early.
+			if current, open := s.Route(hostID); open && current.GetGeneration() == ready.GetRouteGeneration() {
+				return nil
+			}
+			return fmt.Errorf("%w: readiness summary is already recorded", ErrRouteAttachPending)
 		}
 	}
 	attach := &whalereinv1.HostRouteAttach{

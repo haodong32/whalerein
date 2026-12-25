@@ -1516,7 +1516,24 @@ $sections
   }
 
   function jumpLightboxTo(anchor) {
-    selectLightboxItem(byAnchor.get(anchor));
+    var target = byAnchor.get(anchor);
+    if (!target) return;
+    // A state, variant or sheet link can leave a flow walkthrough sequence.
+    // Continue over the catalog so the counter and prev/next stay meaningful.
+    if (orderedAnchors.indexOf(anchor) === -1) {
+      var sequence = thumbs.filter(function (thumb) {
+        return !thumb.hidden;
+      }).map(function (thumb) {
+        return thumb.getAttribute('data-snapshot');
+      });
+      if (sequence.indexOf(anchor) === -1) {
+        sequence = Array.prototype.slice.call(thumbs).map(function (thumb) {
+          return thumb.getAttribute('data-snapshot');
+        });
+      }
+      if (sequence.indexOf(anchor) !== -1) orderedAnchors = sequence;
+    }
+    selectLightboxItem(target);
   }
 
   function renderContinuity(item) {

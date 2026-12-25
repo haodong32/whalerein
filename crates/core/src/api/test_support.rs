@@ -908,6 +908,10 @@ pub struct FakeHost {
     pub model_selection_available: bool,
     pub model_observed: Option<String>,
     pub session_create_supported: bool,
+    /// Model a pre-#185 Host whose `ListSources` omits the new
+    /// `SourceCapabilities.session_create` field even though
+    /// `GetHostCapabilities` still advertises create support.
+    pub omit_source_session_create: bool,
     pub session_fork_supported: bool,
     pub fork_reply: LifecycleReply,
     pub create_reply: LifecycleReply,
@@ -1335,6 +1339,7 @@ impl FakeHost {
             model_selection_available: true,
             model_observed: None,
             session_create_supported: false,
+            omit_source_session_create: false,
             session_fork_supported: true,
             fork_reply: LifecycleReply::Ready {
                 session_id: "forked-1".into(),
@@ -2436,7 +2441,8 @@ impl FakeHost {
                         let caps = instance.capabilities.get_or_insert_with(Default::default);
                         caps.model_catalog = self.model_selection_available;
                         caps.model_read = self.model_selection_available;
-                        caps.session_create = self.session_create_supported;
+                        caps.session_create =
+                            self.session_create_supported && !self.omit_source_session_create;
                         instance
                     })
                     .collect();

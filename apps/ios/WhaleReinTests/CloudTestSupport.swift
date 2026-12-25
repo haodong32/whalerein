@@ -40,7 +40,10 @@ enum CloudTestFixtures {
             enrollmentState: eligible ? "eligible" : "enrolled",
             pairingEligible: true,
             deviceAccess: access,
-            access: classifiedAccess(for: access, enrolled: !eligible, online: online)
+            access: classifiedAccess(for: access, enrolled: !eligible, online: online),
+            displayState: online ? .online : .offline,
+            displayedOnline: online,
+            canRemove: !online
         )
     }
 
@@ -180,6 +183,8 @@ final class ScriptedCloud {
     var hostsGateEnabled = false
     private(set) var hostsRequestCount = 0
     var hostsError: Error?
+    private var projectedError: AppError?
+    private var projectedErrorScope: CloudErrorScope?
     private(set) var connectHostIds: [String] = []
     var onConnectCloud: ((String) -> Void)?
 
@@ -199,7 +204,8 @@ final class ScriptedCloud {
     private(set) var removedHostIds: [String] = []
     var onRemoveCloudHost: ((String) -> Void)?
 
-    private var devicesContinuations: [CheckedContinuation<Void, Error>] = []
+    private var devicesContinuations: [(epoch: Int, continuation: CheckedContinuation<Void, Error>)] = []
+    private var devicesEpoch = 0
     private var devicesStartedWaiters: [(Int, CheckedContinuation<Void, Never>)] = []
     private var revokeContinuations: [String: CheckedContinuation<Void, Error>] = [:]
     private var revokeStartedWaiters: [(Int, CheckedContinuation<Void, Never>)] = []
@@ -249,8 +255,8 @@ final class ScriptedCloud {
             lastConnect: lastConnect,
             removalRetry: removalRetry,
             lastRevocationState: nil,
-            error: nil,
-            errorScope: ""
+            error: projectedError,
+            errorScope: projectedErrorScope
         )
     }
 
@@ -326,6 +332,8 @@ final class ScriptedCloud {
         account = nil
         logoutPending = false
         hosts = []
+        projectedError = nil
+        projectedErrorScope = nil
         directoryFresh = false
         devices = []
         deviceLimit = 0
@@ -530,9 +538,16 @@ final class ScriptedCloud {
                 signOutLocally()
             } else {
                 directoryFresh = false
+                projectedError = AppError(
+                    code: hostsError.coreErrorCode,
+                    retryable: false
+                )
+                projectedErrorScope = .directory
             }
             throw hostsError
         }
+        projectedError = nil
+        projectedErrorScope = nil
         directoryFresh = true
     }
 
@@ -640,7 +655,10 @@ final class ScriptedCloud {
                 enrollmentState: "enrolled",
                 pairingEligible: host.pairingEligible,
                 deviceAccess: "granted",
-                access: .authorized(online: host.online)
+                access: .authorized(online: host.online),
+                displayState: host.online ? .online : .offline,
+                displayedOnline: host.online,
+                canRemove: !host.online
             )
         }
         directoryFresh = true
@@ -650,6 +668,12 @@ final class ScriptedCloud {
 
     func cloudDevices() async throws {
         devicesRequestCount += 1
+        devicesEpoch += 1
+        let epoch = devicesEpoch
+        if projectedErrorScope == .devices {
+            projectedError = nil
+            projectedErrorScope = nil
+        }
         let started = devicesStartedWaiters.filter { $0.0 <= devicesRequestCount }
         devicesStartedWaiters.removeAll { $0.0 <= devicesRequestCount }
         for (_, waiter) in started {
@@ -657,12 +681,17 @@ final class ScriptedCloud {
         }
         if devicesGateEnabled {
             try await withCheckedThrowingContinuation { continuation in
-                devicesContinuations.append(continuation)
+                devicesContinuations.append((epoch: epoch, continuation: continuation))
             }
             return
         }
         if let devicesError {
-            if coreWouldSignOut(devicesError) { signOutLocally() }
+            if coreWouldSignOut(devicesError) {
+                signOutLocally()
+            } else {
+                projectedError = AppError(code: devicesError.coreErrorCode, retryable: false)
+                projectedErrorScope = .devices
+            }
             throw devicesError
         }
     }
@@ -679,18 +708,37 @@ final class ScriptedCloud {
         with result: Result<ScriptedDeviceDirectory, Error>
     ) {
         guard devicesContinuations.indices.contains(index) else { return }
-        let continuation = devicesContinuations.remove(at: index)
-        // Core's successful read becomes the projected device list.
-        if case .success(let directory) = result {
-            devices = directory.devices
-            deviceLimit = directory.limit
-            activeDeviceCount = directory.activeCount
+        let entry = devicesContinuations.remove(at: index)
+        // Mirror Core's devices_read OpFence: only the latest read updates the
+        // projected device list or scoped failure.
+        if entry.epoch == devicesEpoch {
+            switch result {
+            case .success(let directory):
+                devices = directory.devices
+                deviceLimit = directory.limit
+                activeDeviceCount = directory.activeCount
+                if projectedErrorScope == .devices {
+                    projectedError = nil
+                    projectedErrorScope = nil
+                }
+            case .failure(let error):
+                if coreWouldSignOut(error) {
+                    signOutLocally()
+                } else {
+                    projectedError = AppError(code: error.coreErrorCode, retryable: false)
+                    projectedErrorScope = .devices
+                }
+            }
         }
-        continuation.resume(with: result.map { _ in () })
+        entry.continuation.resume(with: result.map { _ in () })
     }
 
     func revokeCloudDevice(clientId: String) async throws {
         revokedDeviceIds.append(clientId)
+        if projectedErrorScope == .devices {
+            projectedError = nil
+            projectedErrorScope = nil
+        }
         let started = revokeStartedWaiters.filter { $0.0 <= revokedDeviceIds.count }
         revokeStartedWaiters.removeAll { $0.0 <= revokedDeviceIds.count }
         for (_, waiter) in started {
@@ -701,7 +749,16 @@ final class ScriptedCloud {
                 revokeContinuations[clientId] = continuation
             }
         }
-        if let revokeDeviceError { throw revokeDeviceError }
+        if let revokeDeviceError {
+            if coreWouldSignOut(revokeDeviceError) {
+                signOutLocally()
+            } else {
+                projectedError = AppError(code: revokeDeviceError.coreErrorCode, retryable: false)
+                projectedErrorScope = .devices
+            }
+            throw revokeDeviceError
+        }
+        devicesEpoch += 1
         devices.removeAll { $0.clientId == clientId }
         activeDeviceCount = UInt32(devices.filter(\.isActive).count)
         onRevokeCloudDevice?(clientId)

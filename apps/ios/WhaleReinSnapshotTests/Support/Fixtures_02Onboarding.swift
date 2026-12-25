@@ -47,9 +47,26 @@ enum OnboardingBucketFixtures {
         deviceAccess: String = "ready",
         enrollmentState: String = "enrolled",
         pairingEligible: Bool = false,
-        enrolled: Bool = true
+        enrolled: Bool = true,
+        displayState: CloudHostDisplayState? = nil
     ) -> CloudDirectoryHostEntry {
-        CloudDirectoryHostEntry(
+        let access = classifiedAccess(
+            deviceAccess: deviceAccess,
+            enrollmentState: enrollmentState,
+            enrolled: enrolled,
+            pairingEligible: pairingEligible,
+            online: online
+        )
+        let resolvedState: CloudHostDisplayState
+        if let displayState {
+            resolvedState = displayState
+        } else if case .unavailable = access {
+            resolvedState = .unavailable
+        } else {
+            resolvedState = online ? .online : .offline
+        }
+        let displayedOnline = resolvedState == .online
+        return CloudDirectoryHostEntry(
             hostId: hostId,
             displayName: displayName,
             agentCount: 0,
@@ -63,13 +80,10 @@ enum OnboardingBucketFixtures {
             enrollmentState: enrollmentState,
             pairingEligible: pairingEligible,
             deviceAccess: deviceAccess,
-            access: classifiedAccess(
-                deviceAccess: deviceAccess,
-                enrollmentState: enrollmentState,
-                enrolled: enrolled,
-                pairingEligible: pairingEligible,
-                online: online
-            )
+            access: access,
+            displayState: resolvedState,
+            displayedOnline: displayedOnline,
+            canRemove: !displayedOnline
         )
     }
 
@@ -193,16 +207,16 @@ enum OnboardingBucketFixtures {
                 errorCode: errorCode
             )
         case .unavailable(let code):
-            // A failed read with no usable rows: Core projects no directory and
-            // not-fresh. The unavailable surface owns the message; the banner
-            // is reserved for a failed refresh that kept rows.
+            // A failed read with no usable rows: Core projects no directory,
+            // not-fresh, and its directory-scoped error record.
             return makeCloudModel(
                 cloud: cloudSnapshot(
                     phase: .signedIn,
                     account: account,
-                    logoutPending: logoutPending
-                ),
-                directoryError: code
+                    logoutPending: logoutPending,
+                    error: AppError(code: code, retryable: false),
+                    errorScope: .directory
+                )
             )
         }
     }
@@ -231,7 +245,9 @@ enum OnboardingBucketFixtures {
         activeDeviceCount: UInt32 = 0,
         connectingHostId: String? = nil,
         removalRetry: CloudDeviceRemovalRetry? = nil,
-        landingOverride: CloudLandingAction? = nil
+        landingOverride: CloudLandingAction? = nil,
+        error: AppError? = nil,
+        errorScope: CloudErrorScope? = nil
     ) -> CloudSnapshot {
         CloudSnapshot(
             loading: false,
@@ -253,8 +269,8 @@ enum OnboardingBucketFixtures {
             lastConnect: nil,
             removalRetry: removalRetry,
             lastRevocationState: nil,
-            error: nil,
-            errorScope: ""
+            error: error,
+            errorScope: errorScope
         )
     }
 
@@ -271,8 +287,7 @@ enum OnboardingBucketFixtures {
 
     static func makeCloudModel(
         cloud: CloudSnapshot = .empty,
-        errorCode: ErrorCode? = nil,
-        directoryError: ErrorCode? = nil
+        errorCode: ErrorCode? = nil
     ) -> CloudSignInModel {
         // The model reads the DEBUG-only scripted projection seam; the scenario
         // bridge itself never runs a Cloud operation in a snapshot.
@@ -282,11 +297,10 @@ enum OnboardingBucketFixtures {
             bridge: bridge,
             fence: CloudSignInFence(instanceId: "cloud-production", activationGeneration: 0)
         )
-        if errorCode != nil || directoryError != nil {
+        if errorCode != nil {
             CloudModelTestSeam.stagePresentation(
                 model,
-                errorCode: errorCode,
-                directoryError: directoryError
+                errorCode: errorCode
             )
         }
         return model
@@ -405,91 +419,14 @@ enum OnboardingBucketFixtures {
         )
     }
 
-    // MARK: - Host-row bridge
-
-    /// Shell host overlay entries for the directory host-row matrix. Each entry
-    /// carries the Core connection snapshot that `CloudDirectoryHostRow` treats
-    /// as authoritative.
-    static func hostEntries() -> [HostRow] {
-        [
-            hostEntry(hostId: "host-row-connected", state: "connected", online: true),
-            hostEntry(hostId: "host-row-degraded", state: "degraded", online: true),
-            hostEntry(hostId: "host-row-connecting", state: "connecting", online: true),
-            hostEntry(hostId: "host-row-reconnecting", state: "reconnecting", online: true),
-            hostEntry(hostId: "host-row-offline", state: "offline", online: false),
-            hostEntry(
-                hostId: "host-row-unavailable",
-                state: "offline",
-                code: "revoked",
-                online: false
-            ),
-        ]
-    }
-
-    /// Fixture mirror of Core's total `HostConnectionState` parser.
-    private static func connectionState(for state: String?) -> HostConnectionState {
-        switch state {
-        case "connected": .connected
-        case "connecting": .connecting
-        case "reconnecting": .reconnecting
-        case "offline": .offline
-        case "disconnected": .disconnected
-        case "revoked": .revoked
-        default: .neverOpened
-        }
-    }
-
-    static func hostEntry(
-        hostId: String,
-        state: String?,
-        code: String? = nil,
-        online: Bool
-    ) -> HostRow {
-        HostRow(
-            hostId: hostId,
-            displayName: hostId,
-            fingerprint: "A4:9F:12:C8:03:E1:7B:44",
-            accessOrigin: nil,
-            online: online,
-            protocolVersion: 1,
-            agentCount: 1,
-            summaryStale: false,
-            connectionState: state,
-            connection: connectionState(for: state),
-            connectionCode: code,
-            authorityLost: false,
-            connectionSinceUnixMs: UInt64(
-                SnapshotFixtures.fixedNow.timeIntervalSince1970 * 1000
-            ),
-            pairedLocally: true,
-            inCloudDirectory: true
-        )
-    }
-
-    /// Deterministic scenario bridge with one shell projection staged at a
-    /// higher revision than the scenario's own snapshot, so the host-row matrix
-    /// rows resolve against the statuses above.
-    static func hostRowBridge() throws -> AppStateBridge {
-        let bridge = try AppStateBridge.scenario("sessions.multi-workspace")
-        guard var shell = bridge.shell else {
-            throw ShellError(.internal)
-        }
-        shell.revision = shell.revision &+ 1_000
-        shell.hosts = hostEntries()
-        bridge.apply(.shell(shell))
-        return bridge
-    }
-
     // MARK: - Component row matrix
 
-    /// The host row the matrix test names, paired with the Cloud directory
-    /// entry that classifies it. `appState` rows override the Cloud presence
-    /// with the staged Core connection snapshot.
+    /// The host row the matrix test names, carrying the Core-projected display
+    /// state directly on `CloudDirectoryHostEntry`.
     struct HostRowFixture {
         let host: CloudDirectoryHostEntry
         let expectedTitle: String
         let identifier: String
-        let requiresBridge: Bool
     }
 
     static var hostRowMatrix: [HostRowFixture] {
@@ -497,26 +434,30 @@ enum OnboardingBucketFixtures {
             HostRowFixture(
                 host: cloudHost(hostId: "host-row-connected", displayName: "Studio Mac"),
                 expectedTitle: "Studio Mac",
-                identifier: "authorized-connected",
-                requiresBridge: true
+                identifier: "authorized-connected"
             ),
             HostRowFixture(
                 host: cloudHost(hostId: "host-row-degraded", displayName: "Studio Mac"),
                 expectedTitle: "Studio Mac",
-                identifier: "authorized-degraded",
-                requiresBridge: true
+                identifier: "authorized-degraded"
             ),
             HostRowFixture(
-                host: cloudHost(hostId: "host-row-connecting", displayName: "Studio Mac"),
+                host: cloudHost(
+                    hostId: "host-row-connecting",
+                    displayName: "Studio Mac",
+                    displayState: .connecting
+                ),
                 expectedTitle: "Studio Mac",
-                identifier: "authorized-connecting",
-                requiresBridge: true
+                identifier: "authorized-connecting"
             ),
             HostRowFixture(
-                host: cloudHost(hostId: "host-row-reconnecting", displayName: "Studio Mac"),
+                host: cloudHost(
+                    hostId: "host-row-reconnecting",
+                    displayName: "Studio Mac",
+                    displayState: .reconnecting
+                ),
                 expectedTitle: "Studio Mac",
-                identifier: "authorized-reconnecting",
-                requiresBridge: true
+                identifier: "authorized-reconnecting"
             ),
             HostRowFixture(
                 host: cloudHost(
@@ -525,18 +466,17 @@ enum OnboardingBucketFixtures {
                     online: false
                 ),
                 expectedTitle: "Travel Laptop",
-                identifier: "authorized-offline",
-                requiresBridge: true
+                identifier: "authorized-offline"
             ),
             HostRowFixture(
                 host: cloudHost(
                     hostId: "host-row-unavailable",
                     displayName: "Retired Box",
-                    online: false
+                    online: false,
+                    displayState: .connectionError(code: "revoked")
                 ),
                 expectedTitle: "Retired Box",
-                identifier: "authorized-unavailable",
-                requiresBridge: true
+                identifier: "authorized-unavailable"
             ),
             HostRowFixture(
                 host: cloudHost(
@@ -547,8 +487,7 @@ enum OnboardingBucketFixtures {
                     pairingEligible: true
                 ),
                 expectedTitle: "Office Mini",
-                identifier: "eligible-online",
-                requiresBridge: false
+                identifier: "eligible-online"
             ),
             HostRowFixture(
                 host: cloudHost(
@@ -560,8 +499,7 @@ enum OnboardingBucketFixtures {
                     pairingEligible: true
                 ),
                 expectedTitle: "Office Mini",
-                identifier: "eligible-offline",
-                requiresBridge: false
+                identifier: "eligible-offline"
             ),
             HostRowFixture(
                 host: cloudHost(
@@ -571,8 +509,7 @@ enum OnboardingBucketFixtures {
                     deviceAccess: "revoked"
                 ),
                 expectedTitle: "Retired Box",
-                identifier: "unavailable",
-                requiresBridge: false
+                identifier: "unavailable"
             ),
         ]
     }
@@ -646,15 +583,13 @@ enum OnboardingBucketFixtures {
 
     static func hostRowSurface(
         host: CloudDirectoryHostEntry,
-        cloud: CloudSignInModel,
-        appState: AppStateBridge?
+        cloud: CloudSignInModel
     ) -> some View {
         CloudDirectoryHostRow(
             cloud: cloud,
             host: host,
             hostIdLabel: host.shortHostId,
-            onRequestRemove: { _ in },
-            appState: appState
+            onRequestRemove: { _ in }
         )
         .padding(.horizontal, 16)
         .padding(.vertical, 10)

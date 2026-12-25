@@ -103,18 +103,7 @@ struct CloudDeviceManagementTests {
             fake?.activeDeviceCount = 1
         }
         let old = try #require(cloud.directory.activeDevices.first { !$0.isCurrent })
-        let revoke = Task { await cloud.directory.revokeDevice(old) }
-        await fake.waitForDevicesRequest(2)
-        #expect(cloud.directory.revokingDeviceId == "client-old")
-        fake.releaseDevices(
-            0,
-            with: .success(ScriptedDeviceDirectory(
-                devices: [CloudTestFixtures.device(id: "client-current", isCurrent: true)],
-                limit: 2,
-                activeCount: 1
-            ))
-        )
-        await revoke.value
+        await cloud.directory.revokeDevice(old)
 
         #expect(fake.revokedDeviceIds == ["client-old"])
         #expect(
@@ -161,17 +150,7 @@ struct CloudDeviceManagementTests {
             fake.activeDeviceCount = 1
         }
         let old = try #require(cloud.directory.activeDevices.first { !$0.isCurrent })
-        let revoke = Task { await cloud.directory.revokeDevice(old) }
-        await fake.waitForDevicesRequest(2)
-        fake.releaseDevices(
-            0,
-            with: .success(ScriptedDeviceDirectory(
-                devices: [CloudTestFixtures.device(id: "client-current", isCurrent: true)],
-                limit: 2,
-                activeCount: 1
-            ))
-        )
-        await revoke.value
+        await cloud.directory.revokeDevice(old)
 
         #expect(fake.revokedDeviceIds == ["client-old"])
         #expect(fake.connectHostIds.isEmpty, "no pending host, so no automatic connect")
@@ -311,15 +290,7 @@ struct CloudDeviceManagementTests {
             fake?.devices.removeAll { $0.clientId == id }
             fake?.activeDeviceCount = 1
         }
-        let revoke = Task { await cloud.directory.revokeDevice(old) }
-        await fake.waitForDevicesRequest(3)
-
-        // The revocation's post-revoke read finishes first (request 3).
-        fake.releaseDevices(
-            1,
-            with: .success(ScriptedDeviceDirectory(devices: [current], limit: 2, activeCount: 1))
-        )
-        await revoke.value
+        await cloud.directory.revokeDevice(old)
         #expect(cloud.directory.activeDevices.map(\.clientId) == ["client-current"])
         #expect(cloud.directory.activeDeviceCount == 1)
         #expect(opened == ["host-a"])
@@ -646,6 +617,14 @@ struct CloudDeviceManagementWiringTests {
         #expect(
             !row.contains("removeHost"),
             "the host row must never request removal directly"
+        )
+        #expect(
+            row.contains("host.canRemove"),
+            "the removal affordance is Core's projected decision, not Cloud presence"
+        )
+        #expect(
+            !row.contains("if !host.online"),
+            "a computer this device cannot reach must stay removable"
         )
         #expect(
             view.contains("cloud.directory.errorKey"),

@@ -136,6 +136,37 @@ test('a list cursor whose inventory shrank reports a guard mismatch', async () =
   )
 })
 
+test('rejects malformed canonical list cursors as invalid params', async () => {
+  const { call, rows } = makeFixture()
+  const { cursorFor, fingerprint } = await import('../src/session-values.js')
+  const inventory = fingerprint(rows.map(row => row.sessionId))
+  // Each cursor re-encodes canonically, so its shape and types are the only
+  // malformed part. A planted client bug must not be reported as a changed
+  // inventory, which would ask the caller to restart pagination.
+  for (const cursor of [
+    ['list', 123, 0],
+    ['list', 'x', 0],
+    ['list', null, 0],
+    ['list', inventory.slice(1), 0],
+    ['list', inventory, 0, 'extra'],
+    ['list', inventory],
+  ]) {
+    await assert.rejects(
+      call('session.list', { limit: 1, cursor: cursorFor(cursor) }),
+      { code: ERROR.INVALID_PARAMS },
+      JSON.stringify(cursor),
+    )
+  }
+  // A well-formed cursor for an older inventory remains a stale target.
+  const stale = (inventory[0] === '0' ? '1' : '0') + inventory.slice(1)
+  await assert.rejects(call('session.list', { limit: 1, cursor: cursorFor(['list', stale, 0]) }), {
+    code: ERROR.GUARD_MISMATCH,
+  })
+  // A well-formed cursor for the current inventory still paginates.
+  const page = await call('session.list', { limit: 1, cursor: cursorFor(['list', inventory, 0]) })
+  assert.deepEqual(page.items.map(row => row.sessionId), ['session-test'])
+})
+
 test('marks sessions archived by the workspace registry in summaries and full listings', async () => {
   const { call } = makeFixture({}, { workspaceRegistry: { archivedSessionIds: ['session-other'] } })
   const first = await call('session.list', { limit: 1, summary_only: true })
@@ -225,6 +256,26 @@ test('session summaries report native pending input as needing confirmation', as
       [['session-test', expected], ['session-other', expected]],
       `pendingInput ${JSON.stringify(pendingInput)}`,
     )
+  }
+})
+
+test('full and summary listings agree on native pending input', async () => {
+  const { call, state } = makeFixture()
+  for (const [pendingInput, expected] of [
+    [['question'], true],
+    [['approval'], true],
+    [['other'], false],
+    [[], false],
+  ]) {
+    state.pendingInput = pendingInput
+    for (const params of [{ summary_only: true }, {}]) {
+      const page = await call('session.list', params)
+      assert.deepEqual(
+        page.items.map(item => [item.sessionId, item.needs_confirmation]),
+        [['session-test', expected], ['session-other', expected]],
+        `pendingInput ${JSON.stringify(pendingInput)} for ${JSON.stringify(params)}`,
+      )
+    }
   }
 })
 
@@ -388,6 +439,28 @@ test('binds native create, fork, state, and fixed-cut chronological history', as
   })
 })
 
+test('rejects canonical history cursors with a malformed shape', async () => {
+  const { call, session } = makeFixture()
+  const { cursorFor } = await import('../src/session-values.js')
+  const cursor = ['history', session.session_id, 9, 9]
+  assert.deepEqual(await call('session.history', { ...session, cursor: cursorFor(cursor) }), {
+    events: [event(7).event], head_seq: 9, has_more: false,
+  })
+  for (const malformed of [
+    [...cursor, 'extra'],
+    cursor.slice(0, 3),
+    ['history', 123, 9, 9],
+    ['history', session.session_id, '9', 9],
+    ['history', session.session_id, 9.5, 9],
+  ]) {
+    await assert.rejects(
+      call('session.history', { ...session, cursor: cursorFor(malformed) }),
+      { code: ERROR.INVALID_PARAMS },
+      JSON.stringify(malformed),
+    )
+  }
+})
+
 test('an oversized history item is reported as a response size failure', async () => {
   const { call, controller, session } = makeFixture()
   // The Host turns RESPONSE_TOO_LARGE into payload_too_large so a client knows
@@ -450,6 +523,18 @@ test('leaves prompt admission uncertain without a positive acknowledgement', asy
   }
 })
 
+test('session.wait accepts the native all-records after_seq cursor of -1', async () => {
+  // DSH 0.2.2-rc.1 and 0.3 accept afterSeq >= -1 and treat -1 like omission;
+  // session.history already exposes the same forward bound.
+  const { call, session, trace } = makeFixture()
+  const stopped = await call('session.wait', { ...session, timeout_ms: 5, after_seq: -1 })
+  assert.equal(stopped.reason, 'timeout')
+  assert.equal(trace.at(-1)[1].afterSeq, -1)
+  await assert.rejects(call('session.wait', { ...session, timeout_ms: 5, after_seq: -2 }), {
+    code: ERROR.INVALID_PARAMS,
+  })
+})
+
 test('watches provide baselines and isolates resume gaps and disposal to the owning client', async () => {
   const { call, session } = makeFixture()
   const first = []
@@ -474,6 +559,23 @@ test('watches provide baselines and isolates resume gaps and disposal to the own
   peerB.close.abort()
   await setImmediate()
   assert.equal(peerB.cleanups.size, 0)
+})
+
+test('watch resume below the delivered cursor signals a gap instead of dropping snapshot events', async () => {
+  // The opening snapshot carries no records; only a client already at the
+  // baseline cursor can resume without a history refresh.
+  for (const fromSeq of [7, 8]) {
+    const { call, session } = makeFixture()
+    const frames = []
+    const peer = client((...notice) => frames.push(notice))
+    const watch = await call('session.watch', { ...session, from_seq: fromSeq }, peer)
+    await setImmediate()
+    assert.equal(watch.baseline_seq, 9)
+    const gaps = frames.filter(([method]) => method === 'session.gap')
+    assert.equal(gaps.length, 1, `from_seq ${fromSeq}: ${JSON.stringify(frames.map(([method]) => method))}`)
+    assert.equal(gaps[0][1].reason, 'resume_unavailable')
+    assert.equal(gaps[0][1].latest_seq, 9)
+  }
 })
 
 test('Watch links committed content only to the matching native attempt and sequence', async () => {

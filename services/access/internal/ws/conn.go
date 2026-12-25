@@ -411,12 +411,17 @@ func (c *Conn) sendAck(frame Frame) {
 func (c *Conn) writeLoop() {
 	expiry := time.NewTicker(time.Second)
 	defer expiry.Stop()
+	var presenceCache presenceAuthCache
 	for {
 		select {
 		case <-c.closed:
 			return
 		case frame := <-c.send:
 			c.releaseQueued(frame)
+			if !c.deliverable(frame, &presenceCache) {
+				c.dropQueuedDelivery(frame)
+				continue
+			}
 			if !c.writeFrame(frame) {
 				return
 			}
@@ -430,6 +435,86 @@ func (c *Conn) writeLoop() {
 			c.pruneExpiredPending(now)
 		}
 	}
+}
+
+// presenceAuthCache caches direct presence authorization results inside one
+// writeLoop goroutine for the current principal fence epoch, so a burst of
+// queued presence frames after an unrelated revocation does not re-query
+// SQLite once per frame.
+type presenceAuthCache struct {
+	epoch   uint64
+	allowed map[string]bool
+}
+
+// deliverable re-checks a queued frame at final delivery. A delivery carries
+// the recipient's fence epoch from when it was queued; while that epoch is
+// unchanged no revocation has touched this principal and the frame may be
+// written. If the fence moved, the channel must still be subscribed (an
+// unaffected Host scope on a multi-Host Device, or the Host request lane) or,
+// for a direct presence push that is not a subscription, the grant must still
+// authorize it. Anything else was queued for a revoked scope and is dropped
+// before it reaches the transport. A connection whose close began drops queued
+// frames too; only bytes already handed to the socket may still arrive.
+func (c *Conn) deliverable(frame Frame, cache *presenceAuthCache) bool {
+	if c.isClosed() {
+		return false
+	}
+	if frame.Type != TypeDeliver {
+		return true
+	}
+	registry := c.server.registry
+	if registry == nil {
+		return false
+	}
+	currentEpoch := registry.fenceEpoch(c.principal)
+	if frame.deliveryFence == currentEpoch {
+		return true
+	}
+	if registry.subscribed(c, frame.Channel) {
+		return true
+	}
+	if strings.HasPrefix(frame.Channel, devicePresencePrefix) {
+		if cache != nil {
+			if cache.epoch != currentEpoch {
+				cache.epoch = currentEpoch
+				clear(cache.allowed)
+			}
+			if ok, hit := cache.allowed[frame.Channel]; hit {
+				return ok
+			}
+		}
+		// A direct presence push is not a subscription, so re-run the current
+		// durable grant check without touching the read loop's auth cache or
+		// fence state.
+		ok := c.server.authorize(c.context(), c.principal, frame.Channel, DirectionSubscribe) == nil
+		if cache != nil {
+			if cache.allowed == nil {
+				cache.allowed = make(map[string]bool)
+			}
+			cache.allowed[frame.Channel] = ok
+		}
+		return ok
+	}
+	return false
+}
+
+// dropQueuedDelivery removes the pending accounting for one reliable delivery
+// that was dropped before reaching the transport and wakes its publisher with
+// a negative acknowledgement.
+func (c *Conn) dropQueuedDelivery(frame Frame) {
+	if frame.Flags&flagReliable == 0 || frame.MessageID == 0 {
+		return
+	}
+	c.pendingMu.Lock()
+	if pending, ok := c.pending[frame.MessageID]; ok {
+		c.pendBytes.Add(-pending.bytes)
+		delete(c.pending, frame.MessageID)
+	}
+	if waiter, ok := c.ackWaiters[frame.MessageID]; ok {
+		waiter <- false
+		delete(c.ackWaiters, frame.MessageID)
+	}
+	c.pendingMu.Unlock()
 }
 
 func (c *Conn) pingLoop() {
@@ -485,25 +570,28 @@ func (c *Conn) writeFrame(frame Frame) bool {
 }
 
 // deliver enqueues one routed message. Reliable messages carry a fresh message
-// id and stay pending until the peer acknowledges them.
-func (c *Conn) deliver(channel string, body []byte, correlation string, reliable bool, deadline time.Time, errorCode uint32) {
-	c.deliverHinted(channel, body, correlation, reliable, deadline, errorCode, ReplyHint{})
+// id and stay pending until the peer acknowledges them. fence is the principal
+// fence epoch captured while the recipient was selected; a delivery is only
+// written while that epoch still matches or the channel is still authorized.
+func (c *Conn) deliver(fence uint64, channel string, body []byte, correlation string, reliable bool, deadline time.Time, errorCode uint32) {
+	c.deliverHinted(fence, channel, body, correlation, reliable, deadline, errorCode, ReplyHint{})
 }
 
 // deliverHinted is deliver with the optional retryable-reply hint.
-func (c *Conn) deliverHinted(channel string, body []byte, correlation string, reliable bool, deadline time.Time, errorCode uint32, hint ReplyHint) {
-	_, _ = c.deliverFrame(channel, body, correlation, reliable, deadline, errorCode, hint, false)
+func (c *Conn) deliverHinted(fence uint64, channel string, body []byte, correlation string, reliable bool, deadline time.Time, errorCode uint32, hint ReplyHint) {
+	_, _ = c.deliverFrame(fence, channel, body, correlation, reliable, deadline, errorCode, hint, false)
 }
 
 // deliverWithAck delivers one reliable message and returns a channel reporting
 // whether the peer acknowledged it. An expired waiter reports false so the
 // caller fails fast instead of waiting out the full publish timeout.
-func (c *Conn) deliverWithAck(channel string, body []byte, correlation string, reliable bool, deadline time.Time, errorCode uint32, wantAck bool) (<-chan bool, bool) {
-	return c.deliverFrame(channel, body, correlation, reliable, deadline, errorCode, ReplyHint{}, wantAck)
+func (c *Conn) deliverWithAck(fence uint64, channel string, body []byte, correlation string, reliable bool, deadline time.Time, errorCode uint32, wantAck bool) (<-chan bool, bool) {
+	return c.deliverFrame(fence, channel, body, correlation, reliable, deadline, errorCode, ReplyHint{}, wantAck)
 }
 
-func (c *Conn) deliverFrame(channel string, body []byte, correlation string, reliable bool, deadline time.Time, errorCode uint32, hint ReplyHint, wantAck bool) (<-chan bool, bool) {
+func (c *Conn) deliverFrame(fence uint64, channel string, body []byte, correlation string, reliable bool, deadline time.Time, errorCode uint32, hint ReplyHint, wantAck bool) (<-chan bool, bool) {
 	frame := Frame{Type: TypeDeliver, Channel: channel, Body: body, Correlation: correlation, ErrorCode: errorCode, Reason: hint.Reason, RetryAfterMs: hint.RetryAfterMs}
+	frame.deliveryFence = fence
 	var ack chan bool
 	if reliable {
 		frame.MessageID = c.server.nextMessageID()

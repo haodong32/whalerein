@@ -19,14 +19,12 @@ enum CloudModelTestSeam {
         _ model: CloudSignInModel,
         phase: CloudSignInPhase? = nil,
         errorCode: ErrorCode? = nil,
-        directoryError: ErrorCode? = nil,
         authPresented: Bool = false,
         isSigningOut: Bool = false,
         signOutErrorCode: ErrorCode? = nil
     ) {
         model.transientPhase = phase
         model.errorCode = errorCode
-        model.directory.readErrorCode = directoryError
         model.authPresented = authPresented
         model.isSigningOut = isSigningOut
         model.signOutErrorCode = signOutErrorCode

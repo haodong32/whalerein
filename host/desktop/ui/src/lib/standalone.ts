@@ -80,6 +80,16 @@ export const CA_HINT =
 export const DISPLAY_NAME_LIMIT = 120;
 export const CA_PEM_LIMIT_BYTES = 256 * 1024;
 
+/**
+ * Unicode White_Space as Rust's `split_whitespace` classifies it. JavaScript's
+ * `\s` differs in both directions (it matches U+FEFF but not U+0085), so the
+ * explicit set keeps the window and `normalize_display_name` in agreement.
+ */
+const UNICODE_WHITESPACE_RUN =
+  /[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+/g;
+/** Cc category, matching Rust's `char::is_control` after whitespace splitting. */
+const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f]/;
+
 export function enrollmentFailureHint(code: string | null): string {
   return (code && FAILURE_HINTS[code]) || GENERIC_FAILURE_HINT;
 }
@@ -133,9 +143,12 @@ export function serverConfigured(settings: ServiceSettings): boolean {
 }
 
 export function normalizeDisplayName(value: string): string | null {
-  const name = value.trim().replace(/\s+/g, ' ');
-  if (!name || name.length > DISPLAY_NAME_LIMIT) return null;
-  if (/[\u0000-\u001f\u007f]/.test(name)) return null;
+  // Mirror `service::normalize_display_name`: collapse Unicode whitespace to
+  // single spaces, count Unicode scalar values (not UTF-16 code units), and
+  // reject control characters including C1 controls.
+  const name = value.split(UNICODE_WHITESPACE_RUN).filter(Boolean).join(' ');
+  if (!name || Array.from(name).length > DISPLAY_NAME_LIMIT) return null;
+  if (CONTROL_CHARACTERS.test(name)) return null;
   return name;
 }
 

@@ -1076,12 +1076,28 @@ func (c Config) validateS3Storage() []string {
 
 // safeObjectPrefix reports whether a configured S3 prefix is a safe,
 // printable object-key prefix. An empty prefix addresses the bucket root.
+//
+// The provider normalizes and validates the value at startup
+// (s3payload.normalizeConfig -> validPrefix): it trims surrounding whitespace
+// and slashes, then rejects empty or "." path segments and backslashes. The
+// preflight check must refuse every value that constructor would refuse,
+// otherwise -check-config reports "config ok" for a configuration the server
+// rejects before serving (and after touching the database).
 func safeObjectPrefix(prefix string) bool {
 	if strings.HasPrefix(prefix, "/") || strings.Contains(prefix, "..") {
 		return false
 	}
 	for _, char := range prefix {
 		if char < 0x20 || char > 0x7e {
+			return false
+		}
+	}
+	normalized := strings.Trim(strings.TrimSpace(prefix), "/")
+	if normalized == "" {
+		return true
+	}
+	for _, segment := range strings.Split(normalized, "/") {
+		if segment == "" || segment == "." || strings.Contains(segment, "\\") {
 			return false
 		}
 	}

@@ -36,6 +36,7 @@
     <AlertDialog.Overlay class="wr-overlay" />
     <AlertDialog.Content
       class="wr-floating wr-dialog wr-alert-dialog"
+      aria-busy={busy || undefined}
       onOpenAutoFocus={(event) => {
         event.preventDefault();
         cancelButton?.focus();
@@ -59,6 +60,7 @@
         <AlertDialog.Cancel
           bind:ref={cancelButton}
           class="wr-button wr-button--secondary"
+          type="button"
           aria-disabled={busy}
           onclick={(event) => {
             if (busy) event.preventDefault();

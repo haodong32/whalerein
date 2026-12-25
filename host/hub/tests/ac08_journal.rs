@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use whalerein_hub::{
-    DeviceId, Hub, HubConfig, HubError, OperationKind, OperationPayload, OperationTarget,
-    ReceiptState, Rights, RoutedEvent, SourceEvent,
+    DeviceId, Hub, HubConfig, HubError, JournalState, OperationKind, OperationPayload,
+    OperationTarget, ReceiptState, Rights, RoutedEvent, SourceEvent,
 };
 
 use common::*;
@@ -135,6 +135,62 @@ async fn ac08_crash_between_admission_and_receipt_recovers_unknown_without_secon
         .expect("durable row");
     assert_eq!(recovered_again.state, ReceiptState::Unknown);
     assert_eq!(fixture.adapter.execute_count("reg-a"), 0);
+}
+
+/// A real process restart cannot call `Hub::recover` first. The admitted row
+/// itself must be reconciled to `unknown` when the next Hub opens the store,
+/// otherwise a retried command is reported as still in progress forever.
+#[tokio::test]
+async fn ac08_restart_reconciles_an_admitted_command_without_an_explicit_recover() {
+    let gate = Gate::new();
+    let spec = SyntheticInstanceSpec::new("reg-a", "Instance A", "fp-a", isolated_store())
+        .with_send()
+        .with_session(session("native-1", "One", true, true, None))
+        .with_execute_gate(gate.clone());
+    let fixture = fixture(vec![spec]).await;
+    let instance = attach_shared(&fixture, "reg-a").await;
+    let session = session_id(
+        &fixture
+            .hub
+            .sessions(&device(PHONE), &instance.public_id)
+            .expect("sessions"),
+    );
+
+    let hub = fixture.hub.clone();
+    let operation = send_op(&session, "hello", "op-restart-admitted");
+    let task = tokio::spawn(async move { hub.dispatch(&device(PHONE), operation).await });
+    gate.wait_entered().await;
+    task.abort();
+    let _ = task.await;
+
+    // Simulate the Hub process disappearing without any recovery call.
+    fixture.hub.close();
+    let Fixture { dir, hub, adapter } = fixture;
+    drop(hub);
+    drop(adapter);
+
+    let reopened = Hub::open(HubConfig::new(dir.path())).expect("reopen");
+    let row = reopened
+        .command_result(&device(PHONE), "op-restart-admitted")
+        .expect("command result")
+        .expect("durable row");
+    assert_eq!(
+        row.state,
+        JournalState::Unknown,
+        "opening the store after a restart must reconcile an admitted row to unknown"
+    );
+    let duplicate = reopened
+        .dispatch(
+            &device(PHONE),
+            send_op(&session, "hello", "op-restart-admitted"),
+        )
+        .await
+        .expect("duplicate");
+    assert_eq!(
+        duplicate.state,
+        ReceiptState::Unknown,
+        "a duplicate after a restart must report unknown, not still in progress"
+    );
 }
 
 #[tokio::test]
