@@ -7,8 +7,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::app_state::snapshot::{
-    AppDeliveryChoice, AppExportOutcome, AppMessageReference, QuestionAnswerInput, QueueItemAction,
-    SessionCreateRequest, SessionRef,
+    AppDeliveryChoice, AppExportOutcome, AppMessageReference, PushEnvironment, PushPlatform,
+    PushPreferences, QuestionAnswerInput, QueueItemAction, SessionCreateRequest, SessionRef,
 };
 
 /// One cross-platform user intent.
@@ -254,6 +254,43 @@ pub enum AppAction {
     },
     /// Cancel/skip one open pending question batch on the Host.
     CancelQuestion { batch_id: String },
+
+    /// Publish the device's remote push registration.
+    ///
+    /// Core persists the desired state and reconciles it with the Cloud push
+    /// gateway through one durable outbox; a transport failure is retried on
+    /// foreground re-entry, connectivity recovery and the next authoritative
+    /// shell read. Without a Cloud App session this is a safe no-op.
+    /// `device_token: None` clears the registration.
+    SetPushRegistration {
+        platform: PushPlatform,
+        bundle_id: String,
+        environment: PushEnvironment,
+        device_token: Option<String>,
+        push_to_start_token: Option<String>,
+        preferences: PushPreferences,
+    },
+    /// Drop the remote push registration.
+    ///
+    /// Used when the user turns notifications off or the system permission is
+    /// denied/disabled; Core sends the Cloud DELETE and drops local state.
+    ClearPushRegistration,
+    /// Bind the device's single focused Live Activity.
+    ///
+    /// `activity_token: None` unbinds the Cloud row.
+    SetLiveActivityRegistration {
+        session: SessionRef,
+        route_key: String,
+        activity_token: Option<String>,
+        started_at_unix_ms: i64,
+    },
+
+    /// Acknowledge one pending session activity reminder.
+    ///
+    /// Removes the matching [`crate::app_state::SessionAlertEvent`] from the
+    /// shell projection so a shell that already delivered the reminder does not
+    /// deliver it again. Unknown and empty ids are a safe no-op.
+    AckSessionAlert { event_id: String },
 
     /// Load the model catalog and session model for the open conversation.
     LoadModelCatalog,

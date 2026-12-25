@@ -22,6 +22,7 @@
 import Foundation
 import SwiftUI
 import UIKit
+import UserNotifications
 import WhaleReinMobile
 
 @testable import WhaleRein
@@ -268,6 +269,7 @@ enum SettingsBucketFixtures {
         if let hosts { applyHosts(bridge, hosts: hosts) }
         return SettingsView(
             settings: settingsModel(bridge: bridge),
+            notifications: NotificationSettingsBucketFixtures.screenNotificationSettingsModel(),
             diagnostics: diagnosticsModel(bridge: bridge),
             account: nil,
             cloud: cloudModel(
@@ -300,6 +302,7 @@ enum SettingsBucketFixtures {
         applyHosts(bridge, hosts: hosts)
         return SettingsView(
             settings: settingsModel(bridge: bridge),
+            notifications: NotificationSettingsBucketFixtures.screenNotificationSettingsModel(),
             diagnostics: diagnosticsModel(bridge: bridge),
             account: nil,
             cloud: nil,

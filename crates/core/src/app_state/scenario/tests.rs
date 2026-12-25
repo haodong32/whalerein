@@ -322,3 +322,107 @@ mod backend_projection_tests {
         assert!(backend.stop_host_monitor().await.is_ok());
     }
 }
+
+#[cfg(test)]
+mod activity_scenario_tests {
+    use super::super::*;
+    use crate::app_state::snapshot::{
+        ActivityProjection, SessionActivityPhase, StoreScope, StoreSnapshot,
+    };
+
+    const ACTIVITY_SCENARIOS: [(&str, SessionActivityPhase, u32); 6] = [
+        ("activity.running", SessionActivityPhase::Running, 0),
+        (
+            "activity.awaiting-approval",
+            SessionActivityPhase::AwaitingApproval,
+            1,
+        ),
+        (
+            "activity.awaiting-question",
+            SessionActivityPhase::AwaitingQuestion,
+            1,
+        ),
+        ("activity.completed", SessionActivityPhase::Completed, 0),
+        ("activity.failed", SessionActivityPhase::Failed, 0),
+        ("activity.multi-session", SessionActivityPhase::Running, 0),
+    ];
+
+    fn activity(id: &str) -> ActivityProjection {
+        let controller = AppController::for_scenario(id).expect(id);
+        let StoreSnapshot::Conversation(snapshot) = controller.snapshot(StoreScope::Conversation)
+        else {
+            panic!("{id} did not project a conversation snapshot")
+        };
+        snapshot
+            .activity
+            .unwrap_or_else(|| panic!("{id} did not seed an activity projection"))
+    }
+
+    #[test]
+    fn every_activity_scenario_is_listed_and_resolvable() {
+        let summaries = scenario_summaries();
+        for (id, _, _) in ACTIVITY_SCENARIOS {
+            assert!(
+                summaries.iter().any(|summary| summary.id == id),
+                "{id} is missing from scenario_summaries"
+            );
+            let scenario = scenario_by_id(id).expect(id);
+            assert_eq!(scenario.id, id);
+            assert_eq!(scenario.host_id, "host-local");
+            assert!(!scenario.description.is_empty());
+        }
+    }
+
+    #[test]
+    fn activity_scenarios_seed_the_expected_phase_and_labels() {
+        for (id, phase, pending_count) in ACTIVITY_SCENARIOS {
+            let projection = activity(id);
+            assert_eq!(projection.phase, phase, "{id}");
+            assert_eq!(projection.pending_count, pending_count, "{id}");
+            assert_eq!(projection.route_key.len(), 32, "{id}");
+            assert!(projection
+                .route_key
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+            assert_eq!(projection.title, "Ship the activity projection", "{id}");
+            assert_eq!(projection.workspace_label.as_deref(), Some("whalerein"));
+            assert_eq!(projection.host_label, "Local Host");
+            assert_eq!(projection.agent_label.as_deref(), Some("DSH"));
+            assert_eq!(
+                projection.session,
+                SessionRef::new("host-local", "session-activity"),
+                "{id}"
+            );
+            assert_eq!(
+                projection.started_at_unix_ms, projection.updated_at_unix_ms,
+                "{id} seeds one activation instant"
+            );
+        }
+    }
+
+    #[test]
+    fn multi_session_focuses_the_first_session_and_seeding_raises_no_alert() {
+        let controller = AppController::for_scenario("activity.multi-session").expect("controller");
+        let StoreSnapshot::SessionList(list) = controller.snapshot(StoreScope::SessionList) else {
+            panic!("session list")
+        };
+        assert_eq!(list.rows.len(), 2);
+        assert!(list.rows.iter().all(|row| row.running));
+        let StoreSnapshot::Shell(shell) = controller.snapshot(StoreScope::Shell) else {
+            panic!("shell")
+        };
+        assert!(
+            shell.session_alerts.is_empty(),
+            "seeding a brand-new focus is not a transition"
+        );
+        let expected = route_key_for("fingerprint", "session-activity");
+        assert_eq!(activity("activity.multi-session").route_key, expected);
+    }
+
+    /// The scenario Host fingerprint is the same one the CLI contract test
+    /// uses, so the routing key derivation is pinned end to end.
+    fn route_key_for(host_identity: &str, session_id: &str) -> String {
+        let material = format!("whalerein/push-route/v1\n{host_identity}\n{session_id}");
+        crate::util::sha256_hex(material.as_bytes())[..32].to_owned()
+    }
+}

@@ -36,6 +36,7 @@ final class ActivationCoordinator {
         forcing: Bool
     ) {
         clearIdentityScopedFiles()
+        runtime.cleanupIdentityScopedNotifications()
         let alreadyEndedForRevocation = runtime.revokedOverride == true
             || runtime.rootState == .revoked
         guard forcing || !alreadyEndedForRevocation else { return }
@@ -111,6 +112,7 @@ final class ActivationCoordinator {
 
     func projectionDidChange() {
         guard let bridge = runtime.bridge else { return }
+        runtime.notificationsDidChange()
         reconcileLandingProjection()
         reconcilePairingProjection()
         if let cloud = runtime.cloudSignIn, !runtime.isRevoked {
@@ -379,6 +381,7 @@ final class ActivationCoordinator {
         if !preservingStandaloneFlow {
             runtime.discardStandalonePairingSession()
         }
+        runtime.cleanupIdentityScopedNotifications()
         runtime.bridge?.closeConversation()
         runtime.bridge?.stopHostMonitor()
         runtime.activationGeneration &+= 1
@@ -389,6 +392,7 @@ final class ActivationCoordinator {
         runtime.bridge = newBridge
         runtime.bootstrapError = nil
         runtime.activeInstance = target
+        runtime.reconfigureNotificationIdentity()
         runtime.dataDirectory = runtime.environment.dataDirectory
         runtime.didFinishLaunchRestore = false
         runtime.rootState = .restoring

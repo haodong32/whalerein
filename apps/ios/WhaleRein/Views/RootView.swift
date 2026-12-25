@@ -50,6 +50,7 @@ struct RootView: View {
         ))
         .modifier(StandalonePairingSheetModifier(runtime: runtime))
         .modifier(AppNoticeAlert(runtime: runtime))
+        .modifier(NotificationPermissionSheetModifier(runtime: runtime))
         .task {
             #if ENABLE_DEV_TOOLS
             runtime.exitFixtureHandler = onExitFixture
@@ -98,6 +99,7 @@ struct RootView: View {
     private var settingsSheet: some View {
         SettingsView(
             settings: app.settings,
+            notifications: app.notifications,
             diagnostics: app.diagnostics,
             account: app.accountSettings,
             cloud: app.cloudSignIn,

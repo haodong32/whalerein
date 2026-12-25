@@ -18,15 +18,16 @@ use tokio::sync::mpsc;
 
 use super::{
     AttachmentDescriptor, AttachmentRequest, BoxFuture, CachedAgentLookup, CoreBackend,
-    HostMonitorSubscription, RetainedOperation, RetainedOperations, SendFollowResult,
-    SessionSubscription, ShellLoadOptions, ShellStatus,
+    HostMonitorSubscription, LiveActivityRegistrationRequest, PushRegistrationRequest,
+    RetainedOperation, RetainedOperations, SendFollowResult, SessionSubscription, ShellLoadOptions,
+    ShellStatus,
 };
 use crate::app_state::error::AppError;
 use crate::app_state::policy::{operation_status_name, PAIRING_DECISION_TIMEOUT_MS};
 use crate::app_state::snapshot::{
     CloudAccountProfile, CloudAccountSessionInfo, CloudAuthAttemptInfo, CloudClientDeviceInfo,
     CloudClientDeviceState, CloudConnectOutcome, CloudDirectoryHostEntry, CloudHostAccess,
-    CloudSnapshot, LastSessionRef, RecoverySignal,
+    CloudSnapshot, LastSessionRef, PushSnapshot, RecoverySignal,
 };
 
 fn cloud_attempt(value: crate::api::CloudAuthAttempt) -> CloudAuthAttemptInfo {
@@ -164,6 +165,17 @@ impl CoreBackend for LiveCoreBackend {
     #[allow(private_interfaces)]
     fn load_shell_with(&self, options: ShellLoadOptions) -> BoxFuture<'_, CoreResult<ShellStatus>> {
         Box::pin(async move {
+            // A network-capable shell read is also a retry point for a pending
+            // push-registration journal: the authoritative pass is where the
+            // user expects the projection to converge. A local-only read must
+            // stay network-free before its first publish.
+            if options.verify_remote_account {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    self.core.retry_push_registration(),
+                )
+                .await;
+            }
             let report = self
                 .core
                 .status_report_for_shell(options.verify_remote_account, options.probe_hosts)
@@ -272,6 +284,12 @@ impl CoreBackend for LiveCoreBackend {
                 remote_signout_pending: status.remote_signout_pending,
                 device_access,
                 cloud,
+                push: self
+                    .core
+                    .push_registration_status()
+                    .await
+                    .map(PushSnapshot::from)
+                    .unwrap_or_default(),
             })
         })
     }
@@ -1093,6 +1111,56 @@ impl CoreBackend for LiveCoreBackend {
     fn connect_cloud(&self, host_id: &str) -> BoxFuture<'_, CoreResult<CloudConnectOutcome>> {
         let host_id = host_id.to_owned();
         Box::pin(async move { self.core.connect_cloud(&host_id).await.map(cloud_connect) })
+    }
+
+    fn set_push_registration(
+        &self,
+        registration: PushRegistrationRequest,
+    ) -> BoxFuture<'_, CoreResult<PushSnapshot>> {
+        Box::pin(async move {
+            let input = crate::api::PushRegistrationInput {
+                platform: registration.platform.into(),
+                bundle_id: registration.bundle_id,
+                environment: registration.environment.into(),
+                device_token: registration.device_token,
+                push_to_start_token: registration.push_to_start_token,
+                preferences: registration.preferences.into(),
+            };
+            self.core.set_push_registration(input).await.map(Into::into)
+        })
+    }
+
+    fn clear_push_registration(&self) -> BoxFuture<'_, CoreResult<PushSnapshot>> {
+        Box::pin(async move { self.core.clear_push_registration().await.map(Into::into) })
+    }
+
+    fn set_live_activity_registration(
+        &self,
+        binding: LiveActivityRegistrationRequest,
+    ) -> BoxFuture<'_, CoreResult<PushSnapshot>> {
+        Box::pin(async move {
+            let input = crate::api::LiveActivityRegistrationInput {
+                host_id: binding.session.host_id,
+                route_key: binding.route_key,
+                activity_token: binding.activity_token,
+                started_at_unix_ms: binding.started_at_unix_ms,
+            };
+            self.core
+                .set_live_activity_registration(input)
+                .await
+                .map(Into::into)
+        })
+    }
+
+    fn retry_push_registration(&self) -> BoxFuture<'_, CoreResult<PushSnapshot>> {
+        Box::pin(async move { self.core.retry_push_registration().await.map(Into::into) })
+    }
+
+    fn cleanup_push_registration(&self) -> BoxFuture<'_, CoreResult<()>> {
+        Box::pin(async move {
+            self.core.cleanup_push_registration().await;
+            Ok(())
+        })
     }
 
     fn select_default_host(&self, host_id: &str) -> BoxFuture<'_, CoreResult<()>> {

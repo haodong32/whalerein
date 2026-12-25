@@ -111,6 +111,7 @@ fn a_store_snapshot_reports_its_revision_and_scope() {
             history: HistoryView::default(),
             watch: WatchView::default(),
             wait: WaitView::default(),
+            activity: None,
         },
         session_management: SessionManagementSnapshot::default(),
         attachments: AttachmentsSnapshot::default(),

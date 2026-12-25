@@ -5525,6 +5525,48 @@
                   "id": 8
                 }
               }
+            },
+            "SessionAlertPhase": {
+              "values": {
+                "SESSION_ALERT_PHASE_UNSPECIFIED": 0,
+                "SESSION_ALERT_PHASE_RUNNING": 1,
+                "SESSION_ALERT_PHASE_AWAITING_APPROVAL": 2,
+                "SESSION_ALERT_PHASE_AWAITING_QUESTION": 3,
+                "SESSION_ALERT_PHASE_COMPLETED": 4,
+                "SESSION_ALERT_PHASE_FAILED": 5
+              }
+            },
+            "SessionAlertSignal": {
+              "fields": {
+                "host_id": {
+                  "type": "string",
+                  "id": 1
+                },
+                "route_key": {
+                  "type": "string",
+                  "id": 2
+                },
+                "event_id": {
+                  "type": "string",
+                  "id": 3
+                },
+                "phase": {
+                  "type": "SessionAlertPhase",
+                  "id": 4
+                },
+                "pending_count": {
+                  "type": "uint32",
+                  "id": 5
+                },
+                "timestamp_unix_ms": {
+                  "type": "int64",
+                  "id": 6
+                },
+                "relay_version": {
+                  "type": "uint32",
+                  "id": 7
+                }
+              }
             }
           }
         }

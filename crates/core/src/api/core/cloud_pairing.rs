@@ -535,6 +535,8 @@ impl Core {
                 .set_state(host_id, ConnectionState::Disconnected);
         }
         self.save_cloud_pairing(&format!("{key}:state"), &outcome.state)?;
+        // A removed Host can no longer own the device's focused Live Activity.
+        self.clear_push_live_activity_for_host(host_id).await;
         Ok(outcome)
     }
 
@@ -586,6 +588,7 @@ impl Core {
             // retire the local account session before forgetting the local
             // device identity so no stale signed-in state survives.
             let _ = client.end_session_after_installation_revocation().await;
+            self.clear_push_state_local();
             let _ = self.forget_local_device();
         }
         Ok(outcome)
@@ -625,6 +628,8 @@ impl Core {
             .runtime
             .set_state(host_id, ConnectionState::Disconnected);
         self.retire_removed_cloud_host(host_id)?;
+        // A removed Host can no longer own the device's focused Live Activity.
+        self.clear_push_live_activity_for_host(host_id).await;
         Ok(response.state)
     }
 

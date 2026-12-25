@@ -626,4 +626,10 @@ pub struct ConversationSnapshot {
     pub history: HistoryView,
     pub watch: WatchView,
     pub wait: WaitView,
+    /// Authoritative session activity for the open conversation.
+    ///
+    /// `None` when no conversation is open, or while the focused session is
+    /// idle and never ran a turn (historical idle).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<super::ActivityProjection>,
 }

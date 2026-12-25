@@ -16,6 +16,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/whalerein/whalerein/services/access/internal/admission"
+	"github.com/whalerein/whalerein/services/access/internal/alerts"
 	"github.com/whalerein/whalerein/services/access/internal/auth"
 	"github.com/whalerein/whalerein/services/access/internal/clientaddr"
 
@@ -252,6 +253,13 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		if cfg.Drain {
 			controlClient.SetDraining(true)
 		}
+	}
+	// Session alerts share the node bearer and the Cloud base URL of the control
+	// client. They forward only desensitized transitions through a bounded queue,
+	// so they are built exactly when the node has a Cloud control URL.
+	sessionAlertClient, err := newSessionAlertForwarder(cfg, controlClient != nil, logger)
+	if err != nil {
+		return fmt.Errorf("session alert forwarder: %w", err)
 	}
 	var usageMeter *meter.Meter
 	if controlClient != nil && cfg.External.Meter.Enabled {
@@ -642,6 +650,10 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		VerifyReady: verifyReady,
 		Ready:       handleReady,
 		RememberKey: authService.RememberHostAuthorizationKey,
+		// The verified Host principal, not the frame field, is the host id the
+		// Cloud route authorizes. A nil forwarder (no Cloud control
+		// configuration) makes the method a no-op.
+		SessionAlert: sessionAlertClient.Handle,
 	})
 	if err != nil {
 		return err
@@ -790,6 +802,9 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 			if revocationClient != nil {
 				background.Go(func() { revocationClient.Run(runCtx) })
 			}
+			if sessionAlertClient != nil {
+				background.Go(func() { sessionAlertClient.Run(runCtx) })
+			}
 			if wsListener != nil {
 				background.Go(func() {
 					wsReadiness.setServing(true)
@@ -937,4 +952,18 @@ func wsAuthError(err error) error {
 		return ws.ErrUnavailable
 	}
 	return err
+}
+
+// newSessionAlertForwarder builds the bounded Cloud session-alert forwarder
+// only when a Cloud control plane is configured. It shares the node bearer and
+// base URL of the control client.
+func newSessionAlertForwarder(cfg config.Config, cloudConfigured bool, logger *slog.Logger) (*alerts.Client, error) {
+	if !cloudConfigured {
+		return nil, nil
+	}
+	return alerts.New(alerts.Config{
+		BaseURL: cfg.External.ControlURL,
+		Token:   cfg.External.NodeToken,
+		Logger:  logger,
+	})
 }

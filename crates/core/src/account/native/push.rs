@@ -1,0 +1,1123 @@
+//! Durable device push-registration journal.
+//!
+//! The desired registration and its Live Activity binding live in the same
+//! `cloud-app-session` secret document as the pending remote sign-outs, so they
+//! inherit the existing profile lock, durable-retry and identity-scoped
+//! lifecycle instead of adding a second store.
+//!
+//! Every mutation re-reads and re-saves the whole account state under
+//! `account.lock`. A Cloud round trip happens outside that lock; its result is
+//! applied only when the journal revision it was computed from is still current,
+//! so a newer user intent always wins over a stale response.
+//!
+//! Tokens never leave this module through a projection: [`PushRegistrationStatus`]
+//! carries presence booleans and a truncated fingerprint only.
+
+use std::time::{Duration, Instant};
+
+use zeroize::Zeroize;
+
+use super::*;
+use crate::api::{
+    LiveActivityRegistrationInput, PushEnvironment, PushLiveActivityProjection, PushPlatform,
+    PushPreferences, PushRegistrationInput, PushRegistrationProjection, PushRegistrationStatus,
+};
+use whalerein_cloud_account::push::{
+    valid_push_token, valid_route_key, LiveActivityRegistration as WireLiveActivity,
+    PushEnvironment as WireEnvironment, PushPlatform as WirePlatform, PushPreferences as WirePrefs,
+    PushRegistration as WireRegistration,
+};
+
+/// Upper bound on one background sync leg inside the durable retry.
+const PUSH_SYNC_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Per-event switches persisted with the desired registration.
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct StoredPreferences {
+    #[serde(default)]
+    alerts_enabled: bool,
+    #[serde(default)]
+    approvals_enabled: bool,
+    #[serde(default)]
+    completion_enabled: bool,
+    #[serde(default)]
+    live_activities_enabled: bool,
+}
+
+/// One desired push registration persisted before any Cloud request.
+///
+/// The token strings are cleared on drop; only the stored secret document ever
+/// holds their plaintext beyond the dispatch that produced it.
+#[derive(Clone, Serialize, Deserialize)]
+struct DesiredRegistration {
+    platform: String,
+    bundle_id: String,
+    environment: String,
+    device_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    push_to_start_token: Option<String>,
+    #[serde(default)]
+    preferences: StoredPreferences,
+}
+
+impl Drop for DesiredRegistration {
+    fn drop(&mut self) {
+        self.device_token.zeroize();
+        if let Some(token) = self.push_to_start_token.as_mut() {
+            token.zeroize();
+        }
+    }
+}
+
+impl DesiredRegistration {
+    fn from_input(input: PushRegistrationInput) -> CoreResult<Self> {
+        let Some(device_token) = input.device_token else {
+            return Err(CoreError::InvalidInput(
+                "a push registration requires a device token".into(),
+            ));
+        };
+        if !valid_push_token(&device_token) {
+            return Err(CoreError::InvalidInput(
+                "device token is not lowercase hexadecimal".into(),
+            ));
+        }
+        if input.bundle_id.is_empty()
+            || input.bundle_id.len() > 255
+            || !input
+                .bundle_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        {
+            return Err(CoreError::InvalidInput(
+                "bundle id is not a valid reverse-DNS identifier".into(),
+            ));
+        }
+        if input
+            .push_to_start_token
+            .as_deref()
+            .is_some_and(|token| !valid_push_token(token))
+        {
+            return Err(CoreError::InvalidInput(
+                "push-to-start token is not lowercase hexadecimal".into(),
+            ));
+        }
+        Ok(Self {
+            platform: input.platform.as_str().to_owned(),
+            bundle_id: input.bundle_id,
+            environment: input.environment.as_str().to_owned(),
+            device_token,
+            push_to_start_token: input.push_to_start_token,
+            preferences: StoredPreferences {
+                alerts_enabled: input.preferences.alerts_enabled,
+                approvals_enabled: input.preferences.approvals_enabled,
+                completion_enabled: input.preferences.completion_enabled,
+                live_activities_enabled: input.preferences.live_activities_enabled,
+            },
+        })
+    }
+
+    fn wire(&self) -> CoreResult<WireRegistration> {
+        let platform = PushPlatform::parse(&self.platform)
+            .ok_or_else(|| CoreError::Internal("stored push platform is invalid".into()))?;
+        let environment = PushEnvironment::parse(&self.environment)
+            .ok_or_else(|| CoreError::Internal("stored APNs environment is invalid".into()))?;
+        Ok(WireRegistration {
+            platform: match platform {
+                PushPlatform::Ios => WirePlatform::Ios,
+                PushPlatform::Android => WirePlatform::Android,
+            },
+            bundle_id: self.bundle_id.clone(),
+            apns_env: match environment {
+                PushEnvironment::Sandbox => WireEnvironment::Sandbox,
+                PushEnvironment::Production => WireEnvironment::Production,
+            },
+            device_token: self.device_token.clone(),
+            push_to_start_token: self.push_to_start_token.clone(),
+            preferences: WirePrefs {
+                alerts_enabled: self.preferences.alerts_enabled,
+                approvals_enabled: self.preferences.approvals_enabled,
+                completion_enabled: self.preferences.completion_enabled,
+                live_activities_enabled: self.preferences.live_activities_enabled,
+            },
+        })
+    }
+}
+
+/// One desired focused Live Activity binding persisted before any Cloud request.
+#[derive(Clone, Serialize, Deserialize)]
+struct DesiredLiveActivity {
+    host_id: String,
+    route_key: String,
+    activity_token: String,
+    #[serde(default)]
+    started_at_unix_ms: i64,
+}
+
+impl Drop for DesiredLiveActivity {
+    fn drop(&mut self) {
+        self.activity_token.zeroize();
+    }
+}
+
+impl DesiredLiveActivity {
+    fn from_input(input: LiveActivityRegistrationInput) -> CoreResult<Self> {
+        let Some(activity_token) = input.activity_token else {
+            return Err(CoreError::InvalidInput(
+                "a Live Activity binding requires an activity token".into(),
+            ));
+        };
+        if input.host_id.is_empty() || input.host_id.len() > 128 {
+            return Err(CoreError::InvalidInput(
+                "host id is not a valid identifier".into(),
+            ));
+        }
+        if !valid_route_key(&input.route_key) {
+            return Err(CoreError::InvalidInput(
+                "route key is not 32 lowercase hexadecimal characters".into(),
+            ));
+        }
+        if !valid_push_token(&activity_token) {
+            return Err(CoreError::InvalidInput(
+                "activity token is not lowercase hexadecimal".into(),
+            ));
+        }
+        Ok(Self {
+            host_id: input.host_id,
+            route_key: input.route_key,
+            activity_token,
+            started_at_unix_ms: input.started_at_unix_ms,
+        })
+    }
+
+    fn wire(&self) -> WireLiveActivity {
+        WireLiveActivity {
+            host_id: self.host_id.clone(),
+            route_key: self.route_key.clone(),
+            activity_token: self.activity_token.clone(),
+            started_at_unix_ms: self.started_at_unix_ms,
+        }
+    }
+}
+
+/// Durable push journal stored inside the account secret document.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(super) struct PushState {
+    /// Monotone journal revision guarding stale Cloud results.
+    #[serde(default)]
+    revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    registration: Option<DesiredRegistration>,
+    #[serde(default)]
+    registration_pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    live_activity: Option<DesiredLiveActivity>,
+    #[serde(default)]
+    live_activity_pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_error_code: Option<String>,
+    /// Account scope (`issuer\nsubject\nworkspace`) the journal belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account_scope: Option<String>,
+}
+
+impl PushState {
+    /// Stamp the journal with the account scope that owns it.
+    pub(super) fn set_account_scope(&mut self, scope: String) {
+        if self.account_scope.as_deref() != Some(scope.as_str()) {
+            self.account_scope = Some(scope);
+            self.bump();
+        }
+    }
+
+    fn bump(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub(super) fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn is_empty(&self) -> bool {
+        self.registration.is_none()
+            && !self.registration_pending
+            && self.live_activity.is_none()
+            && !self.live_activity_pending
+    }
+}
+
+/// Content-free projection of one journal snapshot.
+fn projection(state: &PushState) -> PushRegistrationStatus {
+    PushRegistrationStatus {
+        registration: state
+            .registration
+            .as_ref()
+            .map(|registration| PushRegistrationProjection {
+                platform: registration.platform.clone(),
+                bundle_id: registration.bundle_id.clone(),
+                environment: registration.environment.clone(),
+                has_device_token: !registration.device_token.is_empty(),
+                has_push_to_start_token: registration
+                    .push_to_start_token
+                    .as_deref()
+                    .is_some_and(|token| !token.is_empty()),
+                device_token_fingerprint: token_fingerprint(&registration.device_token),
+                preferences: PushPreferences {
+                    alerts_enabled: registration.preferences.alerts_enabled,
+                    approvals_enabled: registration.preferences.approvals_enabled,
+                    completion_enabled: registration.preferences.completion_enabled,
+                    live_activities_enabled: registration.preferences.live_activities_enabled,
+                },
+            }),
+        sync_pending: state.registration_pending || state.live_activity_pending,
+        last_error_code: state.last_error_code.clone(),
+        live_activity: state
+            .live_activity
+            .as_ref()
+            .map(|binding| PushLiveActivityProjection {
+                host_id: binding.host_id.clone(),
+                route_key: binding.route_key.clone(),
+                has_activity_token: !binding.activity_token.is_empty(),
+                started_at_unix_ms: binding.started_at_unix_ms,
+            }),
+    }
+}
+
+/// Truncated, non-reversible token fingerprint for support correlation.
+fn token_fingerprint(token: &str) -> String {
+    crate::util::sha256_hex(token.as_bytes())[..8].to_owned()
+}
+
+/// Account scope identity the journal belongs to.
+pub(super) fn scope_key(session: &Session) -> String {
+    account_scope(&session.verified)
+}
+
+/// Account scope identity of one verified account binding.
+pub(super) fn account_scope(account: &SignedInAccount) -> String {
+    format!(
+        "{}\n{}\n{}",
+        account.account.issuer, account.account.subject, account.workspace.id
+    )
+}
+
+impl AccountClient {
+    /// Read the persisted registration projection without any network call.
+    pub(crate) fn push_status(&self) -> CoreResult<PushRegistrationStatus> {
+        Ok(projection(&load_state(&self.secrets)?.push))
+    }
+
+    /// The retained App-session credential plus the account scope it belongs
+    /// to, or `None` when there is no usable session.
+    fn push_credential(&self) -> CoreResult<Option<(String, String)>> {
+        let state = load_state(&self.secrets)?;
+        let Some(session) = state.active else {
+            return Ok(None);
+        };
+        if session.expires <= unix_now() || session.proof_key.is_empty() {
+            return Ok(None);
+        }
+        verify_bound_scope(&self.instance, &session.verified)?;
+        Ok(Some((session.credential.clone(), scope_key(&session))))
+    }
+
+    /// Persist one desired registration (or its removal) and try to sync it.
+    ///
+    /// Without a usable Cloud App session this is a safe no-op: a token cannot
+    /// be attributed to an account, so nothing is stored and no request is made.
+    pub(crate) async fn set_push_registration(
+        &self,
+        device_id: &str,
+        input: Option<PushRegistrationInput>,
+    ) -> CoreResult<PushRegistrationStatus> {
+        let Some((_, scope)) = self.push_credential()? else {
+            return Ok(PushRegistrationStatus::default());
+        };
+        let desired = input.map(DesiredRegistration::from_input).transpose()?;
+        self.mutate_push(|push| {
+            if push.account_scope.as_deref() != Some(scope.as_str()) {
+                push.clear();
+            }
+            push.account_scope = Some(scope);
+            push.registration = desired;
+            push.registration_pending = true;
+            push.last_error_code = None;
+            push.bump();
+        })
+        .await?;
+        self.flush_push_registration(device_id).await
+    }
+
+    /// Persist a Live Activity binding or unbind it, then try to sync.
+    ///
+    /// `binding: None` unbinds the device's focused activity. Safe no-op without
+    /// a usable Cloud App session, matching the push-registration contract.
+    pub(crate) async fn set_live_activity_registration(
+        &self,
+        device_id: &str,
+        session_scope: &str,
+        input: Option<LiveActivityRegistrationInput>,
+    ) -> CoreResult<PushRegistrationStatus> {
+        let _ = session_scope;
+        let Some((_, scope)) = self.push_credential()? else {
+            return Ok(PushRegistrationStatus::default());
+        };
+        let desired = input.map(DesiredLiveActivity::from_input).transpose()?;
+        self.mutate_push(|push| {
+            if push.account_scope.as_deref() != Some(scope.as_str()) {
+                push.clear();
+            }
+            push.account_scope = Some(scope);
+            push.live_activity = desired;
+            push.live_activity_pending = true;
+            push.last_error_code = None;
+            push.bump();
+        })
+        .await?;
+        self.flush_push_registration(device_id).await
+    }
+
+    /// Retry every pending journal leg. Idempotent and safe to call repeatedly.
+    pub(crate) async fn retry_push_registration(
+        &self,
+        device_id: &str,
+    ) -> CoreResult<PushRegistrationStatus> {
+        let pending = {
+            let push = load_state(&self.secrets)?.push;
+            push.registration_pending || push.live_activity_pending
+        };
+        if !pending {
+            return self.push_status();
+        }
+        self.flush_push_registration(device_id).await
+    }
+
+    /// Best-effort remote cleanup before the identity that owned the
+    /// registration goes away, followed by dropping the local journal.
+    ///
+    /// A transport failure never blocks the identity transition: Cloud also
+    /// clears the row when the device installation is revoked, and a stale row
+    /// is bounded by APNs rejecting an unknown token.
+    pub(crate) async fn cleanup_push_registration(
+        &self,
+        device_id: Option<&str>,
+    ) -> CoreResult<()> {
+        if load_state(&self.secrets)?.push.is_empty() {
+            return Ok(());
+        }
+        if let Some(device_id) = device_id {
+            if let Ok(Some((credential, _))) = self.push_credential() {
+                if let Ok(api) = self.account_api() {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        api.delete_push_token(&credential, device_id),
+                    )
+                    .await;
+                }
+            }
+        }
+        self.clear_push_state_local()
+    }
+
+    /// Drop the local journal under the profile lock without any network call.
+    pub(crate) fn clear_push_state_local(&self) -> CoreResult<()> {
+        let _lock = self.lock_push_state_sync()?;
+        let mut state = load_state(&self.secrets)?;
+        if state.push.is_empty() {
+            return Ok(());
+        }
+        state.push.clear();
+        self.save(&state)
+    }
+
+    /// Clear the focused Live Activity binding when its Host is removed.
+    pub(crate) async fn clear_live_activity_for_host(
+        &self,
+        device_id: &str,
+        host_id: &str,
+    ) -> CoreResult<PushRegistrationStatus> {
+        let matching = load_state(&self.secrets)?
+            .push
+            .live_activity
+            .as_ref()
+            .is_some_and(|binding| binding.host_id == host_id);
+        if !matching {
+            return self.push_status();
+        }
+        self.mutate_push(|push| {
+            push.live_activity = None;
+            push.live_activity_pending = true;
+            push.bump();
+        })
+        .await?;
+        self.flush_push_registration(device_id).await
+    }
+
+    /// Mutate the journal under the profile lock and persist it.
+    async fn mutate_push(&self, mutate: impl FnOnce(&mut PushState)) -> CoreResult<()> {
+        let _lock = self.lock("account.lock").await?;
+        let mut state = load_state(&self.secrets)?;
+        mutate(&mut state.push);
+        self.save(&state)
+    }
+
+    /// Reconcile every pending leg with the Cloud push gateway.
+    async fn flush_push_registration(&self, device_id: &str) -> CoreResult<PushRegistrationStatus> {
+        let Some((credential, scope)) = self.push_credential()? else {
+            return self.push_status();
+        };
+        let api = self.account_api()?;
+
+        let registration = load_state(&self.secrets)?.push;
+        if registration.registration_pending {
+            if registration.account_scope.as_deref() != Some(scope.as_str()) {
+                // The journal belongs to another account; drop it instead of
+                // applying it under the wrong workspace.
+                self.clear_push_state_local()?;
+                return self.push_status();
+            }
+            let result = match registration.registration.clone() {
+                Some(desired) => {
+                    let wire = desired.wire()?;
+                    tokio::time::timeout(
+                        PUSH_SYNC_TIMEOUT,
+                        api.put_push_token(&credential, device_id, &wire),
+                    )
+                    .await
+                    .unwrap_or(Err(AccountError::Timeout))
+                }
+                None => tokio::time::timeout(
+                    PUSH_SYNC_TIMEOUT,
+                    api.delete_push_token(&credential, device_id),
+                )
+                .await
+                .unwrap_or(Err(AccountError::Timeout)),
+            };
+            self.settle_registration(registration.revision, result)
+                .await?;
+        }
+
+        let live = load_state(&self.secrets)?.push;
+        if live.live_activity_pending {
+            let result = match live.live_activity.clone() {
+                Some(binding) => {
+                    let wire = binding.wire();
+                    tokio::time::timeout(
+                        PUSH_SYNC_TIMEOUT,
+                        api.put_live_activity(&credential, device_id, &wire),
+                    )
+                    .await
+                    .unwrap_or(Err(AccountError::Timeout))
+                }
+                None => tokio::time::timeout(
+                    PUSH_SYNC_TIMEOUT,
+                    api.delete_live_activity(&credential, device_id),
+                )
+                .await
+                .unwrap_or(Err(AccountError::Timeout)),
+            };
+            self.settle_live_activity(live.revision, result).await?;
+        }
+
+        self.push_status()
+    }
+
+    /// Apply one push-registration result to the journal revision it was
+    /// computed from. A newer intent supersedes the result.
+    async fn settle_registration(
+        &self,
+        revision: u64,
+        result: Result<(), AccountError>,
+    ) -> CoreResult<()> {
+        let _lock = self.lock("account.lock").await?;
+        let mut state = load_state(&self.secrets)?;
+        if state.push.revision != revision || !state.push.registration_pending {
+            return Ok(());
+        }
+        match result {
+            Ok(()) => {
+                state.push.registration_pending = false;
+                state.push.last_error_code = None;
+            }
+            Err(error @ (AccountError::Timeout | AccountError::Unavailable)) => {
+                state.push.last_error_code = Some(sync_error_code(&error).to_owned());
+            }
+            Err(error @ (AccountError::Unauthorized | AccountError::SessionExpired)) => {
+                // Keep the desired state so a fresh sign-in can flush it; the
+                // shell still reports that remote delivery is not ready.
+                state.push.last_error_code = Some(sync_error_code(&error).to_owned());
+            }
+            Err(error @ (AccountError::NotFound | AccountError::InvalidInput(_))) => {
+                // A definitive rejection can never converge by replaying it.
+                state.push.registration = None;
+                state.push.registration_pending = false;
+                state.push.last_error_code = Some(sync_error_code(&error).to_owned());
+            }
+            Err(error @ AccountError::Protocol) => {
+                state.push.registration_pending = false;
+                state.push.last_error_code = Some(sync_error_code(&error).to_owned());
+            }
+        }
+        self.save(&state)
+    }
+
+    /// Apply one Live Activity result to the journal revision it was computed
+    /// from.
+    async fn settle_live_activity(
+        &self,
+        revision: u64,
+        result: Result<(), AccountError>,
+    ) -> CoreResult<()> {
+        let _lock = self.lock("account.lock").await?;
+        let mut state = load_state(&self.secrets)?;
+        if state.push.revision != revision || !state.push.live_activity_pending {
+            return Ok(());
+        }
+        match result {
+            Ok(()) => {
+                state.push.live_activity_pending = false;
+                state.push.last_error_code = None;
+            }
+            Err(error @ (AccountError::Timeout | AccountError::Unavailable)) => {
+                state.push.last_error_code = Some(sync_error_code(&error).to_owned());
+            }
+            Err(error @ (AccountError::Unauthorized | AccountError::SessionExpired)) => {
+                state.push.last_error_code = Some(sync_error_code(&error).to_owned());
+            }
+            Err(error @ (AccountError::NotFound | AccountError::InvalidInput(_))) => {
+                state.push.live_activity = None;
+                state.push.live_activity_pending = false;
+                state.push.last_error_code = Some(sync_error_code(&error).to_owned());
+            }
+            Err(error @ AccountError::Protocol) => {
+                state.push.live_activity_pending = false;
+                state.push.last_error_code = Some(sync_error_code(&error).to_owned());
+            }
+        }
+        self.save(&state)
+    }
+
+    /// Synchronous best-effort journal lock for identity-reset paths that are
+    /// not async (forget/revoke are already holding the profile locks).
+    fn lock_push_state_sync(&self) -> CoreResult<Option<ProfileLock>> {
+        let directory = self.instance.runtime_dir();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match ProfileLock::try_acquire(&directory, "account.lock") {
+                Ok(lock) => return Ok(Some(lock)),
+                Err(error) if retryable_admission_error(&error) => {
+                    if Instant::now() >= deadline {
+                        return Ok(None);
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => return Ok(None),
+            }
+        }
+    }
+}
+
+/// Content-free code for one failed sync leg.
+fn sync_error_code(error: &AccountError) -> &'static str {
+    match error {
+        AccountError::Unauthorized | AccountError::SessionExpired => "authentication_required",
+        AccountError::Timeout => "timeout",
+        AccountError::Protocol => "protocol",
+        AccountError::NotFound => "rejected",
+        AccountError::InvalidInput(_) => "rejected",
+        AccountError::Unavailable => "unavailable",
+    }
+}
+
+/// Drop the persisted push journal for an identity that is being forgotten.
+///
+/// `forget`/`revoke` are synchronous; the remote row is cleared by the Cloud
+/// device-revocation path, so this only removes the local journal.
+pub(crate) fn clear_push_state_now(
+    instance: Option<&Arc<Instance>>,
+    secrets: &Arc<dyn SecretStore>,
+) -> CoreResult<()> {
+    let Some(_instance) = instance else {
+        return Ok(());
+    };
+    let mut state = load_state(secrets)?;
+    if state.push.is_empty() {
+        return Ok(());
+    }
+    state.push.clear();
+    let bytes = Zeroizing::new(
+        serde_json::to_vec(&state)
+            .map_err(|_| CoreError::Internal("could not encode account state".into()))?,
+    );
+    secrets.save(ACCOUNT_SESSION, &bytes)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::test_support::{MockResponse, MockServer};
+    use crate::api::{ClientConfig, ClientService, MemorySecretStore};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn preferences() -> PushPreferences {
+        PushPreferences {
+            alerts_enabled: true,
+            approvals_enabled: true,
+            completion_enabled: false,
+            live_activities_enabled: true,
+        }
+    }
+
+    fn token(byte: &str) -> String {
+        // Synthetic lowercase-hex fixture; never a real APNs token.
+        format!("{byte}{byte}{byte}{byte}")
+    }
+
+    fn push_input(device_token: &str) -> PushRegistrationInput {
+        PushRegistrationInput {
+            platform: PushPlatform::Ios,
+            bundle_id: "com.whalerein.ios".to_owned(),
+            environment: PushEnvironment::Sandbox,
+            device_token: Some(device_token.to_owned()),
+            push_to_start_token: Some(token("ab")),
+            preferences: preferences(),
+        }
+    }
+
+    fn instance(root: &std::path::Path) -> Arc<Instance> {
+        let path = root.join("cloud.toml");
+        Instance::write(
+            &path,
+            &ClientConfig::new(ClientService::WhaleReinCloud, "app"),
+        )
+        .unwrap();
+        Arc::new(Instance::open(&path).unwrap())
+    }
+
+    fn signed_in_account(client: &AccountClient) -> SignedInAccount {
+        SignedInAccount {
+            account: AccountIdentity {
+                id: "account-1".to_owned(),
+                email: String::new(),
+                issuer: client
+                    .instance
+                    .cloud
+                    .as_ref()
+                    .unwrap()
+                    .definition
+                    .issuer
+                    .clone()
+                    .unwrap(),
+                subject: "subject-1".to_owned(),
+            },
+            workspace: AccountWorkspace {
+                id: "workspace-1".to_owned(),
+            },
+        }
+    }
+
+    fn active_session(client: &AccountClient, account: SignedInAccount) -> Session {
+        client.instance.bind_account(&account.scope()).unwrap();
+        Session {
+            id: "session-1".to_owned(),
+            credential: "credential-1".to_owned(),
+            revocation: "revocation-1".to_owned(),
+            expires: u64::MAX,
+            verified: account,
+            regional: None,
+            proof_key: "proof".to_owned(),
+        }
+    }
+
+    async fn client_with_state(
+        root: &std::path::Path,
+        server: &MockServer,
+    ) -> (AccountClient, Arc<dyn SecretStore>) {
+        let instance = instance(root);
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let mut client = AccountClient::for_instance(instance, secrets.clone(), true, None)
+            .await
+            .unwrap();
+        client.api = server.url();
+        client.issuer = server.url().join("oidc").unwrap();
+        let account = signed_in_account(&client);
+        client
+            .save(&AccountState {
+                active: Some(active_session(&client, account)),
+                ..AccountState::default()
+            })
+            .unwrap();
+        (client, secrets)
+    }
+
+    /// The real account scope string of one test client.
+    #[allow(dead_code)]
+    fn scope(client: &AccountClient) -> String {
+        let state = load_state(&client.secrets).unwrap();
+        scope_key(state.active.as_ref().unwrap())
+    }
+
+    #[tokio::test]
+    async fn set_push_registration_persists_and_projects_presence_only() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let counter_for_server = Arc::clone(&counter);
+        let server = MockServer::start(Arc::new(move |_request| {
+            counter_for_server.fetch_add(1, Ordering::SeqCst);
+            MockResponse::empty(204)
+        }))
+        .await;
+        let root = tempfile::tempdir().unwrap();
+        let (client, _secrets) = client_with_state(root.path(), &server).await;
+
+        let status = client
+            .set_push_registration("device-1", Some(push_input(&token("cd"))))
+            .await
+            .unwrap();
+        let registration = status.registration.clone().expect("persisted registration");
+        assert_eq!(registration.platform, "ios");
+        assert_eq!(registration.bundle_id, "com.whalerein.ios");
+        assert_eq!(registration.environment, "sandbox");
+        assert!(registration.has_device_token);
+        assert!(registration.has_push_to_start_token);
+        assert_eq!(registration.device_token_fingerprint.len(), 8);
+        assert!(!status.sync_pending, "204 settles the journal");
+        assert!(status.last_error_code.is_none());
+        assert!(status.registration_ready());
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+
+        // The projection never carries the token.
+        let rendered = serde_json::to_string(&status).unwrap();
+        assert!(!rendered.contains(&token("cd")));
+        assert!(!rendered.contains(&token("ab")));
+
+        // A second identical set is idempotent and still flushes once.
+        let status = client
+            .set_push_registration("device-1", Some(push_input(&token("cd"))))
+            .await
+            .unwrap();
+        assert!(status.registration_ready());
+        assert_eq!(counter.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn retryable_failures_keep_the_outbox_pending() {
+        let server = MockServer::start(Arc::new(|_request| MockResponse::empty(503))).await;
+        let root = tempfile::tempdir().unwrap();
+        let (client, _secrets) = client_with_state(root.path(), &server).await;
+
+        let status = client
+            .set_push_registration("device-1", Some(push_input(&token("ef"))))
+            .await
+            .unwrap();
+        assert!(status.registration.is_some());
+        assert!(status.sync_pending);
+        assert_eq!(status.last_error_code.as_deref(), Some("unavailable"));
+        assert!(!status.registration_ready());
+    }
+
+    #[tokio::test]
+    async fn definitive_rejections_drop_the_desired_registration() {
+        let server = MockServer::start(Arc::new(|_request| MockResponse::empty(404))).await;
+        let root = tempfile::tempdir().unwrap();
+        let (client, _secrets) = client_with_state(root.path(), &server).await;
+
+        let status = client
+            .set_push_registration("device-1", Some(push_input(&token("12"))))
+            .await
+            .unwrap();
+        assert!(status.registration.is_none());
+        assert!(!status.sync_pending);
+        assert_eq!(status.last_error_code.as_deref(), Some("rejected"));
+    }
+
+    #[tokio::test]
+    async fn clear_push_registration_sends_delete_and_drops_local_state() {
+        let deleted = Arc::new(AtomicUsize::new(0));
+        let deleted_for_server = Arc::clone(&deleted);
+        let server = MockServer::start(Arc::new(move |request| {
+            if request.method == "DELETE" {
+                deleted_for_server.fetch_add(1, Ordering::SeqCst);
+            }
+            MockResponse::empty(204)
+        }))
+        .await;
+        let root = tempfile::tempdir().unwrap();
+        let (client, _secrets) = client_with_state(root.path(), &server).await;
+        client
+            .set_push_registration("device-1", Some(push_input(&token("34"))))
+            .await
+            .unwrap();
+
+        let status = client
+            .set_push_registration("device-1", None)
+            .await
+            .unwrap();
+        assert!(status.registration.is_none());
+        assert!(!status.sync_pending);
+        assert_eq!(deleted.load(Ordering::SeqCst), 1);
+        assert!(!status.registration_ready());
+    }
+
+    #[tokio::test]
+    async fn live_activity_binding_binds_and_unbinds() {
+        let server = MockServer::start(Arc::new(|_request| MockResponse::empty(204))).await;
+        let root = tempfile::tempdir().unwrap();
+        let (client, _secrets) = client_with_state(root.path(), &server).await;
+
+        let binding = LiveActivityRegistrationInput {
+            host_id: "host-1".to_owned(),
+            route_key: "a".repeat(32),
+            activity_token: Some(token("56")),
+            started_at_unix_ms: 1_000,
+        };
+        let status = client
+            .set_live_activity_registration("device-1", "", Some(binding))
+            .await
+            .unwrap();
+        let live = status.live_activity.expect("binding projection");
+        assert_eq!(live.host_id, "host-1");
+        assert_eq!(live.route_key, "a".repeat(32));
+        assert!(live.has_activity_token);
+        assert_eq!(live.started_at_unix_ms, 1_000);
+
+        let status = client
+            .set_live_activity_registration("device-1", "", None)
+            .await
+            .unwrap();
+        assert!(status.live_activity.is_none());
+        assert!(!status.sync_pending);
+    }
+
+    #[tokio::test]
+    async fn host_removal_clears_only_the_matching_binding() {
+        let server = MockServer::start(Arc::new(|_request| MockResponse::empty(204))).await;
+        let root = tempfile::tempdir().unwrap();
+        let (client, _secrets) = client_with_state(root.path(), &server).await;
+        let binding = LiveActivityRegistrationInput {
+            host_id: "host-1".to_owned(),
+            route_key: "b".repeat(32),
+            activity_token: Some(token("78")),
+            started_at_unix_ms: 1,
+        };
+        client
+            .set_live_activity_registration("device-1", "", Some(binding))
+            .await
+            .unwrap();
+
+        // A different Host leaves the focus alone.
+        let status = client
+            .clear_live_activity_for_host("device-1", "host-2")
+            .await
+            .unwrap();
+        assert!(status.live_activity.is_some());
+
+        let status = client
+            .clear_live_activity_for_host("device-1", "host-1")
+            .await
+            .unwrap();
+        assert!(status.live_activity.is_none());
+        assert!(!status.sync_pending);
+    }
+
+    #[tokio::test]
+    async fn no_cloud_session_is_a_safe_no_op() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let counter_for_server = Arc::clone(&counter);
+        let server = MockServer::start(Arc::new(move |_request| {
+            counter_for_server.fetch_add(1, Ordering::SeqCst);
+            MockResponse::empty(204)
+        }))
+        .await;
+        let instance = instance(tempfile::tempdir().unwrap().path());
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let mut client = AccountClient::for_instance(instance, secrets, true, None)
+            .await
+            .unwrap();
+        client.api = server.url();
+        client.issuer = server.url().join("oidc").unwrap();
+
+        let status = client
+            .set_push_registration("device-1", Some(push_input(&token("9a"))))
+            .await
+            .unwrap();
+        assert!(status.registration.is_none());
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn invalid_inputs_are_rejected_before_any_request() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let counter_for_server = Arc::clone(&counter);
+        let server = MockServer::start(Arc::new(move |_request| {
+            counter_for_server.fetch_add(1, Ordering::SeqCst);
+            MockResponse::empty(204)
+        }))
+        .await;
+        let root = tempfile::tempdir().unwrap();
+        let (client, _secrets) = client_with_state(root.path(), &server).await;
+
+        for input in [
+            push_input("NOT-HEX"),
+            push_input("abc"),
+            PushRegistrationInput {
+                device_token: None,
+                ..push_input(&token("bc"))
+            },
+            PushRegistrationInput {
+                bundle_id: "bad bundle".to_owned(),
+                ..push_input(&token("de"))
+            },
+        ] {
+            let error = client
+                .set_push_registration("device-1", Some(input))
+                .await
+                .unwrap_err();
+            assert!(matches!(error, CoreError::InvalidInput(_)), "{error}");
+        }
+        let binding = LiveActivityRegistrationInput {
+            host_id: "host-1".to_owned(),
+            route_key: "short".to_owned(),
+            activity_token: Some(token("f0")),
+            started_at_unix_ms: 1,
+        };
+        let error = client
+            .set_live_activity_registration("device-1", "", Some(binding))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, CoreError::InvalidInput(_)));
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn account_switch_drops_a_journal_from_another_scope() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let counter_for_server = Arc::clone(&counter);
+        let server = MockServer::start(Arc::new(move |_request| {
+            counter_for_server.fetch_add(1, Ordering::SeqCst);
+            MockResponse::empty(204)
+        }))
+        .await;
+        let root = tempfile::tempdir().unwrap();
+        let (client, secrets) = client_with_state(root.path(), &server).await;
+        // Seed a journal stamped for a different account.
+        let mut state = load_state(&secrets).unwrap();
+        state.push.account_scope = Some("other-issuer\nother-subject\nother-workspace".to_owned());
+        state.push.registration_pending = true;
+        state.push.bump();
+        client.save(&state).unwrap();
+
+        let status = client
+            .set_push_registration("device-1", Some(push_input(&token("11"))))
+            .await
+            .unwrap();
+        // The new set re-stamps the journal for the current account and flushes.
+        assert!(status.registration_ready());
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn cleanup_drops_the_journal_even_when_the_delete_fails() {
+        let server = MockServer::start(Arc::new(|_request| MockResponse::empty(503))).await;
+        let root = tempfile::tempdir().unwrap();
+        let (client, _secrets) = client_with_state(root.path(), &server).await;
+        client
+            .set_push_registration("device-1", Some(push_input(&token("22"))))
+            .await
+            .unwrap();
+
+        client
+            .cleanup_push_registration(Some("device-1"))
+            .await
+            .unwrap();
+        let status = client.push_status().unwrap();
+        assert!(status.registration.is_none());
+        assert!(!status.sync_pending);
+    }
+
+    #[tokio::test]
+    async fn retry_flushes_a_pending_journal_only_once_settled() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_for_server = Arc::clone(&attempts);
+        let fail_first = Arc::new(AtomicUsize::new(1));
+        let server = MockServer::start(Arc::new(move |_request| {
+            attempts_for_server.fetch_add(1, Ordering::SeqCst);
+            if fail_first.swap(0, Ordering::SeqCst) == 1 {
+                MockResponse::empty(503)
+            } else {
+                MockResponse::empty(204)
+            }
+        }))
+        .await;
+        let root = tempfile::tempdir().unwrap();
+        let (client, _secrets) = client_with_state(root.path(), &server).await;
+        let status = client
+            .set_push_registration("device-1", Some(push_input(&token("33"))))
+            .await
+            .unwrap();
+        assert!(status.sync_pending);
+
+        let status = client.retry_push_registration("device-1").await.unwrap();
+        assert!(status.registration_ready());
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+        // Nothing pending: no further request.
+        client.retry_push_registration("device-1").await.unwrap();
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_stale_result_never_overwrites_a_newer_intent() {
+        let server = MockServer::start(Arc::new(|_request| MockResponse::empty(204))).await;
+        let root = tempfile::tempdir().unwrap();
+        let (client, secrets) = client_with_state(root.path(), &server).await;
+        let status = client
+            .set_push_registration("device-1", Some(push_input(&token("44"))))
+            .await
+            .unwrap();
+        let revision = load_state(&secrets).unwrap().push.revision;
+        // Simulate a newer intent landing while the old request was in flight.
+        let mut state = load_state(&secrets).unwrap();
+        state.push.registration_pending = true;
+        state.push.bump();
+        client.save(&state).unwrap();
+        let newer_revision = load_state(&secrets).unwrap().push.revision;
+        assert_ne!(revision, newer_revision);
+
+        client.settle_registration(revision, Ok(())).await.unwrap();
+        let state = load_state(&secrets).unwrap().push;
+        assert!(
+            state.registration_pending,
+            "a stale settlement must not clear a newer intent"
+        );
+        assert!(status.registration.is_some());
+    }
+
+    #[tokio::test]
+    async fn sync_error_codes_are_content_free() {
+        assert_eq!(
+            sync_error_code(&AccountError::Unauthorized),
+            "authentication_required"
+        );
+        assert_eq!(
+            sync_error_code(&AccountError::SessionExpired),
+            "authentication_required"
+        );
+        assert_eq!(sync_error_code(&AccountError::Timeout), "timeout");
+        assert_eq!(sync_error_code(&AccountError::Protocol), "protocol");
+        assert_eq!(sync_error_code(&AccountError::NotFound), "rejected");
+        assert_eq!(
+            sync_error_code(&AccountError::InvalidInput("x".to_owned())),
+            "rejected"
+        );
+        assert_eq!(sync_error_code(&AccountError::Unavailable), "unavailable");
+    }
+
+    #[test]
+    fn token_fingerprints_are_truncated_and_token_free() {
+        let fingerprint = token_fingerprint("deadbeef");
+        assert_eq!(fingerprint.len(), 8);
+        assert!(!fingerprint.contains("deadbeef"));
+        assert_eq!(fingerprint, token_fingerprint("deadbeef"));
+        assert_ne!(fingerprint, token_fingerprint("deadbeee"));
+    }
+}

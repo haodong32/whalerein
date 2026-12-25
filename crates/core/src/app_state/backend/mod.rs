@@ -23,7 +23,8 @@ use crate::history::HistoryPage;
 use crate::app_state::error::AppError;
 use crate::app_state::snapshot::{
     CloudAccountProfile, CloudAccountSessionInfo, CloudAuthAttemptInfo, CloudClientDeviceInfo,
-    CloudConnectOutcome, CloudDirectoryHostEntry, CloudSnapshot, LastSessionRef, RecoverySignal,
+    CloudConnectOutcome, CloudDirectoryHostEntry, CloudSnapshot, LastSessionRef, PushEnvironment,
+    PushPlatform, PushPreferences, PushSnapshot, RecoverySignal, SessionRef,
 };
 
 mod live;
@@ -75,6 +76,28 @@ pub struct ShellStatus {
     pub device_access: String,
     /// Cloud account and sign-out state read with the shell.
     pub cloud: CloudSnapshot,
+    /// Remote push and Live Activity registration projection.
+    pub push: PushSnapshot,
+}
+
+/// One desired push registration passed from a shell to Core.
+///
+/// Deliberately not `Debug`: the value carries device bearer tokens.
+pub struct PushRegistrationRequest {
+    pub platform: PushPlatform,
+    pub bundle_id: String,
+    pub environment: PushEnvironment,
+    pub device_token: Option<String>,
+    pub push_to_start_token: Option<String>,
+    pub preferences: PushPreferences,
+}
+
+/// One desired focused Live Activity binding (`activity_token: None` unbinds).
+pub struct LiveActivityRegistrationRequest {
+    pub session: SessionRef,
+    pub route_key: String,
+    pub activity_token: Option<String>,
+    pub started_at_unix_ms: i64,
 }
 
 /// Switches for one shell read.
@@ -721,6 +744,36 @@ pub trait CoreBackend: Send + Sync + 'static {
     fn connect_cloud(&self, _host_id: &str) -> BoxFuture<'_, CoreResult<CloudConnectOutcome>> {
         Box::pin(async { Err(crate::api::CoreError::Unsupported) })
     }
+    /// Persist and sync one desired push registration.
+    ///
+    /// The default keeps read-only, scenario and fake backends source-compatible:
+    /// push registration is a live-Core capability and a no-op without Cloud.
+    fn set_push_registration(
+        &self,
+        _registration: PushRegistrationRequest,
+    ) -> BoxFuture<'_, CoreResult<PushSnapshot>> {
+        Box::pin(async { Ok(PushSnapshot::default()) })
+    }
+    /// Drop the desired registration and sync the removal.
+    fn clear_push_registration(&self) -> BoxFuture<'_, CoreResult<PushSnapshot>> {
+        Box::pin(async { Ok(PushSnapshot::default()) })
+    }
+    /// Bind or unbind the focused Live Activity.
+    fn set_live_activity_registration(
+        &self,
+        _binding: LiveActivityRegistrationRequest,
+    ) -> BoxFuture<'_, CoreResult<PushSnapshot>> {
+        Box::pin(async { Ok(PushSnapshot::default()) })
+    }
+    /// Retry every pending registration sync leg. Idempotent.
+    fn retry_push_registration(&self) -> BoxFuture<'_, CoreResult<PushSnapshot>> {
+        Box::pin(async { Ok(PushSnapshot::default()) })
+    }
+    /// Best-effort remote plus local cleanup before an identity transition.
+    fn cleanup_push_registration(&self) -> BoxFuture<'_, CoreResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Persist one authorized Host as this instance's default.
     fn select_default_host(&self, _host_id: &str) -> BoxFuture<'_, CoreResult<()>> {
         Box::pin(async { Ok(()) })

@@ -6,6 +6,7 @@
 //! own tokens, secret storage, the sign-in flows or any UI state; those stay
 //! with the client that owns the flow.
 
+pub mod push;
 pub mod renewal;
 pub mod secrets;
 
@@ -150,6 +151,12 @@ pub enum AccountError {
     /// The Cloud session already expired; the user should sign in again.
     #[error("account session has expired")]
     SessionExpired,
+    /// Cloud does not know the addressed device or session row.
+    ///
+    /// Repeating the request cannot create it: the caller must drop the local
+    /// registration instead of retrying.
+    #[error("account resource no longer exists")]
+    NotFound,
     /// Central answered with a contract this client cannot use.
     #[error("account service contract is incompatible")]
     Protocol,
@@ -173,6 +180,15 @@ impl AccountError {
 
 /// Validate a Cloud session identifier before it reaches a URL path.
 pub fn valid_session_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+/// Validate a Cloud client (device) identifier before it reaches a URL path.
+pub fn valid_device_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
         && value

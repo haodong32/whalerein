@@ -6,6 +6,8 @@ import WhaleReinMobile
 
 struct SettingsView: View {
     let settings: SettingsModel
+    /// Nil in previews/fixtures that do not assemble the notification runtime.
+    var notifications: NotificationSettingsModel? = nil
     let diagnostics: DiagnosticsModel
     let account: AccountSettingsModel?
     let cloud: CloudSignInModel?
@@ -237,6 +239,14 @@ struct SettingsView: View {
             .accessibilityIdentifier("settings.runningDelivery")
             if let deliveryErrorKey {
                 Text(deliveryErrorKey.key).font(.footnote).foregroundStyle(.red)
+            }
+            if let notifications {
+                NavigationLink {
+                    NotificationSettingsDestination(model: notifications)
+                } label: {
+                    Label(L10n.settingsNotificationsTitle.key, systemImage: "bell")
+                }
+                .accessibilityIdentifier("settings.notifications")
             }
         } header: {
             Text(L10n.settingsGroupPreferences.key)

@@ -10,6 +10,9 @@ import SwiftUI
 
 @main
 struct WhaleReinApp: App {
+    /// Installs the notification center delegate and forwards presentation/tap
+    /// decisions to the active runtime.
+    @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @State private var runtime: AppRuntime?
     @State private var bootstrapTask: Task<AppRuntime?, Never>?
     @State private var pendingURLs: [URL] = []
@@ -106,6 +109,7 @@ struct WhaleReinApp: App {
         startedRuntime.router.bootstrapToolsPresented = showsBootstrapTools
         #endif
         runtime = startedRuntime
+        startedRuntime.installNotificationDelegate(appDelegate)
         bootstrapTask = nil
         if !startedRuntime.environment.usesFixtures {
             await deliverPendingURLs(to: startedRuntime)
@@ -152,6 +156,7 @@ struct WhaleReinApp: App {
         live.activationGeneration = current.activationGeneration &+ 1
         bootstrapGeneration &+= 1
         runtime = live
+        live.installNotificationDelegate(appDelegate)
     }
 
     /// Preserve non-scenario launch options while dropping fixture selection.
@@ -200,6 +205,7 @@ struct WhaleReinApp: App {
         }
         startedRuntime.router.bootstrapToolsPresented = showsBootstrapTools
         runtime = startedRuntime
+        startedRuntime.installNotificationDelegate(appDelegate)
         bootstrapTask = nil
         showsBootstrapTools = false
     }
@@ -244,6 +250,7 @@ struct WhaleReinApp: App {
         }
         startedRuntime.router.bootstrapToolsPresented = showsBootstrapTools
         runtime = startedRuntime
+        startedRuntime.installNotificationDelegate(appDelegate)
         showsBootstrapTools = false
         await deliverPendingURLs(to: startedRuntime)
     }

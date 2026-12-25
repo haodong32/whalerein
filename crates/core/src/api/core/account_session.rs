@@ -52,6 +52,9 @@ impl Core {
         let expected = self.cloud_session_id().ok().flatten();
         match self.account_client(false).await {
             Ok(client) => {
+                // Best-effort DELETE while the App-session bearer is still
+                // retained; the local journal is dropped either way.
+                self.cleanup_push_registration().await;
                 let complete = client.logout().await?;
                 self.node_probe.reset();
                 self.runtime

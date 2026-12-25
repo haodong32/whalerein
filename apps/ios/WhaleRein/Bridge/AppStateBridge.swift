@@ -115,6 +115,10 @@ final class AppStateBridge {
     /// predicate. This is the shell's only post-dispatch synchronization.
     @ObservationIgnored private var projectionWaiters: [UInt64: ProjectionWaiter] = [:]
     @ObservationIgnored private var nextProjectionWaiterId: UInt64 = 0
+    /// Called once after the user submits an instruction to the Agent. The
+    /// notification runtime uses it to offer the one-time permission prompt from
+    /// a real user action instead of nagging on cold launch.
+    @ObservationIgnored var onInstructionSent: (() -> Void)?
 
     /// Shell-owned per-instance directory (`AppInstance.shellDirectory`) for
     /// staged attachment downloads. It is deliberately outside Core's exclusive

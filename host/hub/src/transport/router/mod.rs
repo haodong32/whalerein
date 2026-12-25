@@ -149,6 +149,11 @@ pub enum Outbound {
         device_id: String,
         envelope: whalerein_proto::EventEnvelope,
     },
+    /// Desensitized session transition for Access to forward to Cloud. It
+    /// carries no plaintext content and travels on the reliable control class.
+    SessionAlert {
+        signal: whalerein_proto::SessionAlertSignal,
+    },
     /// Lossy preview frame; Access routes it on the device live channel.
     Live {
         device_id: String,
@@ -1035,6 +1040,9 @@ pub struct HostRouter {
     verify_cache: Arc<crate::transport::attachment_verify_cache::AttachmentVerifyCache>,
     metrics: Arc<AttachmentMetrics>,
     maintenance_started: AtomicBool,
+    /// Set once when the Cloud relay composition enables background session
+    /// alert detection. A standalone Host never enables it.
+    session_alerts_started: AtomicBool,
     /// Set on every WebSocket connect and cleared only by the final authoritative
     /// revocation replay. Handshake, pairing and watch are fenced meanwhile.
     revocations_pending: AtomicBool,
@@ -1171,7 +1179,10 @@ impl RevocationGate {
 
 mod handlers;
 mod helpers;
+mod session_alerts;
+
 pub(crate) use helpers::*;
+pub use session_alerts::SessionAlertConfig;
 mod requests;
 mod revocation;
 

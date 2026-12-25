@@ -24,6 +24,7 @@ final class ShellLaunchCoordinator {
         let generation = runtime.activationGeneration
         await runtime.launchRestore()
         guard generation == runtime.activationGeneration else { return }
+        await runtime.notificationsDidFinishLaunchRestore()
         applyScenarioEntry()
         if let launchInterval = runtime.launchInterval {
             AppSignposts.endLaunch(launchInterval)
@@ -551,7 +552,11 @@ final class ShellLaunchCoordinator {
                     diagnosticSink: diagnosticSink
                 )
             },
-            backgroundExecution: runtime.environment.backgroundExecution
+            backgroundExecution: runtime.environment.backgroundExecution,
+            notificationCenter: runtime.notificationCenter,
+            liveActivityProvider: runtime.liveActivityProvider,
+            notificationPreferences: runtime.notificationPreferences,
+            appGroupIdentifier: runtime.environment.appGroupIdentifier
         )
         runtime.bridge?.closeConversation()
         runtime.bridge?.stopHostMonitor()
@@ -562,6 +567,7 @@ final class ShellLaunchCoordinator {
         runtime.bridge = newBridge
         runtime.bootstrapError = nextBootstrapError
         runtime.activeInstance = active
+        runtime.reconfigureNotificationIdentity()
         runtime.dataDirectory = rootDir
         runtime.didFinishLaunchRestore = false
         runtime.rootState = .restoring

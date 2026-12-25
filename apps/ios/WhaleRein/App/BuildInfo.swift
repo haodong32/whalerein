@@ -54,6 +54,18 @@ struct BuildInfo: Equatable, Sendable {
 
     var displayLabel: String { channel.displayLabel }
 
+    /// APNs environment label for this build channel.
+    ///
+    /// The channel is the single capability gate (never `#if DEBUG`): Debug is
+    /// the dev channel and uses the APNs sandbox, while Preview and Release both
+    /// talk to the production APNs environment.
+    var apnsEnvironment: String {
+        switch channel {
+        case .dev: return "sandbox"
+        case .preview, .prod: return "production"
+        }
+    }
+
     static var current: BuildInfo {
         make(
             infoDictionary: Bundle.main.infoDictionary ?? [:],

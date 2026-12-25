@@ -28,6 +28,8 @@
 	<string>$(WHALEREIN_GIT_BRANCH)</string>
 	<key>WhaleReinBuildTime</key>
 	<string>$(WHALEREIN_BUILD_TIME)</string>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>

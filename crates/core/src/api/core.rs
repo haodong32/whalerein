@@ -48,6 +48,7 @@ mod lifecycle;
 mod messaging;
 mod models;
 mod pairing;
+mod push;
 pub(crate) mod revoked_commands;
 mod sessions;
 

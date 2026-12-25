@@ -28,6 +28,18 @@ struct AppEnvironment {
     /// OS background-execution adapter used by the scene lifecycle. Injected so
     /// tests can observe assertion begin/end/expiration deterministically.
     let backgroundExecution: any BackgroundExecutionProviding
+    /// Native notification seam. Defaults to an inert adapter so existing test
+    /// and preview assemblies never touch `UNUserNotificationCenter`.
+    let notificationCenter: any NotificationCenterProviding
+    /// Native Live Activity seam. Defaults to the unsupported stub.
+    let liveActivityProvider: any LiveActivityProviding
+    /// Device-local notification/Live-Activity preferences.
+    let notificationPreferences: NotificationPreferencesStore
+    /// Injected App Group metadata store (unit tests). Nil means the runtime
+    /// resolves the channel's container for the active instance.
+    let notificationMetadataStore: NotificationMetadataStore?
+    /// Channel-specific App Group that holds the metadata index.
+    let appGroupIdentifier: String
 
     private let bridgeFactory: @MainActor (AppInstance) async throws -> AppStateBridge
 
@@ -41,7 +53,12 @@ struct AppEnvironment {
         activeInstance: AppInstance?,
         usesFixtures: Bool,
         bridgeFactory: @escaping @MainActor (AppInstance) async throws -> AppStateBridge,
-        backgroundExecution: (any BackgroundExecutionProviding)? = nil
+        backgroundExecution: (any BackgroundExecutionProviding)? = nil,
+        notificationCenter: (any NotificationCenterProviding)? = nil,
+        liveActivityProvider: (any LiveActivityProviding)? = nil,
+        notificationPreferences: NotificationPreferencesStore? = nil,
+        notificationMetadataStore: NotificationMetadataStore? = nil,
+        appGroupIdentifier: String = NotificationMetadataStore.appGroupIdentifier
     ) {
         self.appVersion = appVersion
         self.dataDirectory = dataDirectory
@@ -53,6 +70,11 @@ struct AppEnvironment {
         self.usesFixtures = usesFixtures
         self.bridgeFactory = bridgeFactory
         self.backgroundExecution = backgroundExecution ?? UIKitBackgroundExecutionProvider()
+        self.notificationCenter = notificationCenter ?? InertNotificationCenter()
+        self.liveActivityProvider = liveActivityProvider ?? UnsupportedLiveActivityProvider()
+        self.notificationPreferences = notificationPreferences ?? NotificationPreferencesStore()
+        self.notificationMetadataStore = notificationMetadataStore
+        self.appGroupIdentifier = appGroupIdentifier
     }
 
     func makeBridge(for instance: AppInstance) async throws -> AppStateBridge {

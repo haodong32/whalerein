@@ -95,6 +95,7 @@ impl HostRouter {
             ),
             metrics,
             maintenance_started: AtomicBool::new(false),
+            session_alerts_started: AtomicBool::new(false),
             revocations_pending: AtomicBool::new(false),
             revocation_gate: RevocationGate::default(),
             relay_link: AtomicU8::new(LINK_CONNECTING),

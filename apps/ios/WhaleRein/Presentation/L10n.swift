@@ -561,6 +561,31 @@ enum L10nKey: String, CaseIterable, Sendable {
     case errorLocalNetworkDenied = "error.localNetworkDenied"
     case errorServerMismatch = "error.serverMismatch"
     case errorInsecureDowngrade = "error.insecureDowngrade"
+
+    // MARK: - Local notifications and Live Activity
+    case settingsNotificationsTitle = "settings.notifications.title"
+    case settingsNotificationsPush = "settings.notifications.push"
+    case settingsNotificationsApprovals = "settings.notifications.approvals"
+    case settingsNotificationsCompletion = "settings.notifications.completion"
+    case settingsNotificationsLiveActivity = "settings.notifications.liveActivity"
+    case settingsNotificationsHideTitle = "settings.notifications.hideTitle"
+    case settingsNotificationsDenied = "settings.notifications.denied"
+    case settingsNotificationsLiveActivityDenied = "settings.notifications.liveActivityDenied"
+    case settingsNotificationsOpenSystem = "settings.notifications.openSystem"
+    case notificationsPermissionTitle = "notifications.permission.title"
+    case notificationsPermissionMessage = "notifications.permission.message"
+    case notificationsPermissionAllow = "notifications.permission.allow"
+    case notificationsPermissionNotNow = "notifications.permission.notNow"
+    case notificationsGenericTitle = "notifications.genericTitle"
+    case notificationsApprovalBody = "notifications.approval.body"
+    case notificationsQuestionBody = "notifications.question.body"
+    case notificationsCompletedBody = "notifications.completed.body"
+    case notificationsFailedBody = "notifications.failed.body"
+    case notificationsPendingCountFormat = "notifications.pending.format"
+    case settingsNotificationsNotDetermined = "settings.notifications.notDetermined"
+    case settingsNotificationsLiveActivityUnsupported = "settings.notifications.liveActivityUnsupported"
+    case settingsNotificationsSystemNote = "settings.notifications.systemNote"
+    case settingsNotificationsPrivacyNote = "settings.notifications.privacyNote"
 }
 
 extension L10nKey {
@@ -1063,4 +1088,31 @@ extension L10n {
     static let conversationQuestionCancelled = L10nKey.conversationQuestionCancelled
     static let conversationQuestionNotSelected = L10nKey.conversationQuestionNotSelected
     static let conversationToolFallback = L10nKey.conversationToolFallback
+}
+
+// Local notifications and Live Activity settings copy.
+extension L10n {
+    static let settingsNotificationsTitle = L10nKey.settingsNotificationsTitle
+    static let settingsNotificationsPush = L10nKey.settingsNotificationsPush
+    static let settingsNotificationsApprovals = L10nKey.settingsNotificationsApprovals
+    static let settingsNotificationsCompletion = L10nKey.settingsNotificationsCompletion
+    static let settingsNotificationsLiveActivity = L10nKey.settingsNotificationsLiveActivity
+    static let settingsNotificationsHideTitle = L10nKey.settingsNotificationsHideTitle
+    static let settingsNotificationsDenied = L10nKey.settingsNotificationsDenied
+    static let settingsNotificationsLiveActivityDenied = L10nKey.settingsNotificationsLiveActivityDenied
+    static let settingsNotificationsOpenSystem = L10nKey.settingsNotificationsOpenSystem
+    static let notificationsPermissionTitle = L10nKey.notificationsPermissionTitle
+    static let notificationsPermissionMessage = L10nKey.notificationsPermissionMessage
+    static let notificationsPermissionAllow = L10nKey.notificationsPermissionAllow
+    static let notificationsPermissionNotNow = L10nKey.notificationsPermissionNotNow
+    static let notificationsGenericTitle = L10nKey.notificationsGenericTitle
+    static let notificationsApprovalBody = L10nKey.notificationsApprovalBody
+    static let notificationsQuestionBody = L10nKey.notificationsQuestionBody
+    static let notificationsCompletedBody = L10nKey.notificationsCompletedBody
+    static let notificationsFailedBody = L10nKey.notificationsFailedBody
+    static let notificationsPendingCountFormat = L10nKey.notificationsPendingCountFormat
+    static let settingsNotificationsNotDetermined = L10nKey.settingsNotificationsNotDetermined
+    static let settingsNotificationsLiveActivityUnsupported = L10nKey.settingsNotificationsLiveActivityUnsupported
+    static let settingsNotificationsSystemNote = L10nKey.settingsNotificationsSystemNote
+    static let settingsNotificationsPrivacyNote = L10nKey.settingsNotificationsPrivacyNote
 }

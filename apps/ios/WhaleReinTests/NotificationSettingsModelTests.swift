@@ -1,0 +1,237 @@
+// Notification settings model: value state mirrors the preference store, the
+// first-run prompt only appears when the OS has not been asked, and every action
+// writes through to the platform seam.
+
+import Foundation
+import UserNotifications
+import XCTest
+@testable import WhaleRein
+
+@MainActor
+final class NotificationSettingsModelTests: XCTestCase {
+    private var suiteName: String!
+    private var preferences: NotificationPreferencesStore!
+    private var requestCount = 0
+    private var onChangeCount = 0
+    private var openSystemSettingsCount = 0
+    private var authorizationStatus: UNAuthorizationStatus = .authorized
+    private var liveActivitiesEnabled = true
+    private var liveActivitiesSupported = true
+    private var model: NotificationSettingsModel!
+
+    override func setUp() {
+        super.setUp()
+        suiteName = "whalerein.tests.settings.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName) ?? .standard
+        defaults.removePersistentDomain(forName: suiteName)
+        preferences = NotificationPreferencesStore(defaults: defaults)
+        requestCount = 0
+        onChangeCount = 0
+        openSystemSettingsCount = 0
+        authorizationStatus = .authorized
+        liveActivitiesEnabled = true
+        liveActivitiesSupported = true
+        model = makeModel()
+    }
+
+    override func tearDown() {
+        UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName)
+        suiteName = nil
+        preferences = nil
+        model = nil
+        super.tearDown()
+    }
+
+    private func makeModel() -> NotificationSettingsModel {
+        NotificationSettingsModel(dependencies: NotificationSettingsModel.Dependencies(
+            preferences: preferences,
+            authorizationStatus: { [unowned self] in self.authorizationStatus },
+            requestAuthorization: { [unowned self] in
+                self.requestCount += 1
+                return self.authorizationStatus != .denied
+            },
+            liveActivitiesSystemEnabled: { [unowned self] in self.liveActivitiesEnabled },
+            liveActivitiesSupported: { [unowned self] in self.liveActivitiesSupported },
+            openSystemSettings: { [unowned self] in self.openSystemSettingsCount += 1 },
+            onChange: { [unowned self] in self.onChangeCount += 1 }
+        ))
+    }
+
+    func testInitialStateMirrorsPreferences() {
+        XCTAssertEqual(
+            model.state,
+            NotificationSettingsState(
+                alertsEnabled: true,
+                approvalsEnabled: true,
+                completionEnabled: true,
+                liveActivitiesEnabled: true,
+                hidesTitleOnLockScreen: false,
+                authorization: .notDetermined,
+                liveActivitySystem: .available
+            )
+        )
+        XCTAssertFalse(model.showsPermissionPrompt)
+    }
+
+    func testEnablingMasterSwitchOffersFirstRunPrompt() {
+        model.actions.setAlertsEnabled(true)
+        XCTAssertTrue(model.showsPermissionPrompt)
+
+        model.dismissPermissionPrompt()
+        XCTAssertFalse(model.showsPermissionPrompt)
+    }
+
+    func testPromptNeverAppearsForAlreadyRequestedAuthorization() {
+        preferences.hasRequestedAuthorization = true
+        model.actions.setAlertsEnabled(true)
+        XCTAssertFalse(model.showsPermissionPrompt)
+    }
+
+    func testChildTogglesWriteThroughToPreferences() {
+        model.actions.setApprovalsEnabled(false)
+        XCTAssertFalse(preferences.approvalsEnabled)
+        XCTAssertFalse(model.state.approvalsEnabled)
+
+        model.actions.setCompletionEnabled(false)
+        XCTAssertFalse(preferences.completionEnabled)
+        XCTAssertFalse(model.state.completionEnabled)
+
+        model.actions.setHidesTitleOnLockScreen(true)
+        XCTAssertTrue(preferences.hidesTitleOnLockScreen)
+        XCTAssertTrue(model.state.hidesTitleOnLockScreen)
+        XCTAssertGreaterThanOrEqual(onChangeCount, 3)
+    }
+
+    func testDisablingMasterSwitchClearsPrompt() {
+        model.actions.setAlertsEnabled(true)
+        XCTAssertTrue(model.showsPermissionPrompt)
+        model.actions.setAlertsEnabled(false)
+        XCTAssertFalse(model.showsPermissionPrompt)
+        XCTAssertFalse(preferences.alertsEnabled)
+    }
+
+    func testLiveActivitiesToggleWritesThroughAndNotifiesRuntime() {
+        model.actions.setLiveActivitiesEnabled(false)
+        XCTAssertFalse(preferences.liveActivitiesEnabled)
+        XCTAssertFalse(model.state.liveActivitiesEnabled)
+        XCTAssertEqual(onChangeCount, 1)
+    }
+
+    func testRefreshReadsSystemAuthorizationState() async {
+        authorizationStatus = .denied
+        liveActivitiesEnabled = false
+        await model.refresh()
+        XCTAssertEqual(model.state.authorization, .denied)
+        XCTAssertEqual(model.state.liveActivitySystem, .systemDisabled)
+
+        authorizationStatus = .authorized
+        liveActivitiesEnabled = true
+        await model.refresh()
+        XCTAssertEqual(model.state.authorization, .authorized)
+        XCTAssertEqual(model.state.liveActivitySystem, .available)
+    }
+
+    func testRefreshDistinguishesUnsupportedFromSystemDisabledLiveActivities() async {
+        liveActivitiesSupported = false
+        liveActivitiesEnabled = false
+        await model.refresh()
+        XCTAssertEqual(model.state.liveActivitySystem, .unsupported)
+
+        liveActivitiesSupported = true
+        liveActivitiesEnabled = false
+        await model.refresh()
+        XCTAssertEqual(model.state.liveActivitySystem, .systemDisabled)
+    }
+
+    func testAuthorizationMappingCoversEverySystemStatus() {
+        XCTAssertEqual(
+            NotificationSettingsModel.authorizationState(from: .notDetermined),
+            .notDetermined
+        )
+        XCTAssertEqual(
+            NotificationSettingsModel.authorizationState(from: .authorized),
+            .authorized
+        )
+        XCTAssertEqual(
+            NotificationSettingsModel.authorizationState(from: .provisional),
+            .authorized
+        )
+        XCTAssertEqual(
+            NotificationSettingsModel.authorizationState(from: .ephemeral),
+            .authorized
+        )
+        XCTAssertEqual(
+            NotificationSettingsModel.authorizationState(from: .denied),
+            .denied
+        )
+    }
+
+    func testLiveActivitySystemMappingPrefersUnsupported() {
+        XCTAssertEqual(
+            NotificationSettingsModel.liveActivitySystemState(
+                supported: false,
+                enabled: true
+            ),
+            .unsupported
+        )
+        XCTAssertEqual(
+            NotificationSettingsModel.liveActivitySystemState(
+                supported: true,
+                enabled: false
+            ),
+            .systemDisabled
+        )
+        XCTAssertEqual(
+            NotificationSettingsModel.liveActivitySystemState(
+                supported: true,
+                enabled: true
+            ),
+            .available
+        )
+    }
+
+    func testRequestAuthorizationMovesNotDeterminedToAuthorized() async {
+        authorizationStatus = .notDetermined
+        await model.refresh()
+        XCTAssertEqual(model.state.authorization, .notDetermined)
+
+        authorizationStatus = .authorized
+        model.actions.requestAuthorization()
+        for _ in 0..<20 where model.state.authorization != .authorized {
+            await Task.yield()
+        }
+        XCTAssertEqual(model.state.authorization, .authorized)
+    }
+
+    func testRequestAuthorizationRecordsTheRequestAndClearsThePrompt() async {
+        requestCount = 0
+        model.actions.requestAuthorization()
+        // The action starts a MainActor task; yield until it settles.
+        for _ in 0..<10 where requestCount == 0 {
+            await Task.yield()
+        }
+        for _ in 0..<10 where !preferences.hasRequestedAuthorization {
+            await Task.yield()
+        }
+
+        XCTAssertEqual(requestCount, 1)
+        XCTAssertTrue(preferences.hasRequestedAuthorization)
+        XCTAssertFalse(model.showsPermissionPrompt)
+        XCTAssertGreaterThanOrEqual(onChangeCount, 1)
+    }
+
+    func testOpenSystemSettingsCallsInjectedOpener() {
+        model.actions.openSystemSettings()
+        XCTAssertEqual(openSystemSettingsCount, 1)
+    }
+
+    func testOfferPromptRequiresEnabledMasterAndUnrequestedAuthorization() {
+        model.offerPermissionPromptIfNeeded()
+        XCTAssertTrue(model.showsPermissionPrompt)
+
+        model.dismissPermissionPrompt()
+        preferences.hasRequestedAuthorization = true
+        model.offerPermissionPromptIfNeeded()
+        XCTAssertFalse(model.showsPermissionPrompt)
+    }
+}

@@ -27,6 +27,7 @@ use crate::transport::crypto::{
 };
 use crate::{AuthorityId, DeviceId, Hub, HubConfig, Rights, ServiceMode};
 
+mod alerts;
 mod attachments;
 mod authority_handshake;
 mod catalog;
@@ -41,6 +42,7 @@ fn take_envelope(outbound: super::Outbound) -> whalerein_proto::EventEnvelope {
         super::Outbound::Event { envelope, .. } | super::Outbound::Live { envelope, .. } => {
             envelope
         }
+        super::Outbound::SessionAlert { .. } => panic!("session alerts carry no event envelope"),
     }
 }
 

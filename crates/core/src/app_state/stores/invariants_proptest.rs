@@ -464,6 +464,7 @@ proptest! {
                 account: Some(cloud_account("a")),
                 ..CloudSnapshot::default()
             },
+            push: Default::default(),
         });
         store.set_last_revocation(Some("revoked".into()));
 

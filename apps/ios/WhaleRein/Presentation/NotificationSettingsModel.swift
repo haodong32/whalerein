@@ -1,0 +1,245 @@
+// Notification and Live-Activity settings presentation.
+//
+// The model is value-first: it renders one `NotificationSettingsState` and
+// exposes a `NotificationSettingsActions` value to the view, so the same view
+// can be built from a fixture without a model. All policy stays in Core or in
+// the platform coordinators; this model only writes the device preferences and
+// mirrors the OS authorization state.
+//
+// iOS Settings stays the upstream authority for whether alerts may appear at
+// all (banners, sounds, badges, Focus, previews). The in-app page never repeats
+// those switches: it selects which events alert the user and surfaces the
+// system decision so a switch never claims "on" while the system would drop the
+// notification.
+
+import Foundation
+import Observation
+import UserNotifications
+
+/// OS notification authorization, projected so the page can explain the real
+/// state instead of showing a preference that cannot take effect yet.
+enum NotificationAuthorizationState: Equatable, Sendable {
+    /// The OS has not been asked; alerts cannot arrive until the user enables
+    /// them once.
+    case notDetermined
+    /// Alerts are allowed (including provisional/ephemeral authorization).
+    case authorized
+    /// The user disabled notifications in iOS Settings (the OS reports device
+    /// policy or parental-control restrictions as denied too); only that page
+    /// can change it.
+    case denied
+}
+
+/// System Live-Activity capability for this device.
+enum LiveActivitySystemState: Equatable, Sendable {
+    case available
+    /// The user turned Live Activities off in iOS Settings.
+    case systemDisabled
+    /// The platform cannot render Live Activities at all (for example Catalyst).
+    case unsupported
+}
+
+struct NotificationSettingsState: Equatable, Sendable {
+    var alertsEnabled: Bool
+    var approvalsEnabled: Bool
+    var completionEnabled: Bool
+    var liveActivitiesEnabled: Bool
+    var hidesTitleOnLockScreen: Bool
+    var authorization: NotificationAuthorizationState
+    var liveActivitySystem: LiveActivitySystemState
+}
+
+struct NotificationSettingsActions {
+    var setAlertsEnabled: (Bool) -> Void
+    var setApprovalsEnabled: (Bool) -> Void
+    var setCompletionEnabled: (Bool) -> Void
+    var setLiveActivitiesEnabled: (Bool) -> Void
+    var setHidesTitleOnLockScreen: (Bool) -> Void
+    var requestAuthorization: () -> Void
+    var openSystemSettings: () -> Void
+}
+
+@MainActor
+@Observable
+final class NotificationSettingsModel {
+    struct Dependencies {
+        var preferences: NotificationPreferencesStore
+        var authorizationStatus: @MainActor () async -> UNAuthorizationStatus
+        var requestAuthorization: @MainActor () async -> Bool
+        var liveActivitiesSystemEnabled: @MainActor () async -> Bool
+        /// Whether this platform can render Live Activities at all. Defaults to
+        /// supported so previews and tests that only care about the alert
+        /// switches do not need to answer it.
+        var liveActivitiesSupported: @MainActor () async -> Bool = { true }
+        var openSystemSettings: @MainActor () -> Void
+        /// Runtime reaction to a preference write: re-apply the Live Activity
+        /// and clear or cancel delivery for the new state.
+        var onChange: @MainActor () -> Void
+    }
+
+    private(set) var state: NotificationSettingsState
+    private(set) var actions: NotificationSettingsActions
+    /// First-run permission prompt. Never true on cold launch: it is only raised
+    /// when the user enables the master switch (or offers an instruction) while
+    /// the OS has not been asked yet.
+    private(set) var showsPermissionPrompt = false
+
+    @ObservationIgnored private let dependencies: Dependencies
+
+    init(dependencies: Dependencies) {
+        self.dependencies = dependencies
+        let preferences = dependencies.preferences
+        self.state = NotificationSettingsState(
+            alertsEnabled: preferences.alertsEnabled,
+            approvalsEnabled: preferences.approvalsEnabled,
+            completionEnabled: preferences.completionEnabled,
+            liveActivitiesEnabled: preferences.liveActivitiesEnabled,
+            hidesTitleOnLockScreen: preferences.hidesTitleOnLockScreen,
+            authorization: .notDetermined,
+            liveActivitySystem: .available
+        )
+        self.actions = NotificationSettingsActions(
+            setAlertsEnabled: { _ in },
+            setApprovalsEnabled: { _ in },
+            setCompletionEnabled: { _ in },
+            setLiveActivitiesEnabled: { _ in },
+            setHidesTitleOnLockScreen: { _ in },
+            requestAuthorization: {},
+            openSystemSettings: {}
+        )
+        self.actions = makeActions()
+    }
+
+    /// Re-reads the preference and OS authorization state.
+    ///
+    /// Called whenever the page appears, the app returns to the foreground and
+    /// the scene finishes a launch restore, so a change made in iOS Settings is
+    /// reflected without the user guessing which switch is authoritative.
+    func refresh() async {
+        refreshPreferences()
+        let authorization = await dependencies.authorizationStatus()
+        let liveActivitiesEnabled = await dependencies.liveActivitiesSystemEnabled()
+        let liveActivitiesSupported = await dependencies.liveActivitiesSupported()
+        state.authorization = Self.authorizationState(from: authorization)
+        state.liveActivitySystem = Self.liveActivitySystemState(
+            supported: liveActivitiesSupported,
+            enabled: liveActivitiesEnabled
+        )
+    }
+
+    func dismissPermissionPrompt() {
+        showsPermissionPrompt = false
+    }
+
+    /// Called when the user acts on a session (sends an instruction) before the
+    /// OS was ever asked: the prompt may be offered without a cold-launch nag.
+    func offerPermissionPromptIfNeeded() {
+        guard dependencies.preferences.alertsEnabled,
+              !dependencies.preferences.hasRequestedAuthorization
+        else { return }
+        showsPermissionPrompt = true
+    }
+
+    // MARK: - Actions
+
+    private func makeActions() -> NotificationSettingsActions {
+        NotificationSettingsActions(
+            setAlertsEnabled: { [weak self] value in self?.setAlertsEnabled(value) },
+            setApprovalsEnabled: { [weak self] value in self?.setApprovalsEnabled(value) },
+            setCompletionEnabled: { [weak self] value in self?.setCompletionEnabled(value) },
+            setLiveActivitiesEnabled: { [weak self] value in
+                self?.setLiveActivitiesEnabled(value)
+            },
+            setHidesTitleOnLockScreen: { [weak self] value in
+                self?.setHidesTitleOnLockScreen(value)
+            },
+            requestAuthorization: { [weak self] in self?.requestAuthorization() },
+            openSystemSettings: { [weak self] in self?.dependencies.openSystemSettings() }
+        )
+    }
+
+    private func setAlertsEnabled(_ enabled: Bool) {
+        dependencies.preferences.alertsEnabled = enabled
+        if enabled, !dependencies.preferences.hasRequestedAuthorization {
+            showsPermissionPrompt = true
+        } else if !enabled {
+            showsPermissionPrompt = false
+        }
+        preferencesDidChange()
+    }
+
+    private func setApprovalsEnabled(_ enabled: Bool) {
+        dependencies.preferences.approvalsEnabled = enabled
+        preferencesDidChange()
+    }
+
+    private func setCompletionEnabled(_ enabled: Bool) {
+        dependencies.preferences.completionEnabled = enabled
+        preferencesDidChange()
+    }
+
+    private func setLiveActivitiesEnabled(_ enabled: Bool) {
+        dependencies.preferences.liveActivitiesEnabled = enabled
+        preferencesDidChange()
+    }
+
+    private func setHidesTitleOnLockScreen(_ hidden: Bool) {
+        dependencies.preferences.hidesTitleOnLockScreen = hidden
+        preferencesDidChange()
+    }
+
+    private func requestAuthorization() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await self.dependencies.requestAuthorization()
+            self.dependencies.preferences.hasRequestedAuthorization = true
+            self.showsPermissionPrompt = false
+            await self.refresh()
+            self.dependencies.onChange()
+        }
+    }
+
+    private func preferencesDidChange() {
+        refreshPreferences()
+        dependencies.onChange()
+    }
+
+    private func refreshPreferences() {
+        let preferences = dependencies.preferences
+        state.alertsEnabled = preferences.alertsEnabled
+        state.approvalsEnabled = preferences.approvalsEnabled
+        state.completionEnabled = preferences.completionEnabled
+        state.liveActivitiesEnabled = preferences.liveActivitiesEnabled
+        state.hidesTitleOnLockScreen = preferences.hidesTitleOnLockScreen
+    }
+
+    // MARK: - System state mapping
+
+    /// Provisional and ephemeral authorization deliver notifications, so they
+    /// project as authorized; the OS reports device-policy restrictions as
+    /// denied, keeping the page's explanation to states the user can act on.
+    static func authorizationState(
+        from status: UNAuthorizationStatus
+    ) -> NotificationAuthorizationState {
+        switch status {
+        case .notDetermined:
+            return .notDetermined
+        case .authorized, .provisional, .ephemeral:
+            return .authorized
+        case .denied:
+            return .denied
+        @unknown default:
+            return .denied
+        }
+    }
+
+    /// Unsupported wins over disabled: a platform that can never render Live
+    /// Activities must not tell the user to change a system switch.
+    static func liveActivitySystemState(
+        supported: Bool,
+        enabled: Bool
+    ) -> LiveActivitySystemState {
+        guard supported else { return .unsupported }
+        return enabled ? .available : .systemDisabled
+    }
+}

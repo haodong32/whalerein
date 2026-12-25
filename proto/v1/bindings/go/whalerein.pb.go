@@ -24,7 +24,7 @@ var File_whalerein_proto protoreflect.FileDescriptor
 
 const file_whalerein_proto_rawDesc = "" +
 	"\n" +
-	"\x0fwhalerein.proto\x12\fwhalerein.v1\x1a\fcommon.proto\x1a\x0eenvelope.proto\x1a\rpairing.proto\x1a\rsession.proto\x1a\rcontrol.protoBAZ?github.com/whalerein/whalerein/proto/v1/bindings/go;whalereinv1P\x00P\x01P\x02P\x03P\x04b\x06proto3"
+	"\x0fwhalerein.proto\x12\fwhalerein.v1\x1a\fcommon.proto\x1a\x0eenvelope.proto\x1a\rpairing.proto\x1a\rsession.proto\x1a\rcontrol.proto\x1a\valert.protoBAZ?github.com/whalerein/whalerein/proto/v1/bindings/go;whalereinv1P\x00P\x01P\x02P\x03P\x04P\x05b\x06proto3"
 
 var file_whalerein_proto_goTypes = []any{}
 var file_whalerein_proto_depIdxs = []int32{
@@ -45,6 +45,7 @@ func file_whalerein_proto_init() {
 	file_pairing_proto_init()
 	file_session_proto_init()
 	file_control_proto_init()
+	file_alert_proto_init()
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{

@@ -460,6 +460,9 @@ struct AccountState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     native_start: Option<String>,
     logouts: Vec<Logout>,
+    /// Desired device push registration and its durable sync journal.
+    #[serde(default)]
+    push: push::PushState,
 }
 
 pub struct AccountClient {
@@ -529,6 +532,7 @@ impl AccountClient {
         match error {
             AccountError::Unauthorized => CoreError::AuthenticationRequired,
             AccountError::SessionExpired => CoreError::AuthenticationRequired,
+            AccountError::NotFound => CoreError::NotFound("Cloud client row".into()),
             AccountError::Protocol => CoreError::ProtocolIncompatible,
             AccountError::Timeout => CoreError::Timeout,
             AccountError::Unavailable => unavailable(),
@@ -1293,6 +1297,19 @@ impl AccountClient {
             return Err(error);
         }
         state.attempt = None;
+        // A registration stamped for another account must never be flushed with
+        // the new account's credential, so an account switch drops the local
+        // journal. The old workspace row is cleared by the sign-out DELETE (the
+        // app signs out before switching accounts) or by Cloud device revocation.
+        let previous_scope = state.active.as_ref().map(push::scope_key);
+        let next_scope = push::account_scope(&active.account);
+        if previous_scope
+            .as_deref()
+            .is_some_and(|previous| previous != next_scope)
+        {
+            state.push.clear();
+        }
+        state.push.set_account_scope(next_scope);
         // A fresh sign-in replaces any earlier session, including a legacy
         // proof-less session that status() can no longer use. Keep the old
         // session's revocation credential so the superseded remote session is
@@ -2042,6 +2059,9 @@ fn queue_session_revocation(
 }
 
 mod platform;
+mod push;
+
+pub(crate) use push::clear_push_state_now;
 
 #[cfg(test)]
 mod tests;

@@ -30,6 +30,23 @@ func (s *Server) validatePublishedBody(parsed ParsedChannel, body []byte, correl
 		if result.GetHostId() != "" && result.GetHostId() != parsed.HostID {
 			return transportReject(transportCodeChannel, ErrInvalidChannel)
 		}
+	case parsed.Kind == ChannelHost && parsed.Verb == VerbAlerts:
+		var signal whalereinv1.SessionAlertSignal
+		if err := proto.Unmarshal(body, &signal); err != nil {
+			return transportReject(transportCodeHeader, ErrShortFrame)
+		}
+		if err := validateRelayEpoch(signal.GetRelayVersion()); err != nil {
+			return err
+		}
+		// The host id is not authority here; it must agree exactly with the
+		// authenticated Host channel the frame arrived on. A mismatch (or an
+		// omitted id) is a channel violation, never something Access fills in.
+		if signal.GetHostId() == "" || signal.GetHostId() != parsed.HostID {
+			return transportReject(transportCodeChannel, ErrInvalidChannel)
+		}
+		if !validSessionAlertBody(&signal) {
+			return transportReject(transportCodeHeader, ErrShortFrame)
+		}
 	case parsed.Kind == ChannelHost && parsed.Verb == VerbEvent:
 		return validateEventBody(body, parsed.HostID, "")
 	case parsed.Kind == ChannelDevice && isHostDeviceData(parsed.Verb):
@@ -55,6 +72,39 @@ func (s *Server) validatePublishedBody(parsed ParsedChannel, body []byte, correl
 		}
 	}
 	return nil
+}
+
+// validSessionAlertBody reports whether one alert signal is structurally
+// complete. Access never derives authority from it; it only refuses an
+// unusable body before acknowledging the reliable publish.
+func validSessionAlertBody(signal *whalereinv1.SessionAlertSignal) bool {
+	if !isTruncatedHex(signal.GetRouteKey()) || !isTruncatedHex(signal.GetEventId()) {
+		return false
+	}
+	switch signal.GetPhase() {
+	case whalereinv1.SessionAlertPhase_SESSION_ALERT_PHASE_RUNNING,
+		whalereinv1.SessionAlertPhase_SESSION_ALERT_PHASE_AWAITING_APPROVAL,
+		whalereinv1.SessionAlertPhase_SESSION_ALERT_PHASE_AWAITING_QUESTION,
+		whalereinv1.SessionAlertPhase_SESSION_ALERT_PHASE_COMPLETED,
+		whalereinv1.SessionAlertPhase_SESSION_ALERT_PHASE_FAILED:
+		return true
+	default:
+		return false
+	}
+}
+
+// isTruncatedHex reports the 32-lowercase-hex opaque id shape shared by the
+// route key and event id.
+func isTruncatedHex(value string) bool {
+	if len(value) != 32 {
+		return false
+	}
+	for _, char := range value {
+		if (char < '0' || char > '9') && (char < 'a' || char > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func validateEventBody(body []byte, hostID, deviceID string) error {
