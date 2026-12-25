@@ -307,7 +307,6 @@ final class Composer05OptionsSnapshots: XCTestCase {
                 sessionId: bridge.openSessionId,
                 sessionTitle: "Runtime diagnostics",
                 reasoningVisible: true,
-                defaultRunningDelivery: .queue,
                 isCached: false
             )
         }
@@ -709,7 +708,6 @@ final class Composer05PendingQueueSnapshots: XCTestCase {
                 sessionId: bridge.openSessionId,
                 sessionTitle: "Runtime diagnostics",
                 reasoningVisible: true,
-                defaultRunningDelivery: .queue,
                 isCached: false
             )
         }
