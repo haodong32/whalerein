@@ -9,6 +9,29 @@
 import SwiftUI
 import WhaleReinMobile
 
+/// Per-block code wrap mode.
+///
+/// Seeded once from the host configuration and toggled locally afterwards: a
+/// block never writes back to the shared configuration, so switching one block
+/// to scrolling cannot change the default for the next one.
+struct StreamMarkdownCodeWrap: Equatable {
+    private(set) var isWrapped: Bool
+
+    init(configuration: StreamMarkdownConfiguration) {
+        isWrapped = configuration.defaultWrapCodeLines
+    }
+
+    mutating func toggle() {
+        isWrapped.toggle()
+    }
+
+    /// Applies an updated host default (for example when the user toggles the
+    /// Settings preference while a transcript cell is already mounted).
+    mutating func syncDefault(_ defaultWrap: Bool) {
+        isWrapped = defaultWrap
+    }
+}
+
 struct StreamMarkdownCodeLine: Identifiable {
     let number: Int
     let text: String

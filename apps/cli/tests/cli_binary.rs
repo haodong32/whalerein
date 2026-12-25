@@ -1678,3 +1678,51 @@ fn app_json_projects_host_identity_for_mobile_parity() {
         "Cloud rows carry no Standalone origin: {host}"
     );
 }
+
+/// Completion only describes the parser, so it must succeed without a profile,
+/// a sign-in or a readable configuration file.
+#[test]
+fn completion_generates_non_empty_scripts_for_zsh_bash_fish() {
+    let temp = tempfile::tempdir().unwrap();
+    let missing = temp.path().join("no-profile-here.toml");
+    for shell in ["zsh", "bash", "fish"] {
+        let result = binary()
+            .arg("--config")
+            .arg(&missing)
+            .args(["completion", shell])
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(0), "{shell}: {result:?}");
+        assert!(result.stderr.is_empty(), "{shell}: {result:?}");
+        let script = String::from_utf8(result.stdout).unwrap();
+        assert!(!script.trim().is_empty(), "{shell}");
+        assert!(script.contains("whalerein"), "{shell}");
+        assert!(!script.contains('\u{1b}'), "{shell}");
+    }
+    // Every other generator shell is offered too.
+    for shell in ["elvish", "powershell"] {
+        let result = binary().args(["completion", shell]).output().unwrap();
+        assert_eq!(result.status.code(), Some(0), "{shell}: {result:?}");
+        assert!(!result.stdout.is_empty(), "{shell}");
+    }
+}
+
+/// `--json` and a raw script would be two representations of one stdout stream,
+/// so the combination is rejected with the documented argument band.
+#[test]
+fn completion_rejects_json_flag_with_exit_2() {
+    for args in [
+        ["--json", "completion", "bash"],
+        ["completion", "bash", "--json"],
+    ] {
+        let result = binary().args(args).output().unwrap();
+        let value = outcome(&result, 2);
+        assert_eq!(value["command"], "completion", "{args:?}");
+        assert_eq!(value["error"]["code"], "invalid_argument", "{args:?}");
+        assert!(value["data"].is_null(), "{args:?}");
+        assert!(value["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--json is not supported"));
+    }
+}

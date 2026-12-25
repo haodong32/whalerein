@@ -183,7 +183,9 @@ struct ComposerView: View {
                     ? L10n.conversationOfflinePlaceholder.string
                     : L10n.conversationDraftPlaceholder.string,
                 isFocused: $focused,
-                accessibilityIdentifier: "composer.input"
+                accessibilityIdentifier: "composer.input",
+                onSubmit: submit,
+                onEscape: { focused = false }
             )
 
             actionButton
@@ -209,36 +211,17 @@ struct ComposerView: View {
     private var actionButton: some View {
         HStack(spacing: 6) {
             if canStop {
-                let stopProminent = !hasText
-                Button {
+                ComposerStopButton(
+                    isInterrupting: isInterrupting,
+                    isProminent: !hasText
+                ) {
                     feedback += 1
                     Task { await bridge.interruptTurn() }
-                } label: {
-                    Group {
-                        if isInterrupting {
-                            ProgressView()
-                                .controlSize(.mini)
-                                .tint(stopProminent ? Color(.systemBackground) : Color.primary)
-                        } else {
-                            Image(systemName: "stop.fill")
-                                .font(.system(size: 12, weight: .bold))
-                                .foregroundStyle(stopProminent ? Color(.systemBackground) : Color.primary)
-                        }
-                    }
-                    .frame(width: 34, height: 34)
-                    .background(stopProminent ? Color.primary : Color(.tertiarySystemFill), in: Circle())
-                    .opacity(isInterrupting ? 0.65 : 1)
-                    .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
-                .disabled(isInterrupting)
-                .accessibilityLabel(L10n.conversationStop.key)
-                .accessibilityIdentifier("composer.stop")
             }
             if !canStop || hasText {
                 Button {
-                    feedback += 1
-                    Task { await bridge.send(delivery: running ? runningDelivery : idleDelivery) }
+                    submit()
                 } label: {
                     if running {
                         HStack(spacing: 4) {
@@ -277,6 +260,14 @@ struct ComposerView: View {
                 }
             }
         }
+    }
+
+    /// Single submit path shared by the send button and the `⌘+Return`
+    /// hardware-keyboard shortcut. Silent no-op when the composer cannot act.
+    private func submit() {
+        guard canAct else { return }
+        feedback += 1
+        Task { await bridge.send(delivery: running ? runningDelivery : idleDelivery) }
     }
 
     private var buttonSymbol: String {

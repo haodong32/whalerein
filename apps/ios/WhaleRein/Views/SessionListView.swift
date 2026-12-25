@@ -214,6 +214,10 @@ struct SessionListView: View {
         }
         .searchable(text: $searchText, prompt: Text(L10nKey.sessionsSearch.key))
         .refreshable { await onRefresh() }
+        .modifier(SessionListRefreshShortcutModifier(
+            isEnabled: hostsPresentation == .content,
+            onRefresh: onRefresh
+        ))
         .task(id: searchText) { await submitSearch() }
         .onAppear {
             // The root list is the visible screen again, so no project

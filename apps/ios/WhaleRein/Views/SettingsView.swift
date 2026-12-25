@@ -30,6 +30,7 @@ struct SettingsView: View {
     @State private var deliveryErrorKey: L10nKey?
     @State private var defaultHostErrorKey: L10nKey?
     @State private var confirmSignOut = false
+    @AppStorage(MarkdownPreferences.wrapCodeLinesKey) private var wrapCodeLines = false
 
     private var accountEmail: String? { cloud?.account?.email }
 
@@ -218,6 +219,8 @@ struct SettingsView: View {
             if let reasoningErrorKey {
                 Text(reasoningErrorKey.key).font(.footnote).foregroundStyle(.red)
             }
+            Toggle(L10n.settingsWrapCodeLines.key, isOn: $wrapCodeLines)
+                .accessibilityIdentifier("settings.wrapCodeLines")
             Picker(
                 L10n.settingsRunningDelivery.key,
                 selection: Binding(
@@ -240,6 +243,7 @@ struct SettingsView: View {
         } footer: {
             VStack(alignment: .leading, spacing: 4) {
                 Text(L10n.settingsReasoningNote.key)
+                Text(L10n.settingsWrapCodeLinesNote.key)
                 Text(L10n.settingsRunningDeliveryNote.key)
             }
         }

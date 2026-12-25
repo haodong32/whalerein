@@ -21,6 +21,10 @@ struct ComposerTextView: UIViewRepresentable {
     var maxLines: Int = Self.defaultMaxLines
     var textInsets: UIEdgeInsets = Self.defaultInsets
     var accessibilityIdentifier: String = "composer.input"
+    /// Hardware-keyboard `⌘+Return` handler. Ignored while an IME is composing.
+    var onSubmit: (() -> Void)? = nil
+    /// Hardware-keyboard `Esc` handler. Only ends editing, never cancels a turn.
+    var onEscape: (() -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -33,6 +37,8 @@ struct ComposerTextView: UIViewRepresentable {
         textView.text = text
         textView.placeholder = placeholder
         textView.accessibilityIdentifier = accessibilityIdentifier
+        textView.onSubmit = onSubmit
+        textView.onEscape = onEscape
         textView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         textView.setContentHuggingPriority(.defaultLow, for: .horizontal)
         return textView
@@ -40,6 +46,9 @@ struct ComposerTextView: UIViewRepresentable {
 
     func updateUIView(_ uiView: ComposerUITextView, context: Context) {
         context.coordinator.parent = self
+
+        uiView.onSubmit = onSubmit
+        uiView.onEscape = onEscape
 
         if uiView.textContainerInset != textInsets {
             uiView.textContainerInset = textInsets
@@ -128,124 +137,5 @@ struct ComposerTextView: UIViewRepresentable {
             }
             textView.invalidateIntrinsicContentSize()
         }
-    }
-}
-
-/// `UITextView` subclass that owns an aligned placeholder label, native
-/// internal insets, and deterministic 1...N line height measurement.
-final class ComposerUITextView: UITextView {
-    struct MeasuredLayout: Equatable {
-        let height: CGFloat
-        let shouldScroll: Bool
-    }
-
-    private let placeholderLabel: UILabel = {
-        let label = UILabel()
-        label.textColor = .placeholderText
-        label.numberOfLines = 1
-        label.lineBreakMode = .byTruncatingTail
-        label.isUserInteractionEnabled = false
-        label.isAccessibilityElement = false
-        return label
-    }()
-
-    var placeholder: String = "" {
-        didSet {
-            placeholderLabel.text = placeholder
-            accessibilityPlaceholderHint = placeholder
-            setNeedsLayout()
-        }
-    }
-
-    private var accessibilityPlaceholderHint: String = "" {
-        didSet {
-            updateAccessibilityHint()
-        }
-    }
-
-    init(textInsets: UIEdgeInsets = ComposerTextView.defaultInsets) {
-        super.init(frame: .zero, textContainer: nil)
-        let bodyFont = UIFont.preferredFont(forTextStyle: .body)
-        font = bodyFont
-        adjustsFontForContentSizeCategory = true
-        textColor = .label
-        backgroundColor = .clear
-        isScrollEnabled = false
-        showsHorizontalScrollIndicator = false
-        alwaysBounceHorizontal = false
-        textContainer.lineFragmentPadding = 0
-        textContainerInset = textInsets
-
-        placeholderLabel.font = bodyFont
-        placeholderLabel.adjustsFontForContentSizeCategory = true
-        addSubview(placeholderLabel)
-        updatePlaceholderVisibility()
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    override var text: String! {
-        didSet {
-            updatePlaceholderVisibility()
-        }
-    }
-
-    override var font: UIFont? {
-        didSet {
-            placeholderLabel.font = font
-            setNeedsLayout()
-        }
-    }
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        let x = textContainerInset.left + textContainer.lineFragmentPadding
-        let y = textContainerInset.top
-        let availableWidth = max(
-            bounds.width - x - textContainerInset.right - textContainer.lineFragmentPadding,
-            0
-        )
-        let lineHeight = ceil((font ?? UIFont.preferredFont(forTextStyle: .body)).lineHeight)
-        placeholderLabel.frame = CGRect(x: x, y: y, width: availableWidth, height: lineHeight)
-    }
-
-    func updatePlaceholderVisibility() {
-        let empty = (text ?? "").isEmpty && markedTextRange == nil
-        placeholderLabel.isHidden = !empty
-        updateAccessibilityHint()
-    }
-
-    func measuredLayout(
-        forWidth width: CGFloat,
-        minHeight: CGFloat,
-        maxLines: Int
-    ) -> MeasuredLayout {
-        let activeFont = font ?? UIFont.preferredFont(forTextStyle: .body)
-        let maxHeight = ceil(
-            activeFont.lineHeight * CGFloat(max(maxLines, 1))
-                + textContainerInset.top
-                + textContainerInset.bottom
-        )
-        let fitted = sizeThatFits(CGSize(width: max(width, 1), height: .greatestFiniteMagnitude))
-        let clampedHeight = min(max(ceil(fitted.height), minHeight), maxHeight)
-        let shouldScroll = fitted.height > maxHeight + 0.5
-        return MeasuredLayout(height: clampedHeight, shouldScroll: shouldScroll)
-    }
-
-    func applyScrollBehavior(shouldScroll: Bool) {
-        if isScrollEnabled != shouldScroll {
-            isScrollEnabled = shouldScroll
-        }
-        if !shouldScroll, contentOffset != .zero {
-            contentOffset = .zero
-        }
-    }
-
-    private func updateAccessibilityHint() {
-        let empty = (text ?? "").isEmpty
-        accessibilityHint = empty ? accessibilityPlaceholderHint : nil
     }
 }

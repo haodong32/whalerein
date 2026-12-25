@@ -506,6 +506,23 @@ final class Composer05ApprovalCardSnapshots: XCTestCase {
             canvas: canvas
         )
     }
+
+    /// No distinct target or action means no second summary line: the collapsed
+    /// card stays at the pre-change height.
+    func test_approval_pendingWithoutSecondaryDetail() throws {
+        let bridge = try ComposerSnapshotFixtures.idleBridge(
+            approval: ComposerSnapshotFixtures.approval(reviewAction: "", reviewTarget: "")
+        )
+        let item = try approval(bridge)
+        assertSnapshotView(
+            card(bridge, item),
+            bucket: .composerControls,
+            kind: .component,
+            component: "approval-card",
+            state: "pending-no-secondary",
+            canvas: canvas
+        )
+    }
 }
 
 // MARK: - Question card

@@ -7,9 +7,11 @@
 mod auth;
 mod codex_setup;
 mod commands;
+mod notifications;
 mod products;
 mod runtime;
 mod service;
+mod sleep_guard;
 mod state;
 mod tray;
 mod windows;
@@ -34,6 +36,7 @@ pub fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
     }
     builder
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .plugin(
             tauri_plugin_autostart::Builder::new()
                 .args(["--autostart"])
@@ -113,7 +116,7 @@ fn handle_run_event<R: tauri::Runtime>(app: &tauri::AppHandle<R>, event: tauri::
         tauri::RunEvent::ExitRequested { api, code, .. } if code.is_none() => api.prevent_exit(),
         #[cfg(target_os = "macos")]
         tauri::RunEvent::Reopen { .. } => {
-            let _ = windows::open(app, windows::WindowKind::Settings);
+            notifications::route_reopen(app);
         }
         tauri::RunEvent::Exit => {
             if let Some(state) = app.try_state::<state::AppState>() {
@@ -131,6 +134,7 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             state::initialize(app.handle())?;
+            notifications::install(app.handle());
             tray::install(app.handle())?;
             launch_hub(app.handle())?;
             Ok(())

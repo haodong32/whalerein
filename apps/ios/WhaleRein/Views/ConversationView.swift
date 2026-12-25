@@ -11,6 +11,7 @@ struct ConversationView: View {
     let sessionId: String
     let sessionTitle: String
     let reasoningVisible: Bool
+    var wrapCodeLines: Bool = false
     let isCached: Bool
     var onToggleReasoning: (() -> Void)? = nil
     var onShowDetails: () -> Void = {}
@@ -160,6 +161,7 @@ struct ConversationView: View {
             ZStack {
                 ConversationTranscriptView(
                     bridge: bridge, reasoningVisible: reasoningVisible,
+                    wrapCodeLines: wrapCodeLines,
                     hostId: hostId, sessionId: sessionId,
                     scrollToBottomTrigger: bridge.scrollToBottomNonce + jumpNonce,
                     bottomContentInset: showsComposer ? composerHeight : 0,

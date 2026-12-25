@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use clap::CommandFactory;
 use serde_json::json;
 #[cfg(any(test, feature = "bench"))]
 use whalerein_core::api::bench::{
@@ -16,8 +17,8 @@ use whalerein_core::api::{
     AttachmentLimits, AttachmentReference, Cancellation, ClientService, CreateSessionInput,
     DiagnosticContext, DiagnosticExportMode, DiagnosticExportTarget, DownloadRequest,
     ObservationInterests, OnlineStatus, PairingDecision, PairingPrompt, PendingQueueAction,
-    SecretStore, SessionEventPayload, SessionInventoryRequest, SessionKey, SessionModel,
-    WaitReason,
+    SecretStore, SessionEventPayload, SessionInventoryRequest, SessionKey, SessionList,
+    SessionListRequest, SessionModel, WaitReason,
 };
 use whalerein_core::conversation::ViewUpdate;
 use whalerein_core::history::{HistoryPageRequest, MessageReference};
@@ -35,6 +36,7 @@ use crate::output::{
     render_sessions, render_snapshot, retain_visible_sessions, sanitize_field, sessions_data,
     snapshot_data, tail_event_json, CliError, CliOutcome, DownloadProgressRenderer, TailRenderer,
 };
+use crate::session_target::{self, PageMatch, SessionInputError};
 use crate::signal::{read_stdin_bounded, StdinReadError};
 
 mod send;
@@ -170,20 +172,195 @@ fn command_budget(command: &Command) -> Result<Option<Duration>, &'static str> {
     }
 }
 
-fn log_target_resolution<T>(
+fn log_target_resolution(
     diagnostics: &CliDiagnosticSink,
     core: &Core,
     target: &'static str,
-    result: &Result<T, CoreError>,
+    failed_code: Option<&str>,
 ) {
     diagnostics.cli_event(core.diagnostic_id(), || {
         json!({
             "event": "target_resolved",
             "target": target,
-            "outcome": if result.is_ok() { "succeeded" } else { "failed" },
-            "code": result.as_ref().err().map(CoreError::code),
+            "outcome": if failed_code.is_some() { "failed" } else { "succeeded" },
+            "code": failed_code,
         })
     });
+}
+
+/// Why one session selector could not produce a Host-qualified key.
+///
+/// Prefix failures are local argument/domain results, not Core failures: they
+/// reuse the documented `invalid_argument` (exit 2) and `not_found` (exit 3)
+/// bands instead of inventing a parallel outcome path.
+#[derive(Debug)]
+enum SessionResolveError {
+    Core(CoreError),
+    Local {
+        code: &'static str,
+        message: String,
+        exit: u8,
+    },
+}
+
+impl From<CoreError> for SessionResolveError {
+    fn from(error: CoreError) -> Self {
+        Self::Core(error)
+    }
+}
+
+impl SessionResolveError {
+    fn code(&self) -> &'static str {
+        match self {
+            Self::Core(error) => error.code(),
+            Self::Local { code, .. } => code,
+        }
+    }
+
+    fn into_outcome(self, command: &Command) -> CliOutcome {
+        match self {
+            Self::Core(error) => core_error_outcome(command, error),
+            Self::Local {
+                code,
+                message,
+                exit,
+            } => CliOutcome::local_failure(command, code, message, exit),
+        }
+    }
+}
+
+/// Resolve the `<SESSION_ID>` positional into the one Host-qualified key.
+///
+/// An id that exactly matches the local inventory is already authoritative and
+/// resolves with zero extra requests. Every other non-empty argument reads
+/// exactly one bounded recent page so a short prefix expands on a cold
+/// inventory too; a page miss, or a page that cannot be read, forwards the
+/// literal argument, which keeps an older full id working even when it is
+/// outside the recent page.
+async fn resolve_session_target(
+    core: &Core,
+    cli: &Execution,
+    argument: &str,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<SessionKey, SessionResolveError> {
+    let environment = std::env::var(session_target::SESSION_ENV).ok();
+    let input = session_target::resolve_input(argument, environment.as_deref())
+        .map_err(SessionResolveError::from_input)?;
+    let host = core.resolve_operation_host(cli.host.as_deref()).await?;
+    let known: Vec<String> = core
+        .cached_sessions(&host)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|session| session.session_id)
+        .collect();
+    if !session_target::needs_inventory_page(&input, &known) {
+        // The cache read above is local, so an exact known id stays at the
+        // historical zero-extra-request cost.
+        return Ok(core.operation_session_key(Some(&host), &input).await?);
+    }
+    let remaining =
+        deadline.map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()));
+    if !session_target::should_read_inventory_page(remaining) {
+        // A very short observation window keeps its whole budget; prefix
+        // expansion is skipped so a tight `--timeout` is not spent here.
+        return Ok(core.operation_session_key(Some(&host), &input).await?);
+    }
+    match read_recent_page(core, &host, deadline).await {
+        Some(page) => resolve_from_page(core, &host, &input, &page).await,
+        // A page that fails or exhausts a very short command budget never turns
+        // a valid full id into a resolution failure; the command's own Host
+        // request remains the authority on whether the argument exists.
+        None => Ok(core.operation_session_key(Some(&host), &input).await?),
+    }
+}
+
+impl SessionResolveError {
+    fn from_input(error: SessionInputError) -> Self {
+        Self::Local {
+            code: "invalid_argument",
+            message: error.message(),
+            exit: 2,
+        }
+    }
+}
+
+/// Read exactly one bounded recent page, bounded by the command deadline.
+///
+/// A read that fails or exhausts the remaining budget yields `None` so the
+/// caller can forward the literal argument. The page never paginates.
+async fn read_recent_page(
+    core: &Core,
+    host: &str,
+    deadline: Option<tokio::time::Instant>,
+) -> Option<SessionList> {
+    let request = SessionListRequest {
+        host_id: host.to_owned(),
+        instance_id: None,
+        cursor: None,
+        limit: session_target::PREFIX_PAGE_LIMIT,
+        query: String::new(),
+        include_archived: false,
+        cwd: None,
+    };
+    match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline, core.sessions_page(&request))
+            .await
+            .ok()?
+            .ok(),
+        None => core.sessions_page(&request).await.ok(),
+    }
+}
+
+/// Match one already-read page: expand a match, name an ambiguity, or report a
+/// miss so the caller forwards the literal argument.
+async fn resolve_from_page(
+    core: &Core,
+    host: &str,
+    argument: &str,
+    page: &SessionList,
+) -> Result<SessionKey, SessionResolveError> {
+    match session_target::match_page(
+        argument,
+        page.sessions
+            .iter()
+            .map(|session| (session.session_id.as_str(), session.title.as_str())),
+    ) {
+        PageMatch::Resolved(session_id) => {
+            Ok(core.operation_session_key(Some(host), &session_id).await?)
+        }
+        PageMatch::Ambiguous(candidates) => Err(SessionResolveError::Local {
+            code: "invalid_argument",
+            message: session_target::ambiguous_message(argument, &candidates),
+            exit: 2,
+        }),
+        // The page cannot prove the argument is a prefix, so forward it rather
+        // than turning a full id the page does not list into a false failure.
+        PageMatch::Empty => Ok(core.operation_session_key(Some(host), argument).await?),
+    }
+}
+
+/// Render one shell completion script without loading a profile or Host.
+///
+/// The script describes the parser that already accepted this invocation, so
+/// it stays correct even when the environment has no credentials. `--json` is
+/// rejected because the script owns stdout and mixing representations would be
+/// ambiguous.
+fn completion_outcome(command: &Command, shell: clap_complete::Shell, json: bool) -> CliOutcome {
+    if json {
+        return CliOutcome::local_failure(
+            command,
+            "invalid_argument",
+            "--json is not supported with `completion`; the script is written to stdout as plain text",
+            2,
+        );
+    }
+    let mut script = Vec::new();
+    clap_complete::generate(shell, &mut Cli::command(), "whalerein", &mut script);
+    CliOutcome::success(
+        command,
+        json!({"shell": shell.to_string(), "bytes": script.len()}),
+        String::from_utf8_lossy(&script),
+    )
 }
 
 /// Borrow the key resolved by `run_with_signal`. Every session command reaches
@@ -352,6 +529,12 @@ where
             "configuration_source": if config.is_some() { "explicit" } else { "default" },
         })
     });
+    // Completion describes the parser that already ran. It is answered before
+    // any profile, configuration, secret store or Host access so it works in a
+    // fresh shell with no sign-in, and before the message body is read.
+    if let Command::Completion { shell } = &command {
+        return completion_outcome(&command, *shell, json);
+    }
     if let Command::Send { operation_id, .. } = &mut command {
         operation_id.get_or_insert_with(Core::new_command_id);
     }
@@ -470,7 +653,12 @@ where
     | Command::SessionCreate { host, .. } = &mut command
     {
         let resolved = core.resolve_operation_host(cli.host.as_deref()).await;
-        log_target_resolution(diagnostics, &core, "host", &resolved);
+        log_target_resolution(
+            diagnostics,
+            &core,
+            "host",
+            resolved.as_ref().err().map(CoreError::code),
+        );
         *host = match resolved {
             Ok(host) => host,
             Err(error) => return core_error_outcome(&command, error),
@@ -488,23 +676,27 @@ where
     let deadline = budget.map(|budget| started + budget);
 
     // Resolve the Host-qualified key exactly once, before dispatch. The key
-    // travels with the request; no ambient Host scope is installed.
+    // travels with the request; no ambient Host scope is installed. This is
+    // also the one place that reads `WHALEREIN_SESSION` and expands a unique
+    // short session prefix, so every session command shares the policy.
     let key = if let Some(session) = command.session_id() {
-        let resolve = async {
-            core.operation_session_key(cli.host.as_deref(), session)
-                .await
-        };
+        let resolve = resolve_session_target(&core, &cli, session, deadline);
         let resolved = match deadline {
             Some(deadline) => match tokio::time::timeout_at(deadline, resolve).await {
                 Ok(resolved) => resolved,
-                Err(_) => Err(CoreError::Timeout),
+                Err(_) => Err(SessionResolveError::Core(CoreError::Timeout)),
             },
             None => resolve.await,
         };
-        log_target_resolution(diagnostics, &core, "session", &resolved);
+        log_target_resolution(
+            diagnostics,
+            &core,
+            "session",
+            resolved.as_ref().err().map(SessionResolveError::code),
+        );
         match resolved {
             Ok(key) => Some(key),
-            Err(error) => return core_error_outcome(&command, error),
+            Err(error) => return error.into_outcome(&command),
         }
     } else {
         None
@@ -1877,6 +2069,14 @@ async fn dispatch(
                 doctor(core, command, cli, export.as_deref()).await
             }
         }
+        // Completion is answered before dispatch, before any profile or Host
+        // access; this arm only keeps the match exhaustive.
+        Command::Completion { .. } => Ok(CliOutcome::local_failure(
+            command,
+            "internal_error",
+            "completion was routed to the raw dispatcher",
+            1,
+        )),
     };
     result
 }
@@ -3230,6 +3430,9 @@ mod download_cli_tests;
 
 #[cfg(test)]
 mod pairing_prompt_cli_tests;
+
+#[cfg(test)]
+mod session_target_cli_tests;
 
 #[cfg(test)]
 mod label_tests;

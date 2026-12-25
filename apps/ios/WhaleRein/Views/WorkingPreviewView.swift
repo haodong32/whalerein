@@ -6,6 +6,9 @@ import WhaleReinMobile
 
 struct WorkingPreviewView: View {
     let bridge: AppStateBridge
+    /// Matches the committed transcript's code-wrap default so streamed blocks
+    /// do not re-flow when the turn commits.
+    var wrapCodeLines: Bool = false
     var onInlineLayoutToggle: (() -> Void)? = nil
     @State private var reasoningExpanded = false
 
@@ -106,6 +109,7 @@ struct WorkingPreviewView: View {
                         text: live.text,
                         messageId: "live",
                         isStreaming: isActivelyStreaming,
+                        defaultWrapCodeLines: wrapCodeLines,
                         onInlineLayoutToggle: onInlineLayoutToggle
                     )
                         .transaction { $0.animation = nil }

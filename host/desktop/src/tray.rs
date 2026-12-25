@@ -38,6 +38,8 @@ struct TrayState {
     cloud_status: String,
     debug_environment: Option<String>,
     launch_at_login: bool,
+    prevent_sleep: bool,
+    sleep_guard_active: bool,
     sources: Vec<SourceView>,
     devices: Vec<Device>,
     requests: Vec<(String, String)>,
@@ -48,7 +50,18 @@ impl TrayState {
         let state = app.state::<AppState>();
         let settings = state.service_settings();
         let login = state.sign_in_status();
-        let owner = state.owner_view().unwrap_or_default();
+        let owner = state.owner_view().ok();
+        let sources = commands::source_views(state.inner()).await.ok();
+        if let (Some(owner), Some(sources)) = (owner.as_ref(), sources.as_ref()) {
+            // Reuse this discovery pass for OS notifications instead of running
+            // a duplicate `source_views` query on every `hub-state-changed`.
+            crate::notifications::publish(
+                app,
+                crate::notifications::NotificationInput::collect(owner, sources),
+            );
+        }
+        let owner = owner.unwrap_or_default();
+        let sources = sources.unwrap_or_default();
         let mut devices = BTreeMap::new();
         for device in owner
             .paired_devices
@@ -87,9 +100,9 @@ impl TrayState {
                 .allow_environment_selection
                 .then_some(settings.cloud_environment),
             launch_at_login: app.autolaunch().is_enabled().unwrap_or(false),
-            sources: commands::source_views(state.inner())
-                .await
-                .unwrap_or_default(),
+            prevent_sleep: settings.prevent_sleep,
+            sleep_guard_active: state.sleep_guard_active(),
+            sources,
             devices: devices.into_values().collect(),
             requests: owner
                 .pairing_requests
@@ -123,8 +136,14 @@ impl TrayState {
         } else {
             "Connecting"
         };
+        // Only claim "awake" while the OS assertion is actually held.
+        let awake = if self.sleep_guard_active {
+            " · awake"
+        } else {
+            ""
+        };
         format!(
-            "WhaleRein Hub · {status}\n{shared} shared · {} connected",
+            "WhaleRein Hub · {status}{awake}\n{shared} shared · {} connected",
             self.live_count()
         )
     }
@@ -408,6 +427,12 @@ fn menu_plan(view: &TrayState) -> Vec<MenuNode> {
         true,
         view.launch_at_login,
     ));
+    rows.push(check_node(
+        "prevent-sleep",
+        "Keep awake while sharing",
+        true,
+        view.prevent_sleep,
+    ));
     rows.push(MenuNode::Separator);
     rows.push(item_node("quit", "Quit WhaleRein Hub", true));
     rows
@@ -557,6 +582,11 @@ async fn act<R: tauri::Runtime>(
             }
             .map_err(|error| error.to_string())?;
         }
+        "prevent-sleep" => {
+            let enabled = state.service_settings().prevent_sleep;
+            state.set_prevent_sleep(!enabled)?;
+            commands::notify_changed(app);
+        }
         "disconnect-all" => {
             if confirm_impact(
                 app,
@@ -632,6 +662,8 @@ async fn act<R: tauri::Runtime>(
 }
 
 pub fn install(app: &AppHandle) -> tauri::Result<()> {
+    // Apply the persisted keep-awake contract once before the first projection.
+    app.state::<AppState>().sync_sleep_guard();
     let initial = render_menu(app, &initial_menu_plan())?;
     let builder = TrayIconBuilder::with_id(TRAY_ID);
     let icon = Image::from_bytes(tray_mark())?;
@@ -684,6 +716,9 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
     tauri::async_runtime::spawn(async move {
         let mut previous = None;
         loop {
+            // Recompute the keep-awake contract before projecting the state, so
+            // this tick's acquire/release is reflected in the tooltip and menu.
+            app.state::<AppState>().sync_sleep_guard();
             let next = TrayState::read(&app).await;
             if previous.as_ref() != Some(&next) {
                 previous = Some(next.clone());
@@ -830,6 +865,8 @@ mod harness_tests {
             cloud_status: "disabled".to_string(),
             debug_environment: None,
             launch_at_login: false,
+            prevent_sleep: false,
+            sleep_guard_active: false,
             sources: Vec::new(),
             devices: Vec::new(),
             requests: Vec::new(),
@@ -884,6 +921,17 @@ mod harness_tests {
         ];
         state.devices = vec![device("one", true), device("two", false)];
         assert!(state.tooltip().ends_with("2 shared · 1 connected"));
+    }
+
+    #[test]
+    fn tooltip_only_claims_awake_while_the_assertion_is_held() {
+        let mut state = view();
+        state.standalone = true;
+        assert!(!state.tooltip().contains("awake"));
+        state.sleep_guard_active = true;
+        assert!(state
+            .tooltip()
+            .starts_with("WhaleRein Hub · Standalone · awake"));
     }
 
     #[test]
@@ -1089,6 +1137,25 @@ mod harness_tests {
         let _runtime = crate::test_support::start_runtime(&app).await;
         act(&app.handle(), app.state(), "retry").await.unwrap();
     }
+
+    #[tokio::test]
+    async fn tray_keep_awake_action_toggles_and_persists_the_setting() {
+        let (app, _runtime) = standalone_app().await;
+        let state = app.state();
+        assert!(!state.service_settings().prevent_sleep);
+
+        act(&app.handle(), state.clone(), "prevent-sleep")
+            .await
+            .unwrap();
+        assert!(state.service_settings().prevent_sleep);
+        // This Hub is not enrolled, so the toggle must not hold an assertion.
+        assert!(!state.sleep_guard_active());
+
+        act(&app.handle(), state.clone(), "prevent-sleep")
+            .await
+            .unwrap();
+        assert!(!state.service_settings().prevent_sleep);
+    }
 }
 
 #[cfg(test)]
@@ -1154,6 +1221,8 @@ mod menu_plan_tests {
             cloud_status: "disabled".to_string(),
             debug_environment: None,
             launch_at_login: false,
+            prevent_sleep: false,
+            sleep_guard_active: false,
             sources: Vec::new(),
             devices: Vec::new(),
             requests: Vec::new(),
@@ -1209,9 +1278,33 @@ mod menu_plan_tests {
                 "  check environment:staging | Staging | true | true",
                 "  check environment:local | Local | true | false",
                 "check autostart | Launch at login | true | true",
+                "check prevent-sleep | Keep awake while sharing | true | false",
                 "separator",
                 "item quit | Quit WhaleRein Hub | true",
             ]
+        );
+    }
+
+    #[test]
+    fn keep_awake_toggle_sits_next_to_autostart_and_follows_the_setting() {
+        let mut state = view();
+        let lines = plan_lines(&menu_plan(&state), 0);
+        let autostart = lines
+            .iter()
+            .position(|line| line.starts_with("check autostart"))
+            .expect("autostart row");
+        assert_eq!(
+            lines[autostart + 1],
+            "check prevent-sleep | Keep awake while sharing | true | false"
+        );
+
+        state.prevent_sleep = true;
+        let lines = plan_lines(&menu_plan(&state), 0);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "check prevent-sleep | Keep awake while sharing | true | true"),
+            "the checked state follows the setting: {lines:?}"
         );
     }
 

@@ -114,11 +114,36 @@ struct SessionListToolbar: ToolbarContent {
             Image(systemName: "square.and.pencil")
         }
         .disabled(!hostIsOnline(host) || !bridge.canCreateSession(hostId: host.hostId))
+        // `⌘+N` is the standard "new item" shortcut on iPad and Mac Catalyst.
+        .keyboardShortcut("n", modifiers: .command)
         .accessibilityLabel(Text(L10n.sessionsCreateTitle.key))
         .accessibilityIdentifier("sessions.create")
     }
 
     private func hostIsOnline(_ host: HostRow) -> Bool {
         bridge.hostStatus(for: host.hostId, fallbackOnline: host.online).isOnline
+    }
+}
+
+/// Hardware-keyboard `⌘+R` mirror for pull-to-refresh on the session list.
+///
+/// Uses a zero-sized transparent button so the shortcut is active only while
+/// the list is showing Host content (not a Host-level overlay).
+struct SessionListRefreshShortcutModifier: ViewModifier {
+    let isEnabled: Bool
+    let onRefresh: () async -> Void
+
+    func body(content: Content) -> some View {
+        content.background {
+            if isEnabled {
+                Button(L10n.cloudRefresh.key) {
+                    Task { await onRefresh() }
+                }
+                .keyboardShortcut("r", modifiers: .command)
+                .frame(width: 0, height: 0)
+                .opacity(0)
+                .accessibilityHidden(true)
+            }
+        }
     }
 }

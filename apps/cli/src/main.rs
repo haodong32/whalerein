@@ -14,6 +14,7 @@ mod diagnostics;
 mod output;
 mod profile;
 mod run;
+mod session_target;
 mod signal;
 mod stream;
 

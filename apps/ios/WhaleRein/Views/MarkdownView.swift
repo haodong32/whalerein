@@ -9,10 +9,21 @@
 
 import SwiftUI
 
+/// `UserDefaults` keys for Markdown reader preferences. The raw values are part
+/// of the settings contract (snapshot tests and @AppStorage agree on them), so
+/// the literal lives here once instead of in every reader.
+enum MarkdownPreferences {
+    static let wrapCodeLinesKey = "whalerein.markdown.wrapCodeLines"
+}
+
 struct MarkdownView: View {
     let text: String
     let messageId: String
     var isStreaming = false
+    /// Explicit value threaded from the app root. Never read from
+    /// `UserDefaults` here so transcript cells stay cheap and snapshot renders
+    /// stay hermetic.
+    var defaultWrapCodeLines = false
     var onInlineLayoutToggle: (() -> Void)? = nil
 
     var body: some View {
@@ -28,6 +39,7 @@ struct MarkdownView: View {
         var configuration = StreamMarkdownConfiguration()
         configuration.mathRenderer = SwiftMathRenderer.shared
         configuration.copy = .whaleRein
+        configuration.defaultWrapCodeLines = defaultWrapCodeLines
         configuration.onCopyCode = { PlatformPasteboard.setString($0) }
         configuration.onCopyLatex = { PlatformPasteboard.setString($0) }
         configuration.onInlineLayoutToggle = onInlineLayoutToggle
