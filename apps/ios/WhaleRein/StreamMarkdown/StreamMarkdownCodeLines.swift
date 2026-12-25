@@ -24,6 +24,12 @@ struct StreamMarkdownCodeWrap: Equatable {
     mutating func toggle() {
         isWrapped.toggle()
     }
+
+    /// Applies an updated host default (for example when the user toggles the
+    /// Settings preference while a transcript cell is already mounted).
+    mutating func syncDefault(_ defaultWrap: Bool) {
+        isWrapped = defaultWrap
+    }
 }
 
 struct StreamMarkdownCodeLine: Identifiable {

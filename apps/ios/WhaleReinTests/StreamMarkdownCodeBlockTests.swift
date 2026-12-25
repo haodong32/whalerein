@@ -33,6 +33,19 @@ final class StreamMarkdownCodeBlockTests: XCTestCase {
         XCTAssertTrue(configuration.defaultWrapCodeLines)
     }
 
+    func testSyncDefaultUpdatesMountedBlockWhenHostPreferenceChanges() {
+        var configuration = StreamMarkdownConfiguration()
+        configuration.defaultWrapCodeLines = false
+        var wrap = StreamMarkdownCodeWrap(configuration: configuration)
+        XCTAssertFalse(wrap.isWrapped)
+
+        wrap.syncDefault(true)
+        XCTAssertTrue(wrap.isWrapped)
+
+        wrap.syncDefault(false)
+        XCTAssertFalse(wrap.isWrapped)
+    }
+
     func testMarkdownViewThreadsExplicitDefaultIntoConfiguration() {
         var view = MarkdownView(text: "```\ncode\n```", messageId: "message-1")
         XCTAssertFalse(view.configuration.defaultWrapCodeLines)

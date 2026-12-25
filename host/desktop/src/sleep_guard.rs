@@ -281,45 +281,95 @@ mod macos {
 
 #[cfg(target_os = "windows")]
 mod windows {
-    //! `SetThreadExecutionState` keeps the system awake without requesting
-    //! display wake, matching the macOS assertion type.
+    //! Process-scoped power request via `PowerCreateRequest` /
+    //! `PowerSetRequest(PowerRequestSystemRequired)` / `PowerClearRequest`.
     //!
-    //! The execution state is per thread. The guard serializes transitions, but
-    //! a release from a different thread than the acquire would not clear the
-    //! acquiring thread's state. This backend is unverified on a Windows host;
-    //! see the workstream report.
+    //! Unlike `SetThreadExecutionState` (which is thread-local and leaks if
+    //! acquire and release run on different worker threads), a power request
+    //! handle is process-scoped and safe to acquire on one thread and release on
+    //! another. Display sleep is left untouched.
 
-    use super::SleepBackend;
+    use std::ffi::c_void;
 
-    const ES_CONTINUOUS: u32 = 0x8000_0000;
-    const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+    use super::{SleepBackend, REASON};
+
+    type Handle = *mut c_void;
+    type Bool = i32;
+
+    const POWER_REQUEST_CONTEXT_VERSION: u32 = 0;
+    const POWER_REQUEST_CONTEXT_SIMPLE_STRING: u32 = 0x0000_0001;
+    /// `PowerRequestSystemRequired`: prevents idle system sleep without waking
+    /// or holding the display.
+    const POWER_REQUEST_SYSTEM_REQUIRED: i32 = 1;
+    const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct ReasonContextDetailed {
+        localized_reason_module: Handle,
+        localized_reason_id: u32,
+        reason_string_count: u32,
+        reason_strings: *const *const u16,
+    }
+
+    #[repr(C)]
+    union ReasonContextReason {
+        detailed: ReasonContextDetailed,
+        simple_reason_string: *const u16,
+    }
+
+    #[repr(C)]
+    struct ReasonContext {
+        version: u32,
+        flags: u32,
+        reason: ReasonContextReason,
+    }
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn SetThreadExecutionState(flags: u32) -> u32;
+        fn PowerCreateRequest(context: *const ReasonContext) -> Handle;
+        fn PowerSetRequest(power_request: Handle, request_type: i32) -> Bool;
+        fn PowerClearRequest(power_request: Handle, request_type: i32) -> Bool;
+        fn CloseHandle(object: Handle) -> Bool;
     }
 
     pub(super) struct WindowsBackend;
 
     impl SleepBackend for WindowsBackend {
         fn acquire(&self) -> Result<u64, String> {
-            // SAFETY: the documented flag set only changes this thread's
-            // execution state.
-            let previous = unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };
-            // New threads start `ES_CONTINUOUS`, so success reports a non-zero
-            // previous state and zero means failure.
-            if previous == 0 {
+            let reason_utf16: Vec<u16> = REASON.encode_utf16().chain(std::iter::once(0)).collect();
+            let context = ReasonContext {
+                version: POWER_REQUEST_CONTEXT_VERSION,
+                flags: POWER_REQUEST_CONTEXT_SIMPLE_STRING,
+                reason: ReasonContextReason {
+                    simple_reason_string: reason_utf16.as_ptr(),
+                },
+            };
+            // SAFETY: `reason_utf16` is NUL-terminated and outlives the call.
+            let handle = unsafe { PowerCreateRequest(&context) };
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                return Err("Windows could not create the idle sleep power request".to_string());
+            }
+            // SAFETY: `handle` is a valid power request handle created above.
+            let ok = unsafe { PowerSetRequest(handle, POWER_REQUEST_SYSTEM_REQUIRED) };
+            if ok == 0 {
+                // SAFETY: `handle` is valid and not retained after this error.
+                unsafe { CloseHandle(handle) };
                 return Err("Windows refused the idle sleep assertion".to_string());
             }
-            // The OS exposes no assertion id; the token is a placeholder.
-            Ok(0)
+            Ok(handle as usize as u64)
         }
 
-        fn release(&self, _token: u64) -> Result<(), String> {
-            // SAFETY: clearing only drops the system-required request and
-            // restores the default continuous behavior.
-            let previous = unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
-            if previous == 0 {
+        fn release(&self, token: u64) -> Result<(), String> {
+            let handle = token as usize as Handle;
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                return Err("invalid Windows idle sleep power request handle".to_string());
+            }
+            // SAFETY: `handle` came from `PowerCreateRequest` in this process
+            // and is closed immediately after clearing the request.
+            let cleared = unsafe { PowerClearRequest(handle, POWER_REQUEST_SYSTEM_REQUIRED) };
+            let closed = unsafe { CloseHandle(handle) };
+            if cleared == 0 || closed == 0 {
                 return Err("Windows refused to clear the idle sleep assertion".to_string());
             }
             Ok(())

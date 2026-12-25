@@ -50,9 +50,9 @@ final class ComposerUITextView: UITextView {
     /// Hardware-keyboard `Esc` handler supplied by the SwiftUI wrapper.
     var onEscape: (() -> Void)?
 
-    /// Hardware-keyboard shortcuts. Both commands are always registered; the
-    /// handler ignores them while `markedTextRange != nil` so a Pinyin/CJK
-    /// composition can consume Return and Escape without side effects.
+    /// Hardware-keyboard shortcuts. `canPerformAction(_:withSender:)` disables
+    /// both while `markedTextRange != nil` so UIKit yields Return and Escape to
+    /// an active Pinyin/CJK IME candidate bar without swallowing them.
     override var keyCommands: [UIKeyCommand]? {
         let submit = UIKeyCommand(
             title: L10n.composerShortcutSubmit.string,
@@ -60,6 +60,7 @@ final class ComposerUITextView: UITextView {
             input: "\r",
             modifierFlags: .command
         )
+        submit.wantsPriorityOverSystemBehavior = true
         let escape = UIKeyCommand(
             title: L10n.composerShortcutDismiss.string,
             action: #selector(handleEscapeKeyCommand),
@@ -69,11 +70,28 @@ final class ComposerUITextView: UITextView {
         return (super.keyCommands ?? []) + [submit, escape]
     }
 
-    @objc private func handleSubmitKeyCommand() {
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        if let decision = shortcutActionAvailability(for: action, isComposing: isComposingText) {
+            return decision
+        }
+        return super.canPerformAction(action, withSender: sender)
+    }
+
+    /// Returns whether a composer shortcut selector is currently enabled, or
+    /// `nil` for unrelated responder actions. Returning `false` during IME
+    /// composition lets the text input system handle Return and Escape itself.
+    func shortcutActionAvailability(for action: Selector, isComposing: Bool) -> Bool? {
+        if action == #selector(handleSubmitKeyCommand) || action == #selector(handleEscapeKeyCommand) {
+            return !isComposing
+        }
+        return nil
+    }
+
+    @objc func handleSubmitKeyCommand() {
         handleKeyCommand(.submit, isComposing: isComposingText)
     }
 
-    @objc private func handleEscapeKeyCommand() {
+    @objc func handleEscapeKeyCommand() {
         handleKeyCommand(.escape, isComposing: isComposingText)
     }
 

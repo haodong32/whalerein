@@ -124,3 +124,26 @@ struct SessionListToolbar: ToolbarContent {
         bridge.hostStatus(for: host.hostId, fallbackOnline: host.online).isOnline
     }
 }
+
+/// Hardware-keyboard `⌘+R` mirror for pull-to-refresh on the session list.
+///
+/// Uses a zero-sized transparent button so the shortcut is active only while
+/// the list is showing Host content (not a Host-level overlay).
+struct SessionListRefreshShortcutModifier: ViewModifier {
+    let isEnabled: Bool
+    let onRefresh: () async -> Void
+
+    func body(content: Content) -> some View {
+        content.background {
+            if isEnabled {
+                Button(L10n.cloudRefresh.key) {
+                    Task { await onRefresh() }
+                }
+                .keyboardShortcut("r", modifiers: .command)
+                .frame(width: 0, height: 0)
+                .opacity(0)
+                .accessibilityHidden(true)
+            }
+        }
+    }
+}

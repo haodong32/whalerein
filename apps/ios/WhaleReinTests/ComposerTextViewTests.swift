@@ -187,10 +187,24 @@ final class ComposerTextViewTests: XCTestCase {
         let commands = textView.keyCommands ?? []
 
         XCTAssertTrue(commands.contains {
-            $0.input == "\r" && $0.modifierFlags == .command
+            $0.input == "\r" && $0.modifierFlags == .command && $0.wantsPriorityOverSystemBehavior
         })
         XCTAssertTrue(commands.contains {
             $0.input == UIKeyCommand.inputEscape && $0.modifierFlags.isEmpty
         })
+    }
+
+    func testShortcutActionAvailabilityDefersToActiveIMEComposition() {
+        let textView = ComposerUITextView(textInsets: ComposerTextView.defaultInsets)
+        let submit = #selector(ComposerUITextView.handleSubmitKeyCommand)
+        let escape = #selector(ComposerUITextView.handleEscapeKeyCommand)
+
+        XCTAssertEqual(textView.shortcutActionAvailability(for: submit, isComposing: true), false)
+        XCTAssertEqual(textView.shortcutActionAvailability(for: escape, isComposing: true), false)
+        XCTAssertEqual(textView.shortcutActionAvailability(for: submit, isComposing: false), true)
+        XCTAssertEqual(textView.shortcutActionAvailability(for: escape, isComposing: false), true)
+        XCTAssertNil(
+            textView.shortcutActionAvailability(for: #selector(UIResponderStandardEditActions.copy(_:)), isComposing: true)
+        )
     }
 }

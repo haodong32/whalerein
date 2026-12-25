@@ -19,22 +19,14 @@ struct StreamMarkdownCodeBlockView: View {
 
     @State private var wrap: StreamMarkdownCodeWrap
     @State private var isExpanded = false
-    // Internal rather than private so the full-screen reader split into
-    // `CodeBlockView+Fullscreen.swift` can share the same block state.
-    @State var isFullscreen = false
-    @State var didCopy = false
+    @State private var isFullscreen = false
+    @State private var didCopy = false
     @State private var copyResetTask: Task<Void, Never>?
 
-    /// Seeds the per-block wrap mode from the host configuration exactly once.
-    /// The explicit initializer is required because `@State` is private and the
-    /// default must come from the injected configuration, not from a literal.
+    /// Seeds per-block wrap mode from host configuration; subsequent changes sync via `onChange`.
     init(
-        language: String?,
-        content: String,
-        spans: [MarkdownHighlightSpan],
-        isClosed: Bool,
-        context: StreamMarkdownRenderContext,
-        codeOrdinal: Int
+        language: String?, content: String, spans: [MarkdownHighlightSpan],
+        isClosed: Bool, context: StreamMarkdownRenderContext, codeOrdinal: Int
     ) {
         self.language = language
         self.content = content
@@ -45,12 +37,12 @@ struct StreamMarkdownCodeBlockView: View {
         _wrap = State(initialValue: StreamMarkdownCodeWrap(configuration: context.configuration))
     }
 
-    var theme: StreamMarkdownTheme { context.theme }
+    private var theme: StreamMarkdownTheme { context.theme }
     private var configuration: StreamMarkdownConfiguration { context.configuration }
-    var copy: StreamMarkdownCopy { configuration.copy }
+    private var copy: StreamMarkdownCopy { configuration.copy }
     private var threshold: Int { max(1, configuration.foldCodeLineThreshold) }
 
-    var languageLabel: String {
+    private var languageLabel: String {
         guard let language, !language.isEmpty else { return copy.codeBlockTitle }
         return language
     }
@@ -62,7 +54,7 @@ struct StreamMarkdownCodeBlockView: View {
 
     /// Spans from the Rust IR, or a host fallback highlighter when the language
     /// has no registered lexer.
-    var resolvedSpans: [MarkdownHighlightSpan] {
+    private var resolvedSpans: [MarkdownHighlightSpan] {
         if !spans.isEmpty { return spans }
         return configuration.fallbackHighlighter?(content, language) ?? []
     }
@@ -89,7 +81,20 @@ struct StreamMarkdownCodeBlockView: View {
                 .stroke(theme.border, lineWidth: 0.5)
         )
         .accessibilityElement(children: .contain)
-        .sheet(isPresented: $isFullscreen) { fullscreenReader }
+        .onChange(of: configuration.defaultWrapCodeLines) { _, newDefault in
+            wrap.syncDefault(newDefault)
+        }
+        .sheet(isPresented: $isFullscreen) {
+            StreamMarkdownCodeFullscreenView(
+                languageLabel: languageLabel,
+                highlightedCode: theme.highlightedCode(content, spans: resolvedSpans),
+                codeFont: theme.codeFont,
+                copy: copy,
+                didCopy: didCopy,
+                onCopy: copyContent,
+                onDismiss: { isFullscreen = false }
+            )
+        }
         .onDisappear { copyResetTask?.cancel() }
     }
 
