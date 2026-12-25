@@ -133,39 +133,18 @@ final class AppStateBridge {
     @ObservationIgnored private var defaultHostSelectionInFlight = false
     @ObservationIgnored private var pendingDefaultHostSelection: DefaultHostSelectionRequest?
     #if DEBUG
-    @ObservationIgnored var forgetDeviceOverride: (() async throws -> Void)?
     /// Test seam: observe every action forwarded to Core, including the cold
     /// start's single `Bootstrap` and the absence of separate shell/session
     /// loads.
     @ObservationIgnored var actionObserver: ((AppAction) -> Void)?
-    /// Test seam: gate or fail one dispatch before Core sees it. Used to race
-    /// two projection reads and pin the generation fences a model applies.
-    @ObservationIgnored var beforeDispatch: (@MainActor (AppAction) async throws -> Void)?
-    /// Test seam: gate or replace a fork dispatch without touching Core.
-    @ObservationIgnored var forkSessionOverride: ((String, String) async -> String?)?
-    /// Test seam: replace one Standalone pairing submission. Tests publish the
-    /// resulting prompt or terminal outcome through `apply(_:)`, so the runtime
-    /// still exercises the real projection reconciliation.
-    @ObservationIgnored var submitPairingOverride: ((String) async throws -> Void)?
-    /// Test seams: observe accepted default-Host intents and gate a dispatch
-    /// without replacing Core's selection.
+    /// Test seam: gate, fail, or short-circuit any dispatched `AppAction`
+    /// (unscoped or scoped). Return `true` when the test handled the action
+    /// itself; return `false` to forward to Core after any gating/delay.
+    @ObservationIgnored var dispatchInterceptor: (@MainActor (AppAction, ScopedConversationTarget?) async throws -> Bool)?
+    /// Test seam: observe accepted default-Host selection intents before coalescing.
     @ObservationIgnored var defaultHostSelectionRequestObserver: ((String) -> Void)?
-    @ObservationIgnored var selectDefaultHostBeforeDispatch: ((String) async -> Void)?
-    /// Test seam: intercept one generation-scoped dispatch before Core sees
-    /// it. Tests use it to hold an in-flight action, observe another session,
-    /// or force a deterministic transport failure.
-    @ObservationIgnored var beforeScopedDispatch: (@MainActor (AppAction, ScopedConversationTarget) async throws -> Void)?
-
-    // MARK: - Cloud test seams
-    //
-    // Cloud presentation tests script Core's Cloud domain through these two
-    // narrow hooks: the production path always dispatches the generated
-    // `AppAction`s and reads `shell.cloud`, so no test double implements a
-    // service protocol.
-    /// Scripted projection published in place of `shell.cloud`.
+    /// Scripted Cloud projection published in place of `shell.cloud` in tests and snapshots.
     @ObservationIgnored var cloudProjectionOverride: (() -> CloudSnapshot?)?
-    /// Scripted Cloud action handler replacing the Core dispatch in unit tests.
-    @ObservationIgnored var cloudActionOverride: (@MainActor (AppAction) async throws -> Void)?
     #endif
 
     /// UI-only conversation view state (disclosure toggles, draft text, in-flight flags).
@@ -328,8 +307,8 @@ final class AppStateBridge {
     private func dispatchRaw(_ action: AppAction) async throws {
         #if DEBUG
         actionObserver?(action)
-        if let beforeDispatch {
-            try await beforeDispatch(action)
+        if let dispatchInterceptor, try await dispatchInterceptor(action, nil) {
+            return
         }
         #endif
         let controller = self.controller
@@ -344,10 +323,8 @@ final class AppStateBridge {
     ) async throws {
         #if DEBUG
         actionObserver?(action)
-        #endif
-        #if DEBUG
-        if let beforeScopedDispatch {
-            try await beforeScopedDispatch(action, target)
+        if let dispatchInterceptor, try await dispatchInterceptor(action, target) {
+            return
         }
         #endif
         let controller = self.controller
@@ -429,11 +406,6 @@ final class AppStateBridge {
     ) async {
         var current = (hostId: hostId, continuation: continuation)
         while true {
-            #if DEBUG
-            if let gate = selectDefaultHostBeforeDispatch {
-                await gate(current.hostId)
-            }
-            #endif
             let outcome: DefaultHostSelectionResult
             do {
                 try await dispatch(.selectDefaultHost(hostId: current.hostId))

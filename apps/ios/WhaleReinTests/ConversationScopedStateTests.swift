@@ -34,16 +34,17 @@ final class ConversationScopedStateTests: XCTestCase {
         var releaseA: CheckedContinuation<Void, Never>?
         var aStarted = false
         var bStarted = false
-        bridge.beforeScopedDispatch = { action, target in
-            guard case .sendMessage = action else { return }
+        bridge.dispatchInterceptor = { action, target in
+            guard case .sendMessage = action, let target else { return false }
             if target.session.sessionId == "session-a", !aStarted {
                 aStarted = true
                 await withCheckedContinuation { releaseA = $0 }
             } else if target.session.sessionId == "session-b" {
                 bStarted = true
             }
+            return false
         }
-        defer { bridge.beforeScopedDispatch = nil }
+        defer { bridge.dispatchInterceptor = nil }
 
         bridge.draftText = "send from A"
         let sendA = Task { await bridge.send(delivery: .send) }
@@ -83,16 +84,17 @@ final class ConversationScopedStateTests: XCTestCase {
         var releaseFirst: CheckedContinuation<Void, Never>?
         var firstStarted = false
         var secondDispatched = false
-        bridge.beforeScopedDispatch = { action, _ in
-            guard case .approve(let id) = action else { return }
+        bridge.dispatchInterceptor = { action, _ in
+            guard case .approve(let id) = action else { return false }
             if id == approvalId, !firstStarted {
                 firstStarted = true
                 await withCheckedContinuation { releaseFirst = $0 }
             } else if id == "another-approval" {
                 secondDispatched = true
             }
+            return false
         }
-        defer { bridge.beforeScopedDispatch = nil }
+        defer { bridge.dispatchInterceptor = nil }
 
         let first = Task { await bridge.resolveApproval(id: approvalId, allow: true) }
         let started = await waitUntil { firstStarted && releaseFirst != nil }
@@ -123,16 +125,17 @@ final class ConversationScopedStateTests: XCTestCase {
         var releaseFirst: CheckedContinuation<Void, Never>?
         var firstStarted = false
         var secondDispatched = false
-        bridge.beforeScopedDispatch = { action, _ in
-            guard case .answerQuestions(let id, _) = action else { return }
+        bridge.dispatchInterceptor = { action, _ in
+            guard case .answerQuestions(let id, _) = action else { return false }
             if id == batchId, !firstStarted {
                 firstStarted = true
                 await withCheckedContinuation { releaseFirst = $0 }
             } else if id == "another-batch" {
                 secondDispatched = true
             }
+            return false
         }
-        defer { bridge.beforeScopedDispatch = nil }
+        defer { bridge.dispatchInterceptor = nil }
 
         let first = Task { await bridge.answerQuestions(batchId: batchId, answers: []) }
         let started = await waitUntil { firstStarted && releaseFirst != nil }
@@ -158,15 +161,16 @@ final class ConversationScopedStateTests: XCTestCase {
     func testResendForwardsOneCoreIntentWithoutShellDerivation() async throws {
         let bridge = try AppStateBridge.scenario("conversation.running-tools")
         var forwarded: [String] = []
-        bridge.beforeScopedDispatch = { action, _ in
+        bridge.dispatchInterceptor = { action, _ in
             switch action {
             case .resendMessage: forwarded.append("resend")
             case .sendMessage: forwarded.append("send")
             case .discardLocalItem: forwarded.append("discard")
             default: break
             }
+            return false
         }
-        defer { bridge.beforeScopedDispatch = nil }
+        defer { bridge.dispatchInterceptor = nil }
 
         await bridge.resend(itemId: "local-1", text: "  retry while running  ")
 

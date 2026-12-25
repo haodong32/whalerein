@@ -28,8 +28,9 @@ final class CloudSignInModel {
     /// revocation or an authorization failure Core resolved).
     var onSignedOut: (() -> Void)?
 
-    /// Core's projected Cloud state, re-read after every dispatch and every
-    /// pushed shell snapshot.
+    /// Core's projected Cloud state, updated through `syncProjection()` /
+    /// `reconcileAccountReset()` so fenced or revoked background pushes cannot
+    /// overwrite the active presentation underneath a flow.
     private(set) var projection: CloudSnapshot
 
     /// Localized presentation of the last dispatch failure. Core's own scoped
@@ -112,12 +113,21 @@ final class CloudSignInModel {
         fenceIsCurrent()
     }
 
-    /// Re-read Core's projection. Returns true when Core ended the signed-in
-    /// account, so the caller can route exactly once.
-    ///
-    /// The account reset is Core's: a security failure, a revoked App session
-    /// and an explicit sign-out all arrive as `account == nil` here instead of
-    /// being classified by the shell.
+    /// Reconcile Core's projection. Returns true when Core ended the
+    /// signed-in account, clearing local presentation and firing `onSignedOut`
+    /// exactly once.
+    @discardableResult
+    func reconcileAccountReset(dismissDevicesSheet: Bool = false) -> Bool {
+        guard syncProjection() else { return false }
+        if dismissDevicesSheet {
+            directory.isPresentingDevicesSheet = false
+        }
+        onSignedOut?()
+        return true
+    }
+
+    /// Re-read Core's projection without firing `onSignedOut` (used when the
+    /// caller itself handles the sign-out transition).
     @discardableResult
     func syncProjection() -> Bool {
         let hadAccount = projection.account != nil
@@ -164,10 +174,7 @@ final class CloudSignInModel {
             try await bridge.cloudStatus()
             guard stillCurrent() else { return }
             transientPhase = nil
-            if syncProjection() {
-                onSignedOut?()
-                return
-            }
+            if reconcileAccountReset() { return }
             guard projection.phase == .signedIn else { return }
             // Verify the retained session before resolving the directory, so a
             // revoked session can never auto-open or auto-connect a computer.
@@ -177,10 +184,7 @@ final class CloudSignInModel {
         } catch {
             guard stillCurrent() else { return }
             transientPhase = nil
-            if syncProjection() {
-                onSignedOut?()
-                return
-            }
+            if reconcileAccountReset() { return }
             guard projection.phase != .signedIn else { return }
             errorCode = Self.code(for: error)
         }
@@ -218,10 +222,7 @@ final class CloudSignInModel {
     /// verified the session act on Core's landing rule.
     func applyShellRestore(allowAutoRoute: Bool = false) async {
         guard prepareForShellRestore() else { return }
-        if syncProjection() {
-            onSignedOut?()
-            return
-        }
+        if reconcileAccountReset() { return }
         guard projection.phase == .signedIn, allowAutoRoute else { return }
         await directory.land()
     }
@@ -229,9 +230,7 @@ final class CloudSignInModel {
     /// Apply a newer pushed Cloud projection without reading the network.
     func applyShellDirectory() {
         guard !isSigningOut else { return }
-        if syncProjection() {
-            onSignedOut?()
-        }
+        _ = reconcileAccountReset()
     }
 
     /// Verifies the retained session against Cloud. An offline failure keeps the
@@ -242,13 +241,13 @@ final class CloudSignInModel {
         do {
             try await bridge.cloudRefreshStatus()
             guard stillCurrent() else { return }
-            if syncProjection() { onSignedOut?() }
+            _ = reconcileAccountReset()
         } catch {
             guard stillCurrent() else { return }
             // A verification failure that Core answers with a signed-out
             // projection is a real session end; any other failure keeps the
             // retained session and is repaired by the next directory read.
-            if syncProjection() { onSignedOut?() }
+            _ = reconcileAccountReset()
         }
     }
 
@@ -356,19 +355,13 @@ final class CloudSignInModel {
             try await bridge.cloudAuthComplete(callbackURL: callbackURL)
             guard stillCurrent(), transientPhase == .completing else { return }
             transientPhase = nil
-            if syncProjection() {
-                onSignedOut?()
-                return
-            }
+            if reconcileAccountReset() { return }
             guard projection.phase == .signedIn else { return }
             await directory.loadDirectory(allowAutoRoute: true)
         } catch {
             guard stillCurrent(), transientPhase == .completing else { return }
             transientPhase = nil
-            if syncProjection() {
-                onSignedOut?()
-                return
-            }
+            if reconcileAccountReset() { return }
             guard projection.phase != .signedIn else { return }
             errorCode = Self.code(for: error)
         }
@@ -403,10 +396,7 @@ final class CloudSignInModel {
             onSignedOut?()
         } catch {
             guard stillCurrent() else { return }
-            if syncProjection() {
-                onSignedOut?()
-                return
-            }
+            if reconcileAccountReset() { return }
             guard projection.phase == .signedIn else { return }
             // Core kept the account: the remote sign-out failed transiently.
             signOutErrorCode = Self.code(for: error)

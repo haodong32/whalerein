@@ -580,7 +580,7 @@ final class ShellLaunchCoordinator {
         runtime.forwardDefaultRunningDelivery()
         runtime.activation.rebuildActivationModels(for: active, bridge: newBridge)
         await runtime.launchRestore()
-        runtime.sceneLifecycle.reconcileSceneAfterRuntimeReplacement(generation: generation)
+        runtime.systemLifecycle.reconcileSceneAfterRuntimeReplacement(generation: generation)
         return true
     }
 }

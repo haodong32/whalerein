@@ -230,7 +230,7 @@ struct RevokedInstallationForgetWiringTests {
 
     @Test("the revoked root forgets locally for Cloud and remotely for Standalone")
     func revokedRootForgetRouting() throws {
-        let shell = try source("App/CloudRuntimeCoordinator.swift")
+        let shell = try source("App/ActivationCoordinator.swift")
         let start = try #require(shell.range(of: "func forgetAfterRevocation() async"))
         let end = try #require(
             shell.range(of: "func signOutCloud", range: start.upperBound..<shell.endIndex),

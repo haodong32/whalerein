@@ -1252,7 +1252,11 @@ struct AppRuntimeTests {
         await runtime.launchRestore()
         let bridge = try #require(runtime.bridge)
         let gate = ForgetGate()
-        bridge.forgetDeviceOverride = { await gate.wait() }
+        bridge.dispatchInterceptor = { action, _ in
+            guard case .forgetDevice = action else { return false }
+            await gate.wait()
+            return true
+        }
 
         let forget = Task { await runtime.forgetAfterRevocation() }
         #expect(await waitUntil { gate.isWaiting })
@@ -1273,9 +1277,10 @@ struct AppRuntimeTests {
         let hostId = try #require(bridge.shell?.hosts.first?.hostId)
         let sessionId = "session-a"
         let gate = ForgetGate()
-        bridge.forkSessionOverride = { _, _ in
+        bridge.dispatchInterceptor = { action, _ in
+            guard case .forkSessionAt = action else { return false }
             await gate.wait()
-            return "\(sessionId)-fork"
+            return true
         }
         runtime.presentation.forkingSessionId = "\(hostId)/\(sessionId)"
 

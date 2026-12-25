@@ -83,18 +83,14 @@ final class AppRuntime {
 
     // MARK: - Coordinator seams
 
-    /// The runtime's orchestration is split into stateless coordinators that
-    /// take the runtime as an explicit dependency. The observable activation
-    /// state and the factories stay here; each coordinator owns one async flow
-    /// (launch, navigation, Cloud/access, scene, network path, activation
-    /// replacement and presentation) so no extension file has to carry it.
+    /// The runtime's orchestration is split into four cohesive stateless
+    /// coordinators that take the runtime as an explicit dependency: cold
+    /// launch, session/UI routing, identity/activation lifecycle, and OS
+    /// scene/network lifecycle.
     @ObservationIgnored lazy var shellLaunch = ShellLaunchCoordinator(runtime: self)
-    @ObservationIgnored lazy var hostSwitch = HostSwitchCoordinator(runtime: self)
-    @ObservationIgnored lazy var cloudRuntime = CloudRuntimeCoordinator(runtime: self)
-    @ObservationIgnored lazy var runtimePresentation = RuntimePresentationCoordinator(runtime: self)
-    @ObservationIgnored lazy var sceneLifecycle = SceneLifecycleCoordinator(runtime: self)
-    @ObservationIgnored lazy var networkPath = NetworkPathCoordinator(runtime: self)
-    @ObservationIgnored lazy var activation = ActivationSwitchCoordinator(runtime: self)
+    @ObservationIgnored lazy var sessionRouting = SessionRoutingCoordinator(runtime: self)
+    @ObservationIgnored lazy var activation = ActivationCoordinator(runtime: self)
+    @ObservationIgnored lazy var systemLifecycle = SystemLifecycleCoordinator(runtime: self)
 
     /// Target for notification or URL deep-linking (APNs seam).
     enum SessionFocus: Equatable, Sendable {

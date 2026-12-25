@@ -18,12 +18,6 @@ extension AppStateBridge {
     /// the intent itself was refused (an attempt is already running, or this is
     /// not a Standalone instance).
     func submitPairing(uri: String) async throws {
-        #if DEBUG
-        if let submitPairingOverride {
-            try await submitPairingOverride(uri)
-            return
-        }
-        #endif
         try await dispatch(.pairingSubmit(uri: uri))
     }
 

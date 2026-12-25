@@ -41,13 +41,14 @@ struct AccountSettingsModelTests {
         // generation-guarded late result could surface it.
         var releaseFirst: CheckedContinuation<Void, Never>?
         var refreshCalls = 0
-        bridge.beforeDispatch = { action in
-            guard case .refreshShell = action else { return }
+        bridge.dispatchInterceptor = { action, _ in
+            guard case .refreshShell = action else { return false }
             refreshCalls += 1
             if refreshCalls == 1 {
                 await withCheckedContinuation { releaseFirst = $0 }
                 throw ShellError(.timeout)
             }
+            return false
         }
 
         let older = Task { await model.loadOverview() }

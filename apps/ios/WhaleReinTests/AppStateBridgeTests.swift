@@ -261,12 +261,13 @@ final class AppStateBridgeTests: XCTestCase {
     func testResendForwardsTheCoreResendIntent() async throws {
         let bridge = try AppStateBridge.scenario("conversation.idle-ready")
         var forwarded: (text: String, itemId: String?)?
-        bridge.beforeScopedDispatch = { action, _ in
+        bridge.dispatchInterceptor = { action, _ in
             if case .resendMessage(let text, let itemId) = action {
                 forwarded = (text, itemId)
             }
+            return false
         }
-        defer { bridge.beforeScopedDispatch = nil }
+        defer { bridge.dispatchInterceptor = nil }
 
         await bridge.resend(itemId: "local-1", text: "  retry me  ")
 
@@ -287,10 +288,11 @@ final class AppStateBridgeTests: XCTestCase {
         let gate = DefaultHostGate()
         var arrivals: [String] = []
         bridge.defaultHostSelectionRequestObserver = { arrivals.append($0) }
-        bridge.selectDefaultHostBeforeDispatch = { hostId in
-            if hostId == "missing-host" {
+        bridge.dispatchInterceptor = { action, _ in
+            if case .selectDefaultHost(let hostId) = action, hostId == "missing-host" {
                 await gate.wait()
             }
+            return false
         }
 
         let superseded = Task { await bridge.selectDefaultHost("missing-host") }

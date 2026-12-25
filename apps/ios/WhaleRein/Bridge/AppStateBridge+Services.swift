@@ -13,12 +13,6 @@ extension AppStateBridge {
     // MARK: - Device lifecycle
 
     func forgetDevice() async throws {
-        #if DEBUG
-        if let forgetDeviceOverride {
-            try await forgetDeviceOverride()
-            return
-        }
-        #endif
         try await dispatchMapped(.forgetDevice)
     }
 
@@ -85,7 +79,7 @@ extension AppStateBridge {
     func cloudAuthStart() async throws -> CloudAuthAttemptInfo {
         // Core derives the environment from the opened instance; the shell
         // never hard-codes one.
-        try await dispatchCloud(.cloudAuthStartFromInstance)
+        try await dispatchMapped(.cloudAuthStartFromInstance)
         guard let attempt = cloudProjection.authAttempt,
               URL(string: attempt.url) != nil,
               !attempt.attemptId.isEmpty else {
@@ -95,49 +89,43 @@ extension AppStateBridge {
     }
 
     func cloudAuthComplete(callbackURL: URL) async throws {
-        try await dispatchCloud(.cloudAuthComplete(callbackUrl: callbackURL.absoluteString))
+        try await dispatchMapped(.cloudAuthComplete(callbackUrl: callbackURL.absoluteString))
     }
 
     func cloudAuthCancel() async {
-        #if DEBUG
-        if let cloudActionOverride {
-            try? await cloudActionOverride(.cloudAuthCancel)
-            return
-        }
-        #endif
         await dispatchBestEffort(.cloudAuthCancel)
     }
 
     func cloudStatus() async throws {
-        try await dispatchCloud(.refreshShell)
+        try await dispatchMapped(.refreshShell)
     }
 
     func cloudRefreshStatus() async throws {
-        try await dispatchCloud(.refreshCloudAccount)
+        try await dispatchMapped(.refreshCloudAccount)
     }
 
     func cloudSignOut() async throws {
-        try await dispatchCloud(.cloudSignOut)
+        try await dispatchMapped(.cloudSignOut)
     }
 
     func cloudHosts() async throws {
-        try await dispatchCloud(.cloudDirectory)
+        try await dispatchMapped(.cloudDirectory)
     }
 
     func connectCloud(hostId: String) async throws {
-        try await dispatchCloud(.connectCloud(hostId: hostId))
+        try await dispatchMapped(.connectCloud(hostId: hostId))
     }
 
     func cloudDevices() async throws {
-        try await dispatchCloud(.cloudDevices)
+        try await dispatchMapped(.cloudDevices)
     }
 
     func revokeCloudDevice(clientId: String) async throws {
-        try await dispatchCloud(.cloudRevokeDevice(clientId: clientId))
+        try await dispatchMapped(.cloudRevokeDevice(clientId: clientId))
     }
 
     func removeCloudHost(hostId: String) async throws {
-        try await dispatchCloud(.cloudRemoveHost(hostId: hostId))
+        try await dispatchMapped(.cloudRemoveHost(hostId: hostId))
     }
 
     // MARK: - Standalone hosts
@@ -150,16 +138,6 @@ extension AppStateBridge {
     }
 
     // MARK: - Helpers
-
-    private func dispatchCloud(_ action: AppAction) async throws {
-        #if DEBUG
-        if let cloudActionOverride {
-            try await cloudActionOverride(action)
-            return
-        }
-        #endif
-        try await dispatchMapped(action)
-    }
 
     private func dispatchMapped(_ action: AppAction) async throws {
         do {

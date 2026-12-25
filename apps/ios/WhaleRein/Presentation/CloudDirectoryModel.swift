@@ -159,20 +159,14 @@ final class CloudDirectoryModel {
         do {
             try await owner.bridge.cloudHosts()
             guard owner.stillCurrent() else { return }
-            if owner.syncProjection() {
-                owner.onSignedOut?()
-                return
-            }
+            if owner.reconcileAccountReset() { return }
             owner.errorCode = nil
             readErrorCode = nil
             guard allowAutoRoute, owner.projection.phase == .signedIn else { return }
             await land()
         } catch {
             guard owner.stillCurrent() else { return }
-            if owner.syncProjection() {
-                owner.onSignedOut?()
-                return
-            }
+            if owner.reconcileAccountReset() { return }
             guard owner.projection.phase == .signedIn else { return }
             let code = CloudSignInModel.code(for: error)
             if owner.projection.directory.isEmpty {
@@ -229,10 +223,7 @@ final class CloudDirectoryModel {
         do {
             try await owner.bridge.connectCloud(hostId: host.hostId)
             guard owner.stillCurrent() else { return }
-            if owner.syncProjection() {
-                owner.onSignedOut?()
-                return
-            }
+            if owner.reconcileAccountReset() { return }
             // Core refreshed the directory after the confirmed grant; opening
             // is the same landing rule over the new projection.
             guard autoRouteFence == epoch,
@@ -242,10 +233,7 @@ final class CloudDirectoryModel {
             open(hostId: hostId)
         } catch {
             guard owner.stillCurrent() else { return }
-            if owner.syncProjection() {
-                owner.onSignedOut?()
-                return
-            }
+            if owner.reconcileAccountReset() { return }
             let code = CloudSignInModel.code(for: error)
             owner.errorCode = code
             if code == .deviceQuotaExceeded {
@@ -289,18 +277,11 @@ final class CloudDirectoryModel {
             try await owner.bridge.cloudDevices()
             guard owner.stillCurrent(), devicesFence == fence else { return }
             isLoadingDevices = false
-            if owner.syncProjection() {
-                isPresentingDevicesSheet = false
-                owner.onSignedOut?()
-            }
+            _ = owner.reconcileAccountReset(dismissDevicesSheet: true)
         } catch {
             guard owner.stillCurrent(), devicesFence == fence else { return }
             isLoadingDevices = false
-            if owner.syncProjection() {
-                isPresentingDevicesSheet = false
-                owner.onSignedOut?()
-                return
-            }
+            if owner.reconcileAccountReset(dismissDevicesSheet: true) { return }
             guard owner.projection.phase == .signedIn else { return }
             devicesErrorCode = CloudSignInModel.code(for: error)
         }
@@ -340,11 +321,7 @@ final class CloudDirectoryModel {
         do {
             try await owner.bridge.revokeCloudDevice(clientId: device.clientId)
             guard owner.stillCurrent() else { return }
-            if owner.syncProjection() {
-                isPresentingDevicesSheet = false
-                owner.onSignedOut?()
-                return
-            }
+            if owner.reconcileAccountReset(dismissDevicesSheet: true) { return }
             guard devicesFence == fence else { return }
             _ = await refreshDevicesQuietly(owner: owner)
             isLoadingDevices = false
@@ -360,11 +337,7 @@ final class CloudDirectoryModel {
             }
         } catch {
             guard owner.stillCurrent(), devicesFence == fence else { return }
-            if owner.syncProjection() {
-                isPresentingDevicesSheet = false
-                owner.onSignedOut?()
-                return
-            }
+            if owner.reconcileAccountReset(dismissDevicesSheet: true) { return }
             guard owner.projection.phase == .signedIn else { return }
             devicesErrorCode = CloudSignInModel.code(for: error)
         }
@@ -381,17 +354,11 @@ final class CloudDirectoryModel {
         do {
             try await owner.bridge.removeCloudHost(hostId: host.hostId)
             guard owner.stillCurrent() else { return }
-            if owner.syncProjection() {
-                owner.onSignedOut?()
-                return
-            }
+            if owner.reconcileAccountReset() { return }
             await loadDirectory()
         } catch {
             guard owner.stillCurrent() else { return }
-            if owner.syncProjection() {
-                owner.onSignedOut?()
-                return
-            }
+            if owner.reconcileAccountReset() { return }
             guard owner.projection.phase == .signedIn else { return }
             owner.errorCode = CloudSignInModel.code(for: error)
         }
@@ -412,7 +379,7 @@ final class CloudDirectoryModel {
         do {
             try await owner.bridge.cloudDevices()
             guard owner.stillCurrent() else { return false }
-            if owner.syncProjection() { owner.onSignedOut?() }
+            _ = owner.reconcileAccountReset()
             return true
         } catch {
             return false

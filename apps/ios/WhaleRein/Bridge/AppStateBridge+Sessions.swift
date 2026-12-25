@@ -399,11 +399,6 @@ extension AppStateBridge {
     /// failure.
     @discardableResult
     func forkSession(hostId: String, sessionId: String) async -> String? {
-        #if DEBUG
-        if let forkSessionOverride {
-            return await forkSessionOverride(hostId, sessionId)
-        }
-        #endif
         do {
             try await dispatch(.forkSessionAt(session: SessionRef(hostId: hostId, sessionId: sessionId)))
         } catch {

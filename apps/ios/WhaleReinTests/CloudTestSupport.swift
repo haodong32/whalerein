@@ -269,38 +269,49 @@ final class ScriptedCloud {
 
     private func installOverrides() {
         bridge.cloudProjectionOverride = { [weak self] in self?.projection }
-        bridge.cloudActionOverride = { [weak self] action in
+        bridge.dispatchInterceptor = { [weak self] action, _ in
             guard let self else { throw ShellError(.unavailable) }
             switch action {
             case .cloudAuthStartFromInstance:
                 self.authAttempt = try await self.cloudAuthStart()
+                return true
             case .cloudAuthComplete(let callbackUrl):
                 guard let url = URL(string: callbackUrl) else {
                     throw ShellError(.invalidInput)
                 }
                 try await self.cloudAuthComplete(callbackURL: url)
                 self.authAttempt = nil
+                return true
             case .cloudAuthCancel:
                 self.authAttempt = nil
                 await self.cloudAuthCancel()
+                return true
             case .refreshShell:
                 try await self.cloudStatus()
+                return true
             case .refreshCloudAccount:
                 try await self.cloudRefreshStatus()
+                return true
             case .cloudSignOut:
                 try await self.cloudSignOut()
+                return true
             case .cloudDirectory:
                 try await self.cloudHosts()
+                return true
             case .connectCloud(let hostId):
                 try await self.connectCloud(hostId: hostId)
+                return true
             case .cloudDevices:
                 try await self.cloudDevices()
+                return true
             case .cloudRevokeDevice(let clientId):
                 try await self.revokeCloudDevice(clientId: clientId)
+                return true
             case .cloudRemoveHost(let hostId):
                 try await self.removeCloudHost(hostId: hostId)
+                return true
             default:
-                throw ShellError(.unsupported)
+                return false
             }
         }
     }

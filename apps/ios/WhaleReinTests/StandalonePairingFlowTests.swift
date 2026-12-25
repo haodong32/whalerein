@@ -182,12 +182,14 @@ struct StandalonePairingFlowTests {
         let bridge = try #require(runtime.standaloneFlowSession?.bridge)
         #if DEBUG
         model.preflightOverride = { _ in Self.securePreflight }
-        bridge.submitPairingOverride = { _ in
+        bridge.dispatchInterceptor = { action, _ in
+            guard case .pairingSubmit = action else { return false }
             self.publishPairing(
                 bridge,
                 code: "tls_untrusted",
                 failure: .unavailable
             )
+            return true
         }
         #endif
 
@@ -210,8 +212,10 @@ struct StandalonePairingFlowTests {
         let bridge = try #require(runtime.standaloneFlowSession?.bridge)
         #if DEBUG
         model.preflightOverride = { _ in Self.securePreflight }
-        bridge.submitPairingOverride = { _ in
+        bridge.dispatchInterceptor = { action, _ in
+            guard case .pairingSubmit = action else { return false }
             self.publishPairing(bridge, loading: true, prompt: self.projectedPrompt)
+            return true
         }
         #endif
 
@@ -220,7 +224,7 @@ struct StandalonePairingFlowTests {
         #expect(runtime.activeInstance?.id == "cloud-production")
 
         #if DEBUG
-        bridge.submitPairingOverride = nil
+        bridge.dispatchInterceptor = nil
         #endif
         await model.confirm()
         publishPairing(bridge, hostId: "studio-mac")
@@ -245,8 +249,10 @@ struct StandalonePairingFlowTests {
         let bridge = try #require(runtime.standaloneFlowSession?.bridge)
         #if DEBUG
         model.preflightOverride = { _ in Self.securePreflight }
-        bridge.submitPairingOverride = { _ in
+        bridge.dispatchInterceptor = { action, _ in
+            guard case .pairingSubmit = action else { return false }
             self.publishPairing(bridge, loading: true, prompt: self.projectedPrompt)
+            return true
         }
         #endif
 
@@ -258,7 +264,7 @@ struct StandalonePairingFlowTests {
         #expect(model.queuedLinkKey == .pairingLinkQueued)
 
         #if DEBUG
-        bridge.submitPairingOverride = nil
+        bridge.dispatchInterceptor = nil
         #endif
         await model.confirm()
         publishPairing(bridge, hostId: "studio-mac")
@@ -330,8 +336,10 @@ struct StandalonePairingFlowTests {
         let firstBridge = try #require(runtime.standaloneFlowSession?.bridge)
         #if DEBUG
         model.preflightOverride = { _ in Self.securePreflight }
-        firstBridge.submitPairingOverride = { _ in
+        firstBridge.dispatchInterceptor = { action, _ in
+            guard case .pairingSubmit = action else { return false }
             self.publishPairing(firstBridge, code: "tls_untrusted", failure: .unavailable)
+            return true
         }
         #endif
 
@@ -348,15 +356,17 @@ struct StandalonePairingFlowTests {
         // prompt and then its terminal outcome through the new projection.
         let retryBridge = try #require(runtime.standaloneFlowSession?.bridge)
         #if DEBUG
-        retryBridge.submitPairingOverride = { _ in
+        retryBridge.dispatchInterceptor = { action, _ in
+            guard case .pairingSubmit = action else { return false }
             self.publishPairing(retryBridge, loading: true, prompt: self.projectedPrompt)
+            return true
         }
         #endif
         await model.retry()
         #expect(await waitForPrompt(model), "retry must reach the fingerprint page after the CA import")
 
         #if DEBUG
-        retryBridge.submitPairingOverride = nil
+        retryBridge.dispatchInterceptor = nil
         #endif
         await model.confirm()
         publishPairing(retryBridge, hostId: "studio-mac")
@@ -378,8 +388,10 @@ struct StandalonePairingFlowTests {
         let bridge = try #require(runtime.standaloneFlowSession?.bridge)
         #if DEBUG
         model.preflightOverride = { _ in Self.securePreflight }
-        bridge.submitPairingOverride = { _ in
+        bridge.dispatchInterceptor = { action, _ in
+            guard case .pairingSubmit = action else { return false }
             self.publishPairing(bridge, loading: true, prompt: self.projectedPrompt)
+            return true
         }
         #endif
         await model.submitLink(Self.invitation)
@@ -419,8 +431,10 @@ struct StandalonePairingFlowTests {
         let bridge = try #require(runtime.standaloneFlowSession?.bridge)
         #if DEBUG
         model.preflightOverride = { _ in Self.securePreflight }
-        bridge.submitPairingOverride = { _ in
+        bridge.dispatchInterceptor = { action, _ in
+            guard case .pairingSubmit = action else { return false }
             self.publishPairing(bridge, code: "revoked", failure: .revoked)
+            return true
         }
         #endif
 
@@ -439,12 +453,14 @@ struct StandalonePairingFlowTests {
         let bridge = try #require(runtime.standaloneFlowSession?.bridge)
         #if DEBUG
         model.preflightOverride = { _ in Self.securePreflight }
-        bridge.submitPairingOverride = { _ in
+        bridge.dispatchInterceptor = { action, _ in
+            guard case .pairingSubmit = action else { return false }
             self.publishPairing(
                 bridge,
                 code: "protocol_version_incompatible",
                 failure: .protocolVersionIncompatible
             )
+            return true
         }
         #endif
 
