@@ -25,6 +25,7 @@ never logged.
 from __future__ import annotations
 
 import argparse
+import errno
 import fcntl
 import hashlib
 import hmac
@@ -98,25 +99,107 @@ class StackError(Exception):
         self.message = message
 
 
+def open_private_append(path: Path, *, code: str = "log_unsafe") -> int:
+    """Open a 0600 append-only file without following a planted symlink.
+
+    The descriptor is tightened to 0600, so an existing broader file is not
+    trusted as-is. A symlink at the predictable log or lock path raises
+    ``StackError`` with ``code`` instead of redirecting the append into its
+    target.
+    """
+    try:
+        descriptor = os.open(
+            path,
+            os.O_CREAT | os.O_APPEND | os.O_WRONLY | os.O_NOFOLLOW,
+            0o600,
+        )
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise StackError(code, f"refusing to follow a symlink at {path}") from error
+        raise
+    try:
+        os.fchmod(descriptor, 0o600)
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
 def log_line(directory: Path, message: str) -> None:
     """Append one timestamped line; callers never pass secrets here."""
     try:
         path = directory / "supervisor.log"
-        fd = os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+        fd = open_private_append(path)
         with os.fdopen(fd, "a", encoding="utf-8") as stream:
             stream.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} {message}\n")
-    except OSError:
+    except (OSError, StackError):
         pass
 
 
 def atomic_write(path: Path, text: str, mode: int = 0o600) -> None:
+    """Atomically replace ``path`` from a unique private temporary beside it.
+
+    ``mkstemp`` creates the temporary 0600 under an unpredictable name, so a
+    planted ``<name>.tmp`` symlink cannot redirect the write, a generated
+    secret is never briefly readable by others, and a failed write or replace
+    removes the temporary instead of leaving credentials behind. The caller's
+    mode is applied to the descriptor before any content is written.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + ".tmp")
-    fd = os.open(temporary, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, mode)
-    with os.fdopen(fd, "w", encoding="utf-8") as stream:
-        stream.write(text)
-    os.replace(temporary, path)
-    os.chmod(path, mode)
+    descriptor, temporary = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)
+    try:
+        os.fchmod(descriptor, mode)
+        handle = os.fdopen(descriptor, "w", encoding="utf-8")
+        descriptor = -1
+        with handle:
+            handle.write(text)
+        os.replace(temporary, path)
+    except BaseException:
+        if descriptor >= 0:
+            os.close(descriptor)
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+
+
+def _read_private_secret(path: Path) -> str:
+    """Read (creating if absent) one private secret without following symlinks.
+
+    A planted symlink or a foreign/non-regular file is refused before its
+    target can be chmodded or trusted as a credential. An existing regular
+    file with group/world bits is tightened to 0600 through its descriptor.
+    """
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        atomic_write(path, uuid.uuid4().hex + uuid.uuid4().hex)
+        info = path.lstat()
+    except OSError as error:
+        raise StackError("secret_unsafe", f"cannot inspect secret file {path}: {error}") from error
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+        raise StackError(
+            "secret_unsafe",
+            f"secret file {path} must be a regular file owned by this user",
+        )
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as error:
+        raise StackError(
+            "secret_unsafe",
+            f"cannot open secret file {path} without following links: {error}",
+        ) from error
+    with os.fdopen(descriptor, "r", encoding="utf-8") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            raise StackError(
+                "secret_unsafe",
+                f"secret file {path} must be a regular file owned by this user",
+            )
+        if info.st_mode & 0o077:
+            os.fchmod(stream.fileno(), 0o600)
+        return stream.read().strip()
 
 
 def atomic_write_json(path: Path, value, mode: int = 0o600) -> None:
@@ -276,11 +359,13 @@ class Child:
         materialized = [str(value) for value in argv]
         materialized[0] = shutil.which(materialized[0]) or materialized[0]
         self.argv = materialized
-        self._log = os.fdopen(
-            os.open(self.log_path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600),
-            "a",
-            encoding="utf-8",
-        )
+        try:
+            descriptor = open_private_append(self.log_path)
+        except OSError as error:
+            raise StackError(
+                "log_failed", f"cannot open private log {self.log_path}: {error}"
+            ) from error
+        self._log = os.fdopen(descriptor, "a", encoding="utf-8")
         stdout = subprocess.DEVNULL if quiet_stdout else self._log
         self.process = subprocess.Popen(
             self.argv,
@@ -370,19 +455,29 @@ class Supervisor:
 
     def _load_or_create_secrets(self) -> None:
         directory = self.directory / "secrets"
-        directory.mkdir(parents=True, exist_ok=True)
-        os.chmod(directory, 0o700)
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            raise StackError(
+                "secret_unsafe", f"cannot create secrets directory {directory}: {error}"
+            ) from error
+        try:
+            dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError as error:
+            raise StackError(
+                "secret_unsafe", f"secrets path {directory} must be a real directory"
+            ) from error
+        try:
+            os.fchmod(dir_fd, 0o700)
+        finally:
+            os.close(dir_fd)
         for name in (
             "admin-token",
             "host-token",
             "host-key",
             "control-token",
         ):
-            path = self._secret_path(name)
-            if not path.exists():
-                atomic_write(path, uuid.uuid4().hex + uuid.uuid4().hex)
-            os.chmod(path, 0o600)
-            self.secrets[name] = path.read_text(encoding="utf-8").strip()
+            self.secrets[name] = _read_private_secret(self._secret_path(name))
 
     def _access_config(self) -> Path:
         path = self.directory / "access.yaml"
@@ -1516,11 +1611,11 @@ def wait_supervisor_exit(pid: int | None, timeout: float) -> bool:
 
 def lock_stack():
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    handle = os.fdopen(
-        os.open(DATA_DIR / "update.lock", os.O_CREAT | os.O_WRONLY, 0o600),
-        "w",
-        encoding="utf-8",
-    )
+    try:
+        descriptor = open_private_append(DATA_DIR / "update.lock", code="lock_unsafe")
+    except OSError as error:
+        raise StackError("lock_failed", f"cannot open the stack lock: {error}") from error
+    handle = os.fdopen(descriptor, "w", encoding="utf-8")
     try:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError as error:
@@ -1589,8 +1684,13 @@ def cmd_up(args: argparse.Namespace) -> int:
         directory.mkdir(parents=True, exist_ok=True)
         os.chmod(directory, 0o711)
         log_path = directory / "supervisor.log"
-        fd = os.open(log_path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
-        stream = os.fdopen(fd, "a", encoding="utf-8")
+        try:
+            descriptor = open_private_append(log_path)
+        except OSError as error:
+            raise StackError(
+                "log_failed", f"cannot open private log {log_path}: {error}"
+            ) from error
+        stream = os.fdopen(descriptor, "a", encoding="utf-8")
         process = subprocess.Popen(
             [
                 sys.executable,

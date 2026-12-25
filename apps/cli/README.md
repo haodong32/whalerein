@@ -76,9 +76,12 @@ non-interactive pairing, pass the verified `--fingerprint <hex>` or `--yes`.
 The Hub owner must also approve the device in the local Hub window before
 Access activates the grant. Use `--help` on each leaf command to see its arguments. Where supported,
 `--host <id>` follows the leaf command and overrides its Host selection.
-`--agent AGENT` accepts a stable ID or exact unique name for `session create`
-and `session models`, or filters `session list`. If several Agents are
-eligible for creation or model lookup, the CLI requires a selection.
+`--agent AGENT` accepts a stable ID or exact unique name for `session create`,
+`session models` and `session model set`, or filters `session list`. For
+creation and model lookup, an omitted selector uses the sole eligible Agent
+and several eligible Agents require a selection; `session model set` binds a
+selection to the session's owning Agent and uses `--agent` only to fence that
+owner.
 Session IDs belong to the selected Host.
 
 ### Shell completion and shorter session targets

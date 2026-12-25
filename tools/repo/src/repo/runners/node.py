@@ -10,6 +10,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from ..diagnostics import redact, sanitize
+from . import blocked_missing_tool
 from .coverage import CoverageResult
 
 
@@ -119,6 +120,8 @@ def collect(project, runner, execute=False, only=None, coverage=False):
             except (OSError, ValueError):
                 pass
     scope["exit_code"] = result.returncode
+    if result.missing:
+        return blocked_missing_tool(scope, "node")
     if not result.ok:
         scope["errors"] = [sanitize(result.tail()) or "Native test execution failed"]
     events = []

@@ -31,7 +31,12 @@
         </DatePicker.Trigger>{/snippet}
     </DatePicker.Input>
     <DatePicker.Portal>
-      <DatePicker.Content class="wr-floating wr-date-popover" sideOffset={6} collisionPadding={12}>
+      <DatePicker.Content
+        class="wr-floating wr-date-popover"
+        sideOffset={6}
+        collisionPadding={12}
+        aria-label={label}
+      >
         <DatePicker.Calendar class="wr-calendar">
           {#snippet children({ months, weekdays })}<DatePicker.Header class="wr-calendar-header">
               <DatePicker.PrevButton>

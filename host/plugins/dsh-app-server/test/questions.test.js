@@ -277,6 +277,48 @@ test('continued answers use the exact live root and report native availability',
   close()
 })
 
+test('rejects a canonical continued question id with a malformed shape', async () => {
+  const { answer, call, close, list, questions, view } = setup()
+  view.active.push({ callId: 'persisted-call', questions, state: 'continued' })
+  const [item] = await list()
+  const { cursorFor, readCursor } = await import('../src/session-values.js')
+  const question_id = cursorFor([...readCursor(item.question_id), 'extra'])
+  await assert.rejects(call('question.answer', { question_id, guard: item.guard, answer }), {
+    code: ERROR.INVALID_PARAMS,
+  })
+  close()
+})
+
+test('an answerable continued question marks its session as needing confirmation in both listings', async () => {
+  const { agents, call, close, agent, list, questions, view } = setup()
+  agent.inbox = { nextTurn: [], nextStep: [] }
+  view.active.push({ callId: 'persisted-call', questions, state: 'continued' })
+  const [item] = await list()
+  assert.equal(item.state, 'continued')
+  assert.equal(item.answerable, true)
+
+  const listings = async () => {
+    const summary = await call('session.list', { summary_only: true })
+    const full = await call('session.list', {})
+    return {
+      summary: summary.items.find(row => row.sessionId === 'fixture')?.needs_confirmation,
+      full: full.items.find(row => row.sessionId === 'fixture')?.needs_confirmation,
+    }
+  }
+  assert.deepEqual(await listings(), { summary: true, full: true })
+
+  // A reply already queued for admission is no longer answerable.
+  agent.inbox.nextStep.push({ source: { kind: 'user-question-reply', callId: 'persisted-call' } })
+  assert.deepEqual(await listings(), { summary: false, full: false })
+
+  // Retiring the live root leaves the durable question without a remote answerer.
+  agent.inbox.nextStep.length = 0
+  agents.get = () => undefined
+  agents.roots = () => []
+  assert.deepEqual(await listings(), { summary: false, full: false })
+  close()
+})
+
 test('session summaries do not report an orphaned question after its root is replaced', async () => {
   const { agents, answer, call, capture, close, list } = setup()
   const local = Promise.withResolvers()

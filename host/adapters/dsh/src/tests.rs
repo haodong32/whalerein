@@ -1659,6 +1659,33 @@ async fn projected_history_resumes_before_the_first_retained_row() {
     server.abort();
 }
 
+/// An accepted limit above the raw-batch bound must stay a bounded request, not
+/// panic the Host when the projection widens the native batch.
+#[tokio::test]
+async fn a_large_history_limit_never_panics_the_projected_read() {
+    let home = TestHome::new();
+    let server = home.serve(INCARNATION);
+    let adapter = home.adapter();
+    let row = adapter.discover().await.unwrap().remove(0);
+    let connection = adapter.attach(&row).await.unwrap().connection;
+    let session = NativeSessionId("projected-history".into());
+    for limit in [201, 500] {
+        let page = connection
+            .read_history(&session, None, limit)
+            .await
+            .unwrap_or_else(|error| panic!("limit {limit} must remain readable: {error:?}"));
+        assert!(page.complete);
+        assert_eq!(
+            page.messages
+                .iter()
+                .map(|message| message.message_id.as_str())
+                .collect::<Vec<_>>(),
+            ["m1", "context-2", "m3"]
+        );
+    }
+    server.abort();
+}
+
 #[tokio::test]
 async fn an_oversized_turn_is_never_split_across_history_pages() {
     let home = TestHome::new();

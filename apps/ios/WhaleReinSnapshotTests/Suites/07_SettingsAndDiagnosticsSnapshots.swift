@@ -14,12 +14,16 @@
 // developer pages never show the per-build generated metadata.
 //
 // Known gaps are listed in the bucket report: the compile-time DevTools entry
-// (Debug always includes it), the real `.alert` presentation (system layer, not
-// part of the rendered hosting-controller layer: locked via the synthetic
-// `settings-confirmation` copy instead), the settings-service switching spinner,
-// the expanded diagnostics report disclosure, and the state-gallery search text
-// (private `@State`; filtered projection is covered by a preview built from the
-// same catalog and filter predicate).
+// (Debug always includes it), the confirmation alert card material (the
+// dangerous-action goldens present a real `UIAlertController` through
+// `assertSnapshotAlert`, which captures its labels and buttons but not the
+// Liquid-Glass card; the live `.alert` modifiers remain the source of truth),
+// the diagnostics live `core_revision` (both `idle-loading` and `loaded` render
+// the capture's `source:<fingerprint>`, which changes with every Core source
+// edit; see `Bucket07DiagnosticsSnapshots`), the settings-service switching
+// spinner, the expanded diagnostics report disclosure, and the state-gallery
+// search text (private `@State`; filtered projection is covered by a preview
+// built from the same catalog and filter predicate).
 
 import SwiftUI
 import XCTest
@@ -211,19 +215,6 @@ final class Bucket07SettingsConfirmationSnapshots: XCTestCase {
         SnapshotBuildInfo07.install()
     }
 
-    private func alert(
-        title: String,
-        message: String? = nil,
-        confirm: String
-    ) -> some View {
-        SettingsConfirmationAlertView(
-            title: title,
-            message: message,
-            cancelTitle: L10n.commonCancel.string,
-            confirmTitle: confirm
-        )
-    }
-
     func test_forgetDevice() throws {
         let model = SettingsBucketFixtures.settingsModel(
             bridge: try SettingsBucketFixtures.scenarioBridge()
@@ -240,9 +231,13 @@ final class Bucket07SettingsConfirmationSnapshots: XCTestCase {
     }
 
     func test_signOutCloud() throws {
-        let context = SettingsBucketFixtures.serviceSelection(activeInstance: .cloudProduction)
+        // Production attaches the Cloud sign-out confirmation to `SettingsView`
+        // (`SettingsSignOutSection`); the service-mode page owns a different
+        // confirmation (switch service) and is not this alert's parent.
         assertSnapshotAlert(
-            background: SettingsBucketFixtures.serviceScreen(context: context),
+            background: try SettingsBucketFixtures.cloudSettingsScreen(
+                account: SettingsBucketFixtures.cloudAccount
+            ),
             title: L10n.settingsSignOutConfirmTitle.string,
             message: L10n.settingsSignOutConfirmMessage.string,
             cancelTitle: L10n.commonCancel.string,
@@ -455,10 +450,12 @@ final class Bucket07DiagnosticsSnapshots: XCTestCase {
         )
     }
 
-    // The `loaded` frame is a documented gap: the loaded facts render the
-    // capture's live `core_revision` (`source:<fingerprint> core:…`), whose
-    // fingerprint changes with every source edit, so it cannot be a stable
-    // golden baseline without an app-level seam to inject the core version.
+    // Both the `idle-loading` and `loaded` frames render the capture's live
+    // `core_revision` (`source:<fingerprint> core:…`), whose fingerprint
+    // changes with every Core source edit. The `idle-loading` baseline
+    // therefore drifts whenever Core changes; the `loaded` frame is a
+    // documented gap and is not snapshotted until an app-level seam can inject
+    // the core version.
     // The export-completed status line is cleared by `DiagnosticsView`'s own
     // `.task` (`clearTerminalShareFeedback`) before the offscreen render, and
     // the system share sheet is not part of the rendering layer, so the

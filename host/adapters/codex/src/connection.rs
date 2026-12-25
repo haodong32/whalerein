@@ -21,12 +21,12 @@ use crate::approval::{
 use crate::discovery::store_id_for;
 use crate::identity::now_unix_ms;
 use crate::protocol::{
-    method, notification, AgentMessageDeltaParams, CommandApprovalParams, ErrorNotificationParams,
-    FileChangeApprovalParams, InitializeResult, ItemNotificationParams, JsonId, ModelListResult,
-    NativeItem, NativeThread, NativeTurn, ServerRequestResolvedParams, ThreadListResult,
-    ThreadLoadedListResult, ThreadMutationResult, ThreadNameUpdatedParams, ThreadReadResult,
-    ThreadStartedParams, ThreadStatusChangedParams, ToolUserInputParams, TurnNotificationParams,
-    TurnStartResult, TurnSteerResult, TurnsListResult, UserInput,
+    method, notification, AgentMessageDeltaParams, CommandApprovalParams, CommandExecutionStatus,
+    ErrorNotificationParams, FileChangeApprovalParams, InitializeResult, ItemNotificationParams,
+    JsonId, ModelListResult, NativeItem, NativeThread, NativeTurn, ServerRequestResolvedParams,
+    ThreadListResult, ThreadLoadedListResult, ThreadMutationResult, ThreadNameUpdatedParams,
+    ThreadReadResult, ThreadStartedParams, ThreadStatusChangedParams, ToolUserInputParams,
+    TurnNotificationParams, TurnStartResult, TurnSteerResult, TurnsListResult, UserInput,
 };
 use crate::rpc::{RpcClient, RpcFailure, ServerRequest};
 use crate::types::{
@@ -82,6 +82,11 @@ struct ThreadMeta {
     active_turn: Option<String>,
     model: Option<String>,
     effort: Option<String>,
+    /// Whether this connection has cached a native `thread/resume` (or the
+    /// selection-bearing start/fork response) for the thread. `thread/list`
+    /// summaries omit the model selection and prove only inventory membership,
+    /// so a listed thread is not yet attestable for state/history selection.
+    resumed: bool,
 }
 
 struct State {
@@ -777,6 +782,7 @@ impl CodexConnection {
                 active_turn: None,
                 model: None,
                 effort: None,
+                resumed: false,
             });
         entry.summary = summary;
         entry.status = thread.status.wire_name().to_string();
@@ -878,19 +884,31 @@ impl CodexConnection {
     async fn cache_selection(&self, thread: &str, model: Option<String>, effort: Option<String>) {
         let mut threads = self.state.threads.lock().await;
         if let Some(meta) = threads.get_mut(thread) {
-            if model.is_some() {
-                meta.model = model;
+            // An empty native selection is absence, not a model literally named
+            // "". Otherwise `selected_model` would render the malformed
+            // `codex/`.
+            if let Some(model) = model.filter(|model| !model.is_empty()) {
+                meta.model = Some(model);
             }
-            if effort.is_some() {
-                meta.effort = effort;
+            if let Some(effort) = effort.filter(|effort| !effort.is_empty()) {
+                meta.effort = Some(effort);
             }
+            meta.resumed = true;
         }
     }
 
-    async fn ensure_thread(&self, thread: &str) -> Result<(), AdapterError> {
-        if self.state.threads.lock().await.contains_key(thread) {
-            return Ok(());
-        }
+    /// Resume one thread and cache its selection-bearing response.
+    ///
+    /// `thread/list` summaries do not carry `model`/`reasoningEffort`, so a
+    /// thread discovered through inventory is not attestable until this call
+    /// succeeds. A thread with no persisted rollout yet (the server can still
+    /// materialize it) is readable as empty: `Ok(None)`, not a missing thread.
+    /// Any other not-found wording proves the id does not exist and returns a
+    /// definite rejection, so callers never see a phantom idle session.
+    async fn resume_thread(
+        &self,
+        thread: &str,
+    ) -> Result<Option<ThreadMutationResult>, AdapterError> {
         let result = self
             .rpc
             .request(
@@ -905,28 +923,41 @@ impl CodexConnection {
                     .map_err(|error| AdapterError::Protocol(error.to_string()))?;
                 let summary = self.summarize(&resume.thread);
                 self.cache_thread(&resume.thread, summary).await;
-                self.cache_selection(thread, Some(resume.model), resume.reasoning_effort)
-                    .await;
-                Ok(())
+                self.cache_selection(
+                    thread,
+                    Some(resume.model.clone()),
+                    resume.reasoning_effort.clone(),
+                )
+                .await;
+                Ok(Some(resume))
             }
             Err(error) => {
                 let code = crate::protocol::reject_code_for(&error.message);
                 if code != RejectCode::NotFound {
                     return Err(rpc_reject_to_error(error));
                 }
-                // A thread with no persisted rollout yet (the server can still
-                // materialize it) is readable as empty; it is not a missing
-                // thread. Any other not-found wording proves the id does not
-                // exist, so callers must see a definite not-found instead of a
-                // plausible empty/idle session for a phantom id.
                 let detail = error.message.to_ascii_lowercase();
                 if detail.contains("no rollout found") || detail.contains("materializ") {
-                    Ok(())
+                    Ok(None)
                 } else {
                     Err(AdapterError::Rejected(RejectCode::NotFound))
                 }
             }
         }
+    }
+
+    async fn ensure_thread(&self, thread: &str) -> Result<(), AdapterError> {
+        if self
+            .state
+            .threads
+            .lock()
+            .await
+            .get(thread)
+            .is_some_and(|meta| meta.resumed)
+        {
+            return Ok(());
+        }
+        self.resume_thread(thread).await.map(|_| ())
     }
 
     /// Pin the watch baseline and collect the message ids that snapshot covers.
@@ -946,18 +977,10 @@ impl CodexConnection {
         session: &NativeSessionId,
         receiver: &broadcast::Receiver<SourceEvent>,
     ) -> Result<(HistoryCursor, HashSet<String>), AdapterError> {
+        // A missing thread is a definite not-found (the request/scan classifies
+        // it); it must not become an empty watch over a phantom session.
         let page =
-            match whalerein_hub::AgentConnection::read_history_at(self, session, None, None, 1)
-                .await
-            {
-                Ok(page) => page,
-                Err(AdapterError::Protocol(detail))
-                    if crate::protocol::reject_code_for(&detail) == RejectCode::NotFound =>
-                {
-                    return Ok((shared_history::empty_cursor(), HashSet::new()));
-                }
-                Err(error) => return Err(error),
-            };
+            whalerein_hub::AgentConnection::read_history_at(self, session, None, None, 1).await?;
         let mut baseline = page
             .head_cursor
             .unwrap_or_else(shared_history::empty_cursor);
@@ -969,29 +992,22 @@ impl CodexConnection {
         if receiver.is_empty() {
             return Ok((baseline, baseline_ids));
         }
-        match whalerein_hub::AgentConnection::read_history_at(
+        let tail = whalerein_hub::AgentConnection::read_history_at(
             self,
             session,
             None,
             None,
             BASELINE_SNAPSHOT_MESSAGES,
         )
-        .await
-        {
-            Ok(tail) => {
-                baseline = tail
-                    .head_cursor
-                    .unwrap_or_else(shared_history::empty_cursor);
-                baseline_ids = tail
-                    .messages
-                    .into_iter()
-                    .map(|message| message.message_id)
-                    .collect();
-            }
-            Err(AdapterError::Protocol(detail))
-                if crate::protocol::reject_code_for(&detail) == RejectCode::NotFound => {}
-            Err(error) => return Err(error),
-        }
+        .await?;
+        baseline = tail
+            .head_cursor
+            .unwrap_or_else(shared_history::empty_cursor);
+        baseline_ids = tail
+            .messages
+            .into_iter()
+            .map(|message| message.message_id)
+            .collect();
         Ok((baseline, baseline_ids))
     }
 
@@ -1178,13 +1194,10 @@ impl crate::AgentConnection for CodexConnection {
             return shared_history::watch(Arc::clone(&self.rpc), session.clone()).await;
         }
         let mut receiver = self.state.events.subscribe();
-        let _ = self
-            .rpc
-            .request(
-                method::THREAD_RESUME,
-                json!({"threadId": session.0, "excludeTurns": true}),
-            )
-            .await;
+        // Load the thread for live notifications (a listed thread may be
+        // unloaded) and cache the selection it reports. Failures are handled by
+        // the baseline read below, which classifies them for the caller.
+        let _ = self.resume_thread(&session.0).await;
         let (baseline, baseline_ids) = self.watch_baseline(session, &receiver).await?;
         let mut cursor = baseline.clone();
         let (sender, events) = mpsc::channel(256);
@@ -1259,7 +1272,15 @@ impl crate::AgentConnection for CodexConnection {
             .rpc
             .request(method::THREAD_START, params)
             .await
-            .map_err(failure_to_error)?;
+            .map_err(|failure| {
+                if failure.kind == crate::rpc::FailureKind::NotSent {
+                    // The frame never entered the transport: no thread can have
+                    // been created, so the create is a definite failure.
+                    AdapterError::Rejected(RejectCode::Internal)
+                } else {
+                    failure_to_error(failure)
+                }
+            })?;
         match result {
             Ok(value) => {
                 let start: ThreadMutationResult = serde_json::from_value(value)
@@ -1285,7 +1306,20 @@ impl crate::AgentConnection for CodexConnection {
                     warning: None,
                 })
             }
-            Err(error) => Err(AdapterError::Protocol(error.message)),
+            Err(error) => {
+                // A native JSON-RPC rejection of `thread/start` is a definite
+                // failure, exactly like the other Codex mutations (`execute`
+                // maps them through `reject_code_for`). Wrapping it as a
+                // protocol error would make the Hub journal an uncertain
+                // outcome that "may have created" a thread. Wording that
+                // proves no rejection class stays uncertain instead.
+                let code = crate::protocol::reject_code_for(&error.message);
+                if code == RejectCode::Internal {
+                    Err(AdapterError::Protocol(error.message))
+                } else {
+                    Err(AdapterError::Rejected(code))
+                }
+            }
         }
     }
 
@@ -1472,19 +1506,16 @@ impl crate::AgentConnection for CodexConnection {
                         }),
                     ),
                 };
-                let result = self
-                    .rpc
-                    .request(method_name, params)
-                    .await
-                    .map_err(failure_to_error);
+                let result = self.rpc.request(method_name, params).await;
                 let result = match result {
                     Ok(result) => result,
-                    Err(_failure) => {
-                        return Ok(ExecutionOutcome::Unknown {
-                            detail: format!(
+                    Err(failure) => {
+                        return Ok(mutation_failure(
+                            failure,
+                            format!(
                                 "transport failed after {method_name} was dispatched; request {request_id} must not be resent"
                             ),
-                        })
+                        ))
                     }
                 };
                 match result {
@@ -1522,7 +1553,26 @@ impl crate::AgentConnection for CodexConnection {
                         match cached {
                             Some(turn) => Some(turn),
                             None => {
-                                let resolved = self.resolve_active_turn(&session).await?;
+                                // Resolving the active turn is a read before the
+                                // interrupt is dispatched; a failure here proves
+                                // no interrupt was sent.
+                                let resolved = match self.resolve_active_turn(&session).await {
+                                    Ok(resolved) => resolved,
+                                    Err(AdapterError::Unsupported) => {
+                                        return Ok(rejected(
+                                            RejectCode::Unsupported,
+                                            "active turn resolution is unsupported",
+                                        ))
+                                    }
+                                    Err(error) => {
+                                        return Ok(rejected(
+                                            RejectCode::Internal,
+                                            format!(
+                                                "could not resolve the active turn before interrupt dispatch: {error}"
+                                            ),
+                                        ))
+                                    }
+                                };
                                 if let Some(turn) = &resolved {
                                     self.cache_active_turn(&session.0, &turn.0).await;
                                 }
@@ -1543,14 +1593,14 @@ impl crate::AgentConnection for CodexConnection {
                         method::TURN_INTERRUPT,
                         json!({"threadId": session.0, "turnId": turn.0}),
                     )
-                    .await
-                    .map_err(failure_to_error);
+                    .await;
                 let result = match result {
                     Ok(result) => result,
-                    Err(_) => {
-                        return Ok(ExecutionOutcome::Unknown {
-                            detail: "transport failed after turn/interrupt was dispatched".into(),
-                        })
+                    Err(failure) => {
+                        return Ok(mutation_failure(
+                            failure,
+                            "transport failed after turn/interrupt was dispatched",
+                        ))
                     }
                 };
                 match result {
@@ -1571,17 +1621,14 @@ impl crate::AgentConnection for CodexConnection {
                     ));
                 }
                 let params = json!({"threadId": session.0, "excludeTurns": false});
-                let result = self
-                    .rpc
-                    .request(method::THREAD_FORK, params)
-                    .await
-                    .map_err(failure_to_error);
+                let result = self.rpc.request(method::THREAD_FORK, params).await;
                 let result = match result {
                     Ok(result) => result,
-                    Err(_) => {
-                        return Ok(ExecutionOutcome::Unknown {
-                            detail: "transport failed after thread/fork was dispatched".into(),
-                        })
+                    Err(failure) => {
+                        return Ok(mutation_failure(
+                            failure,
+                            "transport failed after thread/fork was dispatched",
+                        ))
                     }
                 };
                 match result {
@@ -1629,7 +1676,25 @@ impl crate::AgentConnection for CodexConnection {
                         "app-server 0.130.0 exposes reasoning effort only as a turn/start override",
                     ));
                 }
-                let catalog = self.catalog().await?;
+                // The catalog read is a preflight before the selection is
+                // dispatched: a failure here proves no model selection was
+                // attempted, so it must be a definite rejection rather than an
+                // uncertain native outcome.
+                let catalog = match self.catalog().await {
+                    Ok(catalog) => catalog,
+                    Err(AdapterError::Unsupported) => {
+                        return Ok(rejected(
+                            RejectCode::Unsupported,
+                            "model catalog is unavailable",
+                        ))
+                    }
+                    Err(error) => {
+                        return Ok(rejected(
+                            RejectCode::Internal,
+                            format!("model catalog was unavailable before selection: {error}"),
+                        ))
+                    }
+                };
                 let model = if catalog.iter().any(|option| option.id == model) {
                     model.as_str()
                 } else {
@@ -1647,14 +1712,14 @@ impl crate::AgentConnection for CodexConnection {
                         method::THREAD_RESUME,
                         json!({"threadId": session.0, "excludeTurns": true, "model": model}),
                     )
-                    .await
-                    .map_err(failure_to_error);
+                    .await;
                 let result = match result {
                     Ok(result) => result,
-                    Err(_) => {
-                        return Ok(ExecutionOutcome::Unknown {
-                            detail: "transport failed after thread/resume selection".into(),
-                        })
+                    Err(failure) => {
+                        return Ok(mutation_failure(
+                            failure,
+                            "transport failed after thread/resume selection",
+                        ))
                     }
                 };
                 match result {
@@ -1877,7 +1942,7 @@ impl CodexConnection {
                     if error.message.contains("requires experimentalApi") {
                         return self.scan_thread_read(session, visit).await;
                     }
-                    return Err(rpc_reject_to_error(error));
+                    return Err(history_reject_to_error(error));
                 }
             }
         }
@@ -1899,7 +1964,7 @@ impl CodexConnection {
         let value = match result {
             Ok(value) => value,
             Err(error) if error.message.contains("not materialized") => return Ok(()),
-            Err(error) => return Err(rpc_reject_to_error(error)),
+            Err(error) => return Err(history_reject_to_error(error)),
         };
         let read: ThreadReadResult = serde_json::from_value(value)
             .map_err(|error| AdapterError::Protocol(error.to_string()))?;
@@ -1961,6 +2026,7 @@ fn item_to_message(item: &NativeItem) -> Option<HistoryMessage> {
             id,
             command,
             aggregated_output,
+            status,
         } => {
             let text = aggregated_output
                 .clone()
@@ -1985,7 +2051,7 @@ fn item_to_message(item: &NativeItem) -> Option<HistoryMessage> {
                             whalerein_hub::ToolStage::Settlement,
                         ],
                         result: vec![whalerein_hub::ToolResultPart::Text { text: text.clone() }],
-                        outcome: whalerein_hub::ToolOutcome::Unknown,
+                        outcome: command_tool_outcome(*status),
                         failure_code: None,
                         questions: Vec::new(),
                     },
@@ -2016,6 +2082,25 @@ fn item_to_message(item: &NativeItem) -> Option<HistoryMessage> {
             })
         }
         NativeItem::Other => None,
+    }
+}
+
+/// Map the native command result state onto the Host tool-outcome vocabulary.
+///
+/// `item/completed` carries the authoritative final `commandExecution.status`
+/// (`completed`, `failed`, `declined`); only `completed` proves success and
+/// only `failed` proves an executed command failed. A declined command never
+/// ran and this vocabulary has no `declined` outcome, so it stays `Unknown`
+/// rather than claiming a failed execution; an unsettled command is unknown
+/// too.
+fn command_tool_outcome(status: CommandExecutionStatus) -> whalerein_hub::ToolOutcome {
+    use whalerein_hub::ToolOutcome;
+    match status {
+        CommandExecutionStatus::Completed => ToolOutcome::Succeeded,
+        CommandExecutionStatus::Failed => ToolOutcome::Failed,
+        CommandExecutionStatus::InProgress
+        | CommandExecutionStatus::Declined
+        | CommandExecutionStatus::Other => ToolOutcome::Unknown,
     }
 }
 
@@ -2076,8 +2161,25 @@ fn failure_to_error(failure: RpcFailure) -> AdapterError {
     let kind = match failure.kind {
         crate::rpc::FailureKind::Timeout => "timeout",
         crate::rpc::FailureKind::Transport => "transport",
+        crate::rpc::FailureKind::NotSent => "not sent",
     };
     AdapterError::Transport(format!("{kind}: {}", failure.detail))
+}
+
+/// A mutation whose frame provably never entered the transport writer queue
+/// has no native effect, so it must not be recorded as an uncertain outcome.
+/// Failures after queueing keep the uncertain classification.
+fn mutation_failure(failure: RpcFailure, dispatched_detail: impl Into<String>) -> ExecutionOutcome {
+    if failure.kind == crate::rpc::FailureKind::NotSent {
+        rejected(
+            RejectCode::Internal,
+            format!("request was not sent: {}", failure.detail),
+        )
+    } else {
+        ExecutionOutcome::Unknown {
+            detail: dispatched_detail.into(),
+        }
+    }
 }
 
 fn rpc_reject_to_error(error: crate::protocol::RpcError) -> AdapterError {
@@ -2087,6 +2189,25 @@ fn rpc_reject_to_error(error: crate::protocol::RpcError) -> AdapterError {
         RejectCode::NotFound => AdapterError::Protocol(error.message),
         _ => AdapterError::Protocol(format!("{} ({})", error.message, code.wire_code())),
     }
+}
+
+/// Native rejection on a history scan. A thread removed after it was cached is
+/// a definite not-found (also consumed by the read-only watch poll loop), not
+/// an uncertain protocol failure; other wording keeps the generic read class.
+/// A thread with no persisted rollout yet keeps its "not materialized" wording
+/// so the scan can project it as empty history instead of a missing thread.
+fn history_reject_to_error(error: crate::protocol::RpcError) -> AdapterError {
+    if crate::protocol::reject_code_for(&error.message) == RejectCode::NotFound {
+        if error
+            .message
+            .to_ascii_lowercase()
+            .contains("not materialized")
+        {
+            return AdapterError::Protocol(error.message);
+        }
+        return AdapterError::Rejected(RejectCode::NotFound);
+    }
+    rpc_reject_to_error(error)
 }
 
 /// Compute the store id for a data root so attach can build `ScopeEvidence`.
@@ -2146,6 +2267,7 @@ mod tests {
             id: "c".into(),
             command: "ls".into(),
             aggregated_output: Some("files".into()),
+            status: CommandExecutionStatus::Completed,
         };
         let command_message = item_to_message(&command).unwrap();
         assert_eq!(command_message.text, "files");
@@ -2167,6 +2289,11 @@ mod tests {
                         text: "files".into()
                     }]
                 );
+                assert_eq!(
+                    activity.outcome,
+                    whalerein_hub::ToolOutcome::Succeeded,
+                    "a completed command reports success"
+                );
             }
             other => panic!("expected tool activity, got {other:?}"),
         }
@@ -2184,16 +2311,29 @@ mod tests {
             id: "c2".into(),
             command: "pwd".into(),
             aggregated_output: Some(String::new()),
+            status: CommandExecutionStatus::Failed,
         };
-        assert_eq!(item_to_message(&empty_output).unwrap().text, "pwd");
+        let empty_message = item_to_message(&empty_output).unwrap();
+        assert_eq!(empty_message.text, "pwd");
+        assert!(matches!(
+            &empty_message.blocks[0],
+            whalerein_hub::HistoryBlock::ToolActivity(activity)
+                if activity.outcome == whalerein_hub::ToolOutcome::Failed
+        ));
         let no_output = NativeItem::CommandExecution {
             id: "c3".into(),
             command: "whoami".into(),
             aggregated_output: None,
+            status: CommandExecutionStatus::Declined,
         };
         let message = item_to_message(&no_output).unwrap();
         assert_eq!(message.role, "tool");
         assert_eq!(message.text, "whoami");
+        assert!(matches!(
+            &message.blocks[0],
+            whalerein_hub::HistoryBlock::ToolActivity(activity)
+                if activity.outcome == whalerein_hub::ToolOutcome::Unknown
+        ));
 
         let plan = NativeItem::Plan {
             id: "p".into(),
@@ -2601,6 +2741,34 @@ mod tests {
         assert!(
             matches!(transport, AdapterError::Transport(detail) if detail == "transport: lost")
         );
+        let not_sent = failure_to_error(crate::rpc::RpcFailure {
+            kind: crate::rpc::FailureKind::NotSent,
+            detail: "dead".into(),
+        });
+        assert!(matches!(not_sent, AdapterError::Transport(detail) if detail == "not sent: dead"));
+        assert!(matches!(
+            mutation_failure(
+                crate::rpc::RpcFailure {
+                    kind: crate::rpc::FailureKind::NotSent,
+                    detail: "dead".into(),
+                },
+                "must not be used"
+            ),
+            ExecutionOutcome::Rejected {
+                code: RejectCode::Internal,
+                ..
+            }
+        ));
+        assert!(matches!(
+            mutation_failure(
+                crate::rpc::RpcFailure {
+                    kind: crate::rpc::FailureKind::Transport,
+                    detail: "lost".into(),
+                },
+                "dispatched"
+            ),
+            ExecutionOutcome::Unknown { detail } if detail == "dispatched"
+        ));
 
         let unsupported = rpc_reject_to_error(crate::protocol::RpcError {
             code: -1,
@@ -2616,6 +2784,21 @@ mod tests {
         assert!(
             matches!(not_found, AdapterError::Protocol(detail) if detail == "thread not found")
         );
+        let removed = history_reject_to_error(crate::protocol::RpcError {
+            code: -1,
+            message: "invalid thread id: thr-1".into(),
+            data: None,
+        });
+        assert!(matches!(
+            removed,
+            AdapterError::Rejected(RejectCode::NotFound)
+        ));
+        let failed = history_reject_to_error(crate::protocol::RpcError {
+            code: -1,
+            message: "temporary history read failure".into(),
+            data: None,
+        });
+        assert!(matches!(failed, AdapterError::Protocol(_)));
         let internal = rpc_reject_to_error(crate::protocol::RpcError {
             code: -1,
             message: "unsupported model".into(),
@@ -2643,6 +2826,7 @@ mod tests {
                     indexed: true,
                     model: None,
                     effort: None,
+                    resumed: false,
                 },
             );
         }

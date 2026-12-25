@@ -182,8 +182,21 @@ def _node(
     }
 
 
-def _edge(source: str, target: str, label: str = "", *, style: str = "primary") -> dict[str, str]:
-    return {"from": source, "to": target, "label": label, "style": style}
+def _edge(
+    source: str,
+    target: str,
+    label: str = "",
+    *,
+    style: str = "primary",
+    target_state: str = "",
+) -> dict[str, str]:
+    return {
+        "from": source,
+        "to": target,
+        "label": label,
+        "style": style,
+        "targetState": target_state,
+    }
 
 
 def _sheet(component: str, title: str, *, default_state: str = "") -> dict[str, str]:
@@ -201,8 +214,9 @@ FLOW_DEFINITIONS: tuple[dict[str, object], ...] = (
         "platform": "ios",
         "title": "Onboarding & entry",
         "description": (
-            "Cloud and Standalone entry paths branching from the welcome screen "
-            "and converging on the session list."
+            "Cloud and Standalone entry paths from the welcome screen: Cloud "
+            "auto-connects a sole online Host, falls back to the computer directory, "
+            "and Standalone pairs a device. Both converge on sessions."
         ),
         "nodes": [
             _node(
@@ -272,7 +286,19 @@ FLOW_DEFINITIONS: tuple[dict[str, object], ...] = (
         "edges": [
             _edge("cloud-welcome", "cloud-progress", "Sign in with Cloud"),
             _edge("cloud-progress", "cloud-auto", "Authorized"),
-            _edge("cloud-auto", "cloud-dir", "Directory"),
+            _edge(
+                "cloud-progress",
+                "cloud-dir",
+                "Multiple or offline hosts",
+                style="branch",
+            ),
+            _edge("cloud-auto", "sessions", "Auto-connect sole host"),
+            _edge(
+                "cloud-auto",
+                "cloud-dir",
+                "Show all hosts / connect failed",
+                style="branch",
+            ),
             _edge("cloud-dir", "sessions", "Select host"),
             _edge("cloud-welcome", "standalone-pair", "Use Standalone", style="branch"),
             _edge("standalone-pair", "pair-confirm", "Scan / paste", style="branch"),
@@ -399,8 +425,10 @@ FLOW_DEFINITIONS: tuple[dict[str, object], ...] = (
         "platform": "ios",
         "title": "Settings & diagnostics",
         "description": (
-            "Settings fan-out into service configuration, device management, "
-            "support export, diagnostics, and destructive confirmations."
+            "Settings fan-out into service configuration, Standalone device "
+            "management, support export and diagnostics; sign-out, switch-service "
+            "and forget-device confirmations are attributed to the screen that "
+            "presents them."
         ),
         "nodes": [
             _node(
@@ -460,10 +488,29 @@ FLOW_DEFINITIONS: tuple[dict[str, object], ...] = (
         ],
         "edges": [
             _edge("settings", "service", "Service"),
-            _edge("settings", "devices", "Devices", style="branch"),
+            _edge("settings", "devices", "Devices (Standalone)", style="branch"),
             _edge("settings", "support", "Support", style="branch"),
-            _edge("service", "confirm-alert", "Switch / sign out", style="branch"),
-            _edge("devices", "confirm-alert", "Forget device", style="branch"),
+            _edge(
+                "settings",
+                "confirm-alert",
+                "Sign out",
+                style="branch",
+                target_state="sign-out-cloud",
+            ),
+            _edge(
+                "service",
+                "confirm-alert",
+                "Switch service",
+                style="branch",
+                target_state="switch-service",
+            ),
+            _edge(
+                "devices",
+                "confirm-alert",
+                "Forget device",
+                style="branch",
+                target_state="forget-device",
+            ),
             _edge("support", "diagnostics", "View logs", style="branch"),
         ],
     },
@@ -568,8 +615,10 @@ FLOW_DEFINITIONS: tuple[dict[str, object], ...] = (
         "edges": [
             _edge("settings", "advanced", "Advanced"),
             _edge("settings", "enroll", "Connect self-hosted", style="branch"),
+            _edge("settings", "pairing", "Pair new device", style="branch"),
             _edge("enroll", "pairing", "Pair first phone", style="branch"),
             _edge("advanced", "enroll", "Change server / CA", style="branch"),
+            _edge("pairing", "advanced", "Open Advanced settings", style="branch"),
         ],
     },
 )
@@ -597,6 +646,15 @@ def _pick_default_anchor(
             if entry["state"] == preferred_state:
                 return entry["anchor"]
     return states[0]["anchor"]
+
+
+def _state_anchor(node: dict[str, object], state: str) -> str:
+    """Return the anchor for a specific state, falling back to the node default."""
+    if state:
+        for entry in node["states"]:
+            if entry["state"] == state:
+                return entry["anchor"]
+    return str(node["defaultAnchor"])
 
 
 def _resolve_states(
@@ -705,16 +763,23 @@ def build_continuity(records: list[dict[str, object]]) -> dict[str, object]:
             node_by_id[node["id"]] = node
         if len(resolved_nodes) < 2:
             continue
-        resolved_edges = [
-            {
-                "from": str(edge["from"]),
-                "to": str(edge["to"]),
-                "label": str(edge.get("label") or ""),
-                "style": str(edge.get("style") or "primary"),
-            }
-            for edge in definition["edges"]
-            if str(edge["from"]) in node_by_id and str(edge["to"]) in node_by_id
-        ]
+        resolved_edges: list[dict[str, str]] = []
+        for edge in definition["edges"]:
+            source = str(edge["from"])
+            target = str(edge["to"])
+            if source not in node_by_id or target not in node_by_id:
+                continue
+            target_state = str(edge.get("targetState") or "")
+            resolved_edges.append(
+                {
+                    "from": source,
+                    "to": target,
+                    "label": str(edge.get("label") or ""),
+                    "style": str(edge.get("style") or "primary"),
+                    "targetState": target_state,
+                    "targetAnchor": _state_anchor(node_by_id[target], target_state),
+                }
+            )
         cols, rows = _compact_grid(resolved_nodes)
         resolved_flows.append(
             {
@@ -745,7 +810,7 @@ def build_continuity(records: list[dict[str, object]]) -> dict[str, object]:
             out_link = {
                 "title": str(dst["title"]),
                 "action": edge["label"],
-                "anchor": str(dst["defaultAnchor"]),
+                "anchor": edge["targetAnchor"],
             }
             in_link = {
                 "title": str(src["title"]),

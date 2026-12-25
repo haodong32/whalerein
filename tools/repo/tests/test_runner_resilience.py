@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from conftest import FakeRunner, ok
 
 from repo import testing
@@ -122,3 +123,41 @@ def test_runtime_127_does_not_block_later_projects(tmp_path, monkeypatch, out):
     assert scopes["r1"]["completeness"] == "incomplete"
     assert scopes["g1"]["completeness"] == "complete"
     assert [case["status"] for case in scopes["g1"]["tests"]] == ["passed"]
+
+
+@pytest.mark.parametrize(
+    ("kind", "tool", "only"),
+    [
+        ("node", "node", None),
+        ("python", "uv", None),
+        ("go", "go", None),
+        ("go", "go", "TestChosen"),
+        ("kotlin", "gradle", None),
+    ],
+    ids=["node", "python", "go", "go-only", "kotlin"],
+)
+def test_missing_native_executable_blocks_the_unit_run(tmp_path, out, kind, tool, only):
+    """A prerequisite that cannot be spawned is closed as blocked, never as a test failure."""
+    from conftest import missing
+
+    project = Project("sample", kind, tmp_path, tmp_path / "manifest", tmp_path, "sample")
+    if kind == "node":
+        (tmp_path / "test").mkdir()
+        (tmp_path / "test" / "sample.test.js").write_text("")
+    fake = FakeRunner(responses=[missing()] * 3)
+    runner = SimpleNamespace(out=out, progress=None, run=fake.run)
+
+    data, code = testing.run(
+        tmp_path,
+        [project],
+        runner,
+        testing.TestRequest(suite="unit", projects=("sample",), only=only),
+    )
+
+    assert code == 3
+    report = json.loads(Path(data["json"]).read_text())
+    scope = report["scopes"][0]
+    assert scope["exit_code"] == 3
+    assert scope["completeness"] == "incomplete"
+    assert any(tool in error for error in scope["errors"]), scope["errors"]
+    assert report["duration_complete"] is True

@@ -464,7 +464,10 @@ func TestAdminHandlerUnknownPathAndMethod(t *testing.T) {
 		t.Fatalf("unknown path = %d %s", recorder.Code, recorder.Body.String())
 	}
 	recorder = adminRequest(t, fixture.handler, http.MethodPost, "/v1/standalone/hosts", "admin-token", nil)
-	if recorder.Code != http.StatusNotFound && recorder.Code != http.StatusMethodNotAllowed {
-		t.Fatalf("wrong method = %d", recorder.Code)
+	if recorder.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("wrong method = %d body=%s", recorder.Code, recorder.Body.String())
+	}
+	if got := recorder.Header().Get("Allow"); got != "OPTIONS, GET, HEAD" {
+		t.Fatalf("wrong method Allow = %q", got)
 	}
 }

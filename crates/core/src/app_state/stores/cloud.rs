@@ -8,20 +8,20 @@ use crate::app_state::error::{AppError, ErrorCode};
 use crate::app_state::snapshot::{
     CloudAccountProfile, CloudAccountSessionInfo, CloudAuthAttemptInfo, CloudClientDeviceInfo,
     CloudClientDeviceState, CloudConnectOutcome, CloudDeviceRemovalRetry,
-    CloudDeviceRemovalRetryState, CloudDirectoryHostEntry, CloudHostAccess, CloudLandingAction,
-    CloudPhase, CloudSnapshot,
+    CloudDeviceRemovalRetryState, CloudDirectoryHostEntry, CloudErrorScope, CloudHostAccess,
+    CloudLandingAction, CloudPhase, CloudSnapshot,
 };
 use crate::app_state::stores::op_fence::{OpFence, OpToken};
 
 /// Error scopes used by [`CloudSnapshot::error_scope`].
-pub(crate) const SCOPE_AUTH: &str = "auth";
-pub(crate) const SCOPE_ACCOUNT: &str = "account";
-pub(crate) const SCOPE_SIGNOUT: &str = "signout";
-pub(crate) const SCOPE_SESSIONS: &str = "sessions";
-pub(crate) const SCOPE_REVOKE: &str = "revoke";
-pub(crate) const SCOPE_DIRECTORY: &str = "directory";
-pub(crate) const SCOPE_DEVICES: &str = "devices";
-pub(crate) const SCOPE_CONNECT: &str = "connect";
+pub(crate) const SCOPE_AUTH: CloudErrorScope = CloudErrorScope::Auth;
+pub(crate) const SCOPE_ACCOUNT: CloudErrorScope = CloudErrorScope::Account;
+pub(crate) const SCOPE_SIGNOUT: CloudErrorScope = CloudErrorScope::Signout;
+pub(crate) const SCOPE_SESSIONS: CloudErrorScope = CloudErrorScope::Sessions;
+pub(crate) const SCOPE_REVOKE: CloudErrorScope = CloudErrorScope::Revoke;
+pub(crate) const SCOPE_DIRECTORY: CloudErrorScope = CloudErrorScope::Directory;
+pub(crate) const SCOPE_DEVICES: CloudErrorScope = CloudErrorScope::Devices;
+pub(crate) const SCOPE_CONNECT: CloudErrorScope = CloudErrorScope::Connect;
 
 /// Project the typed access classification for every directory row.
 ///
@@ -150,7 +150,7 @@ pub(crate) struct CloudStore {
     identity: CloudIdentity,
     loading: bool,
     error: Option<AppError>,
-    error_scope: String,
+    error_scope: Option<CloudErrorScope>,
     auth_generation: u64,
     account_generation: u64,
     /// True once this process has observed a Cloud account. A cold shell
@@ -161,6 +161,12 @@ pub(crate) struct CloudStore {
     /// Latest directory read; an older read's success or failure must not
     /// replace the result of a newer read for the same account.
     directory_read: OpFence,
+    /// Latest account-session read. A slower pre-revoke read must not revive
+    /// a session the same account already revoked.
+    sessions_read: OpFence,
+    /// Latest registered-device read. A slower pre-revoke read must not
+    /// restore a device the same account already revoked.
+    devices_read: OpFence,
 }
 
 impl CloudStore {
@@ -172,7 +178,7 @@ impl CloudStore {
             phase: self.phase(),
             loading: self.loading,
             error: self.error.clone(),
-            error_scope: self.error_scope.clone(),
+            error_scope: self.error_scope,
             ..CloudSnapshot::default()
         };
         match &self.identity {
@@ -361,16 +367,16 @@ impl CloudStore {
         }
     }
 
-    pub(crate) fn begin(&mut self, _scope: &str) {
+    pub(crate) fn begin(&mut self, _scope: CloudErrorScope) {
         self.loading = true;
         self.error = None;
-        self.error_scope.clear();
+        self.error_scope = None;
     }
 
     /// Start an auth read or transition and return the fence for its result.
     /// A newer auth action, cancellation, identity reset or account transition
     /// invalidates earlier in-flight results.
-    pub(crate) fn begin_auth(&mut self, scope: &str) -> u64 {
+    pub(crate) fn begin_auth(&mut self, scope: CloudErrorScope) -> u64 {
         self.auth_generation = self.auth_generation.wrapping_add(1);
         self.begin(scope);
         self.auth_generation
@@ -394,6 +400,33 @@ impl CloudStore {
         token
     }
 
+    pub(crate) fn begin_sessions_read(&mut self) -> OpToken {
+        let token = self.sessions_read.begin();
+        self.begin(SCOPE_SESSIONS);
+        token
+    }
+
+    pub(crate) fn sessions_read_applies(&self, token: OpToken) -> bool {
+        self.sessions_read.accepts(token)
+    }
+
+    pub(crate) fn begin_devices_read(&mut self) -> OpToken {
+        let token = self.devices_read.begin();
+        self.begin(SCOPE_DEVICES);
+        token
+    }
+
+    /// Reserve a device-list fence for a refresh triggered by another
+    /// operation (for example a successful revocation) without forcing the
+    /// list into a full loading state.
+    pub(crate) fn fence_devices_read(&mut self) -> OpToken {
+        self.devices_read.begin()
+    }
+
+    pub(crate) fn devices_read_applies(&self, token: OpToken) -> bool {
+        self.devices_read.accepts(token)
+    }
+
     /// Reserve a directory fence for a refresh triggered by another
     /// operation (for example a successful connect) without forcing the
     /// directory into a full loading state.
@@ -413,7 +446,7 @@ impl CloudStore {
         }
     }
 
-    pub(crate) fn fail(&mut self, scope: &str, error: AppError) {
+    pub(crate) fn fail(&mut self, scope: CloudErrorScope, error: AppError) {
         // A failed directory read proves the retained rows are stale; the rows
         // stay visible for context but shells must not act on them.
         if scope == SCOPE_DIRECTORY {
@@ -423,7 +456,7 @@ impl CloudStore {
         }
         self.loading = false;
         self.error = Some(error);
-        self.error_scope = scope.to_owned();
+        self.error_scope = Some(scope);
     }
 
     pub(crate) fn attempt(
@@ -438,7 +471,7 @@ impl CloudStore {
         self.environment = environment.to_owned();
         self.auth_attempt = Some(attempt);
         self.error = None;
-        self.error_scope.clear();
+        self.error_scope = None;
     }
 
     pub(crate) fn attempt_cleared(&mut self) {
@@ -458,7 +491,7 @@ impl CloudStore {
         self.auth_generation = self.auth_generation.wrapping_add(1);
         self.loading = false;
         self.error = None;
-        self.error_scope.clear();
+        self.error_scope = None;
         match &mut self.identity {
             CloudIdentity::SignedIn(active) if active.same_identity(&account) => {
                 active.account = account;
@@ -491,7 +524,7 @@ impl CloudStore {
         self.auth_generation = self.auth_generation.wrapping_add(1);
         self.loading = false;
         self.error = None;
-        self.error_scope.clear();
+        self.error_scope = None;
         self.identity = if pending {
             CloudIdentity::Ending(Box::new(CloudEnding {
                 logout_pending: true,
@@ -506,7 +539,7 @@ impl CloudStore {
     pub(crate) fn sessions(&mut self, sessions: Vec<CloudAccountSessionInfo>) {
         self.loading = false;
         self.error = None;
-        self.error_scope.clear();
+        self.error_scope = None;
         match &mut self.identity {
             CloudIdentity::SignedIn(active) => active.sessions = sessions,
             CloudIdentity::Ending(ending) => ending.sessions = sessions,
@@ -519,9 +552,12 @@ impl CloudStore {
     /// Apply one scoped revocation. `session_id` of `None` applies account-wide.
     pub(crate) fn revoked(&mut self, state: &str, session_id: Option<&str>) {
         self.auth_generation = self.auth_generation.wrapping_add(1);
+        // The revocation is newer information than any in-flight session
+        // listing for this account; an older listing must not overwrite it.
+        self.sessions_read.invalidate();
         self.loading = false;
         self.error = None;
-        self.error_scope.clear();
+        self.error_scope = None;
         let pending = state == "pending";
         let end_current = match &mut self.identity {
             CloudIdentity::SignedIn(active) => match session_id {
@@ -572,7 +608,7 @@ impl CloudStore {
     pub(crate) fn directory(&mut self, hosts: Vec<CloudDirectoryHostEntry>) {
         self.loading = false;
         self.error = None;
-        self.error_scope.clear();
+        self.error_scope = None;
         match &mut self.identity {
             CloudIdentity::SignedIn(active) => {
                 active.directory = hosts;
@@ -593,7 +629,7 @@ impl CloudStore {
     ) {
         self.loading = false;
         self.error = None;
-        self.error_scope.clear();
+        self.error_scope = None;
         if let CloudIdentity::SignedIn(active) = &mut self.identity {
             active.devices = devices;
             active.device_limit = limit;
@@ -619,7 +655,7 @@ impl CloudStore {
 
     pub(crate) fn connect_started(&mut self, host_id: &str) {
         self.error = None;
-        self.error_scope.clear();
+        self.error_scope = None;
         if let CloudIdentity::SignedIn(active) = &mut self.identity {
             // An explicit connect for another computer supersedes a held retry.
             // Connecting the held computer itself keeps the retry (the state
@@ -654,7 +690,7 @@ impl CloudStore {
     /// the account signed in; `Revoked` is projected as
     /// [`AccessState::Revoked`](crate::app_state::AccessState) instead, and the
     /// identity reset for a removed installation stays in Core.
-    pub(crate) fn fail_signed_in(&mut self, scope: &str, error: AppError) {
+    pub(crate) fn fail_signed_in(&mut self, scope: CloudErrorScope, error: AppError) {
         if matches!(
             error.code,
             ErrorCode::Unauthorized | ErrorCode::AuthenticationRequired
@@ -874,6 +910,10 @@ mod tests {
             pairing_eligible,
             device_access: device_access.to_owned(),
             access,
+
+            display_state: Default::default(),
+            displayed_online: false,
+            can_remove: false,
         }
     }
 
@@ -911,6 +951,10 @@ mod tests {
             pairing_eligible: false,
             device_access: "granted".to_owned(),
             access: crate::app_state::snapshot::CloudHostAccess::Authorized { online: true },
+
+            display_state: Default::default(),
+            displayed_online: false,
+            can_remove: false,
         }]);
 
         store.connect_finished(CloudConnectOutcome {
@@ -956,6 +1000,10 @@ mod tests {
             pairing_eligible: false,
             device_access: "granted".to_owned(),
             access: crate::app_state::snapshot::CloudHostAccess::Authorized { online: true },
+
+            display_state: Default::default(),
+            displayed_online: false,
+            can_remove: false,
         }]);
 
         let snapshot = store.snapshot();
@@ -986,6 +1034,10 @@ mod tests {
             pairing_eligible: false,
             device_access: "granted".to_owned(),
             access: crate::app_state::snapshot::CloudHostAccess::Authorized { online: true },
+
+            display_state: Default::default(),
+            displayed_online: false,
+            can_remove: false,
         }]);
 
         store.account(account("b"));
@@ -1018,6 +1070,10 @@ mod tests {
             pairing_eligible: false,
             device_access: "granted".to_owned(),
             access: crate::app_state::snapshot::CloudHostAccess::Authorized { online: true },
+
+            display_state: Default::default(),
+            displayed_online: false,
+            can_remove: false,
         }]);
         store.connect_finished(CloudConnectOutcome {
             operation_id: None,
@@ -1048,13 +1104,13 @@ mod tests {
         let mut store = CloudStore::default();
         store.fail(SCOPE_DIRECTORY, AppError::from_code("unavailable"));
         let snapshot = store.snapshot();
-        assert_eq!(snapshot.error_scope, SCOPE_DIRECTORY);
+        assert_eq!(snapshot.error_scope, Some(SCOPE_DIRECTORY));
         assert_eq!(snapshot.error.expect("error").code.as_str(), "unavailable");
 
         store.directory(Vec::new());
         let snapshot = store.snapshot();
         assert!(snapshot.error.is_none());
-        assert!(snapshot.error_scope.is_empty());
+        assert!(snapshot.error_scope.is_none());
     }
 
     #[test]
@@ -1106,7 +1162,7 @@ mod tests {
         store.connect_failed(AppError::from_code("conflict"));
         let snapshot = store.snapshot();
         assert!(snapshot.connecting_host_id.is_none());
-        assert_eq!(snapshot.error_scope, SCOPE_CONNECT);
+        assert_eq!(snapshot.error_scope, Some(SCOPE_CONNECT));
     }
 
     #[test]
@@ -1128,6 +1184,10 @@ mod tests {
             pairing_eligible: false,
             device_access: "granted".to_owned(),
             access: crate::app_state::snapshot::CloudHostAccess::Authorized { online: true },
+
+            display_state: Default::default(),
+            displayed_online: false,
+            can_remove: false,
         }]);
         assert_eq!(store.snapshot().directory.len(), 1);
     }
@@ -1343,7 +1403,7 @@ mod tests {
             let snapshot = store.snapshot();
             assert_eq!(snapshot.phase, CloudPhase::SignedOut, "code: {code}");
             assert!(snapshot.account.is_none());
-            assert_eq!(snapshot.error_scope, SCOPE_ACCOUNT);
+            assert_eq!(snapshot.error_scope, Some(SCOPE_ACCOUNT));
         }
 
         // A revoked Host/device grant is not a session loss: the account stays
@@ -1354,6 +1414,6 @@ mod tests {
         let snapshot = store.snapshot();
         assert_eq!(snapshot.phase, CloudPhase::SignedIn);
         assert!(snapshot.account.is_some());
-        assert_eq!(snapshot.error_scope, SCOPE_DIRECTORY);
+        assert_eq!(snapshot.error_scope, Some(SCOPE_DIRECTORY));
     }
 }

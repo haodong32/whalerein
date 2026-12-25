@@ -96,6 +96,12 @@ struct Send {
     operation_id: Option<String>,
     delivery: AppDeliveryChoice,
     interrupt_after_send: bool,
+    /// The command-lane outcome for this submission has not arrived yet.
+    ///
+    /// A live commit can settle the message before its receipt; while this is
+    /// true the receipt (or the live-commit convergence) owns reporting the
+    /// outcome and any deferred stop, so an event must not dispatch it early.
+    receipt_pending: bool,
     state: SendState,
     /// This submission alone projects a running turn until the Host answers.
     optimistic: bool,
@@ -619,21 +625,26 @@ impl ConversationStore {
     /// The Host committed the submission (the live commit is the proof), so a
     /// transport error or timeout on the send RPC is not a send failure: the
     /// tracked send is already `Settled`, and the deferred interrupt still
-    /// belongs to it. Returns `Some(should_interrupt)` when the live proof
-    /// exists, and `None` when the submission is genuinely still unconfirmed
-    /// so the caller reports the original failure.
-    pub(crate) fn converge_send_after_live_commit(&mut self, client_id: &str) -> Option<bool> {
-        let index = self.send_index(client_id)?;
+    /// Reconcile a command-lane failure after the live event lane has already
+    /// committed this submission. Returns `true` when the live proof exists;
+    /// the caller runs [`Self::claim_deferred_interrupt`] in the same
+    /// transition so the proof and any armed stop claim are atomic. Returns
+    /// `false` when the submission is genuinely still unconfirmed so the caller
+    /// reports the original failure.
+    pub(crate) fn converge_send_after_live_commit(&mut self, client_id: &str) -> bool {
+        let Some(index) = self.send_index(client_id) else {
+            return false;
+        };
         if !matches!(
             self.sends[index].state,
             SendState::Settled | SendState::Accepted
         ) {
-            return None;
+            return false;
         }
-        let should_interrupt = std::mem::take(&mut self.sends[index].interrupt_after_send);
         let operation_id = self.sends[index].operation_id.clone();
         let delivery = Some(self.sends[index].delivery);
         self.sends[index].optimistic = false;
+        self.sends[index].receipt_pending = false;
         // Only the newest submission may revise the session-wide banner. A
         // late failure for an older send must not overwrite a newer outcome.
         if self.is_newest_submission(client_id)
@@ -650,7 +661,7 @@ impl ConversationStore {
             };
         }
         self.bump();
-        Some(should_interrupt)
+        true
     }
 
     pub(crate) fn open(&mut self, session: &SessionRef) {
@@ -1660,6 +1671,7 @@ impl ConversationStore {
             operation_id: None,
             delivery,
             interrupt_after_send: false,
+            receipt_pending: true,
             state: SendState::Queued,
             optimistic: delivery != AppDeliveryChoice::Queue,
             owns_turn: false,
@@ -1683,6 +1695,7 @@ impl ConversationStore {
         if let Some(index) = self.send_index(item_id) {
             self.sends[index].state = SendState::Failed;
             self.sends[index].optimistic = false;
+            self.sends[index].receipt_pending = false;
         }
         if self.timeline.len() != before {
             self.bump();
@@ -1690,12 +1703,59 @@ impl ConversationStore {
     }
 
     pub(crate) fn begin_interrupt(&mut self) {
+        // A stop that is actually being dispatched consumes every deferred
+        // request for this turn; none may remain armed for a later event.
+        for send in &mut self.sends {
+            send.interrupt_after_send = false;
+        }
         self.command = AppCommandView {
             status: AppCommandStatus::Submitted,
             ..AppCommandView::default()
         };
         self.interrupting = true;
         self.bump();
+    }
+
+    /// Whether an accepted or settled turn-starting submission still owns a
+    /// deferred stop that no interrupt RPC has consumed yet.
+    ///
+    /// A queued turn-starting send, or a submission whose command-lane outcome
+    /// is still outstanding, keeps the stop with its own completion path so it
+    /// is dispatched exactly once when the send is proven.
+    pub(crate) fn deferred_interrupt_ready(&self) -> bool {
+        if self.interrupting {
+            return false;
+        }
+        let mut ready = false;
+        for send in &self.sends {
+            if send.delivery == AppDeliveryChoice::Queue {
+                continue;
+            }
+            if send.state == SendState::Queued || send.receipt_pending {
+                return false;
+            }
+            if send.interrupt_after_send
+                && matches!(send.state, SendState::Accepted | SendState::Settled)
+            {
+                ready = true;
+            }
+        }
+        ready
+    }
+
+    /// Atomically claim a proof-driven deferred stop.
+    ///
+    /// Returns `true` only when an armed deferred stop exists and no
+    /// turn-starting send is still in flight. The claim sets `interrupting` and
+    /// clears every deferred flag in the same transition, so a second proof
+    /// path (a live commit, receipt, convergence or recovery) can never
+    /// dispatch a second stop for the same request.
+    pub(crate) fn claim_deferred_interrupt(&mut self) -> bool {
+        if !self.deferred_interrupt_ready() {
+            return false;
+        }
+        self.begin_interrupt();
+        true
     }
 
     /// Returns `true` when the caller should dispatch `backend.interrupt` now.
@@ -1734,14 +1794,14 @@ impl ConversationStore {
         }
     }
 
-    pub(crate) fn apply_send_receipt(&mut self, client_id: &str, handle: &CommandHandle) -> bool {
+    pub(crate) fn apply_send_receipt(&mut self, client_id: &str, handle: &CommandHandle) {
         let status = command_status(handle.status);
         let Some(index) = self.send_index(client_id) else {
             // A submission this store no longer tracks owns no row and no turn.
-            return false;
+            return;
         };
+        self.sends[index].receipt_pending = false;
         let delivery = Some(self.sends[index].delivery);
-        let should_interrupt = self.sends[index].interrupt_after_send;
         let newest = self.is_newest_submission(client_id);
         let terminal = matches!(
             status,
@@ -1833,7 +1893,6 @@ impl ConversationStore {
             };
         }
         self.bump();
-        accepted_turn && should_interrupt
     }
 
     pub(crate) fn set_send_operation_id(&mut self, client_id: &str, operation_id: String) {
@@ -1924,6 +1983,7 @@ impl ConversationStore {
         let Some(index) = self.send_index(client_id) else {
             return;
         };
+        self.sends[index].receipt_pending = false;
         if self.sends[index].state != SendState::Queued {
             return;
         }
@@ -3704,10 +3764,9 @@ mod tests {
             origin: None,
             preview_prefix: None,
         }));
-        assert_eq!(
+        assert!(
             store.converge_send_after_live_commit(&client_id),
-            Some(true),
-            "a live-committed send converges and still owns the deferred interrupt"
+            "a live-committed send converges"
         );
         let snapshot = store.snapshot();
         assert_eq!(snapshot.command.status, AppCommandStatus::Settled);
@@ -3715,20 +3774,60 @@ mod tests {
             .timeline
             .iter()
             .any(|item| item.state == ItemState::Pending));
-        // The deferred interrupt is consumed once.
-        assert_eq!(
-            store.converge_send_after_live_commit(&client_id),
-            Some(false)
+        assert!(
+            store.claim_deferred_interrupt(),
+            "the converged deferred interrupt is claimed"
         );
+        assert!(
+            !store.claim_deferred_interrupt(),
+            "the deferred interrupt is claimed once"
+        );
+        assert!(store.snapshot().composer.interrupting);
+        // The claim consumed the armed stop; another convergence leaves none.
+        assert!(store.converge_send_after_live_commit(&client_id));
+        assert!(!store.claim_deferred_interrupt());
+    }
+
+    #[test]
+    fn a_claim_does_not_steal_a_deferred_stop_from_an_in_flight_send() {
+        let mut store = opened();
+        let client_id = store.begin_send("hello", 10, AppDeliveryChoice::Send);
+        // The user stops while the send is in flight: the stop is deferred and
+        // no proof-driven claim may take it before the send is proven.
+        assert!(!store.request_interrupt());
+        assert!(
+            !store.claim_deferred_interrupt(),
+            "an in-flight send keeps the deferred stop unclaimed"
+        );
+        assert!(!store.snapshot().composer.interrupting);
+
+        // The accepted receipt proves the send; the claim succeeds once.
+        store.apply_send_receipt(
+            &client_id,
+            &CommandHandle {
+                command_id: "cmd-1".into(),
+                request_id: "req-1".into(),
+                status: OnlineStatus::Succeeded,
+                message_id: Some("m-user".into()),
+                delivery_id: None,
+                model_selection: None,
+                lifecycle_receipt: None,
+                question_receipt: None,
+            },
+        );
+        assert!(store.claim_deferred_interrupt());
+        assert!(!store.claim_deferred_interrupt());
+        assert!(store.snapshot().composer.interrupting);
+        // A second user stop tap while the claimed RPC is in flight is ignored.
+        assert!(!store.request_interrupt());
     }
 
     #[test]
     fn an_unconfirmed_send_rpc_failure_still_reports_the_failure() {
         let mut store = opened();
         let client_id = store.begin_send("hello", 10, AppDeliveryChoice::Send);
-        assert_eq!(
-            store.converge_send_after_live_commit(&client_id),
-            None,
+        assert!(
+            !store.converge_send_after_live_commit(&client_id),
             "without live proof the caller must report the original failure"
         );
     }
@@ -4896,7 +4995,7 @@ mod tests {
         assert!(!store.snapshot().running);
         assert!(!store.snapshot().composer.can_interrupt);
 
-        let should_interrupt = store.apply_send_receipt(
+        store.apply_send_receipt(
             &client_id,
             &CommandHandle {
                 command_id: "cmd-1".into(),
@@ -4909,9 +5008,9 @@ mod tests {
                 question_receipt: None,
             },
         );
-        assert!(should_interrupt);
+        assert!(store.deferred_interrupt_ready());
         assert!(!store.snapshot().running);
-        assert!(store.request_interrupt());
+        assert!(store.claim_deferred_interrupt());
     }
 
     #[test]

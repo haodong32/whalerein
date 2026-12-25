@@ -77,6 +77,9 @@ struct QRCodeScannerView: View {
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
+                // The user can change camera permission in Settings while the
+                // app is backgrounded; re-probe before deciding to capture.
+                refreshAuthorization()
                 beginCaptureIfReady()
             } else if phase == .background {
                 stopCapture()
@@ -166,6 +169,13 @@ struct QRCodeScannerView: View {
             }
         }
         syncPreviewLayer(from: capture)
+    }
+
+    private func refreshAuthorization() {
+        let current = (injectedCapture ?? ownedCapture)?.authorization
+            ?? AVCaptureQRCodeScanner.currentAuthorization
+        if authorization != current { authorization = current }
+        if current != .authorized { stopCapture() }
     }
 
     private func stopCapture() {

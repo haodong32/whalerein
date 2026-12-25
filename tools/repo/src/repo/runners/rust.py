@@ -7,6 +7,7 @@ import tempfile
 import tomllib
 
 from ..diagnostics import sanitize
+from . import blocked_missing_tool
 from .coverage import CoverageResult, extract_json, parse_llvm_cov_json
 
 
@@ -67,9 +68,7 @@ def collect(project, runner, execute, only=None):
         # A tool that cannot be spawned before any test runs is a missing
         # tool, not a failing suite: report it distinctly so the CLI can block
         # the run instead of pretending the project had test failures.
-        scope["exit_code"] = 3
-        scope["errors"] = ["required tool not found: cargo"]
-        return scope
+        return blocked_missing_tool(scope, "cargo")
     if not build.ok:
         scope["errors"] = [sanitize(build.tail()) or "Rust test compilation failed"]
         return scope

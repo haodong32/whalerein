@@ -78,11 +78,16 @@ a live handle for the duration of that answer. A session interrupt releases that
 claim and settles only the in-flight answer, so a later question is never
 permanently `conflict`.
 
-The adapter owns the collection stamp: an observation epoch that changes when
-its incarnation or exact native owner object/session changes, and a revision
-that advances only when normalized inventory (ordered membership, content,
-guards, phase, answerability or unavailable metadata) changes. Unchanged reads
-and unrelated token/runtime output keep the same stamp. Relay-only questions
+The adapter owns the collection stamp. The DSH plugin gives each item a
+plugin-lifetime `source_epoch` and gives each observation key (session id or the
+all-sessions listing, plus the admission-normalization mode) an inventory epoch
+that lasts until the bounded 512-entry inventory cache retires that key; a
+retired key's next observation gets a fresh epoch. The revision advances only
+when normalized inventory (ordered membership, content, guards, phase,
+answerability or unavailable metadata) changes. Replacing the exact native owner
+object for a session advances the batch guard and its reserved version (and so
+the revision); it does not change the inventory epoch. Unchanged reads and
+unrelated token/runtime output keep the same stamp. Relay-only questions
 participate even without a committed Message, and native question insertion,
 removal, phase/local resolution and root replacement invalidate the inventory.
 A question page certifies the complete inventory it was sampled from and is
@@ -156,9 +161,15 @@ the registry assigns that instance, and a peer cannot forge it. Concurrent HTTPS
 channels keep their own lifetimes. An admitted answer keeps its exact request
 authority until cancellation, lease expiry or the hard request deadline.
 Applicable grant/device revocation remains stronger and fences both observation
-and execution. The App Server releases the native question
-`attachWait`; there is no separate claim registry, lease, token or protocol
-claim field.
+and execution. The App Server releases the native question `attachWait`; there
+is no separate Hub- or Access-level answer-claim registry, renewal lease or wire
+protocol claim field. The plugin does keep a per-connection in-flight answer map
+for cancellation: a client may pass an `answer_id` on `question.answer` and call
+`question.abort_answer` with it on the same connection, and the Host adapter
+generates that token internally. That map only lets the same connection abort
+its own in-flight answer and release the native `attachWait`; it is not an
+authorization claim, and the Host journal and Access request lifecycle remain
+the admitted command's authority.
 
 
 ## HTTP claim lease

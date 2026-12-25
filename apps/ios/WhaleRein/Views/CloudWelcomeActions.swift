@@ -49,9 +49,16 @@ struct CloudSignInProgressView: View {
 
     var body: some View {
         VStack(spacing: 12) {
-            ProgressView()
-            Text(phase == .completing ? L10n.cloudCompleting.key : L10n.cloudSigningIn.key)
-                .foregroundStyle(.secondary)
+            // VoiceOver reads the spinner and status as one `cloud.signingIn`
+            // element; the optional Cancel button stays its own focus stop.
+            VStack(spacing: 12) {
+                ProgressView()
+                Text(phase == .completing ? L10n.cloudCompleting.key : L10n.cloudSigningIn.key)
+                    .foregroundStyle(.secondary)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("cloud.signingIn")
+
             if let onCancel {
                 Button(L10n.commonCancel.key, action: onCancel)
                     .buttonStyle(.bordered)
@@ -59,7 +66,5 @@ struct CloudSignInProgressView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("cloud.signingIn")
     }
 }

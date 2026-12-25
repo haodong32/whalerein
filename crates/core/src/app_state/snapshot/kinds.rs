@@ -250,6 +250,44 @@ impl CloudHostAccess {
     }
 }
 
+/// Display state for one computer row in the Cloud directory, resolved once by
+/// Core by joining Cloud access/presence with this device's Host connection.
+///
+/// Shells render this enum directly instead of joining `ShellSnapshot.hosts`
+/// inside a view.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
+pub enum CloudHostDisplayState {
+    #[default]
+    Offline,
+    Online,
+    Connecting,
+    Reconnecting,
+    /// Local connection failed with a normalized diagnostic error code
+    /// (for example `"revoked"` or `"host_offline"`).
+    ConnectionError {
+        code: String,
+    },
+    /// The computer is disabled or not usable from this device.
+    Unavailable,
+}
+
+/// Scoped Cloud surface that produced [`CloudSnapshot::error`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
+pub enum CloudErrorScope {
+    Auth,
+    Account,
+    Signout,
+    Sessions,
+    Revoke,
+    Directory,
+    Devices,
+    Connect,
+}
+
 /// Classification of one registered Cloud client device.
 ///
 /// Central reports `state` as free-form text, so anything outside the known

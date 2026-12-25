@@ -3,7 +3,7 @@ mod common;
 use std::time::Duration;
 
 use tokio::sync::broadcast;
-use whalerein_hub::{Availability, SyntheticInstanceSpec};
+use whalerein_hub::{Availability, RoutedEvent, SourceEvent, SyntheticInstanceSpec};
 
 use common::*;
 
@@ -172,5 +172,102 @@ async fn replacing_the_active_incarnation_announces_catalog_change() {
     assert!(
         next_catalog_change(&mut changes, Duration::from_secs(1)).await,
         "replacing the active incarnation must announce the catalog change"
+    );
+}
+
+#[tokio::test]
+async fn watch_question_lifecycle_announces_catalog_changes() {
+    let fixture = fixture(vec![one_agent()]).await;
+    let instance = attach_shared(&fixture, "reg-a").await;
+    let session = session_id(
+        &fixture
+            .hub
+            .sessions(&device(PHONE), &instance.public_id)
+            .expect("sessions"),
+    );
+    let mut events = watch_session(&fixture.hub, &device(PHONE), &session).await;
+    let mut changes = fixture.hub.subscribe_catalog_changes();
+    drain(&mut changes);
+
+    // Control: a pending approval already announces its confirmation-state
+    // change.
+    fixture.adapter.emit(
+        "reg-a",
+        SourceEvent::ApprovalRequested(approval_fixture("approval-1", "native-a", "guard-1")),
+    );
+    let _ = next_approval(&mut events).await;
+    assert!(
+        next_catalog_change(&mut changes, Duration::from_secs(1)).await,
+        "a pending approval must announce its confirmation-state change"
+    );
+    drain(&mut changes);
+
+    // A pending question changes the same device-visible `needs_confirmation`
+    // catalog state, so it must announce an invalidation as well.
+    fixture.adapter.emit(
+        "reg-a",
+        SourceEvent::QuestionRequested(question_fixture("question-1", "native-a", "q-guard")),
+    );
+    let _ = next_question(&mut events).await;
+    assert!(
+        next_catalog_change(&mut changes, Duration::from_secs(1)).await,
+        "a pending question must announce its confirmation-state change"
+    );
+    drain(&mut changes);
+
+    fixture.adapter.emit(
+        "reg-a",
+        SourceEvent::QuestionResolved {
+            native_id: "question-1".into(),
+        },
+    );
+    loop {
+        match next_event(&mut events, Duration::from_secs(2)).await {
+            Some(RoutedEvent::QuestionResolved { .. }) => break,
+            Some(_) => continue,
+            None => panic!("question resolution event did not arrive"),
+        }
+    }
+    assert!(
+        next_catalog_change(&mut changes, Duration::from_secs(1)).await,
+        "a resolved question must announce its confirmation-state change"
+    );
+}
+
+#[tokio::test]
+async fn listing_pending_approvals_announces_new_confirmation_state() {
+    // An approval requested while no Device was watching is materialized in
+    // the Host alias tables only when a Device lists approvals. The session's
+    // device-visible `needs_confirmation` state changes at that moment, so
+    // connected session lists must be invalidated as with a watch event.
+    let fixture = fixture(vec![one_agent().with_approval(approval_fixture(
+        "approval-1",
+        "native-a",
+        "guard-1",
+    ))])
+    .await;
+    let _instance = attach_shared(&fixture, "reg-a").await;
+    let mut changes = fixture.hub.subscribe_catalog_changes();
+    drain(&mut changes);
+
+    let approvals = fixture
+        .hub
+        .approvals(&device(PHONE), None)
+        .await
+        .expect("approvals");
+    assert_eq!(approvals.len(), 1, "the pending approval is listed");
+    assert!(
+        fixture
+            .hub
+            .sessions(&device(PHONE), &_instance.public_id)
+            .expect("sessions")
+            .sessions
+            .iter()
+            .any(|session| session.needs_confirmation),
+        "listing the pending approval marks the session as needing confirmation"
+    );
+    assert!(
+        next_catalog_change(&mut changes, Duration::from_secs(1)).await,
+        "materializing a pending approval must announce the session's confirmation state"
     );
 }

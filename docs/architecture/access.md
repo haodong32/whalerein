@@ -565,10 +565,20 @@ the durable COMMIT carry exactly that generation. Failed repair
 never revokes a previously active grant as compensation. The Host activates only
 after COMMIT; revocation also removes pending activation state. Bounded exact
 pairing receipts handle response loss without persisting plaintext credentials.
+Repair pairing with a rotated device key is generation-fenced: a device ID can
+take a new public-key fingerprint only when every unrevoked grant for it belongs
+to a superseded enrollment generation (rows left in place by eviction), while a
+live grant for the current generation or Standalone (generation zero) still
+refuses a different key.
 Access marks Host confirmation only after validating the persisted COMMIT and
 Host result under the device fence. The retained COMMIT-binding proof is derived
-from the database transaction, not an independent signature. A legacy active
-outcome without verifiable COMMIT evidence remains unconfirmed; observation
+from the database transaction, not an independent signature. Completed COMMIT
+outbox evidence is drained after the pairing retention window once its proof is
+durable or no timely succeeded Host acknowledgement can still confirm it; a
+timely ACK whose committed grant is revoked/superseded or whose App session is
+terminal is drained as well. The retention pass LEFT JOINs evidence, so
+evidence-backed outcomes are promoted without waiting for a Device poll. A
+legacy active outcome without verifiable COMMIT evidence remains unconfirmed; observation
 does not delete its credential or rewrite the historical confirmation flag.
 `operation recover` reuses the original FINISH and credential after client or
 Access restart. Recovery checks the exact request, expiry and active grant generation; it cannot
@@ -948,3 +958,49 @@ transport drops before activation. Host-origin revocations (`HostGrantRevocation
 bind `(grant_id, grant_generation)` in the Ed25519 signature; Access treats
 delayed retries for a superseded grant generation as idempotent no-ops so a
 newly re-paired grant stays active.
+
+## Known gaps and open decisions
+
+- **Eviction leaves node-local grant rows in place (open question).** The
+  eviction callback (`cmd/server/server.go` `OnEvictHosts`) calls
+  `EvictEnrollments`, which deletes only `external_enrollments` and
+  `external_operations`; `grant_authority` (the `grants` rows),
+  `device_credentials` and `pairing_outcomes` survive. Admission and listing
+  use the `grant_authority` view, which fences a managed grant by the current
+  ready enrollment generation, so an evicted Host's grant is inactive and a
+  re-enrolled Host (higher generation) does not revive the old grant. Cloud
+  grant snapshots/status, device-session pairing outcomes and late confirmation
+  previously read raw `grants` without that fence and reported superseded
+  grants as ready under the new revision; they now apply the same generation
+  fence. The owner decision remains whether eviction must delete these rows or
+  whether retaining them (inactive by generation) is intentional.
+- **`pairing_evidence` retention is bounded; `pairing_device_sessions` has no
+  cleanup (follow-up).** `DeleteExpiredPairingTokens` now also deletes a
+  bounded batch of expired `pairing_evidence` rows whose proof flags are durable
+  or that lack a timely succeeded ACK, and it drains timely-ACK evidence whose
+  committed grant was revoked/superseded or whose App session is terminal.
+  `reconcilePairingOutcomes` LEFT JOINs `pairing_evidence`, so evidence-backed
+  outcomes are promoted/cleaned rather than waiting for a Device poll, and
+  per-row malformed legacy outcomes (`ErrConflict`) no longer wedge cleanup.
+  `pairing_device_sessions`
+  rows are still never deleted; the operation endpoint returns pending/ready/
+  terminal for known operations and 404 for unknown ones, so deleting them needs
+  either reconstruction from `pairing_outcomes`/grants (additive schema) or an
+  explicit aging-to-404 decision. A malformed/unparseable timely ACK for a live
+  grant/session still retains evidence (SQL cannot express validation; needs
+  ingress validation or schema).
+- **`ErrClaimBusy` is retryable in Access but terminal in Core (open question).**
+  `internal/pairing` documents the caller may retry and no durable state
+  changed, but `internal/httpapi/errors.go` maps it to `409 conflict`; Core's
+  pairing poll treats only transport/unavailable and
+  `pairing_committed_unconfirmed` as retryable, so a non-polling HELLO or FINISH
+  that collides with the in-process claim serialization fails terminally.
+  Decide whether Access should expose a retryable code/`Retry-After` or Core
+  should retry `conflict` during pairing.
+- **Duplicate grant-current predicates.** `grant_authority` owns the current-
+  grant rule, but several raw `grants` queries in `cloud_pairing.go`,
+  `device_sessions.go`, `operations.go` and `writePairedDevice` re-derive it.
+  The raw-read class is fixed, as are `writePairedDevice`'s fingerprint guard
+  and `PairingOperation.Active`; a shared SQL fragment/view would prevent the
+  same drift from recurring. The generation fence must remain the authority for
+  every grant read.

@@ -12,7 +12,6 @@ struct CloudDirectoryHostRow: View {
     /// Removal is destructive and remote, so the directory owns the
     /// confirmation prompt; the row only requests it.
     let onRequestRemove: (CloudDirectoryHostEntry) -> Void
-    let appState: AppStateBridge?
     @State private var showsHostID = false
 
     var body: some View {
@@ -33,7 +32,9 @@ struct CloudDirectoryHostRow: View {
             } label: {
                 Label(L10n.cloudHostID.key, systemImage: "info.circle")
             }
-            if !host.online {
+            // Core decides whether this row may be removed: removal is offered
+            // exactly while the computer is not displayed online.
+            if host.canRemove {
                 Button(role: .destructive) {
                     onRequestRemove(host)
                 } label: {
@@ -133,8 +134,11 @@ struct CloudDirectoryHostRow: View {
         }
     }
 
+    /// Whether the row renders the settled online treatment. A transient
+    /// connection shows its own progress state even when Core's displayed
+    /// signal is not online; the removal decision reads `host.canRemove`.
     private var isOnline: Bool {
-        stateKey == .cloudHostOnline
+        host.displayedOnline && !isTransientState
     }
 
     private var isTransientState: Bool {
@@ -156,27 +160,17 @@ struct CloudDirectoryHostRow: View {
         if isConnecting {
             return .conversationConnectionConnecting
         }
-        switch host.access {
-        case .authorized(let online):
-            // Once the Host connection has a snapshot, it is authoritative and
-            // Cloud presence never overrides it.
-            if let appState, appState.hasHostSnapshot(host.hostId) {
-                switch appState.hostStatus(for: host.hostId) {
-                case .connected, .degraded:
-                    return .cloudHostOnline
-                case .unknown, .connecting:
-                    return .conversationConnectionConnecting
-                case .reconnecting:
-                    return .conversationConnectionReconnecting
-                case .disconnected, .offline:
-                    return .cloudHostOffline
-                case .unavailable(let code):
-                    return L10nKey.hostConnectionErrorKey(for: code)
-                }
-            }
-            return online ? .cloudHostOnline : .cloudHostOffline
-        case .eligible(let online):
-            return online ? .cloudHostOnline : .cloudHostOffline
+        switch host.displayState {
+        case .online:
+            return .cloudHostOnline
+        case .offline:
+            return .cloudHostOffline
+        case .connecting:
+            return .conversationConnectionConnecting
+        case .reconnecting:
+            return .conversationConnectionReconnecting
+        case .connectionError(let code):
+            return L10nKey.hostConnectionErrorKey(for: code)
         case .unavailable:
             return .cloudHostUnavailable
         }

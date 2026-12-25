@@ -8,11 +8,36 @@
 //! block whose body is parsed recursively. Every other raw HTML tag is passed
 //! through as safe text.
 
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
 use xxhash_rust::xxh3::xxh3_64;
 
 use super::math::{self, BlockState};
+
+// Test-only accounting for the open-element stack scans in `find_summary_open`,
+// so the details pre-pass regression can assert linear work deterministically
+// instead of relying on wall time.
+#[cfg(test)]
+thread_local! {
+    static SUMMARY_SCAN_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_summary_scan_work() {
+    SUMMARY_SCAN_WORK.with(|work| work.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn take_summary_scan_work() -> usize {
+    SUMMARY_SCAN_WORK.with(|work| work.replace(0))
+}
+
+#[cfg(test)]
+fn record_summary_scan_work(steps: usize) {
+    SUMMARY_SCAN_WORK.with(|work| work.set(work.get().saturating_add(steps)));
+}
 
 /// Reserved fence language prefix for a details placeholder.
 pub(crate) const PLACEHOLDER_PREFIX: &str = "__smkd_details_";
@@ -100,6 +125,9 @@ pub(crate) fn find_open_tag(line: &str) -> Option<usize> {
 /// rescanning the remainder of the source once per candidate.
 pub(crate) struct CloseIndex {
     pairs: std::collections::HashMap<usize, (usize, usize)>,
+    /// Document-wide protected ranges (fenced/indented/inline code and
+    /// raw-text HTML), in sorted non-overlapping order.
+    protected: Vec<Range<usize>>,
 }
 
 impl CloseIndex {
@@ -121,21 +149,52 @@ impl CloseIndex {
                 stack.push(tag.start);
             }
         }
-        Self { pairs }
+        Self { pairs, protected }
     }
 
     pub(crate) fn has_match(&self, start: usize) -> bool {
         self.pairs.contains_key(&start)
     }
+
+    /// Protected ranges clipped to `[start, end)`, shifted so `start` is zero.
+    fn protected_within(&self, start: usize, end: usize) -> Vec<Range<usize>> {
+        let first = self.protected.partition_point(|range| range.end <= start);
+        let mut ranges = Vec::new();
+        for range in &self.protected[first..] {
+            if range.start >= end {
+                break;
+            }
+            let clipped_start = range.start.max(start) - start;
+            let clipped_end = range.end.min(end) - start;
+            if clipped_start < clipped_end {
+                ranges.push(clipped_start..clipped_end);
+            }
+        }
+        ranges
+    }
 }
 
 /// Extract one balanced `<details>...</details>` region starting at `start`.
 ///
-/// Returns the byte offset one past the closing tag and the summary/body
-/// sources. Nested details are counted so the outer region ends at the matching
-/// closing tag. Tags inside inline code and fenced/indented code blocks are
-/// examples, not structure, so they neither open nor close a nested region.
+/// The matching close, code/raw-HTML protected ranges and summary structure all
+/// come from one document-wide [`CloseIndex`] pass over the source. Computing
+/// the body-relative protection and close separately for every extracted block
+/// made a document with many complete `<details>` blocks quadratic, and it also
+/// disagreed with document-wide block classification for an indented line
+/// directly after a lone `<details>` line.
+#[cfg(test)]
 pub(crate) fn extract(source: &str, start: usize) -> Option<(usize, DetailFragment)> {
+    let index = CloseIndex::build(source);
+    extract_indexed(source, start, &index)
+}
+
+/// Extract using an already built index for `source`.
+pub(crate) fn extract_indexed(
+    source: &str,
+    start: usize,
+    index: &CloseIndex,
+) -> Option<(usize, DetailFragment)> {
+    let &(close_start, close_end) = index.pairs.get(&start)?;
     let rest = source.get(start..)?;
     if !rest
         .get(..8)
@@ -144,31 +203,11 @@ pub(crate) fn extract(source: &str, start: usize) -> Option<(usize, DetailFragme
         return None;
     }
     let opening_end = start + tag_end(rest)?;
-    let body = &source[opening_end..];
-    let protected = protected_ranges(body);
-    let mut depth = 1usize;
-    let mut cursor = 0usize;
-    let (close_start, close_end) = loop {
-        // One monotone pass over every structural tag: the matching close is
-        // simply the next `details` tag that balances the opener. Searching for
-        // the next opener and the next closer independently would rescan the
-        // rest of the region once per nested tag and make an unclosed run of
-        // `<details>` quadratic in the source size.
-        let tag = next_html_tag(body, cursor, 0, &protected)?;
-        cursor = tag.end;
-        if !tag.name.eq_ignore_ascii_case("details") {
-            continue;
-        }
-        if tag.closing {
-            depth -= 1;
-            if depth == 0 {
-                break (opening_end + tag.start, opening_end + tag.end);
-            }
-        } else {
-            depth += 1;
-        }
-    };
+    if opening_end > close_start {
+        return None;
+    }
     let inner = &source[opening_end..close_start];
+    let protected = index.protected_within(opening_end, close_start);
     let (summary, body_source) = match find_summary_open(inner, &protected) {
         Some((summary_open, summary_tag_end)) => {
             let leading = inner[..summary_open].trim();
@@ -570,17 +609,109 @@ fn is_button_scope_boundary(name: &str) -> bool {
     TAGS.iter().any(|tag| tag.eq_ignore_ascii_case(name))
 }
 
-/// Stack position of an open `<p>` in button scope, if any.
-fn open_paragraph_in_button_scope(open: &[&str]) -> Option<usize> {
-    for (index, element) in open.iter().enumerate().rev() {
-        if element.eq_ignore_ascii_case("p") {
-            return Some(index);
-        }
-        if is_button_scope_boundary(element) {
-            return None;
+/// Case-insensitive tag-name key for the open-element position map.
+#[derive(Clone, Copy)]
+struct AsciiLower<'a>(&'a str);
+
+impl PartialEq for AsciiLower<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.eq_ignore_ascii_case(other.0)
+    }
+}
+
+impl Eq for AsciiLower<'_> {}
+
+impl Hash for AsciiLower<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        for byte in self.0.bytes() {
+            byte.to_ascii_lowercase().hash(state);
         }
     }
-    None
+}
+
+/// Open elements for the summary scan, with the lookup tables that replace the
+/// per-tag stack rescans.
+///
+/// The HTML open-element stack only ever grows at the end or loses a suffix, so
+/// the topmost open `<p>`, the topmost button-scope boundary and each tag
+/// name's open positions are kept as index stacks. Every start and closing tag
+/// then costs O(1) amortized; each element is pushed and popped once.
+#[derive(Default)]
+struct OpenElements<'a> {
+    /// All open elements in document order.
+    names: Vec<&'a str>,
+    /// Open positions for each ASCII-lowercased tag name (topmost last).
+    positions: HashMap<AsciiLower<'a>, Vec<usize>>,
+    /// Open positions of `<p>` elements.
+    paragraphs: Vec<usize>,
+    /// Open positions of button-scope boundary elements.
+    boundaries: Vec<usize>,
+}
+
+impl<'a> OpenElements<'a> {
+    fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    fn push(&mut self, name: &'a str) {
+        let index = self.names.len();
+        let key = AsciiLower(name);
+        self.names.push(name);
+        if name.eq_ignore_ascii_case("p") {
+            self.paragraphs.push(index);
+        }
+        if is_button_scope_boundary(name) {
+            self.boundaries.push(index);
+        }
+        self.positions.entry(key).or_default().push(index);
+    }
+
+    /// Stack index of the topmost open `<p>` in button scope, if any.
+    fn paragraph_in_button_scope(&self) -> Option<usize> {
+        let paragraph = *self.paragraphs.last()?;
+        if self
+            .boundaries
+            .last()
+            .is_some_and(|&boundary| boundary > paragraph)
+        {
+            None
+        } else {
+            Some(paragraph)
+        }
+    }
+
+    /// Stack index of the topmost open element with `name`, if any.
+    fn topmost(&self, name: &'a str) -> Option<usize> {
+        self.positions
+            .get(&AsciiLower(name))
+            .and_then(|positions| positions.last().copied())
+    }
+
+    /// Drop `names[position..]`, keeping the lookup tables in sync.
+    fn truncate(&mut self, position: usize) {
+        while self.names.len() > position {
+            let index = self.names.len() - 1;
+            let name = self.names.pop().expect("index below len");
+            let key = AsciiLower(name);
+            let remove_key = {
+                let positions = self
+                    .positions
+                    .get_mut(&key)
+                    .expect("open element recorded by name");
+                debug_assert_eq!(positions.pop(), Some(index));
+                positions.is_empty()
+            };
+            if remove_key {
+                self.positions.remove(&key);
+            }
+            if self.paragraphs.last() == Some(&index) {
+                self.paragraphs.pop();
+            }
+            if self.boundaries.last() == Some(&index) {
+                self.boundaries.pop();
+            }
+        }
+    }
 }
 
 /// First direct-child `<summary` opening tag in `inner`, with the offset past
@@ -594,26 +725,31 @@ fn open_paragraph_in_button_scope(open: &[&str]) -> Option<usize> {
 /// <summary>Label</summary>` still finds its label.
 fn find_summary_open(inner: &str, protected: &[Range<usize>]) -> Option<(usize, usize)> {
     let mut from = 0usize;
-    let mut open_elements: Vec<&str> = Vec::new();
+    let mut open = OpenElements::default();
     while let Some(tag) = next_html_tag(inner, from, 0, protected) {
         from = tag.end;
+        #[cfg(test)]
+        record_summary_scan_work(1);
         if !tag.closing && closes_open_paragraph(tag.name) {
-            if let Some(position) = open_paragraph_in_button_scope(&open_elements) {
-                open_elements.truncate(position);
+            #[cfg(test)]
+            record_summary_scan_work(1);
+            if let Some(position) = open.paragraph_in_button_scope() {
+                open.truncate(position);
             }
         }
-        if !tag.closing && tag.name.eq_ignore_ascii_case("summary") && open_elements.is_empty() {
+        if !tag.closing && tag.name.eq_ignore_ascii_case("summary") && open.is_empty() {
             return Some((tag.start, tag.end));
         }
         if tag.closing {
-            if let Some(position) = open_elements
-                .iter()
-                .rposition(|open| open.eq_ignore_ascii_case(tag.name))
-            {
-                open_elements.truncate(position);
+            #[cfg(test)]
+            record_summary_scan_work(1);
+            if let Some(position) = open.topmost(tag.name) {
+                open.truncate(position);
             }
         } else if !tag.self_closing && !is_void_html_element(tag.name) {
-            open_elements.push(tag.name);
+            open.push(tag.name);
+            #[cfg(test)]
+            record_summary_scan_work(1);
         }
     }
     None
@@ -774,6 +910,112 @@ mod tests {
         assert_eq!(find_open_tag("<notdetails>"), None);
         assert_eq!(find_open_tag("<detailsx><details>"), Some(10));
         assert_eq!(find_open_tag("no tag"), None);
+    }
+
+    fn reference_open_paragraph_in_button_scope(open: &[&str]) -> Option<usize> {
+        for (index, element) in open.iter().enumerate().rev() {
+            if element.eq_ignore_ascii_case("p") {
+                return Some(index);
+            }
+            if super::is_button_scope_boundary(element) {
+                return None;
+            }
+        }
+        None
+    }
+
+    fn reference_find_summary_open(
+        inner: &str,
+        protected: &[std::ops::Range<usize>],
+    ) -> Option<(usize, usize)> {
+        let mut from = 0usize;
+        let mut open_elements: Vec<&str> = Vec::new();
+        while let Some(tag) = super::next_html_tag(inner, from, 0, protected) {
+            from = tag.end;
+            if !tag.closing && super::closes_open_paragraph(tag.name) {
+                if let Some(position) = reference_open_paragraph_in_button_scope(&open_elements) {
+                    open_elements.truncate(position);
+                }
+            }
+            if !tag.closing && tag.name.eq_ignore_ascii_case("summary") && open_elements.is_empty()
+            {
+                return Some((tag.start, tag.end));
+            }
+            if tag.closing {
+                if let Some(position) = open_elements
+                    .iter()
+                    .rposition(|open| open.eq_ignore_ascii_case(tag.name))
+                {
+                    open_elements.truncate(position);
+                }
+            } else if !tag.self_closing && !super::is_void_html_element(tag.name) {
+                open_elements.push(tag.name);
+            }
+        }
+        None
+    }
+
+    /// The linear `find_summary_open` tracks the topmost open `<p>` in button
+    /// scope and each tag name's open positions incrementally instead of
+    /// rescanning the open-element stack per tag. Enumerate every short tag
+    /// sequence over the names that affect paragraph scope, closing matches,
+    /// void/self-closing handling and summary detection, and require the new
+    /// implementation to agree with the original stack scan.
+    #[test]
+    fn summary_detection_matches_stack_scan_reference() {
+        const TAGS: &[&str] = &[
+            "<p>",
+            "<div>",
+            "<button>",
+            "<table>",
+            "<span>",
+            "<summary>",
+            "</p>",
+            "</div>",
+            "</button>",
+            "</table>",
+            "</span>",
+            "</summary>",
+            "<div/>",
+            "<br>",
+            "<DIV>",
+            "</P>",
+            "<SUMMARY>",
+            "</SUMMARY>",
+        ];
+        fn check(inner: &str) {
+            assert_eq!(
+                super::find_summary_open(inner, &[]),
+                reference_find_summary_open(inner, &[]),
+                "summary detection diverged for {inner:?}"
+            );
+        }
+        fn enumerate(tags: &[&str], current: &mut String, depth: usize) {
+            check(current);
+            if depth == 4 {
+                return;
+            }
+            for tag in tags {
+                let len = current.len();
+                current.push_str(tag);
+                enumerate(tags, current, depth + 1);
+                current.truncate(len);
+            }
+        }
+        enumerate(TAGS, &mut String::new(), 0);
+        // Longer deterministic sequences cover deep stacks, repeated names and
+        // case-insensitive closing matches beyond the exhaustive bound.
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..1_000 {
+            let mut inner = String::new();
+            for _ in 0..24 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                inner.push_str(TAGS[(state as usize) % TAGS.len()]);
+            }
+            check(&inner);
+        }
     }
 
     #[test]

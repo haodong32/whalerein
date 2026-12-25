@@ -2808,6 +2808,47 @@ async fn paged_watch_delivers_messages_after_an_empty_reconnect_snapshot() {
 }
 
 #[tokio::test]
+async fn paged_watch_delivers_unseen_tail_after_a_disjoint_reconnect_snapshot() {
+    let (_dir, core, access, key) = setup_paged_observation().await;
+    set_source_history(&access, 2);
+    let mut observation = core
+        .observe_session(
+            &key,
+            ObservationInterests::paged_conversation(2, 256 * 1024),
+            Cancellation::new(),
+        )
+        .await
+        .unwrap();
+    let first = next_history_snapshot(&mut observation).await;
+    assert_eq!(snapshot_ids(&first), ["row-1", "row-2"]);
+
+    // Enough commits land while disconnected that the replacement recent
+    // window (two messages) no longer overlaps the old one, and forward repair
+    // is refused with snapshot_required.
+    set_source_history(&access, 6);
+    access.host.lock().unwrap().history_forward_error =
+        Some(whalerein_proto::ErrorCode::SnapshotRequired);
+    core.disconnect_host(&key.host_id);
+    let mut messages = Vec::new();
+    let snapshot = loop {
+        match next_event(&mut observation).await.payload {
+            SessionEventPayload::Conversation(ViewUpdate::Message { message, .. }) => {
+                messages.push(message.message_id);
+            }
+            SessionEventPayload::HistorySnapshot(next) => break next,
+            _ => {}
+        }
+    };
+    assert_eq!(snapshot_ids(&snapshot), ["row-5", "row-6"]);
+    assert_eq!(
+        messages,
+        ["row-5", "row-6"],
+        "a disjoint reconnect replacement must deliver every unseen message once"
+    );
+    observation.close().await;
+}
+
+#[tokio::test]
 async fn paged_observation_retains_disjoint_cache_until_forward_proof_or_explicit_replacement() {
     use crate::api::{test_support::HistoryReadGate, HistoryContinuity};
     use crate::history::HistorySource;

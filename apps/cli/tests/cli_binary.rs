@@ -1050,6 +1050,31 @@ fn agent_identity_three_agent_cli_journey() {
             .clone();
         assert_eq!(chosen, agent_id);
     }
+    // `session create --agent` resolves a stable Agent ID or an exact unique
+    // display name; the Host still receives the stable public id.
+    let by_name = invocation(&config)
+        .args([
+            "session",
+            "create",
+            "--host",
+            "host-1",
+            "--agent",
+            "Codex · Studio Mac",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(outcome(&by_name, 0)["command"], "session.create");
+    assert_eq!(
+        access
+            .host
+            .lock()
+            .unwrap()
+            .last_create_input
+            .as_ref()
+            .unwrap()
+            .agent_id,
+        "0193a1e9-3870-72a3-9401-b4652e2159ba"
+    );
     assert!(!output.contains("opaque-process-id"), "{output}");
 }
 
@@ -1121,8 +1146,11 @@ fn an_unknown_instance_is_a_typed_unavailable_error() {
         ])
         .output()
         .unwrap();
-    let value = outcome(&result, 5);
-    assert_eq!(value["error"]["code"], "unavailable");
+    // Core resolves the selector before dispatch, so an unknown Agent is the
+    // typed `instance_unavailable` error (golden exit 8, `resync`) with the
+    // Agent-list guidance, not a raw Host transport `unavailable`.
+    let value = outcome(&result, 8);
+    assert_eq!(value["error"]["code"], "instance_unavailable");
     assert!(value["error"]["message"]
         .as_str()
         .unwrap()
@@ -1267,6 +1295,118 @@ fn question_answers_consume_structured_stdin_before_submission() {
         "QUESTION_REPLY_QUEUED"
     );
     assert_eq!(access.host.lock().unwrap().commands_seen, 1);
+}
+
+#[test]
+fn approval_refusals_name_the_refresh_command_on_the_error_stream() {
+    let (_runtime, _temp, config, access) = paired_binary();
+    let digest = "01".repeat(32);
+    let approval_args = [
+        "session",
+        "approval",
+        "approve",
+        "approval-1",
+        "--digest",
+        digest.as_str(),
+        "--version",
+        "1",
+        "--host",
+        "host-1",
+    ];
+    for (code, action, needle) in [
+        (
+            whalerein_proto::ErrorCode::ApprovalExpired,
+            "refresh",
+            "expired",
+        ),
+        (
+            whalerein_proto::ErrorCode::ApprovalAlreadyResolved,
+            "refresh",
+            "already resolved elsewhere",
+        ),
+        (
+            whalerein_proto::ErrorCode::ApprovalUnavailable,
+            "retry",
+            "cannot be resolved right now",
+        ),
+    ] {
+        access.host.lock().unwrap().approval_error = Some(code);
+        let result = invocation(&config).args(approval_args).output().unwrap();
+        let value = outcome(&result, 8);
+        assert_eq!(value["command"], "session.approval.approve");
+        assert_eq!(value["error"]["code"], code.as_str_name(), "{value}");
+        assert_eq!(value["error"]["action"], action, "{value}");
+        let message = value["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("whalerein session approval list <session-id>"),
+            "{code:?}: {message}"
+        );
+        assert!(message.contains(needle), "{code:?}: {message}");
+    }
+    // The same refusal in human mode is one stderr diagnostic with no stdout.
+    access.host.lock().unwrap().approval_error =
+        Some(whalerein_proto::ErrorCode::ApprovalAlreadyResolved);
+    let human = human_invocation(&config)
+        .args(approval_args)
+        .output()
+        .unwrap();
+    assert_eq!(human.status.code(), Some(8), "{human:?}");
+    assert!(human.stdout.is_empty(), "{human:?}");
+    let stderr = String::from_utf8(human.stderr).unwrap();
+    assert!(stderr.contains("(approval_already_resolved)"), "{stderr}");
+    assert!(
+        stderr.contains("whalerein session approval list <session-id>"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("already resolved elsewhere"), "{stderr}");
+}
+
+#[test]
+fn standalone_pairing_refusals_name_the_fresh_invitation() {
+    for (status, code, exit, action) in [
+        (
+            whalerein_proto::PairingClaimStatus::Rejected,
+            "approval_rejected",
+            4,
+            "restart_pairing",
+        ),
+        (
+            whalerein_proto::PairingClaimStatus::Expired,
+            "expired",
+            7,
+            "retry",
+        ),
+    ] {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let access = runtime.block_on(FakeAccess::start());
+        access.host.lock().unwrap().standalone_pairing_status = Some(status);
+        let temp = tempfile::tempdir().unwrap();
+        let config = selected(temp.path(), "standalone");
+        let mut pairing = invocation(&config)
+            .args(["--yes", "host", "connect", "--invite-stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        pairing
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(access.pairing_uri().as_bytes())
+            .unwrap();
+        let result = pairing.wait_with_output().unwrap();
+        let value = outcome(&result, exit);
+        assert_eq!(value["command"], "host.connect", "{code}: {value}");
+        assert_eq!(value["error"]["code"], code, "{value}");
+        assert_eq!(value["error"]["action"], action, "{value}");
+        let message = value["error"]["message"].as_str().unwrap();
+        assert!(message.contains("fresh invitation"), "{code}: {message}");
+        assert!(
+            message.contains("host connect --invite-stdin"),
+            "{code}: {message}"
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -1520,6 +1660,9 @@ fn a_missing_named_profile_reports_the_required_sign_in() {
     let blocked = managed(&["--profile", "work", "session", "list"]);
     let value = outcome(&blocked, 4);
     assert_eq!(value["error"]["code"], "authentication_required");
+    // Exit band 4 is a re-authentication outcome, so the machine action must
+    // say "reauth" rather than blaming a retryable transport failure.
+    assert_eq!(value["error"]["action"], "reauth");
     assert!(value["error"]["message"]
         .as_str()
         .unwrap()

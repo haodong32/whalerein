@@ -13,6 +13,7 @@ from pathlib import Path
 from ..diagnostics import redact, sanitize
 from ..projects import go_test_paths
 from ..reports.model import atomic_write
+from . import blocked_missing_tool
 from .coverage import CoverageResult, parse_go_coverprofile
 
 
@@ -80,7 +81,7 @@ def _collect(project, runner, execute=False, only=None, profile=None):
         argv += ["-list", "."]
     if only:
         inventory = collect(project, runner, execute=False)
-        if inventory.get("exit_code") == 130:
+        if inventory.get("exit_code") in (3, 130):
             return inventory
         selected = [case["id"] for case in inventory["tests"] if only in case["id"]]
         if not selected and "::" in only and ("/" in only.split("::", 1)[1]):
@@ -135,6 +136,8 @@ def _collect(project, runner, execute=False, only=None, profile=None):
             [*argv, *go_test_paths(project)], project.path, quiet=True, timeout=1800
         )
     scope["exit_code"] = result.returncode
+    if result.missing:
+        return blocked_missing_tool(scope, "go")
     if not result.ok:
         scope["errors"] = [sanitize(result.tail()) or "Native test execution failed"]
     cases = dict.fromkeys(unexecuted, "not_run")

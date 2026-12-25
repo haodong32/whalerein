@@ -8,6 +8,11 @@ use serde::{Deserialize, Serialize};
 use super::{Store, StoreError, StoreResult};
 use crate::util::now_unix_ms;
 
+/// Detail recorded when an `admitted` row is reconciled after the Host that
+/// admitted it is gone. The native effect may or may not have happened.
+pub(crate) const RECOVERED_AFTER_RESTART_DETAIL: &str =
+    "recovered after restart; the native effect is uncertain";
+
 /// State of one durable operation journal row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum JournalState {
@@ -99,6 +104,45 @@ pub struct NewJournal<'a> {
 }
 
 impl Store {
+    /// Reconcile durable operation admissions left by a Host process that
+    /// stopped before recording their terminal outcome.
+    ///
+    /// The state-lock owner calls this once while opening a Hub. An `admitted`
+    /// row can only belong to a previous process at that point: this Host has
+    /// not dispatched anything yet, and the single-writer state lock fences
+    /// concurrent Hub processes. Recording `unknown` now makes later duplicate
+    /// commands report the uncertain outcome instead of "still in progress"
+    /// forever, and matches the recovery `Hub::recover` would report.
+    ///
+    /// An approval or question reservation is taken in the same admission step
+    /// as the journal row. Leaving that reservation behind would hide the
+    /// native approval or question after a restart: `Hub::approvals` skips
+    /// aliases that already carry a decision, and `sessions_needing_confirmation`
+    /// ignores decided aliases. Release those reservations with the journal
+    /// row; the adapter still re-checks its native guard when a new decision is
+    /// submitted, so a native effect that did land cannot be applied twice.
+    pub(crate) fn recover_interrupted_admissions(&self) -> StoreResult<usize> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let recovered = tx.execute(
+            "UPDATE journal SET state = 'unknown', detail = ?1, updated_at = ?2
+             WHERE state = 'admitted'",
+            params![RECOVERED_AFTER_RESTART_DETAIL, now_unix_ms()],
+        )?;
+        tx.execute(
+            "UPDATE approvals SET decision = NULL, outcome = NULL, decided_at = NULL
+             WHERE outcome = 'admitted'",
+            [],
+        )?;
+        tx.execute(
+            "UPDATE questions SET answered_at = NULL, outcome = NULL
+             WHERE outcome = 'admitted'",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(recovered)
+    }
+
     pub fn admit_journal(&self, authority: &str, entry: &NewJournal<'_>) -> StoreResult<Admission> {
         let now = now_unix_ms();
         let inserted = self.lock().execute(
@@ -375,13 +419,12 @@ impl Store {
                         authority,
                         row.grant_id,
                         row.operation_id,
-                        "recovered after restart; the native effect is uncertain",
+                        RECOVERED_AFTER_RESTART_DETAIL,
                         now_unix_ms(),
                     ],
                 )?;
                 row.state = JournalState::Unknown;
-                row.detail =
-                    Some("recovered after restart; the native effect is uncertain".to_string());
+                row.detail = Some(RECOVERED_AFTER_RESTART_DETAIL.to_string());
                 Some(row)
             }
             other => other,

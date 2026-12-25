@@ -57,9 +57,12 @@ Agent rows include `agent_id`, `name`, `product`, `profile`, `status`, `conflict
 `sessions`, `clients`, `last_seen_unix_ms`, `current_instance_id`, `availability`,
 `capabilities`, `checked`, and `store_scope`.
 
-`session create --agent AGENT` and `session models --agent AGENT` resolve a
-stable Agent ID or exact unique name. An omitted selector uses the sole
-eligible Agent. Multiple eligible Agents produce `selection_required` (exit 2).
+`session create --agent AGENT`, `session models --agent AGENT` and
+`session model set --agent AGENT` resolve a stable Agent ID or exact unique
+name. For create and model-catalog reads, an omitted selector uses the sole
+eligible Agent and multiple eligible Agents produce `selection_required`
+(exit 2); `session model set` binds a selection to the session's owning Agent
+and uses `--agent` only to fence that owner.
 `session list` aggregates the authorized Host inventory by default and
 filters by Agent when requested. A complete filtered response replaces only
 that Agent's cached summaries. Fallback applies the same filter. Human output

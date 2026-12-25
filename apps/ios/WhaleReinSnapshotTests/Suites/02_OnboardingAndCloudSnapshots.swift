@@ -595,19 +595,12 @@ final class OnboardingCloudDirectoryHostRowSnapshots: XCTestCase {
             XCTFail("missing host-row fixture \(identifier)")
             return
         }
-        let appState: AppStateBridge?
-        if fixture.requiresBridge {
-            appState = try OnboardingBucketFixtures.hostRowBridge()
-        } else {
-            appState = nil
-        }
         assertOnboardingGlassSnapshot(
             OnboardingBucketFixtures.hostRowSurface(
                 host: fixture.host,
                 cloud: OnboardingBucketFixtures.directoryModel(
                     .loaded(OnboardingBucketFixtures.directoryHosts)
-                ),
-                appState: appState
+                )
             ),
             bucket: .onboarding,
             kind: .component,

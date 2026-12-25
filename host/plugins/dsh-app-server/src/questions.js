@@ -59,7 +59,7 @@ export function createQuestions(ctx, controller, onChanged) {
   if (typeof service?.answer !== 'function' || typeof service.attachWait !== 'function' ||
       typeof agents?.get !== 'function' || (!hasRoots && !hasList) ||
       typeof controller?.projections !== 'function' || typeof ctx.on !== 'function') {
-    return { hasOpen: () => false, methods: {}, close() {} }
+    return { hasOpen: () => false, hasPendingConfirmation: async () => false, methods: {}, close() {} }
   }
 
   const open = new Map()
@@ -390,7 +390,7 @@ export function createQuestions(ctx, controller, onChanged) {
       return { outcome: 'already_resolved' }
     }
     const [kind, sessionId, callId] = key
-    if (kind !== 'continued' || typeof sessionId !== 'string' || typeof callId !== 'string') {
+    if (key.length !== 3 || kind !== 'continued' || typeof sessionId !== 'string' || typeof callId !== 'string') {
       throw rpcError(ERROR.INVALID_PARAMS, 'invalid question id')
     }
     const admissionOnly = params.admission_receipt === true
@@ -448,8 +448,25 @@ export function createQuestions(ctx, controller, onChanged) {
     return false
   }
 
+  async function hasPendingConfirmation(sessionId, signal) {
+    // Native state.pendingInput only covers in-flight remote requests on DSH
+    // 0.3; a durable continued question is answerable from the projection.
+    // Reuse the normalized inventory so reply_queued and ownerless questions
+    // agree with what question.list reports to the client.
+    try {
+      if (hasOpen(sessionId)) return true
+      const agent = agents.get(sessionId)
+      if (!agent || ownerId(agent) === null) return false
+      return (await listSession(sessionId, signal, true)).some(item => item.answerable)
+    } catch {
+      // A listing must not lose its other rows because one question read failed.
+      return false
+    }
+  }
+
   return {
     hasOpen,
+    hasPendingConfirmation,
     methods: {
       'question.list': list,
       'question.content': content,

@@ -92,15 +92,77 @@ func NewAdminHandler(deps AdminDeps) (*AdminHandler, error) {
 	return &AdminHandler{deps: deps, now: deps.Now}, nil
 }
 
+// adminAllowedOrder is the deterministic order of the Allow header, matching
+// the public HTTP surface.
+var adminAllowedOrder = []string{
+	http.MethodOptions, http.MethodGet, http.MethodHead,
+	http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete,
+}
+
+// adminHeadResponseWriter discards a HEAD response body while keeping its
+// status and headers, matching the public surface's HEAD handling.
+type adminHeadResponseWriter struct {
+	http.ResponseWriter
+}
+
+func (w adminHeadResponseWriter) Write(data []byte) (int, error) { return len(data), nil }
+
 // Handler returns the admin mux. Every route requires the admin bearer; an
-// unknown path is a JSON 404 rather than the stdlib text response.
+// unknown path is a JSON 404 rather than the stdlib text response. Known paths
+// follow the documented HTTP method matrix: a wrong method is 405 with Allow,
+// OPTIONS is 204 with Allow, and HEAD is served by the GET route without a
+// body. The admin bearer is checked before routing, so a probe without it is
+// still 401 and never learns the method matrix.
 func (h *AdminHandler) Handler() http.Handler {
+	type adminRoute struct {
+		method  string
+		pattern string
+		handler func(http.ResponseWriter, *http.Request)
+	}
+	routes := []adminRoute{
+		{http.MethodPost, "/v1/standalone/host-enrollment-tokens", h.handleCreateEnrollmentToken},
+		{http.MethodGet, "/v1/standalone/hosts", h.handleListHosts},
+		{http.MethodPost, "/v1/standalone/hosts/{host_id}/revoke", h.handleRevokeHost},
+		{http.MethodGet, "/v1/standalone/devices", h.handleListDevices},
+		{http.MethodDelete, "/v1/devices/{device_id}", h.handleDeleteDevice},
+	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /v1/standalone/host-enrollment-tokens", h.handleCreateEnrollmentToken)
-	mux.HandleFunc("GET /v1/standalone/hosts", h.handleListHosts)
-	mux.HandleFunc("POST /v1/standalone/hosts/{host_id}/revoke", h.handleRevokeHost)
-	mux.HandleFunc("GET /v1/standalone/devices", h.handleListDevices)
-	mux.HandleFunc("DELETE /v1/devices/{device_id}", h.handleDeleteDevice)
+	byPattern := make(map[string]map[string]bool, len(routes))
+	for _, route := range routes {
+		route := route
+		if byPattern[route.pattern] == nil {
+			byPattern[route.pattern] = map[string]bool{}
+		}
+		byPattern[route.pattern][route.method] = true
+		mux.HandleFunc(route.method+" "+route.pattern, func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodHead {
+				w = adminHeadResponseWriter{ResponseWriter: w}
+			}
+			route.handler(w, r)
+		})
+	}
+	for pattern, methods := range byPattern {
+		if methods[http.MethodGet] {
+			methods[http.MethodHead] = true
+		}
+		methods[http.MethodOptions] = true
+		allowed := make([]string, 0, len(methods))
+		for _, method := range adminAllowedOrder {
+			if methods[method] {
+				allowed = append(allowed, method)
+			}
+		}
+		allow := strings.Join(allowed, ", ")
+		pattern := pattern
+		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Allow", allow)
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			writeAdminError(w, http.StatusMethodNotAllowed, "invalid_request", "method not allowed")
+		})
+	}
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeAdminError(w, http.StatusNotFound, "not_found", "route not found")
 	})

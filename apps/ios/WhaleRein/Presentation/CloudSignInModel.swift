@@ -42,6 +42,24 @@ final class CloudSignInModel {
     private(set) var wasCancelled = false
 
     var isSigningOut = false
+    /// The failure Core recorded for one Cloud surface, if any.
+    ///
+    /// Core projects every Cloud failure together with the scope that produced
+    /// it (`directory`, `devices`, `connect`, …), and that record survives a
+    /// push that lands after the dispatch returned. Reading it here keeps the
+    /// failure in one place instead of one shell field per screen.
+    func coreFailure(for scope: CloudErrorScope) -> ErrorCode? {
+        guard projection.errorScope == scope else { return nil }
+        return projection.error?.code
+    }
+
+    /// Failure to render on the directory surface: an explicit dispatch error
+    /// (such as connect or retained-rows refresh), else Core's directory-scoped
+    /// record for a failed empty-directory read.
+    var directoryFailureCode: ErrorCode? {
+        errorCode ?? coreFailure(for: .directory)
+    }
+
     /// Last sign-out failure. Kept separate from `errorCode` so a directory or
     /// connect error is not presented as a sign-out error.
     var signOutErrorCode: ErrorCode?

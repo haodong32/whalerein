@@ -146,6 +146,34 @@ async fn model_catalog_follows_native_pagination() {
     assert_eq!(calls, 2);
 }
 
+/// Passive model read for a session the client discovered through inventory.
+///
+/// `thread/list` carries no model selection; only `thread/resume` reports the
+/// native `model`/`reasoningEffort`. Listing a persisted thread caches its
+/// metadata (which includes no selection), so a later `read_state`/`read_model`
+/// must still report what the native session actually uses.
+#[tokio::test]
+async fn listed_sessions_report_their_native_model_selection() {
+    let directory = tempfile::tempdir().unwrap();
+    let (store, _server, _adapter, connection) = external_harness(directory.path()).await;
+    let target = session(&store.seed_thread("/tmp/project", "seed").await);
+
+    let page = connection.list_sessions(None).await.unwrap();
+    assert!(page.sessions.iter().any(|row| row.native_id == target));
+
+    let state = connection.read_state(&target).await.unwrap();
+    assert_eq!(
+        state.selected_model.as_deref(),
+        Some("codex/model-a"),
+        "a listed session must report its native selected model: {state:?}"
+    );
+    assert_eq!(
+        state.selected_effort.as_deref(),
+        Some("medium"),
+        "a listed session must report its native reasoning effort: {state:?}"
+    );
+}
+
 #[tokio::test]
 async fn set_model_checks_effort_catalog_and_native_acknowledgement() {
     let directory = tempfile::tempdir().unwrap();
@@ -455,13 +483,15 @@ async fn malformed_turn_payloads_are_protocol_errors() {
 }
 
 #[tokio::test]
-async fn transport_loss_makes_interrupt_and_fork_unknown() {
+async fn transport_loss_before_dispatch_rejects_interrupt_and_fork() {
     let directory = tempfile::tempdir().unwrap();
     let (store, server, _adapter, connection) = external_harness(directory.path()).await;
     let target = session(&store.seed_thread("/tmp/project", "seed").await);
     server.disconnect_all().await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_for_dead_transport(&connection).await;
 
+    // Neither frame entered the writer queue, so the Hub can safely report a
+    // definite failure instead of journaling an uncertain mutation.
     let interrupt = connection
         .execute(NativeCommand::Interrupt {
             session: target.clone(),
@@ -469,7 +499,16 @@ async fn transport_loss_makes_interrupt_and_fork_unknown() {
         })
         .await
         .unwrap();
-    assert!(interrupt.is_unknown());
+    assert!(
+        matches!(
+            interrupt,
+            ExecutionOutcome::Rejected {
+                code: RejectCode::Internal,
+                ..
+            }
+        ),
+        "an interrupt that was never sent must be a definite failure: {interrupt:?}"
+    );
 
     let fork = connection
         .execute(NativeCommand::Fork {
@@ -478,7 +517,131 @@ async fn transport_loss_makes_interrupt_and_fork_unknown() {
         })
         .await
         .unwrap();
-    assert!(fork.is_unknown());
+    assert!(
+        matches!(
+            fork,
+            ExecutionOutcome::Rejected {
+                code: RejectCode::Internal,
+                ..
+            }
+        ),
+        "a fork that was never sent must be a definite failure: {fork:?}"
+    );
+    let log = store.log_entries().await;
+    assert!(!log.iter().any(|entry| entry == "turn/interrupt"));
+    assert!(!log.iter().any(|entry| entry == "thread/fork"));
+}
+
+#[tokio::test]
+async fn transport_loss_before_create_is_a_definite_failure() {
+    let directory = tempfile::tempdir().unwrap();
+    let (store, server, _adapter, connection) = external_harness(directory.path()).await;
+    server.disconnect_all().await;
+    wait_for_dead_transport(&connection).await;
+
+    let error = connection
+        .create_session(whalerein_hub::CreateRequest {
+            request_id: "create-not-sent".into(),
+            preferred_session: None,
+            cwd: Some("/tmp/project".into()),
+            workspace: None,
+            preset: None,
+        })
+        .await
+        .expect_err("a dead connection cannot create a session");
+    assert!(
+        matches!(
+            error,
+            whalerein_hub_codex::AdapterError::Rejected(RejectCode::Internal)
+        ),
+        "a create that never reached the transport must be definite, not uncertain: {error:?}"
+    );
+    assert!(!store
+        .log_entries()
+        .await
+        .iter()
+        .any(|entry| entry == "thread/start"));
+}
+
+#[tokio::test]
+async fn set_model_preflight_failure_is_definite_and_never_selects() {
+    let directory = tempfile::tempdir().unwrap();
+    let (store, _server, _adapter, connection) = external_harness(directory.path()).await;
+    let target = session(&store.seed_thread("/tmp/project", "seed").await);
+    store
+        .override_method(
+            "model/list",
+            Override::Error(-32000, "catalog exploded".into()),
+        )
+        .await;
+
+    let outcome = connection
+        .execute(NativeCommand::SetModel {
+            session: target,
+            model: "model-a".into(),
+            effort: None,
+        })
+        .await
+        .expect("a preflight failure must be a definite outcome, not an uncertain error");
+    assert!(
+        matches!(
+            outcome,
+            ExecutionOutcome::Rejected {
+                code: RejectCode::Internal,
+                ..
+            }
+        ),
+        "a catalog read failure before selection is a definite failure: {outcome:?}"
+    );
+    assert!(
+        !store
+            .log_entries()
+            .await
+            .iter()
+            .any(|entry| entry == "thread/resume"),
+        "the selection must not be dispatched when the preflight failed"
+    );
+}
+
+#[tokio::test]
+async fn interrupt_resolution_failure_is_definite_and_never_dispatches() {
+    let directory = tempfile::tempdir().unwrap();
+    let (store, _server, _adapter, connection) = external_harness(directory.path()).await;
+    let target = session(&store.seed_thread("/tmp/project", "seed").await);
+    connection.list_sessions(None).await.unwrap();
+    // No cached active turn: resolving it fails before turn/interrupt is sent.
+    store
+        .override_method(
+            "thread/turns/list",
+            Override::Error(-32000, "turn inventory exploded".into()),
+        )
+        .await;
+
+    let outcome = connection
+        .execute(NativeCommand::Interrupt {
+            session: target,
+            turn: None,
+        })
+        .await
+        .expect("a resolution failure must be a definite outcome, not an uncertain error");
+    assert!(
+        matches!(
+            outcome,
+            ExecutionOutcome::Rejected {
+                code: RejectCode::Internal,
+                ..
+            }
+        ),
+        "a failed active-turn read before interrupt dispatch is a definite failure: {outcome:?}"
+    );
+    assert!(
+        !store
+            .log_entries()
+            .await
+            .iter()
+            .any(|entry| entry == "turn/interrupt"),
+        "turn/interrupt must not be dispatched when resolution failed"
+    );
 }
 
 #[tokio::test]
@@ -1113,7 +1276,33 @@ async fn create_session_rejects_empty_ids_and_native_failures() {
         })
         .await
         .unwrap_err();
-    assert!(format!("{error}").contains("invalid request"));
+    assert!(
+        matches!(error, whalerein_hub_codex::AdapterError::Rejected(RejectCode::InvalidRequest)),
+        "a native thread/start rejection is a definite invalid-request failure, not an uncertain create: {error:?}"
+    );
+
+    // An error whose wording proves no rejection class stays uncertain so a
+    // possibly-applied creation is never reported as definitely rejected.
+    store
+        .override_method(
+            "thread/start",
+            Override::Error(-32000, "native exploded".into()),
+        )
+        .await;
+    let error = connection
+        .create_session(whalerein_hub::CreateRequest {
+            request_id: "create-3".into(),
+            preferred_session: None,
+            cwd: None,
+            workspace: None,
+            preset: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, whalerein_hub_codex::AdapterError::Protocol(_)),
+        "an unclassified native failure must stay uncertain: {error:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1126,6 +1315,9 @@ async fn thread_notifications_update_cached_metadata() {
     let (store, server, _adapter, connection) = external_harness(directory.path()).await;
     let thread = store.seed_thread("/tmp/project", "seed").await;
     connection.list_sessions(None).await.unwrap();
+    // A real thread introduced only through the notification (not the earlier
+    // inventory pass): resume reports "no rollout" until its first message.
+    let fresh_thread = store.seed_empty_thread("/tmp/project").await;
     let mut watch = connection
         .watch(
             &session(&thread),
@@ -1200,12 +1392,12 @@ async fn thread_notifications_update_cached_metadata() {
     server
         .notify(serde_json::json!({
             "method": "thread/started",
-            "params": {"thread": {"id": "thr-new", "preview": "new", "updatedAt": 1}},
+            "params": {"thread": {"id": fresh_thread, "preview": "new", "updatedAt": 1}},
         }))
         .await;
     let mut fresh_watch = connection
         .watch(
-            &session("thr-new"),
+            &session(&fresh_thread),
             Interests {
                 conversation: false,
                 questions: false,
@@ -1217,11 +1409,13 @@ async fn thread_notifications_update_cached_metadata() {
     server
         .notify(serde_json::json!({
             "method": "thread/started",
-            "params": {"thread": {"id": "thr-new", "preview": "new", "updatedAt": 1}},
+            "params": {"thread": {"id": fresh_thread, "preview": "new", "updatedAt": 1}},
         }))
         .await;
     match next_event(&mut fresh_watch).await {
-        SourceEvent::SessionUpserted(summary) => assert_eq!(summary.native_id, session("thr-new")),
+        SourceEvent::SessionUpserted(summary) => {
+            assert_eq!(summary.native_id, session(&fresh_thread))
+        }
         other => panic!("unexpected {other:?}"),
     }
 }
@@ -1638,6 +1832,111 @@ async fn watch_filters_other_sessions_and_reports_lag() {
         }))
         .await;
     tokio::time::sleep(Duration::from_millis(50)).await;
+}
+
+/// A thread removed after the client discovered it through inventory must read
+/// as a definite not-found on state, history and watch. A cached summary is not
+/// proof that the native thread still exists; reporting a phantom idle session,
+/// an uncertain read, or an empty watch hides the removal.
+#[tokio::test]
+async fn a_thread_removed_after_listing_is_not_found_on_state_history_and_watch() {
+    let directory = tempfile::tempdir().unwrap();
+    let (store, _server, _adapter, connection) = external_harness(directory.path()).await;
+    let thread = store.seed_thread("/tmp/project", "seed").await;
+    connection.list_sessions(None).await.unwrap();
+    store
+        .threads
+        .lock()
+        .await
+        .retain(|entry| entry.id != thread);
+
+    let history = connection.read_history(&session(&thread), None, 50).await;
+    assert!(
+        matches!(
+            history,
+            Err(whalerein_hub_codex::AdapterError::Rejected(
+                RejectCode::NotFound
+            ))
+        ),
+        "history for a removed thread must be a definite not-found: {history:?}"
+    );
+    let state = connection.read_state(&session(&thread)).await;
+    assert!(
+        matches!(
+            state,
+            Err(whalerein_hub_codex::AdapterError::Rejected(
+                RejectCode::NotFound
+            ))
+        ),
+        "state for a removed thread must be a definite not-found, not a phantom idle session: {state:?}"
+    );
+    let watch = connection
+        .watch(
+            &session(&thread),
+            Interests {
+                conversation: true,
+                questions: false,
+                approvals: false,
+            },
+        )
+        .await
+        .err();
+    assert!(
+        matches!(
+            watch,
+            Some(whalerein_hub_codex::AdapterError::Rejected(
+                RejectCode::NotFound
+            ))
+        ),
+        "watch for a removed thread must be a definite not-found, not an empty observation: {watch:?}"
+    );
+
+    // A thread that was already read once is cached as validated; removal must
+    // still surface a definite not-found on the next history read and watch
+    // instead of an uncertain read / empty observation.
+    let read_thread = store.seed_thread("/tmp/project", "already read").await;
+    connection.list_sessions(None).await.unwrap();
+    connection
+        .read_history(&session(&read_thread), None, 50)
+        .await
+        .unwrap();
+    store
+        .threads
+        .lock()
+        .await
+        .retain(|entry| entry.id != read_thread);
+    let history = connection
+        .read_history(&session(&read_thread), None, 50)
+        .await;
+    assert!(
+        matches!(
+            history,
+            Err(whalerein_hub_codex::AdapterError::Rejected(
+                RejectCode::NotFound
+            ))
+        ),
+        "history for a previously-read removed thread must be a definite not-found: {history:?}"
+    );
+    let watch = connection
+        .watch(
+            &session(&read_thread),
+            Interests {
+                conversation: true,
+                questions: false,
+                approvals: false,
+            },
+        )
+        .await
+        .err();
+    assert!(
+        matches!(
+            watch,
+            Some(whalerein_hub_codex::AdapterError::Rejected(
+                RejectCode::NotFound
+            ))
+        ),
+        "watch for a previously-read removed thread must be a definite not-found: {watch:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2670,6 +2969,106 @@ async fn item_started_publishes_tool_preparation() {
         }
         other => panic!("unexpected {other:?}"),
     }
+}
+
+/// The pinned `commandExecution` item carries the authoritative terminal
+/// `status` (`completed`, `failed`, `declined`, `inProgress`). Dropping it made
+/// every completed command report `ToolOutcome::Unknown`, so a failed command
+/// was indistinguishable from an unsettled one.
+#[tokio::test]
+async fn command_execution_status_maps_to_the_tool_outcome() {
+    use whalerein_hub::types::{HistoryBlock, ToolOutcome};
+
+    let directory = tempfile::tempdir().unwrap();
+    let (store, server, _adapter, connection) = external_harness(directory.path()).await;
+    let thread = store.seed_thread("/tmp/project", "seed").await;
+    let turn_id = store.thread(&thread).await.unwrap().turns[0].id.clone();
+    let mut watch = connection
+        .watch(
+            &session(&thread),
+            Interests {
+                conversation: true,
+                questions: false,
+                approvals: false,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Live path: `item/completed` is the authoritative result state.
+    let failed = serde_json::json!({
+        "type": "commandExecution",
+        "id": "call-failed",
+        "command": "false",
+        "commandActions": [],
+        "cwd": "/tmp/project",
+        "status": "failed",
+        "aggregatedOutput": "boom",
+    });
+    server
+        .notify(serde_json::json!({
+            "method": "item/completed",
+            "params": {"threadId": thread, "turnId": turn_id, "item": failed, "completedAtMs": 2_000},
+        }))
+        .await;
+    let outcome = loop {
+        match next_event(&mut watch).await {
+            SourceEvent::HistoryBatch { messages, .. } => {
+                if let Some(message) = messages
+                    .iter()
+                    .find(|message| message.message_id == "call-failed")
+                {
+                    let HistoryBlock::ToolActivity(activity) = &message.blocks[0] else {
+                        panic!("expected tool activity for a command item");
+                    };
+                    break activity.outcome;
+                }
+            }
+            _ => continue,
+        }
+    };
+    assert_eq!(
+        outcome,
+        ToolOutcome::Failed,
+        "a native failed command must be reported as a failed tool activity"
+    );
+
+    // History path: a committed completed command must not stay unsettled.
+    let completed = serde_json::json!({
+        "type": "commandExecution",
+        "id": "call-completed",
+        "command": "true",
+        "commandActions": [],
+        "cwd": "/tmp/project",
+        "status": "completed",
+        "aggregatedOutput": "ok",
+    });
+    {
+        let mut threads = store.threads.lock().await;
+        let turn = threads
+            .iter_mut()
+            .find(|entry| entry.id == thread)
+            .and_then(|entry| entry.turns.iter_mut().find(|turn| turn.id == turn_id))
+            .expect("seed turn");
+        turn.items.push(completed);
+    }
+    let history = connection
+        .read_history(&session(&thread), None, 50)
+        .await
+        .unwrap();
+    let message = history
+        .messages
+        .iter()
+        .find(|message| message.message_id == "call-completed")
+        .expect("completed command in committed history");
+    let HistoryBlock::ToolActivity(activity) = &message.blocks[0] else {
+        panic!("expected tool activity for a committed command item");
+    };
+    assert_eq!(
+        activity.outcome,
+        ToolOutcome::Succeeded,
+        "a native completed command must be reported as a succeeded tool activity"
+    );
 }
 
 #[tokio::test]

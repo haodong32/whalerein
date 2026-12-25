@@ -682,3 +682,265 @@ def test_restart_access_reports_only_proven_readiness(stack, tmp_path, monkeypat
         contract = json.loads((tmp_path / "run" / "state.json").read_text(encoding="utf-8"))
         assert contract["ready"] is True
         assert contract["host_online"] is True
+
+
+# ---- private file boundaries (atomic_write, logs, locks, secrets) ----
+
+
+def test_atomic_write_never_follows_a_planted_predictable_temp_symlink(stack, tmp_path):
+    target = tmp_path / "contract.env"
+    target.write_text("previous\n", encoding="utf-8")
+    victim = tmp_path / "victim"
+    victim.write_text("keep-me\n", encoding="utf-8")
+    victim.chmod(0o644)
+    target.with_name(target.name + ".tmp").symlink_to(victim)
+
+    secret = "WHALEREIN_IOS_STACK_CONTROL_TOKEN=fixture-secret\n"
+    stack.atomic_write(target, secret)
+
+    assert victim.read_text(encoding="utf-8") == "keep-me\n", "a planted temp symlink was followed"
+    assert victim.stat().st_mode & 0o777 == 0o644
+    assert not target.is_symlink()
+    assert target.read_text(encoding="utf-8") == secret
+    assert target.stat().st_mode & 0o777 == 0o600
+
+
+def test_failed_atomic_replace_leaves_no_secret_temporary(stack, tmp_path, monkeypatch):
+    target = tmp_path / "contract.env"
+    stack.atomic_write(target, "previous\n")
+    secret = "WHALEREIN_IOS_STACK_CONTROL_TOKEN=fixture-secret\n"
+
+    def fail(source, destination):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(stack.os, "replace", fail)
+    with pytest.raises(OSError, match="disk full"):
+        stack.atomic_write(target, secret)
+
+    assert target.read_text(encoding="utf-8") == "previous\n"
+    assert sorted(path.name for path in tmp_path.iterdir()) == [target.name], (
+        "a failed replace must remove the secret temporary"
+    )
+    assert all(
+        "fixture-secret" not in path.read_text(encoding="utf-8", errors="replace")
+        for path in tmp_path.iterdir()
+    )
+
+
+@pytest.mark.parametrize("mode", [0o600, 0o644])
+def test_atomic_write_uses_a_unique_private_temporary_and_preserves_mode(
+    stack, tmp_path, monkeypatch, mode
+):
+    target = tmp_path / "pids.json"
+    observed = []
+    real_replace = stack.os.replace
+
+    def record(source, destination):
+        source = Path(source)
+        observed.append(
+            (
+                source,
+                source.stat().st_mode & 0o777,
+                source.read_text(encoding="utf-8"),
+                Path(destination),
+            )
+        )
+        return real_replace(source, destination)
+
+    monkeypatch.setattr(stack.os, "replace", record)
+    stack.atomic_write(target, "first\n", mode)
+    stack.atomic_write(target, "second\n", mode)
+
+    assert len(observed) == 2
+    assert observed[0][0] != observed[1][0], "each write must own a unique temporary"
+    assert all(source.parent == target.parent for source, *_ in observed)
+    assert all(source.name != target.name + ".tmp" for source, *_ in observed)
+    assert {entry[1] for entry in observed} == {mode}, "the mode applies before replacement"
+    assert observed[-1][2] == "second\n"
+    assert target.read_text(encoding="utf-8") == "second\n"
+    assert target.stat().st_mode & 0o777 == mode
+    assert sorted(path.name for path in tmp_path.iterdir()) == [target.name]
+
+
+def test_concurrent_atomic_writes_do_not_share_a_temporary(stack, tmp_path, monkeypatch):
+    target = tmp_path / "contract.env"
+    barrier = threading.Barrier(2, timeout=5)
+    real_replace = stack.os.replace
+
+    def synchronized(source, destination):
+        barrier.wait()
+        return real_replace(source, destination)
+
+    monkeypatch.setattr(stack.os, "replace", synchronized)
+    errors = []
+
+    def writer(content):
+        try:
+            stack.atomic_write(target, content)
+        except BaseException as error:  # pragma: no cover - asserted empty below
+            errors.append(error)
+
+    threads = [
+        threading.Thread(target=writer, args=(f"TOKEN={name}\n",)) for name in ("one", "two")
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+
+    assert all(not thread.is_alive() for thread in threads)
+    assert not errors, errors
+    assert target.read_text(encoding="utf-8") in {"TOKEN=one\n", "TOKEN=two\n"}
+    assert sorted(path.name for path in tmp_path.iterdir()) == [target.name]
+
+
+def test_atomic_write_json_keeps_the_private_default_mode(stack, tmp_path):
+    target = tmp_path / "state.json"
+    stack.atomic_write_json(target, {"ready": True})
+    assert json.loads(target.read_text(encoding="utf-8")) == {"ready": True}
+    assert target.stat().st_mode & 0o777 == 0o600
+
+
+def test_log_line_refuses_a_planted_supervisor_log_symlink(stack, tmp_path):
+    run = tmp_path / "run"
+    run.mkdir()
+    victim = tmp_path / "victim"
+    victim.write_text("keep-me\n", encoding="utf-8")
+    (run / "supervisor.log").symlink_to(victim)
+
+    stack.log_line(run, "stack ready run=fixture")
+
+    assert victim.read_text(encoding="utf-8") == "keep-me\n", "the log symlink was followed"
+
+
+def test_log_line_creates_and_tightens_a_private_supervisor_log(stack, tmp_path):
+    run = tmp_path / "run"
+    run.mkdir()
+    log = run / "supervisor.log"
+
+    stack.log_line(run, "created")
+    assert log.stat().st_mode & 0o777 == 0o600
+    assert log.read_text(encoding="utf-8").endswith(" created\n")
+
+    log.chmod(0o644)
+    stack.log_line(run, "tightened")
+    assert log.stat().st_mode & 0o777 == 0o600
+    lines = log.read_text(encoding="utf-8").splitlines()
+    assert any(line.endswith(" created") for line in lines)
+    assert any(line.endswith(" tightened") for line in lines)
+
+
+def test_component_log_refuses_a_planted_symlink_before_spawning(stack, tmp_path, monkeypatch):
+    run = tmp_path / "run"
+    run.mkdir()
+    victim = tmp_path / "victim"
+    victim.write_text("keep-me\n", encoding="utf-8")
+    log_path = run / "access.log"
+    log_path.symlink_to(victim)
+    spawned = []
+
+    class FakeProcess:
+        pid = 424242
+
+        def poll(self):
+            return 0
+
+    def fake_popen(argv, **kwargs):
+        spawned.append(argv)
+        kwargs["stdout"].write("component output\n")
+        kwargs["stdout"].flush()
+        return FakeProcess()
+
+    monkeypatch.setattr(stack.subprocess, "Popen", fake_popen)
+
+    with pytest.raises(stack.StackError) as error:
+        stack.Child("access", ["/bin/echo", "component output"], env={}, log_path=log_path)
+
+    assert error.value.code == "log_unsafe"
+    assert spawned == [], "no component may start when its private log is unsafe"
+    assert victim.read_text(encoding="utf-8") == "keep-me\n"
+
+
+def test_stack_lock_refuses_a_planted_symlink(stack, tmp_path):
+    stack.DATA_DIR.mkdir(parents=True, exist_ok=True)
+    victim = tmp_path / "victim"
+    victim.write_text("keep-me\n", encoding="utf-8")
+    (stack.DATA_DIR / "update.lock").symlink_to(victim)
+
+    with pytest.raises(stack.StackError) as error:
+        stack.lock_stack()
+
+    assert error.value.code == "lock_unsafe"
+    assert victim.read_text(encoding="utf-8") == "keep-me\n"
+
+
+def test_stack_lock_excludes_a_second_holder_and_releases(stack):
+    first = stack.lock_stack()
+    try:
+        with pytest.raises(stack.StackError) as error:
+            stack.lock_stack()
+        assert error.value.code == "busy"
+    finally:
+        first.close()
+
+    second = stack.lock_stack()
+    second.close()
+    assert (stack.DATA_DIR / "update.lock").stat().st_mode & 0o777 == 0o600
+
+
+def test_secret_files_refuse_a_planted_symlink(stack, tmp_path):
+    run = tmp_path / "run"
+    secrets = run / "secrets"
+    secrets.mkdir(parents=True)
+    victim = tmp_path / "victim"
+    victim.write_text("attacker-controlled\n", encoding="utf-8")
+    victim.chmod(0o644)
+    (secrets / "admin-token.txt").symlink_to(victim)
+    supervisor = stack.Supervisor(run, run / "control.sock")
+
+    with pytest.raises(stack.StackError) as error:
+        supervisor._load_or_create_secrets()
+
+    assert error.value.code == "secret_unsafe"
+    assert victim.read_text(encoding="utf-8") == "attacker-controlled\n"
+    assert victim.stat().st_mode & 0o777 == 0o644, "the symlink target must not be chmodded"
+
+
+def test_secrets_directory_refuses_a_planted_symlink(stack, tmp_path):
+    run = tmp_path / "run"
+    run.mkdir()
+    victim_dir = tmp_path / "victim-dir"
+    victim_dir.mkdir()
+    victim_dir.chmod(0o755)
+    (run / "secrets").symlink_to(victim_dir)
+    supervisor = stack.Supervisor(run, run / "control.sock")
+
+    with pytest.raises(stack.StackError) as error:
+        supervisor._load_or_create_secrets()
+
+    assert error.value.code == "secret_unsafe"
+    assert victim_dir.stat().st_mode & 0o777 == 0o755
+    assert list(victim_dir.iterdir()) == [], (
+        "secrets must not be written through a directory symlink"
+    )
+
+
+def test_existing_secrets_are_tightened_and_missing_ones_created_private(stack, tmp_path):
+    run = tmp_path / "run"
+    secrets = run / "secrets"
+    secrets.mkdir(parents=True)
+    existing = secrets / "admin-token.txt"
+    existing.write_text("  pre-existing-token  \n", encoding="utf-8")
+    existing.chmod(0o644)
+    supervisor = stack.Supervisor(run, run / "control.sock")
+
+    supervisor._load_or_create_secrets()
+
+    assert supervisor.secrets["admin-token"] == "pre-existing-token"
+    assert existing.stat().st_mode & 0o777 == 0o600
+    assert secrets.stat().st_mode & 0o777 == 0o700
+    for name in ("host-token", "host-key", "control-token"):
+        path = secrets / f"{name}.txt"
+        assert path.stat().st_mode & 0o777 == 0o600
+        assert supervisor.secrets[name] == path.read_text(encoding="utf-8").strip()
+    assert len(supervisor.secrets) == 4

@@ -128,13 +128,24 @@ For a control operation whose result is needed for recovery, lifecycle or a
 receipt, the Host then durably admits the operation, re-checks the incarnation
 fence and invokes the adapter once. A transport loss after invocation is
 recorded as unknown and is never retried; reconciling an admitted row after a
-restart returns unknown. A Fork recovered as unknown through
+restart returns unknown. On open, while holding the single-writer state lock
+and before authority activation or any dispatch, the Hub reconciles every
+durable `admitted` row to `unknown` with the restart detail. The same startup
+pass releases approval and question alias reservations taken by an interrupted
+admission (`decision`/`outcome`/`decided_at`, `answered_at`/`outcome`), so a
+still-pending native request is listed and answerable again; the adapter still
+re-checks its private native guard before applying a new decision. A Fork
+recovered as unknown through
 `GetCommandResult` carries the same `NATIVE_OUTCOME_UNCERTAIN` lifecycle receipt
 and stored parent reconcile key as the original reply; an uncertain Create stays
 generic because it has no parent identity. The durable result allowlist is
 limited to content-free
 control metadata: `CreateSession`, `Fork`, `Send`, `Interrupt`, `SetModel`,
 `Approve`, `AnswerQuestion`, queue edits and attachment open/close handles.
+The shipped `OpenAttachment` request is routed as a query to
+`HostRouter::attachment_open`; `OperationKind::AttachmentOpen`/`Close` journal
+rows are reachable only through programmatic `Hub::dispatch`, not the current
+query path.
 
 Safe query/read operations — history pages, message-reply evidence, runtime and
 model state, catalogs, pending queue snapshots and attachment pulls — are not
@@ -158,8 +169,9 @@ Access node records `host_accepted` as an intermediate state. Upgrade Access
 and Host together for the in-progress duplicate behavior.
 
 Approvals are bound to one instance, incarnation, public session and native
-request. Devices verify the `whalerein/v2/approval` digest over public ids and
-reviewed facts; the adapter keeps and rechecks its private native guard.
+request. The Host Hub verifies the `whalerein/v2/approval` digest and expected
+version over public ids and reviewed facts before admitting a decision; the
+adapter keeps and rechecks its private native guard.
 
 ## Cloud sign-in and relay lifetime
 
@@ -304,9 +316,12 @@ The selected mode is authoritative across the Cloud/Standalone switch. A
 Standalone enrollment is a one-time server-issued secret, so switching to Cloud
 keeps it dormant instead of deleting it, and switching back reuses it without a
 new code. Renaming the Hub updates the persisted display name shown by the Hub
-windows and tray; Access records a display name only at enrollment and exposes
-no rename route. Disconnecting clears the binding, stops the relay and removes
-the deployment CA bundle, leaving Standalone selected but un-enrolled.
+windows and tray, and updates the live router directory so the next `HostReady`
+summary carries the new name; Access persists the updated Host directory name
+(the directory summary is truncated to 64 bytes, while the local owner name may
+be up to 120 characters). There is no separate rename HTTP route. Disconnecting clears the binding, stops
+the relay and removes the deployment CA bundle, leaving Standalone selected but
+un-enrolled.
 
 ## Presence and Standalone owner actions
 
@@ -365,3 +380,55 @@ the private Host state directory.
   upgrade alone does not unblock AC-32. Its approval auto-review payloads are
   explicitly unstable and are not a review contract.
 - Windows packaging and process-lifetime behavior are not verified.
+- The Hub's `source_capabilities` mapping
+  (`host/hub/src/transport/router/helpers.rs`) fills only the operation-derived
+  subset: history, resumable history, live text, interrupt, approvals, delivery
+  modes, live reasoning, tool activity, conversation notices, attachments,
+  model selection/catalog/read, pending queue, fork and create. It never sets
+  `history_page`, `history_exact`, `send_followup`, `questions_read`,
+  `questions_answer_open` or `questions_answer_continued`, although adapters
+  serve the underlying question and paged-history operations. Under the wire
+  rule that an absent flag means unsupported, Core's capability projection and
+  the CLI summary report those facets unsupported. Filling the flags from
+  adapter support is an open follow-up; no contract change is implied.
+- Codex `state.deltas` (`host/adapters/codex/src/connection.rs`) accumulates
+  per-item provisional text for diagnostics only: no code reads it, the map is
+  cleared only after 256 items, and one entry's text is not bounded. It affects
+  no protocol output or history state; remove it or bound it in a follow-up.
+- Host display names are clamped asymmetrically for Standalone owner renames:
+  the local Hub accepts up to 120 characters (`DISPLAY_NAME_LIMIT`) and
+  `update_standalone_display_name` pushes that name to the live router, while
+  HostReady/Access truncate the directory summary to 64 bytes; a long
+  Standalone name can therefore differ between local settings and the Access
+  directory. Cloud-mode machine names are now clamped at their source:
+  `host_name()` applies the 64-byte `ENROLL_DISPLAY_NAME_LIMIT`
+  (`enroll_display_name`), so Cloud enrollment, HostReady directory, Windows
+  fallback and Cloud settings all agree, and a long OS hostname is no longer
+  rejected at Cloud enrollment. Codex session titles are separately truncated
+  to 160 characters by the adapter.
+- `Hub::recover` is not reachable from the transport: only tests call it.
+  Startup reconciliation covers a crash or restart, but an in-process aborted
+  approval/question dispatch followed by an explicit `recover` would still
+  leave the alias reserved, because the journal row does not store the
+  approval/question public id. Aligning `recover` with alias state needs the
+  journal to carry that identity (schema follow-up).
+- An uncertain approval/question outcome keeps the alias decided: an adapter
+  timeout or unknown result records `outcome='unknown'` but leaves
+  `decision`/`answered_at` set. If the native request is still pending,
+  `Hub::approvals` skips the alias and `sessions_needing_confirmation` ignores
+  it until expiry or a later native event that resolves it; startup
+  reconciliation clears only `admitted` reservations, not uncertain outcomes.
+  The native guard makes a retry safe; whether an uncertain decision should
+  reopen the card is a retry-policy decision.
+- Legacy question fallback (adapters with `question.list` but no native
+  question batches) emits a `question_stamp` with `revision: 0`, which WIRE
+  treats as invalid for an available descriptor, and `Hub::questions` filters
+  only expiry, not outcome, so a natively resolved alias can still list as
+  open/answerable. Current Codex and DSH adapters use the native batch path; a
+  monotonic legacy revision needs a durable or reservation counter.
+- If the previous process applied an approval or question decision natively but
+  stopped before recording the journal outcome, startup release reopens the
+  alias as pending while the native request is gone. `Hub::approvals` lists
+  only native pending requests, but `sessions_needing_confirmation` counts the
+  alias until expiry or an unrelated native event; a native reconciliation
+  pass would close this phantom-alias window.

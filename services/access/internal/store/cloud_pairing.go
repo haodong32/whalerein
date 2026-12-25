@@ -57,10 +57,18 @@ func verifyCloudPairing(ctx context.Context, tx pgx.Tx, op *PairingOperation, ho
 	if op.CloudSessionID == "" {
 		eligibility += ` AND NOT EXISTS(SELECT 1 FROM grants WHERE host_id=?1 AND device_id=?2)`
 	} else {
-		// A terminal, unconfirmed grant incarnation can be replaced. Its
-		// generation and exact Host acknowledgments still fence delayed work.
+		// A new pairing may replace a grant that is revoked (its revocation
+		// fence and key generation are checked above and must already be
+		// cleared for a deliberate re-enrollment), belongs to a superseded
+		// enrollment generation, or is an unconfirmed grant incarnation whose
+		// App session is terminal. A live confirmed grant for the current
+		// generation still blocks replacement, and exact Host acknowledgments
+		// for stale incarnations continue to fence delayed work.
 		eligibility += ` AND NOT EXISTS(SELECT 1 FROM grants g WHERE g.host_id=?1 AND g.device_id=?2
-			AND (g.revoked_at IS NOT NULL OR NOT EXISTS (
+			AND g.revoked_at IS NULL
+			AND (g.enrollment_generation = COALESCE((SELECT generation FROM external_enrollments WHERE host_id=?1), -1)
+			     OR g.enrollment_generation = 0)
+			AND NOT EXISTS (
 				SELECT 1 FROM pairing_outcomes o
 				JOIN pairing_device_sessions p ON p.claim_id=o.claim_id
 				JOIN device_sessions prior ON prior.session_id=p.session_id
@@ -68,7 +76,7 @@ func verifyCloudPairing(ctx context.Context, tx pgx.Tx, op *PairingOperation, ho
 				  AND NOT (o.host_confirmed AND o.host_confirmation_verified AND o.commit_binding_verified)
 				  AND (prior.revoked OR p.expires_at<=(unixepoch()*1000) OR prior.authority_revision<>p.authority_revision
 				       OR p.authority_revision<>(SELECT authority_revision FROM device_sessions WHERE session_id=?6))
-			)))`
+			))`
 	}
 	args := []any{hostID, deviceID, op.CloudWorkspaceID, op.CloudEnrollmentRevision, op.CloudDeviceKeyGeneration}
 	if op.CloudSessionID != "" {
@@ -110,6 +118,7 @@ func listCloudDeviceGrantSnapshots(ctx context.Context, q rowQuerier) ([]CloudDe
 			SELECT e.workspace_id, e.host_id, e.enrollment_revision, e.generation, e.state AS enrollment_state, e.disabled_at, g.device_id
 			FROM external_enrollments e
 			JOIN grants g ON g.host_id = e.host_id
+			  AND (g.enrollment_generation = e.generation OR g.enrollment_generation = 0)
 			UNION
 			SELECT e.workspace_id, e.host_id, e.enrollment_revision, e.generation, e.state AS enrollment_state, e.disabled_at, r.device_id
 			FROM external_enrollments e
@@ -191,6 +200,7 @@ func (s *Store) CloudDeviceGrantStatus(ctx context.Context, workspaceID, hostID,
 		END
 		FROM external_enrollments e
 		LEFT JOIN grants g ON g.host_id=e.host_id AND g.device_id=?3
+		  AND (g.enrollment_generation=e.generation OR g.enrollment_generation=0)
 		WHERE e.workspace_id=?1 AND e.host_id=?2`, workspaceID, hostID, deviceID).Scan(&status)
 	if err != nil {
 		return "", wrapRequestScan(err)
@@ -364,15 +374,16 @@ func (s *Store) CompleteCloudDeviceRevocationAt(ctx context.Context, hostID, dev
 // monotonic key-generation fence so stale pre-rotation pairing authorizations
 // and in-flight FINISH commits for older keys are rejected.
 //
-// A missing generation (minKeyGeneration <= 0) is treated as a clear only. That
-// is deliberately fail-open: current Central always writes the rotated key
-// generation (>= 2) on device_cleared, so this shape can only come from a
-// malformed entry or a legacy Central build that predates the key-generation
-// emit. Failing closed here would stall the whole revocation cursor on one bad
-// entry and permanently wedge the node (no pairing, no new managed session)
-// until Central is fixed. The residual is bounded: the entry cannot fence a
-// stale pre-rotation pairing, which is pinned by
-// TestDeviceKeyFenceMissingGenerationDocumentsTheGenerationlessEntryPolicy.
+// A missing generation (minKeyGeneration <= 0) is rejected fail-closed: a
+// device_cleared entry without the rotated key generation cannot record the
+// monotonic key-generation fence, so clearing the tombstone would admit stale
+// pre-rotation pairing authorizations. Current Central always writes the
+// rotated generation (>= 2), so this shape can only come from a malformed entry
+// or a legacy Central build. The tradeoff is deliberate: the revocation cursor
+// stalls on that entry (failing the page) rather than silently clearing a
+// security fence without a replacement, and
+// TestDeviceKeyFenceMissingGenerationDocumentsTheGenerationlessEntryPolicy
+// pins the rejection and retained tombstone.
 func (s *Store) ClearCloudDeviceRevocation(ctx context.Context, workspaceID, hostID, deviceID string, minKeyGeneration int64) error {
 	if workspaceID == "" || hostID == "" || deviceID == "" {
 		return errors.New("store: clear cloud device revocation requires workspace, host and device ids")

@@ -111,6 +111,11 @@ impl Hub {
         std::fs::create_dir_all(&config.state_dir)?;
         let state_lock = StateLock::acquire(&config.state_dir)?;
         let store = Arc::new(Store::open(&config.state_dir.join("hub-state.sqlite"))?);
+        // A previous process may have stopped between journal admission and
+        // recording the native outcome. Reconcile those rows before this Hub
+        // can dispatch or answer duplicates, so a later retry reports the
+        // uncertain outcome instead of "still in progress" forever.
+        store.recover_interrupted_admissions()?;
         let authority = Arc::new(AuthorityManager::new(&config.state_dir));
         let grants = Arc::new(Grants::new(store.clone()));
         let registry = Arc::new(Registry::new(store.clone()));
@@ -1447,6 +1452,20 @@ impl Hub {
                 {
                     continue;
                 }
+                // Materializing a pending approval that was never observed on a
+                // live watch flips the session's device-visible
+                // `needs_confirmation` state. Announce it like the watch path
+                // does so other connected session lists refresh; an existing
+                // alias (or an already-decided one) changes nothing.
+                let newly_pending = self
+                    .store
+                    .approval_by_native(
+                        authority,
+                        &instance.registration,
+                        &instance.incarnation,
+                        &request.native_id,
+                    )?
+                    .is_none();
                 let alias = self.store.alias_approval(
                     authority,
                     &instance.registration,
@@ -1455,6 +1474,9 @@ impl Hub {
                     &request,
                 )?;
                 if alias.decision.is_none() {
+                    if newly_pending {
+                        self.notify_catalog_changed();
+                    }
                     let approval = routed_approval(alias, instance.public_id.clone())?;
                     approvals.insert(approval.approval_id.clone(), approval);
                 }

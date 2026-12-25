@@ -41,15 +41,16 @@ pub use whalerein_crypto::{channel_prologue, pairing_prologue};
 
 /// Map one crypto failure onto the Core security boundary.
 ///
-/// A malformed peer key (`CryptoError::InvalidKey` from `HybridPublicKey::verify`
-/// on an invalid Ed25519 point) and a bad signature (`CryptoError::Authentication`)
-/// are both fail-closed verification failures: neither can be treated as
-/// authentication success or as a retryable credential problem. Core collapses
-/// every `SecurityError` except channel mismatch into `CoreError::Security`, so
+/// On the verification path `HybridPublicKey::verify` reports an undecodable
+/// Ed25519 or ML-DSA key/signature half and a bad signature alike as
+/// `CryptoError::Authentication`; `CryptoError::InvalidKey` remains reserved
+/// for parsing and construction at the crypto boundary. Both classes are
+/// fail-closed verification failures: neither can be treated as authentication
+/// success or as a retryable credential problem. Core collapses every
+/// `SecurityError` except channel mismatch into `CoreError::Security`, so
 /// callers cannot branch on the internal distinction and both variants stay
-/// equally closed. `crates/crypto` now maps an invalid peer key on the
-/// verification path to `CryptoError::Authentication` uniformly, so no caller
-/// can distinguish key-half parsing from a bad signature either.
+/// equally closed, and a peer cannot steer a different error taxonomy or learn
+/// which half failed.
 impl From<whalerein_crypto::CryptoError> for SecurityError {
     fn from(error: whalerein_crypto::CryptoError) -> Self {
         use whalerein_crypto::CryptoError;

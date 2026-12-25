@@ -183,3 +183,40 @@ pub(crate) async fn standalone_app() -> (MockApp, Arc<Runtime>) {
     let runtime = start_runtime(&app).await;
     (app, runtime)
 }
+
+/// Standalone app already bound to the local self-hosted test profile.
+///
+/// Runs on the Access-origin authority, like an enrolled Hub after a successful
+/// enrollment, so owner actions that require a durable self-hosted authority
+/// can be exercised without a live Access server.
+pub(crate) async fn enrolled_standalone_app() -> (MockApp, Arc<Runtime>) {
+    let app = MockApp::new();
+    let profile = local_profile();
+    let data_dir = app.state_dir();
+    std::fs::create_dir_all(&data_dir).expect("state directory");
+    app.state().set_service_runtime(ServiceRuntime {
+        data_dir,
+        installation_id: INSTALLATION.to_string(),
+        host_name: Some("Test Hub".to_string()),
+        fingerprint: Some("test-fingerprint".to_string()),
+        configured: ServiceConfig {
+            mode: Mode::Standalone,
+            standalone: Some(profile.clone()),
+            ..ServiceConfig::default()
+        },
+        account: None,
+        enrolled: false,
+        error: None,
+    });
+    let hub = whalerein_hub::Hub::open(whalerein_hub::HubConfig::new(app.state_dir().join("host")))
+        .expect("Hub state");
+    hub.set_authority(
+        whalerein_hub::AuthorityId::standalone(&profile.authority_id).expect("authority"),
+        whalerein_hub::ServiceMode::Standalone,
+    )
+    .expect("authority binding");
+    let identity = Arc::new(whalerein_hub::transport::crypto::HostIdentity::generate());
+    let runtime = Runtime::start_async(hub, identity, None, INSTALLATION, Some(&profile)).await;
+    app.state().set_runtime(Arc::clone(&runtime));
+    (app, runtime)
+}

@@ -1502,6 +1502,137 @@ fn approval_and_question_reservations_are_single_use() {
 }
 
 #[test]
+fn restart_recovery_releases_admitted_approval_and_question_reservations() {
+    let (_dir, store) = store();
+    instance(&store);
+    let now = now_unix_ms();
+    let approval_request = ApprovalRequest {
+        native_id: "native-approval".into(),
+        session: NativeSessionId("native-session".into()),
+        turn: None,
+        tool_name: "bash".into(),
+        call_id: "call".into(),
+        reason: "test".into(),
+        version: 1,
+        expires_at_unix_ms: now + 60_000,
+        native_guard: "guard".into(),
+    };
+    let approval = store
+        .alias_approval(
+            authority(),
+            "reg-1",
+            "inc-1",
+            "public-session",
+            &approval_request,
+        )
+        .expect("approval alias");
+    let approval_entry = NewJournal {
+        grant_id: "grant-1",
+        operation_id: "op-approval-admitted",
+        digest: "digest",
+        kind: "approve",
+        instance_public: None,
+        public_session: None,
+        incarnation: None,
+    };
+    assert!(matches!(
+        store
+            .admit_approval(
+                authority(),
+                &approval_entry,
+                &approval.public_id,
+                "approve",
+                now
+            )
+            .expect("admit approval"),
+        ApprovalAdmission::Inserted
+    ));
+    let question_request = QuestionRequest {
+        native_id: "native-question".into(),
+        session: NativeSessionId("native-session".into()),
+        turn: None,
+        prompt: "prompt".into(),
+        options: vec![QuestionOption {
+            id: "a".into(),
+            label: "A".into(),
+        }],
+        allows_free_text: false,
+        answers: Some(1),
+        version: 1,
+        expires_at_unix_ms: now + 60_000,
+        native_guard: "guard".into(),
+    };
+    let question = store
+        .alias_question(
+            authority(),
+            "reg-1",
+            "inc-1",
+            "public-session",
+            &question_request,
+        )
+        .expect("question alias");
+    let question_entry = NewJournal {
+        grant_id: "grant-1",
+        operation_id: "op-question-admitted",
+        digest: "digest",
+        kind: "answer_question",
+        instance_public: None,
+        public_session: None,
+        incarnation: None,
+    };
+    assert!(matches!(
+        store
+            .admit_answer(authority(), &question_entry, &question.public_id, now)
+            .expect("admit question"),
+        Admission::Inserted
+    ));
+    // Both reservations mark the alias decided, so nothing asks for
+    // confirmation while the previous Host's outcomes are unresolved.
+    assert!(store
+        .sessions_needing_confirmation(authority())
+        .expect("confirmation")
+        .is_empty());
+
+    let recovered = store
+        .recover_interrupted_admissions()
+        .expect("recover admissions");
+    assert_eq!(recovered, 2, "both admitted journal rows are reconciled");
+    for operation_id in ["op-approval-admitted", "op-question-admitted"] {
+        let row = store
+            .journal_entry(authority(), "grant-1", operation_id)
+            .expect("journal entry")
+            .expect("row");
+        assert_eq!(row.state, JournalState::Unknown);
+        assert_eq!(
+            row.detail.as_deref(),
+            Some(super::journal::RECOVERED_AFTER_RESTART_DETAIL)
+        );
+    }
+    let approval = store
+        .approval_by_public(authority(), &approval.public_id)
+        .expect("approval")
+        .expect("row");
+    assert_eq!(
+        approval.decision, None,
+        "an interrupted decision is retryable"
+    );
+    assert_eq!(approval.outcome, None);
+    let question = store
+        .question_by_public(authority(), &question.public_id)
+        .expect("question")
+        .expect("row");
+    assert!(!question.answered, "an interrupted answer is retryable");
+    assert_eq!(question.outcome, None);
+    assert!(
+        store
+            .sessions_needing_confirmation(authority())
+            .expect("confirmation")
+            .contains("public-session"),
+        "the released reservations ask for confirmation again"
+    );
+}
+
+#[test]
 fn attachment_round_trip_and_close() {
     let (_dir, store) = store();
     store

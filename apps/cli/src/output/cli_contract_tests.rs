@@ -814,7 +814,17 @@ fn every_core_local_code_keeps_the_core_action() {
         (Internal("fixture".into()), "internal"),
         (HostRejected, "rejected"),
         (Revoked, "revoked"),
+        (AuthenticationRequired, "authentication_required"),
+        (AuthorizationExpired, "authorization_expired"),
+        (AuthorityClosed("fixture".into()), "authority_closed"),
         (NotPaired, "not_paired"),
+        (
+            FingerprintMismatch {
+                expected: "aa".into(),
+                actual: "bb".into(),
+            },
+            "host_fingerprint_mismatch",
+        ),
         (DeviceQuotaExceeded, "device_quota_exceeded"),
         (TlsUntrusted, "tls_untrusted"),
         (LocalNetworkDenied, "local_network_denied"),

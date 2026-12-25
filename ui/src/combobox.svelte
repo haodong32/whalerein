@@ -63,6 +63,7 @@
       class="wr-floating wr-select-content"
       sideOffset={6}
       collisionPadding={12}
+      aria-label={label}
     >
       <Combobox.Viewport class="wr-select-options">
         {#each filtered as option}<Combobox.Item
@@ -70,6 +71,7 @@
             value={option.value}
             label={option.label}
             disabled={option.disabled}
+            aria-disabled={option.disabled || undefined}
           >
             {option.label}{#if option.value === value}<Check size={16} />{/if}
           </Combobox.Item>{:else}<p class="wr-field-help" style="padding: 8px">

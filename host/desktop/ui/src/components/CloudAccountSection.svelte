@@ -36,11 +36,12 @@
   const sessionExpired = $derived(signIn?.state === 'expired');
   const email = $derived(settings.accountEmail);
   const status = $derived.by(() => {
-    if (connection === 'ready') return '';
+    // An absent snapshot is unknown, not offline: only the canonical runtime
+    // state may report a relay outcome.
+    if (connection === undefined || connection === 'ready') return '';
     if (connection === 'connecting') return 'Connecting…';
     if (connection === 'degraded') return 'Reconnecting…';
-    if (email) return 'Relay offline';
-    return '';
+    return email ? 'Relay offline' : '';
   });
 </script>
 

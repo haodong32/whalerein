@@ -58,6 +58,10 @@ fn cloud_directory_entry(host: &str) -> CloudDirectoryHostEntry {
         pairing_eligible: false,
         device_access: "granted".to_owned(),
         access: CloudHostAccess::Authorized { online: true },
+
+        display_state: Default::default(),
+        displayed_online: false,
+        can_remove: false,
     }
 }
 

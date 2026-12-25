@@ -969,6 +969,11 @@ pub fn error_action(code: &str) -> &'static str {
         | "security_error" | "internal" | "operation_failed" => "retry",
         "unknown" | "rejected" => "refresh",
         "revoked" | "not_paired" => "reauth",
+        // Core-local re-authentication codes keep the exit-4 reauth action
+        // instead of falling through to the generic retry default.
+        "authentication_required" | "authorization_expired" | "authority_closed" => "reauth",
+        // A changed Host fingerprint is a refresh-class conflict in Core.
+        "host_fingerprint_mismatch" => "refresh",
         "tls_untrusted" | "invitation_invalid" | "insecure_downgrade" => "fix_input",
         "server_mismatch" => "reauth",
         "local_network_denied" => "retry",
@@ -1036,6 +1041,44 @@ pub fn core_error_outcome(command: &Command, error: whalerein_core::CoreError) -
         ),
         ("host_fingerprint_mismatch", _) => format!(
             "{}; verify the Host fingerprint out of band first. Only after confirming the Host identity, run `whalerein device forget --local-only --yes` (or `whalerein device revoke --yes` while the old authorization is still valid) and pair again with `whalerein host connect --invite-stdin`. Do not re-pair against an unverified fingerprint",
+            error
+        ),
+        (
+            "approval_rejected",
+            Command::Connect { .. } | Command::Recover { .. },
+        ) => format!(
+            "{}; the Host owner rejected this pairing request. Ask the owner to approve the device in the local Hub window, then start over with a fresh invitation (`whalerein host connect --invite-stdin`). A rejected invitation cannot be reused",
+            error
+        ),
+        (
+            "expired",
+            Command::Connect {
+                invite_stdin: true, ..
+            },
+        ) => format!(
+            "{}; the one-time pairing request expired before the Host owner approved it. Retry pairing only with a fresh invitation (`whalerein host connect --invite-stdin`); the expired invitation cannot be reused",
+            error
+        ),
+        (
+            "pairing_fenced" | "pairing_committed_unavailable",
+            Command::Connect { .. } | Command::Recover { .. },
+        ) => format!(
+            "{}; the unfinished pairing intent can no longer commit. Review retained pairings with `whalerein operation list`, then start a new pairing: for Standalone use a fresh invitation (`whalerein host connect --invite-stdin`); for Cloud run `whalerein host connect` again",
+            error
+        ),
+        (
+            "pairing_committed_unconfirmed",
+            Command::Connect { .. } | Command::Recover { .. },
+        ) => format!(
+            "{}; the pairing FINISH committed but Host confirmation is unavailable. Inspect retained pairings with `whalerein operation list`, verify the Host's grants out of band, and do not pair again blindly while the original grant may exist",
+            error
+        ),
+        ("invitation_expired", _) => format!(
+            "{}; the one-time invitation expired. Start again with a fresh invitation (`whalerein host connect --invite-stdin`); an expired invitation cannot be reused",
+            error
+        ),
+        ("invitation_invalid", _) => format!(
+            "{}; request a fresh invitation from the Host owner and pair again with `whalerein host connect --invite-stdin`; an unknown or already-used invitation cannot be reused",
             error
         ),
         ("unsupported_capability", Command::Send { .. }) => format!(
@@ -1132,10 +1175,57 @@ pub fn core_error_outcome(command: &Command, error: whalerein_core::CoreError) -
             error
         ),
         (
-            "payload_digest_mismatch",
+            "payload_digest_mismatch" | "approval_version_mismatch",
             Command::Approve { .. } | Command::Reject { .. },
         ) => format!(
             "{}; the approval changed or the digest is not the public routed digest. Re-read it with `whalerein session approval list <session-id>` and decide again from the refreshed value",
+            error
+        ),
+        (
+            "approval_expired",
+            Command::Approve { .. } | Command::Reject { .. },
+        ) => format!(
+            "{}; the approval expired before the decision was applied, so the refusal never reached the Source adapter. Request a fresh list with `whalerein session approval list <session-id>`; if the Source still needs a decision it will appear there as a new pending approval",
+            error
+        ),
+        (
+            "approval_already_resolved",
+            Command::Approve { .. } | Command::Reject { .. },
+        ) => format!(
+            "{}; the approval was already resolved elsewhere, so this decision was refused before reaching the Source. Refresh the list with `whalerein session approval list <session-id>` before deciding again",
+            error
+        ),
+        (
+            "approval_unavailable",
+            Command::Approve { .. } | Command::Reject { .. },
+        ) => format!(
+            "{}; the approval cannot be resolved right now, so the refusal never reached the Source adapter. Retry the same command later, or re-read `whalerein session approval list <session-id>` first",
+            error
+        ),
+        // Question answers carry the reviewed batch guard across an interactive
+        // prompt. A refusal that comes back from the peer means the batch
+        // changed or expired under the answer; local `conflict` errors (for
+        // example a `--command-id` bound to another operation) already name
+        // their own correction and must not be rewritten as a stale batch.
+        ("conflict", Command::Answer { .. })
+            if matches!(
+                &error,
+                whalerein_core::CoreError::Host { .. }
+                    | whalerein_core::CoreError::Api { .. }
+                    | whalerein_core::CoreError::Source { .. }
+            ) =>
+        {
+            format!(
+                "{}; the question batch changed, was already answered, or did not match the reviewed facts, so this answer was not applied. Refresh it with `whalerein session question list <session-id>` and answer from the refreshed batch",
+                error
+            )
+        }
+        ("expired", Command::Answer { .. }) => format!(
+            "{}; the question batch expired before this answer was applied. Refresh it with `whalerein session question list <session-id>`; if the Source still shows it, answer from the refreshed batch",
+            error
+        ),
+        ("not_found", Command::Answer { .. }) => format!(
+            "{}; the question batch is no longer available. Refresh it with `whalerein session question list <session-id>` and answer only from the current batch",
             error
         ),
         ("protocol_version_incompatible", _) => format!(

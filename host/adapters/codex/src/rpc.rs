@@ -19,11 +19,16 @@ use crate::transport::{JsonReader, JsonWriter, TransportError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FailureKind {
-    /// The write or the connection failed.
+    /// The write or the connection failed after the frame entered the writer
+    /// queue. The native side may have received it.
     Transport,
     /// No response arrived within the request deadline. The request may have
     /// executed, so mutations must be reported as uncertain.
     Timeout,
+    /// The request never entered the writer queue (the connection was already
+    /// dead or the queue closed/timed out before accepting it). A mutation
+    /// that returns this kind provably had no native effect.
+    NotSent,
 }
 
 #[derive(Clone, Debug)]
@@ -43,6 +48,13 @@ impl RpcFailure {
     fn timeout(detail: impl Into<String>) -> Self {
         Self {
             kind: FailureKind::Timeout,
+            detail: detail.into(),
+        }
+    }
+
+    fn not_sent(detail: impl Into<String>) -> Self {
+        Self {
+            kind: FailureKind::NotSent,
             detail: detail.into(),
         }
     }
@@ -257,29 +269,36 @@ impl RpcClient {
         params: Value,
     ) -> Result<Result<Value, RpcError>, RpcFailure> {
         if !self.is_alive() {
-            return Err(RpcFailure::transport("connection is not alive"));
+            return Err(RpcFailure::not_sent("connection is not alive"));
         }
         let id = self.take_id();
         let (_pending, receiver) = self.pending.register(id.clone()).map_err(|error| {
-            RpcFailure::transport(match error {
+            RpcFailure::not_sent(match error {
                 whalerein_adapter_jsonrpc::RegisterError::Closed => "connection is not alive",
                 whalerein_adapter_jsonrpc::RegisterError::Busy => "request ID is already pending",
             })
         })?;
         let value = json!({"id": id, "method": method, "params": params});
         // The deadline bounds the whole exchange, including waiting for space
-        // in a full writer queue behind a blocked transport write.
+        // in a full writer queue behind a blocked transport write. Only a frame
+        // that entered the queue can have reached the native side; a deadline
+        // that expires before that point proves the request was never sent.
+        let mut queued = false;
         let exchange = async {
             self.outbound
                 .send(Outbound { value, ack: None })
                 .await
-                .map_err(|_| RpcFailure::transport("writer is closed"))?;
+                .map_err(|_| RpcFailure::not_sent("writer is closed"))?;
+            queued = true;
             receiver
                 .await
                 .map_err(|_| RpcFailure::transport("connection dropped the request"))
         };
         match tokio::time::timeout(self.timeout, exchange).await {
             Ok(result) => result,
+            Err(_) if !queued => Err(RpcFailure::not_sent(format!(
+                "{method} could not be queued before the deadline"
+            ))),
             Err(_) => Err(RpcFailure::timeout(format!(
                 "{method} did not answer within the deadline"
             ))),
@@ -472,6 +491,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn request_after_the_transport_died_is_not_sent() {
+        let (writer, _outbound, reader, inbound) = channels();
+        let (client, _requests) =
+            RpcClient::start(Box::new(writer), Box::new(reader), Duration::from_secs(2));
+        drop(inbound);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!client.is_alive());
+        let failure = client.request("turn/start", json!({})).await.unwrap_err();
+        assert_eq!(failure.kind, FailureKind::NotSent);
+    }
+
+    #[tokio::test]
     async fn notify_writes_without_an_id() {
         let (writer, mut outbound, reader, _inbound) = channels();
         let (client, _requests) =
@@ -541,7 +572,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(!client.is_alive());
         let failure = client.request("thread/list", json!({})).await.unwrap_err();
-        assert_eq!(failure.kind, FailureKind::Transport);
+        assert_eq!(failure.kind, FailureKind::NotSent);
         assert!(client.notify("initialized", json!({})).await.is_err());
         assert!(client.respond(&JsonId::Number(1), json!({})).await.is_err());
         assert!(client
@@ -921,7 +952,11 @@ mod tests {
         .await
         .expect("a full outbound queue must not outlive the request deadline")
         .unwrap_err();
-        assert_eq!(failure.kind, FailureKind::Timeout);
+        assert_eq!(
+            failure.kind,
+            FailureKind::NotSent,
+            "a frame still waiting for queue capacity was never sent"
+        );
     }
 
     #[tokio::test]

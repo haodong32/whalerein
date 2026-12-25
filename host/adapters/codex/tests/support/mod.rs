@@ -1450,6 +1450,23 @@ pub async fn wait_for_log(store: &FakeStore, method: &str) {
     }
     panic!("{method} was not requested");
 }
+
+/// Wait until the adapter observes the closed transport. A mutation dispatched
+/// afterwards provably never enters the writer queue, so its outcome must be a
+/// definite not-sent failure rather than a race against the reader task.
+pub async fn wait_for_dead_transport(connection: &Arc<dyn AgentConnection>) {
+    for _ in 0..200 {
+        if let Err(whalerein_hub_codex::AdapterError::Transport(detail)) =
+            connection.list_sessions(None).await
+        {
+            if detail.contains("connection is not alive") {
+                return;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("adapter did not observe the closed transport");
+}
 // ---------------------------------------------------------------------------
 // Adapter helpers.
 // ---------------------------------------------------------------------------
@@ -1468,10 +1485,20 @@ pub fn external_adapter(store: &FakeStore, socket: &Path, binary: &Path) -> Code
 }
 
 pub fn external_adapter_with_home(
+    store: &FakeStore,
+    socket: &Path,
+    binary: &Path,
+    home: PathBuf,
+) -> CodexAdapter {
+    external_adapter_with_timeout(store, socket, binary, home, Duration::from_secs(3))
+}
+
+pub fn external_adapter_with_timeout(
     _store: &FakeStore,
     socket: &Path,
     binary: &Path,
     home: PathBuf,
+    request_timeout: Duration,
 ) -> CodexAdapter {
     let managed_root = tempfile::tempdir().unwrap().keep();
     CodexAdapter::new(CodexAdapterConfig {
@@ -1487,7 +1514,7 @@ pub fn external_adapter_with_home(
             expected_account: None,
         }],
         allow_unverified_version: false,
-        request_timeout: Duration::from_secs(3),
+        request_timeout,
         approval_ttl: Duration::from_secs(300),
         launch_timeout: Duration::from_secs(3),
     })

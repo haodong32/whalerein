@@ -462,64 +462,6 @@ struct FixedSnapshotClock: AppClock {
     func sleep(for duration: Duration) async throws {}
 }
 
-// MARK: - Synthetic confirmation copy
-
-/// Replica of the `SettingsView` / `SettingsDeviceManagementView` /
-/// `SettingsServiceView` confirmation alerts.
-///
-/// A SwiftUI `.alert` is presented by the system in its own presentation layer;
-/// the snapshot harness renders only the offscreen hosting controller's layer,
-/// so a real `.alert` cannot be captured. This view renders the exact same
-/// localized copy and Cancel / destructive button pair as a static alert card.
-/// The live alert modifiers remain the source of truth; these images lock the
-/// copy and layout only.
-struct SettingsConfirmationAlertView: View {
-    let title: String
-    var message: String?
-    let cancelTitle: String
-    let confirmTitle: String
-
-    var body: some View {
-        ZStack {
-            Color.black.opacity(0.28)
-            VStack(spacing: 0) {
-                VStack(spacing: 6) {
-                    Text(title)
-                        .font(.headline)
-                        .multilineTextAlignment(.center)
-                    if let message {
-                        Text(message)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                    }
-                }
-                .padding(.horizontal, 18)
-                .padding(.vertical, 18)
-
-                Divider()
-
-                HStack(spacing: 0) {
-                    Text(cancelTitle)
-                        .font(.body)
-                        .foregroundStyle(.tint)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
-                    Divider().frame(height: 32)
-                    Text(confirmTitle)
-                        .font(.body)
-                        .foregroundStyle(.red)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
-                }
-            }
-            .frame(width: 272)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-}
-
 // MARK: - Synthetic filtered state gallery
 
 /// `StateGalleryContent` keeps its search text in private `@State`, so the

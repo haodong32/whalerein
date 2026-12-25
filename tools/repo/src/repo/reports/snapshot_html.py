@@ -18,6 +18,7 @@ from collections import Counter
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from string import Template
+from urllib.parse import quote, urlsplit
 
 from .model import atomic_write
 from .snapshot_flows import build_continuity, state_rank
@@ -271,6 +272,9 @@ def _reproduce(item):
     subject = test or _text(item.get("component"))
     platform = _text(item.get("platform")).lower()
     if platform == "hub":
+        # Node selects against the full test name, which joins the describe and
+        # test names with a space; `test` is recorded as `<describe>/<test>`.
+        subject = subject.replace("/", " ", 1)
         return f"./repo test hub-snapshot --only {subject}"
     return f"./repo test ios-snapshot --only {subject}"
 
@@ -771,6 +775,22 @@ def _run_configuration(runs):
     return "".join(blocks), overall_mode
 
 
+def _run_environment(run):
+    """Summarize the run's platform environment for the gallery header."""
+    configuration = run.get("runConfiguration")
+    configuration = configuration if isinstance(configuration, dict) else {}
+    if (_text(run.get("platform")) or "ios") == "hub":
+        keys = ("chromium", "os", "arch")
+        fallback = "Browser not recorded"
+    else:
+        keys = ("simulator", "runtime", "arch")
+        fallback = "Simulator not recorded"
+    return (
+        " · ".join(value for value in (_text(configuration.get(key)) for key in keys) if value)
+        or fallback
+    )
+
+
 def _bucket_row(bucket, records):
     statuses = Counter(record["status"] for record in records)
     platforms = " ".join(sorted({record["platform"] for record in records}))
@@ -1114,21 +1134,10 @@ def render(
     ]
     platform_switch_html = "".join(platform_buttons)
     platform_switch_hidden = "" if len(platforms) > 1 else " hidden"
+    generated = _text(run.get("generatedAt")) or "Not recorded"
     configuration = run.get("runConfiguration")
     configuration = configuration if isinstance(configuration, dict) else {}
-    generated = _text(run.get("generatedAt")) or "Not recorded"
-    environment = (
-        " · ".join(
-            value
-            for value in (
-                _text(configuration.get("simulator")),
-                _text(configuration.get("runtime")),
-                _text(configuration.get("arch")),
-            )
-            if value
-        )
-        or "Simulator not recorded"
-    )
+    environment = _run_environment(run)
     commit = _text(configuration.get("gitCommit")) or "Not recorded"
     attention = (
         "".join(_attention_item(record) for record in attention_items)
@@ -1274,13 +1283,52 @@ def render(
     }
 
 
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
 class _QuietHandler(SimpleHTTPRequestHandler):
+    # Loopback binds accept only loopback Host headers so a rebinding page
+    # cannot read the repository through the gallery server. Requests without
+    # a usable Host (HTTP/1.0 or hand-crafted) fail closed on those binds only;
+    # explicitly non-loopback programmatic binds keep their previous behavior.
+    ALLOWED_HOSTS: frozenset[str] | None = None
+
     def log_message(self, format, *args):  # noqa: A002
         return
+
+    def _allowed_host(self):
+        if self.ALLOWED_HOSTS is None:
+            return True
+        host = (self.headers.get("Host") or "").strip()
+        if not host:
+            return False
+        try:
+            hostname = urlsplit("//" + host).hostname
+        except ValueError:
+            return False
+        return (hostname or "").lower() in self.ALLOWED_HOSTS
+
+    def _reject_foreign_host(self):
+        if self._allowed_host():
+            return False
+        self.send_error(403, "Forbidden host")
+        return True
+
+    def do_GET(self):
+        if self._reject_foreign_host():
+            return
+        super().do_GET()
+
+    def do_HEAD(self):
+        if self._reject_foreign_host():
+            return
+        super().do_HEAD()
 
 
 def create_server(repo_root, html_path, *, host="127.0.0.1", port=0):
     """Bind a local read-only HTTP server rooted at repo_root for the gallery."""
+    if not 0 <= port <= 65535:
+        raise ValueError("--port must be between 0 and 65535")
     repo_root = Path(repo_root).resolve()
     html_path = Path(html_path).resolve()
     try:
@@ -1289,10 +1337,20 @@ def create_server(repo_root, html_path, *, host="127.0.0.1", port=0):
         raise ValueError(
             f"gallery path {html_path} must be inside repository root {repo_root} to use --serve"
         ) from exc
-    handler = functools.partial(_QuietHandler, directory=str(repo_root))
-    server = ThreadingHTTPServer((host, port), handler)
+    handler_cls = _QuietHandler
+    if host in _LOOPBACK_HOSTS:
+        handler_cls = type(
+            "_LoopbackHandler",
+            (_QuietHandler,),
+            {"ALLOWED_HOSTS": _LOOPBACK_HOSTS},
+        )
+    handler = functools.partial(handler_cls, directory=str(repo_root))
+    try:
+        server = ThreadingHTTPServer((host, port), handler)
+    except OSError as exc:
+        raise ValueError(f"cannot serve gallery on {host}:{port}: {exc.strerror or exc}") from exc
     bound_host, bound_port = server.server_address[:2]
-    url = f"http://{bound_host}:{bound_port}/{rel_url}"
+    url = f"http://{bound_host}:{bound_port}/{quote(rel_url, safe='/')}"
     return server, url
 
 

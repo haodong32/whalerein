@@ -876,6 +876,10 @@ describe('hub-04-enroll-modal', () => {
         const dialog = await openEnrollModal(page);
         await dialog.getByRole('button', { name: 'Enter the URL and token manually' }).click();
         await expect(dialog.getByLabel('Server URL')).toBeVisible();
+        // Switching to manual entry must not report the half-built URI as an
+        // invalid single enrollment code before the owner types anything.
+        await page.waitForTimeout(200);
+        await expect(dialog.getByRole('alert')).toHaveCount(0);
         await harness.assertSnapshot({
           page,
           bucket: 'hub-04-enroll-modal',
