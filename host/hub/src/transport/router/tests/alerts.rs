@@ -351,7 +351,11 @@ async fn monitor_does_not_publish_without_a_transport_outbox() {
 #[tokio::test]
 async fn idle_run_phase_false_does_not_emit_spurious_completed() {
     let (hub, router, _device, mut outbox) = fixture_with_outbox().await;
-    let adapter = attach_spec(&hub, shared_spec("reg-idle-false").with_runtime_phase("idle")).await;
+    let adapter = attach_spec(
+        &hub,
+        shared_spec("reg-idle-false").with_runtime_phase("idle"),
+    )
+    .await;
 
     router.enable_session_alerts_with(fast_config(Duration::from_millis(50)));
     wait_for_background_watch(&adapter, "reg-idle-false").await;
