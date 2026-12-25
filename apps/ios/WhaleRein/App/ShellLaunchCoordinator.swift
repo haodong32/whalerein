@@ -474,6 +474,7 @@ final class ShellLaunchCoordinator {
         // none is open, so a retry that keeps the stale conversation would be
         // a no-op; drop it before re-attempting the authoritative load.
         if runtime.conversation != nil {
+            runtime.noteConversationClosed()
             runtime.bridge?.closeConversation()
             runtime.conversation = nil
         }
@@ -558,6 +559,7 @@ final class ShellLaunchCoordinator {
             notificationPreferences: runtime.notificationPreferences,
             appGroupIdentifier: runtime.environment.appGroupIdentifier
         )
+        runtime.cleanupIdentityScopedNotifications()
         runtime.bridge?.closeConversation()
         runtime.bridge?.stopHostMonitor()
         runtime.activationGeneration &+= 1
@@ -586,6 +588,9 @@ final class ShellLaunchCoordinator {
         runtime.forwardDefaultRunningDelivery()
         runtime.activation.rebuildActivationModels(for: active, bridge: newBridge)
         await runtime.launchRestore()
+        if generation == runtime.activationGeneration {
+            await runtime.notificationsDidFinishLaunchRestore()
+        }
         runtime.systemLifecycle.reconcileSceneAfterRuntimeReplacement(generation: generation)
         return true
     }

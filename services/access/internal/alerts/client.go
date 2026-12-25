@@ -251,7 +251,11 @@ func (c *Client) next() (Signal, bool) {
 	defer c.mu.Unlock()
 	for len(c.order) > 0 {
 		key := c.order[0]
+		c.order[0] = ""
 		c.order = c.order[1:]
+		if len(c.order) == 0 {
+			c.order = nil
+		}
 		signal, ok := c.pending[key]
 		if !ok {
 			continue

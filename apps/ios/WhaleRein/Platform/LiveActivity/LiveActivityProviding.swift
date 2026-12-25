@@ -254,6 +254,8 @@ final class ActivityKitLiveActivityProvider: LiveActivityProviding {
     /// its Cloud push address; later tokens replace it.
     private var pushTokenTasks: [String: Task<Void, Never>] = [:]
     private var pushToStartTask: Task<Void, Never>?
+    private var pushToStartHandler: (@Sendable (Data) -> Void)?
+    private var lastPushToStartToken: Data?
 
     func observePushTokenUpdates(activityId: String, _ handler: @escaping @Sendable (Data) -> Void) {
         guard pushTokenTasks[activityId] == nil, let activity = activity(id: activityId) else {
@@ -271,10 +273,16 @@ final class ActivityKitLiveActivityProvider: LiveActivityProviding {
     }
 
     func observePushToStartTokenUpdates(_ handler: @escaping @Sendable (Data) -> Void) {
+        pushToStartHandler = handler
+        if let lastPushToStartToken {
+            handler(lastPushToStartToken)
+        }
         guard pushToStartTask == nil else { return }
-        pushToStartTask = Task {
+        pushToStartTask = Task { [weak self] in
             for await token in Activity<SessionActivityAttributes>.pushToStartTokenUpdates {
-                handler(token)
+                guard let self else { break }
+                self.lastPushToStartToken = token
+                self.pushToStartHandler?(token)
             }
         }
     }

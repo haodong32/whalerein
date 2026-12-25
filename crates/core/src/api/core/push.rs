@@ -80,8 +80,9 @@ impl Core {
         let Some(device_id) = self.current_local_device_id() else {
             return Ok(PushRegistrationStatus::default());
         };
+        let desired = input.activity_token.is_some().then_some(input);
         client
-            .set_live_activity_registration(&device_id, "", Some(input))
+            .set_live_activity_registration(&device_id, "", desired)
             .await
     }
 
@@ -197,5 +198,129 @@ mod tests {
             .live_activity
             .is_none());
         core.clear_push_state_local();
+    }
+
+    #[tokio::test]
+    async fn set_live_activity_registration_with_none_token_sends_delete_and_clears_binding() {
+        use crate::account::native::AccountScopeExt;
+        use crate::api::test_support::{MockRequest, MockResponse, MockServer};
+        use serde_json::json;
+        use std::sync::Mutex;
+
+        let calls = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let calls_for_server = Arc::clone(&calls);
+        let (account, ca_pem) = MockServer::start_tls(Arc::new(move |request: MockRequest| {
+            calls_for_server
+                .lock()
+                .unwrap()
+                .push((request.method.clone(), request.path.clone()));
+            MockResponse::empty(204)
+        }))
+        .await;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("cloud.toml");
+        Core::write_config(
+            &path,
+            &ClientConfig::new(ClientService::WhaleReinCloud, "instance"),
+        )
+        .unwrap();
+        let backend = Arc::new(crate::api::MemorySecretStore::new());
+        let mut instance = Instance::open(&path).unwrap();
+        let issuer = account.url().join("oidc").unwrap().to_string();
+        {
+            let definition = &mut instance.cloud.as_mut().unwrap().definition;
+            definition.api_origin = Some(account.url().to_string());
+            definition.issuer = Some(issuer.clone());
+        }
+        instance.ca_pem = Some(ca_pem);
+        let instance = Arc::new(instance);
+        let secrets = Arc::new(InstanceSecrets {
+            backend,
+            instance: Arc::clone(&instance),
+        });
+        let core = Core::from_parts(
+            CoreOptions {
+                data_dir: instance.runtime_dir(),
+                secrets: secrets.clone(),
+            },
+            None,
+            Some(Arc::clone(&instance)),
+            Arc::default(),
+            None,
+        );
+        core.ensure_instance_state().unwrap();
+        let device_id = core.device_identity().unwrap().device_id.clone();
+        let signed_in = crate::api::SignedInAccount {
+            account: crate::api::AccountIdentity {
+                id: "account-1".into(),
+                email: String::new(),
+                issuer: issuer.clone(),
+                subject: "subject-1".into(),
+            },
+            workspace: crate::api::AccountWorkspace {
+                id: "workspace-1".into(),
+            },
+        };
+        instance.bind_account(&signed_in.scope()).unwrap();
+        let state = json!({
+            "active": {
+                "id": "session-1",
+                "credential": "credential-1",
+                "revocation": "revocation-1",
+                "expires": u64::MAX,
+                "verified": {
+                    "account": {
+                        "id": "account-1",
+                        "email": "",
+                        "issuer": issuer,
+                        "subject": "subject-1",
+                    },
+                    "workspace": {"id": "workspace-1"},
+                },
+                "regional": null,
+                "proof_key": "proof",
+            },
+            "attempt": null,
+            "logouts": [],
+        });
+        secrets
+            .save("cloud-app-session", &serde_json::to_vec(&state).unwrap())
+            .unwrap();
+
+        let route_key = "a".repeat(32);
+        let bound = core
+            .set_live_activity_registration(LiveActivityRegistrationInput {
+                host_id: "host-1".to_owned(),
+                route_key: route_key.clone(),
+                activity_token: Some("0011aabb".to_owned()),
+                started_at_unix_ms: 1_000,
+            })
+            .await
+            .unwrap();
+        assert!(bound.live_activity.is_some());
+        assert!(!bound.sync_pending);
+
+        let unbound = core
+            .set_live_activity_registration(LiveActivityRegistrationInput {
+                host_id: "host-1".to_owned(),
+                route_key,
+                activity_token: None,
+                started_at_unix_ms: 1_000,
+            })
+            .await
+            .unwrap();
+        assert!(unbound.live_activity.is_none());
+        assert!(!unbound.sync_pending);
+
+        let expected_path = format!("/api/v1/devices/{device_id}/live-activity");
+        let recorded = calls.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![
+                ("PUT".to_owned(), expected_path.clone()),
+                ("DELETE".to_owned(), expected_path),
+            ]
+        );
     }
 }

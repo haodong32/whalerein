@@ -368,41 +368,24 @@ final class AppRuntime {
         let notificationCenter = environment.notificationCenter
         let notificationPreferences = environment.notificationPreferences
         let liveActivityProvider = environment.liveActivityProvider
-        let metadataStore = Self.makeNotificationMetadataStore(
-            environment: environment,
-            instanceId: environment.activeInstance?.id
-        )
-        metadataStore.hidesTitleOnLockScreen = notificationPreferences.hidesTitleOnLockScreen
-        let localNotifications = LocalNotificationCoordinator(
-            dependencies: LocalNotificationCoordinator.Dependencies(
-                center: notificationCenter,
-                preferences: notificationPreferences,
-                metadataStore: metadataStore,
-                log: appLog
-            )
-        )
-        let liveActivity = SessionLiveActivityCoordinator(
-            provider: liveActivityProvider,
-            preferences: notificationPreferences,
-            metadataStore: metadataStore,
-            log: appLog,
-            clock: { Date() }
-        )
         let settingsBridge = NotificationSettingsBridge()
-        let notificationSettings = Self.makeNotificationSettingsModel(
+        let notificationComponents = Self.makeNotificationIdentityComponents(
+            environment: environment,
+            instanceId: environment.activeInstance?.id,
+            center: notificationCenter,
             preferences: notificationPreferences,
-            localNotifications: localNotifications,
-            liveActivity: liveActivity,
-            settingsBridge: settingsBridge
+            liveActivityProvider: liveActivityProvider,
+            settingsBridge: settingsBridge,
+            appLog: appLog
         )
         self.notificationCenter = notificationCenter
         self.notificationPreferences = notificationPreferences
         self.liveActivityProvider = liveActivityProvider
-        self.notificationMetadataStore = metadataStore
-        self.localNotifications = localNotifications
-        self.liveActivity = liveActivity
+        self.notificationMetadataStore = notificationComponents.metadataStore
+        self.localNotifications = notificationComponents.localNotifications
+        self.liveActivity = notificationComponents.liveActivity
         self.notificationSettingsBridge = settingsBridge
-        self.notifications = notificationSettings
+        self.notifications = notificationComponents.notifications
         self.notificationRouting = .disabled
 
         // The shared builder is static because a designated initializer cannot
@@ -433,10 +416,7 @@ final class AppRuntime {
         // still needs this instance's running-delivery preference.
         forwardDefaultRunningDelivery()
         installCallbacks()
-        bridge?.onInstructionSent = { [weak self] in
-            guard let self, !self.environment.usesFixtures else { return }
-            self.notifications.offerPermissionPromptIfNeeded()
-        }
+        startNotificationIdentityObservation()
         self.notificationRouting = makeNotificationRouting()
         settingsBridge.onChange = { [weak self] in
             self?.notificationPreferencesDidChange()
@@ -468,6 +448,11 @@ final class AppRuntime {
         bridge?.onProjectionChanged = { [weak self] in
             guard let self, self.activationGeneration == generation else { return }
             self.projectionDidChange()
+        }
+        bridge?.onInstructionSent = { [weak self] in
+            guard let self, self.activationGeneration == generation,
+                  !self.environment.usesFixtures else { return }
+            self.notifications.offerPermissionPromptIfNeeded()
         }
         if let access = bridge?.shell?.access {
             applyCoreAccess(access)

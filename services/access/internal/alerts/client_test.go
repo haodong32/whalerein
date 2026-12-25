@@ -431,3 +431,24 @@ func TestHandleEnqueuesOnlyValidatedSignals(t *testing.T) {
 	var absent *Client
 	absent.Handle(context.Background(), "h", valid)
 }
+
+func TestNextReleasesOrderBackingArrayWhenDrained(t *testing.T) {
+	client := testClient(t, Config{BaseURL: "https://cloud", Token: "t"})
+	for _, ch := range []string{"a", "b", "c"} {
+		if !client.Enqueue(validSignal("h", strings.Repeat(ch, 32))) {
+			t.Fatalf("enqueue %s rejected", ch)
+		}
+	}
+	for i := 0; i < 3; i++ {
+		if _, ok := client.next(); !ok {
+			t.Fatalf("expected signal %d", i)
+		}
+	}
+	client.mu.Lock()
+	orderCap := cap(client.order)
+	orderNil := client.order == nil
+	client.mu.Unlock()
+	if !orderNil || orderCap != 0 {
+		t.Fatalf("order not released after drain: nil=%v cap=%d", orderNil, orderCap)
+	}
+}

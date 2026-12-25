@@ -97,6 +97,16 @@ final class SessionLiveActivityCoordinator {
         self.onPushToStartToken = onPushToStartToken
     }
 
+    /// Replaces the push-token callbacks after construction so cold-launch
+    /// assembly can wire them once `AppRuntime` is initialized.
+    func configurePushTokenCallbacks(
+        onPushToken: @escaping (LiveActivityPushToken) -> Void,
+        onPushToStartToken: @escaping (String) -> Void
+    ) {
+        self.onPushToken = onPushToken
+        self.onPushToStartToken = onPushToStartToken
+    }
+
     /// Subscribe to the push-to-start token. Safe to call once per coordinator.
     func startPushTokenObservation() {
         provider.observePushToStartTokenUpdates { [weak self] data in
@@ -202,15 +212,17 @@ final class SessionLiveActivityCoordinator {
     }
 
     /// Identity reset / sign-out / instance switch: nothing the previous
-    /// identity requested may survive.
-    func clearForIdentityReset() async {
+    /// identity requested may survive. Pass `notifyUnbound: false` when the
+    /// caller already cleared the device's Cloud push registration, so teardown
+    /// cannot race a redundant unbind against a new identity's bridge.
+    func clearForIdentityReset(notifyUnbound: Bool = true) async {
         let previous = tracked
         if let previous {
             provider.cancelPushTokenObservation(activityId: previous.activityId)
         }
         await provider.endAll(immediate: true, staleDate: staleDate(previous))
-        if let previous {
-            notifyUnbound(previous)
+        if notifyUnbound, let previous {
+            self.notifyUnbound(previous)
         }
         tracked = nil
         latest = nil

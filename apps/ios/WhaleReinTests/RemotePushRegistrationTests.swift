@@ -235,3 +235,129 @@ final class LiveActivityPushTokenForwardingTests: XCTestCase {
         }
     }
 }
+
+@MainActor
+final class NotificationRuntimeWiringTests: XCTestCase {
+    private var directory: URL!
+    private var center: SpyNotificationCenter!
+    private var provider: FakeLiveActivityProvider!
+    private var preferences: NotificationPreferencesStore!
+    private var metadataStore: NotificationMetadataStore!
+    private var suiteName: String!
+
+    override func setUpWithError() throws {
+        directory = try NotificationTestSupport.makeDirectory()
+        (preferences, _, suiteName) = NotificationTestSupport.makePreferences()
+        center = SpyNotificationCenter()
+        provider = FakeLiveActivityProvider()
+        metadataStore = NotificationTestSupport.makeMetadataStore(in: directory)
+    }
+
+    override func tearDownWithError() throws {
+        UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName)
+        try? FileManager.default.removeItem(at: directory)
+        directory = nil
+        center = nil
+        provider = nil
+        preferences = nil
+        metadataStore = nil
+        suiteName = nil
+    }
+
+    private func makeRuntime(
+        usesFixtures: Bool = false,
+        bridge: AppStateBridge? = nil
+    ) throws -> AppRuntime {
+        let config = try AppComposition.makeConfigurationStore(dataDirectory: directory)
+        let activeBridge = try bridge ?? AppStateBridge.scenario("sessions.multi-workspace")
+        let environment = AppEnvironment(
+            appVersion: "0.1.0-test",
+            dataDirectory: directory,
+            scenario: .normal,
+            clock: SystemClock(),
+            uuid: UUID.init,
+            configuration: config,
+            activeInstance: config.activeInstance,
+            usesFixtures: usesFixtures,
+            bridgeFactory: { _ in try AppStateBridge.scenario("sessions.multi-workspace") },
+            notificationCenter: center,
+            liveActivityProvider: provider,
+            notificationPreferences: preferences,
+            notificationMetadataStore: metadataStore
+        )
+        return AppRuntime(environment: environment, bridge: activeBridge)
+    }
+
+    func testColdLaunchStartsPushToStartObservationAndWiresTokens() async throws {
+        let runtime = try makeRuntime()
+        XCTAssertEqual(provider.pushToStartObservationCount, 1)
+
+        provider.emitPushToStartToken(Data([0xca, 0xfe]))
+        await drainMainActor()
+        XCTAssertEqual(runtime.remotePushToStartToken, "cafe")
+    }
+
+    func testInstallCallbacksRewiresOnInstructionSentAfterBridgeReplacement() throws {
+        let runtime = try makeRuntime(usesFixtures: false)
+        XCTAssertNotNil(runtime.bridge?.onInstructionSent)
+
+        let replacement = try AppStateBridge.scenario("sessions.multi-workspace")
+        XCTAssertNil(replacement.onInstructionSent)
+        runtime.bridge = replacement
+        runtime.installCallbacks()
+        XCTAssertNotNil(replacement.onInstructionSent)
+    }
+
+    func testCleanupCancelsNotificationsTaskAndClearsPendingFlag() throws {
+        let runtime = try makeRuntime()
+        runtime.notificationsDidChange()
+        XCTAssertNotNil(runtime.notificationsTask)
+        XCTAssertTrue(runtime.notificationsPending)
+
+        runtime.cleanupIdentityScopedNotifications()
+        XCTAssertNil(runtime.notificationsTask)
+        XCTAssertFalse(runtime.notificationsPending)
+    }
+
+    func testDisablingAlertsWhileLiveActivitiesEnabledKeepsRemoteRegistration() async throws {
+        let runtime = try makeRuntime()
+        let delegate = AppDelegate()
+        runtime.installNotificationDelegate(delegate)
+        preferences.alertsEnabled = true
+        preferences.liveActivitiesEnabled = true
+        center.status = .authorized
+        runtime.handleRemoteDeviceToken("0011aabb")
+        await drainMainActor()
+
+        // Turning off alerts alone must not clear the registration when Live
+        // Activities are still enabled.
+        preferences.alertsEnabled = false
+        runtime.notificationPreferencesDidChange()
+        await drainMainActor()
+        XCTAssertTrue(runtime.notificationsAuthorized)
+        XCTAssertEqual(provider.endAllCalls.count, 0)
+
+        // Turning off Live Activities as well disables them.
+        preferences.liveActivitiesEnabled = false
+        runtime.notificationPreferencesDidChange()
+        await drainMainActor()
+        XCTAssertEqual(provider.endAllCalls, [true])
+    }
+
+    func testSwitchInstanceRunsNotificationsDidFinishLaunchRestore() async throws {
+        let runtime = try makeRuntime()
+        center.status = .authorized
+        XCTAssertFalse(runtime.notificationsAuthorized)
+
+        let error = await runtime.switchInstance(id: "standalone")
+        XCTAssertNil(error)
+        XCTAssertTrue(runtime.notificationsAuthorized)
+        XCTAssertEqual(provider.pushToStartObservationCount, 2)
+    }
+
+    private func drainMainActor() async {
+        for _ in 0..<10 {
+            await Task.yield()
+        }
+    }
+}

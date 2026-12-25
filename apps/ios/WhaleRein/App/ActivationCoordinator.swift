@@ -410,6 +410,9 @@ final class ActivationCoordinator {
         runtime.forwardDefaultRunningDelivery()
         rebuildActivationModels(for: target, bridge: newBridge)
         await runtime.launchRestore()
+        if generation == runtime.activationGeneration {
+            await runtime.notificationsDidFinishLaunchRestore()
+        }
         runtime.systemLifecycle.reconcileSceneAfterRuntimeReplacement(generation: generation)
         return nil
     }
@@ -437,6 +440,7 @@ final class ActivationCoordinator {
             runtime.scenarioTransitionFailed = true
             return false
         }
+        runtime.cleanupIdentityScopedNotifications()
         runtime.bridge?.closeConversation()
         runtime.bridge?.stopHostMonitor()
         runtime.activationGeneration &+= 1
@@ -444,6 +448,7 @@ final class ActivationCoordinator {
         let generation = runtime.activationGeneration
         clearActivationScopedPresentation()
         runtime.bridge = newBridge
+        runtime.reconfigureNotificationIdentity()
         runtime.conversation = nil
         runtime.didBootstrap = false
         runtime.didFinishLaunchRestore = false

@@ -26,9 +26,10 @@ struct NotificationMetadataEntry: Codable, Equatable, Sendable {
 /// trim each instance to `maximumEntriesPerInstance` by `updatedAt`.
 ///
 /// An injected `containerURL` is used verbatim (unit tests pass a temporary
-/// directory); when it is nil the store resolves the default App Group
-/// container, and when no container exists (Mac Catalyst) reads are empty and
-/// writes are no-ops.
+/// directory; the app runtime passes the channel-specific App Group container).
+/// When `containerURL` is nil (missing App Group container or Mac Catalyst),
+/// reads are empty and writes are no-ops so one build channel never falls back
+/// into another channel's container.
 final class NotificationMetadataStore {
     static let schemaVersion = 1
     static let maximumEntriesPerInstance = 200
@@ -69,9 +70,6 @@ final class NotificationMetadataStore {
         self.instanceId = instanceId
         self.clock = clock
         self.directoryURL = containerURL
-            ?? fileManager.containerURL(
-                forSecurityApplicationGroupIdentifier: Self.appGroupIdentifier
-            )
     }
 
     /// Absolute JSON path, or nil when no container is available.

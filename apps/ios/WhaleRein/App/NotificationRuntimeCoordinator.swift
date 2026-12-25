@@ -128,43 +128,93 @@ extension AppRuntime {
         )
     }
 
-    /// Rebuilds the identity-scoped pieces after an instance switch. Preferences,
-    /// the center seam and the Live Activity provider stay device-scoped.
-    func reconfigureNotificationIdentity() {
-        let metadataStore = Self.makeNotificationMetadataStore(
+    /// Identity-scoped notification collaborators built identically on cold
+    /// launch and after an instance switch.
+    struct NotificationIdentityComponents {
+        let metadataStore: NotificationMetadataStore
+        let localNotifications: LocalNotificationCoordinator
+        let liveActivity: SessionLiveActivityCoordinator
+        let notifications: NotificationSettingsModel
+    }
+
+    static func makeNotificationIdentityComponents(
+        environment: AppEnvironment,
+        instanceId: String?,
+        center: any NotificationCenterProviding,
+        preferences: NotificationPreferencesStore,
+        liveActivityProvider: any LiveActivityProviding,
+        settingsBridge: NotificationSettingsBridge,
+        appLog: AppLog
+    ) -> NotificationIdentityComponents {
+        let metadataStore = makeNotificationMetadataStore(
             environment: environment,
-            instanceId: activeInstance?.id
+            instanceId: instanceId
         )
-        metadataStore.hidesTitleOnLockScreen = notificationPreferences.hidesTitleOnLockScreen
-        notificationMetadataStore = metadataStore
-        localNotifications = LocalNotificationCoordinator(dependencies:
-            LocalNotificationCoordinator.Dependencies(
-                center: notificationCenter,
-                preferences: notificationPreferences,
+        metadataStore.hidesTitleOnLockScreen = preferences.hidesTitleOnLockScreen
+        let localNotifications = LocalNotificationCoordinator(
+            dependencies: LocalNotificationCoordinator.Dependencies(
+                center: center,
+                preferences: preferences,
                 metadataStore: metadataStore,
                 log: appLog
             )
         )
-        liveActivity = SessionLiveActivityCoordinator(
+        let liveActivity = SessionLiveActivityCoordinator(
             provider: liveActivityProvider,
-            preferences: notificationPreferences,
+            preferences: preferences,
             metadataStore: metadataStore,
             log: appLog,
-            clock: { Date() },
+            clock: { Date() }
+        )
+        let notifications = makeNotificationSettingsModel(
+            preferences: preferences,
+            localNotifications: localNotifications,
+            liveActivity: liveActivity,
+            settingsBridge: settingsBridge
+        )
+        return NotificationIdentityComponents(
+            metadataStore: metadataStore,
+            localNotifications: localNotifications,
+            liveActivity: liveActivity,
+            notifications: notifications
+        )
+    }
+
+    /// Wires Live Activity push-token callbacks guarded by the current
+    /// activation generation and starts push-to-start observation. Shared by
+    /// cold launch and identity reconfiguration so both paths behave identically.
+    func startNotificationIdentityObservation() {
+        let generation = activationGeneration
+        liveActivity.configurePushTokenCallbacks(
             onPushToken: { [weak self] token in
-                self?.handleLiveActivityPushToken(token)
+                guard let self, self.activationGeneration == generation else { return }
+                self.handleLiveActivityPushToken(token)
             },
             onPushToStartToken: { [weak self] hex in
-                self?.handlePushToStartToken(hex)
+                guard let self, self.activationGeneration == generation else { return }
+                self.handlePushToStartToken(hex)
             }
         )
         liveActivity.startPushTokenObservation()
-        notifications = Self.makeNotificationSettingsModel(
+    }
+
+    /// Rebuilds the identity-scoped pieces after an instance switch. Preferences,
+    /// the center seam and the Live Activity provider stay device-scoped.
+    func reconfigureNotificationIdentity() {
+        let components = Self.makeNotificationIdentityComponents(
+            environment: environment,
+            instanceId: activeInstance?.id,
+            center: notificationCenter,
             preferences: notificationPreferences,
-            localNotifications: localNotifications,
-            liveActivity: liveActivity,
-            settingsBridge: notificationSettingsBridge
+            liveActivityProvider: liveActivityProvider,
+            settingsBridge: notificationSettingsBridge,
+            appLog: appLog
         )
+        notificationMetadataStore = components.metadataStore
+        localNotifications = components.localNotifications
+        liveActivity = components.liveActivity
+        notifications = components.notifications
+        startNotificationIdentityObservation()
         notificationOpenRouteKey = nil
         notificationOpenSession = nil
     }
@@ -176,17 +226,26 @@ extension AppRuntime {
     func notificationsDidChange() {
         notificationsPending = true
         guard notificationsTask == nil else { return }
+        let generation = activationGeneration
         notificationsTask = Task { @MainActor [weak self] in
-            while let self, self.notificationsPending {
+            while let self, !Task.isCancelled, self.activationGeneration == generation, self.notificationsPending {
                 self.notificationsPending = false
-                await self.processNotificationSnapshot()
+                await self.processNotificationSnapshot(generation: generation)
             }
-            self?.notificationsTask = nil
+            if let self, !Task.isCancelled, self.activationGeneration == generation {
+                self.notificationsTask = nil
+            }
         }
     }
 
-    private func processNotificationSnapshot() async {
-        guard let bridge, !isRevoked, !isAccessBlocked else { return }
+    private func processNotificationSnapshot(generation: UInt64) async {
+        guard !Task.isCancelled,
+              activationGeneration == generation,
+              let bridge,
+              !isRevoked,
+              !isAccessBlocked else {
+            return
+        }
         let activity = bridge.conversation?.activity
         if let activity {
             notificationOpenRouteKey = activity.routeKey
@@ -195,9 +254,11 @@ extension AppRuntime {
         let openRouteKey = notificationOpenRouteKey
         let appIsActive = scene.phase == .active
         let systemAuthorized = await isNotificationsAuthorized()
+        guard !Task.isCancelled, activationGeneration == generation else { return }
         notificationsAuthorized = systemAuthorized
         if !systemAuthorized {
             await clearPushRegistrationForSystemDenialIfNeeded()
+            guard !Task.isCancelled, activationGeneration == generation else { return }
         }
         // Single delivery: once Cloud push is registered and the system
         // permission is granted, the remote copy is authoritative and the
@@ -212,17 +273,21 @@ extension AppRuntime {
             hidesTitleOnLockScreen: notificationPreferences.hidesTitleOnLockScreen,
             remotePushEligible: remotePushEligible
         )
+        guard !Task.isCancelled, activationGeneration == generation else { return }
         await localNotifications.consume(
             alerts: alerts,
             openRouteKey: openRouteKey,
             appIsActive: appIsActive,
             remoteDeliveryReady: remoteDeliveryReady
         )
-        guard !alerts.isEmpty else { return }
+        guard !Task.isCancelled, activationGeneration == generation, !alerts.isEmpty else {
+            return
+        }
         // Core is the dedupe authority: acknowledging what the coordinator
         // consumed removes the events from the shell projection so a replayed
         // snapshot cannot post them again.
         for alert in alerts {
+            guard !Task.isCancelled, activationGeneration == generation else { return }
             await bridge.dispatchBestEffort(.ackSessionAlert(eventId: alert.eventId))
         }
     }
@@ -262,22 +327,19 @@ extension AppRuntime {
             guard let self else { return }
             if !self.notificationPreferences.liveActivitiesEnabled {
                 await self.liveActivity.disable()
-            } else {
-                await self.liveActivity.apply(
-                    projection: self.bridge?.conversation?.activity,
-                    hidesTitleOnLockScreen: self.notificationPreferences.hidesTitleOnLockScreen,
-                    remotePushEligible: self.liveActivityRemotePushEligible
-                )
             }
             if !self.notificationPreferences.alertsEnabled {
                 await self.localNotifications.acknowledgeAll()
+            }
+            if !self.notificationPreferences.alertsEnabled
+                && !self.notificationPreferences.liveActivitiesEnabled {
                 await self.clearPushRegistrationForMasterSwitch()
             } else {
                 await self.requestRemoteNotificationRegistrationIfAuthorized()
             }
             await self.notifications.refresh()
+            self.notificationsDidChange()
         }
-        notificationsDidChange()
     }
 
     // MARK: - Identity lifecycle
@@ -287,6 +349,9 @@ extension AppRuntime {
     /// coordinators are captured up front so a concurrent reconfigure cannot
     /// retarget this cleanup at the next identity.
     func cleanupIdentityScopedNotifications() {
+        notificationsTask?.cancel()
+        notificationsTask = nil
+        notificationsPending = false
         let liveActivity = liveActivity
         let localNotifications = localNotifications
         let metadataStore = notificationMetadataStore
@@ -302,7 +367,7 @@ extension AppRuntime {
             }
         }
         Task { @MainActor in
-            await liveActivity.clearForIdentityReset()
+            await liveActivity.clearForIdentityReset(notifyUnbound: false)
             await localNotifications.acknowledgeAll()
             try? metadataStore.removeAll()
         }
@@ -390,16 +455,6 @@ extension AppRuntime {
 
     // MARK: - Remote APNs registration
 
-    /// True when a started Live Activity can be refreshed through the Cloud:
-    /// Cloud instance, granted system permission and a confirmed push
-    /// registration. Standalone and denied-permission cases keep the card
-    /// local-only, so its stale deadline is the short window.
-    private var liveActivityRemotePushEligible: Bool {
-        guard !isRevoked, !isAccessBlocked else { return false }
-        guard activeInstance?.service == .cloud else { return false }
-        return notificationsAuthorized && (bridge?.shell?.push.registrationReady ?? false)
-    }
-
     private func isNotificationsAuthorized() async -> Bool {
         let status = await localNotifications.authorizationStatus
         return status == .authorized || status == .provisional || status == .ephemeral
@@ -472,6 +527,7 @@ extension AppRuntime {
     /// Bind or unbind the focused Live Activity for remote updates.
     func handleLiveActivityPushToken(_ token: LiveActivityPushToken) {
         guard let bridge else { return }
+        let generation = activationGeneration
         let action = RemotePushRegistration.liveActivityAction(
             hostId: token.hostId,
             sessionId: token.sessionId,
@@ -480,8 +536,8 @@ extension AppRuntime {
             startedAtUnixMs: token.startedAtUnixMs
         )
         Task { @MainActor [weak self] in
-            guard let self else { return }
-            await self.bridge?.dispatchBestEffort(action)
+            guard let self, self.activationGeneration == generation else { return }
+            await bridge.dispatchBestEffort(action)
             self.appLog.log(
                 .info,
                 .runtime,

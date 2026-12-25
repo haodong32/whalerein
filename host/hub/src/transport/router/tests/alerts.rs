@@ -347,3 +347,60 @@ async fn monitor_does_not_publish_without_a_transport_outbox() {
     router.enable_session_alerts();
     tokio::time::sleep(Duration::from_millis(50)).await;
 }
+
+#[tokio::test]
+async fn idle_run_phase_false_does_not_emit_spurious_completed() {
+    let (hub, router, _device, mut outbox) = fixture_with_outbox().await;
+    let adapter = attach_spec(&hub, shared_spec("reg-idle-false").with_runtime_phase("idle")).await;
+
+    router.enable_session_alerts_with(fast_config(Duration::from_millis(50)));
+    wait_for_background_watch(&adapter, "reg-idle-false").await;
+    expect_no_alert(&mut outbox, Duration::from_millis(60)).await;
+
+    // Repeated running: false while already idle must not emit a completed alert.
+    assert_eq!(
+        adapter.emit(
+            "reg-idle-false",
+            crate::SourceEvent::RunPhaseChanged {
+                session: native(),
+                running: false,
+            },
+        ),
+        1
+    );
+    expect_no_alert(&mut outbox, Duration::from_millis(80)).await;
+}
+
+#[tokio::test]
+async fn approval_update_is_not_dropped_when_read_running_blocks() {
+    let (hub, router, _device, mut outbox) = fixture_with_outbox().await;
+    let adapter = attach_spec(
+        &hub,
+        shared_spec("reg-state-blocked").with_runtime_phase("running"),
+    )
+    .await;
+
+    router.enable_session_alerts_with(SessionAlertConfig {
+        tick: Duration::from_millis(10),
+        running_throttle: Duration::from_millis(50),
+        query_timeout: Duration::from_millis(80),
+    });
+    wait_for_background_watch(&adapter, "reg-state-blocked").await;
+    expect_no_alert(&mut outbox, Duration::from_millis(60)).await;
+
+    // Block read_state so read_running would time out; approval updates only
+    // query attention counts and must still be published immediately.
+    let gate = crate::synthetic::Gate::new();
+    assert!(adapter.arm_state_gate("reg-state-blocked", gate.clone()));
+
+    let approval = approval_request(60_000);
+    assert!(adapter.set_approvals("reg-state-blocked", vec![approval.clone()]));
+    adapter.emit(
+        "reg-state-blocked",
+        crate::SourceEvent::ApprovalRequested(approval),
+    );
+    let awaiting = next_alert(&mut outbox).await;
+    assert_eq!(awaiting.phase, 2, "awaiting_approval");
+    assert_eq!(awaiting.pending_count, 1);
+    gate.release();
+}

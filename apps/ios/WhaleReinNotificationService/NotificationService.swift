@@ -31,6 +31,7 @@ final class NotificationService: UNNotificationServiceExtension {
             deliver(request.content)
             return
         }
+        bestAttempt = mutable
         guard let payload = WhalereinPushPayload.parse(userInfo: mutable.userInfo) else {
             // A foreign or malformed payload must not be rewritten.
             deliver(request.content)
@@ -53,7 +54,6 @@ final class NotificationService: UNNotificationServiceExtension {
             userInfo[Self.routeKeyKey] = payload.routeKey
             mutable.userInfo = userInfo
         }
-        bestAttempt = mutable
         deliver(mutable)
     }
 

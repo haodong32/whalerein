@@ -194,12 +194,15 @@ impl SessionAlertTracker {
         self.questions = questions;
     }
 
-    /// Record an authoritative run-phase transition.
-    pub(crate) fn note_running(&mut self, running: bool) {
+    /// Record an authoritative run-phase transition and return whether the
+    /// session was previously running.
+    pub(crate) fn note_running(&mut self, running: bool) -> bool {
+        let was_running = self.running;
         self.running = running;
         if running {
             self.last_ended_committed = None;
         }
+        was_running
     }
 
     /// Record the attempt outcome for the current turn.
@@ -457,8 +460,8 @@ async fn run_session_alert_watch(
         let now_ms = now_unix_ms();
         let signal = match event {
             SourceEvent::RunPhaseChanged { running, .. } => {
-                tracker.note_running(running);
-                if !running {
+                let was_running = tracker.note_running(running);
+                if !running && was_running {
                     tracker.note_turn_ended();
                 }
                 tracker.observe(now, now_ms)
@@ -475,9 +478,9 @@ async fn run_session_alert_watch(
             | SourceEvent::QuestionRequested(_)
             | SourceEvent::QuestionResolved { .. }
             | SourceEvent::QuestionsChanged { .. } => {
-                match read_alert_inputs(&attached, &native, config.query_timeout).await {
-                    Some(inputs) => {
-                        tracker.set_counts(inputs.approvals, inputs.questions);
+                match read_attention_counts(&attached, &native, config.query_timeout).await {
+                    Some((approvals, questions)) => {
+                        tracker.set_counts(approvals, questions);
                         tracker.observe(now, now_ms)
                     }
                     None => None,
@@ -503,16 +506,12 @@ async fn run_session_alert_watch(
     }
 }
 
-/// Read one consistent activity-input snapshot from the adapter.
-///
-/// Approval and question inventory calls are independent and bounded; a source
-/// that does not implement them contributes zero pending items instead of
-/// failing the whole read.
-async fn read_alert_inputs(
+/// Read pending approval and question counts independently of runtime state.
+async fn read_attention_counts(
     attached: &Arc<AttachedInstance>,
     native: &NativeSessionId,
     timeout: Duration,
-) -> Option<AlertInputs> {
+) -> Option<(u32, u32)> {
     let approvals =
         tokio::time::timeout(timeout, attached.connection.approvals(Some(native))).await;
     let approvals = match approvals {
@@ -527,6 +526,20 @@ async fn read_alert_inputs(
         Ok(Err(_)) => 0,
         Err(_) => return None,
     };
+    Some((approvals, questions))
+}
+
+/// Read one consistent activity-input snapshot from the adapter.
+///
+/// Approval and question inventory calls are independent and bounded; a source
+/// that does not implement them contributes zero pending items instead of
+/// failing the whole read.
+async fn read_alert_inputs(
+    attached: &Arc<AttachedInstance>,
+    native: &NativeSessionId,
+    timeout: Duration,
+) -> Option<AlertInputs> {
+    let (approvals, questions) = read_attention_counts(attached, native, timeout).await?;
     let running = read_running(attached, native, timeout).await?;
     Some(AlertInputs {
         approvals,

@@ -145,13 +145,10 @@ final class NotificationMetadataStoreTests: XCTestCase {
     }
 
     func testNoContainerDegradesToEmptyNoOpStore() throws {
-        // A nil container with no App Group resolves to the default group; when
-        // that is unavailable (Catalyst/unit tests) reads are empty and writes
-        // are ignored without throwing.
+        // A nil container must never fall back to the default App Group; it
+        // degrades to a no-op store so one channel never leaks into another.
         let store = NotificationMetadataStore(containerURL: nil, instanceId: "instance-a")
-        guard store.fileURL == nil else {
-            throw XCTSkip("An App Group container is available in this test host")
-        }
+        XCTAssertNil(store.fileURL)
         XCTAssertEqual(try store.load().count, 0)
         XCTAssertNoThrow(try store.upsert(entry(title: "A", updatedAt: 1), for: "route-a"))
         XCTAssertEqual(try store.load().count, 0)

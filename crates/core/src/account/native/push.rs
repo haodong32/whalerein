@@ -338,8 +338,13 @@ impl AccountClient {
                 push.clear();
             }
             push.account_scope = Some(scope);
+            let clearing = desired.is_none();
             push.registration = desired;
             push.registration_pending = true;
+            if clearing {
+                push.live_activity = None;
+                push.live_activity_pending = false;
+            }
             push.last_error_code = None;
             push.bump();
         })
@@ -468,13 +473,15 @@ impl AccountClient {
         let api = self.account_api()?;
 
         let registration = load_state(&self.secrets)?.push;
+        if (registration.registration_pending || registration.live_activity_pending)
+            && registration.account_scope.as_deref() != Some(scope.as_str())
+        {
+            // The journal belongs to another account; drop it instead of
+            // applying it under the wrong workspace.
+            self.clear_push_state_local()?;
+            return self.push_status();
+        }
         if registration.registration_pending {
-            if registration.account_scope.as_deref() != Some(scope.as_str()) {
-                // The journal belongs to another account; drop it instead of
-                // applying it under the wrong workspace.
-                self.clear_push_state_local()?;
-                return self.push_status();
-            }
             let result = match registration.registration.clone() {
                 Some(desired) => {
                     let wire = desired.wire()?;
@@ -1119,5 +1126,88 @@ mod tests {
         assert!(!fingerprint.contains("deadbeef"));
         assert_eq!(fingerprint, token_fingerprint("deadbeef"));
         assert_ne!(fingerprint, token_fingerprint("deadbeee"));
+    }
+
+    #[tokio::test]
+    async fn clear_push_registration_also_clears_stale_live_activity() {
+        let requests = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let requests_for_server = Arc::clone(&requests);
+        let server = MockServer::start(Arc::new(move |request| {
+            requests_for_server
+                .lock()
+                .unwrap()
+                .push((request.method.clone(), request.path.clone()));
+            MockResponse::empty(204)
+        }))
+        .await;
+        let root = tempfile::tempdir().unwrap();
+        let (client, secrets) = client_with_state(root.path(), &server).await;
+
+        client
+            .set_push_registration("device-1", Some(push_input(&token("55"))))
+            .await
+            .unwrap();
+        let binding = LiveActivityRegistrationInput {
+            host_id: "host-1".to_owned(),
+            route_key: "c".repeat(32),
+            activity_token: Some(token("66")),
+            started_at_unix_ms: 1_000,
+        };
+        let bound = client
+            .set_live_activity_registration("device-1", "", Some(binding))
+            .await
+            .unwrap();
+        assert!(bound.live_activity.is_some());
+
+        requests.lock().unwrap().clear();
+        let cleared = client
+            .set_push_registration("device-1", None)
+            .await
+            .unwrap();
+        assert!(cleared.registration.is_none());
+        assert!(cleared.live_activity.is_none());
+        assert!(!cleared.sync_pending);
+        let persisted = load_state(&secrets).unwrap().push;
+        assert!(persisted.live_activity.is_none());
+        assert!(!persisted.live_activity_pending);
+        assert_eq!(
+            requests.lock().unwrap().as_slice(),
+            &[(
+                "DELETE".to_owned(),
+                "/api/v1/devices/device-1/push-token".to_owned()
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn flush_drops_live_activity_only_journal_from_another_scope() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let counter_for_server = Arc::clone(&counter);
+        let server = MockServer::start(Arc::new(move |_request| {
+            counter_for_server.fetch_add(1, Ordering::SeqCst);
+            MockResponse::empty(204)
+        }))
+        .await;
+        let root = tempfile::tempdir().unwrap();
+        let (client, secrets) = client_with_state(root.path(), &server).await;
+
+        let mut state = load_state(&secrets).unwrap();
+        state.push.account_scope = Some("other-issuer\nother-subject\nother-workspace".to_owned());
+        state.push.registration_pending = false;
+        state.push.live_activity_pending = true;
+        state.push.live_activity = Some(DesiredLiveActivity {
+            host_id: "host-1".to_owned(),
+            route_key: "d".repeat(32),
+            activity_token: token("77"),
+            started_at_unix_ms: 1_000,
+        });
+        state.push.bump();
+        client.save(&state).unwrap();
+
+        let status = client.retry_push_registration("device-1").await.unwrap();
+        assert!(status.live_activity.is_none());
+        assert!(!status.sync_pending);
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
+        assert!(load_state(&secrets).unwrap().push.is_empty());
     }
 }

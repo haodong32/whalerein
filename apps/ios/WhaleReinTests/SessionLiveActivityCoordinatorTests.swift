@@ -399,6 +399,20 @@ final class SessionLiveActivityCoordinatorTests: XCTestCase {
         XCTAssertEqual(provider.cancelledPushTokenObservationIds, ["activity-1"])
     }
 
+    func testIdentityResetCanSuppressUnbindWhenCallerClearedRegistration() async {
+        await coordinator.apply(projection: running(), hidesTitleOnLockScreen: false)
+        provider.emitPushToken(activityId: "activity-1", token: Data([0x01]))
+        await drainMainActor()
+        let countBeforeReset = forwarded.count
+
+        await coordinator.clearForIdentityReset(notifyUnbound: false)
+        await drainMainActor()
+
+        XCTAssertEqual(provider.endAllCalls, [true])
+        XCTAssertEqual(provider.cancelledPushTokenObservationIds, ["activity-1"])
+        XCTAssertEqual(forwarded.count, countBeforeReset)
+    }
+
     func testReconcileSystemDismissalCancelsObservationAndUnbinds() async {
         await coordinator.apply(projection: running(), hidesTitleOnLockScreen: false)
         provider.emitPushToken(activityId: "activity-1", token: Data([0x01]))
