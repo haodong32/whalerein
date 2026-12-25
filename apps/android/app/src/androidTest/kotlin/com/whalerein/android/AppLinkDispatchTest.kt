@@ -23,13 +23,13 @@ class AppLinkDispatchTest {
         val diagnostics = RecordingDiagnosticSink()
         val router = AppLinkRouter(diagnostics)
         val valid = Uri.parse(
-            "https://app.whalerein.test/client/android/callback?code=abc&state=def&environment=local",
+            "https://app.local.whalerein.com/client/android/callback?code=abc&state=def&environment=local",
         )
         assertTrue(router.submitCallback(valid))
         assertEquals(valid.toString(), router.callback.value)
         assertFalse(router.submitCallback(Uri.parse("https://evil.example/client/android/callback")))
-        assertFalse(router.submitCallback(Uri.parse("http://app.whalerein.test/client/android/callback")))
-        assertFalse(router.submitCallback(Uri.parse("https://app.whalerein.test/other")))
+        assertFalse(router.submitCallback(Uri.parse("http://app.local.whalerein.com/client/android/callback")))
+        assertFalse(router.submitCallback(Uri.parse("https://app.local.whalerein.com/other")))
 
         // A recreated process receives the same Intent again; dispatch is idempotent.
         val intent = Intent(Intent.ACTION_VIEW, valid)

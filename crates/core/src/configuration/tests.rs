@@ -85,7 +85,7 @@ fn config_env_ac_05_catalog_validation_rejects_each_malformed_shape() {
     assert_eq!(
         invalid(mutate(
             &["environments", "local", "issuer"],
-            json!("https://app.whalerein.test/oidc")
+            json!("https://app.local.whalerein.com/oidc")
         ))
         .code(),
         "invalid_syntax"

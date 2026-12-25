@@ -561,7 +561,7 @@ class FakeDestinationWriter : DestinationWriter {
 
 class FakeCloudAuthPort : CloudAuthPort {
     override fun androidRedirectUri(environment: String): String =
-        "https://app.whalerein.test/client/android/callback"
+        "https://app.local.whalerein.com/client/android/callback"
 
     override suspend fun pendingAttempt(instance: InstanceId): Outcome<CloudAttempt?> =
         Outcome.Success(null)

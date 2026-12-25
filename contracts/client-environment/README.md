@@ -48,10 +48,11 @@ Version 1 document rules:
   them. A hostname never implies a mode.
 - Managed Access/WebSocket routes are not schema fields. `ws_url`,
   `access_url`, `region`, relay keys and similar fail as `unknown_field`.
-- `ca_provider` defaults to `system`; built-in `local` defaults to `mkcert`.
-  `mkcert` is only accepted for built-in `local`. `ca_file` is required for
-  provider `file` and resolves relative to the configuration file's parent
-  directory; `~` is expanded once.
+- `ca_provider` defaults to `system` (including built-in `local`, which uses a
+  publicly trusted `*.local.whalerein.com` certificate by default). `mkcert` is
+  still accepted for built-in `local` when a developer uses a local mkcert CA.
+  `ca_file` is required for provider `file` and resolves relative to the
+  configuration file's parent directory; `~` is expanded once.
 - Unknown fields, duplicate declarations, missing/non-integer/future versions
   are rejected. Absolute paths and URLs are validated without inferring
   anything from a hostname.

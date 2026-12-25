@@ -236,9 +236,6 @@ class AndroidCore private constructor(
                 ?: record.cloudCaPath?.let { path ->
                     File(path).takeIf(File::isFile)?.readText()
                 }
-                ?: return@withContext Outcome.Failure(
-                    CoreFailure("local_ca_required", "Local Cloud requires the development CA."),
-                )
         } else {
             null
         }

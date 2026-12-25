@@ -1135,7 +1135,7 @@ mod protocol_tests {
         assert!(AccountClient::http_client(CloudEnvironment::Local).is_ok());
         assert_eq!(
             AccountClient::new(CloudEnvironment::Local, "host").endpoint("hub/attempts"),
-            "https://app.whalerein.test/api/v1/client/hub/attempts"
+            "https://app.local.whalerein.com/api/v1/client/hub/attempts"
         );
     }
 

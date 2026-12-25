@@ -26,7 +26,7 @@ const ACCOUNT_SESSION: &str = "cloud-app-session";
 /// Fixed native callback registered for the iOS authorization-code flow.
 const IOS_REDIRECT_URI: &str = "whalerein://auth/callback";
 /// Fixed Android App Link callback for the pinned local native client.
-pub const ANDROID_REDIRECT_URI: &str = "https://app.whalerein.test/client/android/callback";
+pub const ANDROID_REDIRECT_URI: &str = "https://app.local.whalerein.com/client/android/callback";
 /// App Link callback registered on the staging console origin.
 const ANDROID_STAGING_REDIRECT_URI: &str =
     "https://app.staging.whalerein.com/client/android/callback";

@@ -133,7 +133,7 @@ pub(crate) fn parse_catalog(json: &str) -> Result<Catalog, ConfigurationError> {
         if entry.tls.ca_file.is_some() {
             return Err(ConfigurationError::CatalogInvalid);
         }
-        if (name == "local") != (provider == TlsProvider::Mkcert) {
+        if provider == TlsProvider::File || (name != "local" && provider != TlsProvider::System) {
             return Err(ConfigurationError::CatalogInvalid);
         }
     }
