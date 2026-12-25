@@ -6,12 +6,12 @@
       "id": "official-local",
       "label": "WhaleRein Cloud Local (testing only)",
       "mode": "account",
-      "api_origin": "https://app.whalerein.test",
-      "issuer": "https://auth.whalerein.test/oidc",
+      "api_origin": "https://app.local.whalerein.com",
+      "issuer": "https://auth.local.whalerein.com/oidc",
       "native_client_id": "whalerein-cli",
       "environment": "local",
       "tls": {
-        "ca_provider": "mkcert",
+        "ca_provider": "system",
         "ca_file": null
       }
     },

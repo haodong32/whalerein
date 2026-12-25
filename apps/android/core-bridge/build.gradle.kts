@@ -338,7 +338,7 @@ android {
         buildConfigField("String", "CORE_REVISION", "\"$coreRevision\"")
         buildConfigField("String", "CORE_VERSION", "\"$workspaceVersion\"")
         buildConfigField("String", "APP_VERSION", "\"$appVersion\"")
-        buildConfigField("String", "ANDROID_REDIRECT_URI", "\"https://app.whalerein.test/client/android/callback\"")
+        buildConfigField("String", "ANDROID_REDIRECT_URI", "\"https://app.local.whalerein.com/client/android/callback\"")
         manifestPlaceholders["whalereinCoreRevision"] = coreRevision
         manifestPlaceholders["whalereinCoreVersion"] = workspaceVersion
         manifestPlaceholders["whalereinAppVersion"] = appVersion

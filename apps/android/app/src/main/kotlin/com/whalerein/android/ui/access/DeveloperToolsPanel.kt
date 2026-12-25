@@ -80,7 +80,6 @@ fun DeveloperToolsPanel(
     val scope = rememberCoroutineScope()
     // Resolved during composition so the coroutine bodies below never call a
     // composable function from a non-composable scope.
-    val caRequiredMessage = stringResource(R.string.access_debug_ca_required)
     val cancelledMessage = stringResource(R.string.access_developer_environment_cancelled)
 
     Card(modifier = modifier.fillMaxWidth()) {
@@ -146,9 +145,6 @@ fun DeveloperToolsPanel(
                 onChooseCa = {
                     scope.launch {
                         developmentCaPem = platform?.documents?.openPem()
-                        if (developmentCaPem == null) {
-                            error = caRequiredMessage
-                        }
                     }
                 },
                 onApply = {

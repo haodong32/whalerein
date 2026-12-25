@@ -102,7 +102,7 @@
     <string name="access_debug_local">本地</string>
     <string name="access_debug_choose_ca">选择开发 CA</string>
     <string name="access_debug_ca_hint">已选择本地 Cloud 的开发 CA。</string>
-    <string name="access_debug_ca_required">本地 Cloud 需要先选择 mkcert 开发 CA 才能应用。</string>
+    <string name="access_debug_ca_required">本地 Cloud 默认使用系统证书信任；自定义开发 CA 为可选项。</string>
     <string name="access_debug_apply">应用并重启</string>
 
     <!-- Developer tools (compiled in for the debug and preview build types only). -->

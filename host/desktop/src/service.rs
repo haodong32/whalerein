@@ -816,8 +816,8 @@ OVHgG+hy6do2uQOy09l48IkmNlv6q9DNXDCkwYx9pPJmuAI3P9Mh7I5c0z4=
     #[test]
     fn each_environment_bakes_its_own_control_plane() {
         let local = CloudEnvironment::Local.catalog();
-        assert_eq!(local.api_origin, "https://app.whalerein.test");
-        assert_eq!(local.issuer, "https://auth.whalerein.test/oidc");
+        assert_eq!(local.api_origin, "https://app.local.whalerein.com");
+        assert_eq!(local.issuer, "https://auth.local.whalerein.com/oidc");
         assert_eq!(local.service, "official-local");
         let staging = CloudEnvironment::Staging.catalog();
         assert_eq!(staging.api_origin, "https://app.staging.whalerein.com");

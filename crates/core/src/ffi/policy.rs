@@ -80,7 +80,7 @@ mod tests {
     fn android_redirect_uri_tracks_the_cloud_environment() {
         assert_eq!(
             android_redirect_uri("local".into()),
-            "https://app.whalerein.test/client/android/callback"
+            "https://app.local.whalerein.com/client/android/callback"
         );
         assert_eq!(
             android_redirect_uri("staging".into()),

@@ -40,8 +40,9 @@ extension ServiceSelectionContext {
             configuration?.instances.first(where: { $0.isLocal })
         }
 
-        /// Local can be created only together with its imported mkcert root.
+        /// Local uses a publicly trusted `*.local.whalerein.com` certificate by
+        /// default; importing a custom CA is optional.
         func needsLocalImport(_ option: AppServiceOption) -> Bool {
-            option.kind == .createLocal && !(local?.hasCloudCA ?? false)
+            false
         }
 }

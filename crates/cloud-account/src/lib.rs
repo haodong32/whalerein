@@ -53,8 +53,8 @@ impl CloudEnvironment {
     pub fn catalog(self) -> CatalogEntry {
         match self {
             Self::Local => CatalogEntry {
-                api_origin: "https://app.whalerein.test",
-                issuer: "https://auth.whalerein.test/oidc",
+                api_origin: "https://app.local.whalerein.com",
+                issuer: "https://auth.local.whalerein.com/oidc",
                 service: "official-local",
             },
             Self::Staging => CatalogEntry {

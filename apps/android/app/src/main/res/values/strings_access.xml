@@ -102,7 +102,7 @@
     <string name="access_debug_local">Local</string>
     <string name="access_debug_choose_ca">Choose development CA</string>
     <string name="access_debug_ca_hint">Development CA selected for Local Cloud.</string>
-    <string name="access_debug_ca_required">Local Cloud requires the mkcert development CA before applying.</string>
+    <string name="access_debug_ca_required">Local Cloud uses system trust by default; importing a custom CA is optional.</string>
     <string name="access_debug_apply">Apply and restart</string>
 
     <!-- Developer tools (compiled in for the debug and preview build types only). -->

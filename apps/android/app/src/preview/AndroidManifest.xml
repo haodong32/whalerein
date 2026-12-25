@@ -15,7 +15,7 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data
-                    android:host="app.whalerein.test"
+                    android:host="app.local.whalerein.com"
                     android:path="/client/android/callback"
                     android:scheme="https" />
             </intent-filter>
