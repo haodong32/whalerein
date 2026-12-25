@@ -26,13 +26,15 @@ use tokio::sync::mpsc;
 
 use crate::app_state::backend::{
     AttachmentDescriptor, AttachmentRequest, BoxFuture, CoreBackend, HostMonitorSubscription,
-    RetainedOperation, RetainedOperations, SendFollowResult, SessionSubscription, ShellStatus,
+    LiveActivityRegistrationRequest, PushRegistrationRequest, RetainedOperation,
+    RetainedOperations, SendFollowResult, SessionSubscription, ShellStatus,
 };
 use crate::app_state::controller::{AppController, FixedClock};
 use crate::app_state::error::{AppError, AppResult, ErrorCode};
 use crate::app_state::snapshot::{
     CloudAccountProfile, CloudAccountSessionInfo, CloudAuthAttemptInfo, CloudConnectOutcome,
-    CloudDirectoryHostEntry, CloudHostAccess, CloudSnapshot, RecoverySignal, SessionRef,
+    CloudDirectoryHostEntry, CloudHostAccess, CloudSnapshot, PushLiveActivityView,
+    PushRegistrationView, PushSnapshot, RecoverySignal, SessionActivityPhase, SessionRef,
 };
 
 use std::sync::Arc;
@@ -65,6 +67,9 @@ pub struct Scenario {
     pub questions: Vec<QuestionBatchInfo>,
     pub active_session: Option<String>,
     pub running: bool,
+    /// Terminal phase of the seeded last turn, when the fixture models a
+    /// session whose most recent turn already finished.
+    pub last_turn_phase: Option<SessionActivityPhase>,
     pub now_unix_ms: i64,
     pub diagnostics_summary: String,
     /// Retained send and pending control/pairing operations seeded by a
@@ -160,6 +165,7 @@ impl AppController {
             app.conversation.open(&session);
             app.conversation
                 .apply_capabilities(state.capabilities.get(active).cloned(), state.running);
+            app.conversation.seed_last_turn_phase(state.last_turn_phase);
             let page = HistoryPage {
                 source: HistorySource::Online,
                 projection: "projection".to_owned(),

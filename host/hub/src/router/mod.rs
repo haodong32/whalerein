@@ -497,7 +497,10 @@ impl fmt::Debug for Hub {
 }
 
 mod actions;
+mod alerts;
 mod dispatch;
+
+pub(crate) use alerts::AlertTarget;
 
 pub(crate) struct ResolvedTarget {
     instance: InstanceRow,

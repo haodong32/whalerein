@@ -139,16 +139,24 @@ impl Queue {
     // across admission prevents a fast consumer from preceding the enqueue.
     pub(super) fn admission<'a>(&'a self, outbound: &mut Outbound) -> Admission<'a> {
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        let (envelope, preview) = match outbound {
-            Outbound::Event { envelope, .. } => (envelope, None),
+        let (bytes, preview) = match outbound {
+            Outbound::SessionAlert { signal } => (signal.encoded_len(), None),
+            Outbound::Event { envelope, .. } => (envelope.encoded_len(), None),
             Outbound::Live {
                 envelope, preview, ..
-            } => (envelope, preview.take()),
+            } => (
+                envelope.encoded_len(),
+                preview.take().map(|preview| {
+                    (
+                        self.capture.token("request", &frame_identity(envelope)),
+                        preview,
+                    )
+                }),
+            ),
         };
-        let bytes = envelope.encoded_len();
-        let preview = preview.map(|preview| Publication {
+        let preview = preview.map(|(request, preview)| Publication {
             capture: self.capture.clone(),
-            request: self.capture.token("request", &frame_identity(envelope)),
+            request,
             enqueued_at: monotonic_ns(),
             preview,
         });

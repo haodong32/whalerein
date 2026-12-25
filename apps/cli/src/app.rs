@@ -285,6 +285,19 @@ async fn execute(
             }
             completed(command, &controller.snapshot(StoreScope::Conversation))
         }
+        AppCommand::AckAlert { event_id } => {
+            if let Err(error) = controller
+                .dispatch(AppAction::AckSessionAlert {
+                    event_id: event_id.clone(),
+                })
+                .await
+            {
+                return failure(command, &error);
+            }
+            // The reminder lives in the Shell projection, so acknowledge and
+            // print it there. An unknown id is a safe no-op and still succeeds.
+            completed(command, &controller.snapshot(StoreScope::Shell))
+        }
         AppCommand::Watch { seconds } => watch(controller, *seconds, command, json, output).await,
     }
 }
@@ -924,6 +937,94 @@ mod tests {
             .iter()
             .any(|entry| { entry["id"] == "conversation.idle-ready" }));
         assert!(outcome.human.contains("conversation.idle-ready"));
+    }
+
+    /// Pins the CLI projection of the Core-owned activity contract: the phase
+    /// spelling, the deterministic 32-hex route key, every display label and
+    /// the focused session's title (never another session's title).
+    #[tokio::test]
+    async fn activity_scenarios_project_phase_route_key_and_labels() {
+        let mut output = Vec::new();
+        let outcome = run_scenario(
+            "activity.awaiting-approval",
+            &AppCommand::Snapshot {
+                store: AppStore::Conversation,
+            },
+            &command(),
+            true,
+            &mut output,
+        )
+        .await;
+        assert_eq!(outcome.exit, 0);
+        let data = outcome.data.expect("data");
+        assert_eq!(data["snapshot"]["store"], "conversation");
+        let activity = &data["snapshot"]["state"]["activity"];
+        assert_eq!(activity["phase"], "awaiting_approval");
+        let route_key = activity["route_key"].as_str().expect("route key");
+        assert_eq!(route_key.len(), 32, "route key must be truncated SHA-256");
+        assert!(
+            route_key
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+            "route key must be lowercase hex: {route_key}"
+        );
+        assert_eq!(activity["pending_count"], 1);
+        assert_eq!(activity["title"], "Ship the activity projection");
+        assert_eq!(activity["host_label"], "Local Host");
+        assert_eq!(activity["agent_label"], "DSH");
+        assert_eq!(activity["workspace_label"], "whalerein");
+        assert_eq!(
+            activity["session"]["session_id"], "session-activity",
+            "the projection must describe the focused session"
+        );
+
+        // A focused session never borrows another session's title.
+        let multi = run_scenario(
+            "activity.multi-session",
+            &AppCommand::Snapshot {
+                store: AppStore::Conversation,
+            },
+            &command(),
+            true,
+            &mut output,
+        )
+        .await;
+        assert_eq!(multi.exit, 0);
+        let data = multi.data.expect("data");
+        let activity = &data["snapshot"]["state"]["activity"];
+        assert_eq!(activity["session"]["session_id"], "session-activity");
+        assert_eq!(activity["title"], "Ship the activity projection");
+        assert_ne!(activity["title"], "Background flake hunt");
+    }
+
+    /// An unknown reminder id is a safe no-op: the command still succeeds with
+    /// the unchanged Shell projection and publishes nothing.
+    #[tokio::test]
+    async fn ack_alert_on_an_unknown_id_is_a_safe_noop() {
+        let controller = AppController::for_scenario("activity.running").expect("controller");
+        let before =
+            serde_json::to_value(controller.snapshot(StoreScope::Shell)).expect("snapshot");
+        let mut output = Vec::new();
+        let outcome = execute(
+            &controller,
+            "host-local",
+            &AppCommand::AckAlert {
+                event_id: "unknown-event".to_owned(),
+            },
+            &command(),
+            true,
+            &mut output,
+        )
+        .await;
+        assert_eq!(outcome.exit, 0);
+        let data = outcome.data.expect("data");
+        assert_eq!(data["snapshot"]["store"], "shell");
+        assert_eq!(data["snapshot"]["state"]["session_alerts"], json!([]));
+        assert_eq!(
+            data["snapshot"], before,
+            "an unknown id must leave the projection untouched"
+        );
+        assert!(outcome.human.contains("auth:"));
     }
 
     #[tokio::test]

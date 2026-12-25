@@ -52,11 +52,13 @@ final class SessionRoutingCoordinator {
                 )
             }
         }
+        runtime.noteConversationOpened(hostId: hostId, sessionId: sessionId)
     }
 
     func closeConversation() {
         runtime.conversation = nil
         runtime.deferredForegroundOpen = nil
+        runtime.noteConversationClosed()
         runtime.bridge?.closeConversation()
     }
 
@@ -231,6 +233,18 @@ final class SessionRoutingCoordinator {
         if CloudSignInModel.isCloudCallback(url) {
             guard generation == runtime.activationGeneration else { return }
             await runtime.cloudSignIn?.receiveCallback(url)
+            return
+        }
+        // A session deep link (for example one tapped from a Live Activity)
+        // maps onto the same `pendingDeepLink` path a notification tap uses.
+        if let route = DeepLinkRoute(url: url) {
+            guard generation == runtime.activationGeneration else { return }
+            switch route.target {
+            case let .session(hostId, sessionId):
+                runtime.handleDeepLink(
+                    .openSession(hostId: hostId, sessionId: sessionId, focus: nil)
+                )
+            }
             return
         }
         guard InvitationParser.isPairingRoute(url) else {

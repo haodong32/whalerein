@@ -34,6 +34,8 @@ pub(crate) struct AppState {
     pub session_management: session_management::SessionManagementStore,
     pub attachments: attachments::AttachmentStore,
     pub diagnostics: diagnostics::DiagnosticsStore,
+    /// Reconciliation state for the session activity projection.
+    pub activity: crate::app_state::activity::ActivityTracker,
     /// Monotonic identity fence, advanced by [`AppState::reset_identity`].
     identity_epoch: IdentityEpoch,
 }
@@ -99,12 +101,14 @@ impl AppState {
             session_management,
             attachments,
             diagnostics,
+            activity,
             identity_epoch: _,
         } = self;
         shell.reset_identity();
         session_list.reset_identity();
         session_management.reset_identity();
         attachments.reset_identity();
+        activity.reset();
         // Diagnostics holds one redacted capture chosen by the user, not a
         // signed-in projection, so an identity reset leaves it intact.
         let _ = diagnostics;
@@ -357,17 +361,20 @@ impl AppState {
             self.close_conversation();
         }
         let AppState {
-            shell: _,
+            shell,
             session_list,
             conversation: _,
             session_management,
             attachments,
             diagnostics,
+            activity,
             identity_epoch: _,
         } = self;
+        shell.clear_hosts(removed_hosts);
         session_list.clear_hosts(removed_hosts);
         session_management.clear_hosts(removed_hosts);
         attachments.clear_hosts(removed_hosts);
+        activity.clear_hosts(removed_hosts);
         // Diagnostics holds one redacted capture chosen by the user, not a
         // Host-scoped projection.
         let _ = diagnostics;
@@ -478,6 +485,7 @@ mod tests {
             session_management: _,
             attachments: _,
             diagnostics: _,
+            activity: _,
             identity_epoch: _,
         } = &state;
 

@@ -426,6 +426,10 @@ struct Runtime {
     attachment_open_count: AtomicUsize,
     attachment_close_count: AtomicUsize,
     watchers: Mutex<Vec<mpsc::Sender<SourceEvent>>>,
+    /// Pending approvals/questions currently reported by inventory reads. The
+    /// fixture can replace them to model a desktop user resolving one.
+    approvals: Mutex<Vec<ApprovalRequest>>,
+    questions: Mutex<Vec<QuestionRequest>>,
     sessions: Mutex<Vec<SessionSummary>>,
     inventory_mode: Mutex<InventoryMode>,
     list_gate: Mutex<Option<Gate>>,
@@ -439,6 +443,9 @@ struct Runtime {
 
 impl Runtime {
     fn new(spec: SyntheticInstanceSpec, incarnation: &str) -> Self {
+        // Clone before `spec` moves into the runtime.
+        let pending_approvals = spec.approvals.clone();
+        let pending_questions = spec.questions.clone();
         let guards = spec
             .approvals
             .iter()
@@ -468,6 +475,8 @@ impl Runtime {
             attachment_open_count: AtomicUsize::new(0),
             attachment_close_count: AtomicUsize::new(0),
             watchers: Mutex::new(Vec::new()),
+            approvals: Mutex::new(pending_approvals),
+            questions: Mutex::new(pending_questions),
             resolved: Mutex::new(HashSet::new()),
             answered: Mutex::new(HashSet::new()),
         }
@@ -527,6 +536,38 @@ impl SyntheticAdapter {
             Err(mpsc::error::TrySendError::Closed(_)) => false,
         });
         guard.len()
+    }
+
+    /// Number of live watch streams for one instance. Tests use it to wait
+    /// until a background detector has attached its own watch.
+    pub fn watcher_count(&self, registration: &str) -> usize {
+        self.runtime(registration)
+            .map(|runtime| runtime.lock().len())
+            .unwrap_or(0)
+    }
+
+    /// Replace the pending approval inventory reported for one instance.
+    pub fn set_approvals(&self, registration: &str, approvals: Vec<ApprovalRequest>) -> bool {
+        let Some(runtime) = self.runtime(registration) else {
+            return false;
+        };
+        *runtime
+            .approvals
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = approvals;
+        true
+    }
+
+    /// Replace the pending question inventory reported for one instance.
+    pub fn set_questions(&self, registration: &str, questions: Vec<QuestionRequest>) -> bool {
+        let Some(runtime) = self.runtime(registration) else {
+            return false;
+        };
+        *runtime
+            .questions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = questions;
+        true
     }
 
     /// Change the phase subsequent `read_state` calls report for one instance.
@@ -1027,14 +1068,24 @@ impl AgentConnection for SyntheticConnection {
         if let Some(error) = self.runtime.spec.approval_list_error {
             return Err(error());
         }
-        Ok(self.runtime.spec.approvals.clone())
+        Ok(self
+            .runtime
+            .approvals
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone())
     }
 
     async fn questions(
         &self,
         _session: Option<&NativeSessionId>,
     ) -> Result<Vec<QuestionRequest>, AdapterError> {
-        Ok(self.runtime.spec.questions.clone())
+        Ok(self
+            .runtime
+            .questions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone())
     }
 
     #[cfg(test)]

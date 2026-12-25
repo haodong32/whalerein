@@ -50,9 +50,12 @@ type Handlers struct {
 	Ready       func(ctx context.Context, hostID string, ready *whalereinv1.HostReady) error
 	VerifyReady func(ctx context.Context, hostID string, ready *whalereinv1.HostReady) error
 	RememberKey func(ctx context.Context, hostID string, publicKey []byte) error
-	Query       QueryHandler
-	SelfStatus  SelfStatusHandler
-	RequestLane RequestLaneHandler
+	// SessionAlert consumes one validated Host session transition. It must
+	// hand the signal to the bounded Cloud forwarder and never block.
+	SessionAlert func(ctx context.Context, hostID string, signal *whalereinv1.SessionAlertSignal)
+	Query        QueryHandler
+	SelfStatus   SelfStatusHandler
+	RequestLane  RequestLaneHandler
 }
 
 // RelayConfig configures application-layer relay behavior on a Server.
@@ -204,6 +207,8 @@ func (s *Server) handleRelayMessage(message ServerMessage) {
 			s.handleEvent(parsed.HostID, message.Body)
 		case VerbSelfStatusReply:
 			s.handleSelfStatusReply(parsed.HostID, message)
+		case VerbAlerts:
+			s.handleSessionAlert(parsed.HostID, message)
 		}
 	case ChannelDevice:
 		switch parsed.Verb {
@@ -276,6 +281,38 @@ func (s *Server) handleSelfStatusReply(hostID string, message ServerMessage) {
 	if !handler.Complete(ctx, hostID, &result) {
 		s.logger.Debug("self-status reply had no matching waiter")
 	}
+}
+
+// handleSessionAlert consumes one desensitized Host session transition. The
+// frame was already acknowledged as a reliable publish only after the epoch and
+// body shape were validated, so Access forwards metadata and never reads
+// conversation content. Forwarding is bounded and asynchronous: the handler
+// returns after enqueueing, so a slow Cloud can never block the data plane.
+func (s *Server) handleSessionAlert(hostID string, message ServerMessage) {
+	handler := s.inbound().SessionAlert
+	if handler == nil {
+		s.relay.metrics.RouteError()
+		return
+	}
+	var signal whalereinv1.SessionAlertSignal
+	if err := proto.Unmarshal(message.Body, &signal); err != nil {
+		s.relay.metrics.RouteError()
+		s.logger.Warn("session alert decode failed", "host", s.relay.masker.Host(hostID))
+		return
+	}
+	if !s.requireRelayEpoch("alerts", hostID, signal.GetRelayVersion()) {
+		return
+	}
+	if signal.GetHostId() != hostID || !validSessionAlertBody(&signal) {
+		s.relay.metrics.RouteError()
+		s.logger.Warn("session alert scope mismatch", "host", s.relay.masker.Host(hostID))
+		return
+	}
+	// The handler only enqueues; the timeout bounds even a pathological handler
+	// so the read loop cannot be held open by application work.
+	ctx, cancel := context.WithTimeout(s.baseContext(), 2*time.Second)
+	defer cancel()
+	handler(ctx, hostID, &signal)
 }
 
 func (s *Server) handleResult(hostID string, message ServerMessage) {

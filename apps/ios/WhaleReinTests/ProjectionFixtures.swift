@@ -11,6 +11,13 @@ import WhaleReinMobile
 enum ProjectionFixtures {
     static func shell(
         revision: UInt64 = 1,
+        push: PushSnapshot = PushSnapshot(
+            registration: nil,
+            syncPending: false,
+            lastErrorCode: nil,
+            liveActivity: nil,
+            registrationReady: false
+        ),
         auth: AuthState = .paired,
         access: AccessState = .none,
         hosts: [HostRow] = [],
@@ -28,10 +35,12 @@ enum ProjectionFixtures {
         remoteSignoutPending: Bool = false,
         deviceAccessState: InstanceDeviceAccess = .ready,
         cloud: CloudSnapshot = .empty,
-        pairing: PairingSnapshot = PairingSnapshot(loading: false, prompt: nil, outcome: nil)
+        pairing: PairingSnapshot = PairingSnapshot(loading: false, prompt: nil, outcome: nil),
+        sessionAlerts: [SessionAlertEvent] = []
     ) -> ShellSnapshot {
         ShellSnapshot(
             revision: revision,
+            push: push,
             auth: auth,
             access: access,
             hosts: hosts,
@@ -62,7 +71,8 @@ enum ProjectionFixtures {
             retainedOperations: [],
             pendingOperations: [],
             cachedMessage: nil,
-            lastReadMessage: nil
+            lastReadMessage: nil,
+            sessionAlerts: sessionAlerts
         )
     }
 

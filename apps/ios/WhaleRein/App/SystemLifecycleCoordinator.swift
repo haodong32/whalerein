@@ -83,12 +83,14 @@ final class SystemLifecycleCoordinator {
             let bridge = self.runtime.bridge
             await bridge?.pauseConversation()
             await bridge?.stopHostMonitorAndWait()
+            await runtime.notificationsSceneDidLeaveForeground()
         case .active:
             if transition.resumesObservation {
                 resumeAfterBackground(transition)
             }
             guard runtime.scene.isCurrent(transition) else { return }
             await reconcileDeferredNetworkPathChange()
+            await runtime.notificationsSceneDidBecomeActive()
         }
     }
 

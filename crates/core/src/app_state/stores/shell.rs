@@ -4,13 +4,14 @@ use std::collections::{HashMap, HashSet};
 
 use crate::api::{ConnectionSnapshot, HostInfo};
 
+use crate::app_state::activity::MAX_PENDING_ALERTS;
 use crate::app_state::backend::{RetainedOperation, RetainedOperations, ShellStatus};
 use crate::app_state::error::AppError;
 use crate::app_state::snapshot::{
     AccessState, AppCachedMessageEvidence, AppMessageRead, AppPairingOutcome, AppPairingPrompt,
     AppRetainedOperation, AuthState, HostConnectionState, HostRow, InstanceAccountState,
-    InstanceDeviceAccess, InstanceServiceKind, LastSessionRef, RecoverySignal,
-    RetainedOperationKind, SessionRef, ShellLandingState, ShellSnapshot,
+    InstanceDeviceAccess, InstanceServiceKind, LastSessionRef, PushSnapshot, RecoverySignal,
+    RetainedOperationKind, SessionAlertEvent, SessionRef, ShellLandingState, ShellSnapshot,
 };
 use crate::app_state::stores::cloud::CloudStore;
 use crate::app_state::stores::conversation::command_view;
@@ -64,6 +65,11 @@ struct ShellIdentity {
     pending_operations: Vec<AppRetainedOperation>,
     cached_message: Option<AppCachedMessageEvidence>,
     last_read_message: Option<AppMessageRead>,
+    /// Pending activity reminders, oldest first, bounded to
+    /// [`MAX_PENDING_ALERTS`]. Identity-scoped so an identity reset clears them.
+    session_alerts: Vec<SessionAlertEvent>,
+    /// Remote push and Live Activity registration projection.
+    push: PushSnapshot,
     cloud: CloudStore,
     pairing: PairingStore,
 }
@@ -201,6 +207,8 @@ impl ShellStore {
             pending_operations: id.pending_operations.clone(),
             cached_message: id.cached_message.clone(),
             last_read_message: id.last_read_message.clone(),
+            session_alerts: id.session_alerts.clone(),
+            push: id.push.clone(),
         }
     }
 
@@ -274,6 +282,15 @@ impl ShellStore {
             return ShellLandingState::SignedIn;
         }
         ShellLandingState::Unpaired
+    }
+
+    /// Replace the remote push projection with an action result.
+    pub(crate) fn apply_push(&mut self, push: PushSnapshot) {
+        if self.identity.push == push {
+            return;
+        }
+        self.identity.push = push;
+        self.bump();
     }
 
     /// Replace both local journal projections.
@@ -519,6 +536,9 @@ impl ShellStore {
         id.account_state = status.account_state;
         id.remote_signout_pending = status.remote_signout_pending;
         id.device_access = status.device_access;
+        if id.push != status.push {
+            id.push = status.push;
+        }
         self.env.service = status.service;
         self.env.config_path = status.config_path;
         self.env.data_dir = status.data_dir;
@@ -776,6 +796,52 @@ impl ShellStore {
             .hosts
             .iter()
             .any(|host| host.host_id == host_id)
+    }
+
+    /// One authorized Host row, when this identity knows it.
+    pub(crate) fn host(&self, host_id: &str) -> Option<&HostRow> {
+        self.identity
+            .hosts
+            .iter()
+            .find(|host| host.host_id == host_id)
+    }
+
+    /// Pending activity reminders, oldest first.
+    pub(crate) fn session_alerts(&self) -> &[SessionAlertEvent] {
+        &self.identity.session_alerts
+    }
+
+    /// Replace the pending reminders, trimming the oldest beyond the bound.
+    ///
+    /// Returns `true` only when the projection changed so callers can keep the
+    /// shell revision honest.
+    pub(crate) fn replace_session_alerts(&mut self, mut next: Vec<SessionAlertEvent>) -> bool {
+        if next.len() > MAX_PENDING_ALERTS {
+            let excess = next.len() - MAX_PENDING_ALERTS;
+            next.drain(..excess);
+        }
+        if next == self.identity.session_alerts {
+            return false;
+        }
+        self.identity.session_alerts = next;
+        self.bump();
+        true
+    }
+
+    /// Drop reminders belonging to removed Hosts.
+    pub(crate) fn clear_hosts(&mut self, removed_hosts: &[String]) -> bool {
+        if removed_hosts.is_empty() {
+            return false;
+        }
+        let before = self.identity.session_alerts.len();
+        self.identity
+            .session_alerts
+            .retain(|alert| !removed_hosts.contains(&alert.session.host_id));
+        if self.identity.session_alerts.len() == before {
+            return false;
+        }
+        self.bump();
+        true
     }
 
     /// Drop Cloud-derived provenance on every Host after an account change or

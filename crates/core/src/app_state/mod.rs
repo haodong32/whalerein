@@ -28,6 +28,7 @@
 // `WhaleReinMobile` scaffolding lives at the crate root so the derives can use
 // `crate::UniFfiTag`; both components still share one archive and XCFramework.
 mod action;
+mod activity;
 mod backend;
 mod controller;
 mod delta;

@@ -31,6 +31,12 @@ pub struct ScenarioBackend {
     created_sessions: Mutex<HashMap<String, SessionSummary>>,
     /// Pending-operation status after an explicit recovery, keyed by id.
     recovered_operations: Mutex<HashMap<String, String>>,
+    /// Remote push registration projection scripted by the last action.
+    push: Mutex<PushSnapshot>,
+    /// Number of registration sync attempts the controller issued.
+    push_sync_attempts: std::sync::atomic::AtomicUsize,
+    /// Number of cleanup requests the controller issued.
+    push_cleanups: std::sync::atomic::AtomicUsize,
 }
 
 /// Optional scripted behavior layered on the deterministic scenario data.
@@ -177,6 +183,9 @@ impl ScenarioBackend {
             host_catalog_reads: std::sync::atomic::AtomicUsize::new(0),
             created_sessions: Mutex::new(HashMap::new()),
             recovered_operations: Mutex::new(HashMap::new()),
+            push: Mutex::new(PushSnapshot::default()),
+            push_sync_attempts: std::sync::atomic::AtomicUsize::new(0),
+            push_cleanups: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -211,6 +220,22 @@ impl ScenarioBackend {
 
     pub fn scenario(&self) -> &Scenario {
         &self.scenario
+    }
+
+    /// Current remote push projection.
+    pub fn push_snapshot(&self) -> PushSnapshot {
+        self.push.lock().expect("push").clone()
+    }
+
+    /// Number of registration sync attempts the controller issued.
+    pub fn push_sync_attempts(&self) -> usize {
+        self.push_sync_attempts
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Number of push cleanup requests the controller issued.
+    pub fn push_cleanups(&self) -> usize {
+        self.push_cleanups.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Number of Host-level model-catalog reads issued through this backend.
@@ -440,6 +465,81 @@ impl CoreBackend for ScenarioBackend {
     }
 
     fn stop_host_monitor(&self) -> BoxFuture<'_, CoreResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn set_push_registration(
+        &self,
+        registration: PushRegistrationRequest,
+    ) -> BoxFuture<'_, CoreResult<PushSnapshot>> {
+        self.push_sync_attempts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut push = self.push.lock().expect("push");
+        push.registration =
+            registration
+                .device_token
+                .as_deref()
+                .map(|token| PushRegistrationView {
+                    platform: registration.platform,
+                    bundle_id: registration.bundle_id.clone(),
+                    environment: registration.environment,
+                    has_device_token: !token.is_empty(),
+                    has_push_to_start_token: registration
+                        .push_to_start_token
+                        .as_deref()
+                        .is_some_and(|token| !token.is_empty()),
+                    device_token_fingerprint: "scenario0".to_owned(),
+                    preferences: registration.preferences,
+                });
+        push.sync_pending = false;
+        push.last_error_code = None;
+        push.registration_ready = push.registration.is_some();
+        let status = push.clone();
+        Box::pin(async move { Ok(status) })
+    }
+
+    fn clear_push_registration(&self) -> BoxFuture<'_, CoreResult<PushSnapshot>> {
+        self.push_sync_attempts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *self.push.lock().expect("push") = PushSnapshot::default();
+        Box::pin(async { Ok(PushSnapshot::default()) })
+    }
+
+    fn set_live_activity_registration(
+        &self,
+        binding: LiveActivityRegistrationRequest,
+    ) -> BoxFuture<'_, CoreResult<PushSnapshot>> {
+        self.push_sync_attempts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut push = self.push.lock().expect("push");
+        push.live_activity = binding
+            .activity_token
+            .as_deref()
+            .map(|token| PushLiveActivityView {
+                host_id: binding.session.host_id.clone(),
+                route_key: binding.route_key.clone(),
+                has_activity_token: !token.is_empty(),
+                started_at_unix_ms: binding.started_at_unix_ms,
+            });
+        push.sync_pending = false;
+        push.last_error_code = None;
+        let status = push.clone();
+        Box::pin(async move { Ok(status) })
+    }
+
+    fn retry_push_registration(&self) -> BoxFuture<'_, CoreResult<PushSnapshot>> {
+        self.push_sync_attempts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut push = self.push.lock().expect("push");
+        push.sync_pending = false;
+        let status = push.clone();
+        Box::pin(async move { Ok(status) })
+    }
+
+    fn cleanup_push_registration(&self) -> BoxFuture<'_, CoreResult<()>> {
+        self.push_cleanups
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *self.push.lock().expect("push") = PushSnapshot::default();
         Box::pin(async { Ok(()) })
     }
 

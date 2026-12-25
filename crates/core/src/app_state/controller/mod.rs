@@ -271,6 +271,12 @@ impl Shared {
         // project the display fields they used to join from sibling stores.
         state.reconcile_conversation_display();
         state.reconcile_inspection_display();
+        // The activity projection is derived state rather than a seventh store.
+        // Reconcile it before the revision comparison so a phase transition
+        // publishes the conversation (and a new alert publishes the shell) in
+        // the same commit that caused it.
+        let now_unix_ms = self.clock.now_unix_ms();
+        state.reconcile_activity(now_unix_ms);
         let mut snapshots = Vec::new();
         for (index, scope) in SCOPES.iter().enumerate() {
             if crate::app_state::stores::revision_of(&state, *scope) != before[index] {
@@ -901,7 +907,13 @@ impl AppController {
 
     /// Immutable snapshot of one store scope.
     pub fn snapshot(&self, scope: StoreScope) -> StoreSnapshot {
-        let state = self.shared.state.lock().expect("app state");
+        let mut state = self.shared.state.lock().expect("app state");
+        // A shell may read before any transition has been committed, so derive
+        // the activity projection here too. Reconciling is idempotent and never
+        // publishes: the next mutation compares revisions against the state this
+        // read left behind.
+        let now_unix_ms = self.shared.clock.now_unix_ms();
+        state.reconcile_activity(now_unix_ms);
         state.snapshot(scope)
     }
 
@@ -1372,6 +1384,47 @@ impl AppController {
             AppAction::ExportDiagnostics { path } => self.export_diagnostics(&path).await,
             AppAction::LoadCachedMessageCount { session } => {
                 self.load_cached_message_count(&session).await
+            }
+            AppAction::SetPushRegistration {
+                platform,
+                bundle_id,
+                environment,
+                device_token,
+                push_to_start_token,
+                preferences,
+            } => {
+                self.set_push_registration(crate::app_state::backend::PushRegistrationRequest {
+                    platform,
+                    bundle_id,
+                    environment,
+                    device_token,
+                    push_to_start_token,
+                    preferences,
+                })
+                .await
+            }
+            AppAction::ClearPushRegistration => self.clear_push_registration().await,
+            AppAction::SetLiveActivityRegistration {
+                session,
+                route_key,
+                activity_token,
+                started_at_unix_ms,
+            } => {
+                self.set_live_activity_registration(
+                    session,
+                    route_key,
+                    activity_token,
+                    started_at_unix_ms,
+                )
+                .await
+            }
+            AppAction::AckSessionAlert { event_id } => {
+                // Unknown and empty ids are a safe no-op: `ack_session_alert`
+                // reports change, so nothing is published when the id does not
+                // match a pending reminder.
+                self.shared
+                    .update(|state| state.ack_session_alert(&event_id));
+                Ok(())
             }
         };
         if let Err(error) = &result {

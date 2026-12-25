@@ -40,8 +40,16 @@ async fn read_request(stream: &mut tokio::net::TcpStream) -> String {
             break;
         }
         buffer.extend_from_slice(&chunk[..read]);
-        if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
-            break;
+        if let Some(head_end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buffer[..head_end + 4]).to_ascii_lowercase();
+            let content_length = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if buffer.len() >= head_end + 4 + content_length {
+                break;
+            }
         }
     }
     String::from_utf8(buffer).unwrap()
@@ -77,6 +85,7 @@ fn error_kind(error: &AccountError) -> &'static str {
     match error {
         AccountError::Unauthorized => "unauthorized",
         AccountError::SessionExpired => "session_expired",
+        AccountError::NotFound => "not_found",
         AccountError::Protocol => "protocol",
         AccountError::Timeout => "timeout",
         AccountError::Unavailable => "unavailable",
@@ -570,5 +579,229 @@ async fn a_refused_connection_maps_to_unavailable() {
     assert!(
         matches!(error, AccountError::Unavailable),
         "refused connection mapped to {error}"
+    );
+}
+
+// -- Device push / Live Activity routes (Phase 2 §1.4) ---------------------
+
+use whalerein_cloud_account::push::{
+    valid_push_token, valid_route_key, LiveActivityRegistration, PushEnvironment, PushPlatform,
+    PushPreferences, PushRegistration,
+};
+
+fn preferences() -> PushPreferences {
+    PushPreferences {
+        alerts_enabled: true,
+        approvals_enabled: true,
+        completion_enabled: false,
+        live_activities_enabled: true,
+    }
+}
+
+fn registration(device_token: &str) -> PushRegistration {
+    PushRegistration {
+        platform: PushPlatform::Ios,
+        bundle_id: "com.whalerein.ios".to_owned(),
+        apns_env: PushEnvironment::Sandbox,
+        device_token: device_token.to_owned(),
+        push_to_start_token: Some("c0ffee".to_owned()),
+        preferences: preferences(),
+    }
+}
+
+fn bad_bundle_registration() -> PushRegistration {
+    let mut registration = registration("0011");
+    registration.bundle_id = "bad bundle".to_owned();
+    registration
+}
+
+fn request_body(request: &str) -> serde_json::Value {
+    let (head, body) = request
+        .split_once("\r\n\r\n")
+        .expect("request must carry a header block");
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("content-type: application/json"),
+        "push routes must post JSON: {head}"
+    );
+    serde_json::from_str(body).expect("request body must be JSON")
+}
+
+#[test]
+fn push_token_grammar_is_lowercase_hexadecimal() {
+    assert!(valid_push_token("abcdef0123456789"));
+    assert!(!valid_push_token(""));
+    assert!(!valid_push_token("ABCDEF"));
+    assert!(!valid_push_token("abc"));
+    assert!(!valid_push_token("zz"));
+    assert!(valid_route_key(&"a".repeat(32)));
+    assert!(!valid_route_key(&"a".repeat(31)));
+    assert!(!valid_route_key(&"A".repeat(32)));
+}
+
+#[test]
+fn registration_debug_redacts_tokens() {
+    let registration = registration("deadbeef00112233");
+    let rendered = format!("{registration:?}");
+    assert!(!rendered.contains("deadbeef00112233"), "{rendered}");
+    assert!(!rendered.contains("c0ffee"), "{rendered}");
+    assert!(rendered.contains("present"));
+
+    let activity = LiveActivityRegistration {
+        host_id: "host-1".to_owned(),
+        route_key: "b".repeat(32),
+        activity_token: "feedface".to_owned(),
+        started_at_unix_ms: 7,
+    };
+    let rendered = format!("{activity:?}");
+    assert!(!rendered.contains("feedface"));
+    assert!(rendered.contains("present"));
+}
+
+#[tokio::test]
+async fn put_push_token_posts_the_camel_case_contract() {
+    let (origin, request) = respond_once("204 No Content", "", Vec::new()).await;
+    api(origin)
+        .put_push_token("session-bearer", "device_1", &registration("0011aabb"))
+        .await
+        .expect("204 is the documented success");
+
+    let request = request.recv().unwrap();
+    assert_eq!(
+        request.lines().next().unwrap(),
+        "PUT /api/v1/devices/device_1/push-token HTTP/1.1"
+    );
+    assert_eq!(
+        header_value(&request, "authorization"),
+        Some("Bearer session-bearer")
+    );
+    let body = request_body(&request);
+    assert_eq!(body["platform"], "ios");
+    assert_eq!(body["bundleId"], "com.whalerein.ios");
+    assert_eq!(body["apnsEnv"], "sandbox");
+    assert_eq!(body["deviceToken"], "0011aabb");
+    assert_eq!(body["pushToStartToken"], "c0ffee");
+    assert_eq!(body["preferences"]["alertsEnabled"], true);
+    assert_eq!(body["preferences"]["approvalsEnabled"], true);
+    assert_eq!(body["preferences"]["completionEnabled"], false);
+    assert_eq!(body["preferences"]["liveActivitiesEnabled"], true);
+}
+
+#[tokio::test]
+async fn delete_push_token_uses_the_device_route_and_bearer() {
+    let (origin, request) = respond_once("204 No Content", "", Vec::new()).await;
+    api(origin)
+        .delete_push_token("session-bearer", "device_1")
+        .await
+        .unwrap();
+    let request = request.recv().unwrap();
+    assert_eq!(
+        request.lines().next().unwrap(),
+        "DELETE /api/v1/devices/device_1/push-token HTTP/1.1"
+    );
+    assert_eq!(
+        header_value(&request, "authorization"),
+        Some("Bearer session-bearer")
+    );
+}
+
+#[tokio::test]
+async fn live_activity_routes_bind_and_unbind_the_single_focus() {
+    let (origin, request) = respond_once("204 No Content", "", Vec::new()).await;
+    let binding = LiveActivityRegistration {
+        host_id: "host-1".to_owned(),
+        route_key: "c".repeat(32),
+        activity_token: "0011aabbccdd".to_owned(),
+        started_at_unix_ms: 1_798_092_000_000,
+    };
+    api(origin)
+        .put_live_activity("session-bearer", "device_1", &binding)
+        .await
+        .unwrap();
+    let request = request.recv().unwrap();
+    assert_eq!(
+        request.lines().next().unwrap(),
+        "PUT /api/v1/devices/device_1/live-activity HTTP/1.1"
+    );
+    let body = request_body(&request);
+    assert_eq!(body["hostId"], "host-1");
+    assert_eq!(body["routeKey"], "c".repeat(32));
+    assert_eq!(body["activityToken"], "0011aabbccdd");
+    assert_eq!(body["startedAtUnixMs"], 1_798_092_000_000_i64);
+
+    let (origin, request) = respond_once("204 No Content", "", Vec::new()).await;
+    api(origin)
+        .delete_live_activity("session-bearer", "device_1")
+        .await
+        .unwrap();
+    let request = request.recv().unwrap();
+    assert_eq!(
+        request.lines().next().unwrap(),
+        "DELETE /api/v1/devices/device_1/live-activity HTTP/1.1"
+    );
+}
+
+#[tokio::test]
+async fn push_rejections_map_to_the_scoped_error_taxonomy() {
+    let cases: &[(&str, &str)] = &[
+        ("401 Unauthorized", "unauthorized"),
+        ("403 Forbidden", "unauthorized"),
+        ("404 Not Found", "not_found"),
+        ("400 Bad Request", "invalid_input"),
+        ("422 Unprocessable Entity", "invalid_input"),
+        ("408 Request Timeout", "timeout"),
+        ("504 Gateway Timeout", "timeout"),
+        ("503 Service Unavailable", "unavailable"),
+    ];
+    for (status_line, expected) in cases {
+        let (origin, _request) = respond_once(status_line, "", b"{}".to_vec()).await;
+        let error = api(origin)
+            .delete_push_token("session-bearer", "device_1")
+            .await
+            .expect_err("rejected status must be an error");
+        assert_eq!(error_kind(&error), *expected, "{status_line}");
+    }
+}
+
+#[tokio::test]
+async fn push_invalid_inputs_never_open_a_connection() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let api = api(origin);
+    for device_id in ["", "../escape", "device/1", "a".repeat(129).as_str()] {
+        let error = api
+            .delete_push_token("session-bearer", device_id)
+            .await
+            .expect_err("invalid device id must fail");
+        assert!(matches!(error, AccountError::InvalidInput(_)));
+    }
+    for bad in [
+        registration(""),
+        registration("UPPER"),
+        registration("abc"),
+        bad_bundle_registration(),
+    ] {
+        let error = api
+            .put_push_token("session-bearer", "device_1", &bad)
+            .await
+            .expect_err("invalid registration must fail");
+        assert!(matches!(error, AccountError::InvalidInput(_)));
+    }
+    let activity = LiveActivityRegistration {
+        host_id: "host-1".to_owned(),
+        route_key: "short".to_owned(),
+        activity_token: "0011aabb".to_owned(),
+        started_at_unix_ms: 1,
+    };
+    let error = api
+        .put_live_activity("session-bearer", "device_1", &activity)
+        .await
+        .expect_err("invalid route key must fail");
+    assert!(matches!(error, AccountError::InvalidInput(_)));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), listener.accept())
+            .await
+            .is_err(),
+        "invalid push input must not open a connection"
     );
 }

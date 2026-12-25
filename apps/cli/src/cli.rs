@@ -885,6 +885,10 @@ pub enum AppCommand {
         batch_id: String,
         answers: Vec<String>,
     },
+    /// Acknowledge one pending session activity reminder.
+    AckAlert {
+        event_id: String,
+    },
     Refresh,
 }
 
@@ -907,6 +911,7 @@ impl AppCommand {
             Self::Approve { .. } => "app.approve",
             Self::Reject { .. } => "app.reject",
             Self::Answer { .. } => "app.answer",
+            Self::AckAlert { .. } => "app.ack-alert",
             Self::Refresh => "app.refresh",
         }
     }
@@ -992,6 +997,12 @@ enum AppArgs {
         #[arg(long = "answer", value_name = "ID=LABEL")]
         answers: Vec<String>,
     },
+    /// Acknowledge one pending session activity reminder.
+    AckAlert {
+        /// Deterministic event id from `ShellSnapshot.session_alerts`.
+        #[arg(long, value_name = "EVENT_ID")]
+        event_id: String,
+    },
     /// Refresh the shell snapshot.
     Refresh,
 }
@@ -1033,6 +1044,7 @@ impl AppArgs {
             Self::Approve { approval_id } => AppCommand::Approve { approval_id },
             Self::Reject { approval_id } => AppCommand::Reject { approval_id },
             Self::Answer { batch_id, answers } => AppCommand::Answer { batch_id, answers },
+            Self::AckAlert { event_id } => AppCommand::AckAlert { event_id },
             Self::Refresh => AppCommand::Refresh,
         }
     }
@@ -1899,6 +1911,10 @@ mod coverage_tests {
             (vec!["whalerein", "app", "approve", "a-1"], "app.approve"),
             (vec!["whalerein", "app", "reject", "a-1"], "app.reject"),
             (vec!["whalerein", "app", "answer", "b-1"], "app.answer"),
+            (
+                vec!["whalerein", "app", "ack-alert", "--event-id", "e-1"],
+                "app.ack-alert",
+            ),
             (vec!["whalerein", "app", "refresh"], "app.refresh"),
         ] {
             let cli = Cli::try_parse_from(args).expect("fixture arguments parse");
@@ -2021,6 +2037,18 @@ mod coverage_tests {
                 assert_eq!(batch_id, "b-1");
                 assert_eq!(answers, ["q-1=a", "q-2=b"]);
             }
+            other => panic!("unexpected action {other:?}"),
+        }
+
+        let (command, _) =
+            Cli::try_parse_from(["whalerein", "app", "ack-alert", "--event-id", "event-1"])
+                .unwrap()
+                .into_command();
+        let Command::App { action, .. } = command else {
+            panic!("app subcommand did not map onto Command::App");
+        };
+        match action {
+            AppCommand::AckAlert { event_id } => assert_eq!(event_id, "event-1"),
             other => panic!("unexpected action {other:?}"),
         }
 

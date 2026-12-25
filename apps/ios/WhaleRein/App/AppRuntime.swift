@@ -92,6 +92,41 @@ final class AppRuntime {
     @ObservationIgnored lazy var activation = ActivationCoordinator(runtime: self)
     @ObservationIgnored lazy var systemLifecycle = SystemLifecycleCoordinator(runtime: self)
 
+    // MARK: - Notifications & Live Activities
+
+    /// Notification / Live Activity settings page model.
+    var notifications: NotificationSettingsModel
+    /// Local notification delivery for Core's `SessionAlertEvent`s.
+    var localNotifications: LocalNotificationCoordinator
+    /// Single-session Live Activity focus.
+    var liveActivity: SessionLiveActivityCoordinator
+    @ObservationIgnored var notificationCenter: any NotificationCenterProviding
+    @ObservationIgnored var liveActivityProvider: any LiveActivityProviding
+    @ObservationIgnored var notificationPreferences: NotificationPreferencesStore
+    @ObservationIgnored var notificationMetadataStore: NotificationMetadataStore
+    @ObservationIgnored var notificationSettingsBridge: NotificationSettingsBridge
+    @ObservationIgnored var notificationRouting: NotificationRouting
+    /// Coalescing worker for projection-driven notification reconciliation.
+    @ObservationIgnored var notificationsTask: Task<Void, Never>?
+    @ObservationIgnored var notificationsPending = false
+    /// Route key and session identity of the conversation the user is looking
+    /// at, used to suppress the foreground banner for that same session even
+    /// before its first activity projection or alert arrives.
+    @ObservationIgnored var notificationOpenRouteKey: String?
+    @ObservationIgnored var notificationOpenSession: (hostId: String, sessionId: String)?
+    /// The app delegate that owns the system notification-center seam.
+    @ObservationIgnored weak var notificationDelegate: AppDelegate?
+    /// Latest APNs device token, lowercase hex. A bearer secret: it is forwarded
+    /// to Core and never logged.
+    @ObservationIgnored var remoteDeviceToken: String?
+    /// Latest iOS 18 push-to-start token, lowercase hex.
+    @ObservationIgnored var remotePushToStartToken: String?
+    /// Latest system notification authorization decision. Drives remote
+    /// registration and the reverse sync that clears a stale Cloud row.
+    @ObservationIgnored var notificationsAuthorized = false
+    /// True once the system-denial reverse sync cleared the registration.
+    @ObservationIgnored var notificationDenialCleared = false
+
     /// Target for notification or URL deep-linking (APNs seam).
     enum SessionFocus: Equatable, Sendable {
         case approval(String)
@@ -330,6 +365,29 @@ final class AppRuntime {
         self.reasoningVisible = environment.configuration?.configuration.reasoningVisible ?? false
         self.defaultRunningDelivery = environment.configuration?.defaultRunningDelivery ?? .queue
 
+        let notificationCenter = environment.notificationCenter
+        let notificationPreferences = environment.notificationPreferences
+        let liveActivityProvider = environment.liveActivityProvider
+        let settingsBridge = NotificationSettingsBridge()
+        let notificationComponents = Self.makeNotificationIdentityComponents(
+            environment: environment,
+            instanceId: environment.activeInstance?.id,
+            center: notificationCenter,
+            preferences: notificationPreferences,
+            liveActivityProvider: liveActivityProvider,
+            settingsBridge: settingsBridge,
+            appLog: appLog
+        )
+        self.notificationCenter = notificationCenter
+        self.notificationPreferences = notificationPreferences
+        self.liveActivityProvider = liveActivityProvider
+        self.notificationMetadataStore = notificationComponents.metadataStore
+        self.localNotifications = notificationComponents.localNotifications
+        self.liveActivity = notificationComponents.liveActivity
+        self.notificationSettingsBridge = settingsBridge
+        self.notifications = notificationComponents.notifications
+        self.notificationRouting = .disabled
+
         // The shared builder is static because a designated initializer cannot
         // call the instance rebuild helper before every stored property exists;
         // the rebuild helper used by the runtime-replacement paths builds the
@@ -358,6 +416,11 @@ final class AppRuntime {
         // still needs this instance's running-delivery preference.
         forwardDefaultRunningDelivery()
         installCallbacks()
+        startNotificationIdentityObservation()
+        self.notificationRouting = makeNotificationRouting()
+        settingsBridge.onChange = { [weak self] in
+            self?.notificationPreferencesDidChange()
+        }
     }
 
     func installCallbacks() {
@@ -385,6 +448,11 @@ final class AppRuntime {
         bridge?.onProjectionChanged = { [weak self] in
             guard let self, self.activationGeneration == generation else { return }
             self.projectionDidChange()
+        }
+        bridge?.onInstructionSent = { [weak self] in
+            guard let self, self.activationGeneration == generation,
+                  !self.environment.usesFixtures else { return }
+            self.notifications.offerPermissionPromptIfNeeded()
         }
         if let access = bridge?.shell?.access {
             applyCoreAccess(access)
@@ -456,6 +524,7 @@ final class AppRuntime {
 
     deinit {
         pathMonitor?.cancel()
+        notificationsTask?.cancel()
     }
 
     static func bootstrap(
@@ -468,6 +537,10 @@ final class AppRuntime {
         let rootDir = dataDirectory ?? AppStorageLocations.applicationSupportDirectory(fileManager: fileManager)
         let log = AppLog.live(appVersion: appVersion)
         AppLog.install(log)
+        let appGroupIdentifier = Self.notificationAppGroupIdentifier
+        let notificationDependencies = Self.makeNotificationDependencies(
+            appGroupIdentifier: appGroupIdentifier
+        )
 
         #if DEBUG
         let scenarioID: String? = {
@@ -496,7 +569,11 @@ final class AppRuntime {
                         throw BootstrapError.bridgeUnavailable(.unavailable)
                     }
                     return b
-                }
+                },
+                notificationCenter: notificationDependencies.center,
+                liveActivityProvider: notificationDependencies.liveActivityProvider,
+                notificationPreferences: notificationDependencies.preferences,
+                appGroupIdentifier: appGroupIdentifier
             )
             guard let bridge = AppComposition.makeScenarioBridge(for: scenario) else {
                 // A requested scenario Core cannot construct must fail loudly:
@@ -582,7 +659,11 @@ final class AppRuntime {
                     options: options,
                     diagnosticSink: diagnosticSink
                 )
-            }
+            },
+            notificationCenter: notificationDependencies.center,
+            liveActivityProvider: notificationDependencies.liveActivityProvider,
+            notificationPreferences: notificationDependencies.preferences,
+            appGroupIdentifier: appGroupIdentifier
         )
         let runtime = AppRuntime(
             environment: env,

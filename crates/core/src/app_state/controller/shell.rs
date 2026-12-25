@@ -478,6 +478,71 @@ impl AppController {
     /// current snapshot, then restarts Host monitoring and reloads the current
     /// Host's sessions in the background. Safe when no monitor is running (it
     /// simply starts one) and when the shell has no Hosts (it is a no-op).
+    /// Publish one desired push registration and reconcile the projection.
+    pub(super) async fn set_push_registration(
+        &self,
+        registration: crate::app_state::backend::PushRegistrationRequest,
+    ) -> AppResult<()> {
+        let push = self
+            .shared
+            .backend
+            .set_push_registration(registration)
+            .await
+            .map_err(AppError::from)?;
+        self.shared.update(|state| state.shell.apply_push(push));
+        Ok(())
+    }
+
+    /// Drop the remote push registration and reconcile the projection.
+    pub(super) async fn clear_push_registration(&self) -> AppResult<()> {
+        let push = self
+            .shared
+            .backend
+            .clear_push_registration()
+            .await
+            .map_err(AppError::from)?;
+        self.shared.update(|state| state.shell.apply_push(push));
+        Ok(())
+    }
+
+    /// Bind or unbind the focused Live Activity.
+    pub(super) async fn set_live_activity_registration(
+        &self,
+        session: crate::app_state::snapshot::SessionRef,
+        route_key: String,
+        activity_token: Option<String>,
+        started_at_unix_ms: i64,
+    ) -> AppResult<()> {
+        let binding = crate::app_state::backend::LiveActivityRegistrationRequest {
+            session,
+            route_key,
+            activity_token,
+            started_at_unix_ms,
+        };
+        let push = self
+            .shared
+            .backend
+            .set_live_activity_registration(binding)
+            .await
+            .map_err(AppError::from)?;
+        self.shared.update(|state| state.shell.apply_push(push));
+        Ok(())
+    }
+
+    /// Retry the durable push outbox and publish its projection.
+    pub(super) async fn retry_push_registration(&self) {
+        if let Ok(push) = self.shared.backend.retry_push_registration().await {
+            self.shared.update(|state| state.shell.apply_push(push));
+        }
+    }
+
+    /// Re-read the push projection after a Cloud identity transition.
+    async fn refresh_push_projection(&self) {
+        if let Ok(push) = self.shared.backend.retry_push_registration().await {
+            self.shared.update(|state| state.shell.apply_push(push));
+        }
+    }
+
     pub(super) async fn resume(&self) -> AppResult<()> {
         let (hosts, target, signed_out_cloud, scope) = {
             let state = self.shared.state.lock().expect("app state");
@@ -535,6 +600,11 @@ impl AppController {
             if !shared.resume_is_current(generation) {
                 return;
             }
+            // A durable push-registration sync retries on foreground re-entry.
+            let _ = controller.retry_push_registration().await;
+            if !shared.resume_is_current(generation) {
+                return;
+            }
             if let Err(error) = controller.start_host_monitor(hosts).await {
                 shared.apply_background_access_failure(&scope, &error);
                 return;
@@ -589,6 +659,10 @@ impl AppController {
         if let Some(host_id) = paused_host {
             conversation::schedule_resume_conversation_reconnect(Arc::clone(&self.shared), host_id);
         }
+        // Connectivity recovery retries the push outbox in the background; the
+        // platform callback itself must stay network-free and non-blocking.
+        let controller = self.clone();
+        tokio::spawn(async move { controller.retry_push_registration().await });
         match failure {
             Some(error) => Err(error),
             None => Ok(()),
@@ -625,6 +699,9 @@ impl AppController {
     }
 
     async fn finish_identity_reset(&self) -> AppResult<()> {
+        // Best-effort Cloud DELETE plus local journal drop before the identity
+        // that owned the registration disappears.
+        let _ = self.shared.backend.cleanup_push_registration().await;
         self.shared.reset_identity_scope();
         let _ = self.shared.backend.stop_host_monitor().await;
         self.cancel_wait();
@@ -1040,6 +1117,9 @@ impl AppController {
                 if !applied {
                     return Ok(());
                 }
+                // A fresh account binding re-stamps (or drops) the push
+                // journal; publish the resulting projection.
+                self.refresh_push_projection().await;
                 Ok(())
             }
             Err(error) => {
@@ -1080,6 +1160,9 @@ impl AppController {
                 if !applied {
                     return Ok(());
                 }
+                // A fresh account binding re-stamps (or drops) the push
+                // journal; publish the resulting projection.
+                self.refresh_push_projection().await;
                 Ok(())
             }
             Err(error) => {
@@ -1181,6 +1264,9 @@ impl AppController {
             Ok(confirmed) => {
                 let Some(keep_last_session) = self.shared.commit(&token, |state| {
                     state.mutate_cloud(|cloud| cloud.signed_out(!confirmed));
+                    state
+                        .shell
+                        .apply_push(crate::app_state::snapshot::PushSnapshot::default());
                     state.shell.clear_non_local_connections();
                     state.shell.last_session_is_local()
                 }) else {

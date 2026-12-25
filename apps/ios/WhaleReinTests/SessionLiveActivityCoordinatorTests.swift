@@ -1,0 +1,619 @@
+// Live Activity coordinator: single focus, foreground-only requests, update vs
+// restart, terminal end, disable/reconcile/identity reset and log redaction.
+
+import Foundation
+import WhaleReinMobile
+import XCTest
+@testable import WhaleRein
+
+@MainActor
+final class SessionLiveActivityCoordinatorTests: XCTestCase {
+    private var directory: URL!
+    private var provider: FakeLiveActivityProvider!
+    private var preferences: NotificationPreferencesStore!
+    private var metadataStore: NotificationMetadataStore!
+    private var log: AppLog!
+    private var coordinator: SessionLiveActivityCoordinator!
+    private var suiteName: String!
+    /// Forwarded bind/unbind tokens, in order.
+    private var forwarded: [LiveActivityPushToken] = []
+    /// Forwarded iOS 18 push-to-start tokens.
+    private var pushToStart: [String] = []
+
+    override func setUpWithError() throws {
+        directory = try NotificationTestSupport.makeDirectory()
+        (preferences, _, suiteName) = NotificationTestSupport.makePreferences()
+        provider = FakeLiveActivityProvider()
+        metadataStore = NotificationTestSupport.makeMetadataStore(in: directory)
+        log = NotificationTestSupport.makeLog(in: directory)
+        coordinator = makeCoordinator()
+    }
+
+    override func tearDownWithError() throws {
+        UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName)
+        try? FileManager.default.removeItem(at: directory)
+        directory = nil
+        provider = nil
+        preferences = nil
+        metadataStore = nil
+        log = nil
+        coordinator = nil
+        suiteName = nil
+    }
+
+    private func makeCoordinator() -> SessionLiveActivityCoordinator {
+        SessionLiveActivityCoordinator(
+            provider: provider,
+            preferences: preferences,
+            metadataStore: metadataStore,
+            log: log,
+            clock: { Date(timeIntervalSince1970: 1_700_000_000) },
+            onPushToken: { [weak self] token in self?.forwarded.append(token) },
+            onPushToStartToken: { [weak self] hex in self?.pushToStart.append(hex) }
+        )
+    }
+
+    private func drainMainActor() async {
+        for _ in 0..<5 {
+            await Task.yield()
+        }
+    }
+
+    private let fixedNow = Date(timeIntervalSince1970: 1_700_000_000)
+
+    private func running(
+        routeKey: String = "0123456789abcdef0123456789abcdef",
+        sessionId: String = "session-1",
+        startedAtUnixMs: Int64 = 1_700_000_000_000,
+        title: String = "Fix the failing build",
+        agentLabel: String? = "DSH"
+    ) -> ActivityProjection {
+        NotificationTestSupport.projection(
+            phase: .running,
+            routeKey: routeKey,
+            sessionId: sessionId,
+            startedAtUnixMs: startedAtUnixMs,
+            title: title,
+            agentLabel: agentLabel
+        )
+    }
+
+    // MARK: - Single focus
+
+    func testStartsOneActivityForRunningProjection() async throws {
+        await coordinator.apply(projection: running(), hidesTitleOnLockScreen: false)
+
+        XCTAssertEqual(provider.startRequests.count, 1)
+        let request = try XCTUnwrap(provider.startRequests.first)
+        XCTAssertEqual(request.routeKey, "0123456789abcdef0123456789abcdef")
+        XCTAssertEqual(request.hostId, "host-1")
+        XCTAssertEqual(request.sessionId, "session-1")
+        XCTAssertEqual(request.title, "Fix the failing build")
+        XCTAssertEqual(request.contentState.phase, .running)
+        XCTAssertEqual(request.startedAt, Date(timeIntervalSince1970: 1_700_000_000))
+        XCTAssertEqual(coordinator.currentSessionKey, request.routeKey)
+        let activeIds = await provider.activeActivityIds()
+        XCTAssertEqual(activeIds.count, 1)
+    }
+
+    func testSessionSwitchEndsPreviousImmediatelyBeforeStartingNext() async {
+        await coordinator.apply(projection: running(), hidesTitleOnLockScreen: false)
+        let second = running(
+            routeKey: "22222222222222222222222222222222",
+            sessionId: "session-2",
+            startedAtUnixMs: 1_700_000_001_000
+        )
+        await coordinator.apply(projection: second, hidesTitleOnLockScreen: false)
+
+        XCTAssertEqual(provider.startRequests.count, 2)
+        let immediateEnds = provider.ends.filter(\.immediate)
+        XCTAssertEqual(immediateEnds.count, 1, "session switch ends the previous focus immediately")
+        XCTAssertEqual(immediateEnds.first?.id, "activity-1")
+        let activeIds = await provider.activeActivityIds()
+        XCTAssertEqual(activeIds.count, 1)
+    }
+
+    // MARK: - Foreground requests only
+
+    func testNoRequestWhileBackgroundedUntilActive() async {
+        await coordinator.sceneDidLeaveForeground()
+        await coordinator.apply(projection: running(), hidesTitleOnLockScreen: false)
+        XCTAssertTrue(provider.startRequests.isEmpty, "Activity.request needs the active scene")
+
+        await coordinator.sceneDidBecomeActive()
+        XCTAssertEqual(provider.startRequests.count, 1)
+    }
+
+    func testUpdateWhileBackgroundedIsAllowed() async {
+        await coordinator.apply(projection: running(), hidesTitleOnLockScreen: false)
+        await coordinator.sceneDidLeaveForeground()
+        await coordinator.apply(
+            projection: NotificationTestSupport.projection(phase: .awaitingApproval, pendingCount: 1),
+            hidesTitleOnLockScreen: false
+        )
+        XCTAssertEqual(provider.startRequests.count, 1)
+        XCTAssertEqual(provider.updates.count, 1)
+    }
+
+    // MARK: - Update vs restart
+
+    func testPhaseChangeUpdatesInPlace() async {
+        await coordinator.apply(projection: running(), hidesTitleOnLockScreen: false)
+        await coordinator.apply(
+            projection: NotificationTestSupport.projection(phase: .awaitingApproval, pendingCount: 2),
+            hidesTitleOnLockScreen: false
+        )
+
+        XCTAssertEqual(provider.startRequests.count, 1, "one activation keeps one activity")
+        XCTAssertEqual(provider.updates.count, 1)
+        XCTAssertEqual(provider.updates.first?.state.phase, .awaitingApproval)
+        XCTAssertEqual(provider.updates.first?.state.pendingCount, 2)
+    }
+
+    func testIdenticalProjectionDoesNotUpdateTwice() async {
+        let projection = running()
+        await coordinator.apply(projection: projection, hidesTitleOnLockScreen: false)
+        await coordinator.apply(projection: projection, hidesTitleOnLockScreen: false)
+        XCTAssertEqual(provider.updates.count, 0)
+        XCTAssertEqual(provider.startRequests.count, 1)
+    }
+
+    func testTerminalPhaseEndsWithFiveMinuteDismissalWindowAndFinalState() async throws {
+        await coordinator.apply(projection: running(), hidesTitleOnLockScreen: false)
+        await coordinator.apply(
+            projection: NotificationTestSupport.projection(phase: .completed),
+            hidesTitleOnLockScreen: false
+        )
+
+        XCTAssertEqual(provider.updates.count, 0, "terminal state is passed directly to end")
+        let end = try XCTUnwrap(provider.ends.last)
+        XCTAssertEqual(end.id, "activity-1")
+        XCTAssertEqual(end.state?.phase, .completed)
+        XCTAssertEqual(
+            end.dismissal,
+            .after(Date(timeIntervalSince1970: 1_700_000_000 + 300))
+        )
+        XCTAssertNil(coordinator.currentSessionKey)
+    }
+
+    func testStartTracksReturnedIdentifierEvenWithTrailingSystemActivities() async throws {
+        provider.extraTrailingActiveIds = ["stale-lingering-activity"]
+        await coordinator.apply(projection: running(), hidesTitleOnLockScreen: false)
+        await coordinator.apply(
+            projection: NotificationTestSupport.projection(phase: .awaitingApproval, pendingCount: 1),
+            hidesTitleOnLockScreen: false
+        )
+
+        let update = try XCTUnwrap(provider.updates.first)
+        XCTAssertEqual(update.id, "activity-1", "must track the exact id returned by start")
+    }
+
+    func testChangingLockScreenPrivacyRestartsTrackedActivity() async throws {
+        await coordinator.apply(projection: running(), hidesTitleOnLockScreen: false)
+        await coordinator.apply(projection: running(), hidesTitleOnLockScreen: true)
+
+        XCTAssertEqual(provider.ends.count, 1)
+        XCTAssertEqual(provider.ends.first?.id, "activity-1")
+        XCTAssertEqual(provider.ends.first?.dismissal, .immediate)
+        XCTAssertEqual(provider.startRequests.count, 2)
+        XCTAssertEqual(provider.startRequests.last?.hidesTitleOnLockScreen, true)
+    }
+
+    func testNewTurnAfterTerminalStartsNewActivity() async {
+        await coordinator.apply(projection: running(), hidesTitleOnLockScreen: false)
+        await coordinator.apply(
+            projection: NotificationTestSupport.projection(phase: .completed),
+            hidesTitleOnLockScreen: false
+        )
+        await coordinator.apply(
+            projection: running(startedAtUnixMs: 1_700_000_100_000),
+            hidesTitleOnLockScreen: false
+        )
+
+        XCTAssertEqual(provider.startRequests.count, 2)
+        let activeIds = await provider.activeActivityIds()
+        XCTAssertEqual(activeIds.count, 1)
+    }
+
+    // MARK: - Disable / reconcile / identity
+
+    func testDisableEndsEverythingImmediately() async {
+        await coordinator.apply(projection: running(), hidesTitleOnLockScreen: false)
+        preferences.liveActivitiesEnabled = false
+        await coordinator.apply(projection: running(), hidesTitleOnLockScreen: false)
+
+        XCTAssertEqual(provider.endAllCalls, [true])
+        let activeIds = await provider.activeActivityIds()
+        XCTAssertTrue(activeIds.isEmpty)
+        XCTAssertNil(coordinator.currentSessionKey)
+    }
+
+    func testSystemActivitiesDisabledEndsTrackedActivity() async {
+        await coordinator.apply(projection: running(), hidesTitleOnLockScreen: false)
+        provider.activitiesEnabled = false
+        await coordinator.apply(
+            projection: NotificationTestSupport.projection(phase: .awaitingQuestion),
+            hidesTitleOnLockScreen: false
+        )
+        let activeIds = await provider.activeActivityIds()
+        XCTAssertTrue(activeIds.isEmpty)
+        XCTAssertEqual(provider.ends.last?.immediate, true)
+    }
+
+    func testReconcileDropsSystemDismissedActivity() async {
+        await coordinator.apply(projection: running(), hidesTitleOnLockScreen: false)
+        provider.simulateSystemDismissAll()
+
+        await coordinator.reconcileSystemState()
+        XCTAssertNil(coordinator.currentSessionKey)
+
+        // The same activation must not be resurrected after the user dismissed it.
+        await coordinator.apply(projection: running(), hidesTitleOnLockScreen: false)
+        XCTAssertEqual(provider.startRequests.count, 1)
+    }
+
+    func testIdentityResetEndsAllActivitiesAndClearsState() async {
+        await coordinator.apply(projection: running(), hidesTitleOnLockScreen: false)
+        await coordinator.clearForIdentityReset()
+
+        XCTAssertEqual(provider.endAllCalls, [true])
+        XCTAssertNil(coordinator.currentSessionKey)
+        let activeIds = await provider.activeActivityIds()
+        XCTAssertTrue(activeIds.isEmpty)
+    }
+
+    func testClearedProjectionEndsTrackedActivityGracefully() async throws {
+        await coordinator.apply(projection: running(), hidesTitleOnLockScreen: false)
+        await coordinator.apply(projection: nil, hidesTitleOnLockScreen: false)
+
+        let end = try XCTUnwrap(provider.ends.last)
+        XCTAssertFalse(end.immediate)
+        XCTAssertNil(coordinator.currentSessionKey)
+    }
+
+    func testStartedResultWithoutIdentifierIsNotTracked() async {
+        provider.exposesStartedIdentifier = false
+        await coordinator.apply(projection: running(), hidesTitleOnLockScreen: false)
+        XCTAssertNil(coordinator.currentSessionKey)
+    }
+
+    // MARK: - Remote updates: push tokens (Phase 3)
+
+    func testPushToStartTokenIsForwarded() async {
+        coordinator.startPushTokenObservation()
+        XCTAssertEqual(provider.pushToStartObservationCount, 1)
+
+        provider.emitPushToStartToken(Data([0xde, 0xad]))
+        await drainMainActor()
+
+        XCTAssertEqual(pushToStart, ["dead"])
+    }
+
+    func testFirstPushTokenIsForwardedWithItsIdentity() async throws {
+        await coordinator.apply(projection: running(), hidesTitleOnLockScreen: false)
+        XCTAssertEqual(provider.pushTokenObservationIds, ["activity-1"])
+
+        provider.emitPushToken(activityId: "activity-1", token: Data([0xab, 0xcd, 0x01]))
+        await drainMainActor()
+
+        let token = try XCTUnwrap(forwarded.last)
+        XCTAssertEqual(token.tokenHex, "abcd01")
+        XCTAssertEqual(token.hostId, "host-1")
+        XCTAssertEqual(token.sessionId, "session-1")
+        XCTAssertEqual(token.routeKey, "0123456789abcdef0123456789abcdef")
+        XCTAssertEqual(token.startedAtUnixMs, 1_700_000_000_000)
+    }
+
+    func testTokenRotationForwardsEveryNewToken() async {
+        await coordinator.apply(projection: running(), hidesTitleOnLockScreen: false)
+
+        provider.emitPushToken(activityId: "activity-1", token: Data([0xaa, 0x01]))
+        await drainMainActor()
+        provider.emitPushToken(activityId: "activity-1", token: Data([0xbb, 0x02]))
+        await drainMainActor()
+
+        XCTAssertEqual(forwarded.map(\.tokenHex), ["aa01", "bb02"])
+        XCTAssertEqual(
+            provider.pushTokenObservationIds,
+            ["activity-1"],
+            "one observation per activity; a rotated token replaces the binding"
+        )
+    }
+
+    func testTerminalEndCancelsObservationAndUnbinds() async {
+        await coordinator.apply(projection: running(), hidesTitleOnLockScreen: false)
+        provider.emitPushToken(activityId: "activity-1", token: Data([0x01]))
+        await drainMainActor()
+
+        await coordinator.apply(
+            projection: NotificationTestSupport.projection(phase: .completed),
+            hidesTitleOnLockScreen: false
+        )
+        await drainMainActor()
+
+        XCTAssertEqual(forwarded.last?.tokenHex, "", "a terminal end unbinds the Cloud row")
+        XCTAssertEqual(provider.cancelledPushTokenObservationIds, ["activity-1"])
+
+        // The observation is gone: a late token must not resurrect the binding.
+        let forwardedCount = forwarded.count
+        provider.emitPushToken(activityId: "activity-1", token: Data([0x02]))
+        await drainMainActor()
+        XCTAssertEqual(forwarded.count, forwardedCount)
+    }
+
+    func testSessionSwitchCancelsPreviousObservationAndUnbinds() async {
+        await coordinator.apply(projection: running(), hidesTitleOnLockScreen: false)
+        provider.emitPushToken(activityId: "activity-1", token: Data([0x01]))
+        await drainMainActor()
+
+        let second = running(
+            routeKey: "22222222222222222222222222222222",
+            sessionId: "session-2",
+            startedAtUnixMs: 1_700_000_001_000
+        )
+        await coordinator.apply(projection: second, hidesTitleOnLockScreen: false)
+        await drainMainActor()
+
+        XCTAssertEqual(forwarded.last?.tokenHex, "", "the switched-away session unbinds")
+        XCTAssertEqual(forwarded.last?.routeKey, "0123456789abcdef0123456789abcdef")
+        XCTAssertEqual(provider.cancelledPushTokenObservationIds, ["activity-1"])
+        XCTAssertEqual(provider.pushTokenObservationIds, ["activity-1", "activity-2"])
+    }
+
+    func testPrivacyChangeCancelsObservationAndUnbinds() async {
+        await coordinator.apply(projection: running(), hidesTitleOnLockScreen: false)
+        provider.emitPushToken(activityId: "activity-1", token: Data([0x01]))
+        await drainMainActor()
+
+        await coordinator.apply(projection: running(), hidesTitleOnLockScreen: true)
+        await drainMainActor()
+
+        XCTAssertEqual(forwarded.last?.tokenHex, "")
+        XCTAssertEqual(provider.cancelledPushTokenObservationIds, ["activity-1"])
+    }
+
+    func testDisableCancelsObservationAndUnbinds() async {
+        await coordinator.apply(projection: running(), hidesTitleOnLockScreen: false)
+        provider.emitPushToken(activityId: "activity-1", token: Data([0x01]))
+        await drainMainActor()
+
+        preferences.liveActivitiesEnabled = false
+        await coordinator.apply(projection: running(), hidesTitleOnLockScreen: false)
+        await drainMainActor()
+
+        XCTAssertEqual(provider.endAllCalls, [true])
+        XCTAssertEqual(forwarded.last?.tokenHex, "")
+        XCTAssertEqual(provider.cancelledPushTokenObservationIds, ["activity-1"])
+    }
+
+    func testIdentityResetCancelsObservationAndUnbinds() async {
+        await coordinator.apply(projection: running(), hidesTitleOnLockScreen: false)
+        provider.emitPushToken(activityId: "activity-1", token: Data([0x01]))
+        await drainMainActor()
+
+        await coordinator.clearForIdentityReset()
+        await drainMainActor()
+
+        XCTAssertEqual(provider.endAllCalls, [true])
+        XCTAssertEqual(forwarded.last?.tokenHex, "")
+        XCTAssertEqual(provider.cancelledPushTokenObservationIds, ["activity-1"])
+    }
+
+    func testIdentityResetCanSuppressUnbindWhenCallerClearedRegistration() async {
+        await coordinator.apply(projection: running(), hidesTitleOnLockScreen: false)
+        provider.emitPushToken(activityId: "activity-1", token: Data([0x01]))
+        await drainMainActor()
+        let countBeforeReset = forwarded.count
+
+        await coordinator.clearForIdentityReset(notifyUnbound: false)
+        await drainMainActor()
+
+        XCTAssertEqual(provider.endAllCalls, [true])
+        XCTAssertEqual(provider.cancelledPushTokenObservationIds, ["activity-1"])
+        XCTAssertEqual(forwarded.count, countBeforeReset)
+    }
+
+    func testReconcileSystemDismissalCancelsObservationAndUnbinds() async {
+        await coordinator.apply(projection: running(), hidesTitleOnLockScreen: false)
+        provider.emitPushToken(activityId: "activity-1", token: Data([0x01]))
+        await drainMainActor()
+        provider.simulateSystemDismissAll()
+
+        await coordinator.reconcileSystemState()
+        await drainMainActor()
+
+        XCTAssertEqual(forwarded.last?.tokenHex, "", "a system swipe-away unbinds the Cloud row")
+        XCTAssertEqual(provider.cancelledPushTokenObservationIds, ["activity-1"])
+
+        let forwardedCount = forwarded.count
+        provider.emitPushToken(activityId: "activity-1", token: Data([0x02]))
+        await drainMainActor()
+        XCTAssertEqual(forwarded.count, forwardedCount)
+    }
+
+    func testClearedProjectionCancelsObservationAndUnbinds() async {
+        await coordinator.apply(projection: running(), hidesTitleOnLockScreen: false)
+        provider.emitPushToken(activityId: "activity-1", token: Data([0x01]))
+        await drainMainActor()
+
+        await coordinator.apply(projection: nil, hidesTitleOnLockScreen: false)
+        await drainMainActor()
+
+        XCTAssertEqual(forwarded.last?.tokenHex, "")
+        XCTAssertEqual(provider.cancelledPushTokenObservationIds, ["activity-1"])
+    }
+
+    // MARK: - Remote updates: stale policy (Phase 3)
+
+    func testRemoteModeUsesOneHourStaleDeadline() async throws {
+        await coordinator.apply(
+            projection: running(),
+            hidesTitleOnLockScreen: false,
+            remotePushEligible: true
+        )
+        let request = try XCTUnwrap(provider.startRequests.first)
+        XCTAssertTrue(request.remotePushEligible, "the provider must attempt pushType .token")
+        XCTAssertEqual(
+            request.staleDate,
+            fixedNow.addingTimeInterval(SessionLiveActivityCoordinator.remoteStaleWindow)
+        )
+
+        await coordinator.apply(
+            projection: NotificationTestSupport.projection(phase: .awaitingApproval, pendingCount: 1),
+            hidesTitleOnLockScreen: false,
+            remotePushEligible: true
+        )
+        XCTAssertEqual(
+            provider.updates.first?.staleDate,
+            fixedNow.addingTimeInterval(SessionLiveActivityCoordinator.remoteStaleWindow)
+        )
+
+        await coordinator.apply(
+            projection: NotificationTestSupport.projection(phase: .completed),
+            hidesTitleOnLockScreen: false,
+            remotePushEligible: true
+        )
+        XCTAssertEqual(
+            provider.ends.last?.staleDate,
+            fixedNow.addingTimeInterval(SessionLiveActivityCoordinator.remoteStaleWindow)
+        )
+    }
+
+    func testLocalModeUsesFiveMinuteStaleDeadline() async throws {
+        await coordinator.apply(projection: running(), hidesTitleOnLockScreen: false)
+        let request = try XCTUnwrap(provider.startRequests.first)
+        XCTAssertFalse(request.remotePushEligible)
+        XCTAssertEqual(
+            request.staleDate,
+            fixedNow.addingTimeInterval(SessionLiveActivityCoordinator.localStaleWindow)
+        )
+
+        await coordinator.apply(
+            projection: NotificationTestSupport.projection(phase: .awaitingQuestion, pendingCount: 1),
+            hidesTitleOnLockScreen: false
+        )
+        XCTAssertEqual(
+            provider.updates.first?.staleDate,
+            fixedNow.addingTimeInterval(SessionLiveActivityCoordinator.localStaleWindow)
+        )
+
+        await coordinator.apply(
+            projection: NotificationTestSupport.projection(phase: .failed),
+            hidesTitleOnLockScreen: false
+        )
+        XCTAssertEqual(
+            provider.ends.last?.staleDate,
+            fixedNow.addingTimeInterval(SessionLiveActivityCoordinator.localStaleWindow)
+        )
+    }
+
+    func testTokenRequestFallbackKeepsLocalStalePolicy() async throws {
+        // Eligible for remote updates but the OS rejected the `.token` request:
+        // the activity still starts, and the stale policy stays local-only.
+        provider.remoteUpdatesActiveOnStart = false
+        await coordinator.apply(
+            projection: running(),
+            hidesTitleOnLockScreen: false,
+            remotePushEligible: true
+        )
+        let request = try XCTUnwrap(provider.startRequests.first)
+        XCTAssertTrue(request.remotePushEligible)
+        XCTAssertNotNil(coordinator.currentSessionKey, "the activity must not be lost")
+        // The fallback rewrites the initial remote deadline to the local window.
+        XCTAssertEqual(
+            provider.updates.first?.staleDate,
+            fixedNow.addingTimeInterval(SessionLiveActivityCoordinator.localStaleWindow)
+        )
+
+        await coordinator.apply(
+            projection: NotificationTestSupport.projection(phase: .awaitingApproval, pendingCount: 1),
+            hidesTitleOnLockScreen: false,
+            remotePushEligible: true
+        )
+        XCTAssertEqual(
+            provider.updates.last?.staleDate,
+            fixedNow.addingTimeInterval(SessionLiveActivityCoordinator.localStaleWindow)
+        )
+    }
+
+    func testProviderReportedRemoteModeDrivesStalePolicy() async throws {
+        // The start result, not the request, is authoritative for the policy.
+        provider.remoteUpdatesActiveOnStart = true
+        await coordinator.apply(projection: running(), hidesTitleOnLockScreen: false)
+
+        await coordinator.apply(
+            projection: NotificationTestSupport.projection(phase: .awaitingApproval, pendingCount: 1),
+            hidesTitleOnLockScreen: false
+        )
+        XCTAssertEqual(
+            provider.updates.first?.staleDate,
+            fixedNow.addingTimeInterval(SessionLiveActivityCoordinator.remoteStaleWindow)
+        )
+    }
+
+    func testStaleOrFutureStartedAtClampsToClock() async throws {
+        let nineHoursEarlierMs: Int64 = (1_700_000_000 - 9 * 3600) * 1000
+        await coordinator.apply(
+            projection: running(startedAtUnixMs: nineHoursEarlierMs),
+            hidesTitleOnLockScreen: false
+        )
+        let firstRequest = try XCTUnwrap(provider.startRequests.first)
+        XCTAssertEqual(firstRequest.startedAt, Date(timeIntervalSince1970: 1_700_000_000))
+
+        let futureMs: Int64 = (1_700_000_000 + 600) * 1000
+        await coordinator.apply(
+            projection: running(
+                routeKey: "33333333333333333333333333333333",
+                sessionId: "session-future",
+                startedAtUnixMs: futureMs
+            ),
+            hidesTitleOnLockScreen: false
+        )
+        let secondRequest = try XCTUnwrap(provider.startRequests.last)
+        XCTAssertEqual(secondRequest.startedAt, Date(timeIntervalSince1970: 1_700_000_000))
+    }
+
+    // MARK: - Metadata
+
+    func testProjectionMetadataIsMirrored() async throws {
+        await coordinator.apply(projection: running(), hidesTitleOnLockScreen: false)
+        let stored = try XCTUnwrap(
+            try metadataStore.entry(for: "0123456789abcdef0123456789abcdef")
+        )
+        XCTAssertEqual(stored.title, "Fix the failing build")
+        XCTAssertEqual(stored.workspaceLabel, "whalerein")
+        XCTAssertEqual(stored.hostLabel, "MacBook")
+        XCTAssertEqual(stored.agentLabel, "DSH")
+    }
+
+    // MARK: - Redaction
+
+    func testCapturedLogsNeverContainTitlesOrTokenLikeValues() async throws {
+        let secretTitle = "TOP-SECRET-SESSION-TITLE"
+        let token = "tok_live_abcdef1234567890"
+        await coordinator.apply(
+            projection: running(title: secretTitle, agentLabel: token),
+            hidesTitleOnLockScreen: false
+        )
+        // A real activity push token must never be logged either; only its byte
+        // length and the truncated route key are allowed.
+        provider.emitPushToken(activityId: "activity-1", token: Data([0xfe, 0xed, 0xfa, 0xce]))
+        await drainMainActor()
+        await coordinator.apply(
+            projection: NotificationTestSupport.projection(
+                phase: .completed,
+                title: secretTitle,
+                agentLabel: token
+            ),
+            hidesTitleOnLockScreen: false
+        )
+        await coordinator.reconcileSystemState()
+
+        let text = try NotificationTestSupport.capturedLogText(log)
+        XCTAssertFalse(text.isEmpty)
+        XCTAssertFalse(text.contains(secretTitle))
+        XCTAssertFalse(text.contains(token))
+        XCTAssertFalse(text.contains("feedface"))
+        XCTAssertFalse(text.contains("0123456789abcdef0123456789abcdef"))
+    }
+}

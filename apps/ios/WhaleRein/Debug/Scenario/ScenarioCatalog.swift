@@ -34,6 +34,54 @@ enum ScenarioCatalog {
             entry: .sessionSwitcher
         ),
         Scenario(
+            id: "activity.running",
+            category: .activity,
+            title: "Activity (Running)",
+            notes: "Core activity projection: running turn, no pending input.",
+            fixture: FixtureScenario(initiallyPaired: true),
+            entry: .conversation
+        ),
+        Scenario(
+            id: "activity.awaiting-approval",
+            category: .activity,
+            title: "Activity (Awaiting Approval)",
+            notes: "Core activity projection: pending tool approval.",
+            fixture: FixtureScenario(initiallyPaired: true),
+            entry: .conversation
+        ),
+        Scenario(
+            id: "activity.awaiting-question",
+            category: .activity,
+            title: "Activity (Awaiting Question)",
+            notes: "Core activity projection: pending question batch.",
+            fixture: FixtureScenario(initiallyPaired: true),
+            entry: .conversation
+        ),
+        Scenario(
+            id: "activity.completed",
+            category: .activity,
+            title: "Activity (Completed)",
+            notes: "Core activity projection: last turn completed.",
+            fixture: FixtureScenario(initiallyPaired: true),
+            entry: .conversation
+        ),
+        Scenario(
+            id: "activity.failed",
+            category: .activity,
+            title: "Activity (Failed)",
+            notes: "Core activity projection: last turn failed.",
+            fixture: FixtureScenario(initiallyPaired: true),
+            entry: .conversation
+        ),
+        Scenario(
+            id: "activity.multi-session",
+            category: .activity,
+            title: "Activity (Multi-Session)",
+            notes: "Core activity projection focused on one of two running sessions.",
+            fixture: FixtureScenario(initiallyPaired: true),
+            entry: .conversation
+        ),
+        Scenario(
             id: "management.model-picker",
             category: .sessionManagement,
             title: "Model Picker",

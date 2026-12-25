@@ -16,12 +16,12 @@ use crate::app_state::delta::LiveDelta;
 use crate::app_state::error::{AppError, ErrorCode};
 use crate::app_state::policy::CapabilityProjection;
 use crate::app_state::snapshot::{
-    AppCommandStatus, AppCommandView, AppDeliveryChoice, AppQuestionBatchView,
+    ActivityProjection, AppCommandStatus, AppCommandView, AppDeliveryChoice, AppQuestionBatchView,
     AppQuestionFreshness, AppQuestionItemView, AppQuestionOptionView, AppQuestionsView,
     ApprovalItem, AttachmentSummary, BlockPayload, ComposerCapabilities, ConversationAvailability,
     ConversationSnapshot, HistoryView, ItemState, LivePreview, LoadStatus, PreviewKind,
-    QueueItemAction, QueueItemView, QueueView, QuotaState, SessionRef, TimelineItem, WaitPhase,
-    WaitView, WatchView,
+    QueueItemAction, QueueItemView, QueueView, QuotaState, SessionActivityPhase, SessionRef,
+    TimelineItem, WaitPhase, WaitView, WatchView,
 };
 use crate::app_state::stores::op_fence::{OpFence, OpToken};
 use crate::app_state::timeline::{
@@ -132,6 +132,17 @@ struct Turn {
     authoritative_running: bool,
 }
 
+/// Phase inputs the conversation store derives for the activity reconciler.
+///
+/// The derivation lives here because the store is the single authority over
+/// approvals, questions, the running turn and the last finished turn. The
+/// reconciler only resolves display labels and stable timestamps around it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ActivityInputs {
+    pub(crate) phase: SessionActivityPhase,
+    pub(crate) pending_count: u32,
+}
+
 pub(crate) struct ConversationStore {
     revision: u64,
     open_generation: u64,
@@ -189,6 +200,11 @@ pub(crate) struct ConversationStore {
     /// resume or network recovery reattaches this session; it is cleared as soon
     /// as a live observation or an explicit reopen takes over.
     paused: bool,
+    /// Activity projection for the open conversation, owned by the activity
+    /// reconciler; `None` while the session is historically idle.
+    activity: Option<ActivityProjection>,
+    /// Terminal phase of the most recent finished turn, until a new turn starts.
+    last_turn_phase: Option<SessionActivityPhase>,
     client_counter: u64,
 }
 
@@ -230,6 +246,8 @@ impl Default for ConversationStore {
             watch: WatchView::default(),
             wait: WaitView::default(),
             paused: false,
+            activity: None,
+            last_turn_phase: None,
             client_counter: 0,
         }
     }
@@ -348,6 +366,59 @@ impl ConversationStore {
                 .iter()
                 .any(|batch| batch.answerable && !batch.content_unavailable);
         !waiting_for_user
+    }
+
+    /// Derive the authoritative activity phase inputs for the open
+    /// conversation.
+    ///
+    /// Priority is fixed: actionable approvals, then answerable question
+    /// batches, then a running turn, then the terminal phase of the last turn.
+    /// A conversation that is not ready or not open has no activity, and a
+    /// session that never ran a turn in this lifecycle stays historically idle.
+    pub(crate) fn activity_inputs(&self) -> Option<ActivityInputs> {
+        if self.session.is_none() || self.status != LoadStatus::Ready {
+            return None;
+        }
+        let pending_approvals = self
+            .approvals
+            .iter()
+            .filter(|approval| approval_item(approval).actionable)
+            .count();
+        if pending_approvals > 0 {
+            return Some(ActivityInputs {
+                phase: SessionActivityPhase::AwaitingApproval,
+                pending_count: pending_approvals.try_into().unwrap_or(u32::MAX),
+            });
+        }
+        let pending_questions = self
+            .questions
+            .batches
+            .iter()
+            .filter(|batch| batch.answerable && !batch.content_unavailable)
+            .count();
+        if pending_questions > 0 {
+            return Some(ActivityInputs {
+                phase: SessionActivityPhase::AwaitingQuestion,
+                pending_count: pending_questions.try_into().unwrap_or(u32::MAX),
+            });
+        }
+        if self.running() {
+            return Some(ActivityInputs {
+                phase: SessionActivityPhase::Running,
+                pending_count: 0,
+            });
+        }
+        match self.last_turn_phase {
+            Some(SessionActivityPhase::Failed) => Some(ActivityInputs {
+                phase: SessionActivityPhase::Failed,
+                pending_count: 0,
+            }),
+            Some(SessionActivityPhase::Completed) => Some(ActivityInputs {
+                phase: SessionActivityPhase::Completed,
+                pending_count: 0,
+            }),
+            _ => None,
+        }
     }
 
     fn send_index(&self, id: &str) -> Option<usize> {
@@ -482,6 +553,7 @@ impl ConversationStore {
             history,
             watch: self.watch.clone(),
             wait: self.wait.clone(),
+            activity: self.activity.clone(),
         }
     }
 
@@ -499,6 +571,27 @@ impl ConversationStore {
 
     pub(crate) fn capabilities(&self) -> Option<&SessionCapabilities> {
         self.capabilities.as_ref()
+    }
+
+    /// Display name of the owning Agent, when known.
+    pub(crate) fn agent_name(&self) -> Option<&str> {
+        self.agent_name.as_deref()
+    }
+
+    /// Current activity projection for the open conversation.
+    #[cfg(test)]
+    pub(crate) fn activity(&self) -> Option<&ActivityProjection> {
+        self.activity.as_ref()
+    }
+
+    /// Replace the activity projection, bumping the revision only on change.
+    pub(crate) fn set_activity(&mut self, next: Option<ActivityProjection>) -> bool {
+        if self.activity == next {
+            return false;
+        }
+        self.activity = next;
+        self.bump();
+        true
     }
 
     pub(crate) fn has_in_flight_send(&self, client_id: &str) -> bool {
@@ -598,6 +691,8 @@ impl ConversationStore {
         };
         self.wait = WaitView::default();
         self.paused = false;
+        self.activity = None;
+        self.last_turn_phase = None;
         self.bump();
     }
 
@@ -986,6 +1081,7 @@ impl ConversationStore {
                 let recovered_live = self.restore_live_on_event();
                 let before_running = self.running();
                 let before_working = self.working();
+                let was_authoritative_running = self.turn.authoritative_running;
                 if host_running {
                     self.turn.host_running = true;
                     self.turn.authoritative_running = true;
@@ -993,6 +1089,11 @@ impl ConversationStore {
                     // An idle Host ends the attributed turn, but a pending
                     // optimistic submission may still start the next one.
                     self.clear_turn();
+                    // An authoritative turn boundary is a completed turn when
+                    // no per-attempt outcome already classified it as failed.
+                    if was_authoritative_running && self.last_turn_phase.is_none() {
+                        self.last_turn_phase = Some(SessionActivityPhase::Completed);
+                    }
                 }
                 let effective_running = self.running();
                 let effective_working = self.working();
@@ -1176,6 +1277,20 @@ impl ConversationStore {
                     self.turn.authoritative_running && *outcome == AttemptOutcome::Committed;
                 if !keep_for_host_turn {
                     self.end_turn();
+                    // Record the terminal phase of the turn this attempt owned.
+                    // A step that stays inside an authoritative Host turn never
+                    // reaches here, so a multi-step turn ends only once.
+                    match outcome {
+                        AttemptOutcome::Committed => {
+                            self.last_turn_phase = Some(SessionActivityPhase::Completed);
+                        }
+                        AttemptOutcome::Interrupted
+                        | AttemptOutcome::Abandoned
+                        | AttemptOutcome::AttemptFailed => {
+                            self.last_turn_phase = Some(SessionActivityPhase::Failed);
+                        }
+                        AttemptOutcome::Unspecified => {}
+                    }
                 }
                 let preview_changed = apply_preview(&mut self.preview, update);
                 let had_preview = !self.preview.is_empty();
@@ -1498,6 +1613,11 @@ impl ConversationStore {
     ) -> String {
         self.client_counter += 1;
         let new_id = format!("local-{}", self.client_counter);
+        // A turn-starting submission begins a new activation; a queued one
+        // waits behind the current turn and does not.
+        if delivery != AppDeliveryChoice::Queue {
+            self.last_turn_phase = None;
+        }
         let queues_behind_running_turn = delivery == AppDeliveryChoice::Queue && self.running();
         let client_id = if queues_behind_running_turn {
             // Messages queued behind an active turn live in PendingQueueStrip;
@@ -1985,6 +2105,14 @@ impl ConversationStore {
         self.bump();
     }
 
+    /// Seed a scenario with the terminal phase of its last finished turn.
+    pub(crate) fn seed_last_turn_phase(&mut self, phase: Option<SessionActivityPhase>) {
+        if self.last_turn_phase != phase {
+            self.last_turn_phase = phase;
+            self.bump();
+        }
+    }
+
     pub(crate) fn close(&mut self) {
         self.open_generation = self.open_generation.wrapping_add(1);
         self.paused = false;
@@ -2018,6 +2146,8 @@ impl ConversationStore {
         self.history_availability = HistoryAvailability::Available;
         self.watch = WatchView::default();
         self.wait = WaitView::default();
+        self.activity = None;
+        self.last_turn_phase = None;
         self.bump();
     }
 
@@ -5634,5 +5764,301 @@ mod tests {
             .collect();
         assert_eq!(ids, ["a2"]);
         assert_eq!(store.history_continuation(), None);
+    }
+
+    // -- activity derivation -------------------------------------------------
+
+    fn question_view(answerable: bool, content_unavailable: bool) -> QuestionView {
+        QuestionView::current(
+            QuestionStamp {
+                observation_epoch: "epoch".into(),
+                revision: 1,
+            },
+            vec![QuestionBatchInfo {
+                session_id: "session".into(),
+                batch_id: "batch".into(),
+                source_epoch: "epoch".into(),
+                version: 1,
+                digest: vec![1; 32],
+                phase: "QUESTION_OPEN".into(),
+                questions: vec![QuestionItemInfo {
+                    id: "q1".into(),
+                    question: "Continue?".into(),
+                    detail: None,
+                    header: None,
+                    options: vec![QuestionOptionInfo {
+                        label: "Yes".into(),
+                        description: None,
+                    }],
+                    multi_select: false,
+                    intent: None,
+                }],
+                answerable,
+                content_unavailable,
+            }],
+        )
+    }
+
+    fn attempt(id: &str) -> crate::conversation::AttemptRef {
+        crate::conversation::AttemptRef {
+            live_epoch: "epoch".into(),
+            attempt_id: id.into(),
+        }
+    }
+
+    fn running_state() -> crate::conversation::SessionState {
+        crate::conversation::SessionState {
+            session: None,
+            live_epoch: "epoch".into(),
+            revision: 1,
+            history_head: "h1".into(),
+            projection_id: "p1".into(),
+            run_phase: RunPhase::Running,
+            approvals: Vec::new(),
+        }
+    }
+
+    fn idle_state() -> crate::conversation::SessionState {
+        crate::conversation::SessionState {
+            run_phase: RunPhase::Idle,
+            ..running_state()
+        }
+    }
+
+    #[test]
+    fn activity_inputs_follow_the_fixed_priority_order() {
+        let mut store = opened();
+        store.mark_ready();
+        // A ready session that never ran a turn is historically idle.
+        assert_eq!(store.activity_inputs(), None);
+
+        // 1. Actionable approvals win over everything else.
+        store.apply_capabilities(None, true);
+        store.seed_approvals(vec![approval_info(&approval())]);
+        store.seed_questions(question_view(true, false));
+        let inputs = store.activity_inputs().expect("approval input");
+        assert_eq!(inputs.phase, SessionActivityPhase::AwaitingApproval);
+        assert_eq!(inputs.pending_count, 1);
+
+        // A resolved approval stops counting.
+        store.replace_approvals(Vec::new());
+        let inputs = store.activity_inputs().expect("question input");
+        assert_eq!(inputs.phase, SessionActivityPhase::AwaitingQuestion);
+        assert_eq!(inputs.pending_count, 1);
+
+        // An unanswerable or unavailable batch does not count.
+        store.seed_questions(question_view(false, false));
+        let inputs = store.activity_inputs().expect("running input");
+        assert_eq!(inputs.phase, SessionActivityPhase::Running);
+        assert_eq!(inputs.pending_count, 0);
+        store.seed_questions(question_view(true, true));
+        assert_eq!(
+            store.activity_inputs().expect("running input").phase,
+            SessionActivityPhase::Running
+        );
+        store.replace_questions(question_view(true, false));
+
+        // 2. Without attention input a running turn wins.
+        store.replace_questions(QuestionView::current(
+            QuestionStamp {
+                observation_epoch: "epoch".into(),
+                revision: 2,
+            },
+            Vec::new(),
+        ));
+        store.apply_capabilities(None, true);
+        assert_eq!(
+            store.activity_inputs().expect("running").phase,
+            SessionActivityPhase::Running
+        );
+
+        // 3. Then the terminal phase of the last turn.
+        store.apply_capabilities(None, false);
+        store.seed_last_turn_phase(Some(SessionActivityPhase::Failed));
+        let inputs = store.activity_inputs().expect("failed");
+        assert_eq!(inputs.phase, SessionActivityPhase::Failed);
+        assert_eq!(inputs.pending_count, 0);
+        store.seed_last_turn_phase(Some(SessionActivityPhase::Completed));
+        assert_eq!(
+            store.activity_inputs().expect("completed").phase,
+            SessionActivityPhase::Completed
+        );
+        store.seed_last_turn_phase(Some(SessionActivityPhase::Running));
+        assert_eq!(
+            store.activity_inputs(),
+            None,
+            "only terminal last-turn phases project activity"
+        );
+    }
+
+    #[test]
+    fn activity_inputs_require_an_open_ready_conversation() {
+        let mut store = ConversationStore::default();
+        assert_eq!(store.activity_inputs(), None);
+        store.open(&session());
+        store.apply_capabilities(None, true);
+        assert_eq!(
+            store.activity_inputs(),
+            None,
+            "a loading conversation has no activity until it is ready"
+        );
+        store.mark_ready();
+        assert_eq!(
+            store.activity_inputs().expect("ready running").phase,
+            SessionActivityPhase::Running
+        );
+        store.close();
+        assert_eq!(store.activity_inputs(), None);
+    }
+
+    #[test]
+    fn terminal_turn_tracking_follows_attempt_outcomes() {
+        // An attempt that ends outside an authoritative Host turn classifies
+        // the turn immediately.
+        let mut store = opened();
+        store.mark_ready();
+        let _ = store.begin_send("work", 1, AppDeliveryChoice::Send);
+        assert_eq!(
+            store.activity_inputs().expect("running").phase,
+            SessionActivityPhase::Running
+        );
+        store.apply_event(&conversation(ViewUpdate::AttemptEnded {
+            attempt: attempt("a1"),
+            outcome: AttemptOutcome::Interrupted,
+        }));
+        assert_eq!(
+            store.activity_inputs().expect("failed").phase,
+            SessionActivityPhase::Failed
+        );
+
+        for outcome in [
+            AttemptOutcome::Committed,
+            AttemptOutcome::Abandoned,
+            AttemptOutcome::AttemptFailed,
+        ] {
+            let mut store = opened();
+            store.mark_ready();
+            let _ = store.begin_send("work", 1, AppDeliveryChoice::Send);
+            store.apply_event(&conversation(ViewUpdate::AttemptEnded {
+                attempt: attempt("a1"),
+                outcome,
+            }));
+            let expected = if outcome == AttemptOutcome::Committed {
+                SessionActivityPhase::Completed
+            } else {
+                SessionActivityPhase::Failed
+            };
+            assert_eq!(
+                store.activity_inputs().expect("terminal").phase,
+                expected,
+                "outcome {outcome:?}"
+            );
+        }
+
+        // An unspecified outcome leaves the phase unchanged.
+        let mut store = opened();
+        store.mark_ready();
+        let _ = store.begin_send("work", 1, AppDeliveryChoice::Send);
+        store.apply_event(&conversation(ViewUpdate::AttemptEnded {
+            attempt: attempt("a1"),
+            outcome: AttemptOutcome::Unspecified,
+        }));
+        assert_eq!(store.activity_inputs(), None);
+    }
+
+    #[test]
+    fn an_authoritative_host_turn_completes_only_when_it_ends() {
+        let mut store = opened();
+        store.mark_ready();
+        store.apply_event(&conversation(ViewUpdate::State(running_state())));
+        // A committed step inside an authoritative Host turn is not the end.
+        store.apply_event(&conversation(ViewUpdate::AttemptEnded {
+            attempt: attempt("a1"),
+            outcome: AttemptOutcome::Committed,
+        }));
+        assert_eq!(
+            store.activity_inputs().expect("running").phase,
+            SessionActivityPhase::Running
+        );
+        store.apply_event(&conversation(ViewUpdate::State(idle_state())));
+        assert_eq!(
+            store.activity_inputs().expect("completed").phase,
+            SessionActivityPhase::Completed
+        );
+
+        // An explicit failure is never overwritten by the turn-end boundary.
+        let mut store = opened();
+        store.mark_ready();
+        store.seed_last_turn_phase(Some(SessionActivityPhase::Failed));
+        store.apply_event(&conversation(ViewUpdate::State(running_state())));
+        store.apply_event(&conversation(ViewUpdate::State(idle_state())));
+        assert_eq!(
+            store.activity_inputs().expect("failed").phase,
+            SessionActivityPhase::Failed
+        );
+
+        // A non-authoritative idle State writes no terminal phase.
+        let mut store = opened();
+        store.mark_ready();
+        store.apply_event(&conversation(ViewUpdate::State(idle_state())));
+        assert_eq!(store.activity_inputs(), None);
+    }
+
+    #[test]
+    fn open_close_and_a_new_send_clear_the_terminal_phase() {
+        let mut store = opened();
+        store.mark_ready();
+        store.seed_last_turn_phase(Some(SessionActivityPhase::Completed));
+        assert_eq!(
+            store.activity_inputs().expect("completed").phase,
+            SessionActivityPhase::Completed
+        );
+        // A queued submission waits behind the current turn and keeps the phase.
+        let _ = store.begin_send("queued", 2, AppDeliveryChoice::Queue);
+        assert_eq!(
+            store.activity_inputs().expect("completed").phase,
+            SessionActivityPhase::Completed
+        );
+        // A turn-starting submission clears it.
+        let _ = store.begin_send("start", 3, AppDeliveryChoice::Send);
+        assert_ne!(
+            store.activity_inputs().map(|inputs| inputs.phase),
+            Some(SessionActivityPhase::Completed)
+        );
+        store.seed_last_turn_phase(Some(SessionActivityPhase::Failed));
+        store.close();
+        assert_eq!(store.activity_inputs(), None);
+        store.open(&session());
+        store.mark_ready();
+        assert_eq!(store.activity_inputs(), None);
+    }
+
+    #[test]
+    fn set_activity_round_trips_through_the_snapshot_and_bumps_only_on_change() {
+        let mut store = opened();
+        let projection = crate::app_state::snapshot::ActivityProjection {
+            session: session(),
+            route_key: "a".repeat(32),
+            phase: SessionActivityPhase::Running,
+            started_at_unix_ms: 1,
+            updated_at_unix_ms: 2,
+            pending_count: 0,
+            title: "Release checklist".into(),
+            workspace_label: None,
+            host_label: "Host".into(),
+            agent_label: None,
+        };
+        let before = store.revision();
+        assert!(store.set_activity(Some(projection.clone())));
+        assert_eq!(store.revision(), before + 1);
+        assert_eq!(store.activity(), Some(&projection));
+        assert_eq!(store.snapshot().activity, Some(projection.clone()));
+        // The same value is not a transition.
+        let revision = store.revision();
+        assert!(!store.set_activity(Some(projection)));
+        assert_eq!(store.revision(), revision);
+        assert!(store.set_activity(None));
+        assert_eq!(store.snapshot().activity, None);
+        assert!(!store.set_activity(None));
     }
 }

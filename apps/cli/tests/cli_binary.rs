@@ -1726,3 +1726,30 @@ fn completion_rejects_json_flag_with_exit_2() {
             .contains("--json is not supported"));
     }
 }
+
+/// `app --json` must also carry the Phase 2 remote push projection so the CLI
+/// stays byte-parity with the mobile shells. It is content-free: presence
+/// booleans only, no token.
+#[test]
+fn app_json_projects_the_remote_push_registration_shape() {
+    let result = binary()
+        .args([
+            "app",
+            "--scenario",
+            "conversation.idle-ready",
+            "snapshot",
+            "--store",
+            "shell",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let value = outcome(&result, 0);
+    let push = &value["data"]["snapshot"]["state"]["push"];
+    assert!(push.is_object(), "missing push projection: {push}");
+    assert_eq!(push["registration"], serde_json::Value::Null);
+    assert_eq!(push["sync_pending"], false);
+    assert_eq!(push["registration_ready"], false);
+    assert_eq!(push["live_activity"], serde_json::Value::Null);
+    assert!(push.get("device_token").is_none());
+}

@@ -238,13 +238,48 @@ pub fn scenario_summaries() -> Vec<ScenarioSummary> {
             id: "management.model-picker",
             description: "Model catalog with efforts, a default fallback and one failed provider",
         },
+        ScenarioSummary {
+            id: "activity.running",
+            description: "Running session with an active turn and committed history",
+        },
+        ScenarioSummary {
+            id: "activity.awaiting-approval",
+            description: "Session blocked on a pending tool approval",
+        },
+        ScenarioSummary {
+            id: "activity.awaiting-question",
+            description: "Session blocked on an answerable question batch",
+        },
+        ScenarioSummary {
+            id: "activity.completed",
+            description: "Session whose last turn completed and is now idle",
+        },
+        ScenarioSummary {
+            id: "activity.failed",
+            description: "Session whose last turn failed and is now idle",
+        },
+        ScenarioSummary {
+            id: "activity.multi-session",
+            description: "Two running sessions with the activity session focused",
+        },
     ]
 }
 
 /// Resolve one scenario id.
 #[allow(clippy::type_complexity)]
 pub fn scenario_by_id(id: &str) -> Option<Scenario> {
-    let (id, description, sessions, active, running, history, approvals, questions, failures): (
+    let (
+        id,
+        description,
+        sessions,
+        active,
+        running,
+        history,
+        approvals,
+        questions,
+        failures,
+        last_turn_phase,
+    ): (
         &'static str,
         &'static str,
         Vec<SessionSummary>,
@@ -254,6 +289,7 @@ pub fn scenario_by_id(id: &str) -> Option<Scenario> {
         Vec<ApprovalInfo>,
         Vec<QuestionBatchInfo>,
         Vec<ModelProviderFailure>,
+        Option<SessionActivityPhase>,
     ) = match id {
         "conversation.idle-ready" => (
             "conversation.idle-ready",
@@ -293,6 +329,7 @@ pub fn scenario_by_id(id: &str) -> Option<Scenario> {
             vec![approval()],
             vec![question_batch("session-idle")],
             Vec::new(),
+            None,
         ),
         "conversation.running-tools" => (
             "conversation.running-tools",
@@ -323,6 +360,7 @@ pub fn scenario_by_id(id: &str) -> Option<Scenario> {
             Vec::new(),
             Vec::new(),
             Vec::new(),
+            None,
         ),
         "sessions.multi-workspace" => {
             let mut archived = session(
@@ -366,6 +404,7 @@ pub fn scenario_by_id(id: &str) -> Option<Scenario> {
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
+                None,
             )
         }
         "sessions.windows-paths" => (
@@ -400,6 +439,7 @@ pub fn scenario_by_id(id: &str) -> Option<Scenario> {
             Vec::new(),
             Vec::new(),
             Vec::new(),
+            None,
         ),
         "management.model-picker" => (
             "management.model-picker",
@@ -421,6 +461,184 @@ pub fn scenario_by_id(id: &str) -> Option<Scenario> {
                 name: "Anthropic".to_owned(),
                 code: "unsupported_capability".to_owned(),
             }],
+            None,
+        ),
+        "activity.running" => (
+            "activity.running",
+            "Running session with an active turn and committed history",
+            vec![session(
+                "session-activity",
+                "Ship the activity projection",
+                "/work/whalerein",
+                1_700_000_600_000,
+                true,
+            )],
+            Some("session-activity"),
+            true,
+            vec![
+                text_message(
+                    "m1",
+                    crate::conversation::MessageRole::User,
+                    "Ship the activity projection",
+                    1_700_000_000_000,
+                ),
+                text_message(
+                    "m2",
+                    crate::conversation::MessageRole::Assistant,
+                    "Working on it.",
+                    1_700_000_001_000,
+                ),
+            ],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+        ),
+        "activity.awaiting-approval" => (
+            "activity.awaiting-approval",
+            "Session blocked on a pending tool approval",
+            vec![session(
+                "session-activity",
+                "Ship the activity projection",
+                "/work/whalerein",
+                1_700_000_600_000,
+                true,
+            )],
+            Some("session-activity"),
+            true,
+            vec![text_message(
+                "m1",
+                crate::conversation::MessageRole::User,
+                "Ship the activity projection",
+                1_700_000_000_000,
+            )],
+            // The shared approval fixture names the idle scenario's session;
+            // this scenario's approval must belong to the focused session so
+            // the projection and its approval describe the same work.
+            vec![ApprovalInfo {
+                session_id: "session-activity".to_owned(),
+                ..approval()
+            }],
+            Vec::new(),
+            Vec::new(),
+            None,
+        ),
+        "activity.awaiting-question" => (
+            "activity.awaiting-question",
+            "Session blocked on an answerable question batch",
+            vec![session(
+                "session-activity",
+                "Ship the activity projection",
+                "/work/whalerein",
+                1_700_000_600_000,
+                true,
+            )],
+            Some("session-activity"),
+            true,
+            vec![text_message(
+                "m1",
+                crate::conversation::MessageRole::User,
+                "Ship the activity projection",
+                1_700_000_000_000,
+            )],
+            Vec::new(),
+            vec![question_batch("session-activity")],
+            Vec::new(),
+            None,
+        ),
+        "activity.completed" => (
+            "activity.completed",
+            "Session whose last turn completed and is now idle",
+            vec![session(
+                "session-activity",
+                "Ship the activity projection",
+                "/work/whalerein",
+                1_700_000_600_000,
+                false,
+            )],
+            Some("session-activity"),
+            false,
+            vec![
+                text_message(
+                    "m1",
+                    crate::conversation::MessageRole::User,
+                    "Ship the activity projection",
+                    1_700_000_000_000,
+                ),
+                text_message(
+                    "m2",
+                    crate::conversation::MessageRole::Assistant,
+                    "Shipped.",
+                    1_700_000_001_000,
+                ),
+            ],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Some(SessionActivityPhase::Completed),
+        ),
+        "activity.failed" => (
+            "activity.failed",
+            "Session whose last turn failed and is now idle",
+            vec![session(
+                "session-activity",
+                "Ship the activity projection",
+                "/work/whalerein",
+                1_700_000_600_000,
+                false,
+            )],
+            Some("session-activity"),
+            false,
+            vec![
+                text_message(
+                    "m1",
+                    crate::conversation::MessageRole::User,
+                    "Ship the activity projection",
+                    1_700_000_000_000,
+                ),
+                text_message(
+                    "m2",
+                    crate::conversation::MessageRole::Assistant,
+                    "Stopped after an error.",
+                    1_700_000_001_000,
+                ),
+            ],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Some(SessionActivityPhase::Failed),
+        ),
+        "activity.multi-session" => (
+            "activity.multi-session",
+            "Two running sessions with the activity session focused",
+            vec![
+                session(
+                    "session-activity",
+                    "Ship the activity projection",
+                    "/work/whalerein",
+                    1_700_000_600_000,
+                    true,
+                ),
+                session(
+                    "session-activity-other",
+                    "Background flake hunt",
+                    "/work/whalerein",
+                    1_700_000_500_000,
+                    true,
+                ),
+            ],
+            Some("session-activity"),
+            true,
+            vec![text_message(
+                "m1",
+                crate::conversation::MessageRole::User,
+                "Ship the activity projection",
+                1_700_000_000_000,
+            )],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
         ),
         _ => return None,
     };
@@ -457,6 +675,7 @@ pub fn scenario_by_id(id: &str) -> Option<Scenario> {
         approvals,
         questions,
         running,
+        last_turn_phase,
         now_unix_ms: 1_700_000_500_000,
         diagnostics_summary: "Scenario capture: one Host, no retained failures.".to_owned(),
         host_id,

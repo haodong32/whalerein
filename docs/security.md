@@ -44,6 +44,50 @@ keys. Endpoint/OS compromise is outside this protection. Cached client payloads
 are encrypted; memory/file secret backends are test tools. Compose plaintext
 loopback listeners require separate production TLS configuration.
 
+## Notifications and Live Activity metadata
+
+Alert delivery never carries conversation plaintext. The desensitized phase
+enum (`running`, `awaiting_approval`, `awaiting_question`, `completed`,
+`failed`), timestamps, the pending-input count and an irreversible `route_key`
+are the only session facts Core derives for reminders. `route_key` is the
+truncated SHA-256 of a domain separator, the pinned Host identity and the
+session id, so relay infrastructure cannot invert it into a session id.
+
+In the local-only phase, titles, workspace labels, Host labels and Agent labels
+stay on the device: Core projects them into its snapshots and the iOS shell
+writes only that desensitized display name into the App Group index
+(`completeUntilFirstUserAuthentication` protection, atomic replacement,
+per-instance bucket, 200-entry bound) for the later notification-extension
+lookup. Local notifications and the Live Activity render from that on-device
+projection; nothing is uploaded.
+
+Remote delivery, when enabled, necessarily exposes the minimal phase enum to
+the relay and to Apple APNs, and Live Activity updates cannot pass through a
+Notification Service Extension, so the phase enum is transported in plaintext
+by platform design. Ordinary notification payloads never include titles,
+message content, prompts, tool parameters, paths or tokens; the irreversible
+`route_key` is only a local matching key. Device tokens, activity tokens and
+push-to-start tokens are treated as bearer secrets: they are never logged, only
+their presence or a redacted summary is recorded, and the App Group index never
+stores them.
+
+The desired Cloud push registration and its Live Activity binding are persisted
+in the same SecretStore account document as the durable remote sign-outs, under
+the existing profile lock. Core reconciles them with the Cloud push gateway
+through an idempotent outbox: a transport failure keeps the desired state and
+retries on foreground re-entry, connectivity recovery and the next authoritative
+shell read, while a definitive rejection drops it. Snapshots, CLI `app --json`
+and diagnostics expose only presence booleans, the platform/APNs environment and
+a truncated token fingerprint. Sign-out, device revocation, forget, Host removal
+and account switch send the matching Cloud DELETE (best effort while the App
+session bearer is still retained) and drop the local journal; a denied or
+disabled system notification permission and the app-level master switch also
+clear the Cloud registration so a stale row cannot keep sending. The notification
+service extension reads the App Group index only, never logs a payload value, and
+leaves a malformed payload untouched instead of inventing content. Once the Cloud
+registration is confirmed, Core's discrete alert projection is no longer posted
+as a local notification, so one alert is delivered exactly once.
+
 ## Configuration and trust
 
 The client-environment file is non-secret. It contains environment names,

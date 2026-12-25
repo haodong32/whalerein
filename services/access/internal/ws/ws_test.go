@@ -66,6 +66,7 @@ func TestParseChannelAcceptsExactlyTheDocumentedNames(t *testing.T) {
 	valid := []string{
 		"host/h/request", "host/h/result", "host/h/event", "host/h/live",
 		"host/h/svc/self-status/request", "host/h/svc/self-status/reply",
+		"host/h/svc/alerts",
 		"host/h/device/d/event", "host/h/device/d/notice", "host/h/device/d/live",
 		"host/h/device/d/query", "host/h/device/d/reply",
 		"host/h/device/d:1/event", "presence/h", "presence/device/d",
@@ -107,6 +108,8 @@ func TestChannelAuthorizationIsDerivedFromThePrincipal(t *testing.T) {
 	for _, channel := range []string{
 		"host/other/request", "presence/other", "presence/device/d",
 		"host/h/device/d/query", "host/h/device/d/event",
+		// The alert lane is Host-published and consumed by Access only.
+		"host/h/svc/alerts", "host/other/svc/alerts",
 	} {
 		if err := authorizeChannel(ctx, fixture, hostPrincipal, channel, DirectionSubscribe); !errors.Is(err, ErrForbidden) {
 			t.Fatalf("host subscribe %q accepted", channel)
@@ -116,7 +119,7 @@ func TestChannelAuthorizationIsDerivedFromThePrincipal(t *testing.T) {
 	// Host-to-Device data lanes only.
 	for _, channel := range []string{
 		"host/h/result", "host/h/event", "host/h/svc/self-status/reply",
-		"host/h/device/d/event", "host/h/device/d/live",
+		"host/h/svc/alerts", "host/h/device/d/event", "host/h/device/d/live",
 	} {
 		if err := authorizeChannel(ctx, fixture, hostPrincipal, channel, DirectionPublish, grants); err != nil {
 			t.Fatalf("host publish %q: %v", channel, err)
@@ -124,6 +127,7 @@ func TestChannelAuthorizationIsDerivedFromThePrincipal(t *testing.T) {
 	}
 	for _, channel := range []string{
 		"host/h/request", "host/h/svc/self-status/request",
+		"host/other/svc/alerts",
 		"host/h/device/d/reply", "host/h/device/d/notice", "host/h/device/d/query",
 		"host/h/device/d/command", "host/h/device/d/receipt", "host/other/device/d/event",
 	} {
@@ -150,6 +154,7 @@ func TestChannelAuthorizationIsDerivedFromThePrincipal(t *testing.T) {
 		"host/h/device/d/query", "host/h/device/d/command", "host/h/device/d/read",
 		"host/h/device/d/heartbeat", "host/h/request", "presence/other",
 		"presence/device/other", "host/h/device/other/event", "host/other/device/d/event",
+		"host/h/svc/alerts",
 	} {
 		if err := authorizeChannel(ctx, fixture, devicePrincipal, channel, DirectionSubscribe); !errors.Is(err, ErrForbidden) {
 			t.Fatalf("device subscribe %q accepted", channel)
@@ -168,6 +173,7 @@ func TestChannelAuthorizationIsDerivedFromThePrincipal(t *testing.T) {
 		"host/h/device/d/event", "host/h/device/d/notice", "host/h/device/d/reply",
 		"host/h/device/d/receipt", "host/h/device/d/state", "host/h/device/d/heartbeat-ack",
 		"host/h/device/d/live", "host/other/device/d/command",
+		"host/h/svc/alerts", "host/other/svc/alerts",
 	} {
 		if err := authorizeChannel(ctx, fixture, devicePrincipal, channel, DirectionPublish); !errors.Is(err, ErrForbidden) {
 			t.Fatalf("device publish %q accepted", channel)

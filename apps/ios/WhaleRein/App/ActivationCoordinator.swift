@@ -36,6 +36,7 @@ final class ActivationCoordinator {
         forcing: Bool
     ) {
         clearIdentityScopedFiles()
+        runtime.cleanupIdentityScopedNotifications()
         let alreadyEndedForRevocation = runtime.revokedOverride == true
             || runtime.rootState == .revoked
         guard forcing || !alreadyEndedForRevocation else { return }
@@ -111,6 +112,7 @@ final class ActivationCoordinator {
 
     func projectionDidChange() {
         guard let bridge = runtime.bridge else { return }
+        runtime.notificationsDidChange()
         reconcileLandingProjection()
         reconcilePairingProjection()
         if let cloud = runtime.cloudSignIn, !runtime.isRevoked {
@@ -379,6 +381,7 @@ final class ActivationCoordinator {
         if !preservingStandaloneFlow {
             runtime.discardStandalonePairingSession()
         }
+        runtime.cleanupIdentityScopedNotifications()
         runtime.bridge?.closeConversation()
         runtime.bridge?.stopHostMonitor()
         runtime.activationGeneration &+= 1
@@ -389,6 +392,7 @@ final class ActivationCoordinator {
         runtime.bridge = newBridge
         runtime.bootstrapError = nil
         runtime.activeInstance = target
+        runtime.reconfigureNotificationIdentity()
         runtime.dataDirectory = runtime.environment.dataDirectory
         runtime.didFinishLaunchRestore = false
         runtime.rootState = .restoring
@@ -406,6 +410,9 @@ final class ActivationCoordinator {
         runtime.forwardDefaultRunningDelivery()
         rebuildActivationModels(for: target, bridge: newBridge)
         await runtime.launchRestore()
+        if generation == runtime.activationGeneration {
+            await runtime.notificationsDidFinishLaunchRestore()
+        }
         runtime.systemLifecycle.reconcileSceneAfterRuntimeReplacement(generation: generation)
         return nil
     }
@@ -433,6 +440,7 @@ final class ActivationCoordinator {
             runtime.scenarioTransitionFailed = true
             return false
         }
+        runtime.cleanupIdentityScopedNotifications()
         runtime.bridge?.closeConversation()
         runtime.bridge?.stopHostMonitor()
         runtime.activationGeneration &+= 1
@@ -440,6 +448,7 @@ final class ActivationCoordinator {
         let generation = runtime.activationGeneration
         clearActivationScopedPresentation()
         runtime.bridge = newBridge
+        runtime.reconfigureNotificationIdentity()
         runtime.conversation = nil
         runtime.didBootstrap = false
         runtime.didFinishLaunchRestore = false

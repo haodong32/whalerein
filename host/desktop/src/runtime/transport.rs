@@ -138,6 +138,11 @@ fn cloud_transport(
     router.set_access(whalerein_hub::transport::access::AccessClient::new(
         &credential.access_origin,
     ));
+    // Cloud mode owns the remote alert loop: the Host detects managed session
+    // transitions in the background and publishes desensitized signals to
+    // Access even when no Device watch is open. Standalone mode never enables
+    // it because it has no Cloud push gateway.
+    router.enable_session_alerts();
     let config = WsConfig {
         host,
         port,

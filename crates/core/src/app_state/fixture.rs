@@ -504,6 +504,7 @@ impl FixtureSpec {
             questions: self.question.into_iter().collect(),
             active_session: Some(session),
             running: self.running,
+            last_turn_phase: None,
             now_unix_ms: now,
             diagnostics_summary: String::new(),
             retained_operations: RetainedOperations {

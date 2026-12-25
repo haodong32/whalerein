@@ -683,7 +683,8 @@ impl AppCommand {
             | Self::SelectModel { .. }
             | Self::Approve { .. }
             | Self::Reject { .. }
-            | Self::Answer { .. } => true,
+            | Self::Answer { .. }
+            | Self::AckAlert { .. } => true,
             Self::Scenarios
             | Self::Snapshot { .. }
             | Self::Sessions

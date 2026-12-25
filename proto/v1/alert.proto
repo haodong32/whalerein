@@ -1,0 +1,51 @@
+syntax = "proto3";
+
+package whalerein.v1;
+
+option go_package = "github.com/whalerein/whalerein/proto/v1/bindings/go;whalereinv1";
+
+// ---------------------------------------------------------------------------
+// Desensitized session alert signals
+//
+// The Host derives one activity phase per managed session and publishes
+// transition-only signals to Access so a remote device can raise an APNs
+// alert without any plaintext content. The signal never carries a title,
+// prompt, message body, tool name, path or token: only the phase enum,
+// pending count, timestamps and opaque identifiers.
+// ---------------------------------------------------------------------------
+
+// One desensitized session activity phase. The derivation order is fixed and
+// shared with the client Core: actionable approvals, then answerable
+// questions, then a running turn, then the terminal outcome of the last turn.
+enum SessionAlertPhase {
+  SESSION_ALERT_PHASE_UNSPECIFIED = 0;
+  SESSION_ALERT_PHASE_RUNNING = 1;
+  SESSION_ALERT_PHASE_AWAITING_APPROVAL = 2;
+  SESSION_ALERT_PHASE_AWAITING_QUESTION = 3;
+  SESSION_ALERT_PHASE_COMPLETED = 4;
+  SESSION_ALERT_PHASE_FAILED = 5;
+}
+
+// Host -> Access -> Cloud desensitized session transition signal.
+//
+// `route_key` is the deterministic, truncated SHA-256 routing key shared by
+// the Host and every authorized device; `event_id` is the idempotent dedupe
+// key of one transition. Both are 32 lowercase hexadecimal characters.
+message SessionAlertSignal {
+  string host_id = 1;
+  // 32 lowercase hex characters:
+  // hex(SHA-256("whalerein/push-route/v1\n" + host_fingerprint + "\n" +
+  // session_id))[0..32].
+  string route_key = 2;
+  // 32 lowercase hex characters. Stable across retries of the same
+  // transition and unique per transition.
+  string event_id = 3;
+  SessionAlertPhase phase = 4;
+  // Number of pending approvals or questions for the attention phases and
+  // zero otherwise.
+  uint32 pending_count = 5;
+  int64 timestamp_unix_ms = 6;
+  // Required relay epoch; must equal RELAY_EPOCH_V6 (6). Access rejects a
+  // signal that carries any other value.
+  uint32 relay_version = 7;
+}

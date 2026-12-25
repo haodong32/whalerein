@@ -228,16 +228,20 @@ impl AppDeliveryChoice {
     }
 }
 
+mod activity;
 mod conversation;
 mod kinds;
 mod management;
+mod push;
 mod sessions;
 mod shell;
 #[cfg(test)]
 mod tests;
 
+pub use activity::*;
 pub use conversation::*;
 pub use kinds::*;
 pub use management::*;
+pub use push::*;
 pub use sessions::*;
 pub use shell::*;

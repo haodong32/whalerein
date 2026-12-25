@@ -34,6 +34,7 @@ struct Scenario: Identifiable, Equatable, Sendable {
     enum Category: String, Equatable, Sendable, CaseIterable {
         case onboarding
         case conversation
+        case activity
         case sessionManagement = "session-management"
         case settings
         case diagnostics
@@ -42,6 +43,7 @@ struct Scenario: Identifiable, Equatable, Sendable {
             switch self {
             case .onboarding: "Onboarding"
             case .conversation: "Conversation"
+            case .activity: "Activity projection"
             case .sessionManagement: "Session management"
             case .settings: "Settings"
             case .diagnostics: "Diagnostics"

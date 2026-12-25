@@ -12755,3 +12755,136 @@ async fn a_host_authority_loss_schedules_one_background_shell_refresh() {
         "the authoritative refresh replaces the paired landing"
     );
 }
+
+// -- Remote push / Live Activity registration projection -------------------
+
+fn push_preferences() -> crate::app_state::snapshot::PushPreferences {
+    crate::app_state::snapshot::PushPreferences {
+        alerts_enabled: true,
+        approvals_enabled: true,
+        completion_enabled: true,
+        live_activities_enabled: true,
+    }
+}
+
+async fn set_scenario_push_registration(controller: &AppController) {
+    controller
+        .dispatch(AppAction::SetPushRegistration {
+            platform: crate::app_state::snapshot::PushPlatform::Ios,
+            bundle_id: "com.whalerein.ios".to_owned(),
+            environment: crate::app_state::snapshot::PushEnvironment::Sandbox,
+            device_token: Some("0011aabbccdd".to_owned()),
+            push_to_start_token: Some("eeff00112233".to_owned()),
+            preferences: push_preferences(),
+        })
+        .await
+        .expect("registration dispatch");
+}
+
+#[tokio::test]
+async fn push_registration_action_projects_presence_without_tokens() {
+    let (controller, backend) = scenario_controller("conversation.idle-ready");
+    set_scenario_push_registration(&controller).await;
+
+    let push = shell(&controller).push;
+    assert!(push.registration_ready);
+    assert!(!push.sync_pending);
+    let registration = push.registration.expect("registration projection");
+    assert_eq!(
+        registration.platform,
+        crate::app_state::snapshot::PushPlatform::Ios
+    );
+    assert_eq!(
+        registration.environment,
+        crate::app_state::snapshot::PushEnvironment::Sandbox
+    );
+    assert_eq!(registration.bundle_id, "com.whalerein.ios");
+    assert!(registration.has_device_token);
+    assert!(registration.has_push_to_start_token);
+    assert_eq!(registration.device_token_fingerprint, "scenario0");
+    assert_eq!(registration.preferences, push_preferences());
+    assert_eq!(backend.push_sync_attempts(), 1);
+
+    // The token never appears in the shell JSON projection.
+    let rendered = serde_json::to_string(&all(&controller)).expect("snapshot json");
+    assert!(!rendered.contains("0011aabbccdd"));
+    assert!(!rendered.contains("eeff00112233"));
+}
+
+#[tokio::test]
+async fn clear_push_registration_action_drops_the_projection() {
+    let (controller, backend) = scenario_controller("conversation.idle-ready");
+    set_scenario_push_registration(&controller).await;
+    assert!(shell(&controller).push.registration.is_some());
+
+    controller
+        .dispatch(AppAction::ClearPushRegistration)
+        .await
+        .expect("clear dispatch");
+    let push = shell(&controller).push;
+    assert!(push.registration.is_none());
+    assert!(!push.registration_ready);
+    assert_eq!(backend.push_sync_attempts(), 2);
+}
+
+#[tokio::test]
+async fn live_activity_registration_action_binds_and_unbinds() {
+    let (controller, backend) = scenario_controller("conversation.idle-ready");
+    let session = crate::app_state::snapshot::SessionRef::new("host-local", "session-ready");
+    controller
+        .dispatch(AppAction::SetLiveActivityRegistration {
+            session: session.clone(),
+            route_key: "a".repeat(32),
+            activity_token: Some("aabbccdd".to_owned()),
+            started_at_unix_ms: 1_700_000_400_000,
+        })
+        .await
+        .expect("bind dispatch");
+    let live = shell(&controller).push.live_activity.expect("binding");
+    assert_eq!(live.host_id, "host-local");
+    assert_eq!(live.route_key, "a".repeat(32));
+    assert!(live.has_activity_token);
+    assert_eq!(live.started_at_unix_ms, 1_700_000_400_000);
+
+    controller
+        .dispatch(AppAction::SetLiveActivityRegistration {
+            session,
+            route_key: "a".repeat(32),
+            activity_token: None,
+            started_at_unix_ms: 0,
+        })
+        .await
+        .expect("unbind dispatch");
+    assert!(shell(&controller).push.live_activity.is_none());
+    assert_eq!(backend.push_sync_attempts(), 2);
+}
+
+#[tokio::test]
+async fn identity_reset_cleans_the_push_registration() {
+    let (controller, backend) = scenario_controller("conversation.idle-ready");
+    set_scenario_push_registration(&controller).await;
+    assert!(shell(&controller).push.registration.is_some());
+
+    controller
+        .dispatch(AppAction::RevokeDevice)
+        .await
+        .expect("revoke dispatch");
+    assert_eq!(backend.push_cleanups(), 1);
+    assert!(shell(&controller).push.registration.is_none());
+}
+
+#[tokio::test]
+async fn cloud_sign_out_drops_the_push_projection() {
+    let (controller, _backend) = scenario_controller("conversation.idle-ready");
+    set_scenario_push_registration(&controller).await;
+    assert!(shell(&controller).push.registration.is_some());
+
+    controller
+        .dispatch(AppAction::CloudSignOut)
+        .await
+        .expect("sign-out dispatch");
+    assert!(
+        shell(&controller).push.registration.is_none(),
+        "a signed-out shell must not project a remote registration"
+    );
+}

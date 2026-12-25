@@ -810,6 +810,32 @@
         "number": 4
       }
     ],
+    "SessionAlertPhase": [
+      {
+        "name": "SESSION_ALERT_PHASE_UNSPECIFIED",
+        "number": 0
+      },
+      {
+        "name": "SESSION_ALERT_PHASE_RUNNING",
+        "number": 1
+      },
+      {
+        "name": "SESSION_ALERT_PHASE_AWAITING_APPROVAL",
+        "number": 2
+      },
+      {
+        "name": "SESSION_ALERT_PHASE_AWAITING_QUESTION",
+        "number": 3
+      },
+      {
+        "name": "SESSION_ALERT_PHASE_COMPLETED",
+        "number": 4
+      },
+      {
+        "name": "SESSION_ALERT_PHASE_FAILED",
+        "number": 5
+      }
+    ],
     "SourceAvailability": [
       {
         "name": "SOURCE_AVAILABILITY_UNSPECIFIED",
@@ -6575,6 +6601,14 @@
           "number": 4,
           "repeated": false,
           "type": "TYPE_INT64"
+        },
+        {
+          "json_name": "errorCode",
+          "name": "error_code",
+          "number": 5,
+          "repeated": false,
+          "type": "TYPE_ENUM",
+          "type_name": "whalerein.v1.ErrorCode"
         }
       ]
     },
@@ -7492,6 +7526,60 @@
           "repeated": true,
           "type": "TYPE_MESSAGE",
           "type_name": "whalerein.v1.ImageInput"
+        }
+      ]
+    },
+    "SessionAlertSignal": {
+      "fields": [
+        {
+          "json_name": "hostId",
+          "name": "host_id",
+          "number": 1,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "routeKey",
+          "name": "route_key",
+          "number": 2,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "eventId",
+          "name": "event_id",
+          "number": 3,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "phase",
+          "name": "phase",
+          "number": 4,
+          "repeated": false,
+          "type": "TYPE_ENUM",
+          "type_name": "whalerein.v1.SessionAlertPhase"
+        },
+        {
+          "json_name": "pendingCount",
+          "name": "pending_count",
+          "number": 5,
+          "repeated": false,
+          "type": "TYPE_UINT32"
+        },
+        {
+          "json_name": "timestampUnixMs",
+          "name": "timestamp_unix_ms",
+          "number": 6,
+          "repeated": false,
+          "type": "TYPE_INT64"
+        },
+        {
+          "json_name": "relayVersion",
+          "name": "relay_version",
+          "number": 7,
+          "repeated": false,
+          "type": "TYPE_UINT32"
         }
       ]
     },

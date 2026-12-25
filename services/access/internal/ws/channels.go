@@ -108,6 +108,9 @@ const (
 	VerbLive              = "live"
 	VerbSelfStatusRequest = "self-status/request"
 	VerbSelfStatusReply   = "self-status/reply"
+	// VerbAlerts is the Host-origin, Access-consumed session alert lane. It is
+	// reliable (control class) and Access never republishes it to a Device.
+	VerbAlerts = "alerts"
 
 	VerbQuery        = "query"
 	VerbReply        = "reply"
@@ -146,6 +149,9 @@ func SelfStatusRequestChannel(hostID string) string {
 	return "host/" + hostID + "/svc/self-status/request"
 }
 func SelfStatusReplyChannel(hostID string) string { return "host/" + hostID + "/svc/self-status/reply" }
+
+// SessionAlertChannel is the Host -> Access desensitized session alert lane.
+func SessionAlertChannel(hostID string) string { return "host/" + hostID + "/svc/alerts" }
 
 func DeviceQueryChannel(hostID, deviceID string) string {
 	return "host/" + hostID + "/device/" + deviceID + "/query"
@@ -207,7 +213,8 @@ func isServerOrigin(verb string) bool {
 
 // isHostOrigin reports the lanes a Host authors for Access.
 func isHostOrigin(verb string) bool {
-	return verb == VerbResult || verb == VerbEvent || verb == VerbSelfStatusReply
+	return verb == VerbResult || verb == VerbEvent || verb == VerbSelfStatusReply ||
+		verb == VerbAlerts
 }
 
 // isHostDeviceData reports the Host-to-Device data lanes. A Host may publish
@@ -247,6 +254,9 @@ func parseChannel(channel string) (parsedChannel, error) {
 				return parsedChannel{kind: channelHost, host: host, verb: rest[0]}, nil
 			}
 			return parsedChannel{}, ErrForbidden
+		}
+		if len(rest) == 2 && rest[0] == "svc" && rest[1] == "alerts" {
+			return parsedChannel{kind: channelHost, host: host, verb: VerbAlerts}, nil
 		}
 		if len(rest) == 3 && rest[0] == "svc" && rest[1] == "self-status" &&
 			(rest[2] == "request" || rest[2] == "reply") {
@@ -321,6 +331,11 @@ func authorizeChannel(ctx context.Context, device DeviceAuthenticator, principal
 			}
 		}
 		// A Host subscribes only to its own Host scope and its own presence.
+		// The alert lane is Host-published and consumed by Access itself, so a
+		// Host (like every other principal) may never subscribe to it.
+		if parsed.verb == VerbAlerts {
+			return ErrForbidden
+		}
 		if parsed.host == principal.HostID &&
 			(parsed.kind == channelHost || parsed.kind == channelHostPresence) {
 			return nil

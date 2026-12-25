@@ -165,6 +165,7 @@ presence/{host_id}
 presence/device/{device_id}
 host/{host_id}/svc/self-status/request
 host/{host_id}/svc/self-status/reply
+host/{host_id}/svc/alerts
 host/{host_id}/device/{device_id}/event
 host/{host_id}/device/{device_id}/notice
 host/{host_id}/device/{device_id}/command
@@ -196,7 +197,7 @@ never by a second connection or a second publish path:
 | Class | Channels | Delivery | Semantics |
 |---|---|---|---|
 | envelope | Every `WsFrame` protobuf defines one `reliable` flag bit; other flag bits are protocol errors. | - | - |
-| control | `.../request`, `.../result`, `.../event`, `.../device/{device_id}/event`, `.../device/{device_id}/notice`, `.../device/{device_id}/command`, `.../device/{device_id}/read`, `.../device/{device_id}/heartbeat`, `.../device/{device_id}/receipt`, `.../device/{device_id}/state`, `.../device/{device_id}/heartbeat-ack` | reliable | Ordered and acknowledged at most once. Every delivery frame carries `FLAG_RELIABLE` and a per-connection `message_id`; the receiver ACKs it and Access drops its pending accounting entry. Access keeps no payload copy, so a lost frame is not retransmitted: recovery uses the durable application identity. A `command` submission is durably admitted before its `receipt` reply; `read` and `heartbeat` are answered on `state` and `heartbeat-ack`. |
+| control | `.../request`, `.../result`, `.../event`, `.../svc/alerts`, `.../device/{device_id}/event`, `.../device/{device_id}/notice`, `.../device/{device_id}/command`, `.../device/{device_id}/read`, `.../device/{device_id}/heartbeat`, `.../device/{device_id}/receipt`, `.../device/{device_id}/state`, `.../device/{device_id}/heartbeat-ack` | reliable | Ordered and acknowledged at most once. Every delivery frame carries `FLAG_RELIABLE` and a per-connection `message_id`; the receiver ACKs it and Access drops its pending accounting entry. Access keeps no payload copy, so a lost frame is not retransmitted: recovery uses the durable application identity. A `command` submission is durably admitted before its `receipt` reply; `read` and `heartbeat` are answered on `state` and `heartbeat-ack`. |
 | query | `.../device/{device_id}/query`, `.../device/{device_id}/reply`, and the existing `.../request` / `.../result` channels while a query is admitted | reliable | Deadline-bound request/reply (`correlation` + `deadline_unix_ms` frame fields) for post-pairing SIGMA-I and session queries. Access holds one transient waiter; there is no durable request row, outbox or application acknowledgement. |
 | live | `.../live` | best effort | Fire-and-forget derived state published by the Host directly to the granted Device. A live preview may drop, coalesce or be repaired; it never enters an outbox or receipt, never uses the HTTPS reference carrier, and the final committed message supersedes it. |
 
@@ -212,6 +213,7 @@ connection and the same sealed body encoding.
 | `.../presence` | Access | that Host | one byte, `0x01` on connect and `0x00` on close, reliable |
 | `.../svc/self-status/request` | Access | that Host | `HostRequest` (`SELF_STATUS` bootstrap), reliable |
 | `.../svc/self-status/reply` | Host | Access | `HostResult` for the bootstrap request, reliable |
+| `.../svc/alerts` | that Host | Access | `SessionAlertSignal` (control class, reliable); Access consumes it and never republishes it |
 | `.../d/{device_id}/event` | Access | that Device | `EventEnvelope` (control class) |
 | `.../d/{device_id}/notice` | Access | that Device | `RequestStateNotice` |
 | `.../d/{device_id}/command` | that Device | Access | `HostRequest` with `kind=REQUEST_KIND_COMMAND` for the durable command lane, reliable |
@@ -226,9 +228,11 @@ connection and the same sealed body encoding.
 
 Access publishes only `request`, the Device control channels (including
 `receipt`, `state` and `heartbeat-ack`), and the Device reply channel; a Host
-publishes only its own `result`, `event`, and direct Device `live` channels; a
-Device publishes only its own `query`, `command`, `read`, and `heartbeat`
-channels. The Host subscribes only to its own `request`. A Device subscribes
+publishes only its own `result`, `event`, `svc/alerts`, and direct Device `live`
+channels; a Device publishes only its own `query`, `command`, `read`, and
+`heartbeat` channels. The Host subscribes only to its own `request`. The alert
+lane is Host-published and Access-consumed, so no client (Host or Device) may
+publish it for another Host or subscribe to it at all. A Device subscribes
 only to its own event, notice, reply, receipt, state, heartbeat-ack and live
 channels and publishes only to its own query, command, read and heartbeat
 channels. A Device may subscribe to its own server-only reply lanes but never
@@ -246,6 +250,26 @@ derived display state incomplete; it does not affect control delivery,
 authority or committed content. The final committed message travels on the
 control path (or is read over authoritative HTTPS) and repairs or replaces the
 preview.
+
+### Session alert signals
+
+`host/{host_id}/svc/alerts` is the Host-to-Access desensitized session
+transition lane. The Host derives one activity phase per managed session
+independent of any Device watch and publishes a `SessionAlertSignal` on every
+key transition: `running` is coalesced to at most one signal per 15 seconds per
+session, while `awaiting_approval`, `awaiting_question`, `completed` and
+`failed` are sent immediately, including the transition that withdraws an
+alert after a desktop user resolves the pending approval or question. The
+signal carries only the phase enum, pending count, a timestamp, `relay_version
+= 6`, and two opaque 32-lowercase-hex ids: `route_key` (deterministic, shared
+with the client Core) and `event_id` (idempotent per transition). It never
+carries message content, titles, prompts, tool names, paths or tokens.
+
+Access validates that `host_id` equals the verified Host principal, that
+`relay_version` is 6 and that both ids and the phase are well formed before it
+acknowledges the reliable publish. It then forwards the signal to Central over
+`POST /api/v1/nodes/session-alerts` through a bounded in-memory queue
+coalescing by `(host_id, route_key)` and never blocks the WebSocket data plane.
 
 The Host learns the Device receive budget through the authenticated SIGMA-I
 `ChannelHello.receive`, and learns Access's own Host-to-Access budget through
@@ -2336,7 +2360,7 @@ temporary ciphertext.
 
 ### Node control endpoints
 
-Access nodes communicate with Central exclusively via four stateless,
+Access nodes communicate with Central exclusively via five stateless,
 node-initiated HTTPS endpoints authenticated with the per-node bearer
 credential. There is no long-poll loop, no outbox/inbox table, and no
 digest/snapshot repair.
@@ -2378,6 +2402,14 @@ digest/snapshot repair.
   watermark are read in one transaction, so a concurrent purge cannot hide an
   entry without reporting the gap; a Central that predates the field omits it
   and the node reads zero.
+- **`POST /api/v1/nodes/session-alerts`**: desensitized session-transition
+  forwarding. The JSON body is exactly
+  `{"host_id","route_key","event_id","phase","pending_count","timestamp_unix_ms","relay_version"}`
+  where `phase` is one of `running`, `awaiting_approval`, `awaiting_question`,
+  `completed`, `failed`, `route_key`/`event_id` are 32 lowercase hex characters
+  and `relay_version` is 6. Any 2xx means accepted; a 4xx is a definitive drop;
+  a 5xx or timeout is retried at most once for an attention or terminal phase
+  and never for `running`. No plaintext content is carried.
 - **`POST /api/v1/nodes/usage`**: per-workspace usage reporting. The JSON body
   carries `nodeId`, a durable random `incarnation`, a monotonic `seq`, and
   per-workspace `samples` (`workspaceId`, `meter`, `bytesIn`, `bytesOut`,

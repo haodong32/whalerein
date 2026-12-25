@@ -1071,6 +1071,227 @@
           }
         }
       }
+    },
+    "scenario.category.activity": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Activity projection"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "活动投影"
+          }
+        }
+      }
+    },
+    "scenario.activity.running.title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Activity (Running)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "活动投影（运行中）"
+          }
+        }
+      }
+    },
+    "scenario.activity.running.notes": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Core activity projection: running turn, no pending input."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Core 活动投影：正在运行，无待处理输入。"
+          }
+        }
+      }
+    },
+    "scenario.activity.awaiting-approval.title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Activity (Awaiting Approval)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "活动投影（等待审批）"
+          }
+        }
+      }
+    },
+    "scenario.activity.awaiting-approval.notes": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Core activity projection: pending tool approval."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Core 活动投影：存在待处理的工具审批。"
+          }
+        }
+      }
+    },
+    "scenario.activity.awaiting-question.title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Activity (Awaiting Question)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "活动投影（等待回答）"
+          }
+        }
+      }
+    },
+    "scenario.activity.awaiting-question.notes": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Core activity projection: pending question batch."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Core 活动投影：存在待回答的问题。"
+          }
+        }
+      }
+    },
+    "scenario.activity.completed.title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Activity (Completed)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "活动投影（已完成）"
+          }
+        }
+      }
+    },
+    "scenario.activity.completed.notes": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Core activity projection: last turn completed."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Core 活动投影：上一轮已完成。"
+          }
+        }
+      }
+    },
+    "scenario.activity.failed.title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Activity (Failed)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "活动投影（已失败）"
+          }
+        }
+      }
+    },
+    "scenario.activity.failed.notes": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Core activity projection: last turn failed."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Core 活动投影：上一轮执行失败。"
+          }
+        }
+      }
+    },
+    "scenario.activity.multi-session.title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Activity (Multi-Session)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "活动投影（多会话）"
+          }
+        }
+      }
+    },
+    "scenario.activity.multi-session.notes": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Core activity projection focused on one of two running sessions."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Core 活动投影：聚焦两个运行中会话中的一个。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

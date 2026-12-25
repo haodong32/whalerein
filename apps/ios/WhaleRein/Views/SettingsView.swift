@@ -6,6 +6,8 @@ import WhaleReinMobile
 
 struct SettingsView: View {
     let settings: SettingsModel
+    /// Nil in previews/fixtures that do not assemble the notification runtime.
+    var notifications: NotificationSettingsModel? = nil
     let diagnostics: DiagnosticsModel
     let account: AccountSettingsModel?
     let cloud: CloudSignInModel?
@@ -206,30 +208,20 @@ struct SettingsView: View {
 
     private var preferencesSection: some View {
         Section {
-            Toggle(
-                L10n.settingsReasoning.key,
-                isOn: Binding(
-                    get: { reasoningVisible },
-                    set: { visible in
-                        reasoningErrorKey = setReasoningVisible(visible).map { $0.errorKey }
-                    }
-                )
-            )
+            Toggle(L10n.settingsReasoning.key, isOn: Binding(
+                get: { reasoningVisible },
+                set: { reasoningErrorKey = setReasoningVisible($0).map { $0.errorKey } }
+            ))
             .accessibilityIdentifier("settings.reasoning")
             if let reasoningErrorKey {
                 Text(reasoningErrorKey.key).font(.footnote).foregroundStyle(.red)
             }
             Toggle(L10n.settingsWrapCodeLines.key, isOn: $wrapCodeLines)
                 .accessibilityIdentifier("settings.wrapCodeLines")
-            Picker(
-                L10n.settingsRunningDelivery.key,
-                selection: Binding(
-                    get: { defaultRunningDelivery },
-                    set: { choice in
-                        deliveryErrorKey = setDefaultRunningDelivery(choice).map { $0.errorKey }
-                    }
-                )
-            ) {
+            Picker(L10n.settingsRunningDelivery.key, selection: Binding(
+                get: { defaultRunningDelivery },
+                set: { deliveryErrorKey = setDefaultRunningDelivery($0).map { $0.errorKey } }
+            )) {
                 Text(L10n.settingsRunningDeliveryQueue.key).tag(AppDeliveryChoice.queue)
                 Text(L10n.settingsRunningDeliverySteer.key).tag(AppDeliveryChoice.steer)
             }
@@ -237,6 +229,12 @@ struct SettingsView: View {
             .accessibilityIdentifier("settings.runningDelivery")
             if let deliveryErrorKey {
                 Text(deliveryErrorKey.key).font(.footnote).foregroundStyle(.red)
+            }
+            if let notifications {
+                NavigationLink { NotificationSettingsDestination(model: notifications) } label: {
+                    Label(L10n.settingsNotificationsTitle.key, systemImage: "bell")
+                }
+                .accessibilityIdentifier("settings.notifications")
             }
         } header: {
             Text(L10n.settingsGroupPreferences.key)

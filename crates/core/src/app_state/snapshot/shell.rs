@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     AppCachedMessageEvidence, AppCommandView, AppMessageRead, AppSendReply, CloudClientDeviceState,
     CloudHostAccess, HostConnectionState, InstanceAccountState, InstanceDeviceAccess,
-    InstanceServiceKind, RetainedOperationKind, SessionRef, TimelineItem,
+    InstanceServiceKind, PushSnapshot, RetainedOperationKind, SessionRef, TimelineItem,
 };
 use crate::app_state::error::{AppError, ErrorCode};
 
@@ -632,6 +632,9 @@ pub enum RecoverySignal {
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 pub struct ShellSnapshot {
     pub revision: u64,
+    /// Remote push and Live Activity registration projection.
+    #[serde(default)]
+    pub push: PushSnapshot,
     pub auth: AuthState,
     /// Core-owned access lifecycle state (`None`, `Revoked`, or upgrade).
     #[serde(default)]
@@ -690,6 +693,13 @@ pub struct ShellSnapshot {
     pub cached_message: Option<AppCachedMessageEvidence>,
     /// Result of the last exact history read from Settings.
     pub last_read_message: Option<AppMessageRead>,
+    /// Pending discrete reminders, oldest first.
+    ///
+    /// Core raises one event per phase transition and keeps it until a shell
+    /// acknowledges it through `AppAction::AckSessionAlert`, so replaying a
+    /// snapshot never raises the same reminder twice. Bounded to 32 entries.
+    #[serde(default)]
+    pub session_alerts: Vec<super::SessionAlertEvent>,
 }
 
 /// One journaled operation projected for recovery.

@@ -329,3 +329,145 @@ applies `LiveDelta` values for the streaming reply, and dispatches `AppAction`
 values. The generated `WhaleReinMobile.swift` and `WhaleReinMobile.xcframework`
 (built directly from `crates/core` with `--features ffi`) provide the single
 `WhaleReinMobile` Swift module.
+
+## Session activity, Live Activity and notifications
+
+Core derives one denormalized activity projection per open conversation and
+publishes it on `ConversationSnapshot.activity`; it also publishes the pending,
+de-duplicated reminder queue on `ShellSnapshot.sessionAlerts`. Swift never
+re-derives a phase, a route key or an event id:
+
+- `SessionActivityPhase` is derived in `crates/core/src/app_state` with a fixed
+  priority (actionable approvals, answerable questions, running turn, failed
+  turn, completed turn). A conversation that never ran a turn has no activity.
+- `route_key` is the deterministic truncated SHA-256 of the pinned Host identity
+  and the session id. Shells treat it as an opaque string.
+- `SessionAlertEvent.event_id` is Core's dedupe identity. The shell dispatches
+  `AppAction::AckSessionAlert` after it consumes an event so a replayed snapshot
+  cannot post the same reminder twice.
+
+### Shared Live Activity module
+
+`apps/ios/SharedLiveActivity/` is plain Swift/SwiftUI compiled into both the app
+and the `WhaleReinWidgets` extension; neither target links the extension to
+`WhaleReinMobile`, so this directory must not import generated bindings. It owns
+the `ActivityAttributes`/`ContentState` contract (field names match the APNs
+`content-state` JSON), the pure content views reused by the WidgetKit
+configuration and the golden snapshots, the App Group `NotificationMetadataStore`
+(per-instance bucket, atomic writes, `completeUntilFirstUserAuthentication`,
+200-entry LRU) that Phase 2's Notification Service Extension will read, and the
+`DeepLinkRoute` codec for `whalerein://session?host&session`.
+
+`SessionLiveActivityContentViews.swift` renders from a resolved
+`SessionActivityDisplayModel` value (localized labels, fixed `staticElapsedText`
+for deterministic snapshots, privacy flag, stale hint) and covers lock screen,
+expanded island, compact and minimal form factors with the repository brand
+mark, SF Symbols, semantic colors and `monospacedDigit` timers. The widget
+threads ActivityKit's `context.isStale` into the model, which adds a localized
+refresh hint to the lock screen, expanded and compact presentations instead of
+presenting an outdated phase as current. Every ActivityKit symbol is gated by
+`#if canImport(ActivityKit) && !targetEnvironment(macCatalyst)`; the extension
+target is iOS-only (`SUPPORTS_MACCATALYST: NO`) and embedded with
+`platformFilter: iOS`, so the Mac Catalyst app never links it.
+
+### Shell integration
+
+- `Platform/Notifications/NotificationCenterProviding` is the only seam over
+  `UNUserNotificationCenter`; unit tests inject spies. `NotificationPreferencesStore`
+  is the device-local switch state (master alerts, approvals/questions,
+  completion/failures, Live Activity, lock-screen title).
+- `Platform/Notifications/LocalNotificationCoordinator` transports Core's alert
+  events only: it applies the switches, suppresses a foreground notification for
+  the session already on screen, posts a generic body (never transcript content)
+  with `threadIdentifier = route_key`, keeps the badge at 0/1 for attention
+  states, and mirrors display labels into the metadata index.
+- `Platform/LiveActivity/` wraps ActivityKit behind `LiveActivityProviding`
+  (unsupported stub elsewhere). `SessionLiveActivityCoordinator` tracks exactly
+  one activity: it requests only while the scene is active, updates in place for
+  one activation, ends with the system dismissal window on a terminal phase, ends
+  everything immediately when the switch is turned off or the identity goes
+  away, and reconciles activities the user dismissed in the system UI. The
+  provider requests the activity with `pushType: .token` when the runtime proves
+  remote pushes are eligible (Cloud instance, granted permission and a confirmed
+  registration) and falls back to a tokenless request instead of losing the
+  card. Every `ActivityContent` carries a caller-computed stale deadline (one
+  hour while remote updates are active, five minutes for a local-only card);
+  ending for any reason - terminal phase, session switch, privacy change,
+  disable, identity reset or a system swipe-away found by reconciliation -
+  cancels the push-token observation and forwards the Cloud unbind.
+- `AppDelegate` installs the notification-center delegate and routes responses.
+  `AppRuntime+Notifications` bridges pushed snapshots to both coordinators,
+  acknowledges consumed alerts, wires scene phase, identity cleanup, session
+  open/close badge handling and notification taps through the existing
+  `pendingDeepLink` cold-start buffer. `AppEnvironment` injects the seams with
+  inert defaults so previews and tests never touch the OS.
+- Settings renders the value-driven `NotificationSettingsView` from
+  `NotificationSettingsModel` state/actions; the permission prompt is only shown
+  from an explicit user action, never on cold launch. The in-app page never
+  mirrors iOS Settings (banners, sounds, badges, Focus, previews); it selects
+  which events alert the user and re-reads the OS authorization and
+  Live-Activity capability on appear/foreground, so "not asked yet", "denied"
+  and "unsupported on this device" each get their own explanation instead of a
+  switch that claims to work while the system would drop the notification.
+
+### Remote APNs registration
+
+Remote alert delivery is projected by Core, not decided by Swift.
+`ShellSnapshot.push` is the content-free registration view: platform, bundle id,
+APNs environment, presence booleans for the device/push-to-start tokens, a
+truncated token fingerprint, the per-event preferences, `sync_pending`,
+`last_error_code` and `registration_ready`. The shell never sees a token.
+
+- `AppDelegate` only forwards: it asks APNs for a token when the runtime has
+  proven the system permission is granted (after an explicit in-app
+  authorization and on every activation), forwards the lowercase-hex token to
+  Core through `AppAction::SetPushRegistration`, and logs only an outcome, the
+  byte count and a truncated prefix.
+- `apnsEnv` comes from `BuildInfo.current.channel` (`dev` → sandbox,
+  `preview`/`prod` → production), never `#if DEBUG`. The app target carries
+  per-channel `aps-environment` entitlements (`Config/WhaleRein-Debug.entitlements`
+  for dev, production for Preview/Release).
+- `SessionLiveActivityCoordinator` forwards `pushTokenUpdates` and the iOS 18
+  `pushToStartTokenUpdates` through `AppAction::SetLiveActivityRegistration`;
+  every token rotation replaces the previous Cloud binding, and ending,
+  dismissing or resetting the activity forwards the unbind. Tokens are never
+  logged: only the byte length, the outcome and the truncated route key are.
+- Single delivery: when the registration is confirmed and the system permission
+  is granted, `LocalNotificationCoordinator` mirrors the alert labels into the
+  App Group index but does not post the local fallback, so the same alert never
+  fires twice. Reverse sync clears the Cloud registration when the user denies or
+  system-disables notifications, or turns the master switch off.
+- Sign-out, revocation, forget and Host removal let Core send the Cloud DELETE
+  and drop its durable journal; the runtime also clears identity-scoped
+  notifications, activities and metadata.
+
+### Notification Service Extension
+
+`WhaleReinNotificationService` is an iOS-only app-extension target
+(`type: app-extension`, `SUPPORTED_PLATFORMS: iphoneos iphonesimulator`,
+`SUPPORTS_MACCATALYST: NO`) embedded into the app with `platformFilter: iOS`.
+It compiles `SharedLiveActivity` plus its own sources and deliberately does not
+link `WhaleReinMobile`. It has its own `Info.plist`
+(`com.apple.usernotifications.service`), its own channel-scoped App Group
+entitlement and bundle id (`com.whalerein.ios.notification-service`,
+`com.whalerein.ios.preview.notification-service`), and its own en/zh-Hans
+`Localizable.xcstrings`.
+
+`NotificationService` parses the `whalerein` dictionary
+(`v`, `route_key`, `event_id`, `phase`), looks up the App Group
+`NotificationMetadataStore` by `route_key` across instance buckets, and sets the
+locally-known title unless `hidesTitleOnLockScreen` is on, falling back to its own
+generic localized copy otherwise. It adds the local host/session routing ids so a
+tap deep-links. A malformed or foreign payload is left untouched, the content
+handler is called exactly once, and the time-expiry callback delivers the best
+attempt so the system never drops the notification.
+
+Privacy: titles and labels stay on the device; notification payloads carry only
+Core's desensitized phase enum and the opaque `route_key`; tokens and titles are
+never logged. See [security](../security.md#notifications-and-live-activity-metadata).
+
+Tests: `./repo test ios-unit` covers the coordinators, preferences, metadata
+store and deep-link codec with injected doubles; `./repo test ios-snapshot`
+records the notification settings states, the permission prompt and every
+Live Activity content state (light/dark/large font, plus the stale fallback) in
+bucket `07-settings`.

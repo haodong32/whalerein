@@ -411,6 +411,7 @@ impl Core {
             self.clear_local_pairing_credentials(&config.device_id, _guard.directory(), None)?;
         }
         crate::security::device::forget(&self.options.secrets, &self.options.data_dir)?;
+        self.clear_push_state_local();
         self.clear_cloud_pairing_material()?;
         // A forgotten profile must not leave Cloud-issued permits (or the App
         // sessions that name them) resident in memory.

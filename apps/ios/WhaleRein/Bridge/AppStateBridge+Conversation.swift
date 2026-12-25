@@ -327,6 +327,9 @@ extension AppStateBridge {
         do {
             try await dispatch(.sendMessage(text: text, delivery: delivery), in: resolved)
             guard isCurrentScopedTarget(resolved) else { return }
+            // A confirmed submission is the first user action that justifies the
+            // one-time notification permission prompt; cold launch never asks.
+            onInstructionSent?()
         } catch {
             guard isCurrentScopedTarget(resolved) else { return }
             if draftText.isEmpty, let restored = conversation?.draft, !restored.isEmpty {

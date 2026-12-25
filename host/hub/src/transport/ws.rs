@@ -436,6 +436,11 @@ fn outbound_message(outbound: super::router::Outbound, host_id: &str) -> Outboun
             body: envelope.encode_to_vec(),
             reliable: true,
         },
+        super::router::Outbound::SessionAlert { signal } => Outbound {
+            channel: format!("host/{host_id}/svc/alerts"),
+            body: signal.encode_to_vec(),
+            reliable: true,
+        },
         super::router::Outbound::Live {
             device_id,
             envelope,
@@ -1214,6 +1219,31 @@ mod tests {
         );
         assert_eq!(outbound.channel, "host/host-1/device/device-1/event");
         assert!(outbound.reliable);
+    }
+
+    #[test]
+    fn session_alerts_route_to_the_access_service_lane() {
+        let signal = whalerein_proto::SessionAlertSignal {
+            host_id: "host-1".into(),
+            route_key: "a".repeat(32),
+            event_id: "b".repeat(32),
+            phase: 2,
+            pending_count: 1,
+            timestamp_unix_ms: 1_798_000_000_000,
+            relay_version: 6,
+        };
+        let outbound = outbound_message(
+            crate::transport::router::Outbound::SessionAlert {
+                signal: signal.clone(),
+            },
+            "host-1",
+        );
+        assert_eq!(outbound.channel, "host/host-1/svc/alerts");
+        assert!(outbound.reliable, "alerts use the reliable control class");
+        assert_eq!(
+            whalerein_proto::SessionAlertSignal::decode(outbound.body.as_slice()).unwrap(),
+            signal
+        );
     }
 
     #[test]

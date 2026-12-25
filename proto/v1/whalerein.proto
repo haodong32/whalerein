@@ -10,6 +10,7 @@ import public "envelope.proto";
 import public "pairing.proto";
 import public "session.proto";
 import public "control.proto";
+import public "alert.proto";
 
 // Entry point for the WhaleRein v1 wire schemas.
 //
