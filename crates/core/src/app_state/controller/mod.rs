@@ -408,37 +408,48 @@ impl Shared {
         // Only fence and start a queue refresh when there is a runtime that can
         // complete it; otherwise the queue would stay Loading forever.
         let runtime = tokio::runtime::Handle::try_current().ok();
-        let ((deltas, queue_token, seen_to_persist), snapshots) = self.mutate(|state| {
-            if !state.conversation.is_current(generation, &session) {
-                return (Vec::new(), None, None);
-            }
-            let was_running = state.conversation.running();
-            let had_queued_items = state
-                .conversation
-                .snapshot()
-                .queue
-                .is_some_and(|queue| !queue.items.is_empty());
-            let deltas = state.conversation.apply_event(&event);
-            let conv = state.conversation.snapshot();
-            let now_running = conv.running;
-            sync_session_list_from_conversation(state, &session, &conv);
-            let seen_to_persist = committed_message_at.filter(|&ts| ts > 0);
-            if let Some(seen_at) = seen_to_persist {
-                state
-                    .session_list
-                    .mark_seen(&session.host_id, &session.session_id, seen_at);
-            }
-            let can_read_queue = state
-                .conversation
-                .capabilities()
-                .is_none_or(|caps| caps.pending_queue_read);
-            let refresh_queue = can_read_queue
-                && ((now_running && !was_running)
-                    || (had_queued_items && (!now_running || is_committed_message)));
-            let queue_token =
-                (refresh_queue && runtime.is_some()).then(|| state.conversation.begin_queue());
-            (deltas, queue_token, seen_to_persist)
-        });
+        let ((deltas, queue_token, seen_to_persist, claimed_deferred_interrupt), snapshots) = self
+            .mutate(|state| {
+                if !state.conversation.is_current(generation, &session) {
+                    return (Vec::new(), None, None, false);
+                }
+                let was_running = state.conversation.running();
+                let had_queued_items = state
+                    .conversation
+                    .snapshot()
+                    .queue
+                    .is_some_and(|queue| !queue.items.is_empty());
+                let deltas = state.conversation.apply_event(&event);
+                let conv = state.conversation.snapshot();
+                let now_running = conv.running;
+                sync_session_list_from_conversation(state, &session, &conv);
+                let seen_to_persist = committed_message_at.filter(|&ts| ts > 0);
+                if let Some(seen_at) = seen_to_persist {
+                    state
+                        .session_list
+                        .mark_seen(&session.host_id, &session.session_id, seen_at);
+                }
+                let can_read_queue = state
+                    .conversation
+                    .capabilities()
+                    .is_none_or(|caps| caps.pending_queue_read);
+                let refresh_queue = can_read_queue
+                    && ((now_running && !was_running)
+                        || (had_queued_items && (!now_running || is_committed_message)));
+                let queue_token =
+                    (refresh_queue && runtime.is_some()).then(|| state.conversation.begin_queue());
+                // A live commit can be the proof that arms a deferred stop;
+                // only claim it when there is a runtime to dispatch the RPC,
+                // otherwise `interrupting` would stay stuck true forever.
+                let claimed_deferred_interrupt =
+                    runtime.is_some() && state.conversation.claim_deferred_interrupt();
+                (
+                    deltas,
+                    queue_token,
+                    seen_to_persist,
+                    claimed_deferred_interrupt,
+                )
+            });
         self.publish(snapshots, deltas);
         if let Some(seen_at) = seen_to_persist {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -449,7 +460,8 @@ impl Shared {
                 });
             }
         }
-        if let (Some(token), Some(handle)) = (queue_token, runtime) {
+        let deferred_session = claimed_deferred_interrupt.then(|| session.clone());
+        if let (Some(token), Some(handle)) = (queue_token, runtime.as_ref()) {
             let shared = Arc::clone(self);
             handle.spawn(async move {
                 match shared.backend.load_queue(&session.key()).await {
@@ -465,6 +477,20 @@ impl Shared {
                         });
                     }
                 }
+            });
+        }
+        // A live commit can be the first proof that an accepted submission was
+        // delivered. The claim above consumed any deferred stop atomically, so
+        // this RPC targets the owning conversation and no other proof path can
+        // dispatch a second one.
+        if let (Some(deferred_session), Some(handle)) = (deferred_session, runtime) {
+            let controller = AppController {
+                shared: Arc::clone(self),
+            };
+            handle.spawn(async move {
+                let _ = controller
+                    .dispatch_deferred_interrupt(&deferred_session, generation)
+                    .await;
             });
         }
     }

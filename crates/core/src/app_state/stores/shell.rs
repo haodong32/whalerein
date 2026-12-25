@@ -9,7 +9,8 @@ use crate::app_state::backend::{RetainedOperation, RetainedOperations, ShellStat
 use crate::app_state::error::AppError;
 use crate::app_state::snapshot::{
     AccessState, AppCachedMessageEvidence, AppMessageRead, AppPairingOutcome, AppPairingPrompt,
-    AppRetainedOperation, AuthState, HostConnectionState, HostRow, InstanceAccountState,
+    AppRetainedOperation, AuthState, CloudDirectoryHostEntry, CloudHostAccess,
+    CloudHostDisplayState, HostConnectionState, HostRow, InstanceAccountState,
     InstanceDeviceAccess, InstanceServiceKind, LastSessionRef, PushSnapshot, RecoverySignal,
     RetainedOperationKind, SessionAlertEvent, SessionRef, ShellLandingState, ShellSnapshot,
 };
@@ -176,11 +177,21 @@ impl ShellStore {
 
     pub(crate) fn snapshot(&self) -> ShellSnapshot {
         let id = &self.identity;
+        let hosts: Vec<HostRow> = id.hosts.iter().map(|host| self.host_view(host)).collect();
+        // Cloud rows need this device's Host connection overlay for their
+        // display state, online signal, and removal affordance. Resolve it once
+        // here, where both projections are available, so shells render the
+        // projected entry without joining `ShellSnapshot.hosts`.
+        let mut cloud = id.cloud.snapshot();
+        for entry in &mut cloud.directory {
+            let host = hosts.iter().find(|row| row.host_id == entry.host_id);
+            Self::project_cloud_row(entry, host);
+        }
         ShellSnapshot {
             revision: self.revision,
             auth: id.auth,
             access: self.access().clone(),
-            hosts: id.hosts.iter().map(|host| self.host_view(host)).collect(),
+            hosts,
             active_host: id.active_host.clone(),
             default_host: id.default_host.clone(),
             default_host_reset_reason: id.default_host_reset_reason.clone(),
@@ -201,7 +212,7 @@ impl ShellStore {
             device_access: id.device_access.clone(),
             device_access_state: InstanceDeviceAccess::from_wire(&id.device_access),
             last_revocation_state: id.last_revocation_state.clone(),
-            cloud: id.cloud.snapshot(),
+            cloud,
             pairing: id.pairing.snapshot(),
             retained_operations: id.retained_operations.clone(),
             pending_operations: id.pending_operations.clone(),
@@ -210,6 +221,65 @@ impl ShellStore {
             session_alerts: id.session_alerts.clone(),
             push: id.push.clone(),
         }
+    }
+
+    /// Resolve one Cloud directory row's display state, online signal, and
+    /// removal affordance against this device's own Host projection.
+    ///
+    /// Cloud presence is authoritative only until this device has a connection
+    /// snapshot for the Host; from then on the connection wins, so a computer
+    /// this device cannot reach is never displayed online and stays removable.
+    /// A disabled enrollment or unusable grant is always `Unavailable`.
+    fn project_cloud_row(entry: &mut CloudDirectoryHostEntry, host: Option<&HostRow>) {
+        let fallback_state = |online: bool| {
+            if online {
+                CloudHostDisplayState::Online
+            } else {
+                CloudHostDisplayState::Offline
+            }
+        };
+        let display_state = match entry.access {
+            CloudHostAccess::Unavailable => CloudHostDisplayState::Unavailable,
+            CloudHostAccess::Eligible { online } => fallback_state(online),
+            CloudHostAccess::Authorized { online } => match host {
+                None => fallback_state(online),
+                Some(row)
+                    if row.connection == HostConnectionState::NeverOpened
+                        && row.connection_code.is_none() =>
+                {
+                    fallback_state(online)
+                }
+                Some(row) => {
+                    if let Some(code) = row.connection_code.as_deref().filter(|c| !c.is_empty()) {
+                        CloudHostDisplayState::ConnectionError {
+                            code: code.to_ascii_lowercase(),
+                        }
+                    } else {
+                        match row.connection {
+                            HostConnectionState::Connected => CloudHostDisplayState::Online,
+                            HostConnectionState::NeverOpened | HostConnectionState::Connecting => {
+                                CloudHostDisplayState::Connecting
+                            }
+                            HostConnectionState::Reconnecting => {
+                                CloudHostDisplayState::Reconnecting
+                            }
+                            HostConnectionState::Revoked => {
+                                CloudHostDisplayState::ConnectionError {
+                                    code: "revoked".to_owned(),
+                                }
+                            }
+                            HostConnectionState::Disconnected | HostConnectionState::Offline => {
+                                CloudHostDisplayState::Offline
+                            }
+                        }
+                    }
+                }
+            },
+        };
+        let displayed_online = display_state == CloudHostDisplayState::Online;
+        entry.display_state = display_state;
+        entry.displayed_online = displayed_online;
+        entry.can_remove = !displayed_online;
     }
 
     /// Project one Host row with the monitor's current connection overlay.
@@ -1095,6 +1165,9 @@ mod tests {
                 account: Some(account),
                 directory: vec![CloudDirectoryHostEntry {
                     host_id: "host-cloud".into(),
+                    display_state: Default::default(),
+                    displayed_online: false,
+                    can_remove: false,
                     ..CloudDirectoryHostEntry::default()
                 }],
                 ..CloudSnapshot::default()
@@ -1690,6 +1763,10 @@ mod tests {
                     access: crate::app_state::snapshot::CloudHostAccess::Authorized {
                         online: true,
                     },
+
+                    display_state: Default::default(),
+                    displayed_online: false,
+                    can_remove: false,
                 }],
                 ..CloudSnapshot::default()
             },
@@ -1805,10 +1882,126 @@ mod tests {
                 pairing_eligible: false,
                 device_access: "granted".into(),
                 access: crate::app_state::snapshot::CloudHostAccess::Authorized { online: true },
+
+                display_state: Default::default(),
+                displayed_online: false,
+                can_remove: false,
             }]);
         });
         assert_eq!(store.snapshot().hosts[0].display_name, "Studio Mac");
         assert!(store.snapshot().hosts[0].in_cloud_directory);
+    }
+
+    #[test]
+    fn cloud_rows_resolve_displayed_online_and_removal_from_the_host_connection() {
+        use crate::app_state::snapshot::{CloudDirectoryHostEntry, CloudHostAccess, CloudSnapshot};
+
+        let mut store = ShellStore::default();
+        store.apply(ShellStatus {
+            paired: true,
+            signed_in: true,
+            service: "whalerein_cloud".into(),
+            hosts: vec![host("reachable", true), host("unreachable", true)],
+            cloud: CloudSnapshot {
+                account: Some(crate::app_state::scenario::scenario_cloud_account()),
+                ..CloudSnapshot::default()
+            },
+            ..ShellStatus::default()
+        });
+        store.apply_connection(ConnectionSnapshot {
+            host_id: "reachable".into(),
+            state: ConnectionState::Connected,
+            code: None,
+            since_unix_ms: 1,
+        });
+        store.apply_connection(ConnectionSnapshot {
+            host_id: "unreachable".into(),
+            state: ConnectionState::Offline,
+            code: Some("host_offline".into()),
+            since_unix_ms: 2,
+        });
+        store.cloud_mutate(|cloud| {
+            cloud.directory(vec![
+                CloudDirectoryHostEntry {
+                    host_id: "reachable".into(),
+                    enrolled: true,
+                    online: true,
+                    enrollment_state: "enrolled".into(),
+                    device_access: "granted".into(),
+                    ..CloudDirectoryHostEntry::default()
+                },
+                CloudDirectoryHostEntry {
+                    host_id: "unreachable".into(),
+                    enrolled: true,
+                    online: true,
+                    enrollment_state: "enrolled".into(),
+                    device_access: "granted".into(),
+                    ..CloudDirectoryHostEntry::default()
+                },
+                // No Host row yet: Cloud presence is the pre-probe fallback.
+                CloudDirectoryHostEntry {
+                    host_id: "unknown".into(),
+                    enrolled: true,
+                    online: true,
+                    enrollment_state: "enrolled".into(),
+                    device_access: "granted".into(),
+                    ..CloudDirectoryHostEntry::default()
+                },
+                // A disabled enrollment is never actionable.
+                CloudDirectoryHostEntry {
+                    host_id: "disabled".into(),
+                    enrolled: true,
+                    online: true,
+                    enrollment_state: "enrollment_disabled".into(),
+                    device_access: "granted".into(),
+                    ..CloudDirectoryHostEntry::default()
+                },
+            ]);
+        });
+
+        let rows = store.snapshot().cloud.directory;
+        let row = |host_id: &str| {
+            rows.iter()
+                .find(|entry| entry.host_id == host_id)
+                .expect("directory row")
+        };
+        // The Host connection is authoritative once this device has a snapshot.
+        assert_eq!(
+            row("reachable").access,
+            CloudHostAccess::Authorized { online: true }
+        );
+        assert_eq!(
+            row("reachable").display_state,
+            CloudHostDisplayState::Online
+        );
+        assert!(row("reachable").displayed_online);
+        assert!(!row("reachable").can_remove);
+        assert_eq!(
+            row("unreachable").access,
+            CloudHostAccess::Authorized { online: true }
+        );
+        assert_eq!(
+            row("unreachable").display_state,
+            CloudHostDisplayState::ConnectionError {
+                code: "host_offline".into()
+            }
+        );
+        assert!(!row("unreachable").displayed_online);
+        assert!(
+            row("unreachable").can_remove,
+            "a computer this device cannot reach stays removable"
+        );
+        // Cloud presence is only the fallback before the first probe.
+        assert_eq!(row("unknown").display_state, CloudHostDisplayState::Online);
+        assert!(row("unknown").displayed_online);
+        assert!(!row("unknown").can_remove);
+        assert_eq!(row("disabled").access, CloudHostAccess::Unavailable);
+        assert_eq!(
+            row("disabled").display_state,
+            CloudHostDisplayState::Unavailable
+        );
+        assert!(!row("disabled").displayed_online);
+        assert!(row("disabled").can_remove);
     }
 
     #[test]

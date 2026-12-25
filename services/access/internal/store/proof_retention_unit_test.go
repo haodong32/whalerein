@@ -25,8 +25,7 @@ type proofEvidenceTx struct {
 	bindingVerified bool
 	bindingBody     []byte
 	bindingErr      error
-	cleaned         bool
-	cleanedErr      error
+	retainedErr     error
 	fingerprint     string
 	updateRows      int64
 	updateErr       error
@@ -36,8 +35,12 @@ type proofEvidenceTx struct {
 func (tx *proofEvidenceTx) QueryRow(_ context.Context, sql string, args ...any) pgx.Row {
 	switch {
 	case strings.Contains(sql, "length(notice)>0"):
-		tx.steps = append(tx.steps, "cleaned")
-		return syntheticRow{err: tx.cleanedErr, fill: func(dest ...any) { *dest[0].(*bool) = tx.cleaned }}
+		// This predicate reports whether a nonempty (possibly contradictory)
+		// COMMIT body remains. A retention-cleared row has an empty body. The
+		// fake derives it from the scripted body so the test cannot encode a
+		// result that contradicts the SQL predicate.
+		tx.steps = append(tx.steps, "retained")
+		return syntheticRow{err: tx.retainedErr, fill: func(dest ...any) { *dest[0].(*bool) = len(tx.bindingBody) > 0 }}
 	case strings.Contains(sql, "SELECT EXISTS(SELECT 1 FROM pairing_evidence"):
 		tx.steps = append(tx.steps, "request")
 		if len(args) != 4 {
@@ -140,7 +143,7 @@ func TestConfirmPairingHostRequiresRetainedCommitProof(t *testing.T) {
 	key[0] = 1
 	fingerprint := identity.Fingerprint(key)
 	bindingFailure := errors.New("synthetic binding failure")
-	cleanedFailure := errors.New("synthetic cleaned failure")
+	retainedFailure := errors.New("synthetic retained-body read failure")
 
 	for _, tc := range []struct {
 		name            string
@@ -148,26 +151,25 @@ func TestConfirmPairingHostRequiresRetainedCommitProof(t *testing.T) {
 		bindingVerified bool
 		bindingBody     []byte
 		bindingErr      error
-		cleaned         bool
-		cleanedErr      error
+		retainedErr     error
 		updateRows      int64
 		expectUpdate    bool
 		want            bool
 		wantErr         error
 	}{
-		{"missing identity", "", true, nil, nil, true, nil, 1, false, false, ErrConflict},
-		{"binding read failure", "claim", false, nil, bindingFailure, true, nil, 1, false, false, bindingFailure},
-		{"unproven never verified", "claim", false, []byte{}, nil, true, nil, 1, false, false, ErrConflict},
-		{"retention cleared retained proof", "claim", true, []byte{}, nil, true, nil, 1, true, true, nil},
-		{"contradictory body", "claim", true, []byte{0xff}, nil, false, nil, 1, false, false, ErrConflict},
-		{"cleared evidence read failure", "claim", true, []byte{}, nil, false, cleanedFailure, 1, false, false, cleanedFailure},
-		{"confirmation write conflict", "claim", true, []byte{}, nil, true, nil, 0, true, false, ErrConflict},
+		{"missing identity", "", true, nil, nil, nil, 1, false, false, ErrConflict},
+		{"binding read failure", "claim", false, nil, bindingFailure, nil, 1, false, false, bindingFailure},
+		{"unproven never verified", "claim", false, []byte{}, nil, nil, 1, false, false, ErrConflict},
+		{"retention cleared retained proof", "claim", true, []byte{}, nil, nil, 1, true, true, nil},
+		{"contradictory body", "claim", true, []byte{0xff}, nil, nil, 1, false, false, ErrConflict},
+		{"cleared evidence read failure", "claim", true, []byte{}, nil, retainedFailure, 1, false, false, retainedFailure},
+		{"confirmation write conflict", "claim", true, []byte{}, nil, nil, 0, true, false, ErrConflict},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tx := &proofEvidenceTx{
 				t: t, requestExists: true, key: key, protocol: 1, active: true,
 				bindingVerified: tc.bindingVerified, bindingBody: tc.bindingBody,
-				bindingErr: tc.bindingErr, cleaned: tc.cleaned, cleanedErr: tc.cleanedErr,
+				bindingErr: tc.bindingErr, retainedErr: tc.retainedErr,
 				fingerprint: fingerprint, updateRows: tc.updateRows,
 			}
 			confirmed, err := confirmPairingHostTx(context.Background(), tx, tc.identity, "host", "device", "request", "", at, true)

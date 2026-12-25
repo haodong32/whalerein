@@ -1098,8 +1098,9 @@ pub fn initialize<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<(), Box<dyn s
         }
     };
     let installation_id = installation_id(&data_dir)?;
-    let (config, initial, error) = match service::load_config(&data_dir) {
-        Ok(Some(config)) => (config, false, None),
+    let placeholder_authority = AuthorityId::standalone(&installation_id)?;
+    let (config, initial, error, preserved_authority) = match service::load_config(&data_dir) {
+        Ok(Some(config)) => (config, false, None, None),
         Ok(None) => {
             // An existing Standalone installation can predate service.json.
             let mode = if hub
@@ -1117,9 +1118,39 @@ pub fn initialize<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<(), Box<dyn s
                 },
                 true,
                 None,
+                None,
             )
         }
-        Err(error) => (ServiceConfig::default(), false, Some(error)),
+        Err(error) => {
+            // A corrupt or missing `service.json` did not erase the Hub's own
+            // durable state. A persisted self-hosted authority that is not the
+            // installation-id placeholder proves the owner was enrolled with a
+            // self-hosted server; falling back to the default Cloud selection
+            // would silently run (and possibly reconnect or enroll) a
+            // different profile than the one whose settings were lost. Keep
+            // Standalone selected while reporting the loss, so the owner can
+            // re-enroll or switch modes deliberately, and keep that authority
+            // binding so a second launch still recognizes the Standalone
+            // installation instead of degrading to the placeholder.
+            let persisted_standalone = hub.authority().filter(|binding| {
+                binding.mode == ServiceMode::Standalone
+                    && binding.authority != placeholder_authority
+            });
+            let mode = if persisted_standalone.is_some() {
+                Mode::Standalone
+            } else {
+                Mode::Cloud
+            };
+            (
+                ServiceConfig {
+                    mode,
+                    ..ServiceConfig::default()
+                },
+                false,
+                Some(error),
+                persisted_standalone.map(|binding| binding.authority),
+            )
+        }
     };
     let selected = Selection {
         data_dir,
@@ -1140,15 +1171,20 @@ pub fn initialize<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<(), Box<dyn s
         Some(service::ServiceProfile::Standalone(server)) => Some(server),
         _ => None,
     };
-    let standalone_authority_key = standalone
-        .as_ref()
-        .map(|server| server.authority_id.as_str())
-        .filter(|id| !id.trim().is_empty())
-        .unwrap_or(&selected.installation_id);
-    hub.set_authority(
-        AuthorityId::standalone(standalone_authority_key)?,
-        ServiceMode::Standalone,
-    )?;
+    // A lost selection keeps the self-hosted authority the Hub store restored
+    // (there is no profile left to derive it from); every other startup binds
+    // the configured profile's authority or the installation-id placeholder.
+    if preserved_authority.is_none() {
+        let standalone_authority_key = standalone
+            .as_ref()
+            .map(|server| server.authority_id.as_str())
+            .filter(|id| !id.trim().is_empty())
+            .unwrap_or(&selected.installation_id);
+        hub.set_authority(
+            AuthorityId::standalone(standalone_authority_key)?,
+            ServiceMode::Standalone,
+        )?;
+    }
     let identity = Arc::new(load_host_identity(&selected.data_dir)?);
     state
         .products()
@@ -1611,6 +1647,119 @@ mod harness_tests {
             Some("legacy-installation")
         );
         assert_eq!(state.sign_in_status().state, SignInState::Idle);
+        tauri::async_runtime::block_on(state.shutdown_gracefully());
+    }
+
+    #[test]
+    fn initialize_reports_a_lost_selection_without_switching_a_standalone_hub_to_cloud() {
+        let _guard = env_lock();
+        let app = MockApp::new();
+        let dir = app.state_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("installation-id"),
+            b"lost-selection-installation\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("host-identity-seed-v1"), [9u8; 32]).unwrap();
+        {
+            let hub = Hub::open(HubConfig::new(dir.join("host"))).unwrap();
+            // The authority an enrolled self-hosted server persisted. It is
+            // derived from the Access origin, so it differs from the
+            // installation-id placeholder used while no server is bound.
+            hub.set_authority(
+                AuthorityId::standalone("lab-access-origin").unwrap(),
+                ServiceMode::Standalone,
+            )
+            .unwrap();
+        }
+
+        // `service.json` is gone while the Hub's own durable state remains.
+        std::env::set_var("WHALEREIN_HUB_STATE_DIR", &dir);
+        initialize(&app.handle()).expect("Hub initialization");
+        std::env::remove_var("WHALEREIN_HUB_STATE_DIR");
+
+        let state = app.app.state::<AppState>();
+        let settings = state.service_settings();
+        assert!(settings
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("missing although this Hub has existing state"));
+        assert_eq!(
+            settings.mode, "standalone",
+            "a lost service selection must report the loss instead of silently switching an enrolled Standalone Hub to Cloud"
+        );
+        assert_eq!(
+            state.hub().unwrap().service_status().mode,
+            Some(ServiceMode::Standalone)
+        );
+        assert_eq!(
+            state
+                .hub()
+                .unwrap()
+                .authority()
+                .map(|binding| binding.authority),
+            Some(AuthorityId::standalone("lab-access-origin").unwrap()),
+            "the restored self-hosted authority binding must survive a lost selection"
+        );
+        assert_eq!(state.sign_in_status().state, SignInState::Idle);
+        tauri::async_runtime::block_on(state.shutdown_gracefully());
+
+        // A second launch must reach the same decision: overwriting the
+        // persisted authority with the placeholder would degrade the next
+        // start into the Cloud default again.
+        let relaunched = MockApp::new();
+        std::env::set_var("WHALEREIN_HUB_STATE_DIR", &dir);
+        initialize(&relaunched.handle()).expect("second Hub initialization");
+        std::env::remove_var("WHALEREIN_HUB_STATE_DIR");
+        let state = relaunched.app.state::<AppState>();
+        assert_eq!(
+            state.service_settings().mode,
+            "standalone",
+            "the lost-selection Standalone mode must remain stable across restarts"
+        );
+        assert!(state
+            .service_settings()
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("missing although this Hub has existing state"));
+        tauri::async_runtime::block_on(state.shutdown_gracefully());
+    }
+
+    #[test]
+    fn initialize_keeps_cloud_for_a_lost_selection_with_a_persisted_cloud_authority() {
+        let _guard = env_lock();
+        let app = MockApp::new();
+        let dir = app.state_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("installation-id"), b"lost-cloud-selection\n").unwrap();
+        std::fs::write(dir.join("host-identity-seed-v1"), [9u8; 32]).unwrap();
+        {
+            let hub = Hub::open(HubConfig::new(dir.join("host"))).unwrap();
+            hub.set_authority(
+                AuthorityId::cloud("workspace-test", "local").unwrap(),
+                ServiceMode::Cloud,
+            )
+            .unwrap();
+        }
+
+        std::env::set_var("WHALEREIN_HUB_STATE_DIR", &dir);
+        initialize(&app.handle()).expect("Hub initialization");
+        std::env::remove_var("WHALEREIN_HUB_STATE_DIR");
+
+        let state = app.app.state::<AppState>();
+        let settings = state.service_settings();
+        assert!(settings
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("missing although this Hub has existing state"));
+        assert_eq!(
+            settings.mode, "cloud",
+            "the default Cloud selection still applies when the persisted authority was Cloud"
+        );
         tauri::async_runtime::block_on(state.shutdown_gracefully());
     }
 
@@ -2884,10 +3033,24 @@ mod harness_tests {
         assert_eq!(backend.acquire_count(), 0);
         assert_eq!(backend.release_count(), 0);
 
-        // An unenrolled Standalone Hub *can* mark an Agent shared, but the
+        // An unenrolled Standalone Hub refuses sharing writes at the command
+        // boundary, and even if the catalog already carries a checked row the
         // service gate alone must keep the assertion released.
         let (unenrolled, backend, _dir) = sleep_harness(SleepService::StandaloneUnenrolled).await;
-        share_one_agent(&unenrolled).await;
+        use whalerein_hub::{SyntheticAdapter, SyntheticInstanceSpec};
+        let hub = unenrolled.hub().unwrap();
+        hub.register_adapter(Arc::new(SyntheticAdapter::new(vec![
+            SyntheticInstanceSpec::new(
+                "synthetic-sleep",
+                "Synthetic · sleep",
+                "synthetic-sleep-fingerprint",
+                whalerein_hub::StoreKind::Isolated,
+            ),
+        ])))
+        .unwrap();
+        let source = hub.discover().await.unwrap().remove(0);
+        let registered = hub.attach(&source).await.unwrap();
+        hub.set_checked(&registered.public_id, true).unwrap();
         unenrolled.set_prevent_sleep(true).unwrap();
         unenrolled.sync_sleep_guard();
         assert!(

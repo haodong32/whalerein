@@ -275,7 +275,15 @@ impl PagedHistory {
                 .await;
         };
         let replaced = repair.is_none();
-        let trailing = if replaced && self.established && !self.invalidated {
+        // A replacement is only silent for a cold baseline (cache or first
+        // online read) or after a reset invalidated the earlier window. A
+        // reconnect that already established a live baseline still owes the
+        // viewer every unseen message identity: an unanchored recent window
+        // must not swallow output merely because no overlap anchors it to the
+        // old range. The established observation's WatchReady head is
+        // authoritative, so an unanchored replacement is a forward window, not
+        // an older history page.
+        let trailing: Vec<MessageUpsert> = if replaced && self.established && !self.invalidated {
             let previous = self
                 .recent
                 .as_ref()
@@ -283,12 +291,14 @@ impl PagedHistory {
             let next = recent.batch.as_ref();
             match (previous, next) {
                 (Some((previous, complete)), Some(next)) => {
-                    overlapping_tail(previous, complete, next)
+                    overlapping_tail(previous, complete, next, |id| {
+                        conversation.was_delivered(id)
+                    })
                 }
-                _ => &[],
+                _ => Vec::new(),
             }
         } else {
-            &[]
+            Vec::new()
         };
         if let Some(repair) = repair {
             self.apply_repair(core, conversation, repair, sink).await?;
@@ -297,11 +307,8 @@ impl PagedHistory {
             conversation.clear_history_projection();
             self.seen.clear();
         }
-        let visible_prefix = page.messages.len() - trailing.len();
-        for row in &page.messages[..visible_prefix] {
-            conversation.mark_delivered_id(&row.message_id);
-        }
-        publish_changes(conversation, trailing, sink).await?;
+        mark_unpublished_rows_delivered(conversation, &page.messages, &trailing);
+        publish_changes(conversation, &trailing, sink).await?;
         self.position = Some(Position {
             projection: recent.projection_id.clone(),
             cursor: recent.cut_cursor.clone(),
@@ -474,26 +481,42 @@ impl PagedHistory {
     }
 }
 
-/// A replacement can recover missed output when it contains the old committed
-/// tail in the same projection. A matching multi-message overlap also
-/// establishes the order of that tail. An empty complete prior window has no
-/// tail to match and certifies that no authorized message preceded its cut, so
-/// every message in a same-projection replacement is unseen output. An
-/// incomplete empty window or a non-empty unanchored replacement cannot prove
-/// that, so it is still useful as history but must not become new CLI output.
-fn overlapping_tail<'a>(
+/// Select the unseen tail of a same-projection replacement window.
+///
+/// When the replacement contains the old committed tail, the matching overlap
+/// establishes both the order of that tail and where new output begins. When
+/// no overlap anchors the windows (for example the Source refused forward
+/// repair and the recent window moved past the old one), every change that this
+/// viewer has not already delivered is still unseen output and must be
+/// delivered once. The viewer's delivered identities, not an overlap guess,
+/// decide what was already printed, so a previously delivered live commit that
+/// escaped the old window cannot be replayed as new output. An empty prior
+/// window only proves that when it was complete: an incomplete empty window
+/// still falls back to the silent replacement it always used.
+fn overlapping_tail(
     previous: &HistoryBatch,
     previous_complete: bool,
-    next: &'a HistoryBatch,
-) -> &'a [MessageUpsert] {
+    next: &HistoryBatch,
+    delivered: impl Fn(&str) -> bool,
+) -> Vec<MessageUpsert> {
     if previous.projection_id != next.projection_id {
-        return &[];
+        return Vec::new();
     }
+    let unseen = |changes: &[MessageUpsert]| -> Vec<MessageUpsert> {
+        changes
+            .iter()
+            .filter(|change| !delivered(message_id(change)))
+            .cloned()
+            .collect()
+    };
     let Some(anchor) = previous.changes.last().map(message_id) else {
+        // An empty complete window has no tail to match and proves no earlier
+        // authorized message preceded its cut; an incomplete empty window does
+        // not, so it stays silent like a cold baseline.
         return if previous_complete {
-            &next.changes
+            unseen(&next.changes)
         } else {
-            &[]
+            Vec::new()
         };
     };
     let Some(end) = next
@@ -501,7 +524,9 @@ fn overlapping_tail<'a>(
         .iter()
         .position(|entry| message_id(entry) == anchor)
     else {
-        return &[];
+        // No anchor: the replacement moved past everything the previous window
+        // held. Deliver each not-yet-delivered identity in page order.
+        return unseen(&next.changes);
     };
     let overlap = previous.changes.len().min(end + 1);
     let earlier = &previous.changes[previous.changes.len() - overlap..];
@@ -516,9 +541,28 @@ fn overlapping_tail<'a>(
             .iter()
             .all(|entry| !previous_ids.contains(message_id(entry)))
     {
-        tail
+        unseen(tail)
     } else {
-        &[]
+        Vec::new()
+    }
+}
+
+/// Mark every page row that is not about to be published as already visible.
+///
+/// The published tail is a filtered set, not necessarily a contiguous suffix
+/// of the page: a delivered identity inside it is omitted. Selecting rows by
+/// identity (rather than a prefix length) keeps an unseen row in the middle of
+/// a filtered tail from being marked delivered before it is emitted.
+fn mark_unpublished_rows_delivered(
+    conversation: &mut Conversation,
+    page: &[crate::conversation::ConversationMessage],
+    trailing: &[MessageUpsert],
+) {
+    let published: HashSet<&str> = trailing.iter().map(message_id).collect();
+    for row in page {
+        if !published.contains(row.message_id.as_str()) {
+            conversation.mark_delivered_id(&row.message_id);
+        }
     }
 }
 
@@ -788,5 +832,97 @@ mod tests {
         assert_eq!(ids(&recent), ["m2"]);
         assert_eq!(recent.cut_cursor, "c2");
         assert!(!recent.complete);
+    }
+
+    fn tail_ids(changes: &[MessageUpsert]) -> Vec<&str> {
+        changes.iter().map(message_id).collect()
+    }
+
+    #[test]
+    fn a_disjoint_replacement_delivers_every_unseen_message() {
+        let previous = incoming_batch("c0", "c2", vec![upsert("m1", "a"), upsert("m2", "b")]);
+        let next = incoming_batch("c4", "c6", vec![upsert("m5", "e"), upsert("m6", "f")]);
+        let delivered = |id: &str| matches!(id, "m1" | "m2");
+        let tail = overlapping_tail(&previous, true, &next, delivered);
+        assert_eq!(tail_ids(&tail), ["m5", "m6"]);
+    }
+
+    #[test]
+    fn an_overlapping_tail_never_replays_an_already_delivered_commit() {
+        let previous = incoming_batch("c0", "c2", vec![upsert("m1", "a"), upsert("m2", "b")]);
+        // m3 was delivered live but did not enter the previous recent window
+        // (for example after a fold was refused); it must not print twice.
+        let next = incoming_batch(
+            "c2",
+            "c4",
+            vec![upsert("m2", "b"), upsert("m3", "c"), upsert("m4", "d")],
+        );
+        let delivered = |id: &str| matches!(id, "m1" | "m2" | "m3");
+        let tail = overlapping_tail(&previous, true, &next, delivered);
+        assert_eq!(tail_ids(&tail), ["m4"]);
+    }
+
+    #[test]
+    fn an_empty_previous_window_delivers_only_unseen_messages() {
+        let previous = incoming_batch("c0", "c0", Vec::new());
+        let next = incoming_batch("c0", "c2", vec![upsert("m1", "a"), upsert("m2", "b")]);
+        let delivered = |id: &str| id == "m1";
+        let tail = overlapping_tail(&previous, true, &next, delivered);
+        assert_eq!(tail_ids(&tail), ["m2"]);
+    }
+
+    #[test]
+    fn an_incomplete_empty_previous_window_stays_silent() {
+        let previous = incoming_batch("c0", "c0", Vec::new());
+        let next = incoming_batch("c0", "c2", vec![upsert("m1", "a"), upsert("m2", "b")]);
+        let tail = overlapping_tail(&previous, false, &next, |_| false);
+        assert!(
+            tail.is_empty(),
+            "an incomplete empty window cannot certify an older history page as new"
+        );
+    }
+
+    #[test]
+    fn a_filtered_tail_keeps_an_unseen_middle_row_publishable() {
+        let previous = incoming_batch("c0", "c2", vec![upsert("m1", "a"), upsert("m2", "b")]);
+        let next = incoming_batch(
+            "c2",
+            "c4",
+            vec![upsert("m2", "b"), upsert("m3", "c"), upsert("m4", "d")],
+        );
+        // m4 was delivered out of band; m3 was not. The filtered tail is [m3],
+        // not a suffix of the page, and install must still publish it.
+        let delivered = |id: &str| matches!(id, "m1" | "m2" | "m4");
+        let tail = overlapping_tail(&previous, true, &next, delivered);
+        assert_eq!(tail_ids(&tail), ["m3"]);
+
+        let mut conversation = Conversation::default();
+        for id in ["m1", "m2", "m4"] {
+            conversation.mark_delivered_id(id);
+        }
+        let rows: Vec<_> = ["m1", "m2", "m3", "m4"]
+            .iter()
+            .map(|id| crate::api::test_support::history_message(id, "x").into())
+            .collect();
+        mark_unpublished_rows_delivered(&mut conversation, &rows, &tail);
+        assert!(conversation.was_delivered("m2"));
+        assert!(conversation.was_delivered("m4"));
+        assert!(
+            !conversation.was_delivered("m3"),
+            "an unseen row between delivered rows must remain publishable"
+        );
+        assert!(
+            conversation.committed_once(&tail[0]).unwrap().is_some(),
+            "the unseen middle row must still reach the viewer"
+        );
+    }
+
+    #[test]
+    fn a_replacement_in_another_projection_is_never_new_output() {
+        let previous = incoming_batch("c0", "c2", vec![upsert("m1", "a"), upsert("m2", "b")]);
+        let mut next = incoming_batch("c2", "c4", vec![upsert("m3", "c"), upsert("m4", "d")]);
+        next.projection_id = "projection-2".into();
+        let tail = overlapping_tail(&previous, true, &next, |_| false);
+        assert!(tail.is_empty(), "a projection reset must stay silent");
     }
 }

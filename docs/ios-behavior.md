@@ -62,7 +62,11 @@ sidebar list over `.regularMaterial` without Close. Settings
 (`sessions.settings`) is available from the toolbar, and diagnostics is
 available in Settings.
 Forget and revoke return to the invitation flow and clear the conversation and
-switcher state.
+identity-scoped switcher state: the selected Host, pending routes, remembered
+create choice, cached attachment files and decoded images. The Recent/Projects
+view-mode filter is a device/scene UI preference persisted by
+`@SceneStorage("sessions.viewMode")`; it is not session or identity state and is
+intentionally not cleared on forget, revoke or sign-out.
 
 A confirmed create or fork result that arrives after its sheet was dismissed is
 retained by Core and surfaced as a one-time "session created, open?" notice

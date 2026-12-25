@@ -11,7 +11,13 @@
 
 <Popover.Root>
   <Popover.Trigger class="wr-button wr-button--secondary">{label}</Popover.Trigger><Popover.Portal>
-    <Popover.Content class="wr-popover" {side} sideOffset={8} collisionPadding={12}>
+    <Popover.Content
+      class="wr-popover"
+      {side}
+      sideOffset={8}
+      collisionPadding={12}
+      aria-label={label}
+    >
       <BubbleSurface>{@render children()}</BubbleSurface>
     </Popover.Content>
   </Popover.Portal>

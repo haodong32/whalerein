@@ -47,10 +47,27 @@
   const day = new CalendarDate(2026, 5, 22);
   const range = { start: new CalendarDate(2026, 5, 18), end: day };
   let dialogOpen = $state(false);
+  let dialogBusy = $state(false);
   let busy = $state(false);
   let submitted = $state(0);
+  let secondaryClicks = $state(0);
   let noticeDismissed = $state(false);
   let uploadFiles = $state<FileList>();
+
+  function openDialog() {
+    dialogBusy = false;
+    dialogOpen = true;
+  }
+
+  function openBusyDialog() {
+    dialogBusy = true;
+    dialogOpen = true;
+  }
+
+  function finishSaving() {
+    dialogBusy = false;
+    dialogOpen = false;
+  }
 </script>
 
 <main data-testid="library-review" class:tooltip-scene={component === 'Tooltip'}>
@@ -150,6 +167,7 @@
     />
   {:else if component === 'TimeField'}
     <TimeField label="Start time" value={new Time(9, 30)} hourCycle={24} />
+    <TimeField label="Afternoon time" value={new Time(14, 5)} hourCycle={12} />
     <TimeField label="Disabled time" value={new Time(17, 0)} hourCycle={24} disabled />
   {:else if component === 'Slider'}
     {#each [0, 48, 100] as value}
@@ -159,6 +177,9 @@
     {/each}
     <div class="labelled">
       <span>Disabled</span><Slider label="Unavailable capacity" value={58} disabled />
+    </div>
+    <div class="labelled">
+      <span>Step 10</span><Slider label="Threshold" value={50} step={10} />
     </div>
   {:else if component === 'Progress'}
     {#each [0, 65, 100] as value}
@@ -178,7 +199,13 @@
       <span>Disabled</span><PinInput label="Unavailable code" value="248130" disabled />
     </div>
   {:else if component === 'FileUpload'}
-    <FileUpload label="Choose files" hint="PDF, PNG or JPG" removeLabel="Clear files" multiple />
+    <FileUpload
+      label="Choose files"
+      hint="PDF, PNG or JPG"
+      accept=".pdf,.png,.jpg"
+      removeLabel="Clear files"
+      multiple
+    />
     <FileUpload
       label="Upload unavailable"
       hint="Your role cannot upload files."
@@ -186,19 +213,34 @@
       disabled
     />
   {:else if component === 'Dialog'}
-    <Button onclick={() => (dialogOpen = true)}>Open dialog</Button>
+    <div class="row">
+      <Button onclick={openDialog}>Open dialog</Button>
+      <Button variant="secondary" onclick={openBusyDialog}>Start busy save</Button>
+    </div>
     <Dialog
       bind:open={dialogOpen}
+      busy={dialogBusy}
       title="Edit workspace"
       description="Change the name shown to workspace members."
       closeLabel="Close dialog"
     >
       <Field id="name" label="Workspace name">
-        {#snippet children(props)}<Input {...props} value="Personal workspace" />{/snippet}
+        {#snippet children(props)}<Input
+            {...props}
+            value="Personal workspace"
+            disabled={dialogBusy}
+          />{/snippet}
       </Field>
+      {#if dialogBusy}
+        <Notice loading title="Saving changes" live>Waiting for the workspace update.</Notice>
+      {/if}
       {#snippet actions()}
-        <Button variant="ghost" onclick={() => (dialogOpen = false)}>Cancel</Button>
-        <Button onclick={() => (dialogOpen = false)}>Save changes</Button>
+        {#if dialogBusy}
+          <Button onclick={finishSaving}>Finish saving</Button>
+        {:else}
+          <Button variant="ghost" onclick={() => (dialogOpen = false)}>Cancel</Button>
+          <Button onclick={() => (dialogOpen = false)}>Save changes</Button>
+        {/if}
       {/snippet}
     </Dialog>
   {:else if component === 'AlertDialog'}
@@ -269,7 +311,8 @@
         variant="secondary"
         onclick={() =>
           toast.loading('Removing Device…', {
-            description: 'Waiting for enforcement confirmation.'
+            description: 'Waiting for enforcement confirmation.',
+            duration: Infinity
           })}
       >
         Loading toast
@@ -298,10 +341,13 @@
         bind:files={uploadFiles}
         label="Choose files"
         hint="PDF, PNG or JPG"
+        accept=".pdf,.png,.jpg"
         removeLabel="Clear files"
       />
       <div class="row">
+        <Button variant="secondary" onclick={() => (secondaryClicks += 1)}>Secondary action</Button>
         <Button type="submit">Submit form</Button>
+        <output data-testid="secondary-clicks">{secondaryClicks}</output>
         <output data-testid="form-submissions">{submitted}</output>
       </div>
     </form>

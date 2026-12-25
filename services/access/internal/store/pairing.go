@@ -92,6 +92,17 @@ func (s *Store) MarkPairingTokenUsed(ctx context.Context, tokenHash []byte, at t
 // DeleteExpiredPairingTokens removes invitations that expired before the
 // retention cutoff. Used rows are retained until the same cutoff so a second
 // use of a recently used token is still rejected with its used_at information.
+//
+// The same pairing retention pass removes completed COMMIT evidence rows. A
+// row is removed once its outcome durably recorded both proof flags, or once
+// its Host acknowledgement can no longer prove a confirmation: there is no
+// timely succeeded acknowledgement, the committed grant is revoked or belongs
+// to a superseded enrollment generation, or the pairing's App session can no
+// longer satisfy activation. Evidence with a timely acknowledgement whose grant
+// is still active and whose App session can still confirm stays for
+// PairingOutcome recovery so a pairing committed before a crash or lost
+// response can still be confirmed. Row metadata that recovery needs lives in
+// pairing_outcomes, which is retained independently of this cleanup.
 func (s *Store) DeleteExpiredPairingTokens(ctx context.Context, before time.Time) (int64, error) {
 	if err := s.reconcilePairingOutcomes(ctx, before, true); err != nil {
 		return 0, fmt.Errorf("reconcile pairing outcomes: %w", err)
@@ -106,9 +117,49 @@ func (s *Store) DeleteExpiredPairingTokens(ctx context.Context, before time.Time
 	if err != nil {
 		return 0, fmt.Errorf("delete expired pairing tokens: %w", err)
 	}
-	// Report both bounded deletes. Dropping the operations count would let a
+	// A timely acknowledgement can only recover a confirmation while its exact
+	// committed grant is still active. Once that grant is revoked or belongs to
+	// a superseded enrollment generation, the acknowledgement can never prove a
+	// confirmation, so retention drains it like an unconfirmed row instead of
+	// keeping the outbox forever.
+	//
+	// The same holds for a session-bound pairing once its App session can no
+	// longer satisfy the activation trigger (revoked, expired, missing or a
+	// different authority revision): the refused confirmation can never be
+	// recorded, so the evidence is drained rather than retried forever. A live
+	// matching session keeps its evidence so recovery can still confirm it.
+	evidence, err := s.db.Exec(ctx, `DELETE FROM pairing_evidence WHERE operation_id IN (
+		SELECT e.operation_id FROM pairing_evidence e
+		LEFT JOIN pairing_outcomes o ON o.commit_request_id = e.request_id
+		WHERE e.expires_at <= ?1
+		  AND (
+			(o.commit_binding_verified = true AND o.host_confirmation_verified = true)
+			OR NOT (e.status = 'succeeded' AND length(e.result) > 0 AND e.updated_at < e.expires_at)
+			OR NOT EXISTS (
+				SELECT 1 FROM grants g JOIN device_credentials c ON c.device_id = g.device_id
+				WHERE g.host_id = o.host_id AND g.device_id = o.device_id AND g.revoked_at IS NULL
+				  AND g.grant_generation = o.grant_generation AND c.auth_hash = o.auth_hash
+				  AND (g.enrollment_generation = 0 OR EXISTS (
+				      SELECT 1 FROM external_enrollments en
+				      WHERE en.host_id = g.host_id AND en.generation = g.enrollment_generation
+				        AND en.state = 'enrollment_ready' AND en.disabled_at IS NULL)))
+			OR EXISTS (
+				SELECT 1 FROM pairing_device_sessions ps
+				WHERE ps.claim_id = o.claim_id
+				  AND NOT EXISTS (
+				      SELECT 1 FROM device_sessions ds
+				      WHERE ds.session_id = ps.session_id AND NOT ds.revoked
+				        AND ds.expires_at > (unixepoch()*1000)
+				        AND ds.authority_revision = ps.authority_revision))
+		  )
+		ORDER BY e.expires_at, e.operation_id
+		LIMIT ?2)`, before, CleanupBatchSize)
+	if err != nil {
+		return 0, fmt.Errorf("delete expired pairing evidence: %w", err)
+	}
+	// Report all bounded deletes. Dropping the operations count would let a
 	// full operations batch (2000 rows, more pending) look like a short pass
-	// whenever the token batch was small, so the cleanup drain would stop with
-	// a backlog left behind.
-	return operations.RowsAffected() + cmd.RowsAffected(), nil
+	// whenever the token or evidence batch was small, so the cleanup drain
+	// would stop with a backlog left behind.
+	return operations.RowsAffected() + cmd.RowsAffected() + evidence.RowsAffected(), nil
 }

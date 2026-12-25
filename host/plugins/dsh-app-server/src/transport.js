@@ -311,9 +311,14 @@ function serve(socket, { identity, methods, capabilities, features, token, initT
       return
     }
     const { method, params = {} } = request
-    if (!initialized && (method !== 'initialize' || !hasId)) {
-      respond(id ?? null, null, rpcError(ERROR.INVALID_REQUEST, 'invalid_request'))
-      return
+    if (!initialized) {
+      // JSON-RPC notifications never receive a response, including during the
+      // handshake. Only an initialize request can complete initialization.
+      if (!hasId) return
+      if (method !== 'initialize') {
+        respond(id, null, rpcError(ERROR.INVALID_REQUEST, 'invalid_request'))
+        return
+      }
     }
     if (!object(params)) {
       if (hasId) respond(id, null, rpcError(ERROR.INVALID_PARAMS, 'invalid_params'))

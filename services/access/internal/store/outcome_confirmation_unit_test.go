@@ -65,13 +65,10 @@ func (tx *confirmTestTx) QueryRow(_ context.Context, sql string, args ...any) pg
 	switch {
 	case strings.Contains(sql, "SELECT EXISTS(SELECT 1 FROM pairing_evidence") && strings.Contains(sql, "length(notice)>0"):
 		step = "cleaned"
-		if len(args) != 1 {
-			tx.t.Fatal("wrong retained scope")
+		if len(args) != 3 || args[0] != "request" || args[1] != "host" || args[2] != "device" {
+			tx.t.Fatal("retained-body scope changed")
 		}
-		if len(args) != 4 || args[0] != "request" || args[1] != "host" || args[2] != "device" {
-			tx.t.Fatal("cleaned scope changed")
-		}
-		values = []any{true}
+		values = []any{tx.mode != "cleared-body"}
 	case strings.Contains(sql, "SELECT EXISTS(SELECT 1 FROM pairing_evidence"):
 		step = "request"
 		if len(args) != 4 || args[0] != "request" || args[1] != "host" || args[2] != "device" || args[3] != tx.at {
@@ -108,6 +105,9 @@ func (tx *confirmTestTx) QueryRow(_ context.Context, sql string, args ...any) pg
 	case strings.Contains(sql, "SELECT e.notice,o.grant_generation"):
 		step = "binding"
 		body, _ := proto.Marshal(&whalereinv1.PairingClaim{ClaimId: "claim", DeviceId: "device", Phase: whalereinv1.PairingPhase_PAIRING_PHASE_COMMIT, DevicePublicKey: tx.key[:32], DevicePqPublicKey: tx.key[32:], GrantGeneration: 1, ExpiresAtUnixMs: tx.at.Add(time.Minute).UnixMilli()})
+		if tx.mode == "contradictory-body" {
+			body = []byte{0xff}
+		}
 		values = []any{body, uint64(1), identity.Fingerprint(tx.key), uint32(1), tx.at, tx.at.Add(time.Minute)}
 	default:
 		if len(args) != 1 || args[0] != "device" {
@@ -123,7 +123,7 @@ func (tx *confirmTestTx) QueryRow(_ context.Context, sql string, args ...any) pg
 	if tx.mode == step+"-error" {
 		return confirmTestRow{err: errStoreUnit}
 	}
-	if tx.mode == step+"-missing" && step != "request" {
+	if (tx.mode == step+"-missing" || (tx.mode == "cleared-body" && step == "binding")) && step != "request" {
 		return confirmTestRow{err: pgx.ErrNoRows}
 	}
 	return confirmTestRow{values: values}
@@ -159,7 +159,7 @@ func TestConfirmPairingHostRejectsExpiredInactiveAndMismatchedEvidence(t *testin
 		want    bool
 		wantErr error
 	}{
-		{"valid", true, nil}, {"legacy-valid", false, ErrConflict}, {"request-missing", false, ErrConflict}, {"request-error", false, errStoreUnit}, {"outcome-missing", false, ErrNotFound}, {"outcome-error", false, errStoreUnit}, {"inactive", false, nil}, {"short-key", false, ErrConflict}, {"zero-protocol", false, ErrConflict}, {"legacy-mismatch", false, ErrConflict}, {"legacy-missing", false, ErrConflict}, {"fingerprint-mismatch", false, ErrConflict}, {"fingerprint-missing", false, ErrNotFound}, {"update-error", false, errStoreUnit}, {"update-missing", false, ErrConflict},
+		{"valid", true, nil}, {"cleared-body", true, nil}, {"contradictory-body", false, ErrConflict}, {"legacy-valid", false, ErrConflict}, {"request-missing", false, ErrConflict}, {"request-error", false, errStoreUnit}, {"outcome-missing", false, ErrNotFound}, {"outcome-error", false, errStoreUnit}, {"inactive", false, nil}, {"short-key", false, ErrConflict}, {"zero-protocol", false, ErrConflict}, {"legacy-mismatch", false, ErrConflict}, {"legacy-missing", false, ErrConflict}, {"fingerprint-mismatch", false, ErrConflict}, {"fingerprint-missing", false, ErrNotFound}, {"update-error", false, errStoreUnit}, {"update-missing", false, ErrConflict},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tx := &confirmTestTx{t: t, mode: tc.name, at: at, key: key}
@@ -597,7 +597,7 @@ type closeCountingRows struct {
 func (r *closeCountingRows) Close() { r.reconciliationRows.Close(); r.onClose() }
 func TestReconciliationFailsClosedOnStorageAndOutcomeErrors(t *testing.T) {
 	at := time.Unix(100, 0)
-	for _, mode := range []string{"query", "scan", "rows", "observe", "missing-is-safe"} {
+	for _, mode := range []string{"query", "scan", "rows", "observe", "missing-is-safe", "conflict-is-safe"} {
 		t.Run(mode, func(t *testing.T) {
 			rows := &reconciliationRows{items: []reconciliationEntry{{claim: "claim", host: "host", device: "device", request: "request", created: at}}, fail: mode}
 			query := func(context.Context, string, ...any) (pgx.Rows, error) {
@@ -614,10 +614,16 @@ func TestReconciliationFailsClosedOnStorageAndOutcomeErrors(t *testing.T) {
 				if mode == "missing-is-safe" {
 					return PairingOutcome{}, ErrNotFound
 				}
+				if mode == "conflict-is-safe" {
+					// A malformed retained row (for example, a legacy
+					// outcome without a protocol version or public key) is a
+					// per-row result; it must not abort retention.
+					return PairingOutcome{}, ErrConflict
+				}
 				return PairingOutcome{}, nil
 			}
 			err := reconcilePairingOutcomes(context.Background(), query, begin, observe, at, false)
-			if mode == "missing-is-safe" {
+			if mode == "missing-is-safe" || mode == "conflict-is-safe" {
 				if err != nil {
 					t.Fatal(err)
 				}

@@ -5,8 +5,8 @@ import { observeLifecycle } from './lifecycle.js'
 import { createQuestions } from './questions.js'
 import { createSessionWatches } from './session-watches.js'
 import {
-  PAGE_BUDGET, addressOf, callSignal, cursorFor, fingerprint, nativeError, normalizeSelection,
-  optionalNumber, readCursor, requiredString, sessionIdOf,
+  PAGE_BUDGET, addressOf, callSignal, cursorFor, fingerprint, isFingerprint, nativeError,
+  normalizeSelection, optionalNumber, readCursor, requiredString, sessionIdOf,
 } from './session-values.js'
 
 const MAX_PAGE = 500
@@ -93,10 +93,7 @@ function sessionSummary(row, state, archived = false, needsConfirmation = false)
     running: Boolean(state?.running ?? row.running),
     queued_prompts: Array.isArray(state?.queue) ? state.queue.length : 0,
     archived: Boolean(archived),
-    // Native pending input is authoritative too: a question or approval owned
-    // outside the App Server broker (for example a continued question or a
-    // delegated approval) still requires user confirmation.
-    needs_confirmation: Boolean(needsConfirmation) || pendingConfirmation(state),
+    needs_confirmation: Boolean(needsConfirmation),
   }
 }
 
@@ -166,8 +163,11 @@ export function createSessions(ctx, {
     const inventory = fingerprint(visible.map(row => row.sessionId))
     let offset = 0
     if (params.cursor !== undefined) {
-      const [kind, expected, start] = readCursor(params.cursor)
-      if (kind !== 'list' || !Number.isSafeInteger(start) || start < 0) {
+      const [kind, expected, start] = readCursor(params.cursor, 3)
+      // List cursors are opaque and server-issued. Validate their complete
+      // shape before comparing the inventory so a malformed cursor is reported
+      // as invalid input rather than as a stale target to refresh.
+      if (kind !== 'list' || !isFingerprint(expected) || !Number.isSafeInteger(start) || start < 0) {
         throw rpcError(ERROR.INVALID_PARAMS, 'invalid list cursor')
       }
       // A structurally valid cursor from an older inventory is a stale target
@@ -178,25 +178,31 @@ export function createSessions(ctx, {
       offset = start
     }
     const window = visible.slice(offset, offset + limit)
-    const needsConfirmation = sessionId =>
-      questions.hasOpen(sessionId) || Boolean(hasPendingApproval(sessionId))
+    const states = typeof controller.state === 'function'
+      ? await Promise.all(window.map(row => nativeState(row.sessionId, client.signal).catch(() => null)))
+      : window.map(() => null)
+    const confirmations = await Promise.all(window.map(async (row, index) => {
+      if (hasPendingApproval(row.sessionId) || pendingConfirmation(states[index])) return true
+      // DSH 0.3 state.pendingInput reports only in-flight remote requests. A
+      // durable continued question (for example after a timed question expired
+      // or the App Server restarted) still requires user confirmation, so ask
+      // the normalized question inventory as well.
+      return questions.hasPendingConfirmation(row.sessionId, client.signal)
+    }))
     let projected
     if (params.summary_only === true) {
-      const states = typeof controller.state === 'function'
-        ? await Promise.all(window.map(row => nativeState(row.sessionId, client.signal).catch(() => null)))
-        : window.map(() => null)
       projected = window.map((row, index) =>
         sessionSummary(
           row,
           states[index],
           archived.has(String(row.sessionId)),
-          needsConfirmation(row.sessionId),
+          confirmations[index],
         ))
     } else {
-      projected = window.map(row => ({
+      projected = window.map((row, index) => ({
         ...row,
         archived: archived.has(String(row.sessionId)),
-        needs_confirmation: needsConfirmation(row.sessionId),
+        needs_confirmation: confirmations[index],
       }))
     }
     const page = boundedItems(projected)
@@ -322,7 +328,7 @@ export function createSessions(ctx, {
     // Keep the original native cut on continuation so new events cannot move
     // older entries between pages while the client is reading backwards.
     if (params.cursor !== undefined) {
-      const [kind, owner, through, before] = readCursor(params.cursor)
+      const [kind, owner, through, before] = readCursor(params.cursor, 4)
       if (kind !== 'history' || owner !== sessionId || through === undefined || before === undefined ||
           optionalNumber(before, 'cursor position') > optionalNumber(through, 'cursor cut')) {
         throw rpcError(ERROR.INVALID_PARAMS, 'invalid history cursor')
@@ -413,7 +419,9 @@ export function createSessions(ctx, {
     const request = {
       sessionId,
       timeoutMs: optionalNumber(params.timeout_ms, 'timeout_ms', { min: 1, max: 60_000 }),
-      afterSeq: optionalNumber(params.after_seq, 'after_seq'),
+      // DSH accepts afterSeq >= -1 and treats -1 as "include all available
+      // assistant records", matching the forward history bound.
+      afterSeq: optionalNumber(params.after_seq, 'after_seq', { min: -1 }),
       maxMessages: optionalNumber(params.limit, 'limit', { min: 1, max: MAX_PAGE }),
     }
     const stop = new AbortController()

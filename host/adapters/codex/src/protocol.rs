@@ -225,6 +225,21 @@ pub(crate) struct NativeTurn {
     pub completed_at: Option<i64>,
 }
 
+/// Terminal/active state reported on a `commandExecution` item. `item/completed`
+/// carries the authoritative result state (`completed`, `failed`, `declined`);
+/// an unsettled item is `inProgress`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum CommandExecutionStatus {
+    #[default]
+    InProgress,
+    Completed,
+    Failed,
+    Declined,
+    #[serde(other)]
+    Other,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub(crate) enum NativeItem {
@@ -244,6 +259,8 @@ pub(crate) enum NativeItem {
         command: String,
         #[serde(default)]
         aggregated_output: Option<String>,
+        #[serde(default)]
+        status: CommandExecutionStatus,
     },
     Reasoning {
         id: String,
@@ -838,6 +855,35 @@ mod tests {
         assert!(!ThreadStatus::NotLoaded.is_active());
         assert!(!ThreadStatus::SystemError.is_active());
         assert!(matches!(ThreadStatus::default(), ThreadStatus::NotLoaded));
+    }
+
+    #[test]
+    fn command_execution_status_parses_each_pinned_value() {
+        for (wire, expected) in [
+            ("inProgress", CommandExecutionStatus::InProgress),
+            ("completed", CommandExecutionStatus::Completed),
+            ("failed", CommandExecutionStatus::Failed),
+            ("declined", CommandExecutionStatus::Declined),
+            ("somethingNew", CommandExecutionStatus::Other),
+        ] {
+            let item: NativeItem = serde_json::from_value(json!({
+                "type": "commandExecution", "id": "c", "command": "ls", "status": wire,
+            }))
+            .unwrap();
+            let NativeItem::CommandExecution { status, .. } = item else {
+                panic!("expected a command execution item for {wire}");
+            };
+            assert_eq!(status, expected, "{wire}");
+        }
+        let defaulted: NativeItem =
+            serde_json::from_value(json!({"type": "commandExecution", "id": "c"})).unwrap();
+        assert!(matches!(
+            defaulted,
+            NativeItem::CommandExecution {
+                status: CommandExecutionStatus::InProgress,
+                ..
+            }
+        ));
     }
 
     #[test]

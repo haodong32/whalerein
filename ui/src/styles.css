@@ -50,9 +50,13 @@
   color: var(--wr-text-muted);
   background: transparent;
 }
-.wr-icon-button:hover {
+.wr-icon-button:hover:not(:disabled, [aria-disabled='true']) {
   background: var(--wr-muted);
   color: var(--wr-text);
+}
+.wr-icon-button:is(:disabled, [aria-disabled='true']) {
+  color: light-dark(#8a8a8a, #828282);
+  cursor: not-allowed;
 }
 .wr-button--danger {
   @apply wr-button-danger;

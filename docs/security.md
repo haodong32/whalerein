@@ -125,14 +125,18 @@ receipt. A confirmed pending FINISH is retained in SecretStore and can be
 resumed after restart within its validity window; changed keys, changed requests
 and revoked generations fail.
 
-A pairing invitation URI is a single-use bearer artifact and is trusted whole:
-the Access origin, the claimed Host id and the advertised WebSocket endpoint
-(`ws=`) all come from the invitation. Core does not re-derive the WebSocket
-authority from the Access origin, because Access may legitimately advertise a
-different edge endpoint for a split HTTPS/WebSocket deployment; the
-authenticated transcript binds the Host identity, not the advertised endpoint.
-Treat a modified invitation as a compromised credential and start a fresh
-pairing from a trusted source.
+A pairing invitation URI is a single-use bearer artifact: the Access origin, the
+claimed Host id and the advertised WebSocket endpoint (`ws=`) all come from the
+invitation. Core uses the advertised `ws=` value rather than deriving it from
+the Access origin, but validates it against that origin before connecting: the
+host must match (a single trailing dot is equivalent), the effective port must
+match, and a secure origin cannot downgrade to a plaintext endpoint on the same
+authority (including with an explicit equal port). Loopback endpoints may use a
+distinct port, and a default-port `http://host` origin may upgrade to a
+default-port `wss://host` endpoint for a split deployment. The authenticated
+transcript binds the Host identity, not the advertised endpoint. Treat a
+modified invitation as a compromised credential and start a fresh pairing from
+a trusted source.
 
 The Device and Host each persist one 32-byte identity seed. HKDF derives
 separate Ed25519 and ML-DSA-65 signing seeds and a Host local-sealing key.

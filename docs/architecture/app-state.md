@@ -276,6 +276,7 @@ version bump.
 | History authority | Only an online, complete empty replacement clears the committed window; cache, partial and suppressed-only empty pages preserve it. |
 | Attachment commit | The staging commit is the linearization point. A cancel observed before it aborts without a file; a cancel that arrives after it is ignored and the transfer finishes `Completed`. A cancelled transfer keeps its generation fence so a restart fences the old task. |
 | Command lifecycle | Submitted → accepted → settled / uncertain / rejected, with optimistic bubble state kept in sync. |
+| Deferred stop | A stop requested while a turn-starting send is queued, or while its command receipt is still outstanding, is deferred to that send's proof (accepted or recovered receipt, live commit, or an RPC failure whose send already committed). The proof claims the armed stop in the same transition (`claim_deferred_interrupt`: set `interrupting` and clear every deferred flag) and dispatches one interrupt RPC to the captured session and generation, so a second proof path cannot dispatch a duplicate stop and a conversation switch cannot retarget it. A tap with no in-flight turn-starting send dispatches immediately; a tap while an interrupt is in flight is ignored. |
 | Recovery | Pending commands, cache rebuild, authorization and revocation flags become shell signals. |
 
 The effective-effort and effective-choice primitives are exposed by
@@ -377,6 +378,26 @@ a shell would otherwise re-derive:
   on the workspace device quota remembers the computer, and a confirmed
   `CloudRevokeDevice` retries that connect once under an account-generation
   fence. The shell renders the block and issues only the removal.
+- `directory[].display_state`, `directory[].displayed_online`, and
+  `directory[].can_remove` are resolved once, where the Cloud directory and
+  this device's Host projection are both available: cloud presence is
+  authoritative only until the device has a connection snapshot for the
+  computer, and from then on the connection (including `Connecting`,
+  `Reconnecting`, and `ConnectionError`) wins. Shells render these projected
+  fields directly instead of joining `ShellSnapshot.hosts`, and the removal
+  affordance is offered exactly while the row is not displayed online.
+- `CloudSnapshot.error_scope` is a typed `Option<CloudErrorScope>` enum
+  (`auth`, `account`, `signout`, `sessions`, `revoke`, `directory`, `devices`,
+  `connect`) so shells never match magic strings.
+
+Cloud reads are ordered per screen. The directory, account-session list and
+device list each begin an `OpFence` token in the same transition that starts the
+read, and a success or failure applies only while that token is still current,
+so an older same-account response cannot overwrite a newer result. A successful
+session or device revocation advances the matching fence (a revocation
+invalidates an in-flight session listing; a device revoke advances the device
+fence before its post-revoke refresh), so a slow pre-revoke read cannot restore
+a revoked row.
 
 These fields are additive to the mobile contract; Android and the headless CLI
 keep rendering the same actions and records.

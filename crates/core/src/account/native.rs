@@ -549,10 +549,9 @@ impl AccountClient {
             .active
             .take_if(|active| active.credential == credential)
         {
-            state.logouts.push(Logout {
-                id: std::mem::take(&mut session.id),
-                revocation: std::mem::take(&mut session.revocation),
-            });
+            let session_id = std::mem::take(&mut session.id);
+            let revocation = std::mem::take(&mut session.revocation);
+            push_logout(&mut state, &session_id, revocation);
             self.save(&state)?;
         }
         Ok(())
@@ -1316,10 +1315,9 @@ impl AccountClient {
         // still signed out.
         if let Some(mut previous) = state.active.take() {
             if previous.id != active.session_id {
-                state.logouts.push(Logout {
-                    id: std::mem::take(&mut previous.id),
-                    revocation: std::mem::take(&mut previous.revocation),
-                });
+                let session_id = std::mem::take(&mut previous.id);
+                let revocation = std::mem::take(&mut previous.revocation);
+                push_logout(&mut state, &session_id, revocation);
             }
         }
         let verified = active.account;
@@ -1491,10 +1489,9 @@ impl AccountClient {
             .take_if(|active| active.credential == credential)
         {
             if !matches!(result, Ok(AccountSessionState::Revoked)) {
-                state.logouts.push(Logout {
-                    id: std::mem::take(&mut active.id),
-                    revocation: std::mem::take(&mut active.revocation),
-                });
+                let session_id = std::mem::take(&mut active.id);
+                let revocation = std::mem::take(&mut active.revocation);
+                push_logout(&mut state, &session_id, revocation);
             }
             self.save(&state)?;
         }
@@ -1534,10 +1531,9 @@ impl AccountClient {
             return Ok(false);
         }
         if let Some(mut session) = state.active.take() {
-            state.logouts.push(Logout {
-                id: std::mem::take(&mut session.id),
-                revocation: std::mem::take(&mut session.revocation),
-            });
+            let session_id = std::mem::take(&mut session.id);
+            let revocation = std::mem::take(&mut session.revocation);
+            push_logout(&mut state, &session_id, revocation);
         }
         state.attempt = None;
         if expected.is_none() {
@@ -1578,10 +1574,22 @@ impl AccountClient {
                         .await
                         .is_ok_and(|status| status.state == AccountSessionState::Revoked)
                 }
+                // Mirror the shared account client: only a 404 carrying the
+                // documented `session_not_found` problem proves the session
+                // row is already gone. An unlabelled 404 (wrong base path or a
+                // proxy error page) must keep the only revocation credential,
+                // or the remote App session would stay live with nothing left
+                // to retry.
+                Ok(response) if response.status() == StatusCode::NOT_FOUND => {
+                    let (_, code, _) = rejection(response).await;
+                    code.as_deref() == Some("session_not_found")
+                }
+                // A rejected revocation credential can never succeed on retry,
+                // and Gone is a definitive "no longer exists" answer.
                 Ok(response)
                     if matches!(
                         response.status(),
-                        StatusCode::UNAUTHORIZED | StatusCode::NOT_FOUND | StatusCode::GONE
+                        StatusCode::UNAUTHORIZED | StatusCode::GONE
                     ) =>
                 {
                     true
@@ -1674,10 +1682,9 @@ impl AccountClient {
             .active
             .take_if(|active| active.credential == credential)
         {
-            state.logouts.push(Logout {
-                id: std::mem::take(&mut session.id),
-                revocation: std::mem::take(&mut session.revocation),
-            });
+            let session_id = std::mem::take(&mut session.id);
+            let revocation = std::mem::take(&mut session.revocation);
+            push_logout(&mut state, &session_id, revocation);
             self.save(&state)?;
         }
         Err(CoreError::AuthenticationRequired)
@@ -2033,29 +2040,39 @@ fn unavailable() -> CoreError {
 /// account secret blob (which lives in Keychain/Keystore with tight size limits).
 const MAX_PENDING_LOGOUTS: usize = 32;
 
+/// Append one remote sign-out to the bounded account journal.
+///
+/// The account state blob lives in Keychain/Keystore with tight size limits
+/// and `retry_remote_signout` walks it serially on every authenticated call,
+/// so every path that retires the active session must enforce the bound.
+/// Oldest entries are retired first so the newest sign-out is kept. Returns
+/// false when the same session is already queued.
+fn push_logout(state: &mut AccountState, session_id: &str, revocation: String) -> bool {
+    if state.logouts.iter().any(|logout| logout.id == session_id) {
+        return false;
+    }
+    if state.logouts.len() >= MAX_PENDING_LOGOUTS {
+        let overflow = state.logouts.len() - MAX_PENDING_LOGOUTS + 1;
+        state.logouts.drain(..overflow);
+    }
+    state.logouts.push(Logout {
+        id: session_id.to_owned(),
+        revocation,
+    });
+    true
+}
+
 fn queue_session_revocation(
     state: &mut AccountState,
     session_id: &str,
     revocation: String,
 ) -> bool {
-    if valid_session_id(session_id)
-        && !state.logouts.iter().any(|logout| logout.id == session_id)
+    valid_session_id(session_id)
         && state
             .active
             .as_ref()
             .is_none_or(|session| session.id != session_id)
-    {
-        if state.logouts.len() >= MAX_PENDING_LOGOUTS {
-            let overflow = state.logouts.len() - MAX_PENDING_LOGOUTS + 1;
-            state.logouts.drain(..overflow);
-        }
-        state.logouts.push(Logout {
-            id: session_id.to_owned(),
-            revocation,
-        });
-        return true;
-    }
-    false
+        && push_logout(state, session_id, revocation)
 }
 
 mod platform;

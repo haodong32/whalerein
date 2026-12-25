@@ -7,6 +7,7 @@ import tempfile
 from pathlib import Path
 
 from ..diagnostics import redact, sanitize
+from . import blocked_missing_tool
 from .coverage import CoverageResult
 
 
@@ -42,6 +43,8 @@ def collect(project, runner, execute=False, only=None, coverage=False):
             },
         )
         scope["exit_code"] = result.returncode
+        if result.missing:
+            return blocked_missing_tool(scope, "uv")
         if not result.ok:
             scope["errors"] = [sanitize(result.tail()) or "Native test execution failed"]
         if destination.exists():

@@ -13,7 +13,7 @@ use crate::ir::{InlineKind, InlineSpan};
 use crate::options::ParseOptions;
 use crate::parser::details::{self, DetailFragment};
 use std::collections::HashMap;
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 
 /// Hard recursion limit for nested `<details>`; deeper nesting is passed
 /// through as text so hostile input cannot exhaust the stack.
@@ -39,6 +39,69 @@ pub(crate) fn take_scan_work() -> usize {
 #[cfg(test)]
 pub(crate) fn record_scan_work(bytes: usize) {
     CLOSE_SCAN_WORK.with(|work| work.set(work.get().saturating_add(bytes)));
+}
+
+// Test-only accounting for the per-line thematic-break/setext classification,
+// so the deep-nesting regression can assert a deterministic bound instead of
+// relying on wall time.
+#[cfg(test)]
+thread_local! {
+    static MARKER_SCAN_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_marker_scan_work() {
+    MARKER_SCAN_WORK.with(|work| work.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn take_marker_scan_work() -> usize {
+    MARKER_SCAN_WORK.with(|work| work.replace(0))
+}
+
+#[cfg(test)]
+fn record_marker_scan_work(bytes: usize) {
+    MARKER_SCAN_WORK.with(|work| work.set(work.get().saturating_add(bytes)));
+}
+
+// Test-only accounting for the details candidate scan: inline-code span
+// membership checks and preceding-backslash parity scans were both quadratic
+// before the FUZZ2 fixes. The regression asserts linear work at each boundary
+// instead of relying on wall time.
+#[cfg(test)]
+thread_local! {
+    static SPAN_SCAN_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BACKSLASH_RUN_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_span_scan_work() {
+    SPAN_SCAN_WORK.with(|work| work.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn take_span_scan_work() -> usize {
+    SPAN_SCAN_WORK.with(|work| work.replace(0))
+}
+
+#[cfg(test)]
+fn record_span_scan_work(spans: usize) {
+    SPAN_SCAN_WORK.with(|work| work.set(work.get().saturating_add(spans)));
+}
+
+#[cfg(test)]
+pub(crate) fn reset_backslash_run_work() {
+    BACKSLASH_RUN_WORK.with(|work| work.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn take_backslash_run_work() -> usize {
+    BACKSLASH_RUN_WORK.with(|work| work.replace(0))
+}
+
+#[cfg(test)]
+pub(crate) fn record_backslash_run_work(bytes: usize) {
+    BACKSLASH_RUN_WORK.with(|work| work.set(work.get().saturating_add(bytes)));
 }
 
 /// Result of the source pre-pass.
@@ -121,6 +184,83 @@ impl LineAnalysis {
             lazy_continuation: false,
         }
     }
+}
+
+/// Suffix starts in one line whose remainder is a thematic break or setext
+/// underline.
+///
+/// `analyze_line` checks both predicates after every container marker it
+/// consumes. Each predicate scans from the marker to the first character that
+/// cannot belong to the construct, so checking the whole remaining line per
+/// marker made a line of thousands of `- ` or `> ` markers quadratic. Both
+/// predicates depend only on the suffix start, and the starts that satisfy one
+/// form a contiguous range: after the last disqualifying byte, up to and
+/// including the marker that supplies the required count. Compute the two
+/// ranges once per line so every marker check is O(1).
+struct LineSuffixes {
+    thematic_break: Option<RangeInclusive<usize>>,
+    setext_underline: Option<RangeInclusive<usize>>,
+}
+
+impl LineSuffixes {
+    fn new(line: &str) -> Self {
+        #[cfg(test)]
+        record_marker_scan_work(line.len());
+        let bytes = line.as_bytes();
+        Self {
+            thematic_break: marker_suffix_range(bytes, b"-*_", 3),
+            setext_underline: marker_suffix_range(bytes, b"=-", 1),
+        }
+    }
+
+    fn thematic_break_at(&self, start: usize) -> bool {
+        self.thematic_break
+            .as_ref()
+            .is_some_and(|range| range.contains(&start))
+    }
+
+    fn setext_underline_at(&self, start: usize) -> bool {
+        self.setext_underline
+            .as_ref()
+            .is_some_and(|range| range.contains(&start))
+    }
+}
+
+/// Byte range of suffix starts for which `bytes[start..]` consists only of
+/// inline whitespace and `marker`, with at least `required` markers.
+fn marker_suffix_range(
+    bytes: &[u8],
+    allowed: &[u8],
+    required: usize,
+) -> Option<RangeInclusive<usize>> {
+    let inline_space = |byte: u8| matches!(byte, b' ' | b'\t' | b'\r');
+    let mut end = bytes.len();
+    while end > 0 && inline_space(bytes[end - 1]) {
+        end -= 1;
+    }
+    let marker = *bytes.get(end.checked_sub(1)?)?;
+    if !allowed.contains(&marker) {
+        return None;
+    }
+    let mut count = 0usize;
+    let mut upper = None;
+    let mut lower = 0usize;
+    for position in (0..end).rev() {
+        let byte = bytes[position];
+        if byte == marker {
+            count += 1;
+            if count == required {
+                upper = Some(position);
+            }
+        } else if inline_space(byte) {
+            continue;
+        } else {
+            lower = position + 1;
+            break;
+        }
+    }
+    let upper = upper?;
+    (lower <= upper).then_some(lower..=upper)
 }
 
 /// How an open raw HTML block ends.
@@ -277,6 +417,7 @@ impl BlockState {
             return LineAnalysis::analyzed(LineAction::Prose, matched);
         }
 
+        let suffixes = LineSuffixes::new(line);
         loop {
             if line[cursor.pos..].trim().is_empty() {
                 break;
@@ -287,12 +428,11 @@ impl BlockState {
                 cursor = save;
                 break;
             }
-            let after = &line[cursor.pos..];
-            if is_thematic_break(after) {
+            if suffixes.thematic_break_at(cursor.pos) {
                 cursor = save;
                 break;
             }
-            if self.paragraph_open && is_setext_underline(after) {
+            if self.paragraph_open && suffixes.setext_underline_at(cursor.pos) {
                 cursor = save;
                 break;
             }
@@ -543,6 +683,8 @@ fn is_atx_heading(content: &str) -> bool {
 }
 
 fn is_thematic_break(content: &str) -> bool {
+    #[cfg(test)]
+    record_marker_scan_work(content.len());
     let mut marker = None;
     let mut count = 0usize;
     for byte in content.bytes() {
@@ -562,6 +704,8 @@ fn is_thematic_break(content: &str) -> bool {
 }
 
 fn is_setext_underline(content: &str) -> bool {
+    #[cfg(test)]
+    record_marker_scan_work(content.len());
     let mut marker = None;
     let mut count = 0usize;
     for byte in content.bytes() {
@@ -676,6 +820,15 @@ impl DetailsCloser {
             }
         }
     }
+
+    /// Extract the candidate at `start` using the lazily built index.
+    ///
+    /// Callers must have confirmed [`Self::exists_at_or_after`] for this
+    /// position first, so the index is present.
+    fn extract(&self, source: &str, start: usize) -> Option<(usize, details::DetailFragment)> {
+        let index = self.index.as_ref()?;
+        details::extract_indexed(source, start, index)
+    }
 }
 
 impl Scanner<'_> {
@@ -748,12 +901,21 @@ impl Scanner<'_> {
             let start = self.index + offset;
             // The prose before a hoisted block is its own paragraph; measure it
             // before the mutable closer cursor borrows the scanner.
-            let prefix_len = line[..offset].trim_end_matches([' ', '\t']).len();
+            let prefix_text = line[..offset].trim_end_matches([' ', '\t']);
+            let prefix_len = prefix_text.len();
+            // A prefix that would open a fenced code block once it sits on its
+            // own line cannot be separated from the placeholder: the fence
+            // would swallow the placeholder and leak its internal marker as
+            // code. (The full line was not a fence because the `<details>` tag
+            // after it added backticks to the info string.) Leave the line as
+            // text instead of hoisting in that case.
+            let prefix_opens_fence = fence_opens(prefix_text).is_some();
             if action != LineAction::Code
+                && !prefix_opens_fence
                 && self.blocks.containers.is_empty()
                 && self.details_closer.exists_at_or_after(self.source, start)
             {
-                if let Some((end, fragment)) = details::extract(self.source, start) {
+                if let Some((end, fragment)) = self.details_closer.extract(self.source, start) {
                     let prefix_end = self.index + prefix_len;
                     if prefix_end > self.index {
                         // The prose before a hoisted block is its own
@@ -761,7 +923,19 @@ impl Scanner<'_> {
                         // any other line: inline code stays verbatim and LaTeX
                         // delimiters become math instead of being copied raw.
                         self.copy_inline_prefix(prefix_end);
-                        self.out.push('\n');
+                    }
+                    // A blank line separates the placeholder fence from any
+                    // preceding line: a bare inline HTML tag prefix (`<b>`,
+                    // `</script>`) or the previous line ending in an HTML block
+                    // would otherwise swallow the fence and render the
+                    // internal `__smkd_details_…` marker as visible text.
+                    if !self.out.is_empty() {
+                        if !self.out.ends_with('\n') {
+                            self.out.push('\n');
+                        }
+                        if !self.out.ends_with("\n\n") {
+                            self.out.push('\n');
+                        }
                     }
                     let index = self.details.len();
                     let namespace = match &self.placeholder_namespace {
@@ -861,6 +1035,13 @@ impl Scanner<'_> {
         let Some(&next) = self.bytes.get(index + 1) else {
             return false;
         };
+        // Only `\(` and `\[` can start math. Check that before counting the
+        // preceding backslash run: counting it for every backslash made a long
+        // run of backslashes quadratic while almost none of its bytes could
+        // ever start a delimiter.
+        if !matches!(next, b'(' | b'[') {
+            return false;
+        }
         if escaped_by_backslash_run(self.bytes, index) {
             // An escaped backslash: `\\(` is literal text.
             return false;
@@ -1056,6 +1237,8 @@ fn preceding_backslashes(bytes: &[u8], index: usize) -> usize {
     while start > 0 && bytes[start - 1] == b'\\' {
         start -= 1;
     }
+    #[cfg(test)]
+    record_backslash_run_work(index - start);
     index - start
 }
 
@@ -1135,6 +1318,18 @@ fn details_start(source: &str, line: &str, line_start: usize) -> Option<usize> {
     Some(offset)
 }
 
+/// Whether `position` lies inside one of the sorted, non-overlapping spans.
+///
+/// Inline-code spans are produced in ascending order and never overlap, so
+/// their end offsets are sorted too and a binary search resolves membership
+/// without walking every span before `position`.
+fn span_contains(spans: &[Range<usize>], position: usize) -> bool {
+    #[cfg(test)]
+    record_span_scan_work(1);
+    let index = spans.partition_point(|span| span.end <= position);
+    spans.get(index).is_some_and(|span| span.start <= position)
+}
+
 /// Offset of a `<details` opening tag in `line` that is not inside an inline
 /// code span.
 ///
@@ -1147,19 +1342,17 @@ fn find_open_tag_outside_inline_code(source: &str, line: &str, line_start: usize
     let mut from = 0usize;
     while let Some(found) = details::find_open_tag(&line[from..]) {
         let position = from + found;
-        let inside = if line_spans.iter().any(|span| span.contains(&position)) {
+        let inside = if span_contains(&line_spans, position) {
             true
         } else if cross_line_open.is_some_and(|start| start < position) {
             // The tag follows an opener that no run on this line closes, so the
             // span may continue on the next lines. Inline code never crosses a
             // blank line, so the paragraph window resolves it.
-            window_spans
-                .get_or_insert_with(|| {
-                    let window = &source[line_start..paragraph_end(source, line_start)];
-                    inline_code_spans(window)
-                })
-                .iter()
-                .any(|span| span.contains(&position))
+            let spans = window_spans.get_or_insert_with(|| {
+                let window = &source[line_start..paragraph_end(source, line_start)];
+                inline_code_spans(window)
+            });
+            span_contains(spans, position)
         } else {
             false
         };
@@ -1603,7 +1796,7 @@ fn latex_text(span: &InlineSpan) -> String {
 mod tests {
     use super::{
         details_start, fence_closes, fence_opens, inline_code_spans, paragraph_end, preprocess,
-        scan_inline_code,
+        scan_inline_code, span_contains,
     };
     #[cfg(feature = "math")]
     use crate::ir::{InlineKind, InlineSpan, InlineStyle};
@@ -1788,6 +1981,46 @@ mod tests {
         // A tag in a later code span is skipped in favour of a real one.
         let source = "`<details>` and <details><summary>S</summary>b</details>";
         assert_eq!(details_start(source, source, 0), Some(16));
+    }
+
+    /// `find_open_tag_outside_inline_code` resolves span membership by binary
+    /// search over the sorted, non-overlapping inline-code ranges. Require it
+    /// to agree with the naive scan at every byte boundary over deterministic
+    /// backtick/space/prose soups.
+    #[test]
+    fn span_contains_matches_linear_scan() {
+        let mut state = 0x243f_6a88_85a3_08d3u64;
+        for _ in 0..500 {
+            let mut text = String::new();
+            for _ in 0..24 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                text.push(match state % 4 {
+                    0 => '`',
+                    1 => 'a',
+                    2 => ' ',
+                    _ => '`',
+                });
+            }
+            let (spans, _) = scan_inline_code(&text);
+            for position in 0..=text.len() {
+                assert_eq!(
+                    span_contains(&spans, position),
+                    spans.iter().any(|span| span.contains(&position)),
+                    "position {position} in {text:?} with spans {spans:?}"
+                );
+            }
+        }
+        assert!(!span_contains(&[], 0));
+        let spans = vec![0..2, 3..7, 8..9, 12..20];
+        for position in 0..=22 {
+            assert_eq!(
+                span_contains(&spans, position),
+                spans.iter().any(|span| span.contains(&position)),
+                "boundary position {position}"
+            );
+        }
     }
 
     #[cfg(feature = "math")]
@@ -2006,5 +2239,84 @@ mod tests {
             "the candidate immediately before the stray closer is hoisted"
         );
         assert!(text.len() <= source.len() + 64);
+    }
+
+    /// Complete `<details>` blocks must not make the pre-pass rescan the rest
+    /// of the source once per block.
+    ///
+    /// The parser is documented as linear because the host re-parses the whole
+    /// accumulated Markdown on each visible streaming update. Rebuilding the
+    /// protected ranges and close search from each block's own body made a
+    /// document with many complete blocks quadratic: measured debug pre-fix
+    /// work was 13,245,951 bytes for 32,800 bytes of input (404x), and 3,200
+    /// blocks / 131 KB took 7.4 s. A document of indented `</details>` lines
+    /// (each candidate unclosed under the body-relative scan) was worse:
+    /// 3,200 blocks / 83 KB took 23.4 s.
+    #[test]
+    fn repeated_complete_details_blocks_scan_linearly() {
+        let complete = "<details><summary>s</summary>x</details>\n".repeat(800);
+        let indented_close = "<details>\n    </details>\n\n".repeat(800);
+        for source in [complete, indented_close] {
+            super::reset_scan_work();
+            let text = preprocess_text(&source);
+            let work = super::take_scan_work();
+            assert!(
+                text.contains("__smkd_details_"),
+                "complete details blocks must hoist"
+            );
+            assert!(
+                work <= source.len() * 8,
+                "details extraction walked {work} bytes for {} bytes of input",
+                source.len()
+            );
+        }
+    }
+
+    /// The O(1) suffix-range check used for each container marker must accept
+    /// exactly the same suffixes as the full-line predicates it replaced.
+    #[test]
+    fn line_suffix_ranges_match_full_scans() {
+        use super::{is_setext_underline, is_thematic_break, LineSuffixes};
+
+        fn check(line: &str) {
+            let suffixes = LineSuffixes::new(line);
+            for start in 0..=line.len() {
+                let after = &line[start..];
+                assert_eq!(
+                    suffixes.thematic_break_at(start),
+                    is_thematic_break(after),
+                    "thematic break predicate at {start} in {line:?}"
+                );
+                assert_eq!(
+                    suffixes.setext_underline_at(start),
+                    is_setext_underline(after),
+                    "setext underline predicate at {start} in {line:?}"
+                );
+            }
+        }
+
+        for line in [
+            "", " ", "\t", "\r", "---", " - - -", "-*---", "---=", "= = =", "\t- - -", "> > >",
+            "- - - - ", "= = x", "----", "_ _ _", "***", "---\r", "= = = ", "x- - -", "- - -x",
+            "* * * *", "_-_", "===",
+        ] {
+            check(line);
+        }
+        // Every string over the marker/whitespace/foreign alphabet up to five
+        // bytes; this covers every boundary the range computation relies on.
+        let alphabet = b"-*_= \t\rx+>.";
+        let mut current: Vec<Vec<u8>> = vec![Vec::new()];
+        for _ in 0..5 {
+            let mut next = Vec::new();
+            for prefix in &current {
+                for &byte in alphabet {
+                    let mut line = prefix.clone();
+                    line.push(byte);
+                    check(std::str::from_utf8(&line).expect("ASCII alphabet"));
+                    next.push(line);
+                }
+            }
+            current = next;
+        }
     }
 }

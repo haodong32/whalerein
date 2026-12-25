@@ -62,16 +62,25 @@ or diagnostic export. The enrollment code itself is single-use and never
 persisted; if the WebSocket step fails, mint a new code after fixing the proxy
 or certificate.
 
+Display names are clamped to the wire budget: a Standalone owner name may be up
+to 120 characters locally, but the enrollment request and the HostReady
+directory summary send at most 64 bytes, and the directory summary is truncated
+to 64 bytes. A Cloud Hub clamps its OS machine name to 64 bytes at the source,
+so Cloud enrollment, the Host directory and Hub settings agree. See
+[Hub current limits](../../docs/architecture/hub.md#current-limits).
+
 A `service.json` from an older build (a `host:port` relay, possibly fed by
 `WHALEREIN_HUB_ACCESS`) is shown as a re-enrollment hint. No environment variable
 configures the standalone relay any more.
 
 `begin_standalone_pairing` mints an Access-issued invitation from the persisted
 server profile and its CA. It refuses while no server is bound or the relay has
-not connected, instead of displaying a QR code that current devices cannot
-redeem. Switching to Cloud keeps the enrollment dormant (the code is a one-time
-server-issued secret); switching back reuses it. Disconnecting clears the
-binding, stops the relay and removes the imported CA.
+not been composed by the runtime, instead of displaying a QR code that cannot
+be redeemed at all. A composed-but-disconnected relay can still mint an
+invitation; the pairing window waits for the link to recover or the invitation
+to expire. Switching to Cloud keeps the enrollment dormant (the code is a
+one-time server-issued secret); switching back reuses it. Disconnecting clears
+the binding, stops the relay and removes the imported CA.
 
 The window renders the Rust `pairing_status` state machine
 (`idle|waiting|paired|expired`) and polls the owner snapshot only for the

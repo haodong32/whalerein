@@ -138,6 +138,276 @@ fn capability_and_selection_failures_distinguish_retryable_from_terminal() {
 }
 
 #[test]
+fn a_stale_approval_decision_points_at_the_refreshed_value() {
+    use whalerein_core::CoreError;
+    use whalerein_proto::ErrorCode;
+
+    // After #185 an approval decision is submitted in one round trip and the
+    // Host enforces the review guard. A changed version or digest comes back
+    // as `approval_version_mismatch` (Hub's `approval_guard_mismatch`), never
+    // as the `payload_digest_mismatch` the old client-side preflight produced.
+    let stale = guidance(
+        &command(&[
+            "session",
+            "approval",
+            "approve",
+            "a-1",
+            "--digest",
+            &"01".repeat(32),
+            "--version",
+            "1",
+        ]),
+        CoreError::Host {
+            code: Some(ErrorCode::ApprovalVersionMismatch),
+            message: "approval_guard_mismatch".into(),
+        },
+    );
+    let text = stale.render();
+    assert_eq!(
+        stale.to_json()["error"]["code"],
+        "approval_version_mismatch",
+        "{text}"
+    );
+    assert_eq!(stale.to_json()["error"]["action"], "refresh", "{text}");
+    assert!(
+        text.contains(
+            "Re-read it with `whalerein session approval list <session-id>` and decide again"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn expired_resolved_and_unavailable_approval_decisions_name_the_refresh() {
+    use whalerein_core::CoreError;
+    use whalerein_proto::ErrorCode;
+
+    // The Host guard refuses an expired, already-resolved or unavailable
+    // approval with the dedicated wire codes (`dispatch.rs` deny_error and the
+    // admission refusal), never by forwarding the decision to the Source.
+    // Each refusal has a different action contract, so the CLI must not fall
+    // back to a raw Host error that hides the refresh/retry step.
+    for action in ["approve", "reject"] {
+        for (code, expected_action, needle) in [
+            (ErrorCode::ApprovalExpired, "refresh", "expired"),
+            (
+                ErrorCode::ApprovalAlreadyResolved,
+                "refresh",
+                "already resolved elsewhere",
+            ),
+            (
+                ErrorCode::ApprovalUnavailable,
+                "retry",
+                "cannot be resolved right now",
+            ),
+        ] {
+            let outcome = guidance(
+                &command(&[
+                    "session",
+                    "approval",
+                    action,
+                    "a-1",
+                    "--digest",
+                    &"01".repeat(32),
+                    "--version",
+                    "1",
+                ]),
+                CoreError::Host {
+                    code: Some(code),
+                    message: "rejected".into(),
+                },
+            );
+            let value = outcome.to_json();
+            assert_eq!(
+                value["error"]["code"],
+                code.as_str_name(),
+                "{action}: {value}"
+            );
+            assert_eq!(
+                value["error"]["action"], expected_action,
+                "{action} {code:?}: {value}"
+            );
+            let text = outcome.render();
+            assert!(
+                text.contains("whalerein session approval list <session-id>"),
+                "{action} {code:?}: {text}"
+            );
+            assert!(text.contains(needle), "{action} {code:?}: {text}");
+            // None of these refusals may invite a blind resend of the decision.
+            assert!(!text.contains("decide again from the refreshed value"));
+            assert_eq!(outcome.exit, 8, "{action} {code:?}");
+        }
+    }
+}
+
+#[test]
+fn refused_question_answers_point_at_a_refreshed_batch() {
+    use whalerein_core::CoreError;
+    use whalerein_proto::ErrorCode;
+
+    // An interactive answer prompt can outlive the reviewed batch. The Host
+    // then refuses the submission with `conflict` (already answered or changed),
+    // `expired`, or `not_found`; the answer was never applied. The CLI must name
+    // the fresh question list instead of leaving the Host refusal raw.
+    for (code, expected_action, exit, needle) in [
+        (ErrorCode::Conflict, "refresh", 8, "already answered"),
+        (ErrorCode::Expired, "retry", 7, "expired"),
+        (ErrorCode::NotFound, "refresh", 3, "no longer available"),
+    ] {
+        let outcome = guidance(
+            &command(&[
+                "session",
+                "question",
+                "answer",
+                "session-1",
+                "batch-1",
+                "--input",
+                "answers.json",
+            ]),
+            CoreError::Host {
+                code: Some(code),
+                message: "rejected".into(),
+            },
+        );
+        let value = outcome.to_json();
+        assert_eq!(value["error"]["code"], code.as_str_name(), "{value}");
+        assert_eq!(
+            value["error"]["action"], expected_action,
+            "{code:?}: {value}"
+        );
+        assert_eq!(outcome.exit, exit, "{code:?}");
+        let text = outcome.render();
+        assert!(
+            text.contains("whalerein session question list <session-id>"),
+            "{code:?}: {text}"
+        );
+        assert!(text.contains(needle), "{code:?}: {text}");
+    }
+}
+
+#[test]
+fn local_question_answer_conflicts_keep_their_own_recovery() {
+    use whalerein_core::CoreError;
+
+    // A wrong or foreign `--command-id` is a local conflict with its own fix;
+    // it must not be rewritten as a stale question batch with a list command.
+    let outcome = guidance(
+        &command(&[
+            "session",
+            "question",
+            "answer",
+            "session-1",
+            "batch-1",
+            "--input",
+            "answers.json",
+            "--command-id",
+            "command-1",
+        ]),
+        CoreError::Conflict("recovered command is not a question answer".into()),
+    );
+    let text = outcome.render();
+    assert!(
+        text.contains("recovered command is not a question answer"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("whalerein session question list <session-id>"),
+        "{text}"
+    );
+}
+
+#[test]
+fn pairing_refusals_name_the_fresh_invitation_or_retained_evidence() {
+    use whalerein_core::CoreError;
+    use whalerein_proto::ErrorCode;
+
+    let invite = command(&["host", "connect", "--invite-stdin"]);
+    let cloud = command(&["host", "connect"]);
+    let api = |code: ErrorCode, message: &str| CoreError::Api {
+        code: Some(code),
+        message: message.into(),
+    };
+
+    // Standalone claim statuses: the owner rejected the request or the
+    // one-time invitation expired while waiting for approval.
+    let rejected = guidance(
+        &invite,
+        api(
+            ErrorCode::ApprovalRejected,
+            "the Host owner rejected the pairing request",
+        ),
+    );
+    assert_eq!(rejected.to_json()["error"]["code"], "approval_rejected");
+    assert_eq!(rejected.to_json()["error"]["action"], "restart_pairing");
+    assert_eq!(rejected.exit, 4);
+    let text = rejected.render();
+    assert!(text.contains("fresh invitation"), "{text}");
+    assert!(text.contains("host connect --invite-stdin"), "{text}");
+
+    let expired = guidance(
+        &invite,
+        api(ErrorCode::Expired, "the pairing request expired"),
+    );
+    assert_eq!(expired.to_json()["error"]["code"], "expired");
+    assert_eq!(expired.to_json()["error"]["action"], "retry");
+    assert_eq!(expired.exit, 7);
+    let text = expired.render();
+    assert!(text.contains("fresh invitation"), "{text}");
+    assert!(text.contains("host connect --invite-stdin"), "{text}");
+
+    // An unfinished or committed-but-unavailable pairing intent needs a new
+    // confirmed pairing; Cloud does not have an invitation to reuse.
+    let fenced = guidance(&cloud, CoreError::PairingFenced);
+    assert_eq!(fenced.to_json()["error"]["action"], "restart_pairing");
+    assert_eq!(fenced.exit, 8);
+    let text = fenced.render();
+    assert!(text.contains("fresh invitation"), "{text}");
+    assert!(text.contains("whalerein host connect` again"), "{text}");
+
+    let unavailable = guidance(&cloud, CoreError::PairingCommittedUnavailable);
+    assert_eq!(unavailable.to_json()["error"]["action"], "restart_pairing");
+    assert_eq!(unavailable.exit, 8);
+    let text = unavailable.render();
+    assert!(text.contains("operation list"), "{text}");
+    assert!(text.contains("fresh invitation"), "{text}");
+
+    let unconfirmed = guidance(&cloud, CoreError::PairingCommittedUnconfirmed);
+    assert_eq!(unconfirmed.to_json()["error"]["action"], "review_pairing");
+    assert_eq!(unconfirmed.exit, 8);
+    let text = unconfirmed.render();
+    assert!(text.contains("operation list"), "{text}");
+    assert!(text.contains("do not pair again blindly"), "{text}");
+
+    // A standalone invitation that is already expired or unusable restarts
+    // pairing; neither code permits reuse of that invitation.
+    for (error, code, action, exit) in [
+        (
+            CoreError::InvitationExpired,
+            "invitation_expired",
+            "restart_pairing",
+            7,
+        ),
+        (
+            CoreError::InvitationInvalid,
+            "invitation_invalid",
+            "fix_input",
+            2,
+        ),
+    ] {
+        let outcome = guidance(&invite, error);
+        assert_eq!(outcome.to_json()["error"]["code"], code);
+        assert_eq!(outcome.to_json()["error"]["action"], action);
+        assert_eq!(outcome.exit, exit);
+        let text = outcome.render();
+        assert!(text.contains("fresh invitation"), "{code}: {text}");
+        assert!(
+            text.contains("host connect --invite-stdin"),
+            "{code}: {text}"
+        );
+    }
+}
+
+#[test]
 fn model_set_failures_explain_what_was_persisted() {
     use whalerein_core::CoreError;
 

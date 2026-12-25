@@ -27,22 +27,23 @@ final class CloudDirectoryModel {
     /// and the freshness; the controller publishes its completion in one
     /// transition, so this never gates a decision.
     var isRefreshing = false
-    /// A directory read failed while no rows were retained. The unavailable
-    /// surface renders this code; the banner stays reserved for a failed
-    /// refresh that kept rows, matching the previous single-message surface.
-    var readErrorCode: ErrorCode?
     /// Presentation-only connect marker: Core publishes the connect result in
     /// one transition, so the row progress is local UI.
     private(set) var connectingHostId: String?
 
     // MARK: Device-management sheet presentation
     //
-    // Which sheet is open, which row is busy and the last scoped error are UI.
-    // The device list, the quota and the retry sequence are Core's.
+    // Which sheet is open and which row is busy are UI. The device list, the
+    // quota, the retry sequence and the scoped failure record are Core's.
 
     var isLoadingDevices = false
     var revokingDeviceId: String?
-    var devicesErrorCode: ErrorCode?
+    /// Fallback when a device dispatch throws before Core records a scoped
+    /// `devices` failure in `CloudSnapshot`.
+    private var fallbackDevicesErrorCode: ErrorCode?
+    var devicesErrorCode: ErrorCode? {
+        owner?.coreFailure(for: .devices) ?? fallbackDevicesErrorCode
+    }
     var devicesErrorKey: L10nKey? {
         devicesErrorCode.map { $0.errorKey(surface: .cloudService) }
     }
@@ -70,8 +71,7 @@ final class CloudDirectoryModel {
         guard let owner, owner.projection.phase == .signedIn else { return .idle }
         if !owner.projection.directory.isEmpty { return .loaded(owner.projection.directory) }
         if isRefreshing { return .loading }
-        if let readErrorCode { return .unavailable(readErrorCode) }
-        if let errorCode = owner.errorCode { return .unavailable(errorCode) }
+        if let errorCode = owner.directoryFailureCode { return .unavailable(errorCode) }
         return owner.projection.directoryFresh ? .empty : .loading
     }
 
@@ -107,13 +107,12 @@ final class CloudDirectoryModel {
     /// Reset every directory/device presentation flag after Core ended the
     /// signed-in account. The parent keeps the sign-in and routing flags.
     func clearSessionPresentation() {
-        readErrorCode = nil
         connectingHostId = nil
         isPresentingDevicesSheet = false
         revokingDeviceId = nil
         removingHostId = nil
         isLoadingDevices = false
-        devicesErrorCode = nil
+        fallbackDevicesErrorCode = nil
     }
 
     // MARK: - Landing and directory
@@ -161,7 +160,6 @@ final class CloudDirectoryModel {
             guard owner.stillCurrent() else { return }
             if owner.reconcileAccountReset() { return }
             owner.errorCode = nil
-            readErrorCode = nil
             guard allowAutoRoute, owner.projection.phase == .signedIn else { return }
             await land()
         } catch {
@@ -170,12 +168,12 @@ final class CloudDirectoryModel {
             guard owner.projection.phase == .signedIn else { return }
             let code = CloudSignInModel.code(for: error)
             if owner.projection.directory.isEmpty {
-                // No usable rows: the unavailable surface owns the message.
-                readErrorCode = code
-                owner.errorCode = nil
+                // No usable rows: the unavailable surface reads Core's
+                // directory-scoped record; keep the retained-rows banner clear
+                // unless Core did not record the failure itself.
+                owner.errorCode = owner.coreFailure(for: .directory) == nil ? code : nil
             } else {
                 // Retained rows stay visible; the banner reports the failure.
-                readErrorCode = nil
                 owner.errorCode = code
             }
         }
@@ -248,15 +246,6 @@ final class CloudDirectoryModel {
 
     // MARK: - Device management
 
-    func resetDeviceManagementState() {
-        devicesFence &+= 1
-        isLoadingDevices = false
-        revokingDeviceId = nil
-        devicesErrorCode = nil
-        isPresentingDevicesSheet = false
-        removingHostId = nil
-    }
-
     func openDevicesSheet() {
         guard let owner, owner.projection.phase == .signedIn, !owner.isSigningOut else {
             return
@@ -272,7 +261,7 @@ final class CloudDirectoryModel {
         devicesFence &+= 1
         let fence = devicesFence
         isLoadingDevices = true
-        devicesErrorCode = nil
+        fallbackDevicesErrorCode = nil
         do {
             try await owner.bridge.cloudDevices()
             guard owner.stillCurrent(), devicesFence == fence else { return }
@@ -283,7 +272,9 @@ final class CloudDirectoryModel {
             isLoadingDevices = false
             if owner.reconcileAccountReset(dismissDevicesSheet: true) { return }
             guard owner.projection.phase == .signedIn else { return }
-            devicesErrorCode = CloudSignInModel.code(for: error)
+            if owner.coreFailure(for: .devices) == nil {
+                fallbackDevicesErrorCode = CloudSignInModel.code(for: error)
+            }
         }
     }
 
@@ -300,7 +291,7 @@ final class CloudDirectoryModel {
               revokingDeviceId == nil
         else { return }
         revokingDeviceId = device.clientId
-        devicesErrorCode = nil
+        fallbackDevicesErrorCode = nil
         // Core performs the held retry inside the confirmed removal. Capture
         // the computer it will reconnect so this can open the result.
         let retryHostId = owner.projection.removalRetry?.hostId
@@ -322,10 +313,10 @@ final class CloudDirectoryModel {
             try await owner.bridge.revokeCloudDevice(clientId: device.clientId)
             guard owner.stillCurrent() else { return }
             if owner.reconcileAccountReset(dismissDevicesSheet: true) { return }
-            guard devicesFence == fence else { return }
-            _ = await refreshDevicesQuietly(owner: owner)
+            // Core already refreshes `CloudSnapshot.devices` before returning
+            // from `CloudRevokeDevice`; no second round-trip is needed.
             isLoadingDevices = false
-            guard owner.stillCurrent(), devicesFence == fence else { return }
+            guard devicesFence == fence else { return }
             guard let retryHostId, owner.projection.removalRetry == nil else { return }
             isPresentingDevicesSheet = false
             // Core retried the held connect; open exactly that computer once
@@ -339,7 +330,9 @@ final class CloudDirectoryModel {
             guard owner.stillCurrent(), devicesFence == fence else { return }
             if owner.reconcileAccountReset(dismissDevicesSheet: true) { return }
             guard owner.projection.phase == .signedIn else { return }
-            devicesErrorCode = CloudSignInModel.code(for: error)
+            if owner.coreFailure(for: .devices) == nil {
+                fallbackDevicesErrorCode = CloudSignInModel.code(for: error)
+            }
         }
     }
 
@@ -371,19 +364,6 @@ final class CloudDirectoryModel {
         autoRouteFence &+= 1
         owner?.autoOpenedHostId = hostId
         owner?.onOpenHost?(hostId)
-    }
-
-    /// Refresh the device list for the recovery flow without surfacing a second
-    /// error over the removal result.
-    private func refreshDevicesQuietly(owner: CloudSignInModel) async -> Bool {
-        do {
-            try await owner.bridge.cloudDevices()
-            guard owner.stillCurrent() else { return false }
-            _ = owner.reconcileAccountReset()
-            return true
-        } catch {
-            return false
-        }
     }
 
     private static func access(

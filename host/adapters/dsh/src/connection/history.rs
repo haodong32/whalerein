@@ -512,7 +512,10 @@ impl DshConnection {
         let after_seq = params.get("after_seq").and_then(Value::as_i64);
         let reverse = after_seq.is_none();
         let raw_limit = if reverse && projection_windows {
-            limit.saturating_mul(4).clamp(limit, RAW_BATCH_LIMIT)
+            // Widen the native batch up to the raw-batch bound, but never
+            // below the caller's accepted limit. `clamp(limit, RAW_BATCH_LIMIT)`
+            // panics once `limit > RAW_BATCH_LIMIT`.
+            limit.saturating_mul(4).min(RAW_BATCH_LIMIT.max(limit))
         } else {
             limit
         };

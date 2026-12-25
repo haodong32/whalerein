@@ -184,9 +184,10 @@ files are mode 0600; keep the directory user-owned.
 All commands accept `--state <state.json|run-dir>` after the subcommand. The
 default is `.data/ios-stack/current`.
 
-Every readiness wait is bounded (90 s for containers/Access, 45 s for the Host
-plugin, 300 s for a full `up` by default). Timeouts fail with an explicit code
-instead of hanging.
+Every readiness wait is bounded: 60 s for Access health/readiness, 90 s for the
+Access WebSocket listener, 45 s for the Host plugin, 30 s for Host relay
+registration, and 300 s for a full `up` by default. Timeouts fail with an
+explicit code instead of hanging.
 
 ## Pairing and operating a session
 
@@ -380,7 +381,13 @@ not apply, but the plaintext limitation still does.
 
 - Secrets are generated per run, stored under `current/secrets/` with mode 0600,
   and passed to child processes through their environment (not argv/logs).
-- `state.json`, `contract.env`, and `invitation.txt` are 0600.
+- `state.json`, `contract.env`, and `invitation.txt` are 0600. Generated files
+  are replaced atomically from a unique private temporary in the target
+  directory; a failed write or replace removes the temporary instead of leaving
+  secrets behind.
+- Logs, the stack lock and secret files are opened with `O_NOFOLLOW` and private
+  modes; a symlink planted at a predicted log, lock or secret path is refused
+  (`log_unsafe`, `lock_unsafe`, `secret_unsafe`) instead of followed.
 - Logs contain readiness events and error codes, never invitation tokens,
   device tokens, message text, or control tokens.
 - The loopback control endpoint uses a bearer token and must not be exposed
@@ -412,9 +419,10 @@ not apply, but the plaintext limitation still does.
   directory before starting the stack.
 - `current/supervisor.log` has bounded readiness and cleanup events;
   `access.log`, `plugin.log`, and `dsh.log` have component diagnostics.
-- `up` failure codes include `access_failed`, `host_failed`,
-  `invitation_failed`, and `timeout`. The stack cleans up what it started
-  before returning.
+- `up` failure codes include `access_failed`, `startup_failed`,
+  `invitation_failed`, and `timeout`; a refused private log, secret or lock
+  path reports `log_unsafe`, `secret_unsafe` or `lock_unsafe`. The stack cleans
+  up what it started before returning.
 - If a run is interrupted, `down` uses the recorded state and command markers.
   Legacy `-pg`/`-mqtt` containers are removed only when their
   `com.whalerein.ios-stack.run` label matches the recorded run identity. If both

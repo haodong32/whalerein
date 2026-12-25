@@ -125,6 +125,13 @@ A later login can use the existing Noise identity and eligible Host grants with
 its new regional credential. Standalone continues to use its invitation-created
 Device credential and local authorization.
 
+A pending remote sign-out retires only on a definitive answer: 200 or 202 with
+`state: "revoked"`, a 404 whose problem code is `session_not_found`, or 401/410.
+An unlabelled 404, `pending` or empty 202, a 5xx, and a transport failure keep
+the entry and its revocation credential for a later retry. The pending journal
+is bounded at 32 entries: queueing beyond the bound retires the oldest entry so
+the newest sign-out is kept, and a session already queued is not added twice.
+
 Invitation pairing is Standalone-only. `AppStateController::pairing_start`
 checks the configured instance service at the app-state backend boundary and
 rejects a Cloud instance with `invalid_argument` before validating the
@@ -157,6 +164,13 @@ derivation all validate under the same rule. A profile bound to `https://host`
 refuses a later `http://host` submission with `insecure_downgrade`; the scheme is
 never rewritten silently.
 
+An invitation `ws=` endpoint must name the invitation's own Access host (one
+trailing dot is equivalent) and keep the effective port, except that loopback
+endpoints may use a distinct port and a default-port `http://host` origin may
+upgrade to a default-port `wss://host` endpoint. The guard treats
+`https`/`wss` to `http`/`ws` on the same authority as a downgrade, including
+when both name the same explicit port.
+
 Same-authority comparisons are DNS-aware: one trailing dot is only the RFC 1034
 absolute spelling of a DNS name, so `https://host` and `https://host.` are the
 same authority for the downgrade refusal, the preflight
@@ -164,7 +178,12 @@ same authority for the downgrade refusal, the preflight
 scheme or effective port remains a mismatch. Known gap: the shared fixture
 `proto/v1/endpoint_url_vectors.json` is parse-only (accepted and rejected
 spellings, no equality vectors), so this equivalence is pinned by the Rust
-endpoint tests rather than by cross-language vectors.
+endpoint tests rather than by cross-language vectors. Similarly, the
+explicit-port cross-family invitation downgrade
+(`access=https://host:8443&ws=ws://host:8443/v1/ws`) is pinned by the endpoint
+unit tests and was probed at the CLI boundary during its fix, but
+`crates/core/src/pairing` has no direct regression for that spelling yet; the
+guard itself is complete.
 
 `Core::pairing_preflight(uri)` parses a `whalerein://pair` invitation without
 mutating instance state and reports the normalized `access_origin`, `host_id`,
@@ -221,20 +240,32 @@ explicitly validates the captured target, generation and Agent before applying
 a live catalog; it does not depend on incidental resolver invalidation to reject
 a late result after reassignment.
 
-`CreateSession`, `ListSessions`, `ListModels` and `SelectSessionModel` accept an
-optional public instance id. Core resolves the selector before dispatch:
+Core's create, list, model-catalog and model-selection entry points accept an
+optional Agent selector, but they no longer share one pre-dispatch resolution
+step. On the wire, `CreateSession.agent_id` and `ListModels.agent_id` are
+required resolved stable Agent ids, while `ListSessions.instance_id` and
+`SelectSessionModel.instance_id` remain optional selectors:
 
-| Eligible checked instances | Empty selector | Named selector |
+| Operation | Empty selector | Named selector |
 | --- | --- | --- |
-| zero | `instance_unavailable` | `instance_unavailable` |
-| one | used directly | validated and used |
-| several | `selection_required` | validated and used |
+| `ListModels` | zero: `instance_unavailable`; one: used; several: `selection_required` | resolved and checked eligible before dispatch |
+| `SelectSessionModel` | sent without a selector; the Host binds it to the session's owning Agent | resolved and checked eligible before dispatch |
+| `CreateSession` | zero: `instance_unavailable`; one: used; several: `selection_required` | resolved and checked eligible before dispatch (a cached stable Agent ID skips the catalog read) |
+| `ListSessions` | aggregates every checked readable Agent | resolved from the catalog for full-inventory assembly, or forwarded by a direct page; requires the routed contract |
 
-An unchecked, offline, stale or unknown instance is
-`instance_unavailable`. A selector against a peer with no routed contract is
-`protocol_version_incompatible`. Missing model or create capabilities still fail
-with `unsupported_capability` before the source call. An unclassified request
-payload is denied before any I/O.
+`SelectSessionModel` and `ListSessions` never synthesize `selection_required`;
+the Host owns the selected Agent or aggregate scope. An unchecked, offline,
+stale or unknown named instance is `instance_unavailable` when Core resolves it.
+A selector against a peer with no routed contract is
+`protocol_version_incompatible`. Per-Agent capabilities (`model_catalog`,
+`model_read`, `model_selection`, `session_create`, `session_fork`) are enforced
+by the Host at admission and surface as `unsupported_capability`; Core only
+pre-checks the routed contract, Agent eligibility and request shape, not a
+per-Agent capability. Creation discovery is separate: `session_create_agents`
+reads `SourceCapabilities.session_create` as a one-read fast path and confirms a
+false or absent flag per eligible Agent with `GetHostCapabilities`, so a
+pre-#185 Host that omits the additive flag still reports create support. An
+unclassified request payload is denied before any I/O.
 
 `SessionSummary.instance_id` and `Approval.instance_id` are origin metadata.
 Session rows and cached messages stay keyed by `(host_id, public_session_id)`;
@@ -242,14 +273,16 @@ Core never receives or caches a native session id, so colliding native ids in
 two instances remain distinct public rows. Catalog capabilities never confer a
 right.
 
-For routed approvals the client re-reads the approval and checks its public
-instance against the current catalog, the expected version, and the public
-`whalerein/v2/approval` digest over the Hub-issued approval and session ids and
-the displayed facts. A forged, stale or legacy reviewed-facts digest is
-`payload_digest_mismatch` and no decision is sent. The Host keeps the native
-guard separate and checks it at native resolution; Core never treats the public
-digest as that guard. The reviewed-facts v1 digest is gone: a peer that cannot
-serve the live read and the public digest is refused.
+For routed approvals Core submits `ResolveApproval` directly with the reviewed
+version and the public `whalerein/v2/approval` digest over the Hub-issued
+approval and session ids and the displayed facts; it does not re-read the
+approval or recompute the digest first. The Host Hub checks approval existence,
+Agent eligibility, the expected version and the public digest before admitting
+the decision, returning `approval_version_mismatch` (and never forwarding the
+decision to the adapter or DSH) when the version or digest differs. Core maps a
+Host command-payload digest mismatch (`payload_digest_mismatch`) to
+`ApprovalDigestMismatch`. The Host keeps the native guard separate and checks it
+at native resolution; Core never treats the public digest as that guard.
 
 ## Session keys
 
@@ -372,9 +405,17 @@ bodies.
 Interrupt follows an accepted stop to its terminal receipt, as send does. An
 accepted stop without terminal confirmation is reported as unknown, and a
 terminal failure as an error; neither claims that the Agent stopped. An
-interrupted Attempt end is visible to a one-shot session watcher. Fork
-reports the confirmed child working directory, or an explicit reason why that
-second read failed, while keeping the successful fork identity.
+interrupted Attempt end is visible to a one-shot session watcher. A stop
+requested while a turn-starting send is still in flight waits for that send to
+be proven; the app-state controller claims the deferred stop once and sends the
+interrupt to the conversation that requested it (see
+[app-state](app-state.md#policies)). Fork reports
+the confirmed child working directory from the inline
+`LifecycleReceipt.session` summary (caching that summary locally), or falls back
+to one `get_session` read when the receipt omits it (including a recovered
+receipt, which has no inline summary). A missing inline `cwd` or a failed
+fallback read keeps the successful fork identity and reports
+`working_directory_error` instead of hiding the directory.
 
 Core delivers typed ViewUpdates to consumers. Only committed changes enter the
 cache; provisional text never advances a history cursor. The conversation reducer
@@ -472,6 +513,11 @@ A client installation identity is the per-instance id plus its Noise static
 keypair. It is created lazily on first pairing and persisted before any network
 request; grants, transport tokens and reconnects do not change it. Revocation
 clears authorization while preserving the identity; explicit forget removes it.
+One self-heal exception: when the signed-in directory request is refused with a
+global `device_revoked`, `Core::account_hosts` forgets the dead local Device
+identity and stale pairing material and retries the directory without a device
+id, so the next pairing mints a fresh identity. A refused pairing attempt
+(`connect_cloud`) still preserves the local identity until explicit forget.
 There is no silent key rotation. An explicit client rotation revokes every
 Host grant and ends every linked App session except the initiating one
 through one atomic, idempotent account-service rotation. That operation
@@ -488,8 +534,9 @@ identity.
 
 Queries may retry after channel loss. Controls keep their original command IDs
 and use result recovery instead of blind execution retries. Confirmed revocation
-clears authorization/cache material but preserves device identity. Explicit forget
-removes identity. A successful `revoke()` returns `RevocationOutcome` with the
+clears authorization/cache material but preserves device identity (the directory
+`device_revoked` self-heal above is the only automatic exception). Explicit
+forget removes identity. A successful `revoke()` returns `RevocationOutcome` with the
 device ID and an explicit `Recorded` or `Unverified` status for retained
 unconfirmed command or pairing identities. A confirmed passive revocation with unverified
 retention returns `RevokedRetentionUnverified` (wire code `revoked`). A missing

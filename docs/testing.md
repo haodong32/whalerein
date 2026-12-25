@@ -57,7 +57,7 @@ Choose integration targets by changed behavior, not directory count:
   `./repo test core` for Core state/cache persistence).
 - WebSocket/TLS connections, transport framing or reconnects: `./repo test transport` (add `chain` if end-to-end recovery is affected).
 - CLI/Access/Host request flow, approval, deduplication or recovery: `./repo test chain --only TEXT` during iteration, then `./repo test chain`.
-- Client UI layout, color, copy, or navigation changes: `./repo test ios-snapshot --only <Suite>` (`apps/ios`) or `./repo test hub-snapshot --only <Pattern>` (`host/desktop/ui`), update `tools/repo/src/repo/reports/snapshot_flows.py` when screen transitions change, and visually inspect via `./repo report snapshots --serve`. Record only intentional baseline changes.
+- Client UI layout, color, copy, or navigation changes: `./repo test ios-snapshot --only <Suite>` (`apps/ios`) or `./repo test hub-snapshot --only <TEXT>` (`host/desktop/ui`), update `tools/repo/src/repo/reports/snapshot_flows.py` when screen transitions change, and visually inspect via `./repo report snapshots --serve`. Record only intentional baseline changes.
 - Real DSH adapter, session or browser interactions: `./repo test native-dsh`.
 - Complete Linux integration (`./repo test integration`): reserve for release validation or cross-group risks that narrower targets cannot prove.
 
@@ -114,7 +114,12 @@ builds still run there, while only the listed platforms run tests and coverage.
     into `ios-unit` or 90% coverage). Full screens and sheets capture realistic
     safe areas, luminance-adaptive status bar/Home Indicator chrome, and parent
     screen context (`assertSnapshotSheet` / `assertSnapshotAlert`). Baselines live
-    under `apps/ios/WhaleReinSnapshotTests/__Snapshots__/` (Git LFS).
+    under `apps/ios/WhaleReinSnapshotTests/__Snapshots__/` (Git LFS). Alert and
+    sheet goldens are device/render dependent: verify and record on the iPhone 17
+    Golden simulator (`4B73584A-4700-43A6-A18B-FEEB5564FAA4`). `assertSnapshotAlert`
+    does not capture the alert's Liquid-Glass card and `assertSnapshotSheet` does
+    not model full sheet chrome; see [ios.md](ios.md#golden-snapshot-tests) for
+    the known pre-existing baseline failures.
   - **Hub**: `./repo test hub-snapshot [--record] [--only TEXT]` runs Playwright +
     `pngjs` against Vite `hub-fixtures` with frozen clock/locale/animations across
     `hub-01-settings` … `hub-04-enroll-modal` (`desktop_light`, `desktop_dark`,
@@ -192,11 +197,16 @@ WHALEREIN_ACCEPTANCE_START_ACCESS='docker start whalerein-access' \
   revision that touches `apps/ios/`, the iOS CI lane or `./repo` runs the full
   matrix, and its `Unit` plan also compiles the Release configuration for the
   Release surface scan and runs `verify-build-channels.sh`. A revision that only
-  touches the XCFramework inputs (`crates/*`, `proto/`, `Cargo.*`,
-  `rust-toolchain.toml`, `contracts/client-environment/`) takes the same full
-  matrix on those events, so its `Unit` lane still builds the simulator bindings
-  while the Release scan and UI shards keep the app-level checks authoritative
-  for every shared input.
+  touches the XCFramework inputs (`crates/core`, `crates/cloud-account`,
+  `crates/crypto`, `crates/endpoint`, `crates/stream-markdown-core`, `proto`,
+  `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo`,
+  `contracts/client-environment/catalog.json` and the binding scripts) takes the
+  same full matrix on those events, so its `Unit` lane still builds the
+  simulator bindings while the Release scan and UI shards keep the app-level
+  checks authoritative for every shared input. The fingerprint hashes whole
+  directories, so tests, fixtures and `proto/` documentation (including
+  `proto/v1/WIRE.md`) are binding inputs too and still trigger a rebuild; see
+  [iOS](ios.md#build).
 - The iOS lanes pin the image that carries their Xcode and simulator runtime
   (`xcode-27` with Xcode 27.2 and iOS 27; `macos-15` with Xcode 16.4 and iOS 18).
   On full iOS runs, `iOS gate` can still sit in the queue: GitHub runs at most five

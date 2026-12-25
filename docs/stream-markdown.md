@@ -79,7 +79,14 @@ pub struct MarkdownBlock { pub stable_id: u64, pub kind: MarkdownBlockKind }
   block stays literal raw HTML in its container. The source pre-pass that
   extracts top-level details and rewrites math skips fenced, indented and inline
   code and raw HTML blocks (including code blocks nested in blockquotes and list
-  items).
+  items). Extraction classifies those protected ranges across the whole
+  document, so a summary or body sees the same boundaries as the CommonMark
+  pass: a 4-space-indented `<summary>` directly after a lone `<details>` line
+  remains the label rather than indented code, and a line whose text starts
+  with a fence-like prefix is not hoisted (it stays ordinary Markdown instead of
+  leaking the internal placeholder). A `<details>` preceded only by inline raw
+  HTML on the same line still hoists, with its placeholder kept out of the
+  surrounding HTML block.
 
 Frozen names and semantics are documented in the
 [kernel README](../crates/stream-markdown-core/README.md#frozen-public-contract).
@@ -110,6 +117,35 @@ does not keep a mutable parser state across appends. That is deliberate:
   so a closed fence is highlighted once and then served from cache on every
   later append. The growing tail fence legitimately misses on every append
   because its content hash changes.
+- Linearity also holds for hostile marker runs, not only ordinary prose: the
+  builder derives the trailing-block flag once per event list, maintains the
+  nesting depth incrementally, and classifies a line's thematic-break/setext
+  suffixes once instead of rescanning them per container marker. An 80k-marker
+  nested list line (~160 KB) parses in ~14 ms on the reference host; before
+  those three fixes the same line took ~15–17 s (40 KB took ~1 s), while a
+  320 KB flat-list control stayed at ~25–28 ms. The deterministic scaling guard
+  `parser::tests::deeply_nested_markers_do_linear_work` covers 20k nested list
+  and quote markers, the flat-list control and streaming prefixes.
+- The HTML/details pre-pass and LaTeX rewriting are linear as well. The details
+  pre-pass tracks the open-element stack incrementally (the topmost paragraph
+  in button scope, each tag name's open positions, and the topmost
+  button-scope boundary) and binary-searches the sorted inline-code spans for
+  each `<details` candidate, instead of rescanning the stack per tag or every
+  earlier span per candidate. An 80k nested `<details>` document
+  (`<details>`×80k + `</details>`×80k, 1.52 MB) parses in ~99 ms on the
+  reference host; before the fix 8k took ~1.2 s, 32k took ~19 s and 80k was
+  projected at ~2 minutes. Nested `<div>`/`<p>`/unmatched-close variants
+  dropped from 9.8–14.2 s to 4–14 ms, and the cross-line inline-code case from
+  ~0.5 s at 64k to ~7.6 ms. Long backslash runs are handled by checking the
+  delimiter byte before counting the preceding run in the LaTeX rewrite and by
+  testing for a standalone `$` before the parity check: 80k backslashes
+  (~80 KB) parse in ~2 ms (previously ~1.1 s; 160 KB was ~4.5 s). The
+  deterministic guard
+  `parser::tests::hostile_html_and_backslash_prepasses_do_linear_work` asserts
+  linear work counters for the five details repros and backslash runs with
+  math on and off;
+  `tests/adversarial_input.rs::html_details_and_backslash_runs_parse_without_quadratic_stall`
+  is the generous 32k/80k wall-clock backstop.
 - `stable_id` keeps the already settled blocks identified between frames, which
   is what lets SwiftUI `ForEach` and Compose `key` avoid visual jumps.
 
@@ -150,6 +186,26 @@ and contain synthetic text only — no user data, no secrets.
 The 200 streaming appends are generated deterministically by
 `benches/support/mod.rs` (fixed xorshift seed, 20–40 byte clamp), and the same
 module backs both benchmark entry points, so the replay is bit-identical.
+
+The AC-2 adversarial fixture stops at 500 nesting levels, which is too shallow
+to expose per-marker rescans. Deeper marker runs are pinned by the
+deterministic scaling guard in
+[`crates/stream-markdown-core/src/parser/mod.rs`](../crates/stream-markdown-core/src/parser/mod.rs)
+(`deeply_nested_markers_do_linear_work`): it parses 20k nested list and quote
+markers, a flat-list control and 5k/10k/20k streaming prefixes, and asserts
+that the event-suffix, nesting-depth and thematic/setext work counters stay
+linear in the input length rather than relying on wall time. Rendering and
+flattening output is unchanged (the same block counts as before the fix).
+
+The fixture also has no nested `<details>` chain or long backslash run, so
+those hostile shapes are pinned by the deterministic work-counter guard
+`hostile_html_and_backslash_prepasses_do_linear_work` and the 32k/80k
+anti-stall test
+`html_details_and_backslash_runs_parse_without_quadratic_stall` rather than by
+an unenforced AC-2 row. The details and backslash fixes leave block counts
+unchanged (for example the 80k nested-`<details>` repro still yields 9 blocks,
+the nested `<div>` and `<p>` repros 2, and the cross-line inline-code and
+backslash repros 1).
 
 ### Layer 1: kernel benchmarks
 

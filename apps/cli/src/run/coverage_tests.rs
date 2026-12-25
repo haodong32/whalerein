@@ -556,6 +556,59 @@ async fn approval_approve_fails_closed_when_the_live_read_fails() {
 }
 
 #[tokio::test]
+async fn approval_refusals_keep_the_refresh_command_in_the_cta_error() {
+    let f = Fixture::paired().await;
+    for (code, action, message) in [
+        (ErrorCode::ApprovalExpired, "refresh", "expired"),
+        (
+            ErrorCode::ApprovalAlreadyResolved,
+            "refresh",
+            "already resolved elsewhere",
+        ),
+        (
+            ErrorCode::ApprovalUnavailable,
+            "retry",
+            "cannot be resolved right now",
+        ),
+    ] {
+        f.access.host.lock().unwrap().approval_error = Some(code);
+        let outcome = f
+            .run(&[
+                "session",
+                "approval",
+                "approve",
+                "request-1",
+                "--digest",
+                &"ab".repeat(32),
+                "--version",
+                "3",
+                "--host",
+                "host-1",
+            ])
+            .await;
+        assert_eq!(outcome.exit, 8, "{code:?}: {outcome:?}");
+        let value = outcome.to_json();
+        assert_eq!(value["error"]["code"], code.as_str_name(), "{value}");
+        assert_eq!(value["error"]["action"], action, "{value}");
+        let text = value["error"]["message"].as_str().unwrap();
+        assert!(
+            text.contains("whalerein session approval list <session-id>"),
+            "{code:?}: {text}"
+        );
+        assert!(text.contains(message), "{code:?}: {text}");
+        assert!(
+            f.access
+                .host
+                .lock()
+                .unwrap()
+                .approval_resolutions
+                .is_empty(),
+            "{code:?}: a refused decision must not be recorded"
+        );
+    }
+}
+
+#[tokio::test]
 async fn grouped_approval_actions_reject_invalid_digest_before_submission() {
     let f = Fixture::paired().await;
     // Seed a pending approval so both resolutions use the same visible request.

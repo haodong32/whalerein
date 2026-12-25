@@ -96,6 +96,7 @@
         class="wr-floating wr-date-popover"
         sideOffset={6}
         collisionPadding={12}
+        aria-label={label}
       >
         <DateRangePicker.Calendar class="wr-calendar wr-range-calendar">
           {#snippet children({ months, weekdays })}<DateRangePicker.Header

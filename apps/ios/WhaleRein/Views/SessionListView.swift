@@ -41,6 +41,9 @@ struct SessionListView: View {
     /// root never sets a workspace scope, so a scope without this marker is a
     /// late dispatch from a drill-down that already popped.
     @State var activeProjectScopeCwd: String?
+    /// Recent/Projects is a device/scene UI preference, not session or identity
+    /// state: it is intentionally not cleared on forget, revoke, sign-out or a
+    /// service switch (`docs/ios-behavior.md`, "Launch and navigation").
     @SceneStorage("sessions.viewMode") private var viewModeRaw = ViewMode.recent.rawValue
 
     var viewMode: ViewMode {

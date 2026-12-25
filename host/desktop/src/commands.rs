@@ -535,7 +535,7 @@ mod command_tests {
 
     #[tokio::test]
     async fn source_listing_and_toggling_use_real_discovery_and_attachment() {
-        let (app, _runtime) = crate::test_support::standalone_app().await;
+        let (app, _runtime) = crate::test_support::enrolled_standalone_app().await;
         let state = app.state();
         let hub = synthetic_hub(state.inner());
         let rows = super::list_sources(state.clone()).await.unwrap();
@@ -2225,7 +2225,7 @@ mod command_tests {
 
     #[tokio::test]
     async fn connecting_a_live_codex_profile_attaches_and_shares_it() {
-        let (app, _runtime) = crate::test_support::standalone_app().await;
+        let (app, _runtime) = crate::test_support::enrolled_standalone_app().await;
         let state = app.state();
         register_install_fixture(
             state.inner(),
@@ -2257,7 +2257,7 @@ mod command_tests {
 
     #[tokio::test]
     async fn enabling_a_live_dsh_profile_attaches_it_after_setup() {
-        let (app, _runtime) = crate::test_support::standalone_app().await;
+        let (app, _runtime) = crate::test_support::enrolled_standalone_app().await;
         let state = app.state();
         register_install_fixture(
             state.inner(),
@@ -2286,7 +2286,7 @@ mod command_tests {
 
     #[tokio::test]
     async fn enabling_a_dsh_profile_without_its_plugin_reports_setup_failure() {
-        let (app, _runtime) = crate::test_support::standalone_app().await;
+        let (app, _runtime) = crate::test_support::enrolled_standalone_app().await;
         let state = app.state();
         register_install_fixture(
             state.inner(),
@@ -2316,7 +2316,7 @@ mod command_tests {
 
     #[tokio::test]
     async fn enabling_requires_a_live_source_and_a_durable_profile() {
-        let (app, _runtime) = crate::test_support::standalone_app().await;
+        let (app, _runtime) = crate::test_support::enrolled_standalone_app().await;
         let state = app.state();
         register_install_fixture(
             state.inner(),
@@ -2427,7 +2427,7 @@ mod command_tests {
 
     #[tokio::test]
     async fn enabling_an_already_registered_source_skips_attachment() {
-        let (app, _runtime) = crate::test_support::standalone_app().await;
+        let (app, _runtime) = crate::test_support::enrolled_standalone_app().await;
         let state = app.state();
         let hub = synthetic_hub(state.inner());
         let source = hub.discover().await.unwrap().remove(0);
@@ -2473,7 +2473,7 @@ mod command_tests {
 
     #[tokio::test]
     async fn enable_source_finds_unregistered_candidate_with_cold_discovery_cache() {
-        let (app, _runtime) = crate::test_support::standalone_app().await;
+        let (app, _runtime) = crate::test_support::enrolled_standalone_app().await;
         let state = app.state();
         let hub = synthetic_hub(state.inner());
         let source = hub.discover().await.unwrap().remove(0);

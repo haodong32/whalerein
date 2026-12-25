@@ -349,6 +349,68 @@ def test_report_module_layout_and_coverage_match_collected_facts():
     assert report["scopes"][0]["tests"][0] == {"id": "a", "status": "passed"}
 
 
+def test_report_module_outcome_accounts_for_every_observed_status():
+    """The per-module outcome names every non-passing status instead of claiming zero passed."""
+    import re
+
+    report = {
+        "schema_version": 1,
+        "scopes": [
+            {
+                "project": "Cancelled",
+                "completeness": "complete",
+                "tests": [
+                    {"id": "c1", "status": "cancelled"},
+                    {"id": "c2", "status": "cancelled"},
+                ],
+            },
+            {
+                "project": "Interrupted",
+                "completeness": "complete",
+                "tests": [{"id": "i1", "status": "interrupted"}],
+            },
+            {
+                "project": "Todo",
+                "completeness": "complete",
+                "tests": [{"id": "t1", "status": "todo"}],
+            },
+            {
+                "project": "NotRun",
+                "completeness": "incomplete",
+                "tests": [
+                    {"id": "n1", "status": "not_run"},
+                    {"id": "p1", "status": "passed"},
+                ],
+            },
+            {
+                "project": "Clean",
+                "completeness": "complete",
+                "tests": [
+                    {"id": "p1", "status": "passed"},
+                    {"id": "p2", "status": "passed"},
+                ],
+            },
+        ],
+    }
+
+    page = render(report)
+    outcomes = dict(
+        re.findall(
+            r'<tr><td><a class="link" href="#module-\d+">([^<]+)</a></td>'
+            r"<td>\d+</td><td>([^<]+)</td>",
+            page,
+        )
+    )
+
+    assert outcomes == {
+        "Cancelled": "2 cancelled",
+        "Interrupted": "1 interrupted",
+        "Todo": "1 todo",
+        "NotRun": "1 not run",
+        "Clean": "2 passed",
+    }
+
+
 def test_node_reporter_keeps_following_test_outside_suite_container(tmp_path, out):
     import shutil
 

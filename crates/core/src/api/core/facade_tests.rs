@@ -45,6 +45,26 @@ async fn session_create_agents_requires_eligible_agents_and_capability() {
     assert!(core.session_create_supported("host-1").await.is_err());
 }
 
+/// #185 added `SourceCapabilities.session_create`; a pre-#185 Host in the
+/// supported v1 window omits that additive field while still reporting create
+/// support through `GetHostCapabilities`. Discovery must not hide creation.
+#[tokio::test]
+async fn session_create_agents_falls_back_to_host_capabilities_for_an_older_host() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let core = paired(&access, &dir).await;
+    {
+        let mut host = access.host.lock().unwrap();
+        host.session_create_supported = true;
+        host.omit_source_session_create = true;
+    }
+
+    let agents = core.session_create_agents("host-1").await.unwrap();
+    assert_eq!(agents.len(), 1);
+    assert_eq!(agents[0].agent_id, "test-agent");
+    assert!(core.session_create_supported("host-1").await.unwrap());
+}
+
 #[tokio::test]
 async fn list_session_models_resolves_the_session_agent() {
     let access = FakeAccess::start().await;

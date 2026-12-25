@@ -84,9 +84,18 @@ function redact(value: string): string {
   return result;
 }
 
+/**
+ * Truncate to a number of Unicode scalar values, matching the backend's
+ * character limits and never leaving half of a surrogate pair behind.
+ */
+function truncateCharacters(value: string, limit: number): string {
+  const characters = Array.from(value);
+  return characters.length <= limit ? value : characters.slice(0, limit).join('');
+}
+
 export function safeText(value: unknown, limit = 120): string {
   if (typeof value !== 'string') return '';
-  return redact(value).replace(/\s+/g, ' ').trim().slice(0, limit);
+  return truncateCharacters(redact(value).replace(/\s+/g, ' ').trim(), limit);
 }
 
 export function safeDetail(error: unknown): string {
@@ -111,7 +120,7 @@ export function safeStepMessage(value: unknown, limit = 240): string {
   let result = value;
   for (const [pattern, replacement] of DIAGNOSTIC_SECRET_PATTERNS)
     result = result.replace(pattern, replacement);
-  return result.replace(/\s+/g, ' ').trim().slice(0, limit);
+  return truncateCharacters(result.replace(/\s+/g, ' ').trim(), limit);
 }
 
 const CLOUD_ENVIRONMENTS = new Set<CloudEnvironment>(['local', 'staging', 'production']);

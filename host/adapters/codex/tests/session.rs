@@ -363,7 +363,7 @@ async fn state_for_an_unknown_thread_proves_not_found_instead_of_a_phantom_idle(
 }
 
 #[tokio::test]
-async fn transport_loss_after_send_is_unknown_and_never_resent() {
+async fn transport_loss_before_send_is_a_definite_failure_and_never_sends() {
     let directory = tempfile::tempdir().unwrap();
     let store = FakeStore::new(directory.path().join("codex-home"));
     let thread = store.seed_thread("/tmp/project", "seed").await;
@@ -373,25 +373,75 @@ async fn transport_loss_after_send_is_unknown_and_never_resent() {
     let connection = attach_connection(&adapter, &server.socket).await;
 
     server.disconnect_all().await;
-    // Let the reader observe the closed socket.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_for_dead_transport(&connection).await;
 
+    // The request never entered the writer queue, so no turn can have started:
+    // the outcome is a definite failure, not an uncertain "may have been sent".
     let outcome = connection
         .execute(NativeCommand::Send {
-            request_id: "req-unknown".into(),
+            request_id: "req-not-sent".into(),
             session: session(&thread),
-            input: TurnInput::Text("must not be resent".into()),
+            input: TurnInput::Text("must not be sent".into()),
         })
         .await
         .unwrap();
-    assert!(outcome.is_unknown());
+    assert!(
+        matches!(
+            outcome,
+            ExecutionOutcome::Rejected {
+                code: RejectCode::Internal,
+                ..
+            }
+        ),
+        "a send that never reached the transport must be a definite failure: {outcome:?}"
+    );
     let turn_starts = store
         .log_entries()
         .await
         .iter()
         .filter(|entry| *entry == "turn/start")
         .count();
-    assert_eq!(turn_starts, 0, "a lost send must not be replayed");
+    assert_eq!(
+        turn_starts, 0,
+        "a send that was not sent must not be replayed"
+    );
+}
+
+#[tokio::test]
+async fn transport_loss_after_send_is_unknown() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = FakeStore::new(directory.path().join("codex-home"));
+    let thread = store.seed_thread("/tmp/project", "seed").await;
+    let server = FakeServer::start(Arc::clone(&store)).await;
+    let binary = fake_binary(directory.path());
+    let adapter = external_adapter_with_timeout(
+        &store,
+        &server.socket,
+        &binary,
+        store.home.clone(),
+        Duration::from_millis(150),
+    );
+    let connection = attach_connection(&adapter, &server.socket).await;
+    store
+        .override_method("turn/start", support::Override::Silence)
+        .await;
+
+    // The frame reached the fake (the server logged it) but no reply arrived:
+    // the native effect is genuinely uncertain and must not be reported as a
+    // definite rejection.
+    let outcome = connection
+        .execute(NativeCommand::Send {
+            request_id: "req-maybe".into(),
+            session: session(&thread),
+            input: TurnInput::Text("may have started".into()),
+        })
+        .await
+        .unwrap();
+    assert!(
+        outcome.is_unknown(),
+        "a sent mutation whose reply was lost is unknown: {outcome:?}"
+    );
+    wait_for_log(&store, "turn/start").await;
 }
 
 #[tokio::test]

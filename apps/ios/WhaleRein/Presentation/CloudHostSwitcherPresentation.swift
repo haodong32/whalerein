@@ -33,7 +33,10 @@ struct CloudHostSwitcherPresentation: Equatable {
             connectingHostId = nil
             return
         }
-        feedback = cloud.errorCode.map { code in
+        // The paired root has no directory banner, so it must render the same
+        // directory failure the directory screen would: a failed read that
+        // retained no rows lives only in Core's scoped record.
+        feedback = cloud.directoryFailureCode.map { code in
             Feedback(
                 errorCode: code,
                 errorKey: code.errorKey,

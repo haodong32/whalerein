@@ -309,6 +309,48 @@ async fn several_eligible_instances_require_an_explicit_selection() {
     );
 }
 
+// AC-12.create-name: documented CLI selector resolves an exact display name.
+#[tokio::test]
+async fn session_create_resolves_an_agent_display_name_to_its_stable_id() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let client = routed(&access, &dir, 1, vec![online("inst-a"), online("inst-b")]).await;
+
+    client
+        .create_session_in(
+            "host-1",
+            CreateSessionInput::default(),
+            Some("inst-a label"),
+        )
+        .await
+        .expect("an exact unique Agent display name must resolve for session create");
+    let host = access.host.lock().unwrap();
+    assert_eq!(host.last_create_input.as_ref().unwrap().agent_id, "inst-a");
+    assert_eq!(host.create_calls, 1);
+}
+
+/// A selector that is already a stable Agent id in the cached catalog keeps the
+/// single-RTT create path; only names or unknown selectors read the catalog.
+#[tokio::test]
+async fn session_create_keeps_one_round_trip_for_a_cached_stable_agent_id() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let client = routed(&access, &dir, 1, vec![online("inst-a"), online("inst-b")]).await;
+    client.list_sources("host-1").await.unwrap();
+    access.host.lock().unwrap().list_sources_calls = 0;
+
+    client
+        .create_session_in("host-1", CreateSessionInput::default(), Some("inst-a"))
+        .await
+        .unwrap();
+    let host = access.host.lock().unwrap();
+    assert_eq!(
+        host.list_sources_calls, 0,
+        "a cached stable Agent id must not re-read the catalog before create"
+    );
+    assert_eq!(host.last_create_input.as_ref().unwrap().agent_id, "inst-a");
+}
+
 // AC-12.zero (named) and AC-12.multiple
 #[tokio::test]
 async fn a_named_unavailable_or_unknown_instance_is_rejected_before_dispatch() {
@@ -334,7 +376,8 @@ async fn a_named_unavailable_or_unknown_instance_is_rejected_before_dispatch() {
             .create_session_in("host-1", CreateSessionInput::default(), Some(selector))
             .await
             .unwrap_err();
-        assert_eq!(error.code(), "unavailable", "{error:?}");
+        assert!(matches!(error, CoreError::InstanceUnavailable { .. }));
+        assert!(error.to_string().contains(selector));
     }
     assert_eq!(access.host.lock().unwrap().create_calls, 0);
 }

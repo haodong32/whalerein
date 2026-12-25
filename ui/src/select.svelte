@@ -34,12 +34,14 @@
       class="wr-floating wr-select-content"
       sideOffset={6}
       collisionPadding={12}
+      aria-label={label}
     >
       <Select.Viewport class="wr-select-options">
         {#each options as option (option.value)}<Select.Item
             value={option.value}
             label={option.label}
             disabled={option.disabled}
+            aria-disabled={option.disabled || undefined}
             class="wr-menu-item"
           >
             <span class="wr-select-label">{option.label}</span><span

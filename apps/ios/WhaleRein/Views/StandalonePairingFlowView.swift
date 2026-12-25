@@ -23,6 +23,7 @@ struct StandalonePairingFlowView: View {
     @State private var showsPEMField = false
     @State private var pemText = ""
     @State var cameraAuthorization: QRCameraAuthorization
+    @Environment(\.scenePhase) private var scenePhase
 
     @MainActor
     init(
@@ -103,6 +104,10 @@ struct StandalonePairingFlowView: View {
                 }
                 .task {
                     model.viewAppeared(hasClipboardStrings: hasClipboardStrings())
+                }
+                .onChange(of: scenePhase) { _, phase in
+                    guard phase == .active else { return }
+                    refreshCameraAuthorization()
                 }
         }
     }
@@ -218,6 +223,17 @@ struct StandalonePairingFlowView: View {
     }
 
     // MARK: - Helpers
+
+    /// Re-probe the camera when the app returns from Settings. "Open Settings"
+    /// only helps if a granted permission upgrades the inline link form to the
+    /// live scanner, and a revoked permission falls back to that form instead
+    /// of leaving a dead viewfinder.
+    private func refreshCameraAuthorization() {
+        let current = capture?.authorization ?? AVCaptureQRCodeScanner.currentAuthorization
+        if cameraAuthorization != current {
+            cameraAuthorization = current
+        }
+    }
 
     private var caContentTypes: [UTType] {
         var types: [UTType] = [.plainText]

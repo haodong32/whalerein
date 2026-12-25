@@ -45,7 +45,7 @@ shares its store.
 
 Access applies one squashed, checksummed, apply-once schema
 (`internal/store/migrations_sqlite/001_schema.sql`) plus append-only additive
-migrations `002`-`007`. Migration `007_standalone_host_enrollment.sql` adds the
+migrations `002`-`008`. Migration `007_standalone_host_enrollment.sql` adds the
 Standalone Host enrollment token table and the two `hosts` columns
 (`disabled_at`, `relay_credential_hash`); because `001`-`005` keep their pinned
 checksums, an existing node upgrades in place. This is a hard cutover for
@@ -96,6 +96,21 @@ client keeps its pending FINISH. Existing credentials and records are not
 deleted merely because proof is missing.
 Uncommitted legacy intents without a previously authenticated FINISH commitment
 cannot be reconstructed after cleanup and remain unknown to the client.
+
+Completed COMMIT outbox rows (`pairing_evidence`) follow the pairing retention
+window. Once a row's evidence deadline is older than `pairing_token_retention`,
+cleanup deletes it when its outcome already records both proof flags or when no
+timely succeeded Host acknowledgement remains to recover a confirmation. A row
+with a timely acknowledgement whose outcome is not yet verified stays until
+recovery records the proof, except that it is drained when the committed grant
+is revoked/superseded or the App session is terminal (neither can confirm); an
+unparseable timely ACK for a live grant/session still stays until recovery.
+Recovery reconciles evidence rows (LEFT JOIN) so those outcomes are promoted
+without waiting for a Device poll. `pairing_outcomes` metadata is never deleted
+by cleanup. `pairing_device_sessions` rows are also never deleted; the
+device-session pairing status keeps reporting pending/ready/terminal for known
+claims and 404 for unknown ones, and whether to age those rows out or
+reconstruct them from `pairing_outcomes`/grants is an open retention decision.
 
 `store.Migrate` applies checksummed migrations once under an advisory lock.
 It adopts existing unversioned installations without deleting their data and
@@ -148,7 +163,7 @@ Host and Device authorization against the configured issuer and region.
 
 Cleanup runs every `cleanup.interval`:
 
-- expired pairing operations and `pairing_tokens` are deleted after `pairing_token_retention`;
+- expired pairing operations and `pairing_tokens` are deleted after `pairing_token_retention`, together with completed or unrecoverable COMMIT evidence rows (`pairing_evidence`);
 - expired requests lose both body columns;
 - expired temporary ciphertext is fenced, then its files are deleted in bounded
   batches and its capacity released once; failed deletes stay charged and retry;
@@ -369,6 +384,11 @@ Method handling is explicit:
 - `OPTIONS` on a known path is `204` with `Allow`; on an unknown path it is `404`.
 - `HEAD` is served by the `GET` route with status and headers but no body.
 - An unknown path is always `404 not_found`.
+
+The admin listener follows the same matrix after its admin bearer check:
+authenticated wrong methods are `405` with `Allow`, authenticated `OPTIONS` on
+a known path is `204` with `Allow`, and an unauthenticated method probe stays
+`401 unauthorized` without disclosing the matrix.
 
 The WebSocket data plane authorizes every connect, subscribe and publish
 in-process against the same admission and policy state. There is no separate
@@ -711,8 +731,19 @@ receivers reject late revoked results.
 Pairing consumes the invitation and writes device/grant/activation-outbox state
 in one SQLite transaction. The existing requests queue retries idempotent
 host COMMIT delivery until its deadline, including after Access restart. IDs
-cannot be rebound to another public-key fingerprint. Pairing recovery reuses
-the identity; it never revokes an older active grant as compensation.
+cannot be rebound to another public-key fingerprint while a live grant pins
+that key (the current enrollment generation or Standalone generation zero); an
+unrevoked grant left behind by a superseded enrollment generation does not
+block a repair with a rotated key. Pairing recovery reuses the identity; it
+never revokes an older active grant as compensation.
+
+HELLO/FINISH claims on one invitation serialize in process. An overlapping
+claim that cannot acquire the invitation lock before its deadline is
+`409 conflict` (`ErrClaimBusy`) although no durable state changed, so a caller
+may retry the same confirmed request. Core's pairing poll currently retries
+only transport/unavailable and `pairing_committed_unconfirmed`; a non-polling
+HELLO/FINISH collision can therefore fail terminally until Core retries that
+conflict or a dedicated retryable code is agreed.
 
 A Device advertises readiness on its own device channel and subscribes only to
 its own event, notice and live channels; it no longer publishes an

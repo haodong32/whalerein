@@ -713,6 +713,10 @@ pub(super) fn scenario_cloud_directory() -> Vec<CloudDirectoryHostEntry> {
         device_access: "granted".to_owned(),
         // Projected by `CloudStore::snapshot` from the fields above.
         access: CloudHostAccess::default(),
+        // The scenario Host is online, so it is not removable.
+        display_state: crate::app_state::snapshot::CloudHostDisplayState::Online,
+        displayed_online: true,
+        can_remove: false,
     }]
 }
 

@@ -1,7 +1,7 @@
 //! Read-only observation of a Codex thread owned by another client.
 
 use super::{
-    failure_to_error, item_to_message, method, rpc_reject_to_error, AdapterError, Duration,
+    failure_to_error, history_reject_to_error, item_to_message, method, AdapterError, Duration,
     HistoryCursor, HistoryMessage, HistoryPage, NativeItem, NativeSessionId, RpcClient,
     SourceEvent, TurnsListResult, WatchStream,
 };
@@ -37,7 +37,7 @@ async fn query<T: serde::de::DeserializeOwned>(
         .request(method, params)
         .await
         .map_err(failure_to_error)?
-        .map_err(rpc_reject_to_error)?;
+        .map_err(history_reject_to_error)?;
     serde_json::from_value(value).map_err(|error| AdapterError::Protocol(error.to_string()))
 }
 
@@ -50,7 +50,7 @@ async fn scan(
 ) -> Result<(), AdapterError> {
     let mut turn_cursor: Option<String> = None;
     loop {
-        let turns: TurnsListResult = query(
+        let turns: TurnsListResult = match query(
             rpc,
             method::THREAD_TURNS_LIST,
             json!({
@@ -58,7 +58,17 @@ async fn scan(
                 "sortDirection": "desc", "itemsView": "notLoaded",
             }),
         )
-        .await?;
+        .await
+        {
+            Ok(turns) => turns,
+            // A thread created before its first turn has no rollout yet; the
+            // read-write path projects it as empty history, so the shared
+            // observer must agree instead of failing the read.
+            Err(AdapterError::Protocol(detail)) if detail.contains("not materialized") => {
+                return Ok(())
+            }
+            Err(error) => return Err(error),
+        };
         for turn in turns.data.iter().filter(|turn| turn.status != "inProgress") {
             let mut item_cursor: Option<String> = None;
             loop {
@@ -244,8 +254,17 @@ pub(super) async fn history(
 }
 
 fn is_terminal_history_error(error: &AdapterError) -> bool {
+    if matches!(
+        error,
+        AdapterError::Rejected(crate::types::RejectCode::NotFound)
+    ) {
+        return true;
+    }
     let message = error.to_string().to_lowercase();
-    message.contains("not found") || message.contains("notfound") || message.contains("no such")
+    message.contains("not found")
+        || message.contains("notfound")
+        || message.contains("no such")
+        || message.contains("invalid thread")
 }
 
 pub(super) async fn watch(
@@ -404,6 +423,12 @@ mod tests {
     fn terminal_history_errors_are_recognized() {
         assert!(is_terminal_history_error(&AdapterError::Protocol(
             "thread not found".into()
+        )));
+        assert!(is_terminal_history_error(&AdapterError::Protocol(
+            "invalid thread id: thr-1".into()
+        )));
+        assert!(is_terminal_history_error(&AdapterError::Rejected(
+            crate::types::RejectCode::NotFound
         )));
         assert!(!is_terminal_history_error(&AdapterError::Protocol(
             "temporary history read failure".into()

@@ -8,7 +8,7 @@
 <Tooltip.Provider>
   <Tooltip.Root>
     <Tooltip.Trigger class="wr-icon-button">{@render children()}</Tooltip.Trigger><Tooltip.Portal>
-      <Tooltip.Content class="wr-tooltip" sideOffset={8} collisionPadding={12}>
+      <Tooltip.Content class="wr-tooltip" role="tooltip" sideOffset={8} collisionPadding={12}>
         <BubbleSurface>{text}</BubbleSurface>
       </Tooltip.Content>
     </Tooltip.Portal>

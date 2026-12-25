@@ -83,7 +83,7 @@
       "number": 11,
       "exitCode": 8,
       "action": "refresh",
-      "meaning": "The approval version is stale; request a fresh approval list."
+      "meaning": "The approval version or reviewed-facts digest does not match the visible request; request a fresh approval list."
     },
     {
       "name": "approval_already_resolved",

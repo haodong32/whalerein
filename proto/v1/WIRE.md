@@ -815,9 +815,24 @@ before disclosure or dispatch.
 - `ListSessions` never blocks on a full adapter crawl. Existing inventory is
   served immediately with a debounced background refresh; a cold inventory
   fetches one page synchronously and backfills older pages asynchronously.
-- `SourceCapabilities` describes what the selected instance can prove.
-  Capability discovery grants no read, mutation or approval right; the Host
-  grant and the owner's checked set are intersected separately.
+- `SourceCapabilities` describes what the selected instance can prove. It
+  declares the model and lifecycle flags `model_selection`, `model_catalog`
+  (tag 201), `model_read` (tag 202), `session_fork` and `session_create`
+  (tag 301). The Host Hub enforces the selected instance's capability set at
+  admission: except for `ListSources` and `ReadMessageReply`, an operation the
+  instance does not advertise is rejected as
+  `unsupported_capability` (canonical detail `capability_missing`) and never
+  reaches the adapter. Capability discovery grants no read, mutation or
+  approval right; the Host grant and the owner's checked set are intersected
+  separately.
+- A Host from before these additive flags omits `model_catalog`, `model_read`
+  and `session_create` while still reporting those operations through
+  `GetHostCapabilities`. The Host admits or rejects model queries, create and
+  fork from its capability set, so omitting the flags alone does not make them
+  unusable. Creation discovery is the compatibility exception: Core treats a
+  false or absent `SourceCapabilities.session_create` as unconfirmed and checks
+  each eligible Agent's `GetHostCapabilities` before concluding that creation
+  is unsupported.
 - Inventory is per instance. Only the final complete page for the current
   scope and visibility generation replaces membership. A partial page keeps
   previously authorized rows marked stale. Unsharing removes the instance's
@@ -826,10 +841,14 @@ before disclosure or dispatch.
 ### Approval identities
 
 The Hub mints a public approval id bound to one enrolled instance, its runtime
-incarnation, the routed session and the exact native request. Devices verify
-the approval digest over the **public** approval and session ids, the displayed
-review fields, version and expiry. The routed contract uses the
-`whalerein/v2/approval` domain and the vectors in
+incarnation, the routed session and the exact native request. The Host Hub
+verifies approval existence, Agent eligibility and expiry, then compares the
+expected version and the public `whalerein/v2/approval` digest over the
+**public** approval and session ids, the displayed review fields, version and
+expiry with the recorded approval before admitting a `ResolveApproval`
+decision. A version or digest guard mismatch returns
+`approval_version_mismatch` and is never forwarded to the adapter or DSH. The
+routed contract uses the `whalerein/v2/approval` domain and the vectors in
 `proto/v1/approval_digest_v2_vectors.json`. The adapter retains the native
 guard separately and checks it at native resolution; a public digest is never
 forwarded as the native guard.
@@ -1375,7 +1394,7 @@ and Host mappings and must stay identical to it.
 | `protocol_version_incompatible` | 9 | `upgrade` | The peers cannot agree on one protocol version; upgrade the named side. |
 | `payload_digest_mismatch` | 8 | `refresh` | The same command id carried a different payload; use a new command. |
 | `approval_expired` | 8 | `refresh` | The approval expired; request a fresh approval list. |
-| `approval_version_mismatch` | 8 | `refresh` | The approval version is stale; request a fresh approval list. |
+| `approval_version_mismatch` | 8 | `refresh` | The approval version or reviewed-facts digest does not match the visible request; request a fresh approval list. |
 | `approval_already_resolved` | 8 | `refresh` | The approval was resolved elsewhere; refresh the list. |
 | `approval_unavailable` | 8 | `retry` | The approval cannot be resolved right now; retry later. |
 | `snapshot_required` | 8 | `resync` | The cursor can no longer continue; resynchronize from a snapshot. |
@@ -1760,16 +1779,23 @@ bounded, credential-masked and never contain the raw argument map. The review
 fields are advisory display data, not an authorization gate. The Host admits an
 explicit remote `approve` even when the review is `incomplete`/`unavailable`,
 because the pinned DSH exposes no argument map before the approval waterfall;
-clients show the limitation, keep the version/digest guard, and never infer
-unavailable context from a tool name, reason or free text. `reject` and local
-review remain available.
+clients show the limitation and send the version/digest guard with
+`ResolveApproval`, and never infer unavailable context from a tool name, reason
+or free text. `reject` and local review remain available.
 
 The digest and version live only inside encrypted commands and events. The
-client sends them back with `ResolveApproval`; the plugin checks pending state,
-expiry, digest, version and task state, then resolves
-exactly once. Any mismatch or late resolve returns `approval_expired`,
-`approval_version_mismatch`, `approval_already_resolved` or
-`approval_unavailable` and never reaches DSH.
+client sends them back with `ResolveApproval`; Core submits the decision
+directly without re-reading the approval first. The Host Hub checks approval
+existence, Agent eligibility and expiry, then compares the expected version and
+the public digest with the recorded approval before admitting the decision. A
+version or digest guard mismatch returns `approval_version_mismatch`; an
+expired, already-resolved or unavailable approval returns `approval_expired`,
+`approval_already_resolved` or `approval_unavailable`. These refusals reach
+neither the adapter nor DSH. After admission the adapter re-checks its private
+native guard and the plugin resolves the native answerer exactly once; a race
+there fails without a second native effect. Core classifies a Host
+`payload_digest_mismatch` response to `ResolveApproval` as
+`ApprovalDigestMismatch`.
 
 ## Logical WebSocket transport
 
@@ -2213,13 +2239,18 @@ and a journaled `select_session_model` command. A `ModelChoice` distinguishes
 an absent effort from an explicitly supplied value. The selection receipt
 carries the accepted choice, its source-default attempt scope, and an
 `unconfirmed` persistence value; it does not indicate that a prompt ran.
-Missing `SourceCapabilities.model_selection` means selection is unsupported.
-The shared `get_host_capabilities` query returns `HostCapabilities`; absent
-`model_catalog` and `model_read` fields mean unsupported. Clients treat an
-older Host that rejects the query as having neither operation. Catalog and
-passive reads are independently gated by the Host. Native DSH exposes `next`
-and `last_used`; `pending_known=false` means that projection cannot prove
-whether a pending record exists, even when a next choice is present.
+`SourceCapabilities.model_selection`, `model_catalog` and `model_read` declare
+the per-instance operations; a missing field means the Source does not
+advertise that operation. The Host Hub enforces the selected instance's
+capability set at admission, so catalog, passive-read and selection requests
+for an instance without that capability return `unsupported_capability` and
+never reach the adapter. Core submits them directly and maps that refusal to
+`Unsupported`; it does not pre-query per-Agent capabilities. The shared
+`get_host_capabilities` query still returns `HostCapabilities`, with absent
+`model_catalog` and `model_read` fields meaning unsupported; it remains the
+per-Agent source for the pre-#185 create-discovery fallback. Native DSH exposes
+`next` and `last_used`; `pending_known=false` means that projection cannot
+prove whether a pending record exists, even when a next choice is present.
 For model queries, the complete encoded `HostResult`, including the encrypted
 response envelope, is checked against the effective `envelope_bytes`; an
 oversized result fails with `payload_too_large`.
@@ -2241,10 +2272,20 @@ dispositions:
 `phase` is coarse (`PREFLIGHT`, `NATIVE`, `ATTACH`, `PERSIST`, `COMPLETE`).
 `operation_id` is a stable correlation identity independent of the command
 journal. The warning code `workspace_attach_failed` preserves a child identity
-when native workspace attachment failed after creation. Neither working
-directory, workspace data, nor raw native diagnostics belong in the stored
-receipt. Host and source capabilities must both advertise fork support before
-invocation; absent fields mean unsupported.
+when native workspace attachment failed after creation. A confirmed create or
+fork reply may carry `LifecycleReceipt.session` (tag 13), the confirmed child
+or created `SessionSummary`, including its source-reported `cwd`, so a client
+can resolve the child location and row metadata without a post-mutation read.
+Recovery of a confirmed receipt from the durable journal omits `session`; the
+durable journal result still stores no working directory, workspace data or
+raw native diagnostics, so a client that needs the directory falls back to
+reading the session. The Host enforces `session_create` and `session_fork` at
+admission: a lifecycle command for an instance without that capability is
+rejected as `unsupported_capability` and never reaches the adapter.
+`SourceCapabilities.session_create` and `SourceCapabilities.session_fork`
+advertise what the instance can prove. Core does not preflight `session_fork`
+before dispatch; creation discovery uses the pre-#185 `GetHostCapabilities`
+fallback described under the routed source contract.
 
 `pairing_fenced` (exit 8) is an Access rejection proving that an unfinished
 pairing intent cannot commit. Revocation or migration of an older unfinished

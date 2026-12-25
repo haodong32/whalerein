@@ -18,6 +18,12 @@ import (
 // boundCloudOperation saves one unfinished Cloud pairing intent bound to the
 // installing App session.
 func boundCloudOperation(t *testing.T, s *store.Store, hash []byte, workspace, hostID, deviceID, revision, claimID, sessionID, authority string, now time.Time) (store.PairingOperation, *whalereinv1.HostRequest) {
+	return boundCloudOperationWithKey(t, s, hash, workspace, hostID, deviceID, revision, claimID, sessionID, authority, 3, now)
+}
+
+// boundCloudOperationWithKey is boundCloudOperation for a distinct Device key
+// byte, used by rotation/repair pairings that change the pinned fingerprint.
+func boundCloudOperationWithKey(t *testing.T, s *store.Store, hash []byte, workspace, hostID, deviceID, revision, claimID, sessionID, authority string, keyByte byte, now time.Time) (store.PairingOperation, *whalereinv1.HostRequest) {
 	t.Helper()
 	ctx := store.WithDeviceSessionAuthority(context.Background(), authority)
 	deviceGeneration, err := s.DeviceGeneration(ctx, deviceID)
@@ -28,7 +34,7 @@ func boundCloudOperation(t *testing.T, s *store.Store, hash []byte, workspace, h
 	if err != nil {
 		t.Fatal(err)
 	}
-	publicKey := bytes.Repeat([]byte{3}, 32)
+	publicKey := bytes.Repeat([]byte{keyByte}, 32)
 	op := store.PairingOperation{
 		ClaimID: claimID, TokenHash: hash, HostID: hostID, DeviceID: deviceID,
 		HelloHash: bytes.Repeat([]byte{1}, 32), HelloResponse: []byte("fixture"),

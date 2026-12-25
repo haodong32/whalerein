@@ -177,6 +177,12 @@ pub(crate) async fn enable_source(
     if settings.mode == "cloud" && settings.account_email.is_none() {
         return Err("Sign in to WhaleRein Cloud before enabling remote control.".into());
     }
+    // An un-enrolled Standalone Hub runs on the installation-id placeholder
+    // authority. Enrolling a self-hosted server binds the Access-origin
+    // authority, so sharing writes wait until a server is connected.
+    if settings.mode == "standalone" && settings.standalone.is_none() {
+        return Err("Connect a self-hosted server before enabling remote control.".into());
+    }
     let hub = state.hub()?;
     let target = ensure_sharing_authority(state, &hub)?;
     let products = state.products();
@@ -343,6 +349,9 @@ fn ensure_sharing_authority(
         "standalone" => whalerein_hub::ServiceMode::Standalone,
         _ => return Ok(None),
     };
+    if expected == whalerein_hub::ServiceMode::Standalone && settings.standalone.is_none() {
+        return Err("Connect a self-hosted server before changing remote control.".into());
+    }
     let status = hub.service_status();
     let target = SharingTarget {
         mode: expected,
@@ -367,8 +376,8 @@ fn ensure_sharing_authority(
                 .into(),
         );
     }
-    // An unbound Standalone Hub keeps its existing authority error from the
-    // command path below.
+    // No authority is bound yet (for example a Hub that failed before
+    // selecting one); the command path below reports its own authority error.
     Ok(Some(target))
 }
 
@@ -392,7 +401,7 @@ fn ensure_sharing_authority_unchanged(
 #[cfg(test)]
 mod toggle_tests {
     use super::*;
-    use crate::test_support::standalone_app;
+    use crate::test_support::{enrolled_standalone_app, standalone_app};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use tauri::Manager;
@@ -486,8 +495,64 @@ mod toggle_tests {
     }
 
     #[tokio::test]
-    async fn disabling_a_registered_source_clears_only_the_share_flag() {
+    async fn enabling_sharing_requires_a_bound_self_hosted_server() {
         let (app, _runtime) = standalone_app().await;
+        let state = app.state();
+        let hub = state.hub().expect("hub");
+        hub.register_adapter(Arc::new(SyntheticAdapter::new(vec![
+            SyntheticInstanceSpec::new(
+                "synthetic-registration",
+                "Synthetic · web",
+                "synthetic-fingerprint",
+                StoreKind::Isolated,
+            ),
+        ])))
+        .expect("adapter registration");
+        let source = hub.discover().await.unwrap().remove(0);
+        let owner_id = source_owner_id(&source);
+
+        // Un-enrolled Standalone runs on the installation-id placeholder
+        // authority; enrolling binds the Access-origin authority, so a checked
+        // row written now would be silently lost on bind (and resurface after
+        // a later disconnect, just like the Cloud placeholder case).
+        let error = enable_source(state.inner(), &owner_id)
+            .await
+            .expect_err("un-enrolled Standalone must not accept a sharing toggle");
+        assert_eq!(
+            error.message,
+            "Connect a self-hosted server before enabling remote control."
+        );
+        assert!(hub.owner_catalog().unwrap().iter().all(|row| !row.checked));
+
+        // Binding a server must not inherit or resurrect any placeholder state.
+        crate::test_support::connect_profile(&app, crate::test_support::local_profile())
+            .await
+            .unwrap();
+        for _ in 0..40 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            if !hub.owner_catalog().unwrap().is_empty() {
+                break;
+            }
+        }
+        let rows = source_views(state.inner()).await.unwrap();
+        assert!(
+            rows.iter().all(|row| !row.remote_enabled),
+            "no placeholder sharing state may appear after binding a server: {rows:?}"
+        );
+        state
+            .disconnect_standalone_server(app.handle())
+            .await
+            .unwrap();
+        let rows = source_views(state.inner()).await.unwrap();
+        assert!(
+            rows.iter().all(|row| !row.remote_enabled),
+            "no pre-enrollment sharing state may resurface after a disconnect: {rows:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn disabling_a_registered_source_clears_only_the_share_flag() {
+        let (app, _runtime) = enrolled_standalone_app().await;
         let state = app.state();
         let hub = state.hub().expect("hub");
         hub.register_adapter(std::sync::Arc::new(SyntheticAdapter::new(vec![
@@ -657,7 +722,7 @@ mod toggle_tests {
 
     #[tokio::test]
     async fn sharing_authority_mode_switch_during_enable_does_not_write_the_placeholder() {
-        let (app, _runtime) = standalone_app().await;
+        let (app, _runtime) = enrolled_standalone_app().await;
         let state = app.state();
         let hub = state.hub().expect("hub");
         let adapter = register_held_adapter(&hub);
@@ -763,7 +828,7 @@ mod toggle_tests {
 
     #[tokio::test]
     async fn disable_waits_for_an_in_progress_service_change() {
-        let (app, _runtime) = standalone_app().await;
+        let (app, _runtime) = enrolled_standalone_app().await;
         let state = app.state();
         let hub = state.hub().expect("hub");
         hub.register_adapter(Arc::new(SyntheticAdapter::new(vec![

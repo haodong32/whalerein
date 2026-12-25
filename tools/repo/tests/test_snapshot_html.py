@@ -1196,6 +1196,80 @@ def test_snapshot_gallery_merges_multi_platform_runs_and_hub_flows(tmp_path, mon
     assert "./repo test ios-snapshot --only " in by_id[ios_rec["id"]]["reproduce"]
 
 
+def test_snapshot_gallery_hub_only_header_names_browser_and_os(tmp_path, monkeypatch):
+    monkeypatch.delenv("WHALEREIN_SNAPSHOT_ARTIFACT_ROOT", raising=False)
+    monkeypatch.delenv("WHALEREIN_SNAPSHOT_REFERENCE_ROOT", raising=False)
+    root = tmp_path / "worktree"
+    artifacts = root / ".local-docs/snapshots"
+    (artifacts / "runs").mkdir(parents=True)
+    (artifacts / "results").mkdir(parents=True)
+    record = _record(
+        "hub-01-settings",
+        "screen",
+        "settings",
+        "cloud-ready",
+        "desktop_light",
+        "matched",
+        platform="hub",
+        id="hub/hub-01-settings/screen/settings/cloud-ready__desktop_light",
+    )
+    _write(root / record["reference"])
+    (artifacts / "results/hub.jsonl").write_text(json.dumps(record) + "\n")
+    (artifacts / "runs/hub.json").write_text(
+        json.dumps(
+            {
+                "schemaVersion": 1,
+                "platform": "hub",
+                "mode": "verify",
+                "runConfiguration": {
+                    "chromium": "Chromium 140",
+                    "os": "Linux 6.8",
+                    "arch": "x64",
+                    "gitCommit": "abc1234",
+                },
+            }
+        )
+    )
+
+    snapshot_html.render(root)
+
+    page = (artifacts / "index.html").read_text()
+    assert "Generated: " in page
+    assert "Chromium 140 · Linux 6.8 · x64" in page
+    assert "Simulator not recorded" not in page
+
+
+def test_hub_snapshot_reproduce_matches_the_native_describe_test_name(tmp_path, monkeypatch):
+    """Hub `--only` selects a substring of Node's `<describe> <test>` full name."""
+    monkeypatch.delenv("WHALEREIN_SNAPSHOT_ARTIFACT_ROOT", raising=False)
+    monkeypatch.delenv("WHALEREIN_SNAPSHOT_REFERENCE_ROOT", raising=False)
+    root = tmp_path / "worktree"
+    artifacts = root / ".local-docs/snapshots"
+    (artifacts / "results").mkdir(parents=True)
+    record = _record(
+        "hub-01-settings",
+        "screen",
+        "settings",
+        "cloud-ready",
+        "desktop_light",
+        "matched",
+        platform="hub",
+        id="hub/hub-01-settings/screen/settings/cloud-ready__desktop_light",
+        test="hub-01-settings/settings/cloud-ready",
+    )
+    _write(root / record["reference"])
+    (artifacts / "results/hub.jsonl").write_text(json.dumps(record) + "\n")
+
+    snapshot_html.render(root)
+
+    page = (artifacts / "index.html").read_text()
+    embedded = json.loads(page.split('id="snapshot-data">', 1)[1].split("</script>", 1)[0])
+    item = embedded["items"][0]
+    assert item["reproduce"] == (
+        "./repo test hub-snapshot --only hub-01-settings settings/cloud-ready"
+    )
+
+
 def test_snapshot_server_serves_lightweight_html_and_original_pngs(gallery):
     import threading
     import urllib.request

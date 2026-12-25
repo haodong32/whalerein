@@ -607,6 +607,73 @@ fn details_blocks_are_recursive_and_other_html_stays_text() {
     }
 }
 
+/// A hoisted `<details>` must never leave its internal placeholder fence
+/// visible, and a `<summary>` indented as HTML inside the block must stay the
+/// label.
+///
+/// Before the fix, a bare inline HTML tag prefix (`<b>`, `</script>`, a
+/// previous `</pre>` line) started a raw HTML block that swallowed the
+/// placeholder fence, so the rendered text literally contained
+/// `__smkd_details_<hash>_0__`. Separately, a four-space indented `<summary>`
+/// directly after a lone `<details>` line was treated as indented code by the
+/// body-relative protection scan: the summary came back empty and the
+/// `<summary>` markup leaked into the body text.
+#[test]
+fn details_prefix_html_and_indented_summary_do_not_leak_or_lose_the_label() {
+    for (source, expected_summary) in [
+        ("<b><details><summary>S</summary>body</details>", "S"),
+        ("</script><details><summary>S</summary>body</details>", "S"),
+        ("</pre>\n<details><summary>S</summary>body</details>", "S"),
+        (
+            "<details>\n    <summary>Title</summary>\n    content\n</details>\n",
+            "Title",
+        ),
+    ] {
+        let document = parse(source);
+        assert_arena_integrity(&document);
+        let rendered = format!("{document:?}");
+        assert!(
+            !rendered.contains("__smkd_details_"),
+            "internal details placeholder leaked for {source:?}: {rendered}"
+        );
+        let summary = document.blocks.iter().find_map(|block| match &block.kind {
+            MarkdownBlockKind::Details { summary, .. } => Some(text(summary)),
+            _ => None,
+        });
+        assert_eq!(
+            summary.as_deref(),
+            Some(expected_summary),
+            "details summary for {source:?}: {rendered}"
+        );
+    }
+}
+
+/// A text prefix that would become an unclosed fenced code block on its own
+/// line must not be hoisted: the placeholder fence would sit inside that code
+/// block and leak as literal text. The line stays ordinary Markdown text.
+#[test]
+fn details_after_a_fence_like_prefix_is_not_hoisted() {
+    for source in [
+        "``````<span><details>```rust\nb$`````</details >",
+        "```<DETAILS></script>~~``x</summary></details >",
+    ] {
+        let document = parse(source);
+        assert_arena_integrity(&document);
+        let rendered = format!("{document:?}");
+        assert!(
+            !rendered.contains("__smkd_details_"),
+            "placeholder leaked through a fence-like prefix for {source:?}: {rendered}"
+        );
+        assert!(
+            !document
+                .blocks
+                .iter()
+                .any(|block| matches!(block.kind, MarkdownBlockKind::Details { .. })),
+            "fence-like prefix must not hoist details for {source:?}: {rendered}"
+        );
+    }
+}
+
 #[test]
 fn one_line_details_and_nested_details_parse() {
     let source = "<details><summary>Outer</summary>before <details><summary>Inner</summary>inside</details> after</details>";

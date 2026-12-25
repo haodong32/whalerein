@@ -41,6 +41,9 @@
       onclick={() => {
         input.value = '';
         files = undefined;
+        // The clear control unmounts with the file list; return focus to the
+        // hidden picker so keyboard users do not fall back to the document.
+        input.focus();
       }}
     >
       <X size={16} />{removeLabel}

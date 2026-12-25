@@ -425,7 +425,10 @@ temporary directory.
    service options, the developer-status toggle, Diagnostics, Core revision and
    data location; Debug also exposes State Gallery, the Markdown showcase and
    fixture reset. Forget and revoke return to the invitation flow and clear
-   switcher state.
+   identity-scoped switcher state (selected Host, pending routes and remembered
+   create choice); the Recent/Projects view-mode preference
+   (`@SceneStorage("sessions.viewMode")`) is a device-level UI preference that
+   is intentionally kept.
 
 ### Fixtures and determinism
 
@@ -450,7 +453,8 @@ service for tests.
 - Stable accessibility identifiers are grouped by surface below. Every listed
   name exists in Swift source (`Views`, `Debug` and `StreamMarkdown`):
   - Welcome, pairing and service selection: `cloud.signIn`,
-    `cloud.selfHosted`, `cloud.signOut`, `cloud.directory.*`,
+    `cloud.selfHosted`, `cloud.signingIn`, `cloud.signIn.cancel`,
+    `cloud.signOut`, `cloud.directory.*`,
     `cloud.host.<hostId>`, `cloud.host.connect.<hostId>`,
     `cloud.host.open.<hostId>`, `invitation.field`, `invitation.paste`,
     `invitation.continue`, `invitation.resume`, `pairing.confirm`,
@@ -531,6 +535,12 @@ service for tests.
   `.accessibility5`. The persistent sidebar uses a native sidebar list over
   `.regularMaterial`, not a hardcoded light color, and selection is carried by
   checkmarks and `Selected`/`Last opened` text as well as color.
+- The Cloud sign-in progress screen combines its spinner and status text into
+  one `cloud.signingIn` accessibility element and keeps the optional Cancel
+  button (`cloud.signIn.cancel`) a separate focus stop, so VoiceOver can cancel
+  sign-in without activating the status element. VoiceOver focus order itself is
+  not observable from the unit or snapshot targets; that part is manual/UI
+  coverage.
 - At accessibility sizes and for transcripts of 50 messages or fewer the
   transcript uses an eager `VStack` because `LazyVStack` did not reliably
   realize rows after a large text-size change or an adaptive session
@@ -605,7 +615,8 @@ scheme and the `Snapshot` test plan, so the `WhaleRein` scheme, the `Unit` plan,
 `./repo test ios-unit` and unit coverage never build or run it.
 
 ```sh
-UDID=<simulator-udid>
+# Alert goldens are device/render dependent; use the iPhone 17 Golden simulator.
+UDID=4B73584A-4700-43A6-A18B-FEEB5564FAA4
 
 # Verify every recorded baseline; fails on a missing baseline or a mismatch.
 ./repo test ios-snapshot --simulator "$UDID"
@@ -620,6 +631,20 @@ RECORD_SNAPSHOTS=1 ./repo test ios-snapshot --only <ClassName> --simulator "$UDI
 # Regenerate the offline gallery only.
 ./repo report snapshots
 ```
+
+Verify and record `ios-snapshot` on the reference host's **iPhone 17 Golden**
+simulator (`4B73584A-4700-43A6-A18B-FEEB5564FAA4`). Alert goldens fail on
+other simulators such as iPhone 17e (`0CFAE2E6`), which is a device/render
+constraint rather than a UI regression. `assertSnapshotAlert` captures the
+alert's labels and buttons but not its Liquid-Glass card, so dense Settings
+content can show the copy over the rows behind it (production is unaffected);
+`assertSnapshotSheet` does not model full sheet chrome. On the Golden baseline,
+the 2026-12-25 full verify reported **248 total / 232 passed / 16 known
+failures**: `diagnostics/idle-loading` embeds the live Core revision,
+`pending-queue-edit` expands its medium sheet during capture, and 14
+composer-area goldens predate `#187`. These are not re-recorded during a
+regression-freeze run; they need a separate golden-refresh pass after a pinned
+Core-revision seam and a stable sheet capture exist.
 
 References live under
 `apps/ios/WhaleReinSnapshotTests/__Snapshots__/<bucket>/<kind>/<component>/<state>__<variant>.png`

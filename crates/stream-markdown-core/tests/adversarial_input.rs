@@ -231,3 +231,146 @@ fn pathological_repetition_terminates_with_bounded_output() {
         }
     }
 }
+
+/// A single line of deeply nested list/quote markers must not trigger the
+/// quadratic scans the builder used to perform (per-event suffix scan,
+/// per-container depth scan, per-marker thematic/setext scan). At 20k markers
+/// a pre-fix debug build took ~6.8 s; the linear parser takes a few
+/// milliseconds. The bound is deliberately generous so a loaded CI host does
+/// not flake while a return to quadratic scanning still fails clearly; the
+/// deterministic work-counter guard lives in
+/// `parser::tests::deeply_nested_markers_do_linear_work`.
+#[test]
+fn deeply_nested_markers_parse_without_quadratic_stall() {
+    let options = ParseOptions::default();
+    for (name, source, expected_blocks) in [
+        ("nested-list", "- ".repeat(20_000) + "x", 17usize),
+        ("nested-quote", "> ".repeat(20_000) + "x", 17usize),
+    ] {
+        let started = std::time::Instant::now();
+        let document = engine().parse_markdown(&source, &options);
+        let elapsed = started.elapsed();
+        check_document(&source, &document);
+        assert_eq!(document.blocks.len(), expected_blocks, "{name}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "{name}: 20k nested markers took {elapsed:?}; expected linear parsing"
+        );
+    }
+    // Flat-list control: linear before and after the fix.
+    let flat = "- x\n".repeat(20_000);
+    let started = std::time::Instant::now();
+    let document = engine().parse_markdown(&flat, &options);
+    let elapsed = started.elapsed();
+    check_document(&flat, &document);
+    assert_eq!(document.blocks.len(), 20_001);
+    assert!(
+        elapsed < std::time::Duration::from_secs(3),
+        "flat-list control took {elapsed:?}"
+    );
+}
+
+/// Hostile `<details>` structures and long backslash runs used to be
+/// quadratic in the pre-pass: nested tags rescanned the open-element stack per
+/// tag, a cross-line inline code window re-checked every earlier span per
+/// `<details` candidate, and backslash runs re-counted the preceding run in
+/// both the LaTeX delimiter rewrite and the raw-single-dollar parity check.
+/// On the reference host 8k nested `<details>` tags took ~1.2 s, 32k took
+/// ~19 s and 80k was projected at ~2 minutes; 80 KB of backslashes took ~1.1 s.
+///
+/// The deterministic work-counter guard lives in
+/// `parser::tests::hostile_html_and_backslash_prepasses_do_linear_work`; this
+/// test is a generous wall-clock anti-stall backstop for the 32k/80k repros.
+/// Cases are ordered so a quadratic regression trips the cheapest guard long
+/// before the larger cases would make the suite slow.
+#[test]
+fn html_details_and_backslash_runs_parse_without_quadratic_stall() {
+    let cases: Vec<(&str, String, usize, ParseOptions, u64)> = vec![
+        (
+            "details-open-close-6k",
+            "<details>".repeat(6_000) + &"</details>".repeat(6_000),
+            9,
+            ParseOptions::default(),
+            2,
+        ),
+        (
+            "details-open-close-32k",
+            "<details>".repeat(32_000) + &"</details>".repeat(32_000),
+            9,
+            ParseOptions::default(),
+            15,
+        ),
+        (
+            "details-open-close-80k",
+            "<details>".repeat(80_000) + &"</details>".repeat(80_000),
+            9,
+            ParseOptions::default(),
+            20,
+        ),
+        (
+            "details-div-nested-32k",
+            format!("<details>{}</details>", "<div>".repeat(32_000)),
+            2,
+            ParseOptions::default(),
+            5,
+        ),
+        (
+            "details-p-nested-32k",
+            format!(
+                "<details><p>{}{}",
+                "<details>".repeat(32_000),
+                "</details>".repeat(32_001)
+            ),
+            2,
+            ParseOptions::default(),
+            5,
+        ),
+        (
+            "details-unmatched-close-32k",
+            format!(
+                "<details><div>{}{}</details>",
+                "<div>".repeat(32_000),
+                "</span>".repeat(32_000)
+            ),
+            2,
+            ParseOptions::default(),
+            5,
+        ),
+        (
+            "details-code-crossline-80k",
+            format!("{}`{}\n`", "`a`".repeat(80_000), "<details>".repeat(80_000)),
+            1,
+            ParseOptions::default(),
+            5,
+        ),
+        (
+            "backslash-run-80k",
+            "\\".repeat(80_000),
+            1,
+            ParseOptions::default(),
+            5,
+        ),
+        (
+            "backslash-run-math-off-80k",
+            "\\".repeat(80_000),
+            1,
+            ParseOptions {
+                enable_math: false,
+                ..ParseOptions::default()
+            },
+            5,
+        ),
+    ];
+    for (name, source, expected_blocks, options, guard_secs) in cases {
+        let started = std::time::Instant::now();
+        let document = engine().parse_markdown(&source, &options);
+        let elapsed = started.elapsed();
+        check_document(&source, &document);
+        assert_eq!(document.blocks.len(), expected_blocks, "{name}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(guard_secs),
+            "{name}: {} bytes took {elapsed:?}; expected linear parsing under {guard_secs}s",
+            source.len()
+        );
+    }
+}

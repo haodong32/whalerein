@@ -182,7 +182,10 @@ func (s *Store) PairingOperation(ctx context.Context, claimID string) (PairingOp
         p.finish_hash,p.finish_response,COALESCE(p.commit_request_id,''),COALESCE(p.grant_generation,0),p.auth_hash,
         EXISTS(SELECT 1 FROM grants g JOIN device_credentials c ON c.device_id=g.device_id
             WHERE g.host_id=p.host_id AND g.device_id=p.device_id AND g.revoked_at IS NULL
-            AND g.grant_generation=p.grant_generation AND c.auth_hash=p.auth_hash)
+            AND g.grant_generation=p.grant_generation AND c.auth_hash=p.auth_hash
+            AND (g.enrollment_generation=0 OR EXISTS (SELECT 1 FROM external_enrollments e
+                 WHERE e.host_id=g.host_id AND e.generation=g.enrollment_generation
+                   AND e.state='enrollment_ready' AND e.disabled_at IS NULL)))
         FROM pairing_operations p WHERE claim_id=?1`, claimID).Scan(&op.ClaimID, &op.TokenHash, &op.HostID, &op.DeviceID,
 		&op.HelloHash, &op.HelloResponse, &op.ExpiresAt, &op.FinishHash, &op.FinishResponse, &op.CommitRequestID,
 		&op.GrantGeneration, &op.AuthHash, &op.Active)
@@ -281,7 +284,10 @@ func pairingOutcome(ctx context.Context, begin func(context.Context) (pgx.Tx, er
 		return tx.QueryRow(ctx, `SELECT o.claim_id,o.token_hash,o.host_id,o.device_id,o.finish_hash,o.device_public_key,COALESCE(o.protocol_version,0),o.host_confirmed,o.commit_request_id,o.commit_binding_verified,o.host_confirmation_verified,
       EXISTS(SELECT 1 FROM grants g JOIN device_credentials c ON c.device_id=g.device_id
       WHERE g.host_id=o.host_id AND g.device_id=o.device_id AND g.revoked_at IS NULL
-      AND g.grant_generation=o.grant_generation AND c.auth_hash=o.auth_hash),
+      AND g.grant_generation=o.grant_generation AND c.auth_hash=o.auth_hash
+      AND (g.enrollment_generation=0 OR EXISTS (SELECT 1 FROM external_enrollments e
+           WHERE e.host_id=g.host_id AND e.generation=g.enrollment_generation
+             AND e.state='enrollment_ready' AND e.disabled_at IS NULL))),
       COALESCE(o.grant_id,'')
       FROM pairing_outcomes o WHERE o.claim_id=?1 AND o.device_id=?2`, claimID, deviceID).Scan(&out.ClaimID, &out.TokenHash, &out.HostID, &out.DeviceID, &out.FinishHash, &out.DevicePublicKey, &out.ProtocolVersion, &out.HostConfirmed, &requestID, &bindingVerified, &confirmationVerified, &out.Active, &out.GrantID)
 	}
@@ -390,12 +396,19 @@ func reconcilePairingOutcomes(ctx context.Context, query func(context.Context, s
 	}
 	after := ""
 	for {
-		rows, err := query(ctx, `SELECT o.claim_id,o.host_id,o.device_id,o.commit_request_id,r.created_at,(o.device_public_key IS NULL)
+		// New Cloud pairings record their COMMIT outbox and acknowledgement in
+		// pairing_evidence instead of a generic requests row. Both sources can
+		// prove an outcome, so reconciliation must see evidence-backed rows
+		// before retention deletes their outbox bodies.
+		rows, err := query(ctx, `SELECT o.claim_id,o.host_id,o.device_id,o.commit_request_id,COALESCE(r.created_at,e.created_at,p.expires_at,t.expires_at),(o.device_public_key IS NULL)
 		   FROM pairing_outcomes o LEFT JOIN pairing_operations p ON p.claim_id=o.claim_id
 		   LEFT JOIN pairing_tokens t ON t.token_hash=p.token_hash
-           JOIN requests r ON r.request_id=o.commit_request_id
-		   WHERE (NOT o.commit_binding_verified OR (NOT o.host_confirmation_verified AND (o.host_confirmed OR o.device_public_key IS NULL OR (r.status='succeeded' AND octet_length(r.result_body)>0))))
-		     AND ((?2 AND (p.expires_at<=?1 OR t.expires_at<=?1)) OR (NOT ?2 AND r.expires_at<=?1)) AND o.claim_id>?3
+           LEFT JOIN requests r ON r.request_id=o.commit_request_id
+           LEFT JOIN pairing_evidence e ON e.request_id=o.commit_request_id
+		   WHERE (NOT o.commit_binding_verified OR (NOT o.host_confirmation_verified AND (o.host_confirmed OR o.device_public_key IS NULL
+		          OR (r.status='succeeded' AND octet_length(r.result_body)>0)
+		          OR (e.status='succeeded' AND length(e.result)>0 AND e.updated_at < e.expires_at))))
+		     AND ((?2 AND (p.expires_at<=?1 OR t.expires_at<=?1 OR e.expires_at<=?1)) OR (NOT ?2 AND (r.expires_at<=?1 OR e.expires_at<=?1))) AND o.claim_id>?3
            ORDER BY o.claim_id LIMIT ?4`, cutoff, operationCleanup, after, batchSize)
 		if err != nil {
 			return err
@@ -435,7 +448,11 @@ func reconcilePairingOutcomes(ctx context.Context, query func(context.Context, s
 					return err
 				}
 			}
-			if _, err = observe(ctx, item.claim, item.device); err != nil && !errors.Is(err, ErrNotFound) {
+			// A malformed retained row (for example, a legacy outcome without a
+			// protocol version or public key) can never be confirmed. Skip it
+			// like a missing outcome so one unverifiable row does not abort
+			// retention for every other pending row on the node.
+			if _, err = observe(ctx, item.claim, item.device); err != nil && !errors.Is(err, ErrNotFound) && !errors.Is(err, ErrConflict) {
 				return err
 			}
 			after = item.claim
@@ -465,7 +482,10 @@ func confirmPairingHostTx(ctx context.Context, tx pgx.Tx, claimID, hostID, devic
 	err := tx.QueryRow(ctx, `SELECT o.device_public_key,COALESCE(o.protocol_version,0),
       EXISTS(SELECT 1 FROM grants g JOIN device_credentials c ON c.device_id=g.device_id
         WHERE g.host_id=o.host_id AND g.device_id=o.device_id AND g.revoked_at IS NULL
-		  AND g.grant_generation=o.grant_generation AND c.auth_hash=o.auth_hash),o.commit_binding_verified
+		  AND g.grant_generation=o.grant_generation AND c.auth_hash=o.auth_hash
+		  AND (g.enrollment_generation=0 OR EXISTS (SELECT 1 FROM external_enrollments e
+		       WHERE e.host_id=g.host_id AND e.generation=g.enrollment_generation
+		         AND e.state='enrollment_ready' AND e.disabled_at IS NULL))),o.commit_binding_verified
 		  FROM pairing_outcomes o WHERE o.claim_id=?1 AND o.host_id=?2 AND o.device_id=?3 AND o.commit_request_id=?4`, claimID, hostID, deviceID, requestID).Scan(&publicKey, &protocol, &active, &bindingVerified)
 	if err != nil {
 		return false, wrapRequestScan(err)
@@ -492,12 +512,14 @@ func confirmPairingHostTx(ctx context.Context, tx pgx.Tx, claimID, hostID, devic
 			return false, ErrConflict
 		}
 		// A previously verified COMMIT may have been deliberately cleared by
-		// retention. A contradictory nonempty body must never use this path.
-		var cleaned bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pairing_evidence WHERE request_id=?1 AND host_id=?2 AND device_id=?3 AND protocol_version=?4 AND expires_at>created_at AND length(notice)>0)`, requestID, hostID, deviceID, protocol).Scan(&cleaned); err != nil {
+		// retention: an empty (or deleted) body leaves the durable binding flag
+		// authoritative. A retained nonempty body must still verify; a
+		// contradictory body never confirms through this path.
+		var bodyRetained bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pairing_evidence WHERE request_id=?1 AND host_id=?2 AND device_id=?3 AND length(notice)>0)`, requestID, hostID, deviceID).Scan(&bodyRetained); err != nil {
 			return false, err
 		}
-		if !cleaned {
+		if bodyRetained {
 			return false, ErrConflict
 		}
 	}

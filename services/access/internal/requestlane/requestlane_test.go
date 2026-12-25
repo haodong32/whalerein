@@ -927,7 +927,8 @@ func TestSubmitRejectsAnOversizeFrameOnItsCorrelation(t *testing.T) {
 		t.Fatalf("oversize frame reached the request store: submits = %d", reqs.submits)
 	}
 	if len(pub.receipts) != 1 || pub.receipts[0].GetRequestId() != testReq ||
-		pub.receipts[0].GetStatus() != whalereinv1.OnlineStatus_rejected {
+		pub.receipts[0].GetStatus() != whalereinv1.OnlineStatus_rejected ||
+		pub.receipts[0].GetErrorCode() != whalereinv1.ErrorCode_payload_too_large {
 		t.Fatalf("receipts = %+v, want one rejected receipt for %q", pub.receipts, testReq)
 	}
 }
@@ -952,7 +953,8 @@ func TestSubmitRejectsAnUndecodableFrameOnItsCorrelation(t *testing.T) {
 		t.Fatalf("undecodable frame reached the request store: submits = %d", reqs.submits)
 	}
 	if len(pub.receipts) != 1 || pub.receipts[0].GetRequestId() != testReq ||
-		pub.receipts[0].GetStatus() != whalereinv1.OnlineStatus_rejected {
+		pub.receipts[0].GetStatus() != whalereinv1.OnlineStatus_rejected ||
+		pub.receipts[0].GetErrorCode() != whalereinv1.ErrorCode_invalid_argument {
 		t.Fatalf("receipts = %+v, want one rejected receipt for %q", pub.receipts, testReq)
 	}
 }

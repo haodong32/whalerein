@@ -142,6 +142,8 @@ func (s *Store) DeviceSessionPairingOutcome(ctx context.Context, permission Devi
 		SELECT CASE
 			WHEN e.disabled_at IS NOT NULL OR e.state='enrollment_disabled'
 				OR r.host_id IS NOT NULL OR g.revoked_at IS NOT NULL THEN 'terminal'
+			WHEN g.device_id IS NOT NULL AND g.enrollment_generation<>e.generation AND g.enrollment_generation<>0 THEN 'terminal'
+			WHEN o.claim_id IS NOT NULL AND g.device_id IS NOT NULL AND o.grant_generation<>g.grant_generation THEN 'terminal'
 			WHEN o.host_confirmed AND o.host_confirmation_verified AND o.commit_binding_verified
 				AND o.grant_generation=g.grant_generation AND g.revoked_at IS NULL THEN 'ready'
 			WHEN p.expires_at <= (unixepoch()*1000) OR prior.revoked

@@ -8,11 +8,40 @@ mod support;
 use std::sync::Arc;
 
 use support::*;
-use whalerein_hub::types::NativeSessionId;
+use whalerein_hub::types::{Interests, NativeSessionId};
 use whalerein_hub_codex::AgentAdapter;
+
+/// The local profile resolves `CODEX_HOME`/`WHALEREIN_CODEX_SOCKET` from the
+/// process environment; serialize the tests that mutate it.
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn local_read_only(
+    store: &Arc<FakeStore>,
+    server: &FakeServer,
+    binary: &std::path::Path,
+) -> Arc<dyn whalerein_hub_codex::AgentConnection> {
+    // A local Codex source is discovered through the user's CODEX_HOME and
+    // private app-server socket.
+    std::env::set_var("CODEX_HOME", &store.home);
+    std::env::set_var("WHALEREIN_CODEX_SOCKET", &server.socket);
+    let local = external_adapter(store, &server.socket, binary).with_local_profile();
+    let candidate = local
+        .discover()
+        .await
+        .expect("local discovery")
+        .into_iter()
+        .find(|candidate| candidate.profile == "local")
+        .expect("local Codex candidate");
+    local
+        .attach(&candidate)
+        .await
+        .expect("attach read-only local Codex")
+        .connection
+}
 
 #[tokio::test]
 async fn committed_history_excludes_in_progress_turns_for_read_write_and_read_only() {
+    let _serial = ENV_LOCK.lock().await;
     let directory = tempfile::tempdir().unwrap();
     let store = FakeStore::new(directory.path().join("codex-home"));
     std::fs::create_dir_all(&store.home).unwrap();
@@ -21,25 +50,7 @@ async fn committed_history_excludes_in_progress_turns_for_read_write_and_read_on
 
     let external = external_adapter(&store, &server.socket, &binary);
     let read_write = attach_connection(&external, &server.socket).await;
-
-    // A local Codex source is discovered through the user's CODEX_HOME and
-    // private app-server socket. This test binary is its own process, so the
-    // process environment only affects this test.
-    std::env::set_var("CODEX_HOME", &store.home);
-    std::env::set_var("WHALEREIN_CODEX_SOCKET", &server.socket);
-    let local = external_adapter(&store, &server.socket, &binary).with_local_profile();
-    let candidate = local
-        .discover()
-        .await
-        .expect("local discovery")
-        .into_iter()
-        .find(|candidate| candidate.profile == "local")
-        .expect("local Codex candidate");
-    let read_only = local
-        .attach(&candidate)
-        .await
-        .expect("attach read-only local Codex")
-        .connection;
+    let read_only = local_read_only(&store, &server, &binary).await;
 
     let thread = store.seed_thread("/tmp/project", "seed").await;
     let _active = server.terminal_turn(&thread, "active prompt").await;
@@ -80,4 +91,89 @@ async fn committed_history_excludes_in_progress_turns_for_read_write_and_read_on
     assert_eq!(rw_ids, ro_ids);
     assert_eq!(rw.head_cursor, ro.head_cursor);
     assert!(rw.complete);
+}
+
+/// A thread created before its first user message has no rollout yet. The
+/// read-write path projects that as an empty complete page and an empty watch
+/// baseline; the read-only local observer must agree instead of failing with a
+/// protocol error (or refusing to watch) for the same store.
+#[tokio::test]
+async fn read_only_history_and_watch_agree_for_an_empty_thread() {
+    let _serial = ENV_LOCK.lock().await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = FakeStore::new(directory.path().join("codex-home"));
+    std::fs::create_dir_all(&store.home).unwrap();
+    let server = FakeServer::start(Arc::clone(&store)).await;
+    let binary = fake_binary(directory.path());
+
+    let external = external_adapter(&store, &server.socket, &binary);
+    let read_write = attach_connection(&external, &server.socket).await;
+    let read_only = local_read_only(&store, &server, &binary).await;
+
+    let thread = store.seed_empty_thread("/tmp/project").await;
+    let id = NativeSessionId(thread.clone());
+    let rw = read_write.read_history(&id, None, 50).await.unwrap();
+    assert!(rw.complete);
+    assert!(rw.messages.is_empty());
+    assert_eq!(rw.head_cursor.as_ref().unwrap().0, "codex-empty");
+
+    let ro = read_only.read_history(&id, None, 50).await;
+    let ro = ro.unwrap_or_else(|error| {
+        panic!("read-only history for an empty thread must be an empty page, got {error:?}")
+    });
+    assert!(ro.complete);
+    assert!(ro.messages.is_empty());
+    assert_eq!(ro.head_cursor, rw.head_cursor);
+
+    let rw_watch = read_write
+        .watch(
+            &id,
+            Interests {
+                conversation: true,
+                questions: false,
+                approvals: false,
+            },
+        )
+        .await
+        .unwrap();
+    let ro_watch = read_only
+        .watch(
+            &id,
+            Interests {
+                conversation: true,
+                questions: false,
+                approvals: false,
+            },
+        )
+        .await
+        .unwrap_or_else(|error| {
+            panic!("read-only watch for an empty thread must open, got {error:?}")
+        });
+    assert_eq!(ro_watch.baseline, rw_watch.baseline);
+
+    // Once the thread materializes and its first turn completes, the read-only
+    // observer projects the same committed messages as the read-write one.
+    let turn = server.terminal_turn(&thread, "first prompt").await;
+    server.complete_turn(&thread, &turn, "first answer").await;
+    let rw = read_write.read_history(&id, None, 50).await.unwrap();
+    let ro = read_only.read_history(&id, None, 50).await.unwrap();
+    assert_eq!(ro.head_cursor, rw.head_cursor);
+    assert_eq!(
+        ro.messages
+            .iter()
+            .map(|message| message.message_id.clone())
+            .collect::<Vec<_>>(),
+        rw.messages
+            .iter()
+            .map(|message| message.message_id.clone())
+            .collect::<Vec<_>>()
+    );
+    assert!(ro
+        .messages
+        .iter()
+        .any(|message| message.text == "first prompt"));
+    assert!(ro
+        .messages
+        .iter()
+        .any(|message| message.text == "first answer"));
 }

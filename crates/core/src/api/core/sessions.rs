@@ -644,13 +644,39 @@ impl Core {
     }
 
     /// Read the currently eligible Agents that advertise session creation.
+    ///
+    /// The additive `SourceCapabilities.session_create` flag is the one-read
+    /// fast path. When any eligible Agent sets that flag, the Host is known to
+    /// populate it and no per-Agent fallback is needed. Only when no eligible
+    /// Agent advertises it (a pre-#185 Host omits the proto3 bool field) do we
+    /// confirm create support through `GetHostCapabilities`.
     pub async fn session_create_agents(&self, host_id: &str) -> CoreResult<Vec<SourceInstance>> {
         let catalog = self.list_sources(host_id).await?;
-        Ok(catalog
+        let eligible: Vec<SourceInstance> = catalog
             .instances
             .into_iter()
-            .filter(|agent| agent.eligible() && agent.capabilities.session_create)
-            .collect())
+            .filter(SourceInstance::eligible)
+            .collect();
+        if eligible
+            .iter()
+            .any(|agent| agent.capabilities.session_create)
+        {
+            return Ok(eligible
+                .into_iter()
+                .filter(|agent| agent.capabilities.session_create)
+                .collect());
+        }
+        let mut agents = Vec::new();
+        for agent in eligible {
+            if self
+                .agent_capabilities(host_id, &agent.agent_id)
+                .await?
+                .session_create
+            {
+                agents.push(agent);
+            }
+        }
+        Ok(agents)
     }
 
     pub async fn session_create_supported(&self, host_id: &str) -> CoreResult<bool> {
@@ -703,9 +729,12 @@ impl Core {
 
     /// Create a session on one explicit source instance.
     ///
-    /// When an explicit `instance_id` is supplied, submits `CreateSession` in
-    /// one round trip; Host Hub enforces Agent availability and `session_create`
-    /// capability. When omitted, resolves the sole eligible Agent first.
+    /// The selector may be a stable Agent ID or an exact unique display name.
+    /// `CreateSession.agent_id` always carries the stable public instance id, so
+    /// a selector already known as a stable id in the cached catalog still
+    /// submits in one round trip, while any other selector is resolved from the
+    /// live catalog before dispatch. When omitted, resolves the sole eligible
+    /// Agent first.
     pub async fn create_session_in(
         &self,
         host_id: &str,
@@ -716,7 +745,16 @@ impl Core {
         let agent_id = match instance_id.map(str::trim).filter(|value| !value.is_empty()) {
             Some(explicit) => {
                 self.ensure_routing_version(host_id).await?;
-                explicit.to_owned()
+                if self.cached_sources(host_id).is_some_and(|catalog| {
+                    catalog
+                        .instances
+                        .iter()
+                        .any(|agent| agent.agent_id == explicit)
+                }) {
+                    explicit.to_owned()
+                } else {
+                    self.required_agent(host_id, Some(explicit)).await?
+                }
             }
             None => self.required_agent(host_id, None).await?,
         };

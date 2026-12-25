@@ -602,6 +602,9 @@ func (s *Store) CountActiveGrants(ctx context.Context, deviceID string) (int, er
 }
 
 // writePairedDevice never rebinds an existing device ID to another public key.
+// A grant only pins the current key while it is live authority: an unrevoked
+// grant from a superseded enrollment generation (left in place by eviction) is
+// not live and must not block a rotated or repaired installation.
 func writePairedDevice(ctx context.Context, tx pgx.Tx, hostID, deviceID, publicKeyFingerprint string, authHash []byte, enrollmentGeneration int64, at time.Time) error {
 	if command, err := tx.Exec(ctx, `
 		INSERT INTO devices (device_id, public_key_fingerprint, created_at, updated_at)
@@ -612,7 +615,11 @@ func writePairedDevice(ctx context.Context, tx pgx.Tx, hostID, deviceID, publicK
         WHERE devices.public_key_fingerprint = EXCLUDED.public_key_fingerprint
            OR NOT EXISTS (
                SELECT 1 FROM grants g
-               WHERE g.device_id = EXCLUDED.device_id AND g.revoked_at IS NULL)`,
+               WHERE g.device_id = EXCLUDED.device_id AND g.revoked_at IS NULL
+                 AND (g.enrollment_generation = 0 OR EXISTS (
+                     SELECT 1 FROM external_enrollments e
+                     WHERE e.host_id = g.host_id AND e.generation = g.enrollment_generation
+                       AND e.state = 'enrollment_ready' AND e.disabled_at IS NULL)))`,
 		deviceID, publicKeyFingerprint, at); err != nil {
 		if isUniqueViolation(err) {
 			return fmt.Errorf("register device: %w", ErrConflict)

@@ -133,6 +133,26 @@ test('rejects invalid and oversized frames across partial reads', POSIX, async t
   assert.equal(await client.read(), null)
 })
 
+test('ignores notifications before and after initialize while rejecting pre-initialize requests', POSIX, async t => {
+  const server = await fixture(t, { methods: { 'session.state': () => ({ running: false }) } })
+  const client = await peer(t, server.endpoint)
+  // A JSON-RPC notification never receives a response. The next frame read
+  // must be the reply to the following request rather than an unsolicited
+  // id:null error for the notification.
+  client.socket.write(JSON.stringify({ jsonrpc: '2.0', method: 'ping' }) + '\n')
+  client.socket.write(JSON.stringify({ jsonrpc: '2.0', method: 'initialize', params: INITIALIZE }) + '\n')
+  // The ignored initialize notification must not complete the handshake, and
+  // a pre-initialize request is still rejected with its correlated ID.
+  assert.equal((await client.call('ping')).error.code, ERROR.INVALID_REQUEST)
+  const { result } = await client.call('initialize', INITIALIZE)
+  assert.equal(result.protocol_version, 1)
+  // Post-initialize notifications stay silent, including unknown methods.
+  client.socket.write(JSON.stringify({ jsonrpc: '2.0', method: 'ping' }) + '\n')
+  client.socket.write(JSON.stringify({ jsonrpc: '2.0', method: 'constructor' }) + '\n')
+  client.socket.write(JSON.stringify({ jsonrpc: '2.0', method: 'session.state', params: { session_id: 'fixture' } }) + '\n')
+  assert.deepEqual((await client.call('session.state', { session_id: 'fixture' })).result, { running: false })
+})
+
 test('closes protocol mismatches and connections that never initialize', POSIX, async t => {
   const server = await fixture(t, { initTimeoutMs: 50 })
   const client = await peer(t, server.endpoint)

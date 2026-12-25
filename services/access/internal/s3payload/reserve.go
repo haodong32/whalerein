@@ -24,7 +24,6 @@ func (s *Service) Reserve(ctx context.Context, in ReserveInput, parts []PartInte
 	if err != nil {
 		return store.PayloadObject{}, nil, err
 	}
-	now := s.now().UTC()
 	reserved := in.ReservedBytes
 	if reserved == 0 {
 		reserved = in.Length
@@ -95,15 +94,20 @@ func (s *Service) Reserve(ctx context.Context, in ReserveInput, parts []PartInte
 	}
 	object = updated
 
-	ttl, err := s.presignTTL(object.ExpiresAt, now)
-	if err != nil {
-		s.abortBestEffort(uploadKey, uploadID)
-		s.scheduleCleanup(object.ObjectID)
-		return store.PayloadObject{}, nil, err
-	}
 	grants := make([]PartGrant, len(parts))
 	for index, part := range parts {
-		grant, presignErr := s.presignPart(ctx, uploadKey, uploadID, part, ttl)
+		// Provider work (upload creation and earlier presigns) consumes the
+		// reservation lifetime. Recompute the bound immediately before this
+		// grant so neither the signed URL nor the reported expiry can outlive
+		// the object when the object deadline is the shorter limit.
+		issuedAt := s.now().UTC()
+		ttl, ttlErr := s.presignTTL(object.ExpiresAt, issuedAt)
+		if ttlErr != nil {
+			s.abortBestEffort(uploadKey, uploadID)
+			s.scheduleCleanup(object.ObjectID)
+			return store.PayloadObject{}, nil, ttlErr
+		}
+		grant, presignErr := s.presignPart(ctx, uploadKey, uploadID, part, ttl, issuedAt)
 		if presignErr != nil {
 			s.abortBestEffort(uploadKey, uploadID)
 			s.scheduleCleanup(object.ObjectID)
