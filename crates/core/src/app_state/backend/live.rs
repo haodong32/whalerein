@@ -25,7 +25,8 @@ use crate::app_state::error::AppError;
 use crate::app_state::policy::{operation_status_name, PAIRING_DECISION_TIMEOUT_MS};
 use crate::app_state::snapshot::{
     CloudAccountProfile, CloudAccountSessionInfo, CloudAuthAttemptInfo, CloudClientDeviceInfo,
-    CloudConnectOutcome, CloudDirectoryHostEntry, CloudSnapshot, LastSessionRef, RecoverySignal,
+    CloudClientDeviceState, CloudConnectOutcome, CloudDirectoryHostEntry, CloudHostAccess,
+    CloudSnapshot, LastSessionRef, RecoverySignal,
 };
 
 fn cloud_attempt(value: crate::api::CloudAuthAttempt) -> CloudAuthAttemptInfo {
@@ -69,6 +70,9 @@ fn cloud_directory_host(value: crate::api::AccountHost) -> CloudDirectoryHostEnt
         enrollment_state: value.enrollment_state,
         pairing_eligible: value.pairing_eligible,
         device_access: value.device_access,
+        // `CloudStore::snapshot` owns the final classification from these raw
+        // fields; the wire record starts from the conservative default.
+        access: CloudHostAccess::default(),
     }
 }
 
@@ -900,6 +904,26 @@ impl CoreBackend for LiveCoreBackend {
         Box::pin(async move { self.core.clear_draft(&key.host_id, &key.session_id) })
     }
 
+    fn create_preference(
+        &self,
+        host_id: &str,
+    ) -> BoxFuture<'_, CoreResult<Option<(String, String)>>> {
+        let host_id = host_id.to_owned();
+        Box::pin(async move { self.core.create_preference(&host_id) })
+    }
+
+    fn save_create_preference(
+        &self,
+        host_id: &str,
+        agent_id: &str,
+        cwd: &str,
+    ) -> BoxFuture<'_, CoreResult<()>> {
+        let host_id = host_id.to_owned();
+        let agent_id = agent_id.to_owned();
+        let cwd = cwd.to_owned();
+        Box::pin(async move { self.core.save_create_preference(&host_id, &agent_id, &cwd) })
+    }
+
     fn forget_device(&self) -> BoxFuture<'_, CoreResult<()>> {
         Box::pin(async move { self.core.forget_device() })
     }
@@ -931,6 +955,10 @@ impl CoreBackend for LiveCoreBackend {
 
     fn cloud_auth_start(&self) -> BoxFuture<'_, CoreResult<CloudAuthAttemptInfo>> {
         Box::pin(async move { self.core.cloud_auth_start().await.map(cloud_attempt) })
+    }
+
+    fn cloud_environment(&self) -> Option<String> {
+        self.core.cloud_environment()
     }
 
     fn cloud_auth_start_android(
@@ -1037,6 +1065,8 @@ impl CoreBackend for LiveCoreBackend {
                     created_at: client.created_at,
                     last_seen_at: client.last_seen_at,
                     is_current: client.is_current,
+                    // Projected from `state` by `CloudStore::snapshot`.
+                    state_kind: CloudClientDeviceState::default(),
                 })
                 .collect();
             Ok((devices, directory.limit, directory.active_count))

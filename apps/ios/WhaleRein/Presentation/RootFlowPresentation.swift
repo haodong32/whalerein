@@ -1,28 +1,91 @@
-// Session-scoped management actions opened from the conversation title or list:
-// details carry identifiers, and Fork is a direct flow into the forked child.
+// Root-level shell sequencing kept out of `RootView.swift`: the create-sheet
+// Host capture, session-list navigation, Host switching, retained-result
+// notices and the fork flow. Core owns every business decision; this owner only
+// orders the shell's navigation and presentation around Core's projections, so
+// the root views stay pure renderers.
 
-import SwiftUI
+import Foundation
 import WhaleReinMobile
 
-extension RootView {
+@MainActor
+struct RootFlowPresentation {
+    let app: AppRuntime
+
+    // MARK: - Create sheet
+
+    /// Host a create sheet targets: the open conversation, then the transient
+    /// switcher selection, then Core's first Host.
     var createTargetHostId: String? {
         app.conversation?.hostId ?? app.selectedHostId ?? app.bridge?.hosts.first?.hostId
     }
 
-    @ToolbarContentBuilder
-    var conversationToolbar: some ToolbarContent {
-        if let hostId = createTargetHostId, app.bridge?.canCreateSession(hostId: hostId) == true {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    app.presentation.createHostId = hostId
-                    app.presentation.showsCreate = true
-                } label: {
-                    Image(systemName: "square.and.pencil")
-                }
-                .accessibilityLabel(Text(L10n.sessionsCreateTitle.key))
-                .accessibilityIdentifier("conversation.create")
-            }
-        }
+    /// Activation/lifecycle snapshot for a create sheet opened from this root.
+    var currentCreateLifecycle: SessionCreateLifecycle {
+        SessionCreateLifecycle(
+            activationGeneration: app.activationGeneration,
+            lifecycleEpoch: app.lifecycleEpoch
+        )
+    }
+
+    /// A create completion may navigate or surface a notice only while the
+    /// activation is unchanged and the shell is still paired and unblocked.
+    func createLifecycleIsCurrent(_ lifecycle: SessionCreateLifecycle) -> Bool {
+        app.activationGeneration == lifecycle.activationGeneration
+            && app.lifecycleEpoch == lifecycle.lifecycleEpoch
+            && app.isPaired
+            && !app.isAccessBlocked
+            && !app.isRevoked
+    }
+
+    func presentCreateSheet(hostId: String) {
+        app.presentation.createHostId = hostId
+        app.presentation.showsCreate = true
+    }
+
+    func dismissCreateSheet() {
+        app.presentation.createHostId = nil
+    }
+
+    // MARK: - Session list and Host switching
+
+    /// Standalone-only invitation entry; `nil` in Cloud mode, where a computer
+    /// joins by signing in with the same account on the desktop Hub.
+    var standaloneAddHostAction: (() -> Void)? {
+        app.activeInstance?.isStandalone == true ? { app.openManualPairing() } : nil
+    }
+
+    func refreshSwitcher() async {
+        await app.refreshSwitcher()
+    }
+
+    func selectHost(_ hostId: String) async {
+        await app.selectHostInSwitcher(hostId)
+    }
+
+    func open(_ row: SessionRow) {
+        app.openConversation(hostId: row.hostId, session: row)
+    }
+
+    /// Open a confirmed session by identity; Core resolves its inventory row
+    /// even when the visible list filters would hide it.
+    func openSession(hostId: String, sessionId: String) {
+        guard app.isPaired, !app.isAccessBlocked else { return }
+        app.openConversation(hostId: hostId, sessionId: sessionId)
+    }
+
+    func showDetails(hostId: String, sessionId: String) {
+        app.presentation.management = .details(hostId: hostId, sessionId: sessionId)
+    }
+
+    func openSettings() {
+        app.router.present(.settings)
+    }
+
+    func reportRetainedCreate(hostId: String, sessionId: String) {
+        guard app.isPaired, !app.isAccessBlocked else { return }
+        app.presentNotice(
+            .sessionCreated(hostId: hostId, sessionId: sessionId, title: "")
+        )
     }
 
     // MARK: - Fork
@@ -39,9 +102,7 @@ extension RootView {
     func runFork(hostId: String, sessionId: String) async {
         let forkKey = "\(hostId)/\(sessionId)"
         guard let bridge = app.bridge else {
-            if app.presentation.forkingSessionId == forkKey {
-                app.presentation.forkingSessionId = nil
-            }
+            clearForkProgress(forkKey)
             return
         }
         let generation = app.activationGeneration
@@ -55,16 +116,10 @@ extension RootView {
               app.isPaired,
               !app.isAccessBlocked
         else {
-            if app.presentation.forkingSessionId == forkKey {
-                app.presentation.forkingSessionId = nil
-            }
+            clearForkProgress(forkKey)
             return
         }
-        bridge.refresh(.sessionManagement)
-        bridge.refresh(.sessionList)
-        if app.presentation.forkingSessionId == forkKey {
-            app.presentation.forkingSessionId = nil
-        }
+        clearForkProgress(forkKey)
 
         let fork = forkReceipt(bridge: bridge, sessionId: sessionId)
         // A scope change can clear the scoped fork receipt while Core retains
@@ -114,7 +169,7 @@ extension RootView {
             )
         case .failed:
             let message = fork?.error.map {
-                L10nKey.errorKey(for: AppStateBridge.appErrorCode($0.code)).string
+                L10nKey.errorKey(for: $0.code).string
             } ?? L10nKey.errorInternal.string
             app.presentation.forkFailure = ForkFailure(
                 hostId: hostId,
@@ -123,13 +178,19 @@ extension RootView {
             )
         case .idle, .submitting, .none:
             let message = bridge.lastErrorCode.map {
-                L10nKey.errorKey(for: AppStateBridge.appErrorCode($0)).string
+                L10nKey.errorKey(for: $0).string
             } ?? L10nKey.errorInternal.string
             app.presentation.forkFailure = ForkFailure(
                 hostId: hostId,
                 sessionId: sessionId,
                 message: message
             )
+        }
+    }
+
+    private func clearForkProgress(_ forkKey: String) {
+        if app.presentation.forkingSessionId == forkKey {
+            app.presentation.forkingSessionId = nil
         }
     }
 
@@ -150,89 +211,5 @@ extension RootView {
         sessionId: String
     ) -> SessionRow? {
         bridge.sessionRows.first { $0.hostId == hostId && $0.sessionId == sessionId }
-    }
-}
-
-enum ConversationManagement: Identifiable {
-    case details(hostId: String, sessionId: String)
-
-    var id: String {
-        switch self {
-        case .details(let hostId, let sessionId): "details/\(hostId)/\(sessionId)"
-        }
-    }
-}
-
-/// One failed or uncertain fork awaiting Retry / Refresh.
-struct ForkFailure: Identifiable {
-    let id = UUID()
-    let hostId: String
-    let sessionId: String
-    let message: String
-}
-
-// MARK: - Root chrome helpers
-
-extension RootView {
-    var runtimeContextMarker: RuntimeContextMarker {
-        RuntimeContextMarker(
-            environment: app.activeInstance?.environment,
-            isFixture: runtime.environment.usesFixtures,
-            hidesDeveloperStatus: developerStatusHidden
-        )
-    }
-
-    var serviceSelection: ServiceSelectionContext {
-        runtime.serviceSelectionContext
-    }
-
-    func sheet(_ route: AppRoute) -> Binding<Bool> {
-        Binding(
-            get: { canPresentRootSheet(route) },
-            set: { updateRootSheet(route, presented: $0) }
-        )
-    }
-
-    var currentScopedId: String? {
-        guard let active = app.conversation else { return nil }
-        return "\(active.hostId)/\(active.sessionId)"
-    }
-
-    var developerStatusHidden: Bool {
-        #if ENABLE_DEV_TOOLS
-        runtime.hidesDeveloperStatus
-        #else
-        false
-        #endif
-    }
-
-    /// Label for the developer environment watermark. `nil` in product builds
-    /// and whenever the developer-tools toggle hides developer status.
-    var environmentWatermarkText: String? {
-        #if ENABLE_DEV_TOOLS
-        guard !developerStatusHidden else { return nil }
-        return EnvironmentWatermark.label(for: app.activeInstance?.environment)
-        #else
-        return nil
-        #endif
-    }
-
-    var forkProgressBanner: some View {
-        HStack(spacing: 8) {
-            ProgressView()
-                .controlSize(.small)
-            Text(L10nKey.conversationForkInProgress.key)
-                .font(.footnote.weight(.medium))
-                .foregroundStyle(.primary)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(.regularMaterial, in: Capsule())
-        .overlay(
-            Capsule().strokeBorder(Color(.separator).opacity(0.4), lineWidth: 0.5)
-        )
-        .padding(.top, 8)
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("conversation.fork.progress")
     }
 }

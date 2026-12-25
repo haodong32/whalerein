@@ -5,19 +5,20 @@
 // rendering.
 
 import Foundation
+import WhaleReinMobile
 
 /// Feedback and switchable hosts for one paired-root Cloud host switcher.
 struct CloudHostSwitcherPresentation: Equatable {
     /// Error state the paired root renders above the session list.
     struct Feedback: Equatable {
-        let errorCode: AppErrorCode
+        let errorCode: ErrorCode
         let errorKey: L10nKey
         /// Quota failures can be resolved from the devices sheet.
         let offersManageDevices: Bool
     }
 
     let feedback: Feedback?
-    let eligibleHosts: [CloudDirectoryHost]
+    let eligibleHosts: [CloudDirectoryHostEntry]
     let connectingHostId: String?
 
     /// True while a Cloud connect is running. The model ignores a second
@@ -35,31 +36,31 @@ struct CloudHostSwitcherPresentation: Equatable {
         feedback = cloud.errorCode.map { code in
             Feedback(
                 errorCode: code,
-                errorKey: L10nKey.errorKey(for: code),
+                errorKey: code.errorKey,
                 offersManageDevices: code == .deviceQuotaExceeded
             )
         }
-        connectingHostId = cloud.isConnectingHostId
+        connectingHostId = cloud.directory.isConnectingHostId
         // A stale directory cannot open or connect; offering its rows would
         // make the tap a silent no-op. The refresh error is surfaced instead.
-        guard cloud.isDirectoryFresh else {
+        guard cloud.directory.isFresh else {
             eligibleHosts = []
             return
         }
-        eligibleHosts = cloud.directory.hosts.filter { candidate in
+        eligibleHosts = cloud.directory.state.hosts.filter { candidate in
             !pairedHostIds.contains(candidate.hostId)
                 && candidate.access == .eligible(online: true)
         }
     }
 
     /// The state label a switcher row shows for an eligible host.
-    func statusKey(for host: CloudDirectoryHost) -> L10nKey {
+    func statusKey(for host: CloudDirectoryHostEntry) -> L10nKey {
         connectingHostId == host.hostId
             ? .conversationConnectionConnecting
             : .cloudHostOnline
     }
 
-    func isSwitchDisabled(for host: CloudDirectoryHost) -> Bool {
+    func isSwitchDisabled(for host: CloudDirectoryHostEntry) -> Bool {
         blocksOtherSwitches
     }
 }

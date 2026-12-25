@@ -1319,6 +1319,7 @@ mod tests {
             client_id: None,
             operation_id: None,
             turn_duration_ms: None,
+            is_work_only: false,
         };
         assert_eq!(item_state_label(&item(ItemState::Committed)), "committed");
         assert_eq!(item_state_label(&item(ItemState::Pending)), "pending");

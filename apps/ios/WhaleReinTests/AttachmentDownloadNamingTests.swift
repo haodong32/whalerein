@@ -16,21 +16,21 @@ struct AttachmentDownloadNamingTests {
         defer { try? FileManager.default.removeItem(at: root) }
 
         let bridge = try AppStateBridge.scenario("conversation.idle-ready")
-        bridge.dataDirectory = root
+        bridge.shellInstanceDirectory = root
         let session = SessionRef(hostId: "host-local", sessionId: "session-idle")
         let reference = "att-path"
-        let view = AttachmentBlockView(
+        let model = AttachmentThumbnailModel(
             bridge: bridge,
+            hostId: session.hostId,
+            sessionId: session.sessionId,
             mediaType: "application/pdf",
             name: "reports/2026/q1.pdf",
             size: 5,
             available: true,
-            attachmentRef: reference,
-            hostId: session.hostId,
-            sessionId: session.sessionId
+            attachmentRef: reference
         )
 
-        await view.download(overwrite: true)
+        await model.download(overwrite: true)
 
         var transfer: AttachmentTransfer?
         for _ in 0..<100 {
@@ -90,22 +90,22 @@ struct AttachmentDownloadNamingTests {
           "sessions": []
         }
         """)
-        bridge.dataDirectory = root
-        var view = AttachmentBlockView(
+        bridge.shellInstanceDirectory = root
+        let model = AttachmentThumbnailModel(
             bridge: bridge,
+            hostId: "host-local",
+            sessionId: "session-idle",
             mediaType: "application/pdf",
             name: "report.pdf",
             size: 5,
             available: true,
-            attachmentRef: "att-revoked",
-            hostId: "host-local",
-            sessionId: "session-idle"
+            attachmentRef: "att-revoked"
         )
-        view.beginDownloadOverride = {
+        model.beginDownloadOverride = {
             try await bridge.dispatch(.refreshShell)
         }
 
-        await view.download(overwrite: true)
+        await model.download(overwrite: true)
         for _ in 0..<100 where bridge.shell?.access != AccessState.revoked {
             try? await Task.sleep(for: .milliseconds(10))
         }

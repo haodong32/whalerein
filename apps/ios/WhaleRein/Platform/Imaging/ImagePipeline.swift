@@ -19,9 +19,43 @@ final class ImagePipeline: @unchecked Sendable {
     private static let countLimit = 256
     private static let costLimit = 24 * 1024 * 1024
 
+    /// One decode shared by every caller that asked for the same key. A class so
+    /// the owning caller can prove the table still stores *this* decode before
+    /// removing that entry.
+    private final class DecodeJob {
+        let task: Task<UIImage?, Never>
+
+        init(task: Task<UIImage?, Never>) {
+            self.task = task
+        }
+    }
+
+    /// A decode to await plus the identity state it was registered under. Only
+    /// the creator (`isOwner`) may cache the bitmap or retract the entry.
+    private struct DecodeTicket {
+        let job: DecodeJob
+        let generation: Int
+        let isOwner: Bool
+    }
+
+    /// The outcome of the initial lookup: either a cache hit, or a decode to
+    /// await.
+    private enum Lookup {
+        case cached(UIImage)
+        case decode(DecodeTicket)
+    }
+
     private let cache: NSCache<NSString, UIImage>
     private let lock = NSLock()
-    private var inFlight: [String: Task<UIImage?, Never>] = [:]
+
+    /// Advanced by `purge()`. A decode records the generation it started under
+    /// and may only cache its bitmap while that generation is still current, so
+    /// pixels decoded for an identity that has been switched or revoked can
+    /// never re-enter the cache.
+    private var generation = 0
+    private var inFlight: [String: DecodeJob] = [:]
+    private var startedDecodes = 0
+    private var joinedDecodes = 0
     private let decodeQueue = DispatchQueue(
         label: "com.whalerein.ios.image-decode",
         qos: .userInitiated,
@@ -48,10 +82,27 @@ final class ImagePipeline: @unchecked Sendable {
         }
     }
 
-    /// Drops every cached bitmap. The system memory warning calls this; tests
-    /// call it directly.
+    /// Drops every cached bitmap and fences off decodes that started before the
+    /// call.
+    ///
+    /// The system memory warning calls this, and identity exits call it so a
+    /// bitmap decoded for one identity never outlives it. The generation bump,
+    /// the pending-entry reset and the cache clear happen atomically under the
+    /// lock, so a decode that finishes after this call fails its generation
+    /// check and cannot repopulate the cache. The captured tasks are cancelled
+    /// after the lock is released so a cancellation handler cannot re-enter the
+    /// pipeline.
     func purge() {
-        cache.removeAllObjects()
+        let pending: [Task<UIImage?, Never>] = lock.withLock {
+            generation += 1
+            let tasks = inFlight.values.map(\.task)
+            inFlight.removeAll()
+            cache.removeAllObjects()
+            return tasks
+        }
+        for task in pending {
+            task.cancel()
+        }
     }
 
     /// Returns a bitmap whose longest side is at most `pointSize * scale`.
@@ -66,9 +117,18 @@ final class ImagePipeline: @unchecked Sendable {
         if let cached = cache.object(forKey: key as NSString) {
             return cached
         }
-        let task: Task<UIImage?, Never> = lock.withLock {
+
+        let lookup: Lookup = lock.withLock {
             if let existing = inFlight[key] {
-                return existing
+                joinedDecodes += 1
+                return .decode(DecodeTicket(job: existing, generation: generation, isOwner: false))
+            }
+            // A decode may have finished between the fast path above and this
+            // lock. Caching and the entry removal are atomic under this lock, so
+            // re-checking the cache here means a key is always either in
+            // `inFlight` or cached, and a caller never starts a duplicate decode.
+            if let cached = cache.object(forKey: key as NSString) {
+                return .cached(cached)
             }
             let task = Task.detached(priority: .userInitiated) { [decodeQueue] in
                 await withCheckedContinuation { continuation in
@@ -77,14 +137,69 @@ final class ImagePipeline: @unchecked Sendable {
                     }
                 }
             }
-            inFlight[key] = task
-            return task
+            let job = DecodeJob(task: task)
+            inFlight[key] = job
+            startedDecodes += 1
+            return .decode(DecodeTicket(job: job, generation: generation, isOwner: true))
         }
-        let decoded = await task.value
-        lock.withLock { inFlight[key] = nil }
-        guard let decoded, !Task.isCancelled else { return nil }
-        cache.setObject(decoded, forKey: key as NSString, cost: Self.cost(of: decoded))
-        return decoded
+
+        switch lookup {
+        case .cached(let image):
+            return image
+        case .decode(let ticket):
+            let decoded = await ticket.job.task.value
+            let identityStillCurrent = lock.withLock {
+                // Only the decode's creator retracts its own entry, so a caller
+                // waiting on a purge-fenced decode cannot delete the entry of a
+                // newer decode registered under the same key.
+                if ticket.isOwner, inFlight[key] === ticket.job {
+                    inFlight[key] = nil
+                }
+                // A purge during the decode advances the generation and cancels
+                // the task; either check alone covers the normal path, but the
+                // pair also covers a purge that lands before cancellation
+                // reaches the task. The fence gates the return as well as the
+                // cache write, so a caller that started before the purge cannot
+                // render pixels decoded for the previous identity.
+                guard ticket.generation == generation, !ticket.job.task.isCancelled else {
+                    return false
+                }
+                guard ticket.isOwner, let decoded else { return true }
+                cache.setObject(decoded, forKey: key as NSString, cost: Self.cost(of: decoded))
+                return true
+            }
+            return identityStillCurrent ? decoded : nil
+        }
+    }
+
+    /// Test-only: number of decodes this pipeline has started. Concurrent
+    /// callers sharing one key must leave this at one.
+    var startedDecodeCountForTesting: Int {
+        lock.withLock { startedDecodes }
+    }
+
+    /// Test-only: number of callers that joined an existing in-flight decode
+    /// instead of starting their own. Tests use it to prove a second caller is
+    /// really sharing the decode before purging.
+    var joinedDecodeCountForTesting: Int {
+        lock.withLock { joinedDecodes }
+    }
+
+    /// Test-only: number of registered in-flight decodes, so a test can prove
+    /// `purge()` lands while a decode is running instead of racing a timer.
+    var inFlightCountForTesting: Int {
+        lock.withLock { inFlight.count }
+    }
+
+    /// Test-only probe for the bitmap cached under this key. `NSCache` does not
+    /// expose membership, and the fence tests must prove a key is absent.
+    func cachedImageForTesting(
+        at url: URL,
+        fitting pointSize: CGFloat,
+        scale: CGFloat
+    ) -> UIImage? {
+        let maxPixel = Self.maxPixel(pointSize: pointSize, scale: scale)
+        return cache.object(forKey: Self.cacheKey(url: url, maxPixel: maxPixel) as NSString)
     }
 
     private static func maxPixel(pointSize: CGFloat, scale: CGFloat) -> Int {

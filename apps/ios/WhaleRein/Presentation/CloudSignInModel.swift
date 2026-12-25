@@ -1,18 +1,21 @@
-// Cloud sign-in and directory presentation model.
+// Cloud sign-in and directory presentation.
 //
-// The official hosted page is opened in `ASWebAuthenticationSession`; this
-// model never renders credential fields. Core performs the authorization-code
-// exchange and owns attempt state, so the model only drives presentation and
-// fences callbacks against the AppRuntime activation that created it.
+// Core owns the whole Cloud domain: the native attempt, the verified account,
+// the directory landing rule, directory freshness, the quota-retry sequence and
+// the authorization-failure account reset. This model owns only the
+// `ASWebAuthenticationSession` glue, sheet/dismissal state, localized error
+// mapping and one-shot user intents. It reads Core's generated `CloudSnapshot`
+// directly; no Swift Cloud mirror type sits in between.
 
 import Foundation
 import Observation
+import WhaleReinMobile
 
 @MainActor
 @Observable
 final class CloudSignInModel {
     let fence: CloudSignInFence
-    let service: any CloudAccountService
+    let bridge: AppStateBridge
     private let authenticator: any CloudWebAuthenticator
     /// AppRuntime supplies the live activation check. Tests can flip it to model
     /// a switch that happened while the system sheet was open.
@@ -21,97 +24,77 @@ final class CloudSignInModel {
     /// Called only after Core confirmed the computer grant (or for an already
     /// authorized computer). It must never run for an eligible row alone.
     var onOpenHost: ((String) -> Void)?
-    /// Called after a local sign-out or a confirmed remote revocation.
+    /// Called after Core ended the signed-in account (local sign-out, confirmed
+    /// revocation or an authorization failure Core resolved).
     var onSignedOut: (() -> Void)?
 
-    private(set) var state = CloudState()
+    /// Core's projected Cloud state, updated through `syncProjection()` /
+    /// `reconcileAccountReset()` so fenced or revoked background pushes cannot
+    /// overwrite the active presentation underneath a flow.
+    private(set) var projection: CloudSnapshot
 
-    var phase: CloudSignInPhase { state.phase }
-    var directory: CloudDirectoryState { state.directory }
-    var errorCode: AppErrorCode? { state.errorCode }
-    var directoryErrorKey: L10nKey? {
-        errorCode.map { L10nKey.errorKey(for: $0) }
-    }
-    var logoutPending: Bool { state.logoutPending }
-    var isAuthPresented: Bool { state.authPresented }
-    var wasCancelled: Bool { state.wasCancelled }
-    var isRefreshingDirectory: Bool { state.directoryRefreshing }
-    /// The visible directory rows come from the last successful read. A failed
-    /// refresh retains them for context, but open/connect must not act on them.
-    var isDirectoryFresh: Bool { state.directoryFresh }
+    /// Localized presentation of the last dispatch failure. Core's own scoped
+    /// error stays in the projection for diagnostics.
+    var errorCode: ErrorCode?
+    /// The system authentication sheet is on screen.
+    var authPresented = false
+    /// The last attempt ended because the user cancelled the sheet.
+    private(set) var wasCancelled = false
 
-    func apply(_ event: CloudEvent) {
-        state = CloudReduce.reduce(state, event)
-    }
-    /// Set by an explicit local sign-out so the next primary sign-in opens a
-    /// clean provider sheet instead of resuming the previous account.
-
-    var isConnectingHostId: String? { state.connectingHostId }
-    /// Host auto-opened or auto-connected by the latest restore/sign-in
-    /// directory load. Cold-start restore prefers this over stale shell
-    /// last-session/default fallbacks.
-    var autoOpenedHostId: String?
-    /// Invalidates in-flight connect and directory work across sign-in,
-    /// sign-out, and account-revocation boundaries.
-    var connectionEpoch: UInt64 = 0
-    /// Only the newest directory read may publish its loading, data or error
-    /// state. A superseded read returning late must not overwrite it.
-    var directoryGeneration: UInt64 = 0
-    /// Only the newest signed-in device read may publish its list, loading or
-    /// error state. Revocation-triggered refreshes share this fence with plain
-    /// refreshes so a slow pre-revoke list cannot resurrect a revoked device.
-    var devicesGeneration: UInt64 = 0
-    /// Invalidates an in-flight auto-connect when the user asks to see all hosts.
-    var autoConnectGeneration: UInt64 = 0
-    /// Invalidates a pending connect's open callback after an explicit open.
-    var hostOpenGeneration: UInt64 = 0
-    /// Non-nil while automatically connecting the sole online host right after sign-in.
-    var autoConnectingHostName: String?
-    /// Guards auto-routing so a failed auto-connect falls back to the picker without looping.
-    var hasAttemptedAutoRoute = false
-    /// True while the system sheet owns the attempt. A completion that races a
-    /// local cancellation is ignored rather than completing the old attempt.
-    private var isAuthenticationActive = false
-    /// OAuth state of the currently authorizing attempt; app-URL callbacks must
-    /// match it instead of completing a newer attempt.
-    private var activeCallbackState: String?
     var isSigningOut = false
-    /// Last local sign-out failure. Kept separate from `state.errorCode` so a
-    /// directory/connect error is not presented as a sign-out error.
-    private(set) var signOutErrorCode: AppErrorCode?
+    /// Last sign-out failure. Kept separate from `errorCode` so a directory or
+    /// connect error is not presented as a sign-out error.
+    var signOutErrorCode: ErrorCode?
     var signOutErrorKey: L10nKey? {
-        signOutErrorCode.map { L10nKey.errorKey(for: $0, surface: .cloudService) }
+        signOutErrorCode.map { $0.errorKey(surface: .cloudService) }
     }
 
-    /// Registered client devices in the signed-in Cloud workspace.
-    var devices: [CloudClientDevice] = []
-    var deviceLimit: UInt32 = 0
-    var activeDeviceCount: UInt32 = 0
-    var isLoadingDevices = false
-    var revokingDeviceId: String?
-    var devicesErrorCode: AppErrorCode?
-    /// The signed-in device read never talks to a Host; render Cloud wording
-    /// (reachability, ended session) instead of the shared Host mapping.
-    var devicesErrorKey: L10nKey? {
-        devicesErrorCode.map { L10nKey.errorKey(for: $0, surface: .cloudService) }
-    }
-    var isPresentingDevicesSheet = false
-    var pendingConnectHostAfterDeviceRemoval: CloudDirectoryHost?
-    var removingHostId: String?
+    /// Host auto-opened or auto-connected by the latest landing decision.
+    /// Cold-start restore prefers this over stale shell last-session/default
+    /// fallbacks. The runtime reads it to route the launched Host, so it stays
+    /// on the parent even though `CloudDirectoryModel` performs the landing.
+    var autoOpenedHostId: String?
+    /// Auto-connect (or device-removal retry) progress label.
+    var autoConnectingHostName: String?
+
+    /// Directory, landing and device-sheet presentation. The signed-in screens
+    /// read this child model; the parent composes it and keeps the sign-in
+    /// state machine and the session routing flags.
+    let directory: CloudDirectoryModel
+
+    /// Transient OAuth phase owned by the system-sheet glue. When nil the phase
+    /// comes straight from Core's projection.
+    var transientPhase: CloudSignInPhase?
+    /// True while the system sheet owns the attempt. A completion that races a
+    /// local cancellation is ignored instead of completing the old attempt.
+    private var isAuthenticationActive = false
 
     init(
-        service: any CloudAccountService,
+        bridge: AppStateBridge,
         fence: CloudSignInFence,
         authenticator: (any CloudWebAuthenticator)? = nil,
         fenceIsCurrent: @escaping @MainActor () -> Bool = { true }
     ) {
-        self.service = service
+        self.bridge = bridge
         self.fence = fence
         self.authenticator = authenticator ?? WebAuthenticationSessionRunner()
         self.fenceIsCurrent = fenceIsCurrent
+        self.projection = bridge.cloudProjection
+        self.directory = CloudDirectoryModel()
+        self.directory.attach(owner: self)
     }
 
-    var account: CloudAccount? { phase.account }
+    // MARK: - Projection
+    var phase: CloudSignInPhase {
+        if let transientPhase { return transientPhase }
+        guard projection.phase == .signedIn, let account = projection.account else {
+            return .signedOut
+        }
+        return .signedIn(account)
+    }
+
+    var account: CloudAccountProfile? { projection.account }
+    var isSignedIn: Bool { phase.isSignedIn }
     var isBusy: Bool {
         switch phase {
         case .starting, .authorizing, .completing, .restoring:
@@ -120,317 +103,303 @@ final class CloudSignInModel {
             return false
         }
     }
+    /// Core could not confirm the remote sign-out; it retries on the next call.
+    var logoutPending: Bool { projection.logoutPending }
+    /// Cloud environment Core resolved from the opened instance.
+    var environment: String { projection.environment }
+    var isAuthPresented: Bool { authPresented }
 
     func stillCurrent() -> Bool {
         fenceIsCurrent()
     }
 
-    func beginConnectionEpoch() {
-        connectionEpoch &+= 1
-        autoConnectGeneration &+= 1
-        directoryGeneration &+= 1
+    /// Reconcile Core's projection. Returns true when Core ended the
+    /// signed-in account, clearing local presentation and firing `onSignedOut`
+    /// exactly once.
+    @discardableResult
+    func reconcileAccountReset(dismissDevicesSheet: Bool = false) -> Bool {
+        guard syncProjection() else { return false }
+        if dismissDevicesSheet {
+            directory.isPresentingDevicesSheet = false
+        }
+        onSignedOut?()
+        return true
     }
 
-    func connectionIsCurrent(epoch: UInt64, account: CloudAccount) -> Bool {
-        stillCurrent() && connectionEpoch == epoch && phase.account == account
+    /// Re-read Core's projection without firing `onSignedOut` (used when the
+    /// caller itself handles the sign-out transition).
+    @discardableResult
+    func syncProjection() -> Bool {
+        let hadAccount = projection.account != nil
+        projection = bridge.cloudProjection
+        guard hadAccount, projection.account == nil else { return false }
+        clearSessionPresentation()
+        return true
+    }
+
+    /// Reset every session-scoped presentation flag. Core owns the session and
+    /// the device retry; this only clears the UI.
+    func clearSessionPresentation() {
+        if isAuthenticationActive {
+            // An authorization sheet must not outlive the session it belongs to.
+            authenticator.cancel()
+        }
+        transientPhase = nil
+        isAuthenticationActive = false
+        authPresented = false
+        signOutErrorCode = nil
+        isSigningOut = false
+        autoOpenedHostId = nil
+        autoConnectingHostName = nil
+        directory.clearSessionPresentation()
     }
 
     // MARK: - Restore
 
-    /// Restores only the locally retained session, then verifies it against
-    /// Cloud. A revoked session leaves no signed-in state.
+    /// Restores the locally retained session and verifies it against Cloud.
     ///
     /// `allowAutoRoute` gates the landing decision after the directory loads.
-    /// Launch/sign-in restores auto-open or auto-connect a sole online Host;
-    /// recovery after a local identity reset passes `false` so the user picks
-    /// the computer to connect again instead of retrying the connect that just
-    /// hit the revocation.
+    /// Launch/sign-in restores act on Core's landing rule; recovery after a
+    /// local identity reset passes `false` so the user picks the computer to
+    /// connect again instead of retrying the connect that just hit the
+    /// revocation.
     func restore(allowAutoRoute: Bool = true) async {
-        guard phase == .signedOut else { return }
-        signOutErrorCode = nil
+        // Idempotent: a model seeded from an already signed-in projection still
+        // verifies the retained session and refreshes the directory.
+        guard transientPhase == nil else { return }
+        errorCode = nil
         autoOpenedHostId = nil
-        beginConnectionEpoch()
-        let epoch = connectionEpoch
-        // A retry after an unavailable Keychain must clear the previous failure;
-        // otherwise a successfully restored account would still render the old
-        // error guidance.
-        state.errorCode = nil
-        apply(.restoreStarted)
+        transientPhase = .restoring
         do {
-            let status = try await service.cloudStatus()
-            guard stillCurrent(), connectionEpoch == epoch else { return }
-            state.errorCode = nil
-            apply(.restored(account: status.account, logoutPending: status.logoutPending))
-            guard status.account != nil else { return }
+            try await bridge.cloudStatus()
+            guard stillCurrent() else { return }
+            transientPhase = nil
+            if reconcileAccountReset() { return }
+            guard projection.phase == .signedIn else { return }
             // Verify the retained session before resolving the directory, so a
-            // revoked session can never auto-open or auto-connect a computer
-            // before Cloud rejects it.
+            // revoked session can never auto-open or auto-connect a computer.
             await verifySession()
-            guard stillCurrent(), connectionEpoch == epoch, phase.isSignedIn else { return }
-            await loadDirectory(allowAutoRoute: allowAutoRoute)
+            guard stillCurrent(), projection.phase == .signedIn else { return }
+            await directory.loadDirectory(allowAutoRoute: allowAutoRoute)
         } catch {
-            guard stillCurrent(), connectionEpoch == epoch else { return }
-            let code = Self.code(for: error)
-            if Self.isAuthorizationFailure(code) {
-                apply(.sessionRevoked)
-                onSignedOut?()
-            } else {
-                apply(.restoreFailed(code))
-            }
+            guard stillCurrent() else { return }
+            transientPhase = nil
+            if reconcileAccountReset() { return }
+            guard projection.phase != .signedIn else { return }
+            errorCode = Self.code(for: error)
         }
     }
 
     /// Recovery after a local identity reset on a Cloud installation.
     ///
     /// Core's `ForgetLocalDevice` clears pairing and the revoked block while
-    /// keeping the Cloud account signed in. The model must drop any stale
-    /// signed-in directory, revoked error or pending sign-out presentation and
-    /// restore the retained account from Core. The directory loads without
+    /// keeping the Cloud account signed in. The model drops stale presentation
+    /// and restores the retained account from Core. The directory loads without
     /// auto-routing (see `restore(allowAutoRoute:)`).
     func resumeAfterDeviceReset() async {
-        resetSessionTransientState(cancelAuth: true, advanceEpoch: true)
-        apply(.signedOutLocally(pending: false))
+        clearSessionPresentation()
         await restore(allowAutoRoute: false)
     }
 
     /// Reset the transient state a shell-seeded cold-start restore owns.
     ///
-    /// Returns false when the model already owns a phase (an explicit sign-in or
-    /// restore is in flight); the shell projection must never overwrite it.
+    /// Returns false when the model already owns a phase (an explicit sign-in,
+    /// restore or signed-in session); the shell projection must never overwrite
+    /// it.
     func prepareForShellRestore() -> Bool {
-        guard phase == .signedOut, !isSigningOut else { return false }
-        signOutErrorCode = nil
+        guard transientPhase == nil, !isSigningOut else { return false }
+        errorCode = nil
         autoOpenedHostId = nil
-        hasAttemptedAutoRoute = false
-        activeCallbackState = nil
         isAuthenticationActive = false
-        state.errorCode = nil
-        beginConnectionEpoch()
+        authPresented = false
         return true
     }
 
-    /// Explicit refresh of the directory. Never changes the signed-in account.
-    func refreshDirectory() async {
-        await loadDirectory()
+    /// Seed the presentation from Core's pushed projection.
+    ///
+    /// The cache-first Bootstrap publish already carries the retained account,
+    /// so this performs no network read. `allowAutoRoute` lets a caller that has
+    /// verified the session act on Core's landing rule.
+    func applyShellRestore(allowAutoRoute: Bool = false) async {
+        guard prepareForShellRestore() else { return }
+        if reconcileAccountReset() { return }
+        guard projection.phase == .signedIn, allowAutoRoute else { return }
+        await directory.land()
     }
 
-    /// Verifies the retained session against Cloud. Offline failures keep the
-    /// local session; an authorization failure exits it.
+    /// Apply a newer pushed Cloud projection without reading the network.
+    func applyShellDirectory() {
+        guard !isSigningOut else { return }
+        _ = reconcileAccountReset()
+    }
+
+    /// Verifies the retained session against Cloud. An offline failure keeps the
+    /// local session (Core keeps the account); a session loss surfaces as a
+    /// signed-out projection and Core owns the reset.
     func verifySession() async {
-        guard case .signedIn(let currentAccount) = phase else { return }
-        let epoch = connectionEpoch
+        guard projection.phase == .signedIn else { return }
         do {
-            let account = try await service.cloudRefreshStatus()
-            guard stillCurrent(),
-                  connectionEpoch == epoch,
-                  phase.account == currentAccount
-            else { return }
-            apply(.sessionVerified(account))
+            try await bridge.cloudRefreshStatus()
+            guard stillCurrent() else { return }
+            _ = reconcileAccountReset()
         } catch {
-            let code = Self.code(for: error)
-            guard Self.isAuthorizationFailure(code) else { return }
-            guard stillCurrent(),
-                  connectionEpoch == epoch,
-                  phase.account == currentAccount
-            else { return }
-            endAuthorizedSession()
+            guard stillCurrent() else { return }
+            // A verification failure that Core answers with a signed-out
+            // projection is a real session end; any other failure keeps the
+            // retained session and is repaired by the next directory read.
+            _ = reconcileAccountReset()
         }
     }
 
     // MARK: - Sign-in
 
-    /// Every sign-in starts from a clean system sheet. There is one signed-out
-    /// state, one button, and no silent reuse of the provider's previous
-    /// account.
+    /// Every sign-in starts from a clean system sheet, one button, no account reuse.
     func signIn() async {
-        guard !isBusy, phase == .signedOut else { return }
-        signOutErrorCode = nil
+        guard !isBusy, projection.phase != .signedIn else { return }
+        errorCode = nil
+        wasCancelled = false
+        authPresented = false
         autoOpenedHostId = nil
-        hasAttemptedAutoRoute = false
-        autoConnectingHostName = nil
-        activeCallbackState = nil
-        resetDeviceManagementState()
-        beginConnectionEpoch()
-        let epoch = connectionEpoch
-        apply(.signInStarted)
+        transientPhase = .starting
         do {
-            let attempt = try await service.cloudAuthStart()
-            guard stillCurrent(), connectionEpoch == epoch, phase == .starting else {
-                if phase == .signedOut {
-                    await service.cloudAuthCancel()
-                }
+            let attempt = try await bridge.cloudAuthStart()
+            guard stillCurrent(), transientPhase == .starting else {
+                await bridge.cloudAuthCancel()
                 return
             }
-            guard let callbackState = Self.callbackState(attempt.url) else {
-                await service.cloudAuthCancel()
-                guard stillCurrent(), connectionEpoch == epoch, phase == .starting else {
-                    return
-                }
-                apply(.signInFailed(.security))
+            guard let url = URL(string: attempt.url) else {
+                await bridge.cloudAuthCancel()
+                transientPhase = nil
+                errorCode = .unavailable
                 return
             }
-            activeCallbackState = callbackState
-            apply(.authorizing)
+            transientPhase = .authorizing
+            authPresented = true
             isAuthenticationActive = true
             authenticator.authenticate(
-                url: attempt.url,
+                url: url,
                 callbackURLScheme: CloudSignInModel.callbackScheme,
                 ephemeral: true
             ) { [weak self] callbackURL, error in
                 Task { @MainActor [weak self] in
-                    await self?.authenticationDidFinish(
-                        callbackURL: callbackURL,
-                        error: error,
-                        epoch: epoch
-                    )
+                    await self?.authenticationDidFinish(callbackURL: callbackURL, error: error)
                 }
             }
         } catch {
-            guard stillCurrent(), connectionEpoch == epoch, phase == .starting else { return }
-            apply(.signInFailed(Self.code(for: error)))
+            guard stillCurrent() else { return }
+            transientPhase = nil
+            errorCode = Self.code(for: error)
         }
     }
 
     /// Cancels an in-flight system sheet and the Core attempt.
     func cancelSignIn() async {
-        guard !phase.isSignedIn else { return }
+        guard projection.phase != .signedIn else { return }
         isAuthenticationActive = false
-        activeCallbackState = nil
+        authPresented = false
         authenticator.cancel()
-        beginConnectionEpoch()
-        let epoch = connectionEpoch
-        apply(.authSheetDismissed)
-        await service.cloudAuthCancel()
-        guard stillCurrent(), connectionEpoch == epoch, !phase.isSignedIn else { return }
-        apply(.signInCancelled)
+        transientPhase = nil
+        wasCancelled = true
+        await bridge.cloudAuthCancel()
+        guard stillCurrent() else { return }
+        _ = syncProjection()
     }
 
     /// App-level deep-link entry. `ASWebAuthenticationSession` normally invokes
     /// the completion handler directly; this path exists for a callback that
-    /// arrives through the app URL handler. A callback for an unrelated link or
-    /// a replaced activation is ignored.
+    /// arrives through the app URL handler.
+    ///
+    /// Every Cloud callback is forwarded: Core owns the OAuth `state` check and
+    /// rejects a callback that does not match the pending attempt.
     func receiveCallback(_ url: URL) async {
         guard Self.isCloudCallback(url) else { return }
-        guard stillCurrent() else { return }
-        guard phase == .authorizing else { return }
-        guard let activeCallbackState,
-              Self.callbackState(url) == activeCallbackState
-        else { return }
-        // The URL-handler path takes ownership of this attempt. Retire the
-        // system session so its later completion cannot cancel or fail the
-        // now-signed-in account.
+        guard stillCurrent(), transientPhase == .authorizing else { return }
         isAuthenticationActive = false
         authenticator.cancel()
-        apply(.authSheetDismissed)
-        await complete(callbackURL: url, epoch: connectionEpoch)
+        authPresented = false
+        await complete(callbackURL: url)
     }
 
-    private func authenticationDidFinish(
-        callbackURL: URL?,
-        error: Error?,
-        epoch: UInt64
-    ) async {
+    private func authenticationDidFinish(callbackURL: URL?, error: Error?) async {
         guard isAuthenticationActive,
               stillCurrent(),
-              connectionEpoch == epoch,
-              phase == .authorizing
+              transientPhase == .authorizing
         else { return }
         isAuthenticationActive = false
-        apply(.authSheetDismissed)
-        if let callbackURL,
-           Self.callbackState(callbackURL) != activeCallbackState {
-            await service.cloudAuthCancel()
-            guard stillCurrent(), connectionEpoch == epoch else { return }
-            apply(.signInFailed(.security))
-            return
-        }
+        authPresented = false
         if let error {
-            await service.cloudAuthCancel()
-            guard stillCurrent(), connectionEpoch == epoch else { return }
+            await bridge.cloudAuthCancel()
+            guard stillCurrent() else { return }
+            transientPhase = nil
             if cloudAuthenticationWasCancelled(error) {
-                apply(.signInCancelled)
+                wasCancelled = true
             } else {
-                apply(.signInFailed(.unavailable))
+                errorCode = .unavailable
             }
             return
         }
         guard let callbackURL, Self.isCloudCallback(callbackURL) else {
-            await service.cloudAuthCancel()
-            guard stillCurrent(), connectionEpoch == epoch else { return }
-            apply(.signInFailed(.security))
+            await bridge.cloudAuthCancel()
+            guard stillCurrent() else { return }
+            transientPhase = nil
+            errorCode = .unauthorized
             return
         }
-        await complete(callbackURL: callbackURL, epoch: epoch)
+        await complete(callbackURL: callbackURL)
     }
 
-    private func complete(callbackURL: URL, epoch: UInt64) async {
-        guard stillCurrent(),
-              connectionEpoch == epoch,
-              phase == .authorizing,
-              let activeCallbackState,
-              Self.callbackState(callbackURL) == activeCallbackState
-        else { return }
-        apply(.completionStarted)
+    private func complete(callbackURL: URL) async {
+        guard stillCurrent(), transientPhase == .authorizing else { return }
+        transientPhase = .completing
         do {
-            let account = try await service.cloudAuthComplete(callbackURL: callbackURL)
-            guard stillCurrent(),
-                  connectionEpoch == epoch,
-                  phase == .completing
-            else { return }
-            apply(.completed(account))
-            await loadDirectory(allowAutoRoute: true)
+            try await bridge.cloudAuthComplete(callbackURL: callbackURL)
+            guard stillCurrent(), transientPhase == .completing else { return }
+            transientPhase = nil
+            if reconcileAccountReset() { return }
+            guard projection.phase == .signedIn else { return }
+            await directory.loadDirectory(allowAutoRoute: true)
         } catch {
-            guard stillCurrent(),
-                  connectionEpoch == epoch,
-                  phase == .completing
-            else { return }
-            apply(.completionFailed(Self.code(for: error)))
+            guard stillCurrent(), transientPhase == .completing else { return }
+            transientPhase = nil
+            if reconcileAccountReset() { return }
+            guard projection.phase != .signedIn else { return }
+            errorCode = Self.code(for: error)
         }
     }
 
     // MARK: - Sign-out
 
-    /// Marks the locally retained account signed out after a scoped app-session
-    /// revocation. Core already owns the pending remote sign-out record, so this
-    /// only clears presentation; it never issues a second revocation.
-    func markSignedOutLocally(pending: Bool) {
-        resetSessionTransientState(cancelAuth: true, advanceEpoch: true)
-        apply(.signedOutLocally(pending: pending))
+    /// Follow Core's authoritative signed-out projection from the runtime's
+    /// auth-change hook. Core already reset the account; `pending` is only kept
+    /// for the call site because `logoutPending` is projected.
+    func markSignedOutLocally(pending _: Bool) {
+        isAuthenticationActive = false
+        authenticator.cancel()
+        clearSessionPresentation()
+        _ = syncProjection()
     }
 
     /// Local sign-out. `logoutPending` records that Cloud could not confirm the
     /// remote revocation; Core retries it on the next account request.
     func signOut() async {
-        guard case .signedIn = phase, !isSigningOut else { return }
+        guard projection.phase == .signedIn, !isSigningOut else { return }
         isSigningOut = true
         signOutErrorCode = nil
         defer { isSigningOut = false }
-        activeCallbackState = nil
-        beginConnectionEpoch()
-        let epoch = connectionEpoch
         autoOpenedHostId = nil
+        autoConnectingHostName = nil
         do {
-            let complete = try await service.cloudSignOut()
-            guard stillCurrent(),
-                  connectionEpoch == epoch,
-                  case .signedIn = phase
-            else { return }
-            resetSessionTransientState()
-            apply(.signedOut(pending: !complete))
+            try await bridge.cloudSignOut()
+            guard stillCurrent() else { return }
+            let ended = syncProjection()
+            guard ended || projection.phase != .signedIn else { return }
             onSignedOut?()
         } catch {
-            guard stillCurrent(),
-                  connectionEpoch == epoch,
-                  case .signedIn = phase
-            else { return }
-            let code = Self.code(for: error)
-            if Self.isAuthorizationFailure(code) {
-                endAuthorizedSession()
-            } else {
-                autoConnectingHostName = nil
-                signOutErrorCode = code
-                apply(.errorRaised(code))
-            }
+            guard stillCurrent() else { return }
+            if reconcileAccountReset() { return }
+            guard projection.phase == .signedIn else { return }
+            // Core kept the account: the remote sign-out failed transiently.
+            signOutErrorCode = Self.code(for: error)
         }
     }
 
@@ -444,52 +413,7 @@ final class CloudSignInModel {
             && url.path == "/callback"
     }
 
-    static func code(for error: Error) -> AppErrorCode {
-        (error as? SessionServiceError)?.code ?? .internalError
-    }
-
-    static func isAuthorizationFailure(_ code: AppErrorCode) -> Bool {
-        // Only session loss ends the signed-in Cloud state. A pairing
-        // authorization expiry (`.authorizationExpired`) is a connect/pairing
-        // failure: Core keeps the account signed in and the user can request a
-        // fresh pairing.
-        code == .security || code == .revoked
-    }
-
-    private static func callbackState(_ url: URL) -> String? {
-        URLComponents(url: url, resolvingAgainstBaseURL: false)?
-            .queryItems?
-            .first(where: { $0.name == "state" })?
-            .value
-    }
-
-    /// Single reset boundary for all session-scoped transient UI/presentation
-    /// state so sign-out, revocation, and local identity reset cannot drift or
-    /// leave stale flags behind.
-    private func resetSessionTransientState(
-        cancelAuth: Bool = false,
-        advanceEpoch: Bool = false
-    ) {
-        if cancelAuth {
-            isAuthenticationActive = false
-            authenticator.cancel()
-        }
-        signOutErrorCode = nil
-        isSigningOut = false
-        autoOpenedHostId = nil
-        hasAttemptedAutoRoute = false
-        autoConnectingHostName = nil
-        activeCallbackState = nil
-        resetDeviceManagementState()
-        if advanceEpoch {
-            beginConnectionEpoch()
-        }
-    }
-
-    func endAuthorizedSession() {
-        guard case .signedIn = phase else { return }
-        resetSessionTransientState()
-        apply(.sessionRevoked)
-        onSignedOut?()
+    static func code(for error: Error) -> ErrorCode {
+        error.coreErrorCode
     }
 }

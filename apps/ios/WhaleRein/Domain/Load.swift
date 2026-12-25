@@ -4,12 +4,13 @@
 // "loading" and "failed" at the same time and no parallel error field exists.
 
 import Foundation
+import WhaleReinMobile
 
 enum Load<Value: Equatable & Sendable>: Equatable, Sendable {
     case idle
     case loading
     case loaded(Value)
-    case failed(AppErrorCode)
+    case failed(ErrorCode)
 
     var value: Value? {
         if case .loaded(let value) = self { return value }
@@ -21,7 +22,7 @@ enum Load<Value: Equatable & Sendable>: Equatable, Sendable {
         return false
     }
 
-    var error: AppErrorCode? {
+    var error: ErrorCode? {
         if case .failed(let code) = self { return code }
         return nil
     }

@@ -8,7 +8,6 @@ struct ComposerView: View {
     let hostId: String
     let sessionId: String
     var isCached: Bool = false
-    let defaultRunningDelivery: AppDeliveryChoice
     @Binding var focused: Bool
 
     @State private var showsOptions = false
@@ -48,17 +47,13 @@ struct ComposerView: View {
             && conversation?.history.cached == false
             && conversation?.availability == .live
     }
+    /// Core's projected delivery modes. The shell never re-derives them: Core
+    /// applies the instance's running preference and the idle start rule.
     private var runningDelivery: AppDeliveryChoice {
-        AppStateBridge.resolveRunningDelivery(
-            choices: conversation?.delivery.choices ?? [.queue],
-            defaultRunningDelivery: defaultRunningDelivery,
-            defaultChoice: conversation?.delivery.defaultChoice
-        )
+        conversation?.delivery.running ?? .queue
     }
     private var idleDelivery: AppDeliveryChoice {
-        let choices = conversation?.delivery.choices ?? [.send]
-        if choices.contains(.send) { return .send }
-        return conversation?.delivery.defaultChoice ?? choices.first ?? .queue
+        conversation?.delivery.idle ?? .send
     }
     private var canAct: Bool {
         guard !bridge.isSending(hostId: hostId, sessionId: sessionId), !isOffline, hasText else {
@@ -165,7 +160,7 @@ struct ComposerView: View {
             guard let error = conversation.error else {
                 return L10nKey.conversationConnectionTerminal.string
             }
-            return L10nKey.errorKey(for: AppStateBridge.appErrorCode(error.code)).string
+            return error.code.errorKey.string
         default:
             return L10nKey.conversationConnectionOffline.string
         }

@@ -2,8 +2,10 @@
 // directory list. Cancel/Create live in the navigation bar; there is no sticky
 // bottom bar, no Advanced section, and no duplicate quick-create path.
 //
-// Sections and submission live in `SessionCreateView+AgentSection.swift`,
-// `+DirectorySection.swift`, and `+Submit.swift` to keep the file thin.
+// The Agent and directory sections live in `SessionCreateAgentSectionView` and
+// `SessionCreateDirectorySectionView`, the confirmation action in
+// `SessionCreateSubmitButtonView`, and every seeding/validation/submission
+// decision in `Presentation/SessionCreatePresentation.swift`.
 
 import SwiftUI
 import WhaleReinMobile
@@ -30,6 +32,10 @@ struct SessionCreateLifecycle: Equatable, Sendable {
 struct SessionCreateView: View {
     @Environment(\.dismiss) var dismiss
 
+    /// Folder choice for the sheet; also the type `directory` holds.
+    typealias DirectoryChoice = SessionCreateDirectoryChoice
+    typealias AgentOption = SessionCreateAgentOption
+
     let hostId: String
     let bridge: AppStateBridge?
     /// Open the confirmed created session by identity; Core resolves its
@@ -46,7 +52,7 @@ struct SessionCreateView: View {
     var lifecycleIsCurrent: ((SessionCreateLifecycle) -> Bool)?
 
     @State var agentId: String?
-    @State var directory: DirectoryChoice
+    @State var directory: SessionCreateDirectoryChoice
     @State var showsCustomPath = false
     @State var draftPath = ""
     @State var showsPathRequired = false
@@ -56,19 +62,6 @@ struct SessionCreateView: View {
     #if DEBUG
     var createOverride: ((String, SessionCreateRequest) async -> String?)?
     #endif
-    @FocusState var customPathFocused: Bool
-
-    enum DirectoryChoice: Equatable {
-        case recent(String)
-        case agentDefault
-        case custom(String)
-    }
-
-    struct AgentOption: Identifiable, Equatable {
-        let id: String
-        let name: String
-        let isOnline: Bool
-    }
 
     init(
         hostId: String,
@@ -88,10 +81,13 @@ struct SessionCreateView: View {
         self.lifecycleIsCurrent = lifecycleIsCurrent
 
         let onlineIds = Self.onlineAgentIds(bridge: bridge, hostId: hostId)
-        let remembered = SessionCreateMemory.load(hostId: hostId)
+        // Core owns the remembered create choice per instance and Host. A sheet
+        // opened for another Host, or one whose list has not loaded yet, gets
+        // no memory and falls back to the Agent heuristics below.
+        let rememberedAgent = bridge?.createAgentId(for: hostId)
         let resolved = Self.resolveAgentId(
             selected: bridge?.sessionHostId == hostId ? bridge?.agentFilter : nil,
-            initial: initialAgentId ?? remembered?.agentId,
+            initial: initialAgentId ?? rememberedAgent,
             onlineAgentIds: onlineIds
         )
         _agentId = State(initialValue: resolved)
@@ -99,26 +95,33 @@ struct SessionCreateView: View {
         let recentCwds = bridge?
             .recentWorkspaces(for: hostId, prioritizing: resolved)
             .map(\.cwd) ?? []
-        let rememberedChoice = SessionCreateMemory.resolveDirectory(
-            remembered: remembered,
-            explicitCwd: initialCwd,
-            recentCwds: recentCwds
+        _directory = State(
+            initialValue: SessionCreatePresentation.resolveDirectory(
+                initialCwd: initialCwd,
+                rememberedCwd: bridge?.createCwd(for: hostId),
+                rememberedAgentDefault: bridge?.createCwdExplicitDefault(for: hostId) ?? false,
+                recentCwds: recentCwds
+            )
         )
-        switch rememberedChoice {
-        case .folder(let cwd):
-            _directory = State(initialValue: recentCwds.contains(cwd) ? .recent(cwd) : .custom(cwd))
-        case .agentDefault:
-            _directory = State(initialValue: .agentDefault)
-        }
     }
 
     var body: some View {
         NavigationStack {
             Form {
                 if showsAgentSection {
-                    agentSection
+                    SessionCreateAgentSectionView(
+                        options: agentOptions,
+                        selectedAgentId: effectiveAgentId,
+                        onSelect: { agentId = $0 }
+                    )
                 }
-                directorySection
+                SessionCreateDirectorySectionView(
+                    workspaces: recentWorkspaces,
+                    directory: directory,
+                    onSelectRecent: { directory = .recent($0) },
+                    onSelectAgentDefault: { directory = .agentDefault },
+                    onOpenCustomPath: openCustomPath
+                )
             }
             .navigationTitle(L10nKey.sessionsCreateTitle.key)
             .inlineNavigationTitle()
@@ -131,19 +134,12 @@ struct SessionCreateView: View {
                     }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button {
+                    SessionCreateSubmitButtonView(
+                        isSubmitting: isSubmitting,
+                        canSubmit: canSubmit
+                    ) {
                         Task { await submit() }
-                    } label: {
-                        if isSubmitting {
-                            ProgressView()
-                                .controlSize(.small)
-                        } else {
-                            Text(L10nKey.sessionsCreateAction.key)
-                                .fontWeight(.semibold)
-                        }
                     }
-                    .disabled(!canSubmit)
-                    .accessibilityIdentifier("create.submit")
                 }
             }
             .task { await loadSupportIfNeeded() }
@@ -162,8 +158,135 @@ struct SessionCreateView: View {
             .presentationDragIndicator(.visible)
             .onDisappear { submission.cancel() }
             .sheet(isPresented: $showsCustomPath) {
-                customPathSheet
+                SessionCreateCustomPathSheetView(
+                    draftPath: $draftPath,
+                    showsPathRequired: $showsPathRequired,
+                    onApply: applyCustomPath
+                )
             }
         }
+    }
+
+    // MARK: - Derived selection
+
+    var agentOptions: [SessionCreateAgentOption] {
+        SessionCreatePresentation.agentOptions(bridge: bridge, hostId: hostId)
+    }
+
+    var effectiveAgentId: String? {
+        SessionCreatePresentation.effectiveAgentId(selected: agentId, options: agentOptions)
+    }
+
+    /// Hidden only when the Host exposes exactly one, online Agent.
+    var showsAgentSection: Bool {
+        SessionCreatePresentation.showsAgentSection(agentOptions)
+    }
+
+    var agentSubtitle: String? {
+        SessionCreatePresentation.agentSubtitle(
+            options: agentOptions,
+            hostName: bridge?.host(hostId)?.displayName
+        )
+    }
+
+    var recentWorkspaces: [WorkspaceSummaryView] {
+        guard let bridge else { return [] }
+        return bridge.recentWorkspaces(for: hostId, prioritizing: effectiveAgentId)
+    }
+
+    var canSubmit: Bool {
+        SessionCreatePresentation.canSubmit(
+            isSubmitting: isSubmitting,
+            bridge: bridge,
+            hostId: hostId,
+            effectiveAgentId: effectiveAgentId,
+            directory: directory
+        )
+    }
+
+    // MARK: - Custom path
+
+    func openCustomPath() {
+        draftPath = SessionCreatePresentation.customPathSeed(
+            directory: directory,
+            suggestedCwd: bridge?.suggestedCreateCwd(for: hostId)
+        )
+        showsPathRequired = false
+        showsCustomPath = true
+    }
+
+    func applyCustomPath() {
+        guard let trimmed = SessionCreatePresentation.appliedCustomPath(draftPath) else {
+            showsPathRequired = true
+            return
+        }
+        directory = .custom(trimmed)
+        showsPathRequired = false
+        showsCustomPath = false
+    }
+
+    // MARK: - Loading and submission
+
+    func loadSupportIfNeeded() async {
+        guard let bridge, !bridge.createSupportKnown(hostId: hostId) else { return }
+        await SessionCreatePresentation.loadCreateSupport(bridge: bridge, hostId: hostId)
+        agentId = SessionCreatePresentation.seededAgentId(
+            current: agentId,
+            bridge: bridge,
+            hostId: hostId
+        )
+    }
+
+    func submit() async {
+        guard let agentId = effectiveAgentId, canSubmit else { return }
+        let token = submission
+        isSubmitting = true
+        errorKey = nil
+        defer { isSubmitting = false }
+        var job = SessionCreateSubmission(
+            bridge: bridge,
+            hostId: hostId,
+            lifecycle: lifecycle,
+            lifecycleIsCurrent: lifecycleIsCurrent
+        )
+        #if DEBUG
+        job.createOverride = createOverride
+        #endif
+        let outcome = await job.submit(
+            agentId: agentId,
+            directory: directory,
+            token: token
+        )
+        switch outcome {
+        case .confirmed(let sessionId):
+            // Core records the confirmed create's Agent and cwd as the instance's
+            // create preference; the sheet never writes the memory itself.
+            openConversation(hostId, sessionId)
+            dismiss()
+        case .retained(let sessionId):
+            onRetainedResult?(hostId, sessionId)
+        case .failure(let key):
+            errorKey = key
+        case .cancelled:
+            break
+        }
+    }
+
+    // MARK: - Static seams reused by tests and the initializer
+
+    static func onlineAgentIds(bridge: AppStateBridge?, hostId: String) -> [String] {
+        SessionCreatePresentation.onlineAgentIds(bridge: bridge, hostId: hostId)
+    }
+
+    static func resolveAgentId(
+        selected: String?,
+        initial: String?,
+        onlineAgentIds: [String]
+    ) -> String? {
+        SessionCreatePresentation.resolveAgentId(
+            selected: selected,
+            initial: initial,
+            onlineAgentIds: onlineAgentIds
+        )
     }
 }

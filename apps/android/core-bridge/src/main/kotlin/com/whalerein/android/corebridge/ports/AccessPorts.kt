@@ -50,6 +50,8 @@ import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import com.whalerein.android.corebridge.AppAction
+import com.whalerein.android.corebridge.CloudHostAccess
+import com.whalerein.android.corebridge.HostConnectionState
 import com.whalerein.android.corebridge.PairingSnapshot
 import com.whalerein.android.corebridge.SessionRef as AppSessionRef
 
@@ -303,8 +305,11 @@ internal class DirectoryAdapter(private val owner: AndroidCore) : DirectoryPort 
                 hostId = HostId(host.hostId),
                 label = host.displayName,
                 online = host.online,
+                // Core owns the grant classification; the legacy
+                // `enrollmentState`/`deviceAccess` strings stay only for the
+                // CLI JSON and are never parsed by a shell.
                 availability = when {
-                    host.deviceAccess == "granted" -> HostAvailability.Ready
+                    host.access is CloudHostAccess.Authorized -> HostAvailability.Ready
                     !host.enrolled -> HostAvailability.NoGrant
                     host.online -> HostAvailability.Unknown
                     else -> HostAvailability.Offline
@@ -551,7 +556,7 @@ internal class StartupAdapter(
         var hostRevoked = lastTarget?.let { target ->
             shell?.hosts
                 ?.firstOrNull { it.hostId == target.host.hostId.value }
-                ?.connectionState == "revoked"
+                ?.connection == HostConnectionState.REVOKED
         } ?: false
         var sessionIds: Set<String>? = null
         var cachedSessionIds: Set<String> = emptySet()
@@ -638,7 +643,7 @@ internal class ExternalEntryAdapter(private val owner: AndroidCore) : ExternalEn
         val hostRevoked = hostId?.let { host ->
             shell.hosts
                 .firstOrNull { it.hostId == host.value }
-                ?.connectionState == "revoked"
+                ?.connection == HostConnectionState.REVOKED
         } ?: false
         val hostGrantRevoked = if (kind == InstanceKind.Cloud && hostId != null) {
             try {
@@ -647,7 +652,7 @@ internal class ExternalEntryAdapter(private val owner: AndroidCore) : ExternalEn
                 controller.dispatch(AppAction.CloudDirectory)
                 val grant = controller.cloudSnapshot()?.directory
                     ?.firstOrNull { it.hostId == hostId.value }
-                grant == null || grant.deviceAccess != "granted"
+                grant == null || grant.access !is CloudHostAccess.Authorized
             } catch (_: Exception) {
                 // The directory cannot confirm current authorization, so the
                 // hint must not open a conversation.

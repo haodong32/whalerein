@@ -9,8 +9,8 @@ changing it. Rules for day-to-day edits live in
 
 ```
 App/            WhaleReinApp, AppEnvironment, AppRuntime, AppRouter
-Bridge/         AppStateBridge, service adapters, shell/conversation projections
-Domain/         protocols, FeatureSet, shared values, DTOs, errors, Scenario
+Bridge/         AppStateBridge, Core-backed service methods, shell projections
+Domain/         shared values, activation errors, Scenario
 Presentation/   observable screen models, localization, Markdown, viewport state
 Platform/       storage locations, logging, image decoding and scroll adapters
 DesignSystem/   stateless view primitives
@@ -28,6 +28,25 @@ App -> Features -> Domain -> Platform
 - A screen model may import Domain, DesignSystem and its own files.
 - A screen model must not import another screen's model, view or state.
 - A view must not reference a service protocol, call a service, or use `as?`.
+
+## Generated records and errors
+
+The shell consumes Core's UniFFI records directly: `CloudSignInModel` reads
+`CloudSnapshot` (phase, account, directory freshness, landing action, devices
+and removal retry), and `AccountSettingsModel` reads `ShellSnapshot`
+(`serviceKind`, `accountPhase`, `deviceAccessState`, `defaultHost`). There is
+no hand-written Cloud or instance-status mirror type and no
+`CloudAccountService` / `InstanceStatusService` protocol.
+
+Every error Core reports is the generated `ErrorCode`. Its one presentation
+mapping is `ErrorCode.errorKey(surface:)` in
+`Presentation/L10nKeys.swift`, which owns the Cloud sign-in/service wording
+switch. Only failures that can happen before a controller exists keep a shell
+type: the three-case `BootstrapError` (`keychainUnavailable`,
+`configuration`, `bridgeUnavailable(code)`) in `Domain/BootstrapError.swift`.
+Shell guards that raise the same vocabulary wrap the generated code in
+`ShellError`; runtime and model properties carry `ErrorCode?`, never a Swift
+copy of the Core enum.
 - `as? any Service` exists only while `FeatureSet` is assembled.
 
 Boundaries are enforced by `apps/ios/scripts/architecture_gate.py` in CI, not by
@@ -54,6 +73,27 @@ Cross-platform business state lives in `crates/core/src/app_state`.
 `@Observable` properties, and SwiftUI views render those projections without a
 parallel Swift state machine.
 
+The shell is a pure consumer of that push. An action helper forwards the intent
+and returns; it never re-reads a store to see the result, and no consumer polls
+the projection. The snapshot Core publishes during a dispatch is applied before
+that dispatch resumes, so a helper that returns a post-dispatch value reads the
+snapshot directly. A caller that must wait for a projection published later
+waits for that push through a one-shot continuation
+(`waitForPushedProjection`) instead of spinning on
+`Task.yield()`/`Task.sleep`. The only retained synchronous read is the
+open-conversation generation a scoped action captures *before* it dispatches,
+where no push is guaranteed to have landed yet.
+
+Each page snapshot is self-sufficient: a view reads one store snapshot and never
+joins another store for display data. `SessionListSnapshot` carries the pinned
+row flag, the Multi-Agent chips, the project sections, the recent create-sheet
+workspaces and the connection badge; `ConversationSnapshot` carries the resolved
+title, workspace folder, Multi-Agent flag and fork affordance; and
+`AppSessionInspection.display` carries the details sheet's title, Host, Agent,
+folder, identity and status. Core reconciles the cross-store display fields once
+per transition, so the shell has no defensive fallbacks or "last non-empty
+value" rules of its own.
+
 ## Feature shape
 
 ```
@@ -65,7 +105,17 @@ Views/
   ConversationView.swift        renders AppStateBridge snapshot state only
 ```
 
-File budgets: `*View.swift` ≤ 300 lines, `*Model.swift` ≤ 500 lines.
+File budgets: `*View.swift` ≤ 300 lines, `*Model.swift` ≤ 500 lines,
+`*Coordinator.swift` ≤ 800 lines, and the `AppRuntime` activation group
+(`AppRuntime.swift` plus every `AppRuntime+Feature.swift` extension) ≤ 1,200
+lines. Each budget covers the whole file group: a split into
+`<Name>View+Feature.swift` or `<Name>Model+Feature.swift` extension files is
+counted together with the base file, and the architecture gate reports one
+grouped violation against the base path. Groups that predate the rule are frozen
+in the gate allowlist and must shrink as each type is split into files that fit;
+`AppRuntime` and coordinator budgets are not allowlistable, so they are enforced
+only by decomposing the type into coordinator and helper types that take the
+runtime as an explicit dependency.
 
 ## Conversation history and viewport
 
@@ -127,6 +177,15 @@ use anywhere else, so a full-resolution decode cannot return to a cell body.
 - `AppRuntime` owns the current instance, the monotonic `activationGeneration`
   fence, scene transitions and the runtime group. A rebuild replaces the group
   and increments the fence, so a late result from the old group is dropped.
+- The root surface is derived in one pure function from Core's
+  `ShellSnapshot.landing` plus the overrides Core cannot observe: revoked or
+  upgrade (including a terminal local transition), pre-bridge Keychain or
+  configuration failures, the launch-restore spinner gate, deep-link intent,
+  the shell-owned "no sessions" presentation state and the Standalone pairing
+  container. iOS does not keep a second root state machine: the paired root, the
+  active Host, the Policy A landing session and the paused-conversation resume
+  all come from Core. `SetActiveHost` forwards a user Host change, and the
+  transient UI Host selection is only presentation.
 - `AppRouter` owns navigation only.
 - Cross-feature coordination goes through `AppRuntime` events, never through
   feature-to-feature references or shared mutable singletons.
@@ -136,10 +195,15 @@ use anywhere else, so a full-resolution decode cannot return to a cell body.
 `AppRuntime+Standalone.swift` owns one optional `StandalonePairingFlowSession`.
 On Cloud it prepares the Standalone instance config and opens a temporary bridge
 without persisting `active_instance`; on Standalone it reuses the active bridge.
-Only `PairingModel.onPaired` (Core's completed pairing) reaches
-`switchInstance`, which materializes before opening the bridge and persists the
-selection only after a usable bridge exists. `Presentation/StandalonePairingFlowModel.swift`
-owns the scan/preflight/confirmation flow and exposes one intent surface; the
+Only a confirmed Core pairing reaches `switchInstance`, which materializes
+before opening the bridge and persists the selection only after a usable bridge
+exists. Pairing is projection-driven: the runtime reconciles
+`ShellSnapshot.pairing.outcome` (including the temporary bridge's own
+projection) and only a confirmed `host_id` reaches that path.
+`Presentation/StandalonePairingFlowModel.swift` owns the shell-only duties
+(temporary bridge handoff, CA drawer, scanner session, local link queue) and
+forwards `PairingSubmit`/`PairingDecide`/`PairingCancel`; its one intent surface
+leaves the invitation grammar, the attempt and the typed failure in Core. The
 scanner's AVFoundation session sits behind the `QRCodeCapturing` protocol and the
 pure `QRPayloadRecognizer` so recognition and debouncing are testable without
 camera hardware. Identity-loss transitions discard the session with the identity

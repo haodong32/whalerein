@@ -13,8 +13,8 @@ import WhaleReinMobile
 @Observable
 final class StandaloneHostsModel {
     private let bridge: AppStateBridge?
-    private var onImportCA: ((String) async -> AppErrorCode?)?
-    private var onRemoveCA: (() async -> AppErrorCode?)?
+    private var onImportCA: ((String) async -> BootstrapError?)?
+    private var onRemoveCA: (() async -> BootstrapError?)?
     private(set) var hasCA: Bool
     private(set) var isWorking = false
     private(set) var errorKey: L10nKey?
@@ -29,8 +29,8 @@ final class StandaloneHostsModel {
     /// The runtime owns the config store and the trust reload; the model only
     /// forwards the user intent.
     func configure(
-        importCA: @escaping (String) async -> AppErrorCode?,
-        removeCA: @escaping () async -> AppErrorCode?
+        importCA: @escaping (String) async -> BootstrapError?,
+        removeCA: @escaping () async -> BootstrapError?
     ) {
         self.onImportCA = importCA
         self.onRemoveCA = removeCA
@@ -92,7 +92,7 @@ final class StandaloneHostsModel {
             try await bridge.removeStandaloneHost(hostId: hostId)
             return true
         } catch {
-            errorKey = L10nKey.errorKey(for: error.appErrorCode)
+            errorKey = error.coreErrorCode.errorKey
             return false
         }
     }
@@ -107,7 +107,7 @@ final class StandaloneHostsModel {
         let code = await onImportCA?(trimmed)
         isWorking = false
         if let code {
-            errorKey = L10nKey.errorKey(for: code)
+            errorKey = code.errorKey
             return
         }
         hasCA = true
@@ -120,7 +120,7 @@ final class StandaloneHostsModel {
         let code = await onRemoveCA?()
         isWorking = false
         if let code {
-            errorKey = L10nKey.errorKey(for: code)
+            errorKey = code.errorKey
             return
         }
         hasCA = false

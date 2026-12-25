@@ -27,12 +27,15 @@ use crate::app_state::error::{AppError, AppResult, ErrorCode};
 use crate::app_state::observer::{
     AppEvent, AppEventReceiver, AppObserver, ObserverHub, SubscriptionHandle,
 };
-use crate::app_state::policy::resolve_delivery;
+use crate::app_state::policy::{
+    effective_idle_delivery, effective_running_delivery, resolve_delivery, CapabilityProjection,
+};
 use crate::app_state::scope::ScopeToken;
 use crate::app_state::snapshot::{
     AccessState, AppAttachmentDescriptor, AppCachedMessageEvidence, AppCommandStatus,
     AppDeliveryChoice, AppMessageRead, AppMessageReference, AppRetainedOperation, AppSendReply,
-    AppSessionDetail, QuestionAnswerInput, SessionRef, StoreScope, StoreSnapshot, WaitPhase,
+    AppSessionDetail, QuestionAnswerInput, RetainedOperationKind, SessionRef, StoreScope,
+    StoreSnapshot, WaitPhase,
 };
 use crate::app_state::stores::conversation::core_queue_action;
 use crate::app_state::stores::AppState;
@@ -201,6 +204,10 @@ struct Shared {
     pairing: Mutex<PairingRuntime>,
     bootstrap: Mutex<BootstrapRuntime>,
     resume: Mutex<ResumeRuntime>,
+    /// Dedupes the one background shell refresh a terminal Host authority loss
+    /// schedules. Op-fenced like every other load; never runs under the state
+    /// lock.
+    authority_refresh: Mutex<Option<tokio::task::JoinHandle<()>>>,
     downloads: Mutex<HashMap<(SessionRef, String), Cancellation>>,
     /// Wakes `AttachmentTransfer` waiters on every transfer transition.
     attachment_changed: tokio::sync::Notify,
@@ -253,6 +260,17 @@ impl Shared {
         // snapshot revisions are compared after the Host reconciliation is
         // applied. This is the single Host-removal reconcile point.
         state.clear_hosts_from_stores(&removed_hosts);
+        // Policy A is reconciled once per transition, after every store has
+        // applied its change, so the shell landing projection carries the same
+        // session list state the shell will render.
+        state.reconcile_landing();
+        // The session-list connection badge joins the shell's Host monitor with
+        // the list's inventory state; reconcile it at the same single point.
+        state.reconcile_session_list_connection();
+        // Page snapshots stay self-sufficient: the timeline and details pages
+        // project the display fields they used to join from sibling stores.
+        state.reconcile_conversation_display();
+        state.reconcile_inspection_display();
         let mut snapshots = Vec::new();
         for (index, scope) in SCOPES.iter().enumerate() {
             if crate::app_state::stores::revision_of(&state, *scope) != before[index] {
@@ -772,17 +790,43 @@ impl Shared {
             Ok(outcome) => crate::app_state::snapshot::AppPairingOutcome {
                 host_id: Some(outcome.host_id),
                 code: None,
+                failure: None,
             },
-            Err(error) => crate::app_state::snapshot::AppPairingOutcome {
-                host_id: None,
-                code: Some(if timed_out {
+            Err(error) => {
+                let code = if timed_out {
                     ErrorCode::Timeout.as_str().to_owned()
                 } else {
                     error.code().to_owned()
-                }),
-            },
+                };
+                let failure = if timed_out {
+                    crate::app_state::snapshot::PairingFailure::Timeout
+                } else {
+                    pairing_failure(&error)
+                };
+                crate::app_state::snapshot::AppPairingOutcome {
+                    host_id: None,
+                    code: Some(code),
+                    failure: Some(failure),
+                }
+            }
         };
         self.update(|state| state.shell.finish_pairing(outcome));
+    }
+}
+
+/// Classify one backend pairing failure into the shell's typed vocabulary.
+///
+/// [`ErrorCode`] folds the two security variants pairing can produce into
+/// `Conflict`/`Internal`, so the Core error variant is inspected first; every
+/// remaining case goes through the total [`PairingFailure::from_error_code`]
+/// map.
+fn pairing_failure(error: &crate::api::CoreError) -> crate::app_state::snapshot::PairingFailure {
+    use crate::app_state::snapshot::PairingFailure;
+    match error {
+        crate::api::CoreError::FingerprintMismatch { .. } | crate::api::CoreError::Security(_) => {
+            PairingFailure::FingerprintMismatch
+        }
+        other => PairingFailure::from_error_code(ErrorCode::from_wire(other.code())),
     }
 }
 
@@ -813,6 +857,7 @@ impl AppController {
                 pairing: Mutex::new(PairingRuntime::default()),
                 bootstrap: Mutex::new(BootstrapRuntime::default()),
                 resume: Mutex::new(ResumeRuntime::default()),
+                authority_refresh: Mutex::new(None),
                 downloads: Mutex::new(HashMap::new()),
                 attachment_changed: tokio::sync::Notify::new(),
                 wait_task: Mutex::new(None),
@@ -840,6 +885,7 @@ impl AppController {
                 pairing: Mutex::new(PairingRuntime::default()),
                 bootstrap: Mutex::new(BootstrapRuntime::default()),
                 resume: Mutex::new(ResumeRuntime::default()),
+                authority_refresh: Mutex::new(None),
                 downloads: Mutex::new(HashMap::new()),
                 attachment_changed: tokio::sync::Notify::new(),
                 wait_task: Mutex::new(None),
@@ -1075,6 +1121,7 @@ impl AppController {
                 self.remove_standalone_host(&host_id).await
             }
             AppAction::PairingStart { invitation } => self.pairing_start(&invitation).await,
+            AppAction::PairingSubmit { uri } => self.pairing_submit(&uri).await,
             AppAction::PairingDecide {
                 approved,
                 expected_fingerprint,
@@ -1089,6 +1136,7 @@ impl AppController {
             AppAction::CloudAuthStartAndroid { environment } => {
                 self.cloud_auth_start(true, &environment).await
             }
+            AppAction::CloudAuthStartFromInstance => self.cloud_auth_start_from_instance().await,
             AppAction::CloudAuthRecover => self.cloud_auth_recover().await,
             AppAction::CloudAuthComplete { callback_url } => {
                 self.cloud_auth_complete(&callback_url).await
@@ -1167,10 +1215,16 @@ impl AppController {
             AppAction::LoadOlderHistory => self.load_older_history().await,
             AppAction::LoadCachedHistory => self.load_cached_history().await,
             AppAction::SetDelivery { delivery } => self.set_delivery(delivery),
+            AppAction::SetDefaultRunningDelivery { delivery } => {
+                self.set_default_running_delivery(delivery)
+            }
             AppAction::LoadDraft { session } => self.load_draft(&session).await,
             AppAction::SaveDraft { session, text } => self.save_draft(&session, &text).await,
             AppAction::ClearDraft { session } => self.clear_draft(&session).await,
             AppAction::SendMessage { text, delivery } => self.send_message(&text, delivery).await,
+            AppAction::ResendMessage { text, item_id } => {
+                self.resend_message(&text, item_id.as_deref()).await
+            }
             AppAction::Interrupt => self.interrupt().await,
             AppAction::RefreshCommand => self.refresh_command().await,
             AppAction::DiscardLocalItem { item_id } => {

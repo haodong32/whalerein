@@ -1,9 +1,23 @@
 //! Session list filtering, sorting, and workspace summary policy.
 
+use std::collections::HashSet;
+
 use crate::api::SessionSummary;
 use crate::app_state::snapshot::{
-    SessionListEmptyReason, SessionRow, SessionStatus, WorkspaceSummaryView,
+    HostConnectionState, HostRow, RecentWorkspacesView, SessionAgentChipView,
+    SessionConnectionPresentation, SessionListAgentSummary, SessionListDisplayState,
+    SessionListEmptyReason, SessionProjectSectionView, SessionRow, SessionStatus,
+    WorkspaceSummaryView,
 };
+
+/// Stable id of the synthetic "All Agents" filter chip.
+pub(crate) const AGENT_CHIP_ALL_ID: &str = "sessions.filter.all";
+/// Stable id of the flat Projects section (single-Agent Host or active filter).
+pub(crate) const PROJECTS_ALL_SECTION_ID: &str = "projects.all";
+/// Stable id of the Projects section for workspaces without a checked Agent.
+pub(crate) const PROJECTS_OTHER_SECTION_ID: &str = "projects.other";
+/// Recent create-sheet workspaces Core projects per Agent ordering.
+pub(crate) const RECENT_WORKSPACE_LIMIT: usize = 8;
 
 // ---------------------------------------------------------------------------
 // Session list projection
@@ -66,6 +80,7 @@ impl SessionRow {
                 .as_ref()
                 .is_some_and(|capabilities| capabilities.session_fork),
             status,
+            pinned: status.is_pinned(),
         }
     }
 }
@@ -109,15 +124,255 @@ impl SessionRow {
 /// Active first, then most recently updated, then stable id.
 pub(crate) fn sort_session_rows(rows: &mut [SessionRow]) {
     rows.sort_by(|left, right| {
-        let left_active = left.status == SessionStatus::NeedsConfirmation
-            || left.status == SessionStatus::Running;
-        let right_active = right.status == SessionStatus::NeedsConfirmation
-            || right.status == SessionStatus::Running;
+        let left_active = left.pinned;
+        let right_active = right.pinned;
         right_active
             .cmp(&left_active)
             .then_with(|| right.updated_at_unix_ms.cmp(&left.updated_at_unix_ms))
             .then_with(|| left.session_id.cmp(&right.session_id))
     });
+}
+
+/// Multi-Agent filter chips in display order.
+///
+/// The synthetic All chip keeps the stable [`AGENT_CHIP_ALL_ID`] id and leaves
+/// its `title` absent: that one label is shell-localized. Offline Agents are
+/// projected with `is_online: false`, and a pending confirmation turns into
+/// `needs_attention` only while another Agent filter hides it.
+pub(crate) fn project_agent_chips(
+    agents: &[SessionListAgentSummary],
+    agent_filter: Option<&str>,
+    is_multi_agent: bool,
+) -> Vec<SessionAgentChipView> {
+    if !is_multi_agent || agents.is_empty() {
+        return Vec::new();
+    }
+    let mut chips = Vec::with_capacity(agents.len() + 1);
+    chips.push(SessionAgentChipView {
+        id: AGENT_CHIP_ALL_ID.to_owned(),
+        title: None,
+        is_online: agents.iter().any(|agent| agent.is_online),
+        needs_attention: false,
+        is_selected: agent_filter.is_none(),
+        is_all: true,
+    });
+    chips.extend(agents.iter().map(|agent| SessionAgentChipView {
+        id: agent.agent_id.clone(),
+        title: Some(agent.name.clone()),
+        is_online: agent.is_online,
+        needs_attention: agent_filter != Some(agent.agent_id.as_str())
+            && agent.needs_confirmation_count > 0,
+        is_selected: agent_filter == Some(agent.agent_id.as_str()),
+        is_all: false,
+    }));
+    chips
+}
+
+/// Projects-mode sections in display order.
+///
+/// Agent grouping exists only for a Multi-Agent Host with no active Agent
+/// filter; every other case keeps Core's workspace order as one flat
+/// [`PROJECTS_ALL_SECTION_ID`] section. Workspaces whose Agent is not in the
+/// checked catalog are collected into [`PROJECTS_OTHER_SECTION_ID`] instead of
+/// being dropped.
+pub(crate) fn project_project_sections(
+    workspaces: &[WorkspaceSummaryView],
+    agents: &[SessionListAgentSummary],
+    is_multi_agent: bool,
+    agent_filter: Option<&str>,
+) -> Vec<SessionProjectSectionView> {
+    if !is_multi_agent || agent_filter.is_some() || agents.is_empty() {
+        return vec![SessionProjectSectionView {
+            id: PROJECTS_ALL_SECTION_ID.to_owned(),
+            agent: None,
+            projects: workspaces.to_vec(),
+        }];
+    }
+    let mut sections: Vec<SessionProjectSectionView> = agents
+        .iter()
+        .filter_map(|agent| {
+            let projects: Vec<WorkspaceSummaryView> = workspaces
+                .iter()
+                .filter(|workspace| workspace.instance_id == agent.agent_id)
+                .cloned()
+                .collect();
+            (!projects.is_empty()).then(|| SessionProjectSectionView {
+                id: agent.agent_id.clone(),
+                agent: Some(agent.clone()),
+                projects,
+            })
+        })
+        .collect();
+    let known: HashSet<&str> = agents.iter().map(|agent| agent.agent_id.as_str()).collect();
+    let remaining: Vec<WorkspaceSummaryView> = workspaces
+        .iter()
+        .filter(|workspace| !known.contains(workspace.instance_id.as_str()))
+        .cloned()
+        .collect();
+    if !remaining.is_empty() {
+        sections.push(SessionProjectSectionView {
+            id: PROJECTS_OTHER_SECTION_ID.to_owned(),
+            agent: None,
+            projects: remaining,
+        });
+    }
+    sections
+}
+
+/// Deduplicate workspaces by working directory, optionally prioritizing one
+/// Agent's workspaces, and cap the result at [`RECENT_WORKSPACE_LIMIT`].
+///
+/// The prioritizing Agent's workspaces come first in Core's order; each
+/// directory appears once, so a directory shared by two Agents uses the
+/// prioritized Agent's row.
+fn recent_workspaces_for(
+    workspaces: &[WorkspaceSummaryView],
+    prioritize: Option<&str>,
+) -> Vec<WorkspaceSummaryView> {
+    let mut ordered: Vec<&WorkspaceSummaryView> = workspaces.iter().collect();
+    if let Some(agent_id) = prioritize {
+        // Stable: both partitions keep Core's list order.
+        ordered.sort_by_key(|workspace| workspace.instance_id != agent_id);
+    }
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut result: Vec<WorkspaceSummaryView> = Vec::new();
+    for workspace in ordered {
+        if !seen.insert(workspace.cwd.as_str()) {
+            continue;
+        }
+        result.push(workspace.clone());
+        if result.len() == RECENT_WORKSPACE_LIMIT {
+            break;
+        }
+    }
+    result
+}
+
+/// Recent create-sheet workspaces: one ordering per checked Agent plus Core's
+/// unprioritized order.
+pub(crate) fn project_recent_workspaces(
+    workspaces: &[WorkspaceSummaryView],
+    agents: &[SessionListAgentSummary],
+) -> Vec<RecentWorkspacesView> {
+    let mut agent_ids: Vec<&str> = agents.iter().map(|agent| agent.agent_id.as_str()).collect();
+    for workspace in workspaces {
+        let instance_id = workspace.instance_id.as_str();
+        if !instance_id.is_empty() && !agent_ids.contains(&instance_id) {
+            agent_ids.push(instance_id);
+        }
+    }
+    let mut variants = Vec::with_capacity(agent_ids.len() + 1);
+    variants.push(RecentWorkspacesView {
+        agent_id: None,
+        workspaces: recent_workspaces_for(workspaces, None),
+    });
+    for agent_id in agent_ids {
+        variants.push(RecentWorkspacesView {
+            agent_id: Some(agent_id.to_owned()),
+            workspaces: recent_workspaces_for(workspaces, Some(agent_id)),
+        });
+    }
+    variants
+}
+
+/// Host reachability the session-list badge renders, projected from the typed
+/// connection state plus the terminal code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HostReachability {
+    Unknown,
+    Connecting,
+    Connected,
+    Reconnecting,
+    Offline,
+    Terminal(String),
+}
+
+impl HostReachability {
+    fn is_online(&self) -> bool {
+        matches!(self, Self::Connected)
+    }
+}
+
+/// Project the session-list connection badge.
+///
+/// Cached rows never carry a live Agent inventory, so Agent counts stay absent
+/// until a live response arrives and the badge shows `Connecting` while the
+/// initial handshake or sync is still in flight. A failed refresh over cached
+/// rows keeps reporting the Host instead of a stale "0 Agents".
+pub(crate) fn session_connection_presentation(
+    host: Option<&HostRow>,
+    showing_cached: bool,
+    display_state: SessionListDisplayState,
+    has_error: bool,
+    agents: &[SessionListAgentSummary],
+) -> SessionConnectionPresentation {
+    let Some(host) = host else {
+        return SessionConnectionPresentation::Connecting;
+    };
+    let has_host_snapshot =
+        host.connection != HostConnectionState::NeverOpened || host.connection_code.is_some();
+    let reachability = if !has_host_snapshot {
+        // The Cloud directory says the Host is online before the monitor opened
+        // its connection, so only the presence hint is available.
+        if host.online {
+            HostReachability::Connected
+        } else {
+            HostReachability::Offline
+        }
+    } else if let Some(code) = host
+        .connection_code
+        .as_deref()
+        .filter(|code| !code.is_empty())
+    {
+        HostReachability::Terminal(code.to_ascii_lowercase())
+    } else {
+        match host.connection {
+            HostConnectionState::NeverOpened => HostReachability::Unknown,
+            HostConnectionState::Disconnected => HostReachability::Offline,
+            HostConnectionState::Connecting => HostReachability::Connecting,
+            HostConnectionState::Connected => HostReachability::Connected,
+            HostConnectionState::Reconnecting => HostReachability::Reconnecting,
+            HostConnectionState::Offline => HostReachability::Offline,
+            HostConnectionState::Revoked => HostReachability::Terminal("revoked".to_owned()),
+        }
+    };
+    let inventory_loaded = !showing_cached
+        && matches!(
+            display_state,
+            SessionListDisplayState::Content | SessionListDisplayState::Empty
+        );
+    let has_failed = display_state == SessionListDisplayState::Failed || has_error;
+    let awaiting_initial_sync = reachability.is_online()
+        && !has_failed
+        && ((!has_host_snapshot && !inventory_loaded) || showing_cached);
+    if awaiting_initial_sync {
+        return SessionConnectionPresentation::Connecting;
+    }
+    let inventory = inventory_loaded.then_some(agents);
+    match reachability {
+        HostReachability::Connected => {
+            let Some(agents) = inventory else {
+                return SessionConnectionPresentation::Healthy { agent_count: None };
+            };
+            let online = agents.iter().filter(|agent| agent.is_online).count() as u32;
+            if !agents.is_empty() && online == 0 {
+                return SessionConnectionPresentation::AgentOffline {
+                    name: (agents.len() == 1).then(|| agents[0].name.clone()),
+                };
+            }
+            SessionConnectionPresentation::Healthy {
+                agent_count: Some(online),
+            }
+        }
+        HostReachability::Reconnecting => SessionConnectionPresentation::Reconnecting,
+        HostReachability::Unknown | HostReachability::Connecting => {
+            SessionConnectionPresentation::Connecting
+        }
+        HostReachability::Offline => SessionConnectionPresentation::HostOffline {
+            cached: showing_cached,
+        },
+        HostReachability::Terminal(code) => SessionConnectionPresentation::Terminal { code },
+    }
 }
 
 /// Classify why a completed session-list page has no visible rows.
@@ -354,4 +609,51 @@ pub(crate) fn suggested_create_cwd(workspaces: &[WorkspaceSummaryView]) -> Strin
         .take(8)
         .collect();
     common_parent_path(&recent)
+}
+
+/// Create-sheet seed projected from one Host's remembered create preference.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct CreateSeed {
+    /// The remembered Agent, projected only while its row still exists.
+    pub agent_id: Option<String>,
+    /// The remembered cwd, or the recent-workspace suggestion as a fallback.
+    pub cwd: Option<String>,
+    /// True when the user explicitly chose "Use Agent default", which is not
+    /// the same as having no memory yet.
+    pub explicit_default: bool,
+}
+
+/// Resolve one Host's create-sheet seed.
+///
+/// Recording only happens on a confirmed create, so a remembered Agent is
+/// projected only while the Host still lists it. The directory prefers the
+/// remembered cwd and otherwise falls back to the same recent-workspace
+/// suggestion the custom-path row already uses; with no recent workspace there
+/// is nothing to suggest, which keeps a fresh Host on the Agent default.
+pub(crate) fn resolve_create_seed(
+    remembered: Option<(&str, &str)>,
+    agents: &[SessionListAgentSummary],
+    suggested_cwd: Option<&str>,
+) -> CreateSeed {
+    let explicit_default = remembered.is_some_and(|(_, cwd)| cwd.is_empty());
+    let agent_id = remembered
+        .map(|(agent, _)| agent)
+        .filter(|agent| {
+            !agent.is_empty() && agents.iter().any(|row| row.agent_id.as_str() == *agent)
+        })
+        .map(str::to_owned);
+    let cwd = remembered
+        .map(|(_, cwd)| cwd)
+        .filter(|cwd| !cwd.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            suggested_cwd
+                .filter(|cwd| !cwd.is_empty())
+                .map(str::to_owned)
+        });
+    CreateSeed {
+        agent_id,
+        cwd,
+        explicit_default,
+    }
 }

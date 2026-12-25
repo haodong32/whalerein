@@ -1,28 +1,23 @@
-// Thin Core-backed service methods on AppStateBridge for Cloud account,
-// instance status, diagnostics and device lifecycle.
+// Thin Core-backed Cloud account, diagnostics and device lifecycle operations.
+//
+// Every method forwards one generated `AppAction` to Core and re-reads the
+// snapshot Core published. The shell keeps no Cloud mirror types: the
+// presentation consumes `CloudSnapshot` and its UniFFI records directly.
 
 import Foundation
 import WhaleReinMobile
 
-extension AppStateBridge: CloudAccountService, InstanceStatusService {
+extension AppStateBridge {
     var coreRevision: String { WhaleReinMobile.coreRevision() }
 
     // MARK: - Device lifecycle
 
     func forgetDevice() async throws {
-        #if DEBUG
-        if let forgetDeviceOverride {
-            try await forgetDeviceOverride()
-            return
-        }
-        #endif
         try await dispatchMapped(.forgetDevice)
-        refresh(.shell)
     }
 
     func forgetLocalDevice() async throws {
         try await dispatchMapped(.forgetLocalDevice)
-        refresh(.shell)
     }
 
     func revokeDevice() async throws {
@@ -33,10 +28,10 @@ extension AppStateBridge: CloudAccountService, InstanceStatusService {
 
     func diagnosticsCapture(refresh: Bool, appVersion: String) async throws -> DiagnosticsCapture {
         try await dispatchMapped(refresh ? .refreshDiagnostics : .loadDiagnostics)
-        self.refresh(.diagnostics)
-        guard let snapshot = diagnostics, !snapshot.documentText.isEmpty else {
-            let code = diagnostics?.error.map(Self.appErrorCode) ?? .unavailable
-            throw SessionServiceError(code)
+        guard let snapshot = diagnostics,
+              !snapshot.documentText.isEmpty,
+              let summary = snapshot.structured else {
+            throw ShellError(diagnostics?.error?.code ?? .unavailable)
         }
         return DiagnosticsCapture(
             text: snapshot.documentText,
@@ -44,9 +39,8 @@ extension AppStateBridge: CloudAccountService, InstanceStatusService {
             localHostRefs: snapshot.hosts.reduce(into: [:]) { refs, host in
                 refs[host.label] = host.hostRef
             },
-            redactionFields: snapshot.redactedFields,
             appVersion: appVersion,
-            coreVersion: coreRevision
+            summary: summary
         )
     }
 
@@ -56,9 +50,8 @@ extension AppStateBridge: CloudAccountService, InstanceStatusService {
 
     func diagnosticsLocalHosts(for capture: DiagnosticsCapture) async -> [DiagnosticsLocalHost] {
         guard !capture.localHostRefs.isEmpty else { return [] }
-        let directory = (shell?.cloud.directory ?? []).map(Self.map(host:))
-        var byID: [String: CloudDirectoryHost] = [:]
-        for host in directory { byID[host.hostId] = host }
+        var byID: [String: CloudDirectoryHostEntry] = [:]
+        for host in shell?.cloud.directory ?? [] { byID[host.hostId] = host }
         return capture.localHostRefs.compactMap { label, ref in
             guard let host = byID[ref],
                   case .authorized = host.access,
@@ -69,149 +62,70 @@ extension AppStateBridge: CloudAccountService, InstanceStatusService {
         }
     }
 
-    // MARK: - InstanceStatusService
+    // MARK: - Cloud domain
 
-    func instanceStatus() async throws -> InstanceStatus {
-        try await dispatchMapped(.refreshShell)
-        await Task.yield()
-        refreshAll()
-        return InstanceStatus(
-            service: InstanceServiceKind(rawValue: shell?.service ?? "") ?? .standalone,
-            testingEnvironment: shell?.testingEnvironment,
-            instanceId: shell?.instanceId,
-            accountState: InstanceAccountState(rawValue: shell?.accountState ?? "") ?? .signedOut,
-            remoteSignoutPending: shell?.remoteSignoutPending ?? false,
-            defaultHost: shell?.defaultHost,
-            deviceAccess: InstanceDeviceAccess(rawValue: shell?.deviceAccess ?? "") ?? .unavailable,
-            configPath: shell?.configPath ?? "",
-            dataDir: shell?.dataDir ?? ""
-        )
-    }
-
-    func defaultHost() async throws -> String? {
-        try await dispatchMapped(.refreshShell)
-        await Task.yield()
-        refreshAll()
-        return shell?.defaultHost
-    }
-
-    func selectDefaultHost(hostId: String) async throws {
-        switch await selectDefaultHostCoalesced(hostId) {
-        case .success:
-            await Task.yield()
-            refreshAll()
-        case .superseded:
-            return
-        case .failure(let code):
-            throw SessionServiceError(code)
+    /// Core's pushed Cloud projection. The presentation renders the phase,
+    /// directory freshness, landing decision and quota retry from here; this is
+    /// a pure read of the last published shell snapshot.
+    var cloudProjection: CloudSnapshot {
+        #if DEBUG
+        if let cloudProjectionOverride, let projected = cloudProjectionOverride() {
+            return projected
         }
+        #endif
+        return shell?.cloud ?? .empty
     }
 
-    // MARK: - CloudAccountService
-
-    func cloudAuthStart() async throws -> CloudAuthAttempt {
-        try await dispatchMapped(.cloudAuthStart(environment: "production"))
-        refresh(.shell)
-        guard let attempt = shell?.cloud.authAttempt,
-              let url = URL(string: attempt.url),
+    func cloudAuthStart() async throws -> CloudAuthAttemptInfo {
+        // Core derives the environment from the opened instance; the shell
+        // never hard-codes one.
+        try await dispatchMapped(.cloudAuthStartFromInstance)
+        guard let attempt = cloudProjection.authAttempt,
+              URL(string: attempt.url) != nil,
               !attempt.attemptId.isEmpty else {
-            throw SessionServiceError(.unavailable)
+            throw ShellError(.unavailable)
         }
-        return CloudAuthAttempt(url: url, attemptId: attempt.attemptId)
+        return attempt
     }
 
-    func cloudAuthComplete(callbackURL: URL) async throws -> CloudAccount {
+    func cloudAuthComplete(callbackURL: URL) async throws {
         try await dispatchMapped(.cloudAuthComplete(callbackUrl: callbackURL.absoluteString))
-        refresh(.shell)
-        guard let account = shell?.cloud.account else {
-            throw SessionServiceError(.unavailable)
-        }
-        return Self.map(account: account)
     }
 
     func cloudAuthCancel() async {
         await dispatchBestEffort(.cloudAuthCancel)
-        refresh(.shell)
     }
 
-    func cloudStatus() async throws -> CloudAccountStatus {
+    func cloudStatus() async throws {
         try await dispatchMapped(.refreshShell)
-        refresh(.shell)
-        guard let cloud = shell?.cloud else {
-            throw SessionServiceError(.unavailable)
-        }
-        return CloudAccountStatus(
-            account: cloud.account.map(Self.map(account:)),
-            logoutPending: cloud.logoutPending
-        )
     }
 
-    func cloudRefreshStatus() async throws -> CloudAccount {
-        defer { refresh(.shell) }
+    func cloudRefreshStatus() async throws {
         try await dispatchMapped(.refreshCloudAccount)
-        refresh(.shell)
-        guard let account = shell?.cloud.account else {
-            throw SessionServiceError(.security)
-        }
-        return Self.map(account: account)
     }
 
-    func cloudSignOut() async throws -> Bool {
+    func cloudSignOut() async throws {
         try await dispatchMapped(.cloudSignOut)
-        refresh(.shell)
-        return !(shell?.cloud.logoutPending ?? false)
     }
 
-    func cloudHosts() async throws -> [CloudDirectoryHost] {
+    func cloudHosts() async throws {
         try await dispatchMapped(.cloudDirectory)
-        refresh(.shell)
-        return (shell?.cloud.directory ?? []).map(Self.map(host:))
     }
 
-    func connectCloud(hostId: String) async throws -> CloudConnectResult {
+    func connectCloud(hostId: String) async throws {
         try await dispatchMapped(.connectCloud(hostId: hostId))
-        refresh(.shell)
-        guard let connected = shell?.cloud.lastConnect else {
-            throw SessionServiceError(.conflict)
-        }
-        return CloudConnectResult(
-            operationId: connected.operationId,
-            hostId: connected.hostId,
-            deviceId: connected.deviceId,
-            fingerprint: connected.fingerprint
-        )
     }
 
-    func cloudDevices() async throws -> CloudDeviceDirectory {
+    func cloudDevices() async throws {
         try await dispatchMapped(.cloudDevices)
-        refresh(.shell)
-        let cloud = shell?.cloud
-        let devices = (cloud?.devices ?? []).map { entry in
-            CloudClientDevice(
-                clientId: entry.clientId,
-                deviceName: entry.deviceName,
-                platform: entry.platform,
-                state: entry.state,
-                createdAt: entry.createdAt,
-                lastSeenAt: entry.lastSeenAt,
-                isCurrent: entry.isCurrent
-            )
-        }
-        return CloudDeviceDirectory(
-            devices: devices,
-            limit: cloud?.deviceLimit ?? 0,
-            activeCount: cloud?.activeDeviceCount ?? 0
-        )
     }
 
     func revokeCloudDevice(clientId: String) async throws {
         try await dispatchMapped(.cloudRevokeDevice(clientId: clientId))
-        refresh(.shell)
     }
 
     func removeCloudHost(hostId: String) async throws {
         try await dispatchMapped(.cloudRemoveHost(hostId: hostId))
-        refresh(.shell)
     }
 
     // MARK: - Standalone hosts
@@ -221,7 +135,6 @@ extension AppStateBridge: CloudAccountService, InstanceStatusService {
     /// another remaining Host when one exists.
     func removeStandaloneHost(hostId: String) async throws {
         try await dispatchMapped(.removeStandaloneHost(hostId: hostId))
-        refresh(.shell)
     }
 
     // MARK: - Helpers
@@ -229,36 +142,8 @@ extension AppStateBridge: CloudAccountService, InstanceStatusService {
     private func dispatchMapped(_ action: AppAction) async throws {
         do {
             try await dispatch(action)
-        } catch let error as FfiError {
-            throw SessionServiceError(Self.appErrorCode(error.code))
+        } catch {
+            throw ShellError(error.coreErrorCode)
         }
-    }
-
-    static func map(account view: CloudAccountProfile) -> CloudAccount {
-        CloudAccount(
-            accountId: view.accountId,
-            email: view.email,
-            issuer: view.issuer,
-            subject: view.subject,
-            workspaceId: view.workspaceId
-        )
-    }
-
-    static func map(host view: CloudDirectoryHostEntry) -> CloudDirectoryHost {
-        CloudDirectoryHost(
-            hostId: view.hostId,
-            displayName: view.displayName,
-            enrolled: view.enrolled,
-            online: view.online,
-            presence: view.presence,
-            observation: view.observation,
-            enrollmentState: view.enrollmentState,
-            pairingEligible: view.pairingEligible,
-            deviceAccess: view.deviceAccess,
-            agentCount: view.agentCount,
-            connectedClients: view.connectedClients,
-            summaryObservedAtUnixMs: view.summaryObservedAtUnixMs,
-            summaryStale: view.summaryStale
-        )
     }
 }

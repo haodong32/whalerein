@@ -41,8 +41,40 @@ struct LiveReplyState: Sendable {
 
 enum DefaultHostSelectionResult {
     case success
-    case failure(AppErrorCode)
+    case failure(ErrorCode)
     case superseded
+}
+
+/// One-shot waiter for a pushed projection.
+///
+/// The push that satisfies `predicate` resumes it; so do cancellation and the
+/// bounded timeout, so a caller can never spin and a replaced bridge can never
+/// strand it. Only touched from the main actor.
+@MainActor
+private final class ProjectionWaiter {
+    let predicate: @MainActor () -> Bool
+    private var continuation: CheckedContinuation<Bool, Never>?
+    private(set) var isResumed = false
+    var timeoutTask: Task<Void, Never>?
+
+    init(predicate: @escaping @MainActor () -> Bool) {
+        self.predicate = predicate
+    }
+
+    func install(_ continuation: CheckedContinuation<Bool, Never>) {
+        self.continuation = continuation
+    }
+
+    @discardableResult
+    func resume(_ satisfied: Bool) -> Bool {
+        guard !isResumed, let continuation else { return false }
+        isResumed = true
+        self.continuation = nil
+        timeoutTask?.cancel()
+        timeoutTask = nil
+        continuation.resume(returning: satisfied)
+        return true
+    }
 }
 
 @MainActor
@@ -75,24 +107,24 @@ final class AppStateBridge {
     @ObservationIgnored var onAuthStateChanged: ((AuthState) -> Void)?
     /// Last auth state published to the runtime for change detection.
     @ObservationIgnored private var lastAuthState: AuthState?
-    /// Called once when a Host connection enters a terminal authority-loss
-    /// state after having been non-terminal. The runtime re-reads the shell so
-    /// session revocation or Host removal ends the paired workbench instead of
-    /// leaving a Retry that cannot succeed.
-    @ObservationIgnored var onHostAuthorityLost: (() -> Void)?
     /// Called after every published store snapshot. The shell uses it to
     /// reconcile the root and the Cloud projection with Core's pushed state
     /// instead of polling or re-issuing a read.
     @ObservationIgnored var onProjectionChanged: (() -> Void)?
-    @ObservationIgnored private var terminalAuthorityHosts: Set<String> = []
-    @ObservationIgnored private var hasTerminalAuthorityBaseline = false
+    /// One-shot waits resumed by the next pushed projection that satisfies their
+    /// predicate. This is the shell's only post-dispatch synchronization.
+    @ObservationIgnored private var projectionWaiters: [UInt64: ProjectionWaiter] = [:]
+    @ObservationIgnored private var nextProjectionWaiterId: UInt64 = 0
 
-    /// App-owned root directory for staged attachment downloads on the active instance.
-    var dataDirectory: URL = AppStorageLocations.applicationSupportDirectory()
+    /// Shell-owned per-instance directory (`AppInstance.shellDirectory`) for
+    /// staged attachment downloads. It is deliberately outside Core's exclusive
+    /// instance `data_dir`, so this name must not be read as a Core path: Core
+    /// only writes the destination paths the shell hands it.
+    var shellInstanceDirectory: URL = AppStorageLocations.applicationSupportDirectory()
     /// UI-only Host selection; the Agent filter is owned by Core.
     var selectedHostId: String?
     var hostsLoadStatus: LoadStatus = .idle
-    var hostsLoadError: AppErrorCode?
+    var hostsLoadError: ErrorCode?
     @ObservationIgnored var hostsLoadTask: Task<Void, Never>?
     private struct DefaultHostSelectionRequest {
         let hostId: String
@@ -101,21 +133,18 @@ final class AppStateBridge {
     @ObservationIgnored private var defaultHostSelectionInFlight = false
     @ObservationIgnored private var pendingDefaultHostSelection: DefaultHostSelectionRequest?
     #if DEBUG
-    @ObservationIgnored var forgetDeviceOverride: (() async throws -> Void)?
     /// Test seam: observe every action forwarded to Core, including the cold
     /// start's single `Bootstrap` and the absence of separate shell/session
     /// loads.
     @ObservationIgnored var actionObserver: ((AppAction) -> Void)?
-    /// Test seam: gate or replace a fork dispatch without touching Core.
-    @ObservationIgnored var forkSessionOverride: ((String, String) async -> String?)?
-    /// Test seams: observe accepted default-Host intents and gate a dispatch
-    /// without replacing Core's selection.
+    /// Test seam: gate, fail, or short-circuit any dispatched `AppAction`
+    /// (unscoped or scoped). Return `true` when the test handled the action
+    /// itself; return `false` to forward to Core after any gating/delay.
+    @ObservationIgnored var dispatchInterceptor: (@MainActor (AppAction, ScopedConversationTarget?) async throws -> Bool)?
+    /// Test seam: observe accepted default-Host selection intents before coalescing.
     @ObservationIgnored var defaultHostSelectionRequestObserver: ((String) -> Void)?
-    @ObservationIgnored var selectDefaultHostBeforeDispatch: ((String) async -> Void)?
-    /// Test seam: intercept one generation-scoped dispatch before Core sees
-    /// it. Tests use it to hold an in-flight action, observe another session,
-    /// or force a deterministic transport failure.
-    @ObservationIgnored var beforeScopedDispatch: (@MainActor (AppAction, ScopedConversationTarget) async throws -> Void)?
+    /// Scripted Cloud projection published in place of `shell.cloud` in tests and snapshots.
+    @ObservationIgnored var cloudProjectionOverride: (() -> CloudSnapshot?)?
     #endif
 
     /// UI-only conversation view state (disclosure toggles, draft text, in-flight flags).
@@ -125,11 +154,7 @@ final class AppStateBridge {
     /// the user is editing rather than the lagging Core snapshot.
     var conversationRoute: SessionRef?
     var draftText: String = ""
-    var selectedDelivery: AppDeliveryChoice?
     var expandedBlockIds: Set<String> = []
-    /// Running-delivery preference mirrored from the active configuration.
-    /// A resend is a send and must use the same policy as the composer.
-    var defaultRunningDelivery: AppDeliveryChoice = .queue
     /// Sessions with an in-flight send. Keyed by session identity so one
     /// session's slow submit never disables another session's composer.
     var sendingSessionKeys: Set<String> = []
@@ -140,7 +165,6 @@ final class AppStateBridge {
     var conversationActionError: L10nKey?
     var scrollToBottomNonce: Int = 0
 
-    @ObservationIgnored var pairingWaiters: [UUID: PairingWaiter] = [:]
     @ObservationIgnored var draftSaveTask: Task<Void, Never>?
     @ObservationIgnored var conversationLifecycleTask: Task<Void, Never>?
     @ObservationIgnored var conversationGeneration: UInt64 = 0
@@ -151,12 +175,6 @@ final class AppStateBridge {
     /// that the probe stopped before the assertion ends.
     @ObservationIgnored var isHostMonitorActive = false
     @ObservationIgnored var inFlightModelLoadKey: String?
-
-    struct PairingWaiter {
-        let predicate: (PairingSnapshot) -> Bool
-        let continuation: CheckedContinuation<PairingSnapshot, Error>
-        let timeout: Task<Void, Never>
-    }
 
     private let controllerHandle: ControllerHandle
     private var controller: MobileAppController { controllerHandle.controller }
@@ -219,7 +237,7 @@ final class AppStateBridge {
             }
             return AppStateBridge(controllerHandle: handle)
         } catch let error as FfiError {
-            throw SessionServiceError(Self.appErrorCode(error.code))
+            throw ShellError(error.code)
         }
     }
 
@@ -267,7 +285,7 @@ final class AppStateBridge {
                 try controller.pairingPreflight(uri: uri)
             }.value
         } catch let error as FfiError {
-            throw SessionServiceError(Self.appErrorCode(error.code))
+            throw ShellError(error.code)
         } catch {
             throw error
         }
@@ -289,6 +307,9 @@ final class AppStateBridge {
     private func dispatchRaw(_ action: AppAction) async throws {
         #if DEBUG
         actionObserver?(action)
+        if let dispatchInterceptor, try await dispatchInterceptor(action, nil) {
+            return
+        }
         #endif
         let controller = self.controller
         try await Task.detached(priority: .userInitiated) {
@@ -302,10 +323,8 @@ final class AppStateBridge {
     ) async throws {
         #if DEBUG
         actionObserver?(action)
-        #endif
-        #if DEBUG
-        if let beforeScopedDispatch {
-            try await beforeScopedDispatch(action, target)
+        if let dispatchInterceptor, try await dispatchInterceptor(action, target) {
+            return
         }
         #endif
         let controller = self.controller
@@ -340,24 +359,13 @@ final class AppStateBridge {
         "\(hostId)\u{1F}\(sessionId)"
     }
 
-    /// Shared modern running-delivery resolution for the composer and resend.
-    /// Prefer the user's configured running mode when the source advertises it,
-    /// otherwise fall back to Core's projected default.
-    nonisolated static func resolveRunningDelivery(
-        choices: [AppDeliveryChoice],
-        defaultRunningDelivery: AppDeliveryChoice,
-        defaultChoice: AppDeliveryChoice?
-    ) -> AppDeliveryChoice {
-        if choices.contains(defaultRunningDelivery) { return defaultRunningDelivery }
-        return defaultChoice ?? choices.first ?? .queue
-    }
-
-    var runningDelivery: AppDeliveryChoice {
-        Self.resolveRunningDelivery(
-            choices: conversation?.delivery.choices ?? [.queue],
-            defaultRunningDelivery: defaultRunningDelivery,
-            defaultChoice: conversation?.delivery.defaultChoice
-        )
+    /// Forward the shell-owned running-delivery preference into Core.
+    ///
+    /// The shell reads the preference from its own configuration; Core never
+    /// reads it. Core projects the effective running/idle choices into
+    /// `conversation.delivery`, so the shell has no second rule to keep.
+    func setDefaultRunningDelivery(_ delivery: AppDeliveryChoice) async {
+        await dispatchBestEffort(.setDefaultRunningDelivery(delivery: delivery))
     }
 
     func dispatchIgnoringFailure(_ action: AppAction) {
@@ -398,20 +406,14 @@ final class AppStateBridge {
     ) async {
         var current = (hostId: hostId, continuation: continuation)
         while true {
-            #if DEBUG
-            if let gate = selectDefaultHostBeforeDispatch {
-                await gate(current.hostId)
-            }
-            #endif
             let outcome: DefaultHostSelectionResult
             do {
                 try await dispatch(.selectDefaultHost(hostId: current.hostId))
-                refresh(.shell)
                 outcome = .success
             } catch {
                 let code = (error as? FfiError)?.code ?? .internal
                 lastErrorCode = code
-                outcome = .failure(AppStateBridge.appErrorCode(code))
+                outcome = .failure(code)
             }
             if let pending = pendingDefaultHostSelection {
                 pendingDefaultHostSelection = nil
@@ -425,10 +427,14 @@ final class AppStateBridge {
         }
     }
 
-    func refreshAll() {
-        apply(controller.snapshot(scope: .all))
-    }
-
+    /// Synchronous re-read of one Core store.
+    ///
+    /// The shell no longer re-reads after a dispatch: every pushed snapshot is
+    /// applied before the dispatch returns, and callers render the next push.
+    /// This remains only for the open-generation capture a scoped action must
+    /// make before it dispatches, and for the attachment view that still
+    /// re-projects its transfer list (owned by the transcript/attachment
+    /// refactor).
     func refresh(_ scope: StoreScope) {
         apply(controller.snapshot(scope: scope))
     }
@@ -445,20 +451,18 @@ final class AppStateBridge {
     }
 
     /// The retained Cloud account carried by the current shell projection.
-    var shellCloudAccount: CloudAccount? {
-        shell?.cloud.account.map(Self.map(account:))
+    var shellCloudAccount: CloudAccountProfile? {
+        shell?.cloud.account
     }
 
     /// The Cloud computer directory carried by the current shell projection.
-    var shellCloudHosts: [CloudDirectoryHost] {
-        (shell?.cloud.directory ?? []).map(Self.map(host:))
+    var shellCloudHosts: [CloudDirectoryHostEntry] {
+        shell?.cloud.directory ?? []
     }
 
     /// True when both stores have published a projection newer than the given
     /// revisions and neither is loading a cached placeholder. Used only where
-    /// the shell may block on the deterministic bootstrap branches (fixtures
-    /// and a launch with no local projection at all); the cache-first live path
-    /// never awaits it.
+    /// the shell may block on the deterministic bootstrap branches (fixtures).
     func projectionIsSettled(shellRevision: UInt64, sessionRevision: UInt64) -> Bool {
         guard let shell,
               shell.revision > shellRevision,
@@ -471,82 +475,76 @@ final class AppStateBridge {
         return true
     }
 
-    /// Bounded wait for the bootstrap branches to settle. Polls only on the
-    /// paths that are allowed to block; the live cache-first path returns before
-    /// this is ever called.
-    func awaitProjectionSettlement(
+    /// One-shot wait for a published projection that satisfies `predicate`.
+    ///
+    /// This is the push-driven replacement for re-reading a store: the waiter
+    /// is resumed by the projection push itself, never by a poll. Cancellation
+    /// and `timeout` resolve it with `false`, so a caller whose activation or
+    /// runtime was replaced cannot spin or hang when its bridge stops
+    /// publishing.
+    func waitForPushedProjection(
+        timeout: Duration = .seconds(3),
+        _ predicate: @escaping @MainActor () -> Bool
+    ) async -> Bool {
+        if predicate() { return true }
+        let waiter = ProjectionWaiter(predicate: predicate)
+        let waiterId = nextProjectionWaiterId
+        nextProjectionWaiterId &+= 1
+        projectionWaiters[waiterId] = waiter
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled {
+                    projectionWaiters[waiterId] = nil
+                    continuation.resume(returning: false)
+                    return
+                }
+                waiter.install(continuation)
+                // The timeout owns the waiter strongly: a replaced runtime can
+                // drop the last bridge reference while a caller still waits, so
+                // the wait must settle without the bridge too.
+                waiter.timeoutTask = Task { @MainActor [weak self, waiter] in
+                    try? await Task.sleep(for: timeout)
+                    guard !Task.isCancelled else { return }
+                    self?.projectionWaiters[waiterId] = nil
+                    waiter.resume(false)
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self, waiter] in
+                self?.projectionWaiters[waiterId] = nil
+                waiter.resume(false)
+            }
+        }
+    }
+
+    /// Wait for the bootstrap branches to settle on a pushed projection.
+    func waitForProjectionSettlement(
         shellRevision: UInt64,
         sessionRevision: UInt64,
         timeout: Duration = .seconds(3)
     ) async -> Bool {
-        let deadline = ContinuousClock.now + timeout
-        while ContinuousClock.now < deadline {
-            if projectionIsSettled(shellRevision: shellRevision, sessionRevision: sessionRevision) {
-                return true
-            }
-            try? await Task.sleep(for: .milliseconds(5))
+        await waitForPushedProjection(timeout: timeout) { [weak self] in
+            self?.projectionIsSettled(
+                shellRevision: shellRevision,
+                sessionRevision: sessionRevision
+            ) ?? false
         }
-        return projectionIsSettled(shellRevision: shellRevision, sessionRevision: sessionRevision)
+    }
+
+    /// Resume every waiter whose predicate the newly applied projection
+    /// satisfies. Called after a snapshot is applied, never from a timer.
+    private func resolveProjectionWaiters() {
+        guard !projectionWaiters.isEmpty else { return }
+        let satisfied = projectionWaiters.compactMap { id, waiter in
+            waiter.predicate() ? id : nil
+        }
+        for id in satisfied {
+            projectionWaiters.removeValue(forKey: id)?.resume(true)
+        }
     }
 
     func readDraft(hostId: String, sessionId: String) throws -> String? {
         try controller.readDraft(hostId: hostId, sessionId: sessionId)
-    }
-
-    // MARK: - Error classification
-
-    nonisolated static func appErrorCode(_ error: AppError) -> AppErrorCode {
-        appErrorCode(error.code)
-    }
-
-    nonisolated static func appErrorCode(_ code: ErrorCode) -> AppErrorCode {
-        switch code {
-        case .invalidInput: return .invalidInput
-        case .notPaired: return .notPaired
-        case .notFound: return .unavailable
-        case .revoked: return .revoked
-        case .hostOffline: return .hostOffline
-        case .quotaExhausted: return .quotaExhausted
-        case .deviceQuotaExceeded: return .deviceQuotaExceeded
-        case .removalReviewRequired: return .removalReviewRequired
-        case .timeout: return .timeout
-        case .cancelled: return .cancelled
-        case .conflict, .staleCatalog: return .conflict
-        case .unsupported: return .unsupportedCapability
-        case .protocolIncompatible: return .protocolVersionIncompatible
-        case .unauthorized, .authenticationRequired:
-            return .security
-        case .authorizationExpired:
-            return .authorizationExpired
-        case .notOpen: return .notOpen
-        case .unknownScenario, .selectionRequired: return .invalidInput
-        case .instanceUnavailable, .unavailable: return .unavailable
-        case .approvalDigestMismatch: return .staleApproval
-        case .payloadTooLarge: return .invalidInput
-        case .rateLimited: return .quotaExhausted
-        case .unknownResult: return .timeout
-        case .channelMismatch: return .hostOffline
-        // Standalone transport and invitation outcomes keep their own shell
-        // cases so the pairing flow can give actionable guidance.
-        case .tlsUntrusted: return .tlsUntrusted
-        case .localNetworkDenied: return .localNetworkDenied
-        case .serverMismatch: return .serverMismatch
-        case .invitationExpired: return .invitationExpired
-        case .invitationInvalid: return .invalidInvitation
-        case .insecureDowngrade: return .insecureDowngrade
-        case .hostRejected, .internal, .other:
-            return .internalError
-        }
-    }
-
-    static func errorKey(for error: Error) -> L10nKey {
-        if let serviceError = error as? SessionServiceError {
-            return L10nKey.errorKey(for: serviceError.code)
-        }
-        if let ffiError = error as? FfiError {
-            return L10nKey.errorKey(for: Self.appErrorCode(ffiError.code))
-        }
-        return .errorInternal
     }
 
     nonisolated static func attachmentErrorKey(for error: AppError?) -> L10nKey? {
@@ -599,7 +597,6 @@ final class AppStateBridge {
         shell = value
         publishAccessIfChanged(value.access)
         publishAuthIfChanged(value.auth)
-        publishHostAuthorityLossIfNeeded()
     }
 
     func apply(_ snapshot: StoreSnapshot) {
@@ -626,10 +623,8 @@ final class AppStateBridge {
             if value.attachments.revision >= (attachments?.revision ?? 0) { attachments = value.attachments }
             if value.diagnostics.revision >= (diagnostics?.revision ?? 0) { diagnostics = value.diagnostics }
         }
-        if let shell {
-            resolvePairingWaiters(shell.pairing)
-        }
         onProjectionChanged?()
+        resolveProjectionWaiters()
     }
 
     private func publishAccessIfChanged(_ access: AccessState) {
@@ -646,18 +641,6 @@ final class AppStateBridge {
         guard auth != previous else { return }
         lastAuthState = auth
         onAuthStateChanged?(auth)
-    }
-
-    private func publishHostAuthorityLossIfNeeded() {
-        let terminal = Set((shell?.hosts ?? []).compactMap { $0.authorityLost ? $0.hostId : nil })
-        defer {
-            terminalAuthorityHosts = terminal
-            hasTerminalAuthorityBaseline = true
-        }
-        guard hasTerminalAuthorityBaseline,
-              !terminal.subtracting(terminalAuthorityHosts).isEmpty
-        else { return }
-        onHostAuthorityLost?()
     }
 
     func resetLivePreview() {

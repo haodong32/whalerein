@@ -68,9 +68,22 @@ pub enum AppAction {
 
     /// Start a Standalone pairing from one invitation URI.
     ///
-    /// The action returns once the attempt is running; the confirmed Host
-    /// prompt arrives in the shell projection.
+    /// Retained for Android's invitation entry point. Core parses the versioned
+    /// wire format inside the pairing facade; an invalid URI is a dispatch
+    /// error. New shells should submit through [`AppAction::PairingSubmit`],
+    /// which owns the invitation grammar and projects a typed parse failure.
     PairingStart { invitation: String },
+    /// Submit one raw invitation URI to the Standalone pairing flow.
+    ///
+    /// This is the shell-facing entry point. Core owns the invitation grammar
+    /// (application links, web links, token and expiry rules): a parse failure
+    /// is published as a terminal [`PairingSnapshot`](crate::app_state::PairingSnapshot)
+    /// outcome with a typed
+    /// [`PairingFailure`](crate::app_state::PairingFailure), so the shell
+    /// renders one projection instead of localizing a dispatch error. A valid
+    /// URI starts the same fenced attempt as [`AppAction::PairingStart`]; the
+    /// confirmed prompt and the terminal result arrive in the shell projection.
+    PairingSubmit { uri: String },
     /// Answer the pending pairing prompt.
     ///
     /// `expected_fingerprint` is checked by Core against the confirmed Host
@@ -84,9 +97,22 @@ pub enum AppAction {
     PairingCancel,
 
     /// Begin the native iOS Cloud sign-in for one environment.
+    ///
+    /// Retained for clients that still pass an environment explicitly. iOS
+    /// dispatches [`AppAction::CloudAuthStartFromInstance`] instead, which lets
+    /// Core derive the environment from the opened instance.
     CloudAuthStart { environment: String },
     /// Begin the native Android Cloud sign-in for one environment.
     CloudAuthStartAndroid { environment: String },
+    /// Begin the native iOS Cloud sign-in for the opened instance.
+    ///
+    /// Core reads the instance's configured Cloud environment, validates it
+    /// and projects it into the `environment` field of
+    /// [`CloudSnapshot`](crate::app_state::CloudSnapshot); the payload-free
+    /// action keeps every shell from hard-coding `"production"`. An opened
+    /// instance without a Cloud environment rejects the action with
+    /// `unsupported` before any attempt state exists.
+    CloudAuthStartFromInstance,
     /// Recover a lost Cloud exchange from the pending attempt.
     CloudAuthRecover,
     /// Complete the pending Cloud attempt from its callback URL.
@@ -162,6 +188,12 @@ pub enum AppAction {
     CancelWait,
     /// Change the composer delivery mode.
     SetDelivery { delivery: AppDeliveryChoice },
+    /// Persist the instance's default delivery mode while the Agent is running.
+    ///
+    /// The shell reads this preference from its own configuration and forwards
+    /// it on activation and whenever the user changes it; Core never reads the
+    /// shell's config file. Unscoped: it applies with no open conversation.
+    SetDefaultRunningDelivery { delivery: AppDeliveryChoice },
     /// Load the persisted composer draft for one session.
     LoadDraft { session: SessionRef },
     /// Persist the composer draft for one session. Empty text clears it.
@@ -172,6 +204,17 @@ pub enum AppAction {
     SendMessage {
         text: String,
         delivery: AppDeliveryChoice,
+    },
+    /// Resend one failed submission through Core's own delivery and draft policy.
+    ///
+    /// `item_id` is the failed optimistic row the user is retrying, when the
+    /// shell knows it. Core decides the delivery mode, discards the stale row
+    /// only after a queued send is proven accepted, and restores the text as the
+    /// persisted draft when the resend fails and no local bubble owns the text.
+    ResendMessage {
+        text: String,
+        #[serde(default)]
+        item_id: Option<String>,
     },
     /// Interrupt the running turn.
     Interrupt,

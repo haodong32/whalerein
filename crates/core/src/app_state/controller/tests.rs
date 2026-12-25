@@ -3,8 +3,8 @@ use crate::app_state::backend::CoreBackend;
 use crate::app_state::scenario::{scenario_attempt, ScenarioBackend};
 use crate::app_state::snapshot::{
     AccessState, AppExportOutcome, ConversationSnapshot, CreateSessionView, ItemRole, ItemState,
-    LoadStatus, MutationStatus, QueueItemAction, QuotaState, SessionStatus, ShellSnapshot,
-    TransferState,
+    LoadStatus, MutationStatus, PairingFailure, QueueItemAction, QuotaState, SessionStatus,
+    ShellSnapshot, TransferState,
 };
 use crate::conversation::{RunPhase, SessionState, ViewUpdate};
 use std::time::Duration;
@@ -3113,6 +3113,7 @@ async fn a_late_cloud_directory_does_not_cross_into_a_new_account() {
         enrollment_state: "enrolled".into(),
         pairing_eligible: false,
         device_access: "granted".into(),
+        access: crate::app_state::snapshot::CloudHostAccess::Authorized { online: true },
     }]);
     *backend.cloud_account.lock().expect("cloud account") =
         Some(crate::app_state::scenario::scenario_cloud_account());
@@ -3185,6 +3186,7 @@ async fn a_late_cloud_directory_cannot_apply_an_intermediate_account_after_an_ab
         enrollment_state: "enrolled".into(),
         pairing_eligible: false,
         device_access: "granted".into(),
+        access: crate::app_state::snapshot::CloudHostAccess::Authorized { online: true },
     }]);
     *backend.cloud_account.lock().expect("cloud account") = Some(account_a.clone());
     let backend = Arc::new(backend);
@@ -3269,6 +3271,7 @@ async fn shell_driven_aba_switch_fences_a_pending_account_read() {
         enrollment_state: "enrolled".into(),
         pairing_eligible: false,
         device_access: "granted".into(),
+        access: crate::app_state::snapshot::CloudHostAccess::Authorized { online: true },
     }]);
     *backend.cloud_account.lock().expect("cloud account") = Some(account_a.clone());
     let backend = Arc::new(backend);
@@ -3967,6 +3970,12 @@ async fn a_clear_diagnostics_drops_an_inflight_refresh_result() {
         summary: "stale".into(),
         redaction_fields: Vec::new(),
         last_failure_code: None,
+        last_failure_layer: None,
+        last_failure_stage: None,
+        core_version: "0.1.0".into(),
+        protocol_version: None,
+        address: None,
+        fields: Vec::new(),
         hosts: Vec::new(),
     });
     let controller = AppController::new(Arc::new(backend));
@@ -4111,6 +4120,285 @@ async fn cloud_actions_project_attempt_account_sessions_and_directory() {
     // The deterministic backend reports a pending remote sign-out.
     assert!(shell(&controller).cloud.logout_pending);
     assert!(shell(&controller).cloud.account.is_none());
+}
+
+fn cloud_directory_host(
+    host_id: &str,
+    device_access: &str,
+    online: bool,
+) -> crate::app_state::snapshot::CloudDirectoryHostEntry {
+    crate::app_state::snapshot::CloudDirectoryHostEntry {
+        host_id: host_id.to_owned(),
+        display_name: format!("Host {host_id}"),
+        agent_count: 0,
+        connected_clients: 0,
+        summary_observed_at_unix_ms: 0,
+        summary_stale: false,
+        enrolled: true,
+        online,
+        presence: if online { "online" } else { "offline" }.to_owned(),
+        observation: "observed".to_owned(),
+        enrollment_state: "enrolled".to_owned(),
+        pairing_eligible: true,
+        device_access: device_access.to_owned(),
+        access: crate::app_state::snapshot::CloudHostAccess::default(),
+    }
+}
+
+#[tokio::test]
+async fn the_payload_free_cloud_sign_in_resolves_the_instance_environment() {
+    let mut backend = BarrierBackend::new();
+    backend.service = crate::api::ClientService::WhaleReinCloud;
+    backend.cloud_environment = Some("staging".to_owned());
+    backend.cloud_attempt = Some(crate::app_state::snapshot::CloudAuthAttemptInfo {
+        url: "https://login.example.test/authorize".to_owned(),
+        attempt_id: "attempt-1".to_owned(),
+    });
+    let controller = AppController::new(Arc::new(backend));
+
+    controller
+        .dispatch(AppAction::CloudAuthStartFromInstance)
+        .await
+        .expect("instance-derived auth start");
+    let cloud = shell(&controller).cloud;
+    assert_eq!(cloud.platform, "ios");
+    assert_eq!(cloud.environment, "staging");
+    assert_eq!(cloud.phase, crate::app_state::CloudPhase::Starting);
+    assert_eq!(
+        cloud.auth_attempt.expect("attempt").attempt_id.as_str(),
+        "attempt-1"
+    );
+
+    // A backend without a configured Cloud environment rejects the action
+    // before creating any attempt state.
+    let standalone = AppController::new(Arc::new(BarrierBackend::new()));
+    let error = standalone
+        .dispatch(AppAction::CloudAuthStartFromInstance)
+        .await
+        .expect_err("no instance environment");
+    assert_eq!(error.code, ErrorCode::Unsupported);
+    assert!(shell(&standalone).cloud.auth_attempt.is_none());
+}
+
+#[tokio::test]
+async fn a_confirmed_device_removal_retries_the_quota_blocked_connect_in_core() {
+    let mut backend = BarrierBackend::new();
+    backend.service = crate::api::ClientService::WhaleReinCloud;
+    backend.cloud_account =
+        std::sync::Mutex::new(Some(crate::app_state::scenario::scenario_cloud_account()));
+    backend.cloud_directory = Some(vec![cloud_directory_host("host-1", "absent", true)]);
+    backend.cloud_connect = Some(crate::app_state::snapshot::CloudConnectOutcome {
+        operation_id: None,
+        host_id: "host-1".to_owned(),
+        device_id: "device-1".to_owned(),
+        fingerprint: "ab".repeat(32),
+    });
+    *backend.cloud_device_rows.lock().expect("devices") = vec![
+        crate::app_state::snapshot::CloudClientDeviceInfo {
+            client_id: "device-old".to_owned(),
+            device_name: "Old iPhone".to_owned(),
+            platform: "ios".to_owned(),
+            state: "active".to_owned(),
+            created_at: String::new(),
+            last_seen_at: String::new(),
+            is_current: false,
+            state_kind: crate::app_state::CloudClientDeviceState::Active,
+        },
+        crate::app_state::snapshot::CloudClientDeviceInfo {
+            client_id: "device-new".to_owned(),
+            device_name: "This iPhone".to_owned(),
+            platform: "ios".to_owned(),
+            state: "active".to_owned(),
+            created_at: String::new(),
+            last_seen_at: String::new(),
+            is_current: true,
+            state_kind: crate::app_state::CloudClientDeviceState::Active,
+        },
+    ];
+    let backend = Arc::new(backend);
+    let calls = Arc::clone(&backend);
+    let controller = AppController::new(backend);
+
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=x&state=y".to_owned(),
+        })
+        .await
+        .expect("sign in");
+    controller
+        .dispatch(AppAction::CloudDirectory)
+        .await
+        .expect("directory");
+    assert!(shell(&controller).cloud.directory_fresh);
+
+    *calls.cloud_failure.lock().expect("cloud failure") =
+        Some(crate::api::CoreError::DeviceQuotaExceeded);
+    let error = controller
+        .dispatch(AppAction::ConnectCloud {
+            host_id: "host-1".to_owned(),
+        })
+        .await
+        .expect_err("workspace device quota");
+    assert_eq!(error.code, ErrorCode::DeviceQuotaExceeded);
+    let cloud = shell(&controller).cloud;
+    assert_eq!(
+        cloud.removal_retry,
+        Some(crate::app_state::CloudDeviceRemovalRetry {
+            host_id: "host-1".to_owned(),
+            state: crate::app_state::CloudDeviceRemovalRetryState::Waiting,
+        })
+    );
+    assert!(cloud.last_connect.is_none());
+    assert_eq!(
+        calls
+            .cloud_connect_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+
+    // One Core revocation confirmation retries the connect; the shell issues
+    // no second ConnectCloud.
+    controller
+        .dispatch(AppAction::CloudRevokeDevice {
+            client_id: "device-old".to_owned(),
+        })
+        .await
+        .expect("device removed and connect retried");
+    let cloud = shell(&controller).cloud;
+    assert!(cloud.removal_retry.is_none());
+    assert_eq!(
+        cloud.last_connect.expect("retried connect").host_id,
+        "host-1"
+    );
+    assert_eq!(
+        calls
+            .cloud_connect_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "Core retries exactly once after the confirmed removal"
+    );
+}
+
+#[tokio::test]
+async fn an_expired_cloud_session_ends_the_local_account_in_core() {
+    let mut backend = BarrierBackend::new();
+    backend.service = crate::api::ClientService::WhaleReinCloud;
+    backend.cloud_account =
+        std::sync::Mutex::new(Some(crate::app_state::scenario::scenario_cloud_account()));
+    let backend = Arc::new(backend);
+    let calls = Arc::clone(&backend);
+    let controller = AppController::new(backend);
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=x&state=y".to_owned(),
+        })
+        .await
+        .expect("sign in");
+    assert!(shell(&controller).cloud.account.is_some());
+
+    *calls.cloud_failure.lock().expect("cloud failure") = Some(crate::api::CoreError::Unauthorized);
+    // The shell never classifies this failure; Core retires the local account
+    // in the same transition that reports it.
+    let error = controller
+        .dispatch(AppAction::CloudDirectory)
+        .await
+        .expect_err("expired session");
+    assert_eq!(error.code, ErrorCode::Unauthorized);
+    let cloud = shell(&controller).cloud;
+    assert_eq!(cloud.phase, crate::app_state::CloudPhase::SignedOut);
+    assert!(cloud.account.is_none());
+    assert_eq!(
+        cloud.error_scope,
+        crate::app_state::stores::cloud::SCOPE_DIRECTORY
+    );
+}
+
+#[tokio::test]
+async fn a_stale_directory_read_never_marks_the_projection_fresh() {
+    let mut backend = BarrierBackend::new();
+    backend.service = crate::api::ClientService::WhaleReinCloud;
+    backend.cloud_account =
+        std::sync::Mutex::new(Some(crate::app_state::scenario::scenario_cloud_account()));
+    backend.cloud_dir_hold_first = true;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    backend.cloud_dir_entered = Some(Arc::clone(&entered));
+    backend.cloud_dir_release = Some(Arc::clone(&release));
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back(Ok(vec![cloud_directory_host("host-stale", "ready", true)]));
+    backend.cloud_dir_sequence = Some(std::sync::Mutex::new(queue));
+    let backend = Arc::new(backend);
+    let calls = Arc::clone(&backend);
+    let controller = AppController::new(backend);
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=x&state=y".to_owned(),
+        })
+        .await
+        .expect("sign in");
+    assert!(!shell(&controller).cloud.directory_fresh);
+
+    // The first read is held while a newer read applies. When the older result
+    // finally arrives Core drops it instead of marking the projection fresh.
+    let stale = {
+        let controller = controller.clone();
+        tokio::spawn(async move { controller.dispatch(AppAction::CloudDirectory).await })
+    };
+    entered.notified().await;
+    calls
+        .cloud_dir_sequence
+        .as_ref()
+        .expect("sequence")
+        .lock()
+        .expect("sequence")
+        .push_back(Ok(vec![cloud_directory_host("host-new", "ready", true)]));
+    controller
+        .dispatch(AppAction::CloudDirectory)
+        .await
+        .expect("newer directory");
+    let snapshot = shell(&controller).cloud;
+    assert!(snapshot.directory_fresh);
+    assert_eq!(snapshot.directory[0].host_id, "host-new");
+
+    release.notify_waiters();
+    stale.await.expect("stale task").expect("stale read");
+    let snapshot = shell(&controller).cloud;
+    assert!(snapshot.directory_fresh);
+    assert_eq!(snapshot.directory[0].host_id, "host-new");
+}
+
+#[tokio::test]
+async fn a_failed_directory_read_clears_freshness() {
+    let mut backend = BarrierBackend::new();
+    backend.service = crate::api::ClientService::WhaleReinCloud;
+    backend.cloud_account =
+        std::sync::Mutex::new(Some(crate::app_state::scenario::scenario_cloud_account()));
+    backend.cloud_directory = Some(vec![cloud_directory_host("host-1", "ready", true)]);
+    let backend = Arc::new(backend);
+    let calls = Arc::clone(&backend);
+    let controller = AppController::new(backend);
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=x&state=y".to_owned(),
+        })
+        .await
+        .expect("sign in");
+    controller
+        .dispatch(AppAction::CloudDirectory)
+        .await
+        .expect("directory");
+    assert!(shell(&controller).cloud.directory_fresh);
+
+    *calls.cloud_failure.lock().expect("cloud failure") =
+        Some(crate::api::CoreError::Unavailable("offline".to_owned()));
+    let error = controller
+        .dispatch(AppAction::CloudDirectory)
+        .await
+        .expect_err("failed refresh");
+    assert_eq!(error.code, ErrorCode::Unavailable);
+    let snapshot = shell(&controller).cloud;
+    assert!(!snapshot.directory_fresh);
+    assert_eq!(snapshot.directory.len(), 1, "rows stay for context");
 }
 
 #[tokio::test]
@@ -4362,6 +4650,7 @@ async fn pairing_prompt_approve_projects_the_host_and_outcome() {
     let outcome = pairing.outcome.expect("outcome");
     assert_eq!(outcome.host_id.as_deref(), Some(scenario.host_id.as_str()));
     assert!(outcome.code.is_none());
+    assert!(outcome.failure.is_none());
 }
 
 #[tokio::test]
@@ -4674,7 +4963,9 @@ async fn a_confirmed_pairing_clears_the_access_failure() {
         .await
         .expect("approve pairing");
     let pairing = wait_pairing(&controller, |pairing| pairing.outcome.is_some()).await;
-    assert!(pairing.outcome.expect("pairing outcome").code.is_none());
+    let outcome = pairing.outcome.expect("pairing outcome");
+    assert!(outcome.code.is_none());
+    assert!(outcome.failure.is_none());
     assert_eq!(shell(&controller).access, AccessState::None);
 }
 
@@ -4729,6 +5020,7 @@ async fn pairing_reject_reports_cancelled_without_a_host() {
     let outcome = pairing.outcome.expect("outcome");
     assert!(outcome.host_id.is_none());
     assert_eq!(outcome.code.as_deref(), Some("cancelled"));
+    assert_eq!(outcome.failure, Some(PairingFailure::Cancelled));
 }
 
 #[tokio::test]
@@ -4747,10 +5039,9 @@ async fn pairing_cancel_clears_the_prompt_and_allows_a_new_attempt() {
         .expect("cancel");
     let pairing = wait_pairing(&controller, |pairing| pairing.outcome.is_some()).await;
     assert!(pairing.prompt.is_none());
-    assert_eq!(
-        pairing.outcome.and_then(|outcome| outcome.code).as_deref(),
-        Some("cancelled")
-    );
+    let outcome = pairing.outcome.expect("outcome");
+    assert_eq!(outcome.code.as_deref(), Some("cancelled"));
+    assert_eq!(outcome.failure, Some(PairingFailure::Cancelled));
 
     controller
         .dispatch(AppAction::PairingStart {
@@ -4784,6 +5075,7 @@ async fn pairing_decision_timeout_rejects_the_prompt() {
     let outcome = pairing.outcome.expect("outcome");
     assert!(outcome.host_id.is_none());
     assert_eq!(outcome.code.as_deref(), Some("timeout"));
+    assert_eq!(outcome.failure, Some(PairingFailure::Timeout));
 }
 
 #[tokio::test(start_paused = true)]
@@ -4838,6 +5130,7 @@ async fn pairing_approval_is_not_timed_out_while_its_commit_is_in_flight() {
         crate::app_state::scenario::scenario_by_id("conversation.idle-ready").expect("scenario");
     assert_eq!(outcome.host_id.as_deref(), Some(scenario.host_id.as_str()));
     assert!(outcome.code.is_none());
+    assert!(outcome.failure.is_none());
 }
 
 #[tokio::test(start_paused = true)]
@@ -4864,6 +5157,7 @@ async fn pairing_start_timeout_fences_the_attempt_for_a_retry() {
     let pairing = wait_pairing(&controller, |pairing| pairing.outcome.is_some()).await;
     let outcome = pairing.outcome.expect("outcome");
     assert_eq!(outcome.code.as_deref(), Some("timeout"));
+    assert_eq!(outcome.failure, Some(PairingFailure::Timeout));
 
     // A timed-out attempt never delivered a prompt, so a retry must not be
     // refused as a conflict.
@@ -4982,10 +5276,9 @@ async fn pairing_failure_before_the_prompt_is_terminal() {
         .expect("start");
     let pairing = wait_pairing(&controller, |pairing| pairing.outcome.is_some()).await;
     assert!(pairing.prompt.is_none());
-    assert_eq!(
-        pairing.outcome.and_then(|outcome| outcome.code).as_deref(),
-        Some("unavailable")
-    );
+    let outcome = pairing.outcome.expect("outcome");
+    assert_eq!(outcome.code.as_deref(), Some("unavailable"));
+    assert_eq!(outcome.failure, Some(PairingFailure::Unavailable));
 }
 
 #[tokio::test]
@@ -5006,10 +5299,9 @@ async fn pairing_expected_fingerprint_mismatch_is_reported() {
         .await
         .expect("decide");
     let pairing = wait_pairing(&controller, |pairing| pairing.outcome.is_some()).await;
-    assert_eq!(
-        pairing.outcome.and_then(|outcome| outcome.code).as_deref(),
-        Some("host_fingerprint_mismatch")
-    );
+    let outcome = pairing.outcome.expect("outcome");
+    assert_eq!(outcome.code.as_deref(), Some("host_fingerprint_mismatch"));
+    assert_eq!(outcome.failure, Some(PairingFailure::FingerprintMismatch));
 }
 
 #[tokio::test]
@@ -5044,6 +5336,211 @@ async fn pairing_start_rejects_a_cloud_instance_before_any_transition() {
         .await
         .expect_err("no attempt was started");
     assert_eq!(error.code, ErrorCode::Conflict);
+}
+
+/// Invitation that passes the shell-facing grammar (token >= 8 bytes).
+const SUBMITTABLE_INVITATION: &str =
+    "whalerein://pair?v=1&access=https%3A%2F%2Faccess.example&host=host-local&token=fixturetoken1234";
+
+#[tokio::test]
+async fn pairing_submit_starts_the_attempt_and_publishes_loading() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    controller
+        .dispatch(AppAction::PairingSubmit {
+            uri: SUBMITTABLE_INVITATION.to_owned(),
+        })
+        .await
+        .expect("submit");
+    // The attempt is registered before the dispatch returns, so the shell can
+    // render one busy projection without waiting for the prompt.
+    assert!(pairing(&controller).loading);
+    let prompt = wait_pairing(&controller, |pairing| pairing.prompt.is_some())
+        .await
+        .prompt
+        .expect("prompt");
+    assert_eq!(prompt.host_id, "host-local");
+    assert_eq!(prompt.fingerprint, "ab".repeat(32));
+    controller
+        .dispatch(AppAction::PairingCancel)
+        .await
+        .expect("cancel");
+}
+
+#[tokio::test]
+async fn pairing_submit_parses_the_shell_grammar_and_reaches_the_prompt() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    controller
+        .dispatch(AppAction::PairingSubmit {
+            uri: "whalerein://pair?access=https%3A%2F%2Faccess.whalerein.test&token=fixturetoken1234&host=host-local".to_owned(),
+        })
+        .await
+        .expect("submit");
+    let prompt = wait_pairing(&controller, |pairing| pairing.prompt.is_some())
+        .await
+        .prompt
+        .expect("prompt");
+    controller
+        .dispatch(AppAction::PairingDecide {
+            approved: true,
+            expected_fingerprint: Some(prompt.fingerprint),
+        })
+        .await
+        .expect("approve");
+    let outcome = wait_pairing(&controller, |pairing| pairing.outcome.is_some())
+        .await
+        .outcome
+        .expect("outcome");
+    assert_eq!(outcome.host_id.as_deref(), Some("host-local"));
+    assert!(outcome.code.is_none());
+    assert!(outcome.failure.is_none());
+}
+
+#[tokio::test]
+async fn pairing_submit_parse_failure_projects_one_typed_outcome() {
+    for (uri, failure, code) in [
+        ("", PairingFailure::Empty, "invitation_empty"),
+        (
+            "not a link",
+            PairingFailure::Malformed,
+            "invitation_malformed",
+        ),
+        (
+            "ftp://pair?token=abcdefgh123",
+            PairingFailure::UnsupportedScheme,
+            "invitation_unsupported_scheme",
+        ),
+        (
+            "whalerein://pair?access=https%3A%2F%2Fhost.example",
+            PairingFailure::MissingToken,
+            "invitation_missing_token",
+        ),
+        (
+            "whalerein://pair?access=not-a-url&token=abcdefgh123",
+            PairingFailure::InvalidAccessUrl,
+            "invitation_invalid_access_url",
+        ),
+        (
+            "whalerein://pair?access=https%3A%2F%2Fhost.example&token=short",
+            PairingFailure::Malformed,
+            "invitation_malformed",
+        ),
+    ] {
+        let (controller, _) = scenario_controller("conversation.idle-ready");
+        // A parse failure is a projection, never a dispatch error.
+        controller
+            .dispatch(AppAction::PairingSubmit {
+                uri: uri.to_owned(),
+            })
+            .await
+            .expect("a parse failure must not be a dispatch error");
+        let snapshot = pairing(&controller);
+        assert!(
+            !snapshot.loading,
+            "{uri:?} must not leave the attempt loading"
+        );
+        assert!(
+            snapshot.prompt.is_none(),
+            "{uri:?} must not publish a prompt"
+        );
+        let outcome = snapshot.outcome.expect("terminal outcome");
+        assert!(outcome.host_id.is_none(), "{uri:?}");
+        assert_eq!(outcome.code.as_deref(), Some(code), "{uri:?}");
+        assert_eq!(outcome.failure, Some(failure), "{uri:?}");
+        // No attempt was registered: a decision reports the idle conflict.
+        let error = controller
+            .dispatch(AppAction::PairingDecide {
+                approved: true,
+                expected_fingerprint: None,
+            })
+            .await
+            .expect_err("no attempt");
+        assert_eq!(error.code, ErrorCode::Conflict);
+    }
+}
+
+#[tokio::test]
+async fn pairing_submit_projects_an_expired_invitation() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    let now_seconds = controller.now_unix_ms() / 1000;
+    controller
+        .dispatch(AppAction::PairingSubmit {
+            uri: format!(
+                "whalerein://pair?access=https%3A%2F%2Fhost.example&token=abcdefgh12345&exp={}",
+                now_seconds - 1
+            ),
+        })
+        .await
+        .expect("submit");
+    let outcome = pairing(&controller).outcome.expect("outcome");
+    assert_eq!(outcome.failure, Some(PairingFailure::Expired));
+    assert_eq!(outcome.code.as_deref(), Some("invitation_expired"));
+}
+
+#[tokio::test]
+async fn pairing_submit_conflicts_while_an_attempt_is_running() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    controller
+        .dispatch(AppAction::PairingSubmit {
+            uri: SUBMITTABLE_INVITATION.to_owned(),
+        })
+        .await
+        .expect("submit");
+    wait_pairing(&controller, |pairing| pairing.prompt.is_some()).await;
+    let error = controller
+        .dispatch(AppAction::PairingSubmit {
+            uri: SUBMITTABLE_INVITATION.to_owned(),
+        })
+        .await
+        .expect_err("a running attempt owns the projection");
+    assert_eq!(error.code, ErrorCode::Conflict);
+    // The live prompt survives the refused submission.
+    assert!(pairing(&controller).prompt.is_some());
+    controller
+        .dispatch(AppAction::PairingCancel)
+        .await
+        .expect("cancel");
+}
+
+#[tokio::test]
+async fn pairing_submit_rejects_a_cloud_instance_before_any_transition() {
+    let mut backend = BarrierBackend::new();
+    backend.service = crate::api::ClientService::WhaleReinCloud;
+    let controller = AppController::new(Arc::new(backend));
+    let error = controller
+        .dispatch(AppAction::PairingSubmit {
+            uri: SUBMITTABLE_INVITATION.to_owned(),
+        })
+        .await
+        .expect_err("a Cloud instance cannot pair from an invitation");
+    assert_eq!(error.code, ErrorCode::InvalidInput);
+    tokio::task::yield_now().await;
+    let snapshot = pairing(&controller);
+    assert!(!snapshot.loading);
+    assert!(snapshot.prompt.is_none());
+    assert!(snapshot.outcome.is_none());
+}
+
+#[tokio::test]
+async fn pairing_submit_failure_carries_the_typed_classification() {
+    let controller = scenario_controller_with_behavior(
+        "conversation.idle-ready",
+        crate::app_state::scenario::ScenarioBehavior {
+            pairing_fails: true,
+            ..Default::default()
+        },
+    );
+    controller
+        .dispatch(AppAction::PairingSubmit {
+            uri: SUBMITTABLE_INVITATION.to_owned(),
+        })
+        .await
+        .expect("submit");
+    let outcome = wait_pairing(&controller, |pairing| pairing.outcome.is_some())
+        .await
+        .outcome
+        .expect("outcome");
+    assert_eq!(outcome.code.as_deref(), Some("unavailable"));
+    assert_eq!(outcome.failure, Some(PairingFailure::Unavailable));
 }
 
 #[tokio::test]
@@ -5117,6 +5614,9 @@ struct BarrierBackend {
         >,
     >,
     cloud_directory: Option<Vec<crate::app_state::snapshot::CloudDirectoryHostEntry>>,
+    /// Configured Cloud environment reported by the opened instance.
+    cloud_environment: Option<String>,
+    cloud_attempt: Option<crate::app_state::snapshot::CloudAuthAttemptInfo>,
     cloud_refresh_entered: Option<Arc<tokio::sync::Notify>>,
     cloud_refresh_release: Option<Arc<tokio::sync::Notify>>,
     cloud_connect_entered: Option<Arc<tokio::sync::Notify>>,
@@ -5244,6 +5744,8 @@ struct BarrierBackend {
     start_monitor_revoked: bool,
     /// `cwd` received by each session page request, in call order.
     session_page_cwds: std::sync::Mutex<Vec<Option<String>>>,
+    /// Monotone timestamp for injected connection transitions.
+    connection_since: std::sync::atomic::AtomicU64,
 }
 
 fn paired_host_shell(host_id: &str) -> crate::app_state::backend::ShellStatus {
@@ -5289,6 +5791,8 @@ impl BarrierBackend {
             cloud_dir_calls: std::sync::atomic::AtomicUsize::new(0),
             cloud_dir_sequence: None,
             cloud_directory: None,
+            cloud_environment: None,
+            cloud_attempt: None,
             cloud_refresh_entered: None,
             cloud_refresh_release: None,
             cloud_connect_entered: None,
@@ -5381,6 +5885,7 @@ impl BarrierBackend {
             monitor_release: None,
             start_monitor_revoked: false,
             session_page_cwds: std::sync::Mutex::new(Vec::new()),
+            connection_since: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -5401,6 +5906,25 @@ impl BarrierBackend {
 
     /// Inject one connection transition for the running monitor.
     fn push_connection_state(&self, host_id: &str, state: crate::api::ConnectionState) {
+        self.push_connection(host_id, state, None);
+    }
+
+    /// Inject one connection transition carrying a terminal code.
+    fn push_connection_code(
+        &self,
+        host_id: &str,
+        state: crate::api::ConnectionState,
+        code: Option<&str>,
+    ) {
+        self.push_connection(host_id, state, code);
+    }
+
+    fn push_connection(
+        &self,
+        host_id: &str,
+        state: crate::api::ConnectionState,
+        code: Option<&str>,
+    ) {
         let sender = self
             .host_monitor
             .lock()
@@ -5413,8 +5937,10 @@ impl BarrierBackend {
             .try_send(crate::api::ConnectionSnapshot {
                 host_id: host_id.to_owned(),
                 state,
-                code: None,
-                since_unix_ms: 0,
+                code: code.map(str::to_owned),
+                since_unix_ms: self
+                    .connection_since
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst),
             })
             .expect("connection injection queue");
     }
@@ -5702,6 +6228,18 @@ impl CoreBackend for BarrierBackend {
             }
             account.ok_or(crate::api::CoreError::Unsupported)
         })
+    }
+    fn cloud_environment(&self) -> Option<String> {
+        self.cloud_environment.clone()
+    }
+    fn cloud_auth_start(
+        &self,
+    ) -> crate::app_state::backend::BoxFuture<
+        '_,
+        crate::api::CoreResult<crate::app_state::snapshot::CloudAuthAttemptInfo>,
+    > {
+        let attempt = self.cloud_attempt.clone();
+        Box::pin(async move { attempt.ok_or(crate::api::CoreError::Unsupported) })
     }
     fn cloud_sign_out(
         &self,
@@ -7109,6 +7647,118 @@ async fn late_create_fork_and_select_model_results_are_fenced_after_scope_change
 }
 
 #[tokio::test]
+async fn a_confirmed_create_records_the_create_preference_for_the_host() {
+    let (controller, _) = scenario_controller("sessions.multi-workspace");
+    controller
+        .dispatch(AppAction::LoadSessions {
+            host_id: "host-local".to_owned(),
+        })
+        .await
+        .expect("load sessions");
+    controller
+        .dispatch(AppAction::CreateSession {
+            host_id: "host-local".to_owned(),
+            request: crate::app_state::snapshot::SessionCreateRequest {
+                cwd: Some("/work/alpha/new".to_owned()),
+                instance_id: Some("agent-1".to_owned()),
+                ..Default::default()
+            },
+        })
+        .await
+        .expect("create");
+    let list = all(&controller).session_list;
+    assert_eq!(list.create_agent_id.as_deref(), Some("agent-1"));
+    assert_eq!(list.create_cwd.as_deref(), Some("/work/alpha/new"));
+    assert!(!list.create_cwd_explicit_default);
+
+    // A fresh list load reads the preference back from the persisted copy
+    // instead of relying on the in-memory projection.
+    controller
+        .dispatch(AppAction::LoadSessions {
+            host_id: "host-local".to_owned(),
+        })
+        .await
+        .expect("reload sessions");
+    let list = all(&controller).session_list;
+    assert_eq!(list.create_agent_id.as_deref(), Some("agent-1"));
+    assert_eq!(list.create_cwd.as_deref(), Some("/work/alpha/new"));
+}
+
+#[tokio::test]
+async fn a_confirmed_create_with_agent_defaults_records_the_explicit_choice() {
+    let (controller, _) = scenario_controller("sessions.multi-workspace");
+    controller
+        .dispatch(AppAction::LoadSessions {
+            host_id: "host-local".to_owned(),
+        })
+        .await
+        .expect("load sessions");
+    controller
+        .dispatch(AppAction::CreateSession {
+            host_id: "host-local".to_owned(),
+            request: crate::app_state::snapshot::SessionCreateRequest {
+                instance_id: Some("agent-1".to_owned()),
+                ..Default::default()
+            },
+        })
+        .await
+        .expect("create");
+    let list = all(&controller).session_list;
+    assert_eq!(list.create_agent_id.as_deref(), Some("agent-1"));
+    assert!(list.create_cwd_explicit_default);
+}
+
+#[tokio::test]
+async fn a_rejected_create_does_not_record_the_create_preference() {
+    let controller = scenario_controller_with_behavior(
+        "sessions.multi-workspace",
+        crate::app_state::scenario::ScenarioBehavior {
+            create_revoked: true,
+            ..Default::default()
+        },
+    );
+    controller
+        .dispatch(AppAction::LoadSessions {
+            host_id: "host-local".to_owned(),
+        })
+        .await
+        .expect("load sessions");
+    controller
+        .dispatch(AppAction::CreateSession {
+            host_id: "host-local".to_owned(),
+            request: crate::app_state::snapshot::SessionCreateRequest {
+                cwd: Some("/work/alpha/new".to_owned()),
+                instance_id: Some("agent-1".to_owned()),
+                ..Default::default()
+            },
+        })
+        .await
+        .expect_err("a rejected create fails");
+    let list = all(&controller).session_list;
+    assert_eq!(list.create_agent_id, None);
+    assert_eq!(list.create_cwd.as_deref(), Some("/work/"));
+    assert!(!list.create_cwd_explicit_default);
+}
+
+#[tokio::test]
+async fn a_fork_does_not_record_the_create_preference() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    controller
+        .dispatch(AppAction::LoadSessions {
+            host_id: "host-local".to_owned(),
+        })
+        .await
+        .expect("load sessions");
+    controller
+        .dispatch(AppAction::ForkSession)
+        .await
+        .expect("fork");
+    let list = all(&controller).session_list;
+    assert_eq!(list.create_agent_id, None);
+    assert!(!list.create_cwd_explicit_default);
+}
+
+#[tokio::test]
 async fn a_late_create_result_does_not_insert_a_row_after_identity_reset() {
     let mut backend = BarrierBackend::new();
     backend.shell_first = Some(paired_host_shell("host-a"));
@@ -8146,6 +8796,442 @@ async fn a_quota_block_never_overwrites_a_newer_draft_and_other_failures_set_no_
     );
 }
 
+/// Seed one locally failed composer row and return its item id.
+fn seed_failed_user_row(controller: &AppController, text: &str) -> String {
+    let mut item_id = String::new();
+    controller.update_state(|state| {
+        let client_id = state
+            .conversation
+            .begin_send(text, 1, AppDeliveryChoice::Send);
+        state
+            .conversation
+            .fail_send(&client_id, &AppError::from_code("unavailable"));
+        item_id = client_id;
+    });
+    item_id
+}
+
+fn delivery_capabilities(modes: &[&str]) -> crate::api::SessionCapabilities {
+    crate::api::SessionCapabilities {
+        delivery_modes: modes.iter().map(|mode| (*mode).to_owned()).collect(),
+        interrupt: true,
+        ..crate::api::SessionCapabilities::default()
+    }
+}
+
+#[tokio::test]
+async fn a_running_queue_preference_resend_queues_and_discards_the_failed_row() {
+    let (controller, _) = scenario_controller("conversation.running-tools");
+    assert!(conversation(&controller).running);
+    controller
+        .dispatch(AppAction::SetDefaultRunningDelivery {
+            delivery: AppDeliveryChoice::Queue,
+        })
+        .await
+        .expect("preference");
+    assert_eq!(
+        conversation(&controller).delivery.running,
+        Some(AppDeliveryChoice::Queue)
+    );
+
+    let item_id = seed_failed_user_row(&controller, "retry me");
+    assert!(conversation(&controller)
+        .timeline
+        .iter()
+        .any(|item| item.item_id == item_id && item.state == ItemState::Failed));
+
+    controller
+        .dispatch(AppAction::ResendMessage {
+            text: "retry me".to_owned(),
+            item_id: Some(item_id.clone()),
+        })
+        .await
+        .expect("resend");
+
+    let snapshot = conversation(&controller);
+    assert_eq!(
+        snapshot.command.delivery,
+        Some(AppDeliveryChoice::Queue),
+        "a running Agent with the queue preference queues the resend"
+    );
+    assert!(
+        !snapshot.timeline.iter().any(|item| item.item_id == item_id),
+        "the accepted queued resend replaces the stale failed row"
+    );
+    assert!(
+        snapshot
+            .timeline
+            .iter()
+            .all(|item| item.state != ItemState::Failed),
+        "no failed bubble survives an accepted resend"
+    );
+}
+
+#[tokio::test]
+async fn a_running_steer_preference_resend_steers_in_place() {
+    let (controller, _) = scenario_controller("conversation.running-tools");
+    controller
+        .dispatch(AppAction::SetDefaultRunningDelivery {
+            delivery: AppDeliveryChoice::Steer,
+        })
+        .await
+        .expect("preference");
+    assert_eq!(
+        conversation(&controller).delivery.running,
+        Some(AppDeliveryChoice::Steer)
+    );
+
+    let item_id = seed_failed_user_row(&controller, "retry me");
+    controller
+        .dispatch(AppAction::ResendMessage {
+            text: "retry me".to_owned(),
+            item_id: Some(item_id),
+        })
+        .await
+        .expect("resend");
+
+    let snapshot = conversation(&controller);
+    assert_eq!(
+        snapshot.command.delivery,
+        Some(AppDeliveryChoice::Steer),
+        "a running Agent with the steer preference steers the resend"
+    );
+    let retried: Vec<_> = snapshot
+        .timeline
+        .iter()
+        .filter(|item| {
+            item.blocks.iter().any(|block| {
+                matches!(
+                    &block.payload,
+                    crate::app_state::snapshot::BlockPayload::Text { text } if text == "retry me"
+                )
+            })
+        })
+        .collect();
+    assert_eq!(retried.len(), 1, "the failed bubble is retried in place");
+    assert_eq!(retried[0].state, ItemState::Committed);
+}
+
+#[tokio::test]
+async fn a_resend_falls_back_when_the_source_does_not_offer_the_preference() {
+    let (controller, _) = scenario_controller("conversation.running-tools");
+    // The Host now only advertises the native queue while running.
+    controller.update_state(|state| {
+        state
+            .conversation
+            .apply_capabilities(Some(delivery_capabilities(&["ENQUEUE_AFTER_RUN"])), true)
+    });
+    controller
+        .dispatch(AppAction::SetDefaultRunningDelivery {
+            delivery: AppDeliveryChoice::Steer,
+        })
+        .await
+        .expect("preference");
+
+    let snapshot = conversation(&controller);
+    assert_eq!(
+        snapshot.delivery.running,
+        Some(AppDeliveryChoice::Queue),
+        "the projection falls back to the projected default"
+    );
+    controller
+        .dispatch(AppAction::ResendMessage {
+            text: "fallback".to_owned(),
+            item_id: None,
+        })
+        .await
+        .expect("resend");
+    let snapshot = conversation(&controller);
+    assert_eq!(
+        snapshot.command.delivery,
+        Some(AppDeliveryChoice::Queue),
+        "an unadvertised preference falls back to the projected default"
+    );
+}
+
+#[tokio::test]
+async fn an_idle_resend_uses_the_idle_send_rule() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    assert!(!conversation(&controller).running);
+    controller
+        .dispatch(AppAction::SetDefaultRunningDelivery {
+            delivery: AppDeliveryChoice::Queue,
+        })
+        .await
+        .expect("preference");
+    assert_eq!(
+        conversation(&controller).delivery.idle,
+        Some(AppDeliveryChoice::Send)
+    );
+    controller
+        .dispatch(AppAction::ResendMessage {
+            text: "idle retry".to_owned(),
+            item_id: None,
+        })
+        .await
+        .expect("resend");
+    assert_eq!(
+        conversation(&controller).command.delivery,
+        Some(AppDeliveryChoice::Send),
+        "an idle resend starts a turn instead of queueing"
+    );
+}
+
+#[tokio::test]
+async fn a_rejected_queued_resend_keeps_the_failed_row() {
+    let behavior = crate::app_state::scenario::ScenarioBehavior {
+        send_rejected: true,
+        ..Default::default()
+    };
+    let controller = scenario_controller_with_behavior("conversation.running-tools", behavior);
+    controller
+        .dispatch(AppAction::SetDefaultRunningDelivery {
+            delivery: AppDeliveryChoice::Queue,
+        })
+        .await
+        .expect("preference");
+    let item_id = seed_failed_user_row(&controller, "retry me");
+    controller
+        .dispatch(AppAction::ResendMessage {
+            text: "retry me".to_owned(),
+            item_id: Some(item_id.clone()),
+        })
+        .await
+        .expect("resend");
+
+    let snapshot = conversation(&controller);
+    assert_eq!(
+        snapshot.command.status,
+        AppCommandStatus::Rejected,
+        "the Host rejected the queued resend"
+    );
+    assert!(
+        snapshot
+            .timeline
+            .iter()
+            .any(|item| item.item_id == item_id && item.state == ItemState::Failed),
+        "a rejected resend must keep the only copy of the text"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_queued_resend_restores_the_draft_without_losing_the_text() {
+    let mut backend = BarrierBackend::new();
+    backend.send_failure = SendFailure::Error;
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    let session = SessionRef::new("host", "session-1");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open");
+    controller.update_state(|state| {
+        state.conversation.apply_capabilities(
+            Some(delivery_capabilities(&["ENQUEUE_AFTER_RUN", "STEER"])),
+            true,
+        )
+    });
+    controller
+        .dispatch(AppAction::SetDefaultRunningDelivery {
+            delivery: AppDeliveryChoice::Queue,
+        })
+        .await
+        .expect("preference");
+    backend.send_release.notify_one();
+
+    let error = controller
+        .dispatch(AppAction::ResendMessage {
+            text: "retry me".to_owned(),
+            item_id: None,
+        })
+        .await
+        .expect_err("the send lane fails");
+    assert_eq!(error.code, ErrorCode::Unavailable);
+    let snapshot = conversation(&controller);
+    assert_eq!(
+        snapshot.command.delivery,
+        Some(AppDeliveryChoice::Queue),
+        "the resend used the running queue rule"
+    );
+    assert!(
+        snapshot
+            .timeline
+            .iter()
+            .all(|item| item.state != ItemState::Failed),
+        "a queued submission never inserts an optimistic bubble"
+    );
+    assert_eq!(
+        snapshot.draft.as_deref(),
+        Some("retry me"),
+        "the failed resend returns the text to the composer"
+    );
+    assert_eq!(
+        controller.read_draft(&session).await.expect("read draft"),
+        Some("retry me".to_owned()),
+        "the text is persisted so a reopen cannot lose it"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_queued_explicit_send_restores_the_draft_without_losing_the_text() {
+    let mut backend = BarrierBackend::new();
+    backend.send_failure = SendFailure::Error;
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    let session = SessionRef::new("host", "session-1");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open");
+    controller.update_state(|state| {
+        state.conversation.apply_capabilities(
+            Some(delivery_capabilities(&["ENQUEUE_AFTER_RUN", "STEER"])),
+            true,
+        )
+    });
+    backend.send_release.notify_one();
+
+    let error = controller
+        .dispatch(AppAction::SendMessage {
+            text: "queued draft".to_owned(),
+            delivery: AppDeliveryChoice::Queue,
+        })
+        .await
+        .expect_err("the send lane fails");
+    assert_eq!(error.code, ErrorCode::Unavailable);
+    let snapshot = conversation(&controller);
+    assert!(
+        snapshot
+            .timeline
+            .iter()
+            .all(|item| item.state != ItemState::Failed),
+        "a queued submission never inserts an optimistic bubble"
+    );
+    assert_eq!(
+        snapshot.draft.as_deref(),
+        Some("queued draft"),
+        "the failed explicit queue send returns the text to the composer"
+    );
+    assert_eq!(
+        controller.read_draft(&session).await.expect("read draft"),
+        Some("queued draft".to_owned()),
+        "the text is persisted so a reopen cannot lose it"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_resend_never_overwrites_an_existing_draft() {
+    let mut backend = BarrierBackend::new();
+    backend.send_failure = SendFailure::Error;
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    let session = SessionRef::new("host", "session-1");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open");
+    controller.update_state(|state| {
+        state
+            .conversation
+            .apply_capabilities(Some(delivery_capabilities(&["ENQUEUE_AFTER_RUN"])), true)
+    });
+    controller
+        .dispatch(AppAction::SaveDraft {
+            session: session.clone(),
+            text: "work in progress".to_owned(),
+        })
+        .await
+        .expect("save draft");
+    backend.send_release.notify_one();
+
+    controller
+        .dispatch(AppAction::ResendMessage {
+            text: "retry me".to_owned(),
+            item_id: None,
+        })
+        .await
+        .expect_err("the send lane fails");
+    assert_eq!(
+        conversation(&controller).draft.as_deref(),
+        Some("work in progress"),
+        "the user's draft wins over a failed resend's text"
+    );
+    assert_eq!(
+        controller.read_draft(&session).await.expect("read draft"),
+        Some("work in progress".to_owned())
+    );
+}
+
+#[tokio::test]
+async fn a_resend_rejects_empty_text_without_creating_a_submission() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    let before = conversation(&controller).timeline.len();
+    let error = controller
+        .dispatch(AppAction::ResendMessage {
+            text: "   ".to_owned(),
+            item_id: None,
+        })
+        .await
+        .expect_err("empty resend");
+    assert_eq!(error.code, ErrorCode::InvalidInput);
+    let snapshot = conversation(&controller);
+    assert_eq!(snapshot.timeline.len(), before);
+    assert_eq!(snapshot.command.status, AppCommandStatus::Idle);
+}
+
+#[tokio::test]
+async fn set_default_running_delivery_updates_the_projection_and_survives_a_reopen() {
+    let (controller, _) = scenario_controller("conversation.running-tools");
+    let session = SessionRef::new("host-local", "session-running");
+    controller
+        .dispatch(AppAction::CloseConversation)
+        .await
+        .expect("close");
+    assert!(conversation(&controller).session.is_none());
+    // Unscoped: the preference applies with no open conversation.
+    controller
+        .dispatch(AppAction::SetDefaultRunningDelivery {
+            delivery: AppDeliveryChoice::Steer,
+        })
+        .await
+        .expect("preference");
+    assert_eq!(
+        conversation(&controller).delivery.running,
+        Some(AppDeliveryChoice::Queue),
+        "a closed conversation advertises no steer mode from its source yet"
+    );
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("reopen");
+    assert_eq!(
+        conversation(&controller).delivery.running,
+        Some(AppDeliveryChoice::Steer),
+        "the instance preference survives close/open"
+    );
+    controller
+        .dispatch(AppAction::PauseConversation)
+        .await
+        .expect("pause");
+    controller
+        .dispatch(AppAction::ReconnectConversation)
+        .await
+        .expect("reconnect");
+    assert_eq!(
+        conversation(&controller).delivery.running,
+        Some(AppDeliveryChoice::Steer),
+        "the instance preference survives pause and reconnect"
+    );
+}
+
 #[tokio::test]
 async fn cloud_sign_out_clears_cloud_hosts_and_reports_default_host_reset() {
     let mut backend = BarrierBackend::new();
@@ -8888,6 +9974,7 @@ async fn a_late_cloud_directory_cannot_cross_into_another_accounts_pending_sign_
         enrollment_state: "enrolled".into(),
         pairing_eligible: false,
         device_access: "granted".into(),
+        access: crate::app_state::snapshot::CloudHostAccess::Authorized { online: true },
     }]);
     *backend.cloud_account.lock().expect("cloud account") = Some(account_a);
     let backend = Arc::new(backend);
@@ -11329,5 +12416,342 @@ async fn host_removal_is_rejected_before_the_backend_for_a_cloud_instance() {
             .expect("removed hosts")
             .is_empty(),
         "the backend must not be called for a Cloud instance"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// ARCH-01 / ARCH-10: Core-owned landing, authority loss and resume reconnect
+// ---------------------------------------------------------------------------
+
+/// Seed one controller with a paired Host and an open conversation on
+/// `session_host`, returning it for the resume/network tests.
+fn paused_conversation_controller(
+    shell: crate::app_state::backend::ShellStatus,
+    session_host: &str,
+    session_id: &str,
+) -> (AppController, Arc<BarrierBackend>, SessionRef) {
+    let backend = Arc::new(BarrierBackend::new());
+    let controller = AppController::new(backend.clone());
+    controller.update_state(|state| {
+        state.shell.apply(shell);
+        let token = state.session_list.begin_load(session_host);
+        state.session_list.apply_page(
+            token,
+            session_host,
+            &cached_page(session_id, "/work"),
+            &std::collections::HashMap::new(),
+            &[],
+            false,
+        );
+    });
+    let session = SessionRef::new(session_host, session_id);
+    (controller, backend, session)
+}
+
+#[tokio::test]
+async fn resume_reattaches_the_paused_open_conversation() {
+    let (controller, _) = scenario_controller("conversation.running-tools");
+    let before = conversation(&controller);
+    let session = before
+        .session
+        .clone()
+        .expect("scenario seeds a conversation");
+    let timeline = before.timeline.len();
+    assert!(!before.timeline.is_empty());
+
+    // Backgrounding pauses the observation without clearing the transcript.
+    controller
+        .dispatch(AppAction::PauseConversation)
+        .await
+        .expect("pause");
+    let paused = conversation(&controller);
+    assert_eq!(
+        paused.availability,
+        crate::app_state::snapshot::ConversationAvailability::Reconnecting
+    );
+    assert_eq!(paused.timeline.len(), timeline);
+
+    // Foreground resume reattaches the same observation in Core.
+    controller
+        .dispatch(AppAction::Resume)
+        .await
+        .expect("resume");
+    wait_until(&controller, |controller| {
+        let conv = conversation(controller);
+        conv.session.as_ref() == Some(&session)
+            && conv.availability == crate::app_state::snapshot::ConversationAvailability::Live
+            && conv.watch.live
+    })
+    .await;
+    let resumed = conversation(&controller);
+    assert_eq!(resumed.session.as_ref(), Some(&session));
+    assert_eq!(
+        resumed.timeline.len(),
+        timeline,
+        "a resume reattach must not clear the timeline"
+    );
+}
+
+#[tokio::test]
+async fn resume_without_a_paused_conversation_opens_nothing() {
+    let backend = Arc::new(BarrierBackend::new());
+    let controller = AppController::new(backend.clone());
+    controller.update_state(|state| {
+        state.shell.apply(paired_host_shell("host-local"));
+    });
+    controller
+        .dispatch(AppAction::Resume)
+        .await
+        .expect("resume");
+    wait_until(&controller, |_| {
+        backend
+            .start_monitor_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 1
+    })
+    .await;
+    assert_eq!(
+        backend
+            .observe_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "a resume with no open conversation must not start an observation"
+    );
+}
+
+#[tokio::test]
+async fn resume_does_not_reattach_a_conversation_paused_for_another_host() {
+    let shell = crate::app_state::backend::ShellStatus {
+        paired: true,
+        default_host: Some("host-a".into()),
+        hosts: vec![cached_host("host-a"), cached_host("host-b")],
+        ..crate::app_state::backend::ShellStatus::default()
+    };
+    let (controller, backend, session) =
+        paused_conversation_controller(shell, "host-b", "session-b");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open");
+    wait_until(&controller, |_| {
+        backend
+            .observe_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 1
+    })
+    .await;
+    controller
+        .dispatch(AppAction::PauseConversation)
+        .await
+        .expect("pause");
+
+    // Resume targets the default Host (`host-a`), not the paused conversation's
+    // Host, so the paused session stays suspended.
+    controller
+        .dispatch(AppAction::Resume)
+        .await
+        .expect("resume");
+    wait_until(&controller, |_| {
+        backend
+            .start_monitor_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        backend
+            .observe_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "a conversation paused for another Host must not be reattached"
+    );
+    assert_eq!(
+        conversation(&controller).session.as_ref(),
+        Some(&session),
+        "the paused conversation keeps its identity"
+    );
+}
+
+#[tokio::test]
+async fn network_restored_reattaches_the_paused_open_conversation() {
+    let (controller, backend, session) =
+        paused_conversation_controller(paired_host_shell("host-local"), "host-local", "session-a");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open");
+    wait_until(&controller, |_| {
+        backend
+            .observe_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 1
+    })
+    .await;
+    controller
+        .dispatch(AppAction::PauseConversation)
+        .await
+        .expect("pause");
+
+    controller
+        .dispatch(AppAction::NetworkRestored)
+        .await
+        .expect("network restored");
+    wait_until(&controller, |_| {
+        backend
+            .observe_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            >= 2
+    })
+    .await;
+    // A repeated callback is idempotent: no third observation while the
+    // reattached one owns the slot.
+    let observe_calls = backend
+        .observe_calls
+        .load(std::sync::atomic::Ordering::SeqCst);
+    controller
+        .dispatch(AppAction::NetworkRestored)
+        .await
+        .expect("repeated network restored");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(
+        backend
+            .observe_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            <= observe_calls + 1,
+        "repeated network recovery must not open duplicate observations"
+    );
+    assert_eq!(conversation(&controller).session.as_ref(), Some(&session));
+}
+
+#[tokio::test]
+async fn a_rebuilt_controller_has_no_paused_conversation_to_reattach() {
+    let backend = Arc::new(BarrierBackend::new());
+    let controller = AppController::new(backend.clone());
+    controller.update_state(|state| {
+        state.shell.apply(paired_host_shell("host-local"));
+    });
+    controller
+        .dispatch(AppAction::Resume)
+        .await
+        .expect("resume");
+    controller
+        .dispatch(AppAction::NetworkRestored)
+        .await
+        .expect("network restored");
+    wait_until(&controller, |_| {
+        backend
+            .reset_reconnect_hosts
+            .lock()
+            .expect("reset reconnect hosts")
+            .len()
+            >= 2
+    })
+    .await;
+    assert_eq!(
+        backend
+            .observe_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "a Core without a paused conversation must not start an observation"
+    );
+}
+
+#[tokio::test]
+async fn resume_and_network_restored_are_noops_without_an_identity() {
+    // A signed-out Cloud shell has nothing to resume.
+    let mut backend = BarrierBackend::new();
+    backend.service = crate::api::ClientService::WhaleReinCloud;
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller.update_state(|state| {
+        state.shell.apply(crate::app_state::backend::ShellStatus {
+            service: "whalerein_cloud".into(),
+            ..crate::app_state::backend::ShellStatus::default()
+        });
+    });
+    controller
+        .dispatch(AppAction::Resume)
+        .await
+        .expect("signed-out resume");
+    controller
+        .dispatch(AppAction::NetworkRestored)
+        .await
+        .expect("signed-out network restored");
+    assert_eq!(
+        backend
+            .start_monitor_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "a signed-out Cloud shell starts no Host work"
+    );
+    assert_eq!(
+        backend
+            .observe_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+}
+
+#[tokio::test]
+async fn a_host_authority_loss_schedules_one_background_shell_refresh() {
+    let mut backend = BarrierBackend::new();
+    backend.shell_first = Some(paired_host_shell("host-local"));
+    backend.shell_after = Some(crate::app_state::backend::ShellStatus::default());
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller.update_state(|state| {
+        state.shell.apply(paired_host_shell("host-local"));
+    });
+    // Consume the first authoritative read so the authority-loss refresh sees
+    // the post-revocation status.
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("initial shell");
+    controller
+        .dispatch(AppAction::StartHostMonitor {
+            host_ids: vec!["host-local".into()],
+        })
+        .await
+        .expect("monitor");
+
+    backend.push_connection_state("host-local", crate::api::ConnectionState::Connected);
+    wait_until(&controller, |controller| {
+        !shell(controller).hosts.is_empty()
+    })
+    .await;
+
+    // A terminal authority-loss transition schedules the background refresh
+    // that removes the Host without any shell callback.
+    backend.push_connection_code(
+        "host-local",
+        crate::api::ConnectionState::Offline,
+        Some("revoked"),
+    );
+    backend.push_connection_code(
+        "host-local",
+        crate::api::ConnectionState::Offline,
+        Some("revoked"),
+    );
+    wait_until(&controller, |controller| shell(controller).hosts.is_empty()).await;
+    assert_eq!(
+        backend
+            .shell_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "one explicit load plus exactly one authority-loss refresh"
+    );
+    assert!(
+        shell(&controller).landing
+            != crate::app_state::snapshot::ShellLandingState::Paired {
+                active_host_id: "host-local".into(),
+                landing_session: None,
+            },
+        "the authoritative refresh replaces the paired landing"
     );
 }

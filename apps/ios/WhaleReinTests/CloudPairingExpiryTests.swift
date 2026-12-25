@@ -16,19 +16,19 @@ struct CloudPairingExpiryTests {
         .App(AppError(code: .authorizationExpired, retryable: true))
     }
 
-    private func expiryError() -> SessionServiceError {
-        SessionServiceError(AppStateBridge.appErrorCode(expiryFfiError().code))
+    private func expiryError() -> ShellError {
+        ShellError(expiryFfiError().code)
     }
 
-    @Test("appErrorCode maps pairing authorization expiry distinctly from session loss")
+    @Test("a pairing authorization expiry stays distinct from session loss")
     func connectKeepsPairingExpiryDistinctFromSessionLoss() {
-        #expect(AppStateBridge.appErrorCode(.authorizationExpired) == .authorizationExpired)
+        #expect(expiryFfiError().code == .authorizationExpired)
         #expect(expiryError().code == .authorizationExpired)
-        #expect(AppStateBridge.appErrorCode(.unauthorized) == .security)
-        #expect(AppStateBridge.appErrorCode(.authenticationRequired) == .security)
-        #expect(AppStateBridge.appErrorCode(.revoked) == .revoked)
-        #expect(AppStateBridge.appErrorCode(.hostOffline) == .hostOffline)
-        #expect(AppStateBridge.appErrorCode(.conflict) == .conflict)
+        #expect(ErrorCode.unauthorized.errorKey == .errorSecurity)
+        #expect(ErrorCode.authenticationRequired.errorKey == .errorSecurity)
+        #expect(ErrorCode.revoked.errorKey == .errorRevoked)
+        #expect(ErrorCode.hostOffline.errorKey == .errorHostOffline)
+        #expect(ErrorCode.conflict.errorKey == .errorConflict)
 
         #expect(L10nKey.errorKey(for: .authorizationExpired) == .errorAuthorizationExpired)
         #expect(L10nKey.errorKey(for: expiryError().code) == .errorAuthorizationExpired)
@@ -36,7 +36,7 @@ struct CloudPairingExpiryTests {
 
     @Test("an explicit connect expiry surfaces a connect failure and keeps the account signed in")
     func explicitConnectExpiryKeepsSignedInSession() async throws {
-        let fake = FakeCloudAccountService()
+        let fake = ScriptedCloud()
         fake.account = CloudTestFixtures.account
         fake.hosts = [CloudTestFixtures.host(id: "host-a", access: "none")]
         fake.connectGateEnabled = false
@@ -46,37 +46,34 @@ struct CloudPairingExpiryTests {
         cloud.onSignedOut = { signedOut += 1 }
         cloud.onOpenHost = { opened.append($0) }
         await cloud.restore(allowAutoRoute: false)
-        let host = try #require(cloud.directory.hosts.first)
-        let epoch = cloud.connectionEpoch
+        let host = try #require(cloud.directory.state.hosts.first)
 
         fake.connectError = expiryError()
-        await cloud.connect(host)
+        await cloud.directory.connect(host)
 
         #expect(cloud.phase.isSignedIn, "Core keeps the account signed in for a pairing expiry")
         #expect(cloud.account == CloudTestFixtures.account)
         #expect(cloud.errorCode == .authorizationExpired)
         #expect(!cloud.logoutPending)
         #expect(signedOut == 0, "a pairing expiry is not a session revocation")
-        #expect(cloud.connectionEpoch == epoch, "no session reset epoch may be started")
-        #expect(cloud.directory.hosts.map(\.hostId) == ["host-a"])
-        #expect(cloud.isDirectoryFresh)
-        #expect(cloud.isConnectingHostId == nil)
-        #expect(!cloud.isPresentingDevicesSheet)
+        #expect(cloud.directory.state.hosts.map(\.hostId) == ["host-a"])
+        #expect(cloud.directory.isFresh)
+        #expect(cloud.directory.isConnectingHostId == nil)
+        #expect(!cloud.directory.isPresentingDevicesSheet)
         #expect(opened.isEmpty)
 
         // Core retires only the expired pending pairing, so connecting again
         // while the same account stays signed in can succeed.
         fake.connectError = nil
-        await cloud.connect(host)
+        await cloud.directory.connect(host)
         #expect(opened == ["host-a"], "retry after expiry must open the computer")
         #expect(cloud.errorCode == nil)
         #expect(cloud.phase.isSignedIn)
-        #expect(cloud.connectionEpoch == epoch)
     }
 
     @Test("an auto-connect expiry keeps the account signed in and shows the connect failure")
     func autoConnectExpiryKeepsSignedInSession() async throws {
-        let fake = FakeCloudAccountService()
+        let fake = ScriptedCloud()
         fake.account = CloudTestFixtures.account
         fake.hosts = [CloudTestFixtures.host(id: "host-a", access: "none")]
         let cloud = CloudTestFixtures.model(fake)
@@ -97,13 +94,13 @@ struct CloudPairingExpiryTests {
         #expect(signedOut == 0)
         #expect(opened.isEmpty)
         #expect(cloud.autoConnectingHostName == nil, "the auto-connect progress must end")
-        #expect(cloud.directory.hosts.map(\.hostId) == ["host-a"])
-        #expect(cloud.isDirectoryFresh)
+        #expect(cloud.directory.state.hosts.map(\.hostId) == ["host-a"])
+        #expect(cloud.directory.isFresh)
     }
 
     @Test("a session-loss connect refusal still ends the Cloud session")
     func connectSessionLossStillEndsSession() async throws {
-        let fake = FakeCloudAccountService()
+        let fake = ScriptedCloud()
         fake.account = CloudTestFixtures.account
         fake.hosts = [CloudTestFixtures.host(id: "host-a", access: "none")]
         fake.connectGateEnabled = false
@@ -111,20 +108,18 @@ struct CloudPairingExpiryTests {
         var signedOut = 0
         cloud.onSignedOut = { signedOut += 1 }
         await cloud.restore(allowAutoRoute: false)
-        let host = try #require(cloud.directory.hosts.first)
+        let host = try #require(cloud.directory.state.hosts.first)
 
         // The same bridge mapping path for a 401/session-revoked refusal.
-        fake.connectError = SessionServiceError(
-            AppStateBridge.appErrorCode(.unauthorized)
-        )
-        await cloud.connect(host)
+        fake.connectError = ShellError(.unauthorized)
+        await cloud.directory.connect(host)
 
         #expect(cloud.phase == .signedOut)
         #expect(cloud.account == nil)
-        #expect(cloud.errorCode == .revoked)
-        #expect(cloud.logoutPending)
+        #expect(cloud.errorCode == nil, "Core owns the reset; no shell error remains")
+        #expect(!cloud.logoutPending)
         #expect(signedOut == 1, "session loss must still end the signed-in Cloud UI")
-        #expect(cloud.directory == .idle)
+        #expect(cloud.directory.state == .idle)
     }
 
     @Test("the pairing-expiry copy is localized and does not use Host-pairing wording")

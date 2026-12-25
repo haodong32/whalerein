@@ -75,7 +75,17 @@ struct ComposerOptionsView: View {
         NavigationStack {
             List {
                 effortSection
-                modelSections
+                ComposerModelOptionsListView(
+                    picker: picker,
+                    catalogError: management?.catalogError,
+                    isModelLoading: isModelLoading,
+                    isSubmitting: isSubmitting,
+                    pendingSelectionId: pendingSelectionId,
+                    onSelect: { provider, model, selectionId in
+                        select(provider: provider, model: model, effort: nil, selectionId: selectionId)
+                    },
+                    onReload: reload
+                )
                 selectionStatus
             }
             .listStyle(.insetGrouped)
@@ -195,7 +205,7 @@ struct ComposerOptionsView: View {
                 // only the non-stale selection error is surfaced.
                 if picker?.stale != true, let error = selection.error {
                     Section {
-                        Text(L10nKey.errorKey(for: AppStateBridge.appErrorCode(error.code)).key)
+                        Text(error.code.errorKey.key)
                             .foregroundStyle(.red)
                     }
                 }

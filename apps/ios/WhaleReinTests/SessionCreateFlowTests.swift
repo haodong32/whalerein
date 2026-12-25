@@ -45,18 +45,23 @@ struct SessionCreateFlowTests {
 
     @Test("a confirmed create opens the new conversation while a search hides its row")
     func createOpensSessionHiddenBySearch() async throws {
-        SessionCreateMemory.clearAll()
-        defer { SessionCreateMemory.clearAll() }
         let bridge = try AppStateBridge.scenario("sessions.multi-workspace")
         let hostId = try #require(bridge.shell?.hosts.first?.hostId)
         await bridge.loadSessions(hostId: hostId)
         await bridge.loadCreateSupport(hostId: hostId)
         try await bridge.dispatch(.searchSessions(query: "Alpha"))
-        bridge.refresh(.sessionList)
         #expect(bridge.sessionRows.map(\.sessionId) == ["session-a", "session-b"])
-        // The create sheet restores the remembered folder /work/beta, which
-        // the active "Alpha" search does not match.
-        SessionCreateMemory.save(hostId: hostId, agentId: nil, cwd: "/work/beta")
+        // A prior confirmed create in /work/beta recorded Core's Host-scoped
+        // preference; the next sheet restores that folder even though the
+        // active "Alpha" search does not match it.
+        let seeded = SessionCreateView(
+            hostId: hostId,
+            initialCwd: "/work/beta",
+            bridge: bridge,
+            openConversation: { _, _ in }
+        )
+        await seeded.submit()
+        #expect(bridge.createCwd(for: hostId) == "/work/beta")
 
         var opened: (hostId: String, sessionId: String)?
         let view = SessionCreateView(
@@ -84,8 +89,6 @@ struct SessionCreateFlowTests {
 
     @Test("a confirmed create opens the new conversation while a project scope hides its row")
     func createOpensSessionHiddenByWorkspaceFilter() async throws {
-        SessionCreateMemory.clearAll()
-        defer { SessionCreateMemory.clearAll() }
         let bridge = try AppStateBridge.scenario("sessions.multi-workspace")
         let hostId = try #require(bridge.shell?.hosts.first?.hostId)
         await bridge.loadSessions(hostId: hostId)
@@ -121,8 +124,6 @@ struct SessionCreateFlowTests {
 
     @Test("cancelling a pending create suppresses late navigation")
     func cancelDuringCreateDoesNotNavigate() async throws {
-        SessionCreateMemory.clearAll()
-        defer { SessionCreateMemory.clearAll() }
         let bridge = try AppStateBridge.scenario("sessions.multi-workspace")
         let hostId = try #require(bridge.shell?.hosts.first?.hostId)
         await bridge.loadSessions(hostId: hostId)
@@ -150,8 +151,6 @@ struct SessionCreateFlowTests {
 
     @Test("a cancelled create with a confirmed result reports it once as retained")
     func cancelDuringCreateReportsRetainedResult() async throws {
-        SessionCreateMemory.clearAll()
-        defer { SessionCreateMemory.clearAll() }
         let bridge = try AppStateBridge.scenario("sessions.multi-workspace")
         let hostId = try #require(bridge.shell?.hosts.first?.hostId)
         await bridge.loadSessions(hostId: hostId)
@@ -185,8 +184,6 @@ struct SessionCreateFlowTests {
 
     @Test("a confirmed create does not emit an extra retained notice")
     func confirmedCreateDoesNotReportRetainedResult() async throws {
-        SessionCreateMemory.clearAll()
-        defer { SessionCreateMemory.clearAll() }
         let bridge = try AppStateBridge.scenario("sessions.multi-workspace")
         let hostId = try #require(bridge.shell?.hosts.first?.hostId)
         await bridge.loadSessions(hostId: hostId)
@@ -211,8 +208,6 @@ struct SessionCreateFlowTests {
 
     @Test("cancelling a pending create suppresses a late failure alert")
     func cancelDuringCreateSuppressesLateFailure() async throws {
-        SessionCreateMemory.clearAll()
-        defer { SessionCreateMemory.clearAll() }
         let bridge = try AppStateBridge.scenario("sessions.multi-workspace")
         let hostId = try #require(bridge.shell?.hosts.first?.hostId)
         await bridge.loadSessions(hostId: hostId)
@@ -237,8 +232,6 @@ struct SessionCreateFlowTests {
 
     @Test("a cancelled create completion is dropped after an identity transition")
     func cancelledCreateDroppedAfterRevocation() async throws {
-        SessionCreateMemory.clearAll()
-        defer { SessionCreateMemory.clearAll() }
         let (runtime, directory) = try makePatrolRuntime()
         defer { try? FileManager.default.removeItem(at: directory) }
         await runtime.launchRestore()
@@ -289,8 +282,6 @@ struct SessionCreateFlowTests {
 
     @Test("a confirmed create is dropped after a device reset")
     func confirmedCreateDroppedAfterDeviceReset() async throws {
-        SessionCreateMemory.clearAll()
-        defer { SessionCreateMemory.clearAll() }
         let (runtime, directory) = try makePatrolRuntime()
         defer { try? FileManager.default.removeItem(at: directory) }
         await runtime.launchRestore()
@@ -340,8 +331,6 @@ struct SessionCreateFlowTests {
 
     @Test("a confirmed create is dropped after an activation replacement")
     func confirmedCreateDroppedAfterActivationReplacement() async throws {
-        SessionCreateMemory.clearAll()
-        defer { SessionCreateMemory.clearAll() }
         let (runtime, directory) = try makePatrolRuntime()
         defer { try? FileManager.default.removeItem(at: directory) }
         await runtime.launchRestore()

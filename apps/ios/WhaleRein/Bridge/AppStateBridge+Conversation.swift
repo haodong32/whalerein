@@ -16,10 +16,10 @@ extension AppStateBridge {
         sessionId: String
     ) throws -> ScopedConversationTarget {
         guard !hostId.isEmpty, !sessionId.isEmpty else {
-            throw SessionServiceError(.notOpen)
+            throw ShellError(.notOpen)
         }
         guard openHostId == hostId, openSessionId == sessionId else {
-            throw SessionServiceError(.notOpen)
+            throw ShellError(.notOpen)
         }
         // The snapshot can lag the opening (cold launch, reconnect reconciliation)
         // while the open identity is already set; a stale generation would be
@@ -31,7 +31,7 @@ extension AppStateBridge {
               let generation = conversation?.generation,
               generation != 0
         else {
-            throw SessionServiceError(.notOpen)
+            throw ShellError(.notOpen)
         }
         return ScopedConversationTarget(
             session: SessionRef(hostId: hostId, sessionId: sessionId),
@@ -45,23 +45,9 @@ extension AppStateBridge {
     ) throws -> ScopedConversationTarget {
         let target = try rawConversationTarget(hostId: hostId, sessionId: sessionId)
         guard routeMatches(hostId: hostId, sessionId: sessionId) else {
-            throw SessionServiceError(.notOpen)
+            throw ShellError(.notOpen)
         }
         return target
-    }
-
-    /// Identify the session a failed send was meant for even when the target
-    /// could not be captured as current (for example after a route move), so
-    /// its text can still be restored to that session's draft.
-    private func failedSendTarget(
-        hostId: String,
-        sessionId: String
-    ) -> ScopedConversationTarget? {
-        guard !hostId.isEmpty, !sessionId.isEmpty else { return nil }
-        return ScopedConversationTarget(
-            session: SessionRef(hostId: hostId, sessionId: sessionId),
-            generation: 0
-        )
     }
 
     private func routeMatches(hostId: String, sessionId: String) -> Bool {
@@ -93,45 +79,6 @@ extension AppStateBridge {
         return openHostId == hostId
             && openSessionId == sessionId
             && routeMatches(hostId: hostId, sessionId: sessionId)
-    }
-
-    /// Restore text cleared by a failed send/resend. If the target is still the
-    /// visible generation, return it to the composer; otherwise persist it for
-    /// the original session without touching the newly visible route.
-    private func restoreFailedSendDraft(
-        _ text: String,
-        target: ScopedConversationTarget?,
-        hasLocalBubble: Bool
-    ) async {
-        guard let target else {
-            if !hasLocalBubble && draftText.isEmpty {
-                draftText = text
-            }
-            return
-        }
-        if isCurrentScopedTarget(target) {
-            if !hasLocalBubble && draftText.isEmpty {
-                draftText = text
-                await dispatchBestEffort(.saveDraft(session: target.session, text: text))
-            }
-            return
-        }
-        let existing: String? = (try? readDraft(
-            hostId: target.session.hostId,
-            sessionId: target.session.sessionId
-        )) ?? nil
-        if existing?.isEmpty ?? true {
-            await dispatchBestEffort(.saveDraft(session: target.session, text: text))
-        }
-    }
-
-    var effectiveDelivery: AppDeliveryChoice {
-        let available = conversation?.delivery.choices ?? [.queue]
-        if let selected = selectedDelivery, available.contains(selected) { return selected }
-        if let rustSelected = conversation?.delivery.selected, available.contains(rustSelected) {
-            return rustSelected
-        }
-        return conversation?.delivery.defaultChoice ?? available.first ?? .queue
     }
 
     var isConversationRunning: Bool {
@@ -183,17 +130,13 @@ extension AppStateBridge {
             guard let self, !Task.isCancelled, self.conversationGeneration == generation else { return }
             do {
                 try await self.dispatch(.openConversation(session: ref))
-                self.refresh(.conversation)
-                self.refresh(.sessionManagement)
             } catch {
-                self.refresh(.conversation)
                 if self.conversationGeneration == generation {
-                    self.conversationActionError = Self.errorKey(for: error)
+                    self.conversationActionError = error.coreErrorCode.errorKey
                 }
             }
             guard !Task.isCancelled, self.conversationGeneration == generation else { return }
             await self.dispatchBestEffort(.loadDraft(session: ref))
-            self.refresh(.conversation)
             guard self.conversationGeneration == generation,
                   self.openHostId == hostId,
                   self.openSessionId == sessionId
@@ -201,7 +144,6 @@ extension AppStateBridge {
             if self.draftText.isEmpty {
                 self.draftText = self.conversation?.draft ?? ""
             }
-            self.selectedDelivery = self.conversation?.delivery.selected ?? self.conversation?.delivery.defaultChoice
             await self.refreshHiddenOpenSessionDetails()
         }
         conversationLifecycleTask = task
@@ -238,7 +180,6 @@ extension AppStateBridge {
             await self.flushCurrentDraftAndWait(nextHostId: nil, nextSessionId: nil)
             guard !Task.isCancelled else { return }
             await self.dispatchBestEffort(.pauseConversation)
-            self.refresh(.conversation)
         }
         conversationLifecycleTask = task
         await task.value
@@ -256,15 +197,13 @@ extension AppStateBridge {
             guard let self, !Task.isCancelled else { return }
             do {
                 try await self.dispatch(.reconnectConversation)
-                self.refresh(.conversation)
             } catch {
                 guard self.openHostId == hostId,
                       self.openSessionId == sessionId,
                       self.conversation?.generation == generation,
                       self.conversationRoute == route
                 else { return }
-                self.refresh(.conversation)
-                self.conversationActionError = Self.errorKey(for: error)
+                self.conversationActionError = error.coreErrorCode.errorKey
             }
         }
         conversationLifecycleTask = task
@@ -288,9 +227,6 @@ extension AppStateBridge {
             await previous?.value
             guard let self, self.conversationGeneration == generation else { return }
             await self.dispatchBestEffort(.closeConversation)
-            if self.conversationGeneration == generation {
-                self.refresh(.conversation)
-            }
         }
     }
 
@@ -348,6 +284,11 @@ extension AppStateBridge {
 
     /// Send the current draft with an explicit delivery choice. The choice is
     /// policy input from Core's capability projection, never re-derived here.
+    ///
+    /// Core owns failed-send draft recovery (quota errors, rejected Queue sends
+    /// without a local bubble, and failures after navigating away). Resolving
+    /// the scoped target before clearing `draftText` guarantees a pre-dispatch
+    /// rejection never loses what the user typed.
     func send(delivery: AppDeliveryChoice) async {
         let text = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
@@ -355,6 +296,27 @@ extension AppStateBridge {
         let sessionId = openSessionId
         let sendingKey = Self.conversationScopeKey(hostId: hostId, sessionId: sessionId)
         guard !sendingSessionKeys.contains(sendingKey) else { return }
+        let resolved: ScopedConversationTarget
+        do {
+            resolved = try conversationTarget(hostId: hostId, sessionId: sessionId)
+        } catch {
+            if !hostId.isEmpty, !sessionId.isEmpty, !routeMatches(hostId: hostId, sessionId: sessionId) {
+                draftSaveTask?.cancel()
+                draftSaveTask = nil
+                draftText = ""
+                let existing = (try? readDraft(hostId: hostId, sessionId: sessionId)) ?? nil
+                if existing?.isEmpty ?? true {
+                    await dispatchBestEffort(
+                        .saveDraft(session: SessionRef(hostId: hostId, sessionId: sessionId), text: text)
+                    )
+                }
+            }
+            guard shouldSurfaceActionError(hostId: hostId, sessionId: sessionId, target: nil) else {
+                return
+            }
+            conversationActionError = error.coreErrorCode.errorKey
+            return
+        }
         draftSaveTask?.cancel()
         draftSaveTask = nil
         draftText = ""
@@ -362,34 +324,15 @@ extension AppStateBridge {
         sendingSessionKeys.insert(sendingKey)
         conversationActionError = nil
         defer { sendingSessionKeys.remove(sendingKey) }
-        var target: ScopedConversationTarget?
         do {
-            let resolved = try conversationTarget(hostId: hostId, sessionId: sessionId)
-            target = resolved
             try await dispatch(.sendMessage(text: text, delivery: delivery), in: resolved)
             guard isCurrentScopedTarget(resolved) else { return }
-            refresh(.conversation)
-            refresh(.sessionList)
         } catch {
-            let fallbackTarget = target ?? failedSendTarget(
-                hostId: hostId,
-                sessionId: sessionId
-            )
-            let hasLocalBubble = conversation?.timeline.contains(where: { item in
-                item.state == .failed || item.state == .pending || item.state == .uncertain
-            }) ?? false
-            await restoreFailedSendDraft(
-                text,
-                target: fallbackTarget,
-                hasLocalBubble: hasLocalBubble
-            )
-            guard shouldSurfaceActionError(
-                hostId: hostId,
-                sessionId: sessionId,
-                target: target
-            ) else { return }
-            refresh(.conversation)
-            conversationActionError = Self.errorKey(for: error)
+            guard isCurrentScopedTarget(resolved) else { return }
+            if draftText.isEmpty, let restored = conversation?.draft, !restored.isEmpty {
+                draftText = restored
+            }
+            conversationActionError = error.coreErrorCode.errorKey
         }
     }
 
@@ -403,16 +346,13 @@ extension AppStateBridge {
             let resolved = try conversationTarget(hostId: hostId, sessionId: sessionId)
             target = resolved
             try await dispatch(.interrupt, in: resolved)
-            refresh(.conversation)
-            refresh(.sessionList)
         } catch {
             guard shouldSurfaceActionError(
                 hostId: hostId,
                 sessionId: sessionId,
                 target: target
             ) else { return }
-            refresh(.conversation)
-            conversationActionError = Self.errorKey(for: error)
+            conversationActionError = error.coreErrorCode.errorKey
         }
     }
 
@@ -425,17 +365,24 @@ extension AppStateBridge {
             let resolved = try conversationTarget(hostId: hostId, sessionId: sessionId)
             target = resolved
             try await dispatch(.discardLocalItem(itemId: itemId), in: resolved)
-            refresh(.conversation)
         } catch {
             guard shouldSurfaceActionError(
                 hostId: hostId,
                 sessionId: sessionId,
                 target: target
             ) else { return }
-            conversationActionError = Self.errorKey(for: error)
+            conversationActionError = error.coreErrorCode.errorKey
         }
     }
 
+    /// Resend one failed submission.
+    ///
+    /// Core owns the whole rule: it picks the delivery mode (running policy or
+    /// idle policy), replaces the failed row only after a queued send is
+    /// accepted, and restores the text as the draft when the resend fails. The
+    /// shell forwards the intent and surfaces a failure that still belongs to
+    /// the visible conversation. `sendingSessionKeys` stays as the UI's
+    /// in-flight guard so a double tap cannot submit twice.
     func resend(itemId: String? = nil, text: String) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -443,15 +390,6 @@ extension AppStateBridge {
         let sessionId = openSessionId
         let sendingKey = Self.conversationScopeKey(hostId: hostId, sessionId: sessionId)
         guard !sendingSessionKeys.contains(sendingKey) else { return }
-        let delivery: AppDeliveryChoice = if isConversationRunning {
-            runningDelivery
-        } else if conversation?.delivery.choices.contains(.send) == true {
-            .send
-        } else {
-            conversation?.delivery.defaultChoice ?? effectiveDelivery
-        }
-        let queuedWhileRunning = isConversationRunning && delivery == .queue
-        let itemToDiscard = itemId.flatMap { $0.isEmpty ? nil : $0 }
         sendingSessionKeys.insert(sendingKey)
         conversationActionError = nil
         defer { sendingSessionKeys.remove(sendingKey) }
@@ -459,49 +397,16 @@ extension AppStateBridge {
         do {
             let resolved = try conversationTarget(hostId: hostId, sessionId: sessionId)
             target = resolved
-            // Keep the failed bubble until the replacement send is accepted.
-            // If the resend fails, Core may not create a new bubble (Queue
-            // behind a running turn) or the target may have moved; discarding
-            // first would lose the only copy of the text when the composer
-            // already holds a different draft.
-            try await dispatch(.sendMessage(text: trimmed, delivery: delivery), in: resolved)
+            let item = itemId.flatMap { $0.isEmpty ? nil : $0 }
+            try await dispatch(.resendMessage(text: trimmed, itemId: item), in: resolved)
             guard isCurrentScopedTarget(resolved) else { return }
-            // A Queue resend does not reuse the failed timeline row, so remove
-            // it only after Core proved the queued send was accepted. Accepted
-            // in-place resends renamed/reused the row and a rejected/uncertain
-            // outcome must keep it.
-            if let itemToDiscard,
-               queuedWhileRunning,
-               conversation?.timeline.contains(where: {
-                   $0.itemId == itemToDiscard && $0.state == .failed
-               }) == true,
-               let commandStatus = conversation?.command.status,
-               commandStatus == .accepted || commandStatus == .settled
-            {
-                await dispatchBestEffort(.discardLocalItem(itemId: itemToDiscard), in: resolved)
-            }
-            refresh(.conversation)
-            refresh(.sessionList)
         } catch {
-            let fallbackTarget = target ?? failedSendTarget(
-                hostId: hostId,
-                sessionId: sessionId
-            )
-            let hasLocalBubble = conversation?.timeline.contains(where: { item in
-                item.state == .failed || item.state == .pending || item.state == .uncertain
-            }) ?? false
-            await restoreFailedSendDraft(
-                trimmed,
-                target: fallbackTarget,
-                hasLocalBubble: hasLocalBubble
-            )
             guard shouldSurfaceActionError(
                 hostId: hostId,
                 sessionId: sessionId,
                 target: target
             ) else { return }
-            refresh(.conversation)
-            conversationActionError = Self.errorKey(for: error)
+            conversationActionError = error.coreErrorCode.errorKey
         }
     }
 
@@ -518,14 +423,13 @@ extension AppStateBridge {
             } else {
                 try await dispatch(.recoverSend, in: resolved)
             }
-            refresh(.conversation)
         } catch {
             guard shouldSurfaceActionError(
                 hostId: hostId,
                 sessionId: sessionId,
                 target: target
             ) else { return }
-            conversationActionError = Self.errorKey(for: error)
+            conversationActionError = error.coreErrorCode.errorKey
         }
     }
 
@@ -538,14 +442,13 @@ extension AppStateBridge {
             let resolved = try conversationTarget(hostId: hostId, sessionId: sessionId)
             target = resolved
             try await dispatch(.loadOlderHistory, in: resolved)
-            refresh(.conversation)
         } catch {
             guard shouldSurfaceActionError(
                 hostId: hostId,
                 sessionId: sessionId,
                 target: target
             ) else { return }
-            conversationActionError = Self.errorKey(for: error)
+            conversationActionError = error.coreErrorCode.errorKey
         }
     }
 
@@ -561,17 +464,13 @@ extension AppStateBridge {
             let resolved = try conversationTarget(hostId: hostId, sessionId: sessionId)
             target = resolved
             try await dispatch(allow ? .approve(approvalId: id) : .reject(approvalId: id), in: resolved)
-            refresh(.conversation)
-            refresh(.sessionList)
         } catch {
             guard shouldSurfaceActionError(
                 hostId: hostId,
                 sessionId: sessionId,
                 target: target
             ) else { return }
-            refresh(.conversation)
-            refresh(.sessionList)
-            conversationActionError = Self.errorKey(for: error)
+            conversationActionError = error.coreErrorCode.errorKey
         }
     }
 
@@ -587,17 +486,13 @@ extension AppStateBridge {
             let resolved = try conversationTarget(hostId: hostId, sessionId: sessionId)
             target = resolved
             try await dispatch(.answerQuestions(batchId: batchId, answers: answers), in: resolved)
-            refresh(.conversation)
-            refresh(.sessionList)
         } catch {
             guard shouldSurfaceActionError(
                 hostId: hostId,
                 sessionId: sessionId,
                 target: target
             ) else { return }
-            refresh(.conversation)
-            refresh(.sessionList)
-            conversationActionError = Self.errorKey(for: error)
+            conversationActionError = error.coreErrorCode.errorKey
         }
     }
 
@@ -613,17 +508,13 @@ extension AppStateBridge {
             let resolved = try conversationTarget(hostId: hostId, sessionId: sessionId)
             target = resolved
             try await dispatch(.cancelQuestion(batchId: batchId), in: resolved)
-            refresh(.conversation)
-            refresh(.sessionList)
         } catch {
             guard shouldSurfaceActionError(
                 hostId: hostId,
                 sessionId: sessionId,
                 target: target
             ) else { return }
-            refresh(.conversation)
-            refresh(.sessionList)
-            conversationActionError = Self.errorKey(for: error)
+            conversationActionError = error.coreErrorCode.errorKey
         }
     }
 
@@ -636,14 +527,13 @@ extension AppStateBridge {
             let resolved = try conversationTarget(hostId: hostId, sessionId: sessionId)
             target = resolved
             try await dispatch(.queueAction(itemId: itemId, action: action, text: text), in: resolved)
-            refresh(.conversation)
         } catch {
             guard shouldSurfaceActionError(
                 hostId: hostId,
                 sessionId: sessionId,
                 target: target
             ) else { return }
-            conversationActionError = Self.errorKey(for: error)
+            conversationActionError = error.coreErrorCode.errorKey
         }
     }
 }

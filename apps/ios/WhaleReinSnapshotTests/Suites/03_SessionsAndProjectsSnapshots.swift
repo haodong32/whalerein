@@ -391,7 +391,7 @@ final class SessionsProjectsModeSnapshots: XCTestCase {
             archivedCount: 1
         )
         let sections = [
-            SessionProjectSection(id: "projects.all", agent: nil, projects: workspaces)
+            SessionProjectSectionView(id: "projects.all", agent: nil, projects: workspaces)
         ]
         assertSnapshotView(
             SessionBucketFixtures.projectSectionsScreen(bridge, sections: sections),
@@ -444,26 +444,17 @@ final class SessionsProjectsModeSnapshots: XCTestCase {
 
 @MainActor
 final class SessionsCreateSnapshots: XCTestCase {
-    override func setUp() {
-        super.setUp()
-        SessionCreateMemory.clearAll()
-    }
-
-    override func tearDown() {
-        SessionCreateMemory.clearAll()
-        super.tearDown()
-    }
-
     func test_agentSelection() async throws {
         let bridge = try await SessionBucketFixtures.multiAgentBridge()
+        let sheet = await SessionBucketFixtures.createSheet(
+            bridge,
+            hostId: "host-alpha",
+            initialAgentId: "agent-1",
+            rememberAgentDefault: true
+        )
         assertSnapshotSheet(
             background: SessionBucketFixtures.sessionListScreen(bridge),
-            sheet: SessionBucketFixtures.createSheet(
-                bridge,
-                hostId: "host-alpha",
-                initialAgentId: "agent-1",
-                rememberAgentDefault: true
-            ),
+            sheet: sheet,
             detent: .medium,
             bucket: .sessions,
             component: "session-create",
@@ -473,14 +464,15 @@ final class SessionsCreateSnapshots: XCTestCase {
 
     func test_directoryRecent() async throws {
         let bridge = try await SessionBucketFixtures.multiAgentBridge()
+        let sheet = await SessionBucketFixtures.createSheet(
+            bridge,
+            hostId: "host-alpha",
+            initialAgentId: "agent-1",
+            initialCwd: "/work/alpha"
+        )
         assertSnapshotSheet(
             background: SessionBucketFixtures.sessionListScreen(bridge),
-            sheet: SessionBucketFixtures.createSheet(
-                bridge,
-                hostId: "host-alpha",
-                initialAgentId: "agent-1",
-                initialCwd: "/work/alpha"
-            ),
+            sheet: sheet,
             detent: .medium,
             bucket: .sessions,
             component: "session-create",
@@ -490,14 +482,15 @@ final class SessionsCreateSnapshots: XCTestCase {
 
     func test_directoryCustom() async throws {
         let bridge = try await SessionBucketFixtures.multiAgentBridge()
+        let sheet = await SessionBucketFixtures.createSheet(
+            bridge,
+            hostId: "host-alpha",
+            initialAgentId: "agent-2",
+            initialCwd: "/mnt/scratch/whalerein-session"
+        )
         assertSnapshotSheet(
             background: SessionBucketFixtures.sessionListScreen(bridge),
-            sheet: SessionBucketFixtures.createSheet(
-                bridge,
-                hostId: "host-alpha",
-                initialAgentId: "agent-2",
-                initialCwd: "/mnt/scratch/whalerein-session"
-            ),
+            sheet: sheet,
             detent: .medium,
             bucket: .sessions,
             component: "session-create",

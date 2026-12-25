@@ -9,18 +9,18 @@ import WhaleReinMobile
 @Suite("Protocol compatibility")
 @MainActor
 struct ProtocolCompatibilityTests {
-    @Test("AppStateBridge classifies protocol-incompatible error code")
-    func protocolIncompatibleErrorCode() {
-        #expect(AppStateBridge.appErrorCode(.protocolIncompatible) == .protocolVersionIncompatible)
-        #expect(AppStateBridge.appErrorCode(.unsupported) == .unsupportedCapability)
+    @Test("the generated error vocabulary renders compatible protocol copy")
+    func protocolIncompatibleErrorCopy() {
+        #expect(ErrorCode.protocolIncompatible.errorKey == .errorProtocolIncompatible)
+        #expect(ErrorCode.unsupported.errorKey == .errorUnsupportedCapability)
     }
 
-    @Test("AppStateBridge keeps selection, rate-limit, quota, and digest classifications")
+    @Test("generated error codes keep the selection, rate-limit, quota and digest copy")
     func errorSurfaceMappings() {
-        #expect(AppStateBridge.appErrorCode(.selectionRequired) == .invalidInput)
-        #expect(AppStateBridge.appErrorCode(.rateLimited) == .quotaExhausted)
-        #expect(AppStateBridge.appErrorCode(.quotaExhausted) == .quotaExhausted)
-        #expect(AppStateBridge.appErrorCode(.approvalDigestMismatch) == .staleApproval)
+        #expect(ErrorCode.selectionRequired.errorKey == .errorInvalidInput)
+        #expect(ErrorCode.rateLimited.errorKey == .errorQuotaExhausted)
+        #expect(ErrorCode.quotaExhausted.errorKey == .errorQuotaExhausted)
+        #expect(ErrorCode.approvalDigestMismatch.errorKey == .errorConflict)
     }
 
     @Test("session row accessibility labels include the Host identity")

@@ -374,6 +374,19 @@ impl Core {
         self.config.read().expect("config lock").clone()
     }
 
+    /// The configured Cloud environment this instance was opened for.
+    ///
+    /// Read by the projection layer so the shell dispatches the payload-free
+    /// Cloud sign-in action instead of hard-coding `"production"`. A
+    /// Standalone or headless instance reports `None`.
+    pub(crate) fn cloud_environment(&self) -> Option<String> {
+        self.instance
+            .as_ref()?
+            .cloud
+            .as_ref()
+            .map(|cloud| cloud.environment.clone())
+    }
+
     /// The transport-security policy selected by this instance authority.
     ///
     /// Every URL entry point (persisted profile, invitation, WebSocket
@@ -603,6 +616,39 @@ impl Core {
     pub fn clear_host_drafts(&self, host_id: &str) -> CoreResult<()> {
         let cache = self.cache()?;
         crate::drafts::clear_host(&cache, host_id)
+    }
+
+    /// Persist the confirmed create-sheet choice for one Host.
+    ///
+    /// Only the confirmed-create transition writes this preference, and the row
+    /// lives in this instance's cache database, so another instance can never
+    /// read it and identity cleanup removes it with the other cached rows.
+    /// Empty strings mean "not chosen": an empty Agent keeps only the directory
+    /// choice, and an empty cwd marks an explicit "Use Agent default".
+    pub(crate) fn save_create_preference(
+        &self,
+        host_id: &str,
+        agent_id: &str,
+        cwd: &str,
+    ) -> CoreResult<()> {
+        if host_id.trim().is_empty() {
+            return Err(CoreError::InvalidInput("Host identity missing".into()));
+        }
+        let cache = self.cache()?;
+        cache
+            .put_create_preference(host_id, agent_id, cwd)
+            .map_err(|error| CoreError::Cache(error.to_string()))
+    }
+
+    /// Read one Host's remembered create-sheet choice from the local cache.
+    pub(crate) fn create_preference(&self, host_id: &str) -> CoreResult<Option<(String, String)>> {
+        if host_id.trim().is_empty() {
+            return Ok(None);
+        }
+        let cache = self.cache()?;
+        cache
+            .create_preference(host_id)
+            .map_err(|error| CoreError::Cache(error.to_string()))
     }
 
     /// Load a persisted per-Agent model catalog from the local encrypted cache.

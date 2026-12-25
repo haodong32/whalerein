@@ -4,6 +4,7 @@
 
 import SwiftUI
 import UIKit
+import WhaleReinMobile
 
 struct DiagnosticsView: View {
     /// The feature model is injected by the presenting shell; the view never
@@ -105,8 +106,10 @@ struct DiagnosticsView: View {
                         .accessibilityIdentifier("diagnostics.status")
                 }
 
-                hostRows
-                facts
+                if let summary = model.summary {
+                    hostRows(summary)
+                    facts(summary)
+                }
                 fullReport
                 shareError
             }
@@ -116,24 +119,24 @@ struct DiagnosticsView: View {
         }
     }
 
-    private var hostRows: some View {
+    private func hostRows(_ summary: DiagnosticsSummaryView) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(L10n.hostsTitle.key)
                 .font(.headline)
-            if model.summary.hosts.isEmpty {
+            if summary.hosts.isEmpty {
                 Text(L10n.hostsEmpty.key)
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("diagnostics.hosts.empty")
             } else {
-                ForEach(model.summary.hosts) { host in
+                ForEach(summary.hosts, id: \.label) { host in
                     hostRow(host)
                 }
             }
         }
     }
 
-    private func hostRow(_ host: DiagnosticsHostRow) -> some View {
+    private func hostRow(_ host: DiagnosticsSummaryHost) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(verbatim: host.label)
@@ -162,38 +165,32 @@ struct DiagnosticsView: View {
         return "\(local.displayName) · \(osFamily)"
     }
 
-    private var facts: some View {
+    private func facts(_ summary: DiagnosticsSummaryView) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             labeled(
                 L10n.diagnosticsLastFailureLabel,
-                value: model.summary.lastFailure?.displayText ?? L10n.diagnosticsNoFailure.string
+                value: summary.lastFailure?.displayText ?? L10n.diagnosticsNoFailure.string
             )
             .accessibilityIdentifier("diagnostics.lastFailure")
             labeled(L10n.diagnosticsAppVersion, value: model.capture?.appVersion ?? "")
                 .accessibilityIdentifier("diagnostics.appVersion")
             labeled(
                 L10n.diagnosticsCoreVersion,
-                value: model.summary.coreVersion ?? model.capture?.coreVersion ?? ""
+                value: summary.coreVersion ?? ""
             )
             .accessibilityIdentifier("diagnostics.coreVersion")
-            if let capturedAt = model.summary.capturedAt {
+            if let capturedAt = summary.capturedAt {
                 labeled(L10n.diagnosticsCapturedAt, value: Self.captureText(capturedAt))
                     .accessibilityIdentifier("diagnostics.capturedAt")
             }
             labeled(
                 L10n.diagnosticsRedactionLabel,
-                value: DiagnosticsRedaction.labels(for: redactedFields)
+                value: DiagnosticsRedaction.labels(for: summary.redactionFields)
                     .joined(separator: ", ")
             )
             .accessibilityIdentifier("diagnostics.redaction")
         }
         .font(.callout)
-    }
-
-    private var redactedFields: [String] {
-        model.summary.redactionFields.isEmpty
-            ? (model.capture?.redactionFields ?? [])
-            : model.summary.redactionFields
     }
 
     private var fullReport: some View {

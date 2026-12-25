@@ -82,8 +82,8 @@ extension AppRuntime {
     func beginStandalonePairingFlow(
         initialURL: URL? = nil,
         presentation mode: StandalonePairingPresentation = .sheet
-    ) async -> AppErrorCode? {
-        guard !isRevoked, !isSwitchingInstance else { return .unavailable }
+    ) async -> BootstrapError? {
+        guard !isRevoked, !isSwitchingInstance else { return .bridgeUnavailable(.unavailable) }
         if let existing = standaloneFlowSession {
             existing.mode = mode
             presentation.showsStandalonePairing = true
@@ -115,11 +115,11 @@ extension AppRuntime {
                 hasCA = prepared.hasStandaloneCA
                 bridge = try await environment.makeBridge(for: prepared)
             } catch {
-                return error.appErrorCode
+                return (error as? BootstrapError) ?? .bridgeUnavailable(.internal)
             }
             guard !isRevoked, lifecycleEpoch == startEpoch, standaloneFlowSession == nil else {
                 bridge.stopHostMonitor()
-                return .cancelled
+                return .bridgeUnavailable(.cancelled)
             }
         }
 
@@ -137,6 +137,7 @@ extension AppRuntime {
             model: model
         )
         standaloneFlowSession = session
+        installPairingBridgeCallback(bridge)
         presentation.showsStandalonePairing = true
         presentation.standalonePairingIsRoot = mode == .root
         appLog.log(
@@ -161,7 +162,7 @@ extension AppRuntime {
                 .error,
                 .pairing,
                 "standalone.pairing.rootOpenFailed",
-                fields: ["code": code.rawValue]
+                fields: ["code": code.logToken]
             )
         }
     }
@@ -196,7 +197,7 @@ extension AppRuntime {
                 .error,
                 .pairing,
                 "standalone.pairing.rootCancelFailed",
-                fields: ["code": code.rawValue]
+                fields: ["code": code.logToken]
             )
             // Not locked in: reopen the pairing surface so the user can retry or
             // keep pairing instead of landing on an empty root.
@@ -220,25 +221,32 @@ extension AppRuntime {
     private func makeStandalonePairingActions() -> StandalonePairingFlowActions {
         StandalonePairingFlowActions(
             importCA: { [weak self] pem in
-                await self?.applyStandalonePairingCredentialChange(pem: pem) ?? .unavailable
+                await self?.applyStandalonePairingCredentialChange(pem: pem) ?? .bridgeUnavailable(.unavailable)
             },
             removeCA: { [weak self] in
-                await self?.applyStandalonePairingCredentialChange(pem: nil) ?? .unavailable
-            },
-            onCompleted: { [weak self] hostId in
-                self?.completedStandalonePairing(hostId: hostId)
-            },
-            onAccessLoss: { [weak self] code in
-                self?.applyUnobservedAccessFailure(code)
+                await self?.applyStandalonePairingCredentialChange(pem: nil) ?? .bridgeUnavailable(.unavailable)
             }
         )
+    }
+
+    /// A temporary Standalone bridge is not the runtime's active bridge, so its
+    /// projection changes need the same reconciliation hook the active bridge
+    /// already has. The activation fence keeps a stale bridge's late snapshot
+    /// from acting on a replaced runtime.
+    private func installPairingBridgeCallback(_ pairingBridge: AppStateBridge) {
+        guard pairingBridge !== bridge else { return }
+        let generation = activationGeneration
+        pairingBridge.onProjectionChanged = { [weak self] in
+            guard let self, self.activationGeneration == generation else { return }
+            self.reconcilePairingProjection()
+        }
     }
 
     /// CA import/removal writes the Standalone instance config and reloads only
     /// that bridge: the temporary bridge is rebuilt and re-handed to the flow;
     /// an already-active Standalone bridge is reloaded through one activation
     /// replacement so Core re-reads the trust root.
-    private func applyStandalonePairingCredentialChange(pem: String?) async -> AppErrorCode? {
+    private func applyStandalonePairingCredentialChange(pem: String?) async -> BootstrapError? {
         guard let session = standaloneFlowSession,
               let config = environment.configuration else { return .configuration }
         do {
@@ -248,7 +256,7 @@ extension AppRuntime {
                 _ = try config.removeCA(instanceID: session.instanceId)
             }
         } catch {
-            return error.appErrorCode
+            return (error as? BootstrapError) ?? .configuration
         }
         let hasCA = config.instances.first(where: { $0.id == session.instanceId })?
             .hasStandaloneCA ?? false
@@ -261,9 +269,10 @@ extension AppRuntime {
             do {
                 newBridge = try await environment.makeBridge(for: prepared)
             } catch {
-                return error.appErrorCode
+                return (error as? BootstrapError) ?? .bridgeUnavailable(.internal)
             }
             session.replaceBridge(newBridge, hasCA: hasCA)
+            installPairingBridgeCallback(newBridge)
             oldBridge?.closeConversation()
             await oldBridge?.stopHostMonitorAndWait()
             appLog.log(.notice, .pairing, "standalone.pairing.bridgeReloaded", fields: ["cause": "ca"])
@@ -274,7 +283,7 @@ extension AppRuntime {
         if let code = await switchInstance(id: session.instanceId, preservingStandaloneFlow: true) {
             return code
         }
-        guard let active = bridge else { return .unavailable }
+        guard let active = bridge else { return .bridgeUnavailable(.unavailable) }
         session.replaceBridge(active, hasCA: hasCA)
         session.epoch = lifecycleEpoch
         presentation.showsStandalonePairing = true
@@ -282,18 +291,22 @@ extension AppRuntime {
         return nil
     }
 
-    /// Called from `PairingModel.onPaired` once Core reports a completed pairing.
-    private func completedStandalonePairing(hostId: String) {
+    /// Called from the projection reconciliation once Core reports a completed
+    /// pairing.
+    ///
+    /// The container is detached before any async commit work starts so one
+    /// retained projection cannot begin a second activation switch.
+    func completedStandalonePairing(hostId: String) {
         guard let session = standaloneFlowSession else { return }
         // The flow keeps a link that arrived behind the fingerprint prompt
         // queued; a completed pairing cannot use it, so report it instead of
         // dropping it silently (the pairing model's queued-link notice used to
         // cover this before the #179 container replaced the invitation surface).
         let discardedQueuedLink = session.model.hasQueuedLink
+        standaloneFlowSession = nil
+        presentation.dismissStandalonePairing()
         guard session.isTemporary else {
             // Already on Standalone: no activation change is needed.
-            standaloneFlowSession = nil
-            presentation.dismissStandalonePairing()
             finishPairing(hostId: hostId)
             if discardedQueuedLink { presentNotice(.pairingLinkDiscarded) }
             return
@@ -313,13 +326,11 @@ extension AppRuntime {
         discardedQueuedLink: Bool
     ) async {
         guard !isRevoked, session.epoch == lifecycleEpoch else {
-            discardStandalonePairingSession()
+            await session.teardown()
             return
         }
         // Destroy the temporary controller before the committed bridge opens the
         // same instance data directory.
-        standaloneFlowSession = nil
-        presentation.dismissStandalonePairing()
         await session.teardown()
         // The only place the flow persists the activation: Core already reported
         // PairingOutcome::Completed, and `switchInstance` persists after it has a
@@ -330,7 +341,7 @@ extension AppRuntime {
                 .error,
                 .pairing,
                 "standalone.pairing.activateFailed",
-                fields: ["code": code.rawValue]
+                fields: ["code": code.logToken]
             )
             return
         }

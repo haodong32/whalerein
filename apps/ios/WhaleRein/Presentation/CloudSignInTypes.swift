@@ -1,6 +1,7 @@
 // Value types for Cloud sign-in and host directory presentation state.
 
 import Foundation
+import WhaleReinMobile
 
 /// The activation a Cloud model belongs to. A callback that arrives after an
 /// instance switch no longer matches and is discarded.
@@ -9,15 +10,17 @@ struct CloudSignInFence: Equatable, Sendable {
     let activationGeneration: UInt64
 }
 
+/// Transient OAuth presentation phases owned by the system-sheet glue. The
+/// signed-in/signed-out phase itself is Core's (`CloudPhase`).
 enum CloudSignInPhase: Equatable, Sendable {
     case signedOut
     case restoring
     case starting
     case authorizing
     case completing
-    case signedIn(CloudAccount)
+    case signedIn(CloudAccountProfile)
 
-    var account: CloudAccount? {
+    var account: CloudAccountProfile? {
         if case .signedIn(let account) = self { return account }
         return nil
     }
@@ -31,10 +34,10 @@ enum CloudDirectoryState: Equatable, Sendable {
     case idle
     case loading
     case empty
-    case loaded([CloudDirectoryHost])
-    case unavailable(AppErrorCode)
+    case loaded([CloudDirectoryHostEntry])
+    case unavailable(ErrorCode)
 
-    var hosts: [CloudDirectoryHost] {
+    var hosts: [CloudDirectoryHostEntry] {
         if case .loaded(let hosts) = self { return hosts }
         return []
     }
@@ -47,12 +50,5 @@ enum CloudDevicesPresentation: Equatable, Sendable {
     case loading
     case empty
     case list
-    case unavailable(AppErrorCode)
-}
-
-/// Automatic landing decision after Cloud directory loads.
-enum CloudLandingRoute: Equatable, Sendable {
-    case openAuthorized(CloudDirectoryHost)
-    case autoConnect(CloudDirectoryHost)
-    case showPicker
+    case unavailable(ErrorCode)
 }

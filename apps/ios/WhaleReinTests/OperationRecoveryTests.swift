@@ -43,13 +43,11 @@ struct OperationRecoveryTests {
         """
         let bridge = try AppStateBridge.fixture(json)
         try await bridge.dispatch(.loadRetainedOperations)
-        bridge.refresh(.shell)
         let listed = try #require(bridge.shell?.pendingOperations)
         #expect(listed.count == 1)
         #expect(listed[0].operationId == "op-1")
 
         try await bridge.dispatch(.recoverPendingCommand(operationId: "op-1"))
-        bridge.refresh(.shell)
         let recovered = try #require(bridge.shell?.pendingOperations.first { $0.operationId == "op-1" })
         #expect(recovered.status == "confirmed")
     }

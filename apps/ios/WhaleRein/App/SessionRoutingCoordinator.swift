@@ -1,0 +1,321 @@
+// Host switching, conversation navigation, notices, preferences, sheet
+// dismissal and incoming URL routing for ``AppRuntime``.
+
+import Foundation
+import WhaleReinMobile
+
+@MainActor
+final class SessionRoutingCoordinator {
+    unowned let runtime: AppRuntime
+
+    init(runtime: AppRuntime) {
+        self.runtime = runtime
+    }
+
+    // MARK: - Conversation & switcher navigation
+
+    func openConversation(hostId: String, session: SessionSummary) {
+        openConversation(hostId: hostId, sessionId: session.sessionId, title: session.title)
+    }
+
+    func openConversation(hostId: String, sessionId: String, title: String = "") {
+        guard !runtime.isRevoked, runtime.isPaired, !runtime.isAccessBlocked else { return }
+        runtime.bridge?.shellInstanceDirectory = AppStorageLocations.shellInstanceDirectory(
+            for: runtime.activeInstance,
+            rootDirectory: runtime.environment.dataDirectory,
+            fileManager: runtime.fileManager
+        )
+        let next = AppRuntime.ActiveConversation(
+            hostId: hostId,
+            sessionId: sessionId,
+            title: title
+        )
+        let alreadyOpen = runtime.conversation?.hostId == hostId
+            && runtime.conversation?.sessionId == sessionId
+            && runtime.bridge?.openHostId == hostId
+            && runtime.bridge?.openSessionId == sessionId
+            && runtime.bridge?.conversation?.status != .failed
+        runtime.conversation = next
+        runtime.applySelectedHost(hostId)
+        runtime.isOfflineCached = (runtime.bridge?.sessionList?.showingCached ?? false)
+            && runtime.bridge?.sessionHostId == hostId
+        runtime.dismissSheet()
+        runtime.rootState = .ready
+        if !alreadyOpen {
+            if runtime.scene.defersObservationStart {
+                runtime.deferredForegroundOpen = next
+            } else {
+                runtime.bridge?.startOpeningConversation(
+                    hostId: hostId,
+                    sessionId: sessionId,
+                    title: title
+                )
+            }
+        }
+    }
+
+    func closeConversation() {
+        runtime.conversation = nil
+        runtime.deferredForegroundOpen = nil
+        runtime.bridge?.closeConversation()
+    }
+
+    func isCachedConversation(hostId: String, sessionId: String) -> Bool {
+        runtime.isOfflineCached
+            && runtime.conversation?.hostId == hostId
+            && runtime.conversation?.sessionId == sessionId
+    }
+
+    func refreshSwitcher() async {
+        guard !runtime.isRevoked else { return }
+        let generation = runtime.activationGeneration
+        await runtime.bridge?.loadHosts()
+        guard generation == runtime.activationGeneration, let bridge = runtime.bridge else { return }
+        if let access = bridge.shell?.access {
+            runtime.applyCoreAccess(access)
+        }
+        guard !runtime.isAccessBlocked else { return }
+        runtime.refreshPairedState()
+        if !runtime.isPaired {
+            runtime.closeConversation()
+            if runtime.router.presented == .settings {
+                runtime.router.dismiss()
+            }
+            return
+        }
+        guard !runtime.isBootstrapInFlight else { return }
+        runtime.resolvePendingDeepLink()
+        let hosts = bridge.hosts
+        let selected = runtime.selectedHostId.flatMap { id in
+            hosts.contains(where: { $0.hostId == id }) ? id : nil
+        }
+        let defaultHost = bridge.shell?.defaultHost.flatMap { id in
+            hosts.contains(where: { $0.hostId == id }) ? id : nil
+        }
+        let hostId = bridge.shell?.landing.pairedActiveHostId
+            .flatMap { id in hosts.contains(where: { $0.hostId == id }) ? id : nil }
+            ?? selected
+            ?? defaultHost
+            ?? hosts.first(where: \.online)?.hostId
+            ?? hosts.first?.hostId
+        runtime.applySelectedHost(hostId)
+        if let active = runtime.conversation,
+           !hosts.contains(where: { $0.hostId == active.hostId }) {
+            runtime.closeConversation()
+            runtime.rootState = hosts.isEmpty ? .empty(.noHosts) : .ready
+        }
+        guard let hostId else {
+            runtime.rootState = .empty(.noHosts)
+            return
+        }
+        await runtime.shellLaunch.loadSessionsForRuntime(hostId: hostId)
+        guard generation == runtime.activationGeneration else { return }
+        if let access = bridge.shell?.access {
+            runtime.applyCoreAccess(access)
+        }
+        guard !runtime.isAccessBlocked else { return }
+        runtime.refreshPairedState()
+        if !runtime.isPaired {
+            runtime.closeConversation()
+            if runtime.router.presented == .settings {
+                runtime.router.dismiss()
+            }
+            return
+        }
+        runtime.rootState = AppRuntime.rootStateAfterHostSwitch(
+            current: runtime.rootState,
+            conversationOpen: runtime.conversation != nil,
+            hostsEmpty: bridge.hosts.isEmpty,
+            hostHasSessions: !bridge.sessionRows.isEmpty
+        )
+        runtime.isOfflineCached = (bridge.sessionList?.showingCached ?? false)
+            && bridge.sessionHostId == runtime.conversation?.hostId
+    }
+
+    func selectHostInSwitcher(_ hostId: String) async {
+        let generation = runtime.activationGeneration
+        guard runtime.isPaired, !runtime.isBootstrapInFlight,
+              (runtime.bridge?.hosts ?? []).contains(where: { $0.hostId == hostId })
+        else { return }
+        runtime.applySelectedHost(hostId)
+        await runtime.shellLaunch.loadSessionsForRuntime(hostId: hostId)
+        guard generation == runtime.activationGeneration, let bridge = runtime.bridge else { return }
+        if let access = bridge.shell?.access {
+            runtime.applyCoreAccess(access)
+        }
+        runtime.rootState = AppRuntime.rootStateAfterHostSwitch(
+            current: runtime.rootState,
+            conversationOpen: runtime.conversation != nil,
+            hostsEmpty: bridge.hosts.isEmpty,
+            hostHasSessions: !bridge.sessionRows.isEmpty
+        )
+    }
+
+    // MARK: - Notices, preferences, sheets & URLs
+
+    func presentNotice(_ notice: AppNotice) {
+        runtime.notice = notice
+    }
+
+    func dismissNotice() {
+        runtime.notice = nil
+    }
+
+    func openNoticeSession() {
+        guard case let .sessionCreated(hostId, sessionId, title) = runtime.notice else { return }
+        runtime.notice = nil
+        guard runtime.isPaired, !runtime.isAccessBlocked else { return }
+        runtime.openConversation(hostId: hostId, sessionId: sessionId, title: title ?? "")
+    }
+
+    @discardableResult
+    func setReasoningVisible(_ visible: Bool) -> BootstrapError? {
+        let previous = runtime.reasoningVisible
+        runtime.reasoningVisible = visible
+        if let config = runtime.environment.configuration {
+            do {
+                _ = try config.setReasoningVisible(visible)
+            } catch {
+                runtime.reasoningVisible = previous
+                return (error as? BootstrapError) ?? .configuration
+            }
+        }
+        return nil
+    }
+
+    @discardableResult
+    func setDefaultRunningDelivery(_ delivery: AppDeliveryChoice) -> BootstrapError? {
+        let previous = runtime.defaultRunningDelivery
+        runtime.defaultRunningDelivery = delivery
+        if let config = runtime.environment.configuration {
+            do {
+                _ = try config.setDefaultRunningDelivery(delivery)
+            } catch {
+                runtime.defaultRunningDelivery = previous
+                return (error as? BootstrapError) ?? .configuration
+            }
+        }
+        forwardDefaultRunningDelivery()
+        return nil
+    }
+
+    func forwardDefaultRunningDelivery() {
+        guard let bridge = runtime.bridge else { return }
+        let delivery = runtime.defaultRunningDelivery
+        Task { await bridge.setDefaultRunningDelivery(delivery) }
+    }
+
+    func openManualPairing() {
+        guard !runtime.isRevoked, runtime.activeInstance?.isStandalone == true else {
+            runtime.appLog.log(.notice, .pairing, "pairing.manualPairingIgnored")
+            return
+        }
+        if !runtime.isPaired {
+            Task { [runtime] in await runtime.openStandalonePairingRoot() }
+            return
+        }
+        runtime.openStandalonePairingFlow()
+    }
+
+    func dismissSheet() {
+        runtime.router.dismiss()
+    }
+
+    func dismissOwnedSheets() {
+        runtime.presentation.dismissOwnedSheets()
+    }
+
+    func handleOpenURL(_ url: URL) async {
+        guard !runtime.isRevoked else { return }
+        let generation = runtime.activationGeneration
+        if CloudSignInModel.isCloudCallback(url) {
+            guard generation == runtime.activationGeneration else { return }
+            await runtime.cloudSignIn?.receiveCallback(url)
+            return
+        }
+        guard InvitationParser.isPairingRoute(url) else {
+            runtime.appLog.log(.notice, .pairing, "pairing.nonPairingLinkIgnored")
+            return
+        }
+        guard generation == runtime.activationGeneration else { return }
+        if let session = runtime.standaloneFlowSession {
+            runtime.presentation.showsStandalonePairing = true
+            await session.model.handleOpenURL(url)
+            return
+        }
+        if runtime.activeInstance?.isStandalone == true, !runtime.isPaired {
+            _ = await runtime.beginStandalonePairingFlow(initialURL: url, presentation: .root)
+            return
+        }
+        _ = await runtime.beginStandalonePairingFlow(initialURL: url)
+    }
+}
+
+@MainActor
+extension AppRuntime {
+    func openConversation(hostId: String, session: SessionSummary) {
+        openConversation(hostId: hostId, sessionId: session.sessionId, title: session.title)
+    }
+
+    func openConversation(hostId: String, sessionId: String, title: String = "") {
+        sessionRouting.openConversation(hostId: hostId, sessionId: sessionId, title: title)
+    }
+
+    func closeConversation() {
+        sessionRouting.closeConversation()
+    }
+
+    func isCachedConversation(hostId: String, sessionId: String) -> Bool {
+        sessionRouting.isCachedConversation(hostId: hostId, sessionId: sessionId)
+    }
+
+    func refreshSwitcher() async {
+        await sessionRouting.refreshSwitcher()
+    }
+
+    func selectHostInSwitcher(_ hostId: String) async {
+        await sessionRouting.selectHostInSwitcher(hostId)
+    }
+
+    func presentNotice(_ notice: AppNotice) {
+        sessionRouting.presentNotice(notice)
+    }
+
+    func dismissNotice() {
+        sessionRouting.dismissNotice()
+    }
+
+    func openNoticeSession() {
+        sessionRouting.openNoticeSession()
+    }
+
+    @discardableResult
+    func setReasoningVisible(_ visible: Bool) -> BootstrapError? {
+        sessionRouting.setReasoningVisible(visible)
+    }
+
+    @discardableResult
+    func setDefaultRunningDelivery(_ delivery: AppDeliveryChoice) -> BootstrapError? {
+        sessionRouting.setDefaultRunningDelivery(delivery)
+    }
+
+    func forwardDefaultRunningDelivery() {
+        sessionRouting.forwardDefaultRunningDelivery()
+    }
+
+    func openManualPairing() {
+        sessionRouting.openManualPairing()
+    }
+
+    func dismissSheet() {
+        sessionRouting.dismissSheet()
+    }
+
+    func dismissOwnedSheets() {
+        sessionRouting.dismissOwnedSheets()
+    }
+
+    func handleOpenURL(_ url: URL) async {
+        await sessionRouting.handleOpenURL(url)
+    }
+}

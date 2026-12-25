@@ -1,78 +1,16 @@
-// Settings account presentation: typed status, overview generations and
-// default-Host selection. Cloud app-session management was removed with its
-// Settings surface; sign-out remains covered by CloudSignInModel and
-// AppRuntime tests.
+// Settings account presentation: Core's shell status projection, overview
+// generations and default-Host selection. Cloud app-session management was
+// removed with its Settings surface; sign-out remains covered by
+// CloudSignInModel and AppRuntime tests.
 
 import Foundation
 import Testing
 import WhaleReinMobile
 @testable import WhaleRein
 
-@MainActor
-final class FakeInstanceStatusService: InstanceStatusService {
-    var status: InstanceStatus
-    var statusError: Error?
-    var selectDefaultHostError: Error?
-
-    init(status: InstanceStatus) {
-        self.status = status
-    }
-
-    func instanceStatus() async throws -> InstanceStatus {
-        if let statusError { throw statusError }
-        return status
-    }
-
-    func defaultHost() async throws -> String? { status.defaultHost }
-
-    func selectDefaultHost(hostId: String) async throws {
-        if let selectDefaultHostError { throw selectDefaultHostError }
-    }
-
-}
-
-@MainActor
-final class GatedInstanceStatusService: InstanceStatusService {
-    private(set) var statusRequestCount = 0
-    private var pending: [CheckedContinuation<InstanceStatus, Error>] = []
-
-    func instanceStatus() async throws -> InstanceStatus {
-        statusRequestCount += 1
-        return try await withCheckedThrowingContinuation { continuation in
-            pending.append(continuation)
-        }
-    }
-
-    func release(_ index: Int, with result: Result<InstanceStatus, Error>) {
-        guard pending.indices.contains(index) else { return }
-        pending.remove(at: index).resume(with: result)
-    }
-
-    func defaultHost() async throws -> String? { nil }
-    func selectDefaultHost(hostId: String) async throws {}
-}
-
 @Suite("Account settings overview")
 @MainActor
 struct AccountSettingsModelTests {
-    private func status(
-        service: InstanceServiceKind = .cloud,
-        accountState: InstanceAccountState = .signedIn,
-        defaultHost: String? = nil
-    ) -> InstanceStatus {
-        InstanceStatus(
-            service: service,
-            testingEnvironment: nil,
-            instanceId: "cloud-production",
-            accountState: accountState,
-            remoteSignoutPending: false,
-            defaultHost: defaultHost,
-            deviceAccess: .ready,
-            configPath: "/tmp/config.toml",
-            dataDir: "/tmp"
-        )
-    }
-
     @Test("a revoked account status read reports the access failure")
     func revokedStatusReadReportsAccessFailure() async throws {
         let bridge = try AppStateBridge.fixture("""
@@ -97,51 +35,56 @@ struct AccountSettingsModelTests {
     @Test("an older overview cannot overwrite a newer status or Host projection")
     func olderOverviewCannotOverwriteNewerStatusOrHosts() async throws {
         let bridge = try AppStateBridge.scenario("sessions.multi-workspace")
-        let statusService = GatedInstanceStatusService()
-        let model = AccountSettingsModel(
-            bridge: bridge,
-            statusService: statusService
-        )
+        let model = AccountSettingsModel(bridge: bridge)
+
+        // Fence the first pass's status read; fail it once released so only a
+        // generation-guarded late result could surface it.
+        var releaseFirst: CheckedContinuation<Void, Never>?
+        var refreshCalls = 0
+        bridge.dispatchInterceptor = { action, _ in
+            guard case .refreshShell = action else { return false }
+            refreshCalls += 1
+            if refreshCalls == 1 {
+                await withCheckedContinuation { releaseFirst = $0 }
+                throw ShellError(.timeout)
+            }
+            return false
+        }
 
         let older = Task { await model.loadOverview() }
-        while statusService.statusRequestCount < 1 {
-            await Task.yield()
-        }
+        while refreshCalls < 1 { await Task.yield() }
         let newer = Task { await model.loadOverview() }
-        while statusService.statusRequestCount < 2 {
-            await Task.yield()
-        }
-
-        statusService.release(1, with: .success(status(accountState: .signedIn)))
         await newer.value
         let newerHosts = model.hosts
         #expect(!newerHosts.isEmpty)
-        #expect(model.status?.accountState == .signedIn)
+        #expect(model.shell?.accountPhase == .signedIn)
 
-        statusService.release(0, with: .success(status(accountState: .signedOut)))
+        // Release the superseded pass: its failure must be dropped.
+        releaseFirst?.resume()
         await older.value
 
-        #expect(model.status?.accountState == .signedIn)
+        #expect(model.shell?.accountPhase == .signedIn)
         #expect(model.statusError == nil)
         #expect(model.hosts == newerHosts)
     }
 
     @Test("a failed default-Host selection restores the previous selection")
     func defaultHostFailureRestoresPreviousSelection() async throws {
-        let statusService = FakeInstanceStatusService(
-            status: status(defaultHost: "old-host")
-        )
-        let model = AccountSettingsModel(
-            bridge: nil,
-            statusService: statusService
-        )
+        let bridge = try AppStateBridge.fixture("""
+        {
+          "host_id": "old-host",
+          "active_session": "",
+          "sessions": []
+        }
+        """)
+        _ = await bridge.selectDefaultHost("old-host")
+        let model = AccountSettingsModel(bridge: bridge)
         await model.loadStatus()
         #expect(model.defaultHostId == "old-host")
 
-        statusService.selectDefaultHostError = SessionServiceError(.timeout)
-        await model.selectDefaultHost("new-host")
+        await model.selectDefaultHost("missing-host")
 
         #expect(model.defaultHostId == "old-host")
-        #expect(model.defaultHostError == .timeout)
+        #expect(model.defaultHostError != nil)
     }
 }

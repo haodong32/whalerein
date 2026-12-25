@@ -1,6 +1,6 @@
 // Session-list presentation decisions kept out of `SessionListView.swift`
 // so the view stays inside the file-size budget. These are pure/static
-// helpers; the view renders their results.
+// helpers; the views render their results.
 
 import SwiftUI
 import WhaleReinMobile
@@ -53,9 +53,25 @@ enum SessionListPresentation {
     ) -> Bool {
         visibleRowCount > 0 || hasInlineError
     }
+
+    /// Navigation title for the selected Host, with the `.local` mDNS suffix
+    /// trimmed for readability. Falls back to the switcher title while no Host
+    /// is loaded.
+    nonisolated static func hostDisplayTitle(_ host: HostRow?) -> String {
+        cleanHostName(host?.displayName ?? L10n.switcherTitle.string)
+    }
+
+    /// Trim the `.local` mDNS suffix the Hub advertises. Kept here so the
+    /// screen title and the switcher menu labels cannot drift.
+    nonisolated static func cleanHostName(_ raw: String) -> String {
+        if raw.hasSuffix(".local"), raw.count > 6 {
+            return String(raw.dropLast(6))
+        }
+        return raw
+    }
 }
 
-extension SessionListView {
+extension SessionListPresentation {
     /// Whether Core's workspace scope is stray relative to the root list. The
     /// root never owns a workspace scope: a live project drill-down marks the
     /// scope it applied, so only an unowned scope on this Host is cleared.
@@ -77,7 +93,7 @@ extension SessionListView {
     nonisolated static func hostsOverlayState(
         hostsEmpty: Bool,
         loadStatus: LoadStatus,
-        loadError: AppErrorCode?
+        loadError: ErrorCode?
     ) -> SessionListHostsPresentation {
         guard hostsEmpty else { return .content }
         switch loadStatus {

@@ -32,7 +32,7 @@ struct AppRuntimeTests {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let config = AppComposition.makeFixtureConfigurationStore(dataDirectory: dir)
         let bridge = try AppStateBridge.scenario(scenarioId)
-        bridge.dataDirectory = dir
+        bridge.shellInstanceDirectory = dir
         let env = AppEnvironment(
             appVersion: "0.1.0-test",
             dataDirectory: dir,
@@ -65,20 +65,14 @@ struct AppRuntimeTests {
     }
 
     private let pairingInvitation =
-        "whalerein://pair?access=https%3A%2F%2Fstudio-mac.access.whalerein.test&token=fixturetoken1234&host=studio-mac"
+        "whalerein://pair?v=1&access=https%3A%2F%2Fstudio-mac.access.whalerein.test&token=fixturetoken1234&host=studio-mac"
     private let queuedPairingInvitation =
-        "whalerein://pair?access=https%3A%2F%2Fstudio-other.access.whalerein.test&token=fixturetoken5678&host=studio-other"
+        "whalerein://pair?v=1&access=https%3A%2F%2Fstudio-other.access.whalerein.test&token=fixturetoken5678&host=studio-other"
 
-    private var pairingPrompt: PairingPrompt {
-        PairingPrompt(
-            hostId: "studio-mac",
-            accessURL: URL(string: "https://studio-mac.access.whalerein.test")!,
-            fingerprint: "fingerprint",
-            fingerprintDisplay: "Fingerprint",
-            displayName: "Studio Mac",
-            osFamily: "macOS",
-            expiresAt: Date(timeIntervalSince1970: 2_000)
-        )
+    /// Open the container over the runtime's active Standalone scenario bridge.
+    private func openPairingFlow(_ runtime: AppRuntime) async throws -> StandalonePairingFlowModel {
+        #expect(await runtime.beginStandalonePairingFlow() == nil)
+        return try #require(runtime.standaloneFlowSession?.model)
     }
 
     private func makeFixtureRuntime(json: String) throws -> (AppRuntime, URL) {
@@ -87,7 +81,7 @@ struct AppRuntimeTests {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let config = AppComposition.makeFixtureConfigurationStore(dataDirectory: dir)
         let bridge = try AppStateBridge.fixture(json)
-        bridge.dataDirectory = dir
+        bridge.shellInstanceDirectory = dir
         let env = AppEnvironment(
             appVersion: "0.1.0-test",
             dataDirectory: dir,
@@ -256,7 +250,7 @@ struct AppRuntimeTests {
         let binding = StubAppConfigurationBinding(configuration: .fixture(documentURL: document))
         let store = try AppConfigurationStore(documentPath: document.path, binding: binding)
         let bridge = try AppStateBridge.scenario("sessions.multi-workspace")
-        bridge.dataDirectory = dir
+        bridge.shellInstanceDirectory = dir
         let env = AppEnvironment(
             appVersion: "0.1.0-test",
             dataDirectory: dir,
@@ -271,7 +265,7 @@ struct AppRuntimeTests {
         let runtime = AppRuntime(environment: env, bridge: bridge)
         #expect(!runtime.reasoningVisible)
 
-        binding.reasoningError = SessionServiceError(.configuration)
+        binding.reasoningError = BootstrapError.configuration
         let code = runtime.setReasoningVisible(true)
 
         #expect(code == .configuration)
@@ -481,50 +475,49 @@ struct AppRuntimeTests {
         #expect(!runtime.isCachedConversation(hostId: "host-b", sessionId: "session-a"))
     }
 
-    @Test("a device reset starts a clean invitation flow")
+    @Test("a device reset tears down an open pairing container")
     func deviceResetClearsInvitation() async throws {
         let (runtime, dir) = try makeRuntime()
         defer { try? FileManager.default.removeItem(at: dir) }
-        runtime.pairing.updateInvitation("whalerein://pair?v=1&host=host-local&token=old")
+        let model = try await openPairingFlow(runtime)
+        model.updateInvitation(pairingInvitation)
 
         runtime.deviceDidReset()
 
-        #expect(runtime.pairing.invitationText.isEmpty)
-        #expect(runtime.pairing.phase == .editing)
+        #expect(runtime.standaloneFlowSession == nil)
+        #expect(!runtime.presentation.showsStandalonePairing)
+        #expect(!runtime.isPaired)
     }
 
-    @Test("a Cloud sign-out starts a clean invitation flow")
+    @Test("a Cloud sign-out tears down an open pairing container")
     func cloudSignOutClearsInvitation() async throws {
         let (runtime, dir) = try makeRuntime()
         defer { try? FileManager.default.removeItem(at: dir) }
         await runtime.launchRestore()
-        runtime.pairing.updateInvitation("whalerein://pair?v=1&host=host-local&token=old")
+        let model = try await openPairingFlow(runtime)
+        model.updateInvitation(pairingInvitation)
 
         runtime.cloudDidSignOut()
 
-        #expect(runtime.pairing.invitationText.isEmpty)
-        #expect(runtime.pairing.phase == .editing)
+        #expect(runtime.standaloneFlowSession == nil)
+        #expect(!runtime.presentation.showsStandalonePairing)
     }
 
     @Test("successful pairing with a queued invitation presents the discarded-link notice")
     func queuedPairingLinkNoticeOnSuccess() async throws {
         let (runtime, dir) = try makeRuntime()
         defer { try? FileManager.default.removeItem(at: dir) }
-        let prompt = pairingPrompt
-        runtime.pairing.pairOverride = { _ in prompt }
-        runtime.pairing.decideOverride = { _, _ in }
-        runtime.pairing.updateInvitation(pairingInvitation)
-        await runtime.pairing.submit()
-        #expect(runtime.pairing.phase == .awaitingConfirmation(prompt))
+        let model = try await openPairingFlow(runtime)
+        await model.submitLink(pairingInvitation)
+        #expect(await waitUntil { model.prompt != nil }, "Core must publish the confirmed prompt")
 
-        await runtime.pairing.handleOpenURL(URL(string: queuedPairingInvitation)!)
-        #expect(runtime.pairing.hasQueuedLink)
+        await model.handleOpenURL(URL(string: queuedPairingInvitation)!)
+        #expect(model.queuedLinkKey == .pairingLinkQueued)
 
-        await runtime.pairing.confirm()
+        await model.confirm()
 
-        #expect(runtime.notice == .pairingLinkDiscarded)
-        #expect(!runtime.pairing.hasQueuedLink)
-        #expect(runtime.isPaired)
+        #expect(await waitUntil { runtime.notice == .pairingLinkDiscarded })
+        #expect(await waitUntil { runtime.isPaired })
 
         runtime.dismissNotice()
         #expect(runtime.notice == nil)
@@ -534,17 +527,38 @@ struct AppRuntimeTests {
     func noQueuedPairingLinkNoticeOnSuccess() async throws {
         let (runtime, dir) = try makeRuntime()
         defer { try? FileManager.default.removeItem(at: dir) }
-        let prompt = pairingPrompt
-        runtime.pairing.pairOverride = { _ in prompt }
-        runtime.pairing.decideOverride = { _, _ in }
-        runtime.pairing.updateInvitation(pairingInvitation)
-        await runtime.pairing.submit()
-        #expect(!runtime.pairing.hasQueuedLink)
+        let model = try await openPairingFlow(runtime)
+        #expect(!model.hasQueuedLink)
+        await model.submitLink(pairingInvitation)
+        #expect(await waitUntil { model.prompt != nil })
 
-        await runtime.pairing.confirm()
+        await model.confirm()
 
-        #expect(runtime.notice == nil)
+        #expect(await waitUntil { runtime.standaloneFlowSession == nil })
         #expect(runtime.isPaired)
+        #expect(runtime.notice == nil)
+    }
+
+    @Test("a retained pairing outcome does not complete a newly opened container")
+    func retainedOutcomeDoesNotCompleteNewFlow() async throws {
+        let (runtime, dir) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let first = try await openPairingFlow(runtime)
+        await first.submitLink(pairingInvitation)
+        #expect(await waitUntil { first.prompt != nil })
+        await first.confirm()
+        // The runtime detaches the container only once Core's confirmed outcome
+        // has been reconciled; `isPaired` alone is already true for this
+        // scenario shell from bootstrap.
+        #expect(await waitUntil { runtime.standaloneFlowSession == nil })
+        #expect(runtime.isPaired)
+
+        // Core keeps the last terminal outcome in the projection until the next
+        // attempt; a fresh container must not read it as its own completion.
+        let second = try await openPairingFlow(runtime)
+        #expect(!second.isCompleted)
+        #expect(second.prompt == nil)
+        await runtime.cancelStandalonePairingFlow()
     }
 
     @Test("a pairing notice is cleared by dismissal and an identity transition")
@@ -773,7 +787,7 @@ struct AppRuntimeTests {
         let (runtime, dir) = try makeFixtureRuntime(json: json)
         defer { try? FileManager.default.removeItem(at: dir) }
         await runtime.launchRestore()
-        let dataDirectory = try #require(runtime.bridge?.dataDirectory)
+        let dataDirectory = try #require(runtime.bridge?.shellInstanceDirectory)
         let downloads = dataDirectory.appendingPathComponent("downloads", isDirectory: true)
         try FileManager.default.createDirectory(at: downloads, withIntermediateDirectories: true)
         let file = downloads.appendingPathComponent("host-local/session-idle/report.txt")
@@ -787,6 +801,20 @@ struct AppRuntimeTests {
 
         #expect(!FileManager.default.fileExists(atPath: downloads.path))
     }
+
+    #if DEBUG
+    @Test("an unknown scenario id fails instead of falling back to another scenario")
+    func scenarioBridgeReturnsNilForUnknownID() throws {
+        let scenario = Scenario(
+            id: "does.not.exist",
+            category: .conversation,
+            title: "Unknown",
+            notes: "Not a Core scenario."
+        )
+
+        #expect(AppComposition.makeScenarioBridge(for: scenario) == nil)
+    }
+    #endif
 
     @Test("a revoked send routes the runtime to the revoked state")
     func revokedSendRoutesToRevoked() async throws {
@@ -947,10 +975,10 @@ struct AppRuntimeTests {
         defer { try? FileManager.default.removeItem(at: dir) }
 
         await runtime.launchRestore()
-        runtime.pairing.updateInvitation(
-            "whalerein://pair?access=https://host.example&token=token-1234&host=studio-mac"
+        let model = try await openPairingFlow(runtime)
+        await model.submitLink(
+            "whalerein://pair?v=1&access=https%3A%2F%2Fhost.example&token=token-1234&host=studio-mac"
         )
-        await runtime.pairing.submit()
         let revoked = await waitUntil { runtime.isRevoked }
 
         #expect(revoked)
@@ -1224,7 +1252,11 @@ struct AppRuntimeTests {
         await runtime.launchRestore()
         let bridge = try #require(runtime.bridge)
         let gate = ForgetGate()
-        bridge.forgetDeviceOverride = { await gate.wait() }
+        bridge.dispatchInterceptor = { action, _ in
+            guard case .forgetDevice = action else { return false }
+            await gate.wait()
+            return true
+        }
 
         let forget = Task { await runtime.forgetAfterRevocation() }
         #expect(await waitUntil { gate.isWaiting })
@@ -1245,14 +1277,16 @@ struct AppRuntimeTests {
         let hostId = try #require(bridge.shell?.hosts.first?.hostId)
         let sessionId = "session-a"
         let gate = ForgetGate()
-        bridge.forkSessionOverride = { _, _ in
+        bridge.dispatchInterceptor = { action, _ in
+            guard case .forkSessionAt = action else { return false }
             await gate.wait()
-            return "\(sessionId)-fork"
+            return true
         }
-        let view = RootView(runtime: runtime)
         runtime.presentation.forkingSessionId = "\(hostId)/\(sessionId)"
 
-        let fork = Task { await view.runFork(hostId: hostId, sessionId: sessionId) }
+        let fork = Task {
+            await RootFlowPresentation(app: runtime).runFork(hostId: hostId, sessionId: sessionId)
+        }
         #expect(await waitUntil { gate.isWaiting })
         runtime.enterRevoked()
         gate.release()
@@ -1298,7 +1332,7 @@ struct AppRuntimeTests {
 
         bridge.apply(.shell(snapshot))
 
-        #expect(runtime.rootState == .upgradeRequired(.protocolVersionIncompatible))
+        #expect(runtime.rootState == .upgradeRequired(.protocolIncompatible))
     }
 
     @Test("an unpaired upgrade-required retry returns to the invitation root once compatible")
@@ -1309,13 +1343,13 @@ struct AppRuntimeTests {
         // upgrade root but no Core access block; the retry must clear it once
         // the authoritative shell refresh proves the Host is usable again.
         runtime.didFinishLaunchRestore = true
-        runtime.applyUnobservedAccessFailure(.protocolVersionIncompatible)
+        runtime.applyUnobservedAccessFailure(.protocolIncompatible)
         #expect(runtime.rootContent == .upgradeRequired)
 
         await runtime.retryBlockedRoot()
 
         #expect(!runtime.isPaired)
-        #expect(runtime.rootState != .upgradeRequired(.protocolVersionIncompatible))
+        #expect(runtime.rootState != .upgradeRequired(.protocolIncompatible))
         #expect(runtime.rootContent == .standalonePairing)
     }
 
@@ -1420,7 +1454,7 @@ struct AppRuntimeTests {
         runtime.presentation.createHostId = "studio-mac"
         runtime.presentation.showsCreate = true
         runtime.presentNotice(.sessionCreated(hostId: "studio-mac", sessionId: "s-001", title: nil))
-        runtime.standaloneSwitchError = .unavailable
+        runtime.standaloneSwitchError = .bridgeUnavailable(.unavailable)
         runtime.pendingDeepLink = .openSession(hostId: "studio-mac", sessionId: "s-001")
 
         #expect(await runtime.switchInstance(id: "cloud-production") == nil)
@@ -1482,7 +1516,7 @@ struct AppRuntimeTests {
         #expect(runtime.activeInstance == nil)
 
         runtime.presentNotice(.pairingLinkDiscarded)
-        runtime.standaloneSwitchError = .unavailable
+        runtime.standaloneSwitchError = .bridgeUnavailable(.unavailable)
         runtime.pendingDeepLink = .openSession(hostId: "old-host", sessionId: "old-session")
 
         try FileManager.default.removeItem(at: document)
@@ -1507,21 +1541,15 @@ struct AppRuntimeTests {
         // it and no modal route is stacked under the root.
         #expect(await runtime.beginStandalonePairingFlow(presentation: .root) == nil)
         let session = try #require(runtime.standaloneFlowSession)
-        let prompt = pairingPrompt
-        session.model.pairing.pairOverride = { _ in prompt }
-        // Core's preflight parses the versioned link format; the pairing-only
-        // constant above is never sent through preflight.
-        let versioned = "whalerein://pair?v=1&access=https%3A%2F%2Fstudio-mac.access.whalerein.test&token=fixturetoken1234&host=studio-mac"
-        await runtime.handleOpenURL(URL(string: versioned)!)
+        // A malformed pairing link keeps the container open and still reaches
+        // Core, whose typed parse failure is projected back to the flow (no
+        // network attempt is started for an invalid invitation).
+        let malformedLink = "whalerein://pair?token=short"
+        await runtime.handleOpenURL(URL(string: malformedLink)!)
         #expect(!session.isTemporary)
         #expect(runtime.presentation.standalonePairingIsRoot)
         #expect(runtime.router.presented == nil)
-        #expect(session.model.invitationText == versioned)
-        #expect(
-            session.model.flowErrorKey == nil,
-            "the forwarded link must not stop at a preflight error"
-        )
-        #expect(session.model.prompt != nil, "the forwarded link reached the fingerprint step")
+        #expect(session.model.invitationText == malformedLink)
 
         gate.release()
         await restore.value

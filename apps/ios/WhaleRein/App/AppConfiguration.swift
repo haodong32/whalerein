@@ -170,24 +170,21 @@ final class BindingAppConfigurationBinding: AppConfigurationBinding {
     private func map(_ body: () throws -> WhaleReinMobile.AppConfigView) throws -> AppConfiguration {
         do {
             return try AppConfiguration(view: body(), documentPath: nil)
-        } catch let error as SessionServiceError {
+        } catch let error as BootstrapError {
             throw error
         } catch let error as FfiError {
             throw AppConfigurationError.map(error)
         } catch {
-            throw SessionServiceError(.configuration)
+            throw BootstrapError.configuration
         }
     }
 }
 
 enum AppConfigurationError {
     @MainActor
-    static func map(_ error: Error) -> SessionServiceError {
-        if let service = error as? SessionServiceError { return service }
-        if error is FfiError {
-            return SessionServiceError(.configuration)
-        }
-        return SessionServiceError(.configuration)
+    static func map(_ error: Error) -> BootstrapError {
+        if let bootstrap = error as? BootstrapError { return bootstrap }
+        return .configuration
     }
 }
 
@@ -214,7 +211,7 @@ final class AppConfigurationStore {
         self.binding = binding
         do {
             self.configuration = try binding.bootstrap(path: documentPath)
-        } catch let error as SessionServiceError {
+        } catch let error as BootstrapError {
             throw error
         } catch {
             throw AppConfigurationError.map(error)
@@ -253,7 +250,7 @@ final class AppConfigurationStore {
     func activate(id: String) throws -> AppConfiguration {
         guard binding != nil else {
             guard configuration.instance(id: id) != nil else {
-                throw SessionServiceError(.configuration)
+                throw BootstrapError.configuration
             }
             configuration = AppConfiguration(
                 documentURL: configuration.documentURL,
@@ -278,13 +275,13 @@ final class AppConfigurationStore {
         guard binding != nil else {
             // Fixture documents live in memory and already own their paths.
             guard let instance = configuration.instance(id: instanceID) else {
-                throw SessionServiceError(.configuration)
+                throw BootstrapError.configuration
             }
             return instance
         }
         let next = try apply { try $0.prepare(path: documentPath, id: instanceID) }
         guard let instance = next.instance(id: instanceID) else {
-            throw SessionServiceError(.configuration)
+            throw BootstrapError.configuration
         }
         return instance
     }
@@ -349,7 +346,7 @@ final class AppConfigurationStore {
     @discardableResult
     func importCA(instanceID: String, pem: String) throws -> AppConfiguration {
         guard let instance = configuration.instance(id: instanceID), instance.isStandalone else {
-            throw SessionServiceError(.configuration)
+            throw BootstrapError.configuration
         }
         let input = AppInstanceInput(
             id: instance.id,
@@ -391,7 +388,7 @@ final class AppConfigurationStore {
         let cloudCAIsValid = input.cloudCAPEM == nil
             || (input.service == .cloud && input.environment == .local)
         guard !input.id.isEmpty, environmentIsValid, cloudCAIsValid else {
-            throw SessionServiceError(.configuration)
+            throw BootstrapError.configuration
         }
         let client = configuration.documentURL.deletingLastPathComponent()
         let instance = AppInstance(
@@ -544,13 +541,13 @@ final class AppConfigurationStore {
         guard let binding else {
             // Fixture mode owns the document in memory. Activation still has
             // to be result-bearing so the caller can fence a failed switch.
-            throw SessionServiceError(.configuration)
+            throw BootstrapError.configuration
         }
         do {
             let next = try mutate(binding)
             configuration = next
             return next
-        } catch let error as SessionServiceError {
+        } catch let error as BootstrapError {
             throw error
         } catch {
             throw AppConfigurationError.map(error)
@@ -572,7 +569,7 @@ extension AppConfiguration {
     /// rejected rather than silently selecting another service.
     init(view: WhaleReinMobile.AppConfigView, documentPath: String?) throws {
         guard let active = view.instances.first(where: { $0.id == view.app.activeInstanceId }) else {
-            throw SessionServiceError(.configuration)
+            throw BootstrapError.configuration
         }
         let instances = view.instances.compactMap { instance -> AppInstance? in
             guard let service = AppService(rawValue: instance.service) else { return nil }
@@ -594,7 +591,7 @@ extension AppConfiguration {
             )
         }
         guard instances.contains(where: { $0.id == active.id }) else {
-            throw SessionServiceError(.configuration)
+            throw BootstrapError.configuration
         }
         self.documentURL = URL(fileURLWithPath: documentPath ?? view.path)
         self.version = view.version

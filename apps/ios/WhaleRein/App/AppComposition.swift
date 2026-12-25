@@ -72,23 +72,28 @@ enum AppComposition {
                 }
                 let keychain = KeychainSecretStore(service: keychainNamespace)
                 guard keychain.availability() == .available else {
-                    throw SessionServiceError(.keychainUnavailable)
+                    throw BootstrapError.keychainUnavailable
                 }
                 return keychain
             }
-            bridge.dataDirectory = instance.shellDirectory
+            bridge.shellInstanceDirectory = instance.shellDirectory
             return bridge
-        } catch let error as SessionServiceError {
+        } catch let error as BootstrapError {
             throw error
+        } catch let error as ShellError {
+            throw BootstrapError.bridgeUnavailable(error.code)
         } catch {
-            throw SessionServiceError(.internalError)
+            throw BootstrapError.bridgeUnavailable(.internal)
         }
     }
 
     #if DEBUG
+    /// Debug scenario bridge. A scenario Core cannot construct is an explicit
+    /// failure: callers must surface `nil` instead of silently rendering a
+    /// different scenario, which used to hide a broken scenario id behind a
+    /// fake `conversation.idle-ready` conversation.
     static func makeScenarioBridge(for scenario: Scenario) -> AppStateBridge? {
-        return (try? AppStateBridge.scenario(scenario.id))
-            ?? (try? AppStateBridge.scenario("conversation.idle-ready"))
+        try? AppStateBridge.scenario(scenario.id)
     }
     #endif
 }

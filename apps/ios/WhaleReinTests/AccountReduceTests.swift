@@ -1,21 +1,12 @@
 // Account transitions: status reads and default-Host selection.
 
 import XCTest
+import WhaleReinMobile
 @testable import WhaleRein
 
 final class AccountReduceTests: XCTestCase {
-    private func status(defaultHost: String? = nil) -> InstanceStatus {
-        InstanceStatus(
-            service: .cloud,
-            testingEnvironment: nil,
-            instanceId: "i",
-            accountState: .signedIn,
-            remoteSignoutPending: false,
-            defaultHost: defaultHost,
-            deviceAccess: .ready,
-            configPath: "/tmp/config.toml",
-            dataDir: "/tmp"
-        )
+    private func status(defaultHost: String? = nil) -> ShellSnapshot {
+        ProjectionFixtures.shell(defaultHost: defaultHost)
     }
 
     func testStatusLoadPhases() {

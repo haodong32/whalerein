@@ -18,26 +18,29 @@ enum HostConnectionStatus: Equatable, Sendable {
     case unavailable(String)
     case offline
 
-    init(state: String, code: String?) {
+    /// Typed classification supplied by Core. The presentation never parses a
+    /// connection-state string; a terminal code still wins so the banner keeps
+    /// the Host's reported reason.
+    init(connection: HostConnectionState, code: String?) {
         if let code, !code.isEmpty {
             self = .unavailable(code.lowercased())
             return
         }
-        switch state.lowercased() {
-        case "connected":
-            self = .connected
-        case "connecting":
-            self = .connecting
-        case "reconnecting":
-            self = .reconnecting
-        case "degraded", "limited":
-            self = .degraded
-        case "offline":
-            self = .offline
-        case "disconnected":
-            self = .disconnected
-        default:
+        switch connection {
+        case .neverOpened:
             self = .unknown
+        case .disconnected:
+            self = .disconnected
+        case .connecting:
+            self = .connecting
+        case .connected:
+            self = .connected
+        case .reconnecting:
+            self = .reconnecting
+        case .offline:
+            self = .offline
+        case .revoked:
+            self = .unavailable("revoked")
         }
     }
 

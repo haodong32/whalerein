@@ -1,16 +1,29 @@
-// Direct link-entry fallback and inline failure/warning notices for
-// `StandalonePairingFlowView`, split out to stay within the view line budget.
+// Direct link-entry fallback and inline failure/warning notices for the
+// Standalone pairing flow.
+//
+// The scanner-first container lives in `StandalonePairingFlowView`; these are
+// the two surfaces it composes. Both render `StandalonePairingFlowModel` state
+// and forward intents, so the view stays a presentation surface with no
+// orchestration of its own.
 
 import SwiftUI
+import WhaleReinMobile
 #if canImport(UIKit)
 import UIKit
 #endif
 
-extension StandalonePairingFlowView {
-    /// Direct link-entry screen used when the camera is unavailable or denied:
-    /// skips the empty fallback card + drawer indirection so the user can paste
-    /// and continue in one step.
-    var directLinkEntryFlow: some View {
+/// Direct link-entry screen used when the camera is unavailable or denied:
+/// skips the empty fallback card + drawer indirection so the user can paste
+/// and continue in one step.
+struct StandalonePairingLinkEntryView: View {
+    let model: StandalonePairingFlowModel
+    let cameraAuthorization: QRCameraAuthorization
+
+    private var cameraDenied: Bool {
+        cameraAuthorization == .denied || cameraAuthorization == .restricted
+    }
+
+    var body: some View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
@@ -18,7 +31,7 @@ extension StandalonePairingFlowView {
                         Text(L10n.standalonePairingLinkDrawerTitle.key)
                             .font(.title2.bold())
                         Text(
-                            (cameraAuthorization == .denied || cameraAuthorization == .restricted
+                            (cameraDenied
                                 ? L10n.standalonePairingCameraDeniedBody
                                 : L10n.standalonePairingCameraUnavailable).key
                         )
@@ -52,7 +65,10 @@ extension StandalonePairingFlowView {
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 12)
-                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .background(
+                        Color(.secondarySystemBackground),
+                        in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    )
 
                     if model.isClipboardPillVisible {
                         StandalonePairingClipboardPill {
@@ -60,9 +76,9 @@ extension StandalonePairingFlowView {
                         }
                     }
 
-                    notices
+                    StandalonePairingNoticesView(model: model)
 
-                    if cameraAuthorization == .denied || cameraAuthorization == .restricted {
+                    if cameraDenied {
                         Button {
                             #if canImport(UIKit)
                             if let url = URL(string: UIApplication.openSettingsURLString) {
@@ -93,7 +109,7 @@ extension StandalonePairingFlowView {
                     .frame(maxWidth: .infinity)
             }
             .glassButtonStyle(prominent: true, controlSize: .large)
-            .disabled(model.isBusy || model.invitationText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .disabled(!model.canSubmitInvitation)
             .padding(.horizontal, 24)
             .padding(.bottom, 16)
             .frame(maxWidth: 440)
@@ -102,16 +118,17 @@ extension StandalonePairingFlowView {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(.systemBackground).ignoresSafeArea())
         .accessibilityIdentifier(
-            cameraAuthorization == .denied || cameraAuthorization == .restricted
-                ? "standalone.scanner.denied"
-                : "standalone.scanner.unavailable"
+            cameraDenied ? "standalone.scanner.denied" : "standalone.scanner.unavailable"
         )
     }
+}
 
-    // MARK: - Failure and warning notices
+/// Inline failure, warning and queued-link notices shared by the scanner
+/// overlay and the direct link-entry fallback.
+struct StandalonePairingNoticesView: View {
+    let model: StandalonePairingFlowModel
 
-    @ViewBuilder
-    var notices: some View {
+    var body: some View {
         if let failure = model.failureCode {
             if failure == .tlsUntrusted {
                 StandalonePairingNoticeCard(
@@ -134,7 +151,7 @@ extension StandalonePairingFlowView {
                     identifier: "standalone.localNetwork"
                 )
             } else {
-                genericFailureCard(failure)
+                genericFailureCard(model.errorKey ?? failure.errorKey)
             }
         } else if let origin = model.serverMismatchOrigin {
             mismatchCard(origin)
@@ -161,10 +178,10 @@ extension StandalonePairingFlowView {
         }
     }
 
-    private func genericFailureCard(_ failure: AppErrorCode) -> some View {
+    private func genericFailureCard(_ key: L10nKey) -> some View {
         HStack(spacing: 8) {
             Label {
-                Text(L10nKey.errorKey(for: failure).key)
+                Text(key.key)
             } icon: {
                 Image(systemName: "exclamationmark.triangle.fill")
             }

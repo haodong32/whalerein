@@ -71,14 +71,14 @@ struct InstanceSwitchTests {
             activeInstance: config.activeInstance,
             usesFixtures: false,
             bridgeFactory: { instance in
-                if instance.isStandalone { throw SessionServiceError(.unavailable) }
+                if instance.isStandalone { throw BootstrapError.bridgeUnavailable(.unavailable) }
                 return try AppStateBridge.scenario("sessions.multi-workspace")
             }
         )
         let runtime = AppRuntime(environment: environment, bridge: cloudBridge)
         let standalone = try standaloneInstance(runtime)
 
-        #expect(await runtime.switchInstance(id: "standalone") == .unavailable)
+        #expect(await runtime.switchInstance(id: "standalone") == .bridgeUnavailable(.unavailable))
 
         // The target config was materialized (prepare ran), but nothing was
         // persisted and the running activation did not change.
@@ -106,5 +106,27 @@ struct InstanceSwitchTests {
 
         let instances = try AppConfigurationStore(documentPath: documentPath).instances
         #expect(Set(instances.map(\.id)) == ["cloud-production", "standalone"])
+    }
+
+    @Test("an instance switch rebuilds Settings against the app-owned data directory")
+    func switchRebuildsSettingsWithAppDataDirectory() async throws {
+        let directory = try makeDirectory("SettingsDataPath")
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let runtime = try #require(await AppRuntime.bootstrap(arguments: [], dataDirectory: directory))
+        let previousSettings = runtime.settings
+        #expect(runtime.settings.dataPath == runtime.environment.dataDirectory.path)
+
+        #expect(await runtime.switchInstance(id: "standalone") == nil)
+
+        let standalone = try standaloneInstance(runtime)
+        #expect(runtime.settings !== previousSettings)
+        #expect(
+            runtime.settings.dataPath == runtime.environment.dataDirectory.path,
+            "the rebuilt Settings model must render the app-owned root, never the target instance's Core data_dir"
+        )
+        // The bridge's shell-owned directory is the target instance's
+        // `shellDirectory`; it is what attachment staging uses.
+        #expect(runtime.bridge?.shellInstanceDirectory == standalone.shellDirectory)
     }
 }

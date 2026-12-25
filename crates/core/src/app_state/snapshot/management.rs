@@ -2,7 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{AppCommandView, LoadStatus, SessionRef};
+use super::{
+    AgentAvailability, AppCommandView, LoadStatus, RetainedMutationKind, SessionRef, SessionStatus,
+};
 use crate::app_state::error::AppError;
 
 // ---------------------------------------------------------------------------
@@ -265,6 +267,10 @@ pub struct AppSessionAgent {
     pub profile: String,
     pub status: String,
     pub availability: String,
+    /// Typed mirror of [`crate::api::SourceAvailability`]; `availability` stays
+    /// the legacy string field.
+    #[serde(default)]
+    pub availability_kind: AgentAvailability,
     pub conflict: bool,
     pub checked: bool,
     pub sessions: u64,
@@ -290,6 +296,7 @@ impl From<crate::api::SourceInstance> for AppSessionAgent {
                 crate::api::SourceAvailability::Stale => "stale",
             }
             .to_owned(),
+            availability_kind: value.availability.into(),
             conflict: value.conflict,
             checked: value.checked,
             sessions: value.sessions,
@@ -469,6 +476,9 @@ pub struct SessionCreateRequest {
 pub struct AppRetainedMutation {
     /// `create` or `fork`.
     pub kind: String,
+    /// Typed projection of [`Self::kind`].
+    #[serde(default)]
+    pub mutation: RetainedMutationKind,
     pub host_id: String,
     pub session_id: String,
 }
@@ -479,6 +489,9 @@ pub struct AppRetainedMutation {
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 pub struct AppSessionInspection {
     pub session: SessionRef,
+    /// Complete display projection for the details sheet.
+    #[serde(default)]
+    pub display: AppSessionDisplay,
     pub details: Option<AppSessionDetail>,
     pub details_status: LoadStatus,
     pub details_error: Option<AppError>,
@@ -491,6 +504,36 @@ pub struct AppSessionInspection {
     pub session_model_status: LoadStatus,
     pub session_model_error: Option<AppError>,
     pub selection: ModelSelectionView,
+}
+
+/// Complete display projection for the session details page.
+///
+/// Core resolves every field the details sheet used to join from the session
+/// list, the shell Hosts and the Agent catalog. The precedence matches what the
+/// sheet rendered before: the visible switcher row wins, then the authoritative
+/// detail read, then the checked Agent catalog. Empty strings mean "Core has
+/// none", so the shell only substitutes its localized copy.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct AppSessionDisplay {
+    /// Resolved session title.
+    pub title: String,
+    /// Host display name, falling back to the Host id.
+    pub host_name: String,
+    /// Agent display name, when the visible row or the catalog resolves one.
+    pub agent_name: Option<String>,
+    /// Absolute working directory.
+    pub cwd: String,
+    /// Creating Agent instance id, from the visible switcher row.
+    pub instance_id: String,
+    /// Agent origin, falling back to the detail read's origin.
+    pub origin: String,
+    /// Parent session id of a forked session, from the detail read.
+    pub parent_session_id: String,
+    /// Single status badge for the details sheet.
+    pub status: SessionStatus,
+    pub created_at_unix_ms: i64,
+    pub updated_at_unix_ms: i64,
 }
 
 /// Session-management snapshot.

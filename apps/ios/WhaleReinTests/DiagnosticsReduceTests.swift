@@ -85,8 +85,8 @@ final class DiagnosticsReduceTests: XCTestCase {
         var state = DiagnosticsState()
         state = DiagnosticsReduce.reduce(state, .loadSucceeded)
         state = DiagnosticsReduce.reduce(state, .shareStarted)
-        state = DiagnosticsReduce.reduce(state, .shareFailed(.internalError))
-        XCTAssertEqual(state.shareError, .internalError)
+        state = DiagnosticsReduce.reduce(state, .shareFailed(.internal))
+        XCTAssertEqual(state.shareError, .internal)
         XCTAssertTrue(state.isLoaded)
         XCTAssertTrue(state.share.allowsNewShare)
     }

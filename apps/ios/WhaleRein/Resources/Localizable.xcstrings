@@ -3048,23 +3048,6 @@
         }
       }
     },
-    "conversation.deliveryUnsupported" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "This Host cannot accept that delivery mode. Your draft is kept."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "此 Host 不支持该投递方式。草稿已保留。"
-          }
-        }
-      }
-    },
     "conversation.draftPlaceholder" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -4851,23 +4834,6 @@
         }
       }
     },
-    "error.draftUnavailable" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The draft could not be saved."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "无法保存草稿。"
-          }
-        }
-      }
-    },
     "error.hostOffline" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -4881,23 +4847,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Host 处于离线状态。"
-          }
-        }
-      }
-    },
-    "error.integrationUnavailable" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The stack-backed service is not installed in this build."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "此构建尚未安装基于服务栈的实现。"
           }
         }
       }
@@ -5085,23 +5034,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "无法验证 Host 身份。"
-          }
-        }
-      }
-    },
-    "error.staleHistory" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "History is out of date. Load the latest messages again."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "历史已过期。请重新加载最新消息。"
           }
         }
       }

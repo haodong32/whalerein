@@ -232,6 +232,10 @@ pub fn capture(input: CaptureInput<'_>) -> CoreResult<DiagnosticsSnapshot> {
         .map_err(|_| CoreError::Internal("diagnostic capture was not valid UTF-8".into()))?
         .to_owned();
     let summary = summarize(&bytes);
+    // Project the same allowlisted facts read above; never re-parse `bytes` for
+    // a second document view. These facts let AppState build its structured
+    // summary without reading the JSON text.
+    let last_event = input.failure.and_then(|record| record.events.last());
     Ok(DiagnosticsSnapshot {
         schema: input.report.schema.clone(),
         capture_id,
@@ -240,9 +244,13 @@ pub fn capture(input: CaptureInput<'_>) -> CoreResult<DiagnosticsSnapshot> {
         text,
         summary,
         redaction_fields: redactions,
-        last_failure_code: input
-            .failure
-            .and_then(|record| record.events.last().map(|event| event.code.clone())),
+        last_failure_code: last_event.map(|event| event.code.clone()),
+        last_failure_layer: last_event.map(|event| event.layer.clone()),
+        last_failure_stage: last_event.map(|event| event.stage.clone()),
+        core_version: env!("CARGO_PKG_VERSION").to_owned(),
+        protocol_version: input.protocol_version,
+        address: input.report.address.clone(),
+        fields: fields.clone(),
         hosts: host_mapping,
     })
 }
@@ -747,6 +755,12 @@ mod tests {
         assert_eq!(snapshot.schema, "whalerein/v1");
         assert_eq!(snapshot.bytes, snapshot.text.as_bytes());
         assert_eq!(snapshot.last_failure_code.as_deref(), Some("timeout"));
+        assert_eq!(snapshot.last_failure_layer.as_deref(), Some("host"));
+        assert_eq!(snapshot.last_failure_stage.as_deref(), Some("query"));
+        assert_eq!(snapshot.core_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(snapshot.protocol_version, Some(1));
+        assert_eq!(snapshot.address.as_deref(), Some("https://access.test"));
+        assert_eq!(snapshot.fields, crate::api::ExportManifest::fields());
         assert!(snapshot.text.contains("\"capture_id\""));
         assert!(snapshot.text.contains("\"captured_at_unix_ms\""));
         assert!(snapshot.text.contains("\"events\""));
@@ -778,6 +792,23 @@ mod tests {
         assert_eq!(
             document["redactions"],
             serde_json::to_value(crate::api::ExportManifest::redactions()).unwrap()
+        );
+        // The projection facts are the same ones serialized into the document;
+        // AppState never needs to decode `text` to recover them.
+        assert_eq!(document["core_version"], snapshot.core_version);
+        assert_eq!(document["protocol_version"], serde_json::json!(1));
+        assert_eq!(document["report"]["address"], "https://access.test");
+        assert_eq!(
+            document["fields"],
+            serde_json::to_value(&snapshot.fields).unwrap()
+        );
+        assert_eq!(
+            document["last_failure"]["events"][0]["layer"],
+            snapshot.last_failure_layer.clone().unwrap()
+        );
+        assert_eq!(
+            document["last_failure"]["events"][0]["stage"],
+            snapshot.last_failure_stage.clone().unwrap()
         );
     }
 

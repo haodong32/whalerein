@@ -11,7 +11,6 @@ struct ConversationView: View {
     let sessionId: String
     let sessionTitle: String
     let reasoningVisible: Bool
-    let defaultRunningDelivery: AppDeliveryChoice
     let isCached: Bool
     var onToggleReasoning: (() -> Void)? = nil
     var onShowDetails: () -> Void = {}
@@ -32,12 +31,11 @@ struct ConversationView: View {
         return current
     }
 
-    private var row: SessionRow? {
-        bridge.sessionRows.first { $0.hostId == hostId && $0.sessionId == sessionId }
-    }
-
+    /// Core resolves the title from the visible switcher row, the detail read
+    /// and the persisted last session; the navigation title captured when the
+    /// conversation opened is only the pre-snapshot fallback.
     var resolvedTitle: String {
-        bridge.conversationTitle(hostId: hostId, sessionId: sessionId) ?? sessionTitle
+        conversation?.title ?? sessionTitle
     }
 
     var body: some View {
@@ -60,7 +58,6 @@ struct ConversationView: View {
                         hostId: hostId,
                         sessionId: sessionId,
                         isCached: isCached,
-                        defaultRunningDelivery: defaultRunningDelivery,
                         focused: $composerFocused
                     )
                     .modifier(ComposerBackdropModifier())
@@ -72,10 +69,6 @@ struct ConversationView: View {
                         composerHeight = height
                     }
                 }
-            }
-            .onAppear { bridge.defaultRunningDelivery = defaultRunningDelivery }
-            .onChange(of: defaultRunningDelivery) { _, value in
-                bridge.defaultRunningDelivery = value
             }
             .task { StreamMarkdownEngine.warmUp() }
             .navigationTitle(resolvedTitle)
@@ -100,25 +93,25 @@ struct ConversationView: View {
     }
 
     private var canFork: Bool {
-        if let conversation {
-            return conversation.composer.canFork
-        }
-        return row?.canFork == true
+        conversation?.canFork == true
     }
 
     // MARK: - Passive connection readout
 
     private var subtitle: String? {
         guard let conversation else {
-            return bridge.hostStatus(for: hostId, fallbackOnline: false).isOnline
-                ? nil
-                : L10nKey.conversationConnecting.string
+            // Before the page's own snapshot exists there is no conversation
+            // business state to project, so the transport readout comes from the
+            // typed Host connection in the shell projection. This is presentation
+            // for a page that is still opening, not a re-derived decision.
+            let connection = bridge.shell?.hosts.first(where: { $0.hostId == hostId })?.connection
+            return connection == .connected ? nil : L10nKey.conversationConnecting.string
         }
         switch conversation.availability {
         case .live:
             // A single-Agent Host keeps one quiet title line; a multi-Agent Host
             // names the Agent that owns this conversation.
-            guard bridge.sessionList?.isMultiAgent == true else { return nil }
+            guard conversation.isMultiAgent else { return nil }
             return resolvedAgentName(conversation)
         case .reconnecting:
             return L10nKey.conversationConnectionReconnecting.string
@@ -135,17 +128,15 @@ struct ConversationView: View {
             guard let error = conversation.error else {
                 return L10nKey.conversationConnectionTerminal.string
             }
-            return L10nKey.errorKey(for: AppStateBridge.appErrorCode(error.code)).string
+            return error.code.errorKey.string
         }
     }
 
     private func resolvedAgentName(_ conversation: ConversationSnapshot) -> String? {
-        for candidate in [conversation.agentName, row?.agentName] {
-            if let candidate, !candidate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                return candidate
-            }
-        }
-        return nil
+        guard let name = conversation.agentName,
+              !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return nil }
+        return name
     }
 
     // MARK: - Canvas
@@ -210,7 +201,7 @@ struct ConversationView: View {
     }
 
     private var unavailable: some View {
-        let code = conversation?.error.map { AppStateBridge.appErrorCode($0.code) } ?? .internalError
+        let code = conversation?.error.map { $0.code } ?? .internal
         return ContentUnavailableView {
             Label(L10n.commonError.key, systemImage: "wifi.slash")
         } description: {
@@ -249,8 +240,8 @@ struct ConversationView: View {
     }
 
     private var emptyContext: String {
-        let folder = row?.workspaceName ?? "~"
-        if let agent = row?.agentName, !agent.isEmpty {
+        let folder = conversation?.workspaceName ?? "~"
+        if let agent = conversation?.agentName, !agent.isEmpty {
             return "\(folder) · \(agent)"
         }
         return folder

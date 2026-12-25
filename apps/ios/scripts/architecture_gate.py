@@ -50,6 +50,30 @@ Rules
     whose name ends in ``Model.swift`` may not exceed 500 lines. Line count
     includes blank and comment lines.
 
+``runtime-group-size``
+    The runtime activation is one budgeted group: the ``Runtime``-stemmed
+    extension files (``<Stem>Runtime+<Feature>.swift``) and their base file in
+    the same directory may not exceed 1,200 lines together. ``AppRuntime`` is
+    the composition root, so it must stay a shared observable state/factory:
+    moving code into ``AppRuntime+*.swift`` extension files cannot buy extra
+    budget. The group is reported once, against the base path, exactly like the
+    ``view-group-size``/``model-group-size`` budget.
+
+``coordinator-size``
+    A file whose name ends in ``Coordinator.swift`` may not exceed 800 lines.
+    Coordinators are extracted to own a single orchestration seam; one that
+    grows past the budget must be split into further cohesive coordinators
+    instead of becoming a second runtime. Line count includes blank and
+    comment lines.
+
+    ``runtime-group-size`` and ``coordinator-size`` are deliberately
+    non-allowlistable: ``AppRuntime.swift`` and the coordinator files are
+    rewrite-owned paths that are absent from the frozen ``legacy_files``, so
+    ``--update-allowlist`` rejects them and the gate must be satisfied by
+    splitting. There is intentionally no generic extension-group budget and no
+    budget on ``Bridge/`` files: ``AppStateBridge+*.swift`` owns a different
+    seam and is out of scope for this rule.
+
 ``state-single-type``
     A ``Features/<feature>/*State.swift`` file may hold one primary declared
     type. Heuristic: count top-level declarations (struct/class/enum/actor at
@@ -103,6 +127,12 @@ The enforcement model is intentionally simple and shrinking:
   the rewrite therefore cannot be allowlisted; the gate fails until the new
   code conforms. The rewrite only deletes legacy paths, so the list can only
   shrink.
+* A ``View``/``Model``/``Runtime`` budget covers the whole file *group*: the
+  base file plus every ``<Name>View+*.swift`` / ``<Name>Model+*.swift`` /
+  ``<Name>Runtime+*.swift`` extension in the same directory. Splitting a
+  budgeted type into extension files therefore no longer bypasses the line
+  budget; the group violation is reported once, against the base path (or the
+  first extension when no base file exists).
 * ``--update-allowlist`` prunes deleted/stale entries and appends entries for
   existing legacy paths that gained a violation. Run it after each rewrite
   phase; a clean rewrite must eventually leave an empty allowlist.
@@ -137,12 +167,14 @@ import json
 import re
 import sys
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Iterable, Iterator, Sequence
 
 SCHEMA_VERSION = 1
 VIEW_MAX_LINES = 300
 MODEL_MAX_LINES = 500
+RUNTIME_MAX_LINES = 1200
+COORDINATOR_MAX_LINES = 800
 
 RULE_FEATURE_BOUNDARY = "feature-boundary"
 RULE_VIEW_SERVICE = "view-service-reference"
@@ -151,6 +183,10 @@ RULE_ENVIRONMENT_APPMODEL = "environment-appmodel"
 RULE_LEGACY_UI_FLAG = "legacy-ui-flag"
 RULE_VIEW_SIZE = "view-size"
 RULE_MODEL_SIZE = "model-size"
+RULE_VIEW_GROUP_SIZE = "view-group-size"
+RULE_MODEL_GROUP_SIZE = "model-group-size"
+RULE_RUNTIME_GROUP_SIZE = "runtime-group-size"
+RULE_COORDINATOR_SIZE = "coordinator-size"
 RULE_STATE_SINGLE_TYPE = "state-single-type"
 RULE_DEBUG_ISOLATION = "debug-isolation"
 RULE_CORE_DATA_DIR_ISOLATION = "core-data-dir-isolation"
@@ -166,6 +202,10 @@ RULES = (
     RULE_LEGACY_UI_FLAG,
     RULE_VIEW_SIZE,
     RULE_MODEL_SIZE,
+    RULE_VIEW_GROUP_SIZE,
+    RULE_MODEL_GROUP_SIZE,
+    RULE_RUNTIME_GROUP_SIZE,
+    RULE_COORDINATOR_SIZE,
     RULE_STATE_SINGLE_TYPE,
     RULE_DEBUG_ISOLATION,
     RULE_CORE_DATA_DIR_ISOLATION,
@@ -183,6 +223,20 @@ IMAGE_IO_PATTERN = re.compile(
     r"|AsyncImage\s*\("
 )
 IMAGE_IO_OWNER = "Platform/Imaging/"
+
+# ``<Type>View+<Feature>.swift`` / ``<Type>Model+<Feature>.swift`` split a
+# budgeted type across files, and ``<Type>Runtime+<Feature>.swift`` does the
+# same for the runtime activation. The group budgets below count them together.
+EXTENSION_FILE_RE = re.compile(
+    r"^(?P<stem>[A-Za-z_][A-Za-z0-9_]*?(?P<kind>View|Model|Runtime))\+\w+\.swift$"
+)
+
+# kind -> (group line budget, violation rule).
+GROUP_BUDGETS = {
+    "View": (VIEW_MAX_LINES, RULE_VIEW_GROUP_SIZE),
+    "Model": (MODEL_MAX_LINES, RULE_MODEL_GROUP_SIZE),
+    "Runtime": (RUNTIME_MAX_LINES, RULE_RUNTIME_GROUP_SIZE),
+}
 
 THIN_SHELL_FORBIDDEN_NAMES = {
     "DeliveryPolicy.swift",
@@ -694,6 +748,15 @@ def scan(root: Path, thin_shell: bool = False) -> list[Violation]:
                 relative,
                 f"{swift_file.lines} lines (budget {MODEL_MAX_LINES})",
             )
+        if (
+            relative.endswith("Coordinator.swift")
+            and swift_file.lines > COORDINATOR_MAX_LINES
+        ):
+            add(
+                RULE_COORDINATOR_SIZE,
+                relative,
+                f"{swift_file.lines} lines (budget {COORDINATOR_MAX_LINES})",
+            )
 
         # state-single-type
         if own_feature is not None and relative.endswith("State.swift"):
@@ -737,7 +800,61 @@ def scan(root: Path, thin_shell: bool = False) -> list[Violation]:
                         f"({declaring_file}:{declaring_line}) outside #if DEBUG",
                     )
 
+    add_grouped_budget_violations(files, add)
+
     return sorted(violations.values(), key=lambda violation: violation.key)
+
+
+def add_grouped_budget_violations(
+    files: Sequence[SwiftFile],
+    add,
+) -> None:
+    """Report a ``View``/``Model``/``Runtime`` budget violation per file group.
+
+    A budgeted type split across ``<Name>View+Feature.swift`` extension files
+    used to escape the per-file budget entirely, because the per-file check only
+    looks at ``*View.swift`` / ``*Model.swift``. The runtime activation has the
+    same shape (``AppRuntime+Shell.swift``), and a coordinator is a different
+    seam that must not grow past its own per-file budget. The group check closes
+    that bypass: the base file and every extension in the same directory share
+    one budget, and the violation is attributed to the base path so a single
+    allowlist entry still describes one pending split. New extension files
+    added to a group that is not allowlisted fail immediately.
+    """
+
+    line_counts = {swift_file.path: swift_file.lines for swift_file in files}
+    groups: dict[tuple[str, str], list[tuple[str, int]]] = {}
+    for swift_file in files:
+        name = PurePosixPath(swift_file.path).name
+        match = EXTENSION_FILE_RE.fullmatch(name)
+        if match is None:
+            continue
+        parent = PurePosixPath(swift_file.path).parent
+        base = (parent / f"{match.group('stem')}.swift").as_posix()
+        groups.setdefault((base, match.group("kind")), []).append(
+            (swift_file.path, swift_file.lines)
+        )
+
+    for (base, kind), extensions in sorted(groups.items()):
+        members = list(extensions)
+        if base in line_counts:
+            members.insert(0, (base, line_counts[base]))
+            owner = base
+        else:
+            # A group with no base file still owns one budget; attribute it to
+            # the first extension deterministically (the file list is sorted).
+            owner = extensions[0][0]
+        total = sum(lines for _, lines in members)
+        budget, rule = GROUP_BUDGETS[kind]
+        if total <= budget:
+            continue
+        names = ", ".join(path for path, _ in members)
+        add(
+            rule,
+            owner,
+            f"{kind} group totals {total} lines across {len(members)} files "
+            f"(budget {budget}): {names}",
+        )
 
 
 def _declaration_position(code: str, declaration: Declaration) -> int:

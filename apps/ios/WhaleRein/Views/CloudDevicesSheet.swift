@@ -3,6 +3,7 @@
 // the workspace device quota limit.
 
 import SwiftUI
+import WhaleReinMobile
 
 struct CloudDevicesSheet: View {
     let cloud: CloudSignInModel
@@ -11,7 +12,7 @@ struct CloudDevicesSheet: View {
     var body: some View {
         NavigationStack {
             Group {
-                switch cloud.devicesPresentation {
+                switch cloud.directory.devicesPresentation {
                 case .loading:
                     ProgressView(L10n.commonLoading.key)
                         .foregroundStyle(.secondary)
@@ -43,14 +44,14 @@ struct CloudDevicesSheet: View {
 
     /// A failed read is an error with its own retry, never the empty state: the
     /// quota-recovery flow depends on the user seeing why the list is missing.
-    private func unavailableState(_ code: AppErrorCode) -> some View {
+    private func unavailableState(_ code: ErrorCode) -> some View {
         ContentUnavailableView {
             Label(L10n.cloudDevicesUnavailableTitle.key, systemImage: "exclamationmark.triangle")
         } description: {
             Text(L10nKey.errorKey(for: code, surface: .cloudService).key)
         } actions: {
             Button(L10n.commonRetry.key) {
-                Task { await cloud.loadDevices() }
+                Task { await cloud.directory.loadDevices() }
             }
             .buttonStyle(.borderedProminent)
             .accessibilityIdentifier("cloud.devices.retry")
@@ -61,7 +62,7 @@ struct CloudDevicesSheet: View {
 
     private var deviceList: some View {
         List {
-            if let errorKey = cloud.devicesErrorKey {
+            if let errorKey = cloud.directory.devicesErrorKey {
                 Section {
                     Label(errorKey.key, systemImage: "exclamationmark.triangle.fill")
                         .font(.footnote)
@@ -71,27 +72,27 @@ struct CloudDevicesSheet: View {
             }
 
             Section {
-                ForEach(cloud.activeDevices) { device in
+                ForEach(cloud.directory.activeDevices) { device in
                     deviceRow(device)
                 }
             } header: {
-                if cloud.deviceLimit > 0 {
-                    Text(verbatim: "\(cloud.activeDeviceCount) / \(cloud.deviceLimit)")
+                if cloud.directory.deviceLimit > 0 {
+                    Text(verbatim: "\(cloud.directory.activeDeviceCount) / \(cloud.directory.deviceLimit)")
                         .accessibilityLabel(Text(verbatim: String(
                             format: L10n.cloudDevicesUsage.string,
-                            Int(cloud.activeDeviceCount),
-                            Int(cloud.deviceLimit)
+                            Int(cloud.directory.activeDeviceCount),
+                            Int(cloud.directory.deviceLimit)
                         )))
                 }
             }
         }
         .listStyle(.insetGrouped)
         .refreshable {
-            await cloud.loadDevices()
+            await cloud.directory.loadDevices()
         }
     }
 
-    private func deviceRow(_ device: CloudClientDevice) -> some View {
+    private func deviceRow(_ device: CloudClientDeviceInfo) -> some View {
         HStack(spacing: 12) {
             Image(systemName: iconName(for: device.platform))
                 .font(.title3)
@@ -123,7 +124,7 @@ struct CloudDevicesSheet: View {
 
             Spacer(minLength: 8)
 
-            if cloud.revokingDeviceId == device.clientId {
+            if cloud.directory.revokingDeviceId == device.clientId {
                 ProgressView()
                     .controlSize(.small)
                     .accessibilityLabel(Text(verbatim: String(
@@ -132,10 +133,10 @@ struct CloudDevicesSheet: View {
                     )))
             } else if !device.isCurrent {
                 Button(L10n.cloudDeviceRemove.key, role: .destructive) {
-                    Task { await cloud.revokeDevice(device) }
+                    Task { await cloud.directory.revokeDevice(device) }
                 }
                 .font(.callout)
-                .disabled(cloud.revokingDeviceId != nil)
+                .disabled(cloud.directory.revokingDeviceId != nil)
                 .accessibilityLabel(Text(verbatim: String(
                     format: L10n.cloudDeviceRemoveTarget.string,
                     device.displayLabel
@@ -157,23 +158,19 @@ struct CloudDevicesSheet: View {
     }
 }
 
-/// Hosts the devices sheet for a signed-in Cloud root and owns the shared
-/// dismissal rule: closing the sheet discards a pending post-removal connect.
-/// Both the directory and the paired workbench present it, so quota recovery
-/// and account-menu management behave identically from either root.
+/// Hosts the devices sheet for a signed-in Cloud root. Closing the sheet is
+/// presentation only: a device-quota retry Core holds stays with Core, and the
+/// next confirmed removal performs it. Both the directory and the paired
+/// workbench present it, so quota recovery and account-menu management behave
+/// identically from either root.
 struct CloudDevicesSheetPresentation: ViewModifier {
     let cloud: CloudSignInModel?
 
     func body(content: Content) -> some View {
         content.sheet(
             isPresented: Binding(
-                get: { cloud?.isPresentingDevicesSheet ?? false },
-                set: { presented in
-                    cloud?.isPresentingDevicesSheet = presented
-                    if !presented {
-                        cloud?.pendingConnectHostAfterDeviceRemoval = nil
-                    }
-                }
+                get: { cloud?.directory.isPresentingDevicesSheet ?? false },
+                set: { cloud?.directory.isPresentingDevicesSheet = $0 }
             )
         ) {
             if let cloud {

@@ -36,22 +36,37 @@ enum AttachmentPreviewTextLoader {
             AttachmentPreviewTextLoader.load(from: url, maxBytes: maxBytes)
         }.value
     }
+
+    /// Whether the previewed file still exists. The sheet's Share control asks
+    /// the model, never the view, and the check runs off the main actor.
+    static func existsOffMain(at url: URL) async -> Bool {
+        await Task.detached(priority: .utility) {
+            FileManager.default.fileExists(atPath: url.path)
+        }.value
+    }
 }
 
 /// Owns the one-shot off-main preview load. The view observes this model from
-/// `@State` and reads the file once per URL in `.task(id: url)`.
+/// `@State` and reads the file once per URL in `.task(id: url)`. It also owns
+/// whether the local copy still exists, so no view body performs file I/O.
 @MainActor
 @Observable
 final class AttachmentPreviewModel {
     private(set) var content: AttachmentPreviewText?
+    private(set) var fileExists = false
     private var loadedURL: URL?
+    private let existence: @Sendable (URL) async -> Bool
     private let loader: @Sendable (URL) async -> AttachmentPreviewText
 
     init(
+        existence: @escaping @Sendable (URL) async -> Bool = {
+            await AttachmentPreviewTextLoader.existsOffMain(at: $0)
+        },
         loader: @escaping @Sendable (URL) async -> AttachmentPreviewText = {
             await AttachmentPreviewTextLoader.loadOffMain(from: $0)
         }
     ) {
+        self.existence = existence
         self.loader = loader
     }
 
@@ -59,6 +74,10 @@ final class AttachmentPreviewModel {
         guard loadedURL != url else { return }
         loadedURL = url
         content = nil
+        fileExists = false
+        let exists = await existence(url)
+        guard loadedURL == url else { return }
+        fileExists = exists
         let loaded = await loader(url)
         guard loadedURL == url else { return }
         content = loaded
@@ -91,9 +110,6 @@ struct AttachmentPreviewSheet: View {
         _model = State(initialValue: AttachmentPreviewModel(loader: loader))
     }
 
-    private var fileExists: Bool {
-        FileManager.default.fileExists(atPath: url.path)
-    }
     private var displayTitle: String {
         name.isEmpty ? L10n.conversationAttachment.string : name
     }
@@ -128,7 +144,7 @@ struct AttachmentPreviewSheet: View {
             .inlineNavigationTitle()
             .toolbar {
                 ToolbarItemGroup(placement: .topBarTrailing) {
-                    if fileExists {
+                    if model.fileExists {
                         ShareLink(item: url) {
                             Image(systemName: "square.and.arrow.up")
                         }

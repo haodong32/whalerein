@@ -449,6 +449,9 @@ impl FixtureSpec {
                         account: Some(scenario_cloud_account()),
                         current_session_id: Some("session-fixture".to_owned()),
                         directory: self.cloud_directory.clone(),
+                        // Seeded fixture data is an authoritative, completed
+                        // directory read, so the shell may act on it.
+                        directory_fresh: true,
                         ..CloudSnapshot::default()
                     }
                 } else {
@@ -1031,6 +1034,10 @@ mod pairing_tests {
             .outcome
             .expect("outcome");
         assert_eq!(outcome.code.as_deref(), Some("unavailable"));
+        assert_eq!(
+            outcome.failure,
+            Some(crate::app_state::snapshot::PairingFailure::Unavailable)
+        );
     }
 }
 

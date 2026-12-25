@@ -12,7 +12,20 @@ set -euo pipefail
 
 IOS_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 DERIVED="${DERIVED_DATA:-${IOS_DIR}/.release-scan}"
-DESTINATION="${DESTINATION:-platform=iOS Simulator,name=iPhone 17 Pro}"
+
+# The simulator device names change with every Xcode release, so the default
+# destination is resolved from the installed runtimes instead of naming a model
+# this machine may not have. An explicit DESTINATION still wins.
+if [[ -z "${DESTINATION:-}" ]]; then
+  DEFAULT_IPHONE_UDID="$(xcrun simctl list devices available 2>/dev/null \
+    | sed -n 's/^ *iPhone[^(]*(\([A-F0-9-]\{36\}\)) (.*/\1/p' \
+    | head -n 1)"
+  if [[ -n "${DEFAULT_IPHONE_UDID}" ]]; then
+    DESTINATION="platform=iOS Simulator,id=${DEFAULT_IPHONE_UDID}"
+  else
+    DESTINATION="generic/platform=iOS Simulator"
+  fi
+fi
 
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
 
@@ -51,7 +64,7 @@ if ! xcodebuild \
   -configuration Release \
   -destination "${DESTINATION}" \
   -derivedDataPath "${DERIVED}" \
-  "${SPM_ARGS[@]}" \
+  ${SPM_ARGS[@]+"${SPM_ARGS[@]}"} \
   ARCHS=arm64 \
   build >"${BUILD_LOG}" 2>&1; then
   tail -n 120 "${BUILD_LOG}" >&2

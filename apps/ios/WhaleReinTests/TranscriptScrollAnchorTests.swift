@@ -864,7 +864,8 @@ struct TranscriptCoordinatorAnchoringTests {
             attemptId: nil,
             clientId: nil,
             operationId: nil,
-            turnDurationMs: nil
+            turnDurationMs: nil,
+            isWorkOnly: false
         )
     }
 
@@ -888,7 +889,8 @@ struct TranscriptCoordinatorAnchoringTests {
             attemptId: nil,
             clientId: nil,
             operationId: nil,
-            turnDurationMs: nil
+            turnDurationMs: nil,
+            isWorkOnly: true
         )
     }
 
@@ -1043,7 +1045,7 @@ struct TranscriptCoordinatorAnchoringTests {
         snapshot.appendItems([.message("older-page")], toSection: 0)
         // The older page only materializes during layout.
         host.onLayoutNow = { $0.contentHeight = 2_600 }
-        coordinator.applyPrependPreservingOffset(snapshot: snapshot, dataSource: dataSource)
+        coordinator.pagination.applyPrependPreservingOffset(snapshot: snapshot, dataSource: dataSource)
 
         #expect(host.contentOffsetY == 800)
         #expect(coordinator.anchor.state == .readingHistory)
@@ -1068,7 +1070,8 @@ struct TranscriptCoordinatorAnchoringTests {
             attemptId: nil,
             clientId: nil,
             operationId: nil,
-            turnDurationMs: nil
+            turnDurationMs: nil,
+            isWorkOnly: false
         )
         snapshot.timeline = [answer]
         snapshot.revision += 1
@@ -1116,7 +1119,8 @@ struct TranscriptCoordinatorAnchoringTests {
             attemptId: nil,
             clientId: nil,
             operationId: nil,
-            turnDurationMs: nil
+            turnDurationMs: nil,
+            isWorkOnly: true
         )
         snapshot.timeline = [olderWork, answer]
         snapshot.revision += 1
@@ -1165,7 +1169,8 @@ struct TranscriptCoordinatorAnchoringTests {
             attemptId: nil,
             clientId: nil,
             operationId: nil,
-            turnDurationMs: nil
+            turnDurationMs: nil,
+            isWorkOnly: false
         )
         snapshot.timeline = [answer]
         snapshot.revision += 1
@@ -1950,6 +1955,86 @@ struct TranscriptCoordinatorAnchoringTests {
             ready,
             "the composer gate must open even when the visible projection has no rows"
         )
+    }
+}
+
+// MARK: - Completion fences
+
+/// The coordinator's older-history prefetch flag and keyboard animation flag
+/// share one fence shape. These tests pin the ownership rules it relies on
+/// without depending on UIKit animation timing.
+@Suite("Transcript completion fence")
+struct TranscriptCompletionFenceTests {
+    @Test("a completion that lost ownership cannot release a newer owner's flag")
+    func staleCompletionCannotReleaseNewerOwner() {
+        var fence = TranscriptCompletionFence()
+        var isFlagged = false
+
+        // A first owner starts (an older-history prefetch or a keyboard
+        // animation), then a newer owner takes the same flag before the first
+        // completion runs.
+        let stale = fence.begin()
+        isFlagged = true
+        let current = fence.begin()
+        isFlagged = true
+
+        // The interrupted completion arrives late: it must not clear the newer
+        // owner's flag, which would re-enable suppressed layout paths while the
+        // replacement animation is still running.
+        if fence.isCurrent(stale) { isFlagged = false }
+        #expect(!fence.isCurrent(stale))
+        #expect(isFlagged)
+
+        // The newest completion owns the final state.
+        if fence.isCurrent(current) { isFlagged = false }
+        #expect(!isFlagged)
+    }
+
+    @Test("a session reset drops the previous session's completion")
+    func sessionResetInvalidatesInFlightCompletion() {
+        var fence = TranscriptCompletionFence()
+        var isPrefetching = false
+
+        let previousSession = fence.begin()
+        isPrefetching = true
+
+        // Session switch: reset releases the flag for the new session and
+        // invalidates the old request, so its completion can neither clear a
+        // flag the new session re-took nor strand the new session.
+        fence.invalidate()
+        isPrefetching = false
+
+        let newSession = fence.begin()
+        isPrefetching = true
+
+        if fence.isCurrent(previousSession) { isPrefetching = false }
+        #expect(isPrefetching, "the previous session's completion is stale")
+        if fence.isCurrent(newSession) { isPrefetching = false }
+        #expect(!isPrefetching)
+    }
+
+    @Test("a non-animated update releases the flag itself instead of stranding it")
+    func nonAnimatedUpdateReleasesFlag() {
+        var fence = TranscriptCompletionFence()
+        var isAnimating = false
+
+        let animated = fence.begin()
+        isAnimating = true
+
+        // A zero-duration keyboard change supersedes the animation: it drops the
+        // pending token and clears the flag itself. Leaving the flag to the
+        // now-stale completion would strand it set forever.
+        fence.invalidate()
+        isAnimating = false
+        #expect(!fence.isCurrent(animated))
+        #expect(!isAnimating)
+
+        // The next animation still owns the final state.
+        let next = fence.begin()
+        #expect(fence.isCurrent(next))
+        isAnimating = true
+        if fence.isCurrent(next) { isAnimating = false }
+        #expect(!isAnimating)
     }
 }
 

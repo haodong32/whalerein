@@ -17,20 +17,14 @@ struct SessionDetailsView: View {
     @State private var showsTechnical = false
     @State private var copyFeedback = CopyFeedback()
 
-    private var row: SessionRow? {
-        bridge?.sessionRows.first { $0.hostId == hostId && $0.sessionId == sessionId }
-    }
-
     private var inspection: AppSessionInspection? {
         bridge?.inspection(for: hostId, sessionId: sessionId)
     }
 
-    private var detail: AppSessionDetail? {
-        guard let detail = inspection?.details,
-              detail.hostId == hostId,
-              detail.sessionId == sessionId
-        else { return nil }
-        return detail
+    /// Core resolves every display field for this page (title, Host, Agent,
+    /// folder, status and identity), so the sheet joins no sibling store.
+    private var display: AppSessionDisplay? {
+        inspection?.display
     }
 
     var body: some View {
@@ -118,44 +112,38 @@ struct SessionDetailsView: View {
     }
 
     private var title: String {
-        if let title = row?.title, !title.isEmpty { return title }
-        if let title = detail?.title, !title.isEmpty { return title }
-        return L10nKey.commonUnknown.string
+        guard let title = display?.title, !title.isEmpty else {
+            return L10nKey.commonUnknown.string
+        }
+        return title
     }
 
     private var hostName: String {
-        guard let host = bridge?.host(hostId) else { return hostId }
-        return host.displayName.isEmpty ? hostId : host.displayName
+        guard let name = display?.hostName, !name.isEmpty else { return hostId }
+        return name
     }
 
     private var agentName: String {
-        if let name = row?.agentName, !name.isEmpty { return name }
-        if let instanceId = row?.instanceId,
-           let name = bridge?.agentName(forInstanceId: instanceId, hostId: hostId),
-           !name.isEmpty {
-            return name
+        guard let name = display?.agentName, !name.isEmpty else {
+            return L10nKey.commonUnknown.string
         }
-        return L10nKey.commonUnknown.string
+        return name
     }
 
     private var absolutePath: String {
-        if let cwd = row?.cwd, !cwd.isEmpty { return cwd }
-        return detail?.cwd ?? ""
+        display?.cwd ?? ""
     }
 
     private var createdAt: Date {
-        let milliseconds = row?.createdAtUnixMs ?? detail?.createdAtUnixMs ?? 0
-        return Date(timeIntervalSince1970: TimeInterval(milliseconds) / 1000)
+        Date(timeIntervalSince1970: TimeInterval(display?.createdAtUnixMs ?? 0) / 1000)
     }
 
     private var updatedAt: Date {
-        let milliseconds = row?.updatedAtUnixMs ?? detail?.updatedAtUnixMs ?? 0
-        return Date(timeIntervalSince1970: TimeInterval(milliseconds) / 1000)
+        Date(timeIntervalSince1970: TimeInterval(display?.updatedAtUnixMs ?? 0) / 1000)
     }
 
     private var statusKey: L10nKey {
-        guard let row else { return .sessionsStatusIdle }
-        switch row.status {
+        switch display?.status ?? .idle {
         case .needsConfirmation: return .sessionsNeedsConfirmation
         case .running: return .sessionsRunning
         case .queued: return .sessionsQueued
@@ -219,13 +207,13 @@ struct SessionDetailsView: View {
             DisclosureGroup(isExpanded: $showsTechnical) {
                 clipboardRow(L10nKey.sessionsDetailsHost.string, value: hostId, key: "host")
                 clipboardRow(L10nKey.sessionsTitle.string, value: sessionId, key: "session")
-                if let instanceId = row?.instanceId, !instanceId.isEmpty {
+                if let instanceId = display?.instanceId, !instanceId.isEmpty {
                     clipboardRow(L10nKey.sessionsDetailsAgent.string, value: instanceId, key: "instance")
                 }
-                if let origin = row?.agentOrigin ?? inspection?.details?.origin, !origin.isEmpty {
+                if let origin = display?.origin, !origin.isEmpty {
                     clipboardRow(L10nKey.sessionsDetailsOrigin.string, value: origin, key: "origin")
                 }
-                if let parent = detail?.parentSessionId, !parent.isEmpty {
+                if let parent = display?.parentSessionId, !parent.isEmpty {
                     clipboardRow(L10nKey.sessionsDetailsParent.string, value: parent, key: "parent")
                 }
                 Text(L10nKey.sessionsDetailsTechnicalNote.key)

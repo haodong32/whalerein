@@ -23,29 +23,15 @@ struct PairingPrompt: Identifiable, Hashable, Sendable {
     let expiresAt: Date
 }
 
-struct Invitation: Hashable, Sendable {
-    let accessURL: URL
-    let token: String
-    let hostHint: String?
-    let expiresAt: Date?
-}
-
-enum InvitationParseError: Error, Equatable, Sendable {
-    case empty
-    case malformed
-    case unsupportedScheme
-    case invalidAccessURL
-    case missingToken
-    case expired
-}
-
+/// One immutable diagnostics capture: the exact document Core shares plus the
+/// structured summary Core projected from the same captured facts. The shell
+/// renders the summary directly and never parses `text`.
 struct DiagnosticsCapture: Hashable, Sendable {
     let text: String
     let bytes: Data
     let localHostRefs: [String: String]
-    let redactionFields: [String]
     let appVersion: String
-    let coreVersion: String
+    let summary: DiagnosticsSummaryView
 }
 
 struct DiagnosticsLocalHost: Equatable, Sendable {
@@ -54,61 +40,22 @@ struct DiagnosticsLocalHost: Equatable, Sendable {
     let osFamily: String?
 }
 
-enum AppErrorCode: String, CaseIterable, Codable, Sendable {
-    case invalidInvitation
-    case invitationExpired
-    case pairingDeclined
-    /// A Cloud Host-pairing authorization expired (409 `authorization_expired`
-    /// from `/hosts/{id}/pairing`). Core keeps the Cloud account signed in for
-    /// this refusal, so it is a recoverable connect failure rather than the
-    /// session loss `.security` describes.
-    case authorizationExpired
-    case fingerprintMismatch
-    case notPaired
-    case revoked
-    case hostOffline
-    case quotaExhausted
-    case deviceQuotaExceeded
-    case removalReviewRequired
-    case unavailable
-    case conflict
-    case timeout
-    case cancelled
-    case security
-    case internalError
-    case unsupportedDelivery
-    case staleApproval
-    case draftUnavailable
-    case integrationUnavailable
-    case protocolVersionIncompatible
-    case unsupportedCapability
-    case keychainUnavailable
-    case configuration
-    case staleHistory
-    case invalidInput
-    /// No conversation is open for the requested action.
-    case notOpen
-    /// The self-hosted server certificate could not be verified. The shell
-    /// offers the self-signed CA drawer and a retry.
-    case tlsUntrusted
-    /// iOS local-network permission (or reachability) refused a LAN server.
-    case localNetworkDenied
-    /// The invitation names a different self-hosted server than the bound one.
-    case serverMismatch
-    /// A bound HTTPS server was re-submitted as plaintext HTTP.
-    case insecureDowngrade
-}
-
-struct SessionServiceError: Error, Equatable, LocalizedError, Sendable {
-    let code: AppErrorCode
+/// A shell-raised failure that still carries Core's generated error code.
+///
+/// Runtime surfaces dispatch `AppAction`s and Core reports failures as its
+/// generated `ErrorCode`; this wrapper lets the shell raise the same error
+/// vocabulary for its own guards (no open conversation, missing projection)
+/// without a second enum or mapping table.
+struct ShellError: Error, Equatable, LocalizedError, Sendable {
+    let code: ErrorCode
     let detail: String?
 
-    init(_ code: AppErrorCode, detail: String? = nil) {
+    init(_ code: ErrorCode, detail: String? = nil) {
         self.code = code
         self.detail = detail
     }
 
-    var errorDescription: String? { L10nKey.errorKey(for: code).string }
+    var errorDescription: String? { code.errorKey.string }
 }
 
 // MARK: - UniFFI display extensions
@@ -177,12 +124,19 @@ extension FfiError {
     }
 }
 
+extension ErrorCode {
+    /// Developer-facing token for structured logs. Never shown to the user.
+    var logToken: String { String(describing: self) }
+}
+
 extension Error {
-    var appErrorCode: AppErrorCode {
-        if let service = self as? SessionServiceError { return service.code }
-        if let binding = self as? FfiError {
-            return AppStateBridge.appErrorCode(binding.code)
-        }
-        return .internalError
+    /// Core's generated code for a shell-visible failure. Shell guards raise
+    /// `ShellError` and bridge dispatch raises `FfiError`; both carry the same
+    /// generated vocabulary.
+    var coreErrorCode: ErrorCode {
+        if let shell = self as? ShellError { return shell.code }
+        if let binding = self as? FfiError { return binding.code }
+        if let bootstrap = self as? BootstrapError { return bootstrap.coreCode }
+        return .internal
     }
 }

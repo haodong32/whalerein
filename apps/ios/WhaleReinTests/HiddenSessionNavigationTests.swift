@@ -33,7 +33,6 @@ struct HiddenSessionNavigationTests {
             sessionId: sessionId,
             sessionTitle: title,
             reasoningVisible: false,
-            defaultRunningDelivery: .queue,
             isCached: false
         )
     }
@@ -47,11 +46,9 @@ struct HiddenSessionNavigationTests {
 
         await bridge.openConversation(hostId: hostId, sessionId: "session-c", title: "Beta port")
         try await bridge.dispatch(.searchSessions(query: "Alpha"))
-        bridge.refresh(.sessionList)
         #expect(!bridge.sessionRows.contains { $0.sessionId == "session-c" })
 
-        let view = RootView(runtime: runtime)
-        await view.runFork(hostId: hostId, sessionId: "session-c")
+        await RootFlowPresentation(app: runtime).runFork(hostId: hostId, sessionId: "session-c")
 
         #expect(
             runtime.conversation?.sessionId == "session-c-fork",
@@ -73,7 +70,6 @@ struct HiddenSessionNavigationTests {
         let hostId = try #require(bridge.shell?.hosts.first?.hostId)
 
         try await bridge.dispatch(.searchSessions(query: "Alpha"))
-        bridge.refresh(.sessionList)
         runtime.pendingDeepLink = .openSession(hostId: hostId, sessionId: "session-c")
 
         await runtime.bootstrapConversation()
@@ -104,7 +100,6 @@ struct HiddenSessionNavigationTests {
         #expect(!bridge.sessionRows.contains { $0.sessionId == "session-archived" })
         let opened = await waitUntil { bridge.openSessionId == "session-archived" }
         #expect(opened)
-        bridge.refresh(.shell)
         #expect(bridge.shell?.lastSession?.title == "Old experiment")
     }
 
@@ -118,7 +113,6 @@ struct HiddenSessionNavigationTests {
         #expect(runtime.conversation?.sessionId == "session-a")
         let hostId = try #require(runtime.selectedHostId)
         try await bridge.dispatch(.searchSessions(query: "Alpha"))
-        bridge.refresh(.sessionList)
         #expect(!bridge.sessionRows.contains { $0.sessionId == "session-c" })
 
         runtime.handleDeepLink(.openSession(hostId: hostId, sessionId: "session-c"))
@@ -142,13 +136,11 @@ struct HiddenSessionNavigationTests {
 
         await bridge.loadSessions(hostId: hostId)
         try await bridge.dispatch(.searchSessions(query: "Alpha"))
-        bridge.refresh(.sessionList)
         await bridge.openConversation(
             hostId: hostId,
             sessionId: "session-c",
             title: "Stale shell title"
         )
-        bridge.refresh(.shell)
         #expect(bridge.shell?.lastSession?.title == "Beta port")
 
         let view = conversationView(
@@ -180,11 +172,9 @@ struct HiddenSessionNavigationTests {
                 )
             )
         )
-        bridge.refresh(.sessionList)
         #expect(bridge.sessionRows.contains { $0.sessionId == createdId })
 
         await bridge.openConversation(hostId: hostId, sessionId: createdId, title: "")
-        bridge.refresh(.shell)
         #expect(bridge.shell?.lastSession?.title == createdId)
 
         await bridge.setSessionWorkspaceFilter("/work/alpha")

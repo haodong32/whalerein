@@ -11,8 +11,8 @@ use crate::api::{CommandHandle, HistoryContinuity, HistorySnapshot, OnlineStatus
 use crate::app_state::error::AppError;
 use crate::app_state::snapshot::{
     AppDeliveryChoice, AppPairingOutcome, AppPairingPrompt, CloudAccountProfile,
-    CloudAccountSessionInfo, CloudConnectOutcome, CloudDirectoryHostEntry, CloudSnapshot,
-    ItemState, MutationStatus, SessionRef, TransferState,
+    CloudAccountSessionInfo, CloudConnectOutcome, CloudDirectoryHostEntry, CloudHostAccess,
+    CloudSnapshot, ItemState, MutationStatus, SessionRef, TransferState,
 };
 use crate::app_state::stores::attachments::AttachmentStore;
 use crate::app_state::stores::cloud::CloudStore;
@@ -57,6 +57,7 @@ fn cloud_directory_entry(host: &str) -> CloudDirectoryHostEntry {
         enrollment_state: "enrolled".to_owned(),
         pairing_eligible: false,
         device_access: "granted".to_owned(),
+        access: CloudHostAccess::Authorized { online: true },
     }
 }
 
@@ -254,6 +255,7 @@ proptest! {
                 PairingOp::Finish(ok) => store.finish(AppPairingOutcome {
                     host_id: ok.then(|| "host-1".into()),
                     code: (!ok).then(|| "rejected".into()),
+                    failure: (!ok).then_some(crate::app_state::snapshot::PairingFailure::Internal),
                 }),
             }
             let snap = store.snapshot();

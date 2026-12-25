@@ -1,10 +1,7 @@
-// Regressions for post-#176 Cloud wiring gaps on the paired root: a host
-// switch started from the host switcher menu had no error surface, stale
-// directory rows could be tapped into a silent guard, and concurrent switches
-// looked actionable. The error/quota/stale/connecting decisions live in
-// `CloudHostSwitcherPresentation` and are tested directly; the remaining wiring
-// guards only check that the views consume that presenter and the shared
-// devices sheet modifier.
+// Regressions for the paired root's Cloud host switcher: the error / quota /
+// stale / connecting decisions live in `CloudHostSwitcherPresentation` and are
+// tested here through Core's projected Cloud state. The wiring guards only
+// check that the views consume that presenter and the shared devices sheet.
 
 import Foundation
 import Testing
@@ -31,19 +28,20 @@ private func iosSource(_ relativePath: String) throws -> String {
 @Suite("Cloud host switcher presentation")
 @MainActor
 struct CloudHostSwitcherPresentationTests {
+    /// A signed-in model whose directory offers two eligible computers. The
+    /// explicit picker landing keeps restore from auto-connecting one of them.
     private func twoEligibleHostsModel() async throws -> (
-        cloud: CloudSignInModel, fake: FakeCloudAccountService
+        cloud: CloudSignInModel, fake: ScriptedCloud
     ) {
-        let fake = FakeCloudAccountService()
+        let fake = ScriptedCloud()
         fake.account = CloudTestFixtures.account
         fake.connectGateEnabled = false
+        fake.landingOverride = .showPicker
         fake.hosts = [
             CloudTestFixtures.host(id: "host-b", access: "none"),
             CloudTestFixtures.host(id: "host-c", access: "none"),
         ]
         let cloud = CloudTestFixtures.model(fake)
-        // Two online eligible hosts keep restore on the picker, like a paired
-        // root whose directory offers another computer in the switcher.
         await cloud.restore()
         #expect(fake.connectHostIds.isEmpty)
         return (cloud, fake)
@@ -52,15 +50,15 @@ struct CloudHostSwitcherPresentationTests {
     @Test("a failed switch surfaces the error without offering quota recovery")
     func failedSwitchSurfacesError() async throws {
         let (cloud, fake) = try await twoEligibleHostsModel()
-        let host = try #require(cloud.directory.hosts.first { $0.hostId == "host-b" })
+        let host = try #require(cloud.directory.state.hosts.first { $0.hostId == "host-b" })
         var presentation = CloudHostSwitcherPresentation(cloud: cloud, pairedHostIds: [])
         #expect(presentation.feedback == nil)
         #expect(presentation.eligibleHosts.map(\.hostId) == ["host-b", "host-c"])
         #expect(presentation.statusKey(for: host) == .cloudHostOnline)
         #expect(!presentation.isSwitchDisabled(for: host))
 
-        fake.connectError = SessionServiceError(.timeout)
-        await cloud.connect(host)
+        fake.connectError = ShellError(.timeout)
+        await cloud.directory.connect(host)
         presentation = CloudHostSwitcherPresentation(cloud: cloud, pairedHostIds: [])
 
         #expect(fake.connectHostIds == ["host-b"])
@@ -76,13 +74,16 @@ struct CloudHostSwitcherPresentationTests {
     @Test("a quota failure surfaces the devices-sheet recovery action")
     func quotaFailureOffersDevicesRecovery() async throws {
         let (cloud, fake) = try await twoEligibleHostsModel()
-        let host = try #require(cloud.directory.hosts.first { $0.hostId == "host-b" })
-        fake.connectError = SessionServiceError(.deviceQuotaExceeded)
+        let host = try #require(cloud.directory.state.hosts.first { $0.hostId == "host-b" })
+        fake.connectError = ShellError(.deviceQuotaExceeded)
 
-        await cloud.connect(host)
+        await cloud.directory.connect(host)
 
-        #expect(cloud.isPresentingDevicesSheet, "the paired root presents the shared devices sheet")
-        #expect(cloud.pendingConnectHostAfterDeviceRemoval?.hostId == "host-b")
+        #expect(cloud.directory.isPresentingDevicesSheet, "the paired root presents the shared devices sheet")
+        #expect(
+            cloud.directory.removalRetryHostId == "host-b",
+            "Core holds the retry and projects the blocked computer"
+        )
         let presentation = CloudHostSwitcherPresentation(cloud: cloud, pairedHostIds: [])
         #expect(presentation.feedback?.errorCode == .deviceQuotaExceeded)
         #expect(presentation.feedback?.offersManageDevices == true)
@@ -93,21 +94,24 @@ struct CloudHostSwitcherPresentationTests {
     }
 
     @Test("a stale directory offers no switchable hosts and surfaces the refresh error")
-    func staleDirectoryOffersNoHosts() throws {
-        let fake = FakeCloudAccountService()
+    func staleDirectoryOffersNoHosts() async throws {
+        let fake = ScriptedCloud()
         fake.account = CloudTestFixtures.account
+        fake.landingOverride = .showPicker
+        fake.hosts = [CloudTestFixtures.host(id: "host-b", access: "none")]
         let cloud = CloudTestFixtures.model(fake)
-        let hosts = [CloudTestFixtures.host(id: "host-b", access: "none")]
-        cloud.apply(.restored(account: CloudTestFixtures.account, logoutPending: false))
-        cloud.apply(.directoryLoaded(hosts))
+        await cloud.restore()
 
         var presentation = CloudHostSwitcherPresentation(cloud: cloud, pairedHostIds: [])
         #expect(presentation.feedback == nil)
         #expect(presentation.eligibleHosts.map(\.hostId) == ["host-b"])
 
-        // A failed refresh keeps the rows for context but clears `directoryFresh`.
-        cloud.apply(.directoryFailed(.timeout))
-        #expect(!cloud.isDirectoryFresh)
+        // A failed refresh keeps the rows for context but clears Core's
+        // `directory_fresh`, so the switcher stops offering them.
+        fake.hostsError = ShellError(.timeout)
+        await cloud.directory.refreshDirectory()
+        #expect(!cloud.directory.isFresh)
+
         presentation = CloudHostSwitcherPresentation(cloud: cloud, pairedHostIds: [])
         #expect(
             presentation.eligibleHosts.isEmpty,
@@ -116,28 +120,33 @@ struct CloudHostSwitcherPresentationTests {
         #expect(presentation.feedback?.errorCode == .timeout)
         #expect(presentation.feedback?.offersManageDevices == false)
 
-        cloud.apply(.directoryLoaded(hosts))
+        fake.hostsError = nil
+        await cloud.directory.refreshDirectory()
         presentation = CloudHostSwitcherPresentation(cloud: cloud, pairedHostIds: [])
         #expect(presentation.feedback == nil)
         #expect(presentation.eligibleHosts.map(\.hostId) == ["host-b"])
     }
 
     @Test("the connecting host shows progress and blocks concurrent switches")
-    func connectingHostShowsProgressAndBlocksOthers() throws {
-        let fake = FakeCloudAccountService()
+    func connectingHostShowsProgressAndBlocksOthers() async throws {
+        let fake = ScriptedCloud()
         fake.account = CloudTestFixtures.account
-        let cloud = CloudTestFixtures.model(fake)
+        fake.landingOverride = .showPicker
+        fake.connectGateEnabled = true
         let hosts = [
             CloudTestFixtures.host(id: "host-b", access: "none"),
             CloudTestFixtures.host(id: "host-c", access: "none"),
         ]
-        cloud.apply(.restored(account: CloudTestFixtures.account, logoutPending: false))
-        cloud.apply(.directoryLoaded(hosts))
-        cloud.apply(.connectStarted("host-b"))
+        fake.hosts = hosts
+        let cloud = CloudTestFixtures.model(fake)
+        await cloud.restore()
 
-        let presentation = CloudHostSwitcherPresentation(cloud: cloud, pairedHostIds: [])
         let hostB = try #require(hosts.first { $0.hostId == "host-b" })
         let hostC = try #require(hosts.first { $0.hostId == "host-c" })
+        let connect = Task { await cloud.directory.connect(hostB) }
+        await fake.waitForConnectStart()
+
+        let presentation = CloudHostSwitcherPresentation(cloud: cloud, pairedHostIds: [])
         #expect(presentation.connectingHostId == "host-b")
         #expect(presentation.blocksOtherSwitches)
         #expect(presentation.statusKey(for: hostB) == .conversationConnectionConnecting)
@@ -145,21 +154,24 @@ struct CloudHostSwitcherPresentationTests {
         #expect(presentation.isSwitchDisabled(for: hostB))
         #expect(presentation.isSwitchDisabled(for: hostC))
         #expect(presentation.eligibleHosts.map(\.hostId) == ["host-b", "host-c"])
+
+        fake.releaseConnect(hostId: "host-b")
+        await connect.value
     }
 
     @Test("paired, offline and already-authorized hosts are not offered for switching")
-    func onlyUnpairedOnlineEligibleHostsAreOffered() throws {
-        let fake = FakeCloudAccountService()
+    func onlyUnpairedOnlineEligibleHostsAreOffered() async throws {
+        let fake = ScriptedCloud()
         fake.account = CloudTestFixtures.account
-        let cloud = CloudTestFixtures.model(fake)
-        let hosts = [
+        fake.landingOverride = .showPicker
+        fake.hosts = [
             CloudTestFixtures.host(id: "host-a", access: "none"),
             CloudTestFixtures.host(id: "host-paired", access: "none"),
             CloudTestFixtures.host(id: "host-offline", access: "none", online: false),
             CloudTestFixtures.host(id: "host-ready", access: "ready"),
         ]
-        cloud.apply(.restored(account: CloudTestFixtures.account, logoutPending: false))
-        cloud.apply(.directoryLoaded(hosts))
+        let cloud = CloudTestFixtures.model(fake)
+        await cloud.restore()
 
         let presentation = CloudHostSwitcherPresentation(
             cloud: cloud,
@@ -189,15 +201,15 @@ struct CloudPairedRootFeedbackWiringTests {
     func pairedRootConsumesPresenter() throws {
         let list = try iosSource("WhaleRein/Views/SessionListView.swift")
         #expect(list.contains("CloudHostSwitcherPresentation("))
-        #expect(list.contains("cloudFeedbackSection"))
+        #expect(list.contains("SessionListCloudFeedbackSection("))
         #expect(list.contains(".cloudDevicesSheet(cloud)"))
+        #expect(list.contains("cloud?.directory.openDevicesSheet()"))
 
-        let sections = try iosSource("WhaleRein/Views/SessionListView+Sections.swift")
-        #expect(sections.contains("cloudSwitcher.feedback"))
-        #expect(sections.contains("feedback.offersManageDevices"))
-        #expect(sections.contains("cloud.openDevicesSheet()"))
+        let feedback = try iosSource("WhaleRein/Views/SessionListHeaderView.swift")
+        #expect(feedback.contains("feedback.offersManageDevices"))
+        #expect(feedback.contains("onManageDevices()"))
 
-        let toolbar = try iosSource("WhaleRein/Views/SessionListView+Toolbar.swift")
+        let toolbar = try iosSource("WhaleRein/Views/SessionListToolbar.swift")
         #expect(toolbar.contains("switcher.eligibleHosts"))
         #expect(toolbar.contains("switcher.statusKey(for: candidate)"))
         #expect(toolbar.contains("switcher.isSwitchDisabled(for: candidate)"))

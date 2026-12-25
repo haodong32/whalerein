@@ -7,7 +7,27 @@
 // Router-presented routes (settings, diagnostics, developer tools) keep their
 // own lifecycle; only surfaces this root opened are owned here.
 
+import Foundation
 import Observation
+
+/// Session-scoped management surface opened from the conversation title or list.
+enum ConversationManagement: Identifiable {
+    case details(hostId: String, sessionId: String)
+
+    var id: String {
+        switch self {
+        case .details(let hostId, let sessionId): "details/\(hostId)/\(sessionId)"
+        }
+    }
+}
+
+/// One failed or uncertain fork awaiting Retry / Refresh.
+struct ForkFailure: Identifiable {
+    let id = UUID()
+    let hostId: String
+    let sessionId: String
+    let message: String
+}
 
 @MainActor
 @Observable

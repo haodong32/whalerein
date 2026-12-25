@@ -2,19 +2,13 @@
 //
 // The four-tier model is: healthy, transient (grace window), confirmed
 // offline (Host or Agent) and terminal. Every surface renders this one value;
-// no view derives its own connection copy from Core state.
+// Core projects the value into the session-list snapshot (`ConnectionPresentation`
+// in Rust), so no view derives its own connection copy from Core state.
 
 import SwiftUI
+import WhaleReinMobile
 
-enum ConnectionPresentation: Equatable {
-    case healthy(agentCount: Int?)
-    case degraded(agentCount: Int?)
-    case connecting
-    case reconnecting
-    case hostOffline(cached: Bool)
-    case agentOffline(name: String?)
-    case terminal(code: String)
-
+extension SessionConnectionPresentation {
     var isHealthy: Bool {
         if case .healthy = self { return true }
         return false
@@ -28,28 +22,6 @@ enum ConnectionPresentation: Equatable {
             return false
         }
     }
-
-    /// Project one Core Host status into the shared presentation.
-    static func host(
-        _ status: HostConnectionStatus,
-        agentCount: Int?,
-        showingCached: Bool
-    ) -> ConnectionPresentation {
-        switch status {
-        case .connected:
-            return .healthy(agentCount: agentCount)
-        case .degraded:
-            return .degraded(agentCount: agentCount)
-        case .unknown, .connecting:
-            return .connecting
-        case .reconnecting:
-            return .reconnecting
-        case .disconnected, .offline:
-            return .hostOffline(cached: showingCached)
-        case .unavailable(let code):
-            return .terminal(code: code)
-        }
-    }
 }
 
 struct ConnectionStatusIndicator: View {
@@ -58,17 +30,17 @@ struct ConnectionStatusIndicator: View {
         case compact
     }
 
-    let presentation: ConnectionPresentation
+    let presentation: SessionConnectionPresentation
     var style: Style = .full
     /// Keep the previous healthy state during a short transient so a single
     /// dropped frame or reconnect does not flash the whole surface.
     var grace: Duration = .milliseconds(1800)
 
-    @State private var visible: ConnectionPresentation
+    @State private var visible: SessionConnectionPresentation
     @State private var pendingGrace = false
 
     init(
-        presentation: ConnectionPresentation,
+        presentation: SessionConnectionPresentation,
         style: Style = .full,
         grace: Duration = .milliseconds(1800)
     ) {
@@ -138,7 +110,7 @@ struct ConnectionStatusIndicator: View {
         }
     }
 
-    private var shown: ConnectionPresentation {
+    private var shown: SessionConnectionPresentation {
         pendingGrace ? visible : presentation
     }
 

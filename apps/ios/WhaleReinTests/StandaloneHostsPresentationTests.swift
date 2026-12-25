@@ -28,6 +28,7 @@ struct StandaloneHostsPresentationTests {
             agentCount: 0,
             summaryStale: false,
             connectionState: "connected",
+            connection: .connected,
             connectionCode: nil,
             authorityLost: false,
             connectionSinceUnixMs: 1_000,

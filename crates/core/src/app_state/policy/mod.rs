@@ -134,16 +134,28 @@ impl CapabilityProjection {
         self,
         running: bool,
         selected: Option<AppDeliveryChoice>,
+        running_preference: AppDeliveryChoice,
     ) -> DeliverySelection {
         let choices = self.delivery_choices(running);
         let default_choice = choices.first().copied();
         let selected = selected
             .filter(|choice| choices.contains(choice))
             .or(default_choice);
+        // The running rule is projected from the modes the source offers while
+        // a turn is in progress, and the idle rule from the idle modes, so the
+        // projection states what a submission would use in each state even
+        // while the conversation is currently in the other one.
+        let running_choices = self.delivery_choices(true);
+        let idle_choices = self.delivery_choices(false);
         DeliverySelection {
             choices,
             default_choice,
             selected,
+            running: Some(effective_running_delivery(
+                running_preference,
+                &running_choices,
+            )),
+            idle: Some(effective_idle_delivery(&idle_choices)),
         }
     }
 }
@@ -167,6 +179,35 @@ fn delivery_choices_for(
         choices.push(AppDeliveryChoice::Steer);
     }
     choices
+}
+
+/// Mode a new submission uses while the Agent is running.
+///
+/// The instance's configured running preference wins when the source
+/// advertises it; otherwise the source's projected default (its first
+/// advertised mode), and finally the native queue. Both the conversation
+/// projection and `ResendMessage` read this one rule.
+pub(crate) fn effective_running_delivery(
+    preference: AppDeliveryChoice,
+    choices: &[AppDeliveryChoice],
+) -> AppDeliveryChoice {
+    if choices.contains(&preference) {
+        preference
+    } else {
+        choices.first().copied().unwrap_or(AppDeliveryChoice::Queue)
+    }
+}
+
+/// Mode a new submission uses while the Agent is idle.
+///
+/// Start-if-idle wins when the source advertises it; otherwise the source's
+/// projected default, and finally the native queue.
+pub(crate) fn effective_idle_delivery(choices: &[AppDeliveryChoice]) -> AppDeliveryChoice {
+    if choices.contains(&AppDeliveryChoice::Send) {
+        AppDeliveryChoice::Send
+    } else {
+        choices.first().copied().unwrap_or(AppDeliveryChoice::Queue)
+    }
 }
 
 /// Delivery modes a source advertises, in composer order. Exported so shells
@@ -214,14 +255,15 @@ mod tests;
 #[cfg(test)]
 pub(crate) use model::MAX_INVITATION_BYTES;
 pub use model::{
-    catalog_fingerprint, operation_status_name, pairing_prompt_expiry, resolved_effort_id,
-    resolved_effort_name, validate_invitation, validate_pairing_fingerprint,
+    catalog_fingerprint, operation_status_name, pairing_prompt_expiry, parse_invitation,
+    resolved_effort_id, resolved_effort_name, validate_invitation, validate_pairing_fingerprint,
     PAIRING_DECISION_TIMEOUT_MS, PAIRING_PROMPT_TIMEOUT_MS,
 };
 pub(crate) use model::{catalog_view, effective_model_view, is_choice_contained, picker_view};
 pub(crate) use session_list::{
-    display_name, project_workspace_summaries, session_list_empty_reason, session_status,
-    sort_session_rows, suggested_create_cwd,
+    display_name, project_agent_chips, project_project_sections, project_recent_workspaces,
+    project_workspace_summaries, resolve_create_seed, session_connection_presentation,
+    session_list_empty_reason, session_status, sort_session_rows, suggested_create_cwd,
 };
 
 // ---------------------------------------------------------------------------

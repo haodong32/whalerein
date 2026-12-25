@@ -1,12 +1,23 @@
-// Adaptive provider-grouped model list for the shared options sheet.
+// Adaptive provider-grouped model list for the shared composer options sheet.
+//
+// A separate view type (not an extension of `ComposerOptionsView`) so the sheet
+// and its model rows each stay inside one file budget. The list renders Core's
+// model-picker projection and forwards one selection intent.
 
 import SwiftUI
 import WhaleReinMobile
 
-extension ComposerOptionsView {
+struct ComposerModelOptionsListView: View {
+    let picker: ModelPickerView?
+    let catalogError: AppError?
+    let isModelLoading: Bool
+    let isSubmitting: Bool
+    let pendingSelectionId: String?
+    let onSelect: (_ provider: String, _ model: String, _ selectionId: String) -> Void
+    let onReload: () -> Void
 
     @ViewBuilder
-    var modelSections: some View {
+    var body: some View {
         if isModelLoading && picker == nil {
             Section {
                 HStack(spacing: 8) {
@@ -44,21 +55,20 @@ extension ComposerOptionsView {
                 Section {
                     Text(L10nKey.modelStale.string)
                         .foregroundStyle(.orange)
-                    Button(L10nKey.modelReload.key) { reload() }
+                    Button(L10nKey.modelReload.key) { onReload() }
                         .accessibilityIdentifier("composer.model.reloadStale")
                 }
                 .accessibilityIdentifier("composer.model.stale")
             }
-        } else if let error = management?.catalogError {
+        } else if let error = catalogError {
             Section {
-                let code = AppStateBridge.appErrorCode(error.code)
                 Text(
-                    code == .unsupportedCapability
+                    error.code == .unsupported
                         ? L10nKey.modelUnavailable.string
-                        : L10nKey.errorKey(for: code).string
+                        : error.code.errorKey.string
                 )
                 .foregroundStyle(.secondary)
-                Button(L10nKey.modelReload.key) { reload() }
+                Button(L10nKey.modelReload.key) { onReload() }
                     .accessibilityIdentifier("composer.model.reloadError")
             }
         } else {
@@ -75,12 +85,7 @@ extension ComposerOptionsView {
         let rowId = "model.\(model.provider).\(model.model)"
         return Button {
             guard !model.isEffective else { return }
-            select(
-                provider: model.provider,
-                model: model.model,
-                effort: nil,
-                selectionId: rowId
-            )
+            onSelect(model.provider, model.model, rowId)
         } label: {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
@@ -130,7 +135,7 @@ extension ComposerOptionsView {
                 }
                 .accessibilityIdentifier("composer.model.failed.\(failure.id)")
             }
-            Button(L10nKey.modelReload.key) { reload() }
+            Button(L10nKey.modelReload.key) { onReload() }
                 .accessibilityIdentifier("composer.model.reload")
         } header: {
             Text(L10nKey.modelPartial.key)

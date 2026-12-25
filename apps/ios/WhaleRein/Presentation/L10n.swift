@@ -76,7 +76,6 @@ enum L10nKey: String, CaseIterable, Sendable {
     case conversationDeliverySend = "conversation.delivery.send"
     case conversationDeliverySteer = "conversation.delivery.steer"
     case conversationDeliveryQueue = "conversation.delivery.queue"
-    case conversationDeliveryUnsupported = "conversation.deliveryUnsupported"
     case conversationDraftPlaceholder = "conversation.draftPlaceholder"
     case conversationEmpty = "conversation.empty"
     case conversationToolResult = "conversation.toolResult"
@@ -239,8 +238,6 @@ enum L10nKey: String, CaseIterable, Sendable {
     case errorCancelled = "error.cancelled"
     case errorSecurity = "error.security"
     case errorInternal = "error.internal"
-    case errorIntegrationUnavailable = "error.integrationUnavailable"
-    case errorDraftUnavailable = "error.draftUnavailable"
     case errorProtocolIncompatible = "error.protocolIncompatible"
     case errorUnsupportedCapability = "error.unsupportedCapability"
     case conversationUpgradeGuidance = "conversation.upgradeGuidance"
@@ -298,7 +295,6 @@ enum L10nKey: String, CaseIterable, Sendable {
 
     // Exact approval status
     case pairingLinkQueued = "pairing.linkQueued"
-    case errorStaleHistory = "error.staleHistory"
     case errorInvalidInput = "error.invalidInput"
     case errorNotOpen = "error.notOpen"
     case settingsAppSection = "settings.appSection"
@@ -712,7 +708,6 @@ enum L10n {
     static let conversationDeliverySend = L10nKey.conversationDeliverySend
     static let conversationDeliverySteer = L10nKey.conversationDeliverySteer
     static let conversationDeliveryQueue = L10nKey.conversationDeliveryQueue
-    static let conversationDeliveryUnsupported = L10nKey.conversationDeliveryUnsupported
     static let conversationDraftPlaceholder = L10nKey.conversationDraftPlaceholder
     static let conversationEmpty = L10nKey.conversationEmpty
     static let conversationToolResult = L10nKey.conversationToolResult
@@ -847,8 +842,6 @@ enum L10n {
     static let errorCancelled = L10nKey.errorCancelled
     static let errorSecurity = L10nKey.errorSecurity
     static let errorInternal = L10nKey.errorInternal
-    static let errorIntegrationUnavailable = L10nKey.errorIntegrationUnavailable
-    static let errorDraftUnavailable = L10nKey.errorDraftUnavailable
     static let errorProtocolIncompatible = L10nKey.errorProtocolIncompatible
     static let errorUnsupportedCapability = L10nKey.errorUnsupportedCapability
     static let conversationUpgradeGuidance = L10nKey.conversationUpgradeGuidance
@@ -894,7 +887,6 @@ enum L10n {
     static let approvalUnavailable = L10nKey.approvalUnavailable
     static let approvalUnavailableBody = L10nKey.approvalUnavailableBody
     static let pairingLinkQueued = L10nKey.pairingLinkQueued
-    static let errorStaleHistory = L10nKey.errorStaleHistory
     static let errorInvalidInput = L10nKey.errorInvalidInput
     static let errorNotOpen = L10nKey.errorNotOpen
     static let settingsAppSection = L10nKey.settingsAppSection

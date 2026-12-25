@@ -1,3 +1,8 @@
+// Root composition: selects one root surface (`RootSurfaceView`), owns the
+// root-level chrome (scene task, watermark, fork banner, notices) and the
+// router-driven sheets. Each surface and sheet lives in its own budgeted view
+// file; the sequencing behind them lives in `RootFlowPresentation`.
+
 import SwiftUI
 
 struct RootView: View {
@@ -5,8 +10,6 @@ struct RootView: View {
     var onExitFixture: ((Bool) async -> Void)? = nil
     var app: AppRuntime { runtime }
     @Environment(\.scenePhase) private var scenePhase
-    @State private var selectedSessionId: String?
-    @State private var columnVisibility: NavigationSplitViewVisibility = .all
     #if ENABLE_DEV_TOOLS
     @State var opensDeveloperToolsAfterSettings = false
     #endif
@@ -17,16 +20,8 @@ struct RootView: View {
         Bindable(app.presentation)
     }
 
-    /// Compatibility accessors: fork presentation is stored on the runtime so
-    /// identity transitions and activation replacement can clear it.
-    var forkingSessionId: String? {
-        get { app.presentation.forkingSessionId }
-        set { app.presentation.forkingSessionId = newValue }
-    }
-
-    var forkFailure: ForkFailure? {
-        get { app.presentation.forkFailure }
-        set { app.presentation.forkFailure = newValue }
+    private var flow: RootFlowPresentation {
+        RootFlowPresentation(app: app)
     }
 
     var body: some View {
@@ -35,23 +30,23 @@ struct RootView: View {
         // must be dismissed with the identity that opened it.
         let _ = app.presentation.management
         let _ = app.presentation.showsCreate
-        content
+        RootSurfaceView(runtime: runtime)
         .environment(\.runtimeDisplayContext, RuntimeDisplayContext(
             environment: app.activeInstance?.environment, isFixture: runtime.environment.usesFixtures,
             hidesDeveloperStatus: developerStatusHidden
         ))
         .overlay(alignment: .top) {
             if app.presentation.forkingSessionId != nil {
-                forkProgressBanner
+                ForkProgressBannerView()
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
-        .developerEnvironmentWatermark(environmentWatermarkText)
+        .developerEnvironmentWatermark(EnvironmentWatermark.text(for: app))
         .animation(.snappy(duration: 0.2), value: app.presentation.forkingSessionId)
         .modifier(ForkFailureAlert(
             failure: presentation.forkFailure,
-            onRetry: { failure in startFork(hostId: failure.hostId, sessionId: failure.sessionId) },
-            onRefresh: { Task { await app.refreshSwitcher() } }
+            onRetry: { failure in flow.startFork(hostId: failure.hostId, sessionId: failure.sessionId) },
+            onRefresh: { Task { await flow.refreshSwitcher() } }
         ))
         .modifier(StandalonePairingSheetModifier(runtime: runtime))
         .modifier(AppNoticeAlert(runtime: runtime))
@@ -66,59 +61,20 @@ struct RootView: View {
             runtime.scenePhaseDidChange(AppScenePhase(phase))
         }
         .developerShake(runtime: runtime)
-        .onChange(of: app.conversation) { _, active in
-            selectedSessionId = active.map { "\($0.hostId)/\($0.sessionId)" }
-        }
-        .modifier(HostListReconciliationModifier(runtime: app))
-        .onChange(of: selectedSessionId) { _, value in
-            guard let value else {
-                if app.conversation != nil {
-                    app.closeConversation()
-                }
-                return
-            }
-            guard value != currentScopedId,
-                  let row = app.bridge?.sessionRows.first(where: { "\($0.hostId)/\($0.sessionId)" == value })
-            else { return }
-            app.openConversation(hostId: row.hostId, session: row)
-        }
         .sheet(isPresented: sheet(.settings), onDismiss: handleModalDismissal) {
-            SettingsView(
-                settings: app.settings,
-                diagnostics: app.diagnostics,
-                account: app.accountSettings,
-                cloud: app.cloudSignIn,
-                serviceSelection: serviceSelection,
-                appState: app.bridge,
-                standaloneHosts: app.standaloneHosts,
-                reasoningVisible: app.reasoningVisible,
-                defaultRunningDelivery: app.defaultRunningDelivery,
-                setReasoningVisible: { app.setReasoningVisible($0) },
-                setDefaultRunningDelivery: { app.setDefaultRunningDelivery($0) },
-                onSignOutCloud: { Task { await app.signOutCloud() } },
-                isStandalone: app.activeInstance?.isStandalone == true,
-                onAddHost: app.activeInstance?.isStandalone == true ? { app.openManualPairing() } : nil,
-                onDeveloperTools: {
-                    #if ENABLE_DEV_TOOLS
-                    opensDeveloperToolsAfterSettings = true
-                    app.dismissSheet()
-                    #endif
-                }
-            )
-            .id(app.activationGeneration)
-            .modifier(runtimeContextMarker)
+            settingsSheet
         }
         .sheet(item: presentation.management) { item in
-            ownedDetailsSheet(item)
+            SessionDetailsSheetView(item: item, app: app)
         }
         .sheet(isPresented: presentation.showsCreate, onDismiss: {
-            app.presentation.createHostId = nil
+            flow.dismissCreateSheet()
         }) {
-            ownedCreateSheet
+            SessionCreateSheetView(app: app)
         }
         .sheet(isPresented: sheet(.diagnostics), onDismiss: handleModalDismissal) {
             DiagnosticsView(model: app.diagnostics)
-                .modifier(runtimeContextMarker)
+                .modifier(RuntimeContextMarker(runtime: app))
         }
         #if ENABLE_DEV_TOOLS
         .sheet(isPresented: Bindable(runtime.router).showsDeveloperTools, onDismiss: handleModalDismissal) {
@@ -127,7 +83,7 @@ struct RootView: View {
                 serviceSelection: serviceSelection,
                 onExitFixture: onExitFixture
             )
-                .modifier(runtimeContextMarker)
+                .modifier(RuntimeContextMarker(runtime: app))
         }
         #if DEBUG
         .alert(Text(DeveloperText.fixtureError), isPresented: Bindable(runtime).scenarioTransitionFailed) {
@@ -137,133 +93,77 @@ struct RootView: View {
         #endif
     }
 
-    @ViewBuilder
-    private var content: some View {
-        switch app.rootContent {
-        case .revoked:
-            RevokedDeviceView(app: app)
-        case .upgradeRequired:
-            ConversationRootPlaceholderView(app: app)
-        case .restoring:
-            ProgressView(L10n.conversationRestoring.key)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-        case .paired:
-            pairedRoot
-        case .cloudSignIn:
-            if let cloud = app.cloudSignIn {
-                CloudSignInRootView(
-                    cloud: cloud,
-                    serviceSelection: serviceSelection,
-                    appState: app.bridge
-                ) {
-                    app.openStandalonePairingFlow()
-                } onOpenDeveloperTools: {
-                    #if ENABLE_DEV_TOOLS
-                    runtime.router.showsDeveloperTools = true
-                    #endif
-                }
+    /// Settings sheet. It forwards the ServiceSelectionContext so the service
+    /// page can switch instances.
+    private var settingsSheet: some View {
+        SettingsView(
+            settings: app.settings,
+            diagnostics: app.diagnostics,
+            account: app.accountSettings,
+            cloud: app.cloudSignIn,
+            serviceSelection: serviceSelection,
+            appState: app.bridge,
+            standaloneHosts: app.standaloneHosts,
+            reasoningVisible: app.reasoningVisible,
+            defaultRunningDelivery: app.defaultRunningDelivery,
+            setReasoningVisible: { app.setReasoningVisible($0) },
+            setDefaultRunningDelivery: { app.setDefaultRunningDelivery($0) },
+            onSignOutCloud: { Task { await app.signOutCloud() } },
+            isStandalone: app.activeInstance?.isStandalone == true,
+            onAddHost: app.activeInstance?.isStandalone == true ? { app.openManualPairing() } : nil,
+            onDeveloperTools: {
+                #if ENABLE_DEV_TOOLS
+                opensDeveloperToolsAfterSettings = true
+                app.dismissSheet()
+                #endif
             }
-        case .keychainLocked:
-            KeychainLockedView(app: app)
-        case .unavailable(let code):
-            ContentUnavailableView {
-                Label(
-                    app.activeInstance?.service == .cloud ? L10n.cloudWelcomeTitle.key : L10n.appName.key,
-                    systemImage: app.activeInstance?.service == .cloud ? "icloud.slash" : "exclamationmark.triangle"
-                )
-            } description: {
-                Text(L10nKey.errorKey(for: code).key)
-            } actions: {
-                Button(L10n.commonRetry.key) {
-                    Task { _ = await app.retryConfiguration() }
-                }
-                .buttonStyle(.borderedProminent)
-                .accessibilityIdentifier("cloud.retry")
-            }
-            .accessibilityIdentifier("cloud.unavailable")
-        case .standalonePairing:
-            StandalonePairingRootView(runtime: runtime)
+        )
+        .id(app.activationGeneration)
+        .modifier(RuntimeContextMarker(runtime: app))
+    }
+
+    private var serviceSelection: ServiceSelectionContext {
+        runtime.serviceSelectionContext
+    }
+
+    private func canPresentRootSheet(_ route: AppRoute) -> Bool {
+        #if ENABLE_DEV_TOOLS
+        guard !runtime.router.bootstrapToolsPresented else { return false }
+        #endif
+        return runtime.router.presented == route
+    }
+
+    private func updateRootSheet(_ route: AppRoute, presented: Bool) {
+        #if ENABLE_DEV_TOOLS
+        guard !runtime.router.bootstrapToolsPresented else { return }
+        #endif
+        if !presented, runtime.router.presented == route {
+            runtime.router.dismiss()
         }
     }
 
-    private var pairedRoot: some View {
-        NavigationSplitView(columnVisibility: $columnVisibility) {
-            if let bridge = app.bridge {
-                SessionListView(
-                    bridge: bridge,
-                    cloud: app.cloudSignIn,
-                    selectedId: $selectedSessionId,
-                    currentSession: app.conversation.map {
-                        SessionContext(hostId: $0.hostId, sessionId: $0.sessionId)
-                    },
-                    onRefresh: { await app.refreshSwitcher() },
-                    onSelectHost: { await app.selectHostInSwitcher($0) },
-                    onSelect: { app.openConversation(hostId: $0.hostId, session: $0) },
-                    onOpenSession: { hostId, sessionId in
-                        guard app.isPaired, !app.isAccessBlocked else { return }
-                        app.openConversation(hostId: hostId, sessionId: sessionId)
-                    },
-                    onDetails: {
-                        app.presentation.management = .details(
-                            hostId: $0.hostId,
-                            sessionId: $0.sessionId
-                        )
-                    },
-                    onFork: { startFork(hostId: $0.hostId, sessionId: $0.sessionId) },
-                    onAddHost: app.activeInstance?.isStandalone == true ? { app.openManualPairing() } : nil,
-                    onSettings: { app.router.present(.settings) },
-                    onRetainedCreate: { hostId, sessionId in
-                        guard app.isPaired, !app.isAccessBlocked else { return }
-                        app.presentNotice(
-                            .sessionCreated(hostId: hostId, sessionId: sessionId, title: "")
-                        )
-                    },
-                    createLifecycle: currentCreateLifecycle,
-                    createLifecycleIsCurrent: { lifecycle in
-                        createLifecycleIsCurrent(lifecycle)
-                    }
-                )
-                .id(app.activationGeneration)
-            }
-        } detail: {
-            conversationContent
-                .toolbar { conversationToolbar }
-        }
-        .navigationSplitViewStyle(.balanced)
-        .onAppear {
-            if let active = app.conversation {
-                selectedSessionId = "\(active.hostId)/\(active.sessionId)"
-            }
-        }
+    private func sheet(_ route: AppRoute) -> Binding<Bool> {
+        Binding(
+            get: { canPresentRootSheet(route) },
+            set: { updateRootSheet(route, presented: $0) }
+        )
     }
 
-    @ViewBuilder
-    private var conversationContent: some View {
-        if let active = app.conversation, let bridge = app.bridge {
-            ConversationView(
-                bridge: bridge,
-                hostId: active.hostId,
-                sessionId: active.sessionId,
-                sessionTitle: active.title,
-                reasoningVisible: app.reasoningVisible,
-                defaultRunningDelivery: app.defaultRunningDelivery,
-                isCached: app.isOfflineCached,
-                onToggleReasoning: { app.setReasoningVisible(!app.reasoningVisible) },
-                onShowDetails: {
-                    app.presentation.management = .details(
-                        hostId: active.hostId,
-                        sessionId: active.sessionId
-                    )
-                },
-                onFork: {
-                    startFork(hostId: active.hostId, sessionId: active.sessionId)
-                }
-            )
-            .id("\(active.hostId)/\(active.sessionId)")
-        } else {
-            ConversationRootPlaceholderView(app: app)
+    private func handleModalDismissal() {
+        #if ENABLE_DEV_TOOLS
+        let opensDeveloperTools = opensDeveloperToolsAfterSettings
+        opensDeveloperToolsAfterSettings = false
+        if opensDeveloperTools {
+            runtime.router.showsDeveloperTools = true
         }
+        #endif
     }
 
+    private var developerStatusHidden: Bool {
+        #if ENABLE_DEV_TOOLS
+        runtime.hidesDeveloperStatus
+        #else
+        false
+        #endif
+    }
 }

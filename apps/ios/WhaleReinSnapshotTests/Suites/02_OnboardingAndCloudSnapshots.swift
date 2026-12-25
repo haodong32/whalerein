@@ -4,9 +4,9 @@
 // selector and the directory host row.
 //
 // Every state is pushed directly into the presentation models
-// (`CloudSignInModel`, `PairingModel`, `StandalonePairingFlowModel`) or into the
-// bridge shell overlay from `Support/Fixtures_02Onboarding.swift`; no test drives
-// a live Cloud account, system auth sheet, camera or Host. One snapshot per test
+// (`CloudSignInModel`, `StandalonePairingFlowModel`) or read from the Core shell
+// projection built by `Support/Fixtures_02Onboarding.swift`; no test drives a
+// live Cloud account, system auth sheet, camera or Host. One snapshot per test
 // method, grouped into one class per surface. All classes share the `Onboarding`
 // prefix so `--only Onboarding` records/verifies the whole bucket in one run.
 //
@@ -402,11 +402,13 @@ final class OnboardingStandalonePairingSnapshots: XCTestCase {
         let model = try OnboardingBucketFixtures.standalonePairingModel(
             preflight: OnboardingBucketFixtures.plaintextPreflight
         )
-        #if DEBUG
-        let prompt = OnboardingBucketFixtures.pairingPrompt
-        model.pairing.pairOverride = { _ in prompt }
-        #endif
         await model.submitLink(OnboardingBucketFixtures.insecureLink)
+        // Core's scenario attempt publishes the confirmed prompt through the
+        // projection; the snapshot waits for that one push instead of polling an
+        // internal state machine.
+        for _ in 0..<400 where model.prompt == nil {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
         XCTAssertNotNil(model.prompt, "the fingerprint page needs the confirmed prompt")
 
         assertSnapshotSheet(
@@ -426,15 +428,11 @@ final class OnboardingStandalonePairingSnapshots: XCTestCase {
 
 @MainActor
 final class OnboardingPairingConfirmationSnapshots: XCTestCase {
-    func test_pendingConfirmation() async throws {
-        let pairing = OnboardingBucketFixtures.pairingModel()
-        pairing.pairOverride = { _ in OnboardingBucketFixtures.pairingPrompt }
-        pairing.updateInvitation(OnboardingBucketFixtures.validLink)
-        await pairing.submit()
+    func test_pendingConfirmation() throws {
         let flowModel = try OnboardingBucketFixtures.standalonePairingModel()
         assertSnapshotSheet(
             background: OnboardingBucketFixtures.standalonePairingFlowView(flowModel),
-            sheet: OnboardingBucketFixtures.pairingConfirmationSheet(pairing: pairing),
+            sheet: OnboardingBucketFixtures.pairingConfirmationSheet(),
             detent: .medium,
             bucket: .onboarding,
             component: "pairing-confirmation",
@@ -442,27 +440,16 @@ final class OnboardingPairingConfirmationSnapshots: XCTestCase {
         )
     }
 
-    func test_submittingConfirmation() async throws {
-        let pairing = OnboardingBucketFixtures.pairingModel()
-        pairing.pairOverride = { _ in OnboardingBucketFixtures.pairingPrompt }
-        let gate = OnboardingSuspensionGate()
-        pairing.decideOverride = { _, _ in await gate.wait() }
-        pairing.updateInvitation(OnboardingBucketFixtures.validLink)
-        await pairing.submit()
+    func test_submittingConfirmation() throws {
         let flowModel = try OnboardingBucketFixtures.standalonePairingModel()
-
-        let confirmation = Task { await pairing.confirm() }
-        await OnboardingSuspensionGate.waitUntil { pairing.isBusy }
         assertSnapshotSheet(
             background: OnboardingBucketFixtures.standalonePairingFlowView(flowModel),
-            sheet: OnboardingBucketFixtures.pairingConfirmationSheet(pairing: pairing),
+            sheet: OnboardingBucketFixtures.pairingConfirmationSheet(isConfirming: true),
             detent: .medium,
             bucket: .onboarding,
             component: "pairing-confirmation",
             state: "submitting"
         )
-        gate.release()
-        await confirmation.value
     }
 }
 

@@ -180,8 +180,13 @@ impl AppController {
                         let host_id = snapshot.host_id.clone();
                         let now_connected = snapshot.state == crate::api::ConnectionState::Connected;
                         let mut should_reconcile = false;
+                        let mut authority_lost = false;
                         shared.commit(&token, |state| {
+                            let was_authority_lost = state.shell.host_authority_lost(&host_id);
                             let prev = state.shell.apply_connection(snapshot);
+                            if !was_authority_lost && state.shell.host_authority_lost(&host_id) {
+                                authority_lost = true;
+                            }
                             if now_connected && state.session_list.host_id() == host_id {
                                 let transitioned_to_connected =
                                     prev.is_some_and(|p| p != crate::api::ConnectionState::Connected);
@@ -190,6 +195,13 @@ impl AppController {
                                 }
                             }
                         });
+                        if authority_lost {
+                            // A terminal authority loss must land the session
+                            // revocation / Host removal without relying on a
+                            // shell callback. One deduplicated background read,
+                            // never inline in the projection lock.
+                            Self::schedule_authority_refresh(Arc::clone(&shared));
+                        }
                         if should_reconcile {
                             conversation::schedule_session_list_reconcile(
                                 Arc::clone(&shared),
@@ -289,6 +301,12 @@ impl AppController {
                 .unwrap_or_default(),
             None => Vec::new(),
         };
+        // The create-sheet seed is Host-scoped local state, so the cache-first
+        // paint carries it too; the data branch reloads it with the first page.
+        let cached_create_preference = match target.as_deref() {
+            Some(host_id) => self.shared.backend.create_preference(host_id).await.ok(),
+            None => None,
+        };
         // One publish carries the cache-derived shell projection AND the cached
         // session page, so the UI never renders an empty list in between. The
         // commit goes through the fence and the bootstrap generation, so none of
@@ -312,6 +330,14 @@ impl AppController {
             state.apply_cache_first(local);
             let page_token = target.as_deref().map(|host_id| {
                 let page_token = state.session_list.begin_load(host_id);
+                if let Some(preference) = cached_create_preference.as_ref() {
+                    state.session_list.apply_create_preference(
+                        host_id,
+                        preference
+                            .as_ref()
+                            .map(|(agent_id, cwd)| (agent_id.as_str(), cwd.as_str())),
+                    );
+                }
                 state.session_list.apply_cached(
                     page_token,
                     host_id,
@@ -419,6 +445,33 @@ impl AppController {
         Ok(())
     }
 
+    /// Schedule the one background authoritative refresh a terminal Host
+    /// authority loss needs.
+    ///
+    /// Deduplicated: while a refresh scheduled by the same signal is still
+    /// running, another transition does not queue a second one. The load owns the
+    /// shell `OpFence`, so a newer load supersedes it normally. The caller must
+    /// not hold the state lock.
+    fn schedule_authority_refresh(shared: Arc<Shared>) {
+        let mut slot = shared.authority_refresh.lock().expect("authority refresh");
+        if slot.as_ref().is_some_and(|task| !task.is_finished()) {
+            return;
+        }
+        let task_shared = Arc::clone(&shared);
+        let controller = AppController {
+            shared: Arc::clone(&shared),
+        };
+        let scope = {
+            let state = shared.state.lock().expect("app state");
+            state.scope(AccountScope::Same)
+        };
+        *slot = Some(tokio::spawn(async move {
+            if let Err(error) = controller.refresh_shell().await {
+                task_shared.apply_background_access_failure(&scope, &error);
+            }
+        }));
+    }
+
     /// Foreground re-entry.
     ///
     /// Publishes nothing and blocks on nothing: it reads the Host list from the
@@ -491,6 +544,15 @@ impl AppController {
             if let Err(error) = controller.load_sessions(&target).await {
                 shared.apply_background_access_failure(&scope, &error);
             }
+            if !shared.resume_is_current(generation) {
+                return;
+            }
+            // Core owns the paused conversation reconnect: reattach the open
+            // session when it belongs to the Host this resume just brought back.
+            conversation::schedule_resume_conversation_reconnect(
+                Arc::clone(&shared),
+                target.clone(),
+            );
         });
         self.shared.register_resume(generation, task, attach_host);
         Ok(())
@@ -505,15 +567,27 @@ impl AppController {
     /// is performed, so the callback never blocks, and repeated dispatch is
     /// idempotent.
     pub(super) async fn network_restored(&self) -> AppResult<()> {
-        let host_ids = {
+        let (host_ids, paused_host) = {
             let state = self.shared.state.lock().expect("app state");
-            state.shell.host_ids()
+            (
+                state.shell.host_ids(),
+                state
+                    .conversation
+                    .session()
+                    .map(|session| session.host_id.clone()),
+            )
         };
         let mut failure: Option<AppError> = None;
         for host_id in host_ids {
             if let Err(error) = self.shared.backend.reset_reconnect(&host_id).await {
                 failure.get_or_insert_with(|| AppError::from(error));
             }
+        }
+        // The paused conversation reconnect runs through the same helper as a
+        // foreground resume. It returns immediately (no network I/O before the
+        // dispatch returns) and is idempotent for repeated callbacks.
+        if let Some(host_id) = paused_host {
+            conversation::schedule_resume_conversation_reconnect(Arc::clone(&self.shared), host_id);
         }
         match failure {
             Some(error) => Err(error),
@@ -601,21 +675,72 @@ impl AppController {
         self.refresh_shell().await
     }
 
-    /// Start one Standalone pairing attempt.
+    /// Start one Standalone pairing attempt from a shell-facing invitation.
     ///
+    /// This is the shell entry point: Core parses the invitation, publishes a
+    /// typed terminal outcome for a parse failure (one projection instead of a
+    /// dispatch error the shell would have to localize itself) and otherwise
+    /// hands the raw URI to the same attempt machinery as [`Self::pairing_start`].
+    pub(super) async fn pairing_submit(&self, uri: &str) -> AppResult<()> {
+        self.reject_non_standalone_pairing()?;
+        // A live attempt owns the projection. Refuse the new submission before
+        // publishing anything so a malformed link cannot clobber the prompt the
+        // user is looking at.
+        if self
+            .shared
+            .pairing
+            .lock()
+            .expect("pairing")
+            .attempt
+            .is_some()
+        {
+            return Err(AppError::new(ErrorCode::Conflict));
+        }
+        let now_unix_ms = self.shared.clock.now_unix_ms();
+        if let Err(failure) = crate::app_state::policy::parse_invitation(uri, now_unix_ms) {
+            self.shared.update(|state| {
+                state
+                    .shell
+                    .finish_pairing(crate::app_state::snapshot::AppPairingOutcome {
+                        host_id: None,
+                        code: Some(failure.as_str().to_owned()),
+                        failure: Some(failure),
+                    })
+            });
+            return Ok(());
+        }
+        self.pairing_start_attempt(uri).await
+    }
+
+    /// Start one Standalone pairing attempt from an invitation URI.
+    ///
+    /// Retained for clients that build the request themselves (Android's
+    /// invitation entry point); new shells submit through
+    /// [`AppAction::PairingSubmit`](crate::app_state::AppAction::PairingSubmit).
     /// Dispatch returns as soon as the attempt is running and publishes the
     /// shell transition; the confirmed prompt arrives later through the shell
     /// projection because Core's decision callback is synchronous.
     pub(super) async fn pairing_start(&self, invitation: &str) -> AppResult<()> {
-        // Invitation pairing is Standalone-only. Reject a Cloud instance before
-        // validating the invitation, arming the prompt supervisor, or spawning
-        // the backend future, so a Cloud shell never observes a pairing
-        // transition. Core's pairing facade keeps the same guard as the second
-        // line of defense.
+        self.reject_non_standalone_pairing()?;
+        crate::app_state::policy::validate_invitation(invitation)?;
+        self.pairing_start_attempt(invitation).await
+    }
+
+    /// Invitation pairing is Standalone-only.
+    ///
+    /// Reject a Cloud instance before validating the invitation, arming the
+    /// prompt supervisor, or spawning the backend future, so a Cloud shell never
+    /// observes a pairing transition. Core's pairing facade keeps the same guard
+    /// as the second line of defense.
+    fn reject_non_standalone_pairing(&self) -> AppResult<()> {
         if self.shared.backend.service() != crate::api::ClientService::Standalone {
             return Err(AppError::new(ErrorCode::InvalidInput));
         }
-        crate::app_state::policy::validate_invitation(invitation)?;
+        Ok(())
+    }
+
+    /// Spawn the generation-fenced attempt for an already validated invitation.
+    async fn pairing_start_attempt(&self, invitation: &str) -> AppResult<()> {
         let invitation = invitation.to_owned();
         let clock = Arc::clone(&self.shared.clock);
         let shared = Arc::clone(&self.shared);
@@ -751,6 +876,7 @@ impl AppController {
                 .finish_pairing(crate::app_state::snapshot::AppPairingOutcome {
                     host_id: None,
                     code: Some(ErrorCode::Cancelled.as_str().to_owned()),
+                    failure: Some(crate::app_state::snapshot::PairingFailure::Cancelled),
                 })
         });
         Ok(())
@@ -830,6 +956,25 @@ impl AppController {
     }
 
     pub(super) async fn cloud_auth_start(&self, android: bool, environment: &str) -> AppResult<()> {
+        self.start_cloud_auth_attempt(android, environment).await
+    }
+
+    /// Start the iOS native sign-in with the opened instance's environment.
+    ///
+    /// The shell dispatches this payload-free action, so the environment is
+    /// derived from the instance configuration instead of being hard-coded on
+    /// the client. A Standalone or headless backend reports `unsupported`
+    /// before any attempt state exists.
+    pub(super) async fn cloud_auth_start_from_instance(&self) -> AppResult<()> {
+        let environment = self
+            .shared
+            .backend
+            .cloud_environment()
+            .ok_or_else(|| AppError::new(ErrorCode::Unsupported))?;
+        self.start_cloud_auth_attempt(false, &environment).await
+    }
+
+    async fn start_cloud_auth_attempt(&self, android: bool, environment: &str) -> AppResult<()> {
         if environment.len() > 64 || environment.chars().any(char::is_control) {
             return Err(AppError::new(ErrorCode::InvalidInput));
         }
@@ -1305,6 +1450,17 @@ impl AppController {
             // retires the local identity; no signed-in shell state may remain.
             self.retire_removed_installation().await;
             return Ok(());
+        }
+        // A confirmed removal satisfies the device-quota connect retry Core
+        // remembered. Core retries that exact computer once, generation-fenced
+        // by the Cloud store, so the shell never sequences remove-then-connect.
+        let retried = self
+            .shared
+            .update(|state| state.shell.cloud_begin_removal_retry());
+        if let Some(host_id) = retried {
+            // The projection already carries the scoped connect failure; the
+            // revocation itself was accepted.
+            self.connect_cloud(&host_id).await?;
         }
         match self.shared.backend.cloud_devices().await {
             Ok((devices, limit, active_count)) => {

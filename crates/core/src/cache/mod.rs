@@ -2,8 +2,10 @@
 //!
 //! Only `sync` writes session/event/cursor rows. Only `commands` writes the
 //! command projection. Only `drafts` writes draft rows, and it seals their text
-//! before storage. Sensitive payload columns are encrypted with a random cache
-//! key held by `SecretStore`; the key never enters the database.
+//! before storage. Only a confirmed create writes `session_create_preferences`;
+//! those rows hold no user content, so they stay readable in the Host-scoped
+//! cache. Sensitive payload columns are encrypted with a random cache key held
+//! by `SecretStore`; the key never enters the database.
 
 mod catalogs;
 mod conversation;
@@ -490,6 +492,12 @@ impl Cache {
                  catalog BLOB NOT NULL,
                  updated_at_unix_ms INTEGER NOT NULL,
                  PRIMARY KEY(host_id,agent_id)
+             );
+             CREATE TABLE IF NOT EXISTS session_create_preferences (
+                 host_id TEXT PRIMARY KEY,
+                 agent_id TEXT NOT NULL DEFAULT '',
+                 cwd TEXT NOT NULL DEFAULT '',
+                 updated_at_unix_ms INTEGER NOT NULL
              );",
         )?;
         #[cfg(test)]
@@ -504,9 +512,10 @@ impl Cache {
                  PRIMARY KEY(host_id,session_id,digest)
              );",
         )?;
-        // The drafts table is additive: an existing version-2 database gains it
-        // in the same migration transaction without a version bump, and older
-        // binaries safely ignore the extra table.
+        // The drafts and session_create_preferences tables are additive: an
+        // existing version-2 database gains them in the same migration
+        // transaction without a version bump, and older binaries safely ignore
+        // the extra tables.
         // Add recovery routing without rebuilding the durable command journal.
         let columns: Vec<String> = conn
             .prepare("PRAGMA table_info(commands)")?
@@ -1156,12 +1165,75 @@ impl Cache {
         Ok(())
     }
 
+    /// Remember the confirmed create-sheet choice for one Host.
+    ///
+    /// Only the confirmed-create transition writes these rows. Empty strings
+    /// mean "not chosen": an empty Agent keeps only the directory choice, and
+    /// an empty cwd marks an explicit "Use Agent default". The row lives in the
+    /// instance's own cache database, so one instance can never read another
+    /// instance's preference.
+    pub(crate) fn put_create_preference(
+        &self,
+        host_id: &str,
+        agent_id: &str,
+        cwd: &str,
+    ) -> Result<(), CacheError> {
+        self.conn.lock().expect("cache mutex").execute(
+            "INSERT INTO session_create_preferences(host_id, agent_id, cwd, updated_at_unix_ms)
+             VALUES(?1, ?2, ?3, ?4)
+             ON CONFLICT(host_id) DO UPDATE SET
+                 agent_id = excluded.agent_id,
+                 cwd = excluded.cwd,
+                 updated_at_unix_ms = excluded.updated_at_unix_ms",
+            params![host_id, agent_id, cwd, crate::util::now_unix_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// One Host's remembered create-sheet choice, if a create was confirmed.
+    pub(crate) fn create_preference(
+        &self,
+        host_id: &str,
+    ) -> Result<Option<(String, String)>, CacheError> {
+        self.conn
+            .lock()
+            .expect("cache mutex")
+            .query_row(
+                "SELECT agent_id, cwd FROM session_create_preferences WHERE host_id=?1",
+                params![host_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Delete one Host's remembered create choice. This is the single
+    /// Host-scoped delete shared by Host removal and the identity helpers.
+    fn delete_host_create_preferences(conn: &Connection, host_id: &str) -> Result<(), CacheError> {
+        conn.execute(
+            "DELETE FROM session_create_preferences WHERE host_id=?1",
+            params![host_id],
+        )?;
+        Ok(())
+    }
+
+    /// Test-only convenience for the shared identity-reset paths.
+    #[cfg(test)]
+    pub(crate) fn clear_create_preferences(&self) -> Result<(), CacheError> {
+        self.conn
+            .lock()
+            .expect("cache mutex")
+            .execute("DELETE FROM session_create_preferences", [])?;
+        Ok(())
+    }
+
     /// Delete every locally cached row scoped to one Host.
     ///
     /// Used when exactly one Standalone Host is removed from this device. Only
     /// that Host's rows are touched: the other paired Hosts' sessions, drafts,
-    /// catalogs, conversation views, history receipts and command journal stay
-    /// intact, and the cache file, identity and profile are untouched.
+    /// create preferences, catalogs, conversation views, history receipts and
+    /// command journal stay intact, and the cache file, identity and profile
+    /// are untouched.
     pub(crate) fn delete_host(&self, host_id: &str) -> Result<(), CacheError> {
         let mut conn = self.conn.lock().expect("cache mutex");
         let tx = conn.transaction()?;
@@ -1182,6 +1254,7 @@ impl Cache {
                 params![host_id],
             )?;
         }
+        Self::delete_host_create_preferences(&tx, host_id)?;
         tx.execute("DELETE FROM hosts WHERE host_id=?1", params![host_id])?;
         tx.commit()?;
         Ok(())
@@ -1195,7 +1268,7 @@ impl Cache {
         }
         let conn = self.conn.lock().expect("cache mutex");
         conn.execute_batch(
-            "DELETE FROM sessions; DELETE FROM commands; DELETE FROM hosts; DELETE FROM history_receipts; DELETE FROM conversation_views; DELETE FROM conversation_messages; DELETE FROM conversation_stages; DELETE FROM conversation_stage_messages; DELETE FROM conversation_recent; DELETE FROM drafts; DELETE FROM model_catalogs;
+            "DELETE FROM sessions; DELETE FROM commands; DELETE FROM hosts; DELETE FROM history_receipts; DELETE FROM conversation_views; DELETE FROM conversation_messages; DELETE FROM conversation_stages; DELETE FROM conversation_stage_messages; DELETE FROM conversation_recent; DELETE FROM drafts; DELETE FROM session_create_preferences; DELETE FROM model_catalogs;
              UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='cache_generation';",
         )?;
         #[cfg(test)]
@@ -1409,6 +1482,62 @@ mod tests {
                 .unwrap(),
             SCHEMA_VERSION.to_string()
         );
+    }
+
+    #[test]
+    fn create_preferences_round_trip_per_host_and_survive_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let cache = Cache::open(&path, [1; 32]).unwrap();
+        assert!(cache.create_preference("host-a").unwrap().is_none());
+        cache
+            .put_create_preference("host-a", "agent-1", "/work/alpha")
+            .unwrap();
+        cache
+            .put_create_preference("host-b", "agent-2", "/work/beta")
+            .unwrap();
+        // An explicit "Use Agent default" choice is an empty cwd, not a missing
+        // row; the empty Agent keeps only the directory choice.
+        cache.put_create_preference("host-a", "", "").unwrap();
+        assert_eq!(
+            cache.create_preference("host-a").unwrap(),
+            Some((String::new(), String::new()))
+        );
+        drop(cache);
+        let cache = Cache::open(&path, [1; 32]).unwrap();
+        assert_eq!(
+            cache.create_preference("host-b").unwrap(),
+            Some(("agent-2".to_owned(), "/work/beta".to_owned()))
+        );
+        assert_eq!(
+            cache.create_preference("host-a").unwrap(),
+            Some((String::new(), String::new()))
+        );
+    }
+
+    #[test]
+    fn identity_exits_clear_create_preferences_with_the_draft_rows() {
+        let cache = Cache::open_in_memory([1; 32]).unwrap();
+        cache
+            .put_create_preference("host-a", "agent-1", "/work/alpha")
+            .unwrap();
+        cache
+            .put_create_preference("host-b", "agent-2", "/work/beta")
+            .unwrap();
+        cache.put_draft("host-a", "session-1", b"sealed").unwrap();
+        cache.delete_host("host-a").unwrap();
+        assert!(cache.create_preference("host-a").unwrap().is_none());
+        assert_eq!(
+            cache.create_preference("host-b").unwrap(),
+            Some(("agent-2".to_owned(), "/work/beta".to_owned()))
+        );
+        cache.clear().unwrap();
+        assert!(cache.create_preference("host-b").unwrap().is_none());
+        cache
+            .put_create_preference("host-a", "agent-1", "/work/alpha")
+            .unwrap();
+        cache.clear_create_preferences().unwrap();
+        assert!(cache.create_preference("host-a").unwrap().is_none());
     }
 
     #[test]

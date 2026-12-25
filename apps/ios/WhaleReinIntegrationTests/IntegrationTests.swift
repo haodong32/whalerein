@@ -127,8 +127,28 @@ final class LiveCase {
 
     func pairFreshInvitation() async throws {
         let uri = try await control.freshInvitation()
-        let prompt = try await bridge.pair(invitation: uri)
-        try await bridge.decidePairing(approved: true, expectedFingerprint: prompt.fingerprint)
+        try await bridge.submitPairing(uri: uri)
+        let prompt = try await awaitPairingPrompt()
+        await bridge.decidePairing(approved: true, expectedFingerprint: prompt.fingerprint)
+        _ = try await awaitPairingOutcome()
+    }
+
+    /// Core owns the attempt, so the integration test polls the real projection
+    /// like the app's runtime reconciliation does.
+    private func awaitPairingPrompt() async throws -> WhaleReinMobile.AppPairingPrompt {
+        for _ in 0..<600 {
+            if let prompt = bridge.shell?.pairing.prompt { return prompt }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        throw ShellError(.timeout)
+    }
+
+    private func awaitPairingOutcome() async throws -> AppPairingOutcome {
+        for _ in 0..<6_000 {
+            if let outcome = bridge.shell?.pairing.outcome { return outcome }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        throw ShellError(.timeout)
     }
 
     func cleanup() {

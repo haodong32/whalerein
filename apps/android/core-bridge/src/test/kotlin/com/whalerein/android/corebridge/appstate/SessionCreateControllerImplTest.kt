@@ -3,6 +3,7 @@ package com.whalerein.android.corebridge.appstate
 import com.whalerein.android.corebridge.AppAction
 import com.whalerein.android.corebridge.AppRetainedMutation
 import com.whalerein.android.corebridge.MutationStatus
+import com.whalerein.android.corebridge.RetainedMutationKind
 import com.whalerein.android.corebridge.StoreSnapshot
 import com.whalerein.android.state.conversation.CreateSessionInput
 import com.whalerein.android.state.conversation.CreateSessionUiState
@@ -71,6 +72,7 @@ class SessionCreateControllerImplTest {
             val base = bridge.sessionManagementSnapshot()!!
             val retained = AppRetainedMutation(
                 kind = "create",
+                mutation = RetainedMutationKind.CREATE,
                 hostId = "host-local",
                 sessionId = "session-created-retained",
             )

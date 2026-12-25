@@ -111,7 +111,7 @@ struct SettingsServiceView: View {
         errorKey = nil
         let code = await serviceSelection.actions.switchToService(option)
         if let code {
-            errorKey = L10nKey.errorKey(for: code)
+            errorKey = code.errorKey
         }
         isSwitching = false
     }

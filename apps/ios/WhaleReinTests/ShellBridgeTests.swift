@@ -40,7 +40,6 @@ struct ShellBridgeTests {
                 )
             )
         )
-        bridge.refresh(.sessionList)
         let row = try #require(
             bridge.sessionRows.first { $0.hostId == hostId && $0.sessionId == sessionId }
         )

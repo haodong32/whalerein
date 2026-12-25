@@ -1,11 +1,10 @@
 // Deterministic fixtures for the `02-onboarding` golden-snapshot bucket.
 //
-// The onboarding surfaces are driven by three presentation models
-// (`CloudSignInModel`, `PairingModel` and `StandalonePairingFlowModel`) plus one
-// bridge-derived component (`CloudDirectoryHostRow`). The fixtures here build
-// those models directly and push them into a state with their public reduce/event
-// API, so a snapshot never depends on a live Cloud account, a live system auth
-// sheet, camera hardware or a Host.
+// The onboarding surfaces are driven by presentation models
+// (`CloudSignInModel`, `StandalonePairingFlowModel`) plus one bridge-derived
+// component (`CloudDirectoryHostRow`). Pairing prompt/outcome state comes from
+// the Core shell projection, so a snapshot never depends on a live Cloud
+// account, a live system auth sheet, camera hardware or a Host.
 //
 // The directory host-row matrix needs `AppStateBridge` host snapshots because
 // the row treats a Host connection snapshot as authoritative over Cloud
@@ -31,7 +30,7 @@ import XCTest
 enum OnboardingBucketFixtures {
     // MARK: - Accounts and directory data
 
-    static let account = CloudAccount(
+    static let account = CloudAccountProfile(
         accountId: "cloud-account-fixture",
         email: "ada@example.com",
         issuer: "https://auth.example.com",
@@ -39,8 +38,8 @@ enum OnboardingBucketFixtures {
         workspaceId: "workspace-fixture"
     )
 
-    /// One Cloud directory entry. The access class is derived by
-    /// `CloudDirectoryHost.access` from `deviceAccess`/`enrollmentState`.
+    /// One Cloud directory entry. Core classifies `access`; the fixture mirrors
+    /// that one rule so the screen renders the same value the app would receive.
     static func cloudHost(
         hostId: String,
         displayName: String,
@@ -49,24 +48,57 @@ enum OnboardingBucketFixtures {
         enrollmentState: String = "enrolled",
         pairingEligible: Bool = false,
         enrolled: Bool = true
-    ) -> CloudDirectoryHost {
-        CloudDirectoryHost(
+    ) -> CloudDirectoryHostEntry {
+        CloudDirectoryHostEntry(
             hostId: hostId,
             displayName: displayName,
+            agentCount: 0,
+            connectedClients: 0,
+            summaryObservedAtUnixMs: 0,
+            summaryStale: false,
             enrolled: enrolled,
             online: online,
             presence: online ? "online" : "offline",
             observation: "direct",
             enrollmentState: enrollmentState,
             pairingEligible: pairingEligible,
-            deviceAccess: deviceAccess
+            deviceAccess: deviceAccess,
+            access: classifiedAccess(
+                deviceAccess: deviceAccess,
+                enrollmentState: enrollmentState,
+                enrolled: enrolled,
+                pairingEligible: pairingEligible,
+                online: online
+            )
         )
+    }
+
+    /// Fixture mirror of Core's `CloudHostAccess::classify` truth table.
+    private static func classifiedAccess(
+        deviceAccess: String,
+        enrollmentState: String,
+        enrolled: Bool,
+        pairingEligible: Bool,
+        online: Bool
+    ) -> WhaleReinMobile.CloudHostAccess {
+        guard enrollmentState != "enrollment_disabled" else { return .unavailable }
+        switch deviceAccess {
+        case "ready", "granted":
+            return .authorized(online: online)
+        case "revoked", "revocation_pending", "unavailable":
+            return .unavailable
+        case "absent", "pending", "none":
+            break
+        default:
+            if enrolled { return .authorized(online: online) }
+        }
+        return pairingEligible ? .eligible(online: online) : .unavailable
     }
 
     /// Mixed directory used by the `.loaded` screen: an authorized online
     /// computer, an authorized offline computer, a connectable eligible one and
     /// a revoked (unavailable) one.
-    static var directoryHosts: [CloudDirectoryHost] {
+    static var directoryHosts: [CloudDirectoryHostEntry] {
         [
             cloudHost(hostId: "host-studio-mac", displayName: "Studio Mac"),
             cloudHost(
@@ -91,14 +123,18 @@ enum OnboardingBucketFixtures {
     }
 
     // MARK: - Cloud sign-in model builders
+    //
+    // Core owns every Cloud decision, so a fixture stages the presentation from
+    // the projection Core would publish instead of replaying a local reducer.
+    // The stub service carries that projection; the model reads it on init and
+    // the DEBUG-only `CloudModelTestSeam` sets the transient OAuth
+    // phase and localized error the screen renders.
 
     /// Signed-out welcome model. `errorCode` covers the sign-in error banner;
     /// the phase stays `.signedOut` so the welcome page is still rendered.
-    static func signedOutModel(errorCode: AppErrorCode? = nil) -> CloudSignInModel {
+    static func signedOutModel(errorCode: ErrorCode? = nil) -> CloudSignInModel {
         let model = makeCloudModel()
-        if let errorCode {
-            model.apply(.signInFailed(errorCode))
-        }
+        CloudModelTestSeam.stagePresentation(model, errorCode: errorCode)
         return model
     }
 
@@ -106,48 +142,69 @@ enum OnboardingBucketFixtures {
         let model = makeCloudModel()
         switch phase {
         case .starting:
-            model.apply(.signInStarted)
+            CloudModelTestSeam.stagePresentation(model, phase: .starting)
         case .authorizing:
-            model.apply(.signInStarted)
-            model.apply(.authorizing)
+            CloudModelTestSeam.stagePresentation(model, phase: .authorizing, authPresented: true)
         case .completing:
-            model.apply(.signInStarted)
-            model.apply(.authorizing)
-            model.apply(.completionStarted)
+            CloudModelTestSeam.stagePresentation(model, phase: .completing, authPresented: true)
         case .restoring:
-            model.apply(.restoreStarted)
+            CloudModelTestSeam.stagePresentation(model, phase: .restoring)
         case .signedOut, .signedIn:
             break
         }
         return model
     }
 
-    /// Signed-in model with the directory pushed into `state`. A failed refresh
-    /// applied after a loaded read keeps the rows and raises `errorCode`.
+    /// Signed-in model with the directory state Core would project. A failed
+    /// refresh keeps the rows and raises `errorCode` with stale freshness.
     static func directoryModel(
         _ state: CloudDirectoryState,
-        errorCode: AppErrorCode? = nil,
+        errorCode: ErrorCode? = nil,
         logoutPending: Bool = false
     ) -> CloudSignInModel {
-        let model = makeCloudModel()
-        model.apply(.restored(account: account, logoutPending: logoutPending))
         switch state {
         case .idle:
-            break
+            return makeCloudModel(cloud: cloudSnapshot(account: account))
         case .loading:
-            model.apply(.directoryStarted)
+            // No completed read yet: Core projects empty, not-fresh rows and
+            // the refresh control is disabled while the read is in flight.
+            let model = makeCloudModel(cloud: cloudSnapshot(account: account))
+            model.directory.isRefreshing = true
+            return model
         case .empty:
-            model.apply(.directoryLoaded([]))
+            return makeCloudModel(
+                cloud: cloudSnapshot(
+                    phase: .signedIn,
+                    account: account,
+                    logoutPending: logoutPending,
+                    directoryFresh: true
+                ),
+                errorCode: errorCode
+            )
         case .loaded(let hosts):
-            model.apply(.directoryLoaded(hosts))
+            return makeCloudModel(
+                cloud: cloudSnapshot(
+                    phase: .signedIn,
+                    account: account,
+                    logoutPending: logoutPending,
+                    directory: hosts,
+                    directoryFresh: errorCode == nil
+                ),
+                errorCode: errorCode
+            )
         case .unavailable(let code):
-            model.apply(.directoryStarted)
-            model.apply(.directoryFailed(code))
+            // A failed read with no usable rows: Core projects no directory and
+            // not-fresh. The unavailable surface owns the message; the banner
+            // is reserved for a failed refresh that kept rows.
+            return makeCloudModel(
+                cloud: cloudSnapshot(
+                    phase: .signedIn,
+                    account: account,
+                    logoutPending: logoutPending
+                ),
+                directoryError: code
+            )
         }
-        if let errorCode {
-            model.apply(.directoryFailed(errorCode))
-        }
-        return model
     }
 
     /// Model in the auto-connecting landing state. `CloudAutoConnectingView` is
@@ -160,11 +217,79 @@ enum OnboardingBucketFixtures {
         return model
     }
 
-    static func makeCloudModel() -> CloudSignInModel {
-        CloudSignInModel(
-            service: OnboardingStubCloudService(),
+    /// The generated Cloud projection Core would publish for these fixtures.
+    /// The shell renders UniFFI records directly, so snapshots stage the exact
+    /// record instead of a mirror value.
+    static func cloudSnapshot(
+        phase: CloudPhase = .signedOut,
+        account: CloudAccountProfile? = nil,
+        logoutPending: Bool = false,
+        directory: [CloudDirectoryHostEntry] = [],
+        directoryFresh: Bool = false,
+        devices: [CloudClientDeviceInfo] = [],
+        deviceLimit: UInt32 = 0,
+        activeDeviceCount: UInt32 = 0,
+        connectingHostId: String? = nil,
+        removalRetry: CloudDeviceRemovalRetry? = nil,
+        landingOverride: CloudLandingAction? = nil
+    ) -> CloudSnapshot {
+        CloudSnapshot(
+            loading: false,
+            platform: "ios",
+            environment: "production",
+            phase: phase,
+            authAttempt: nil,
+            account: account,
+            logoutPending: logoutPending,
+            currentSessionId: nil,
+            sessions: [],
+            directory: directory,
+            directoryFresh: directoryFresh,
+            landing: landingOverride ?? landing(for: directory),
+            devices: devices,
+            deviceLimit: deviceLimit,
+            activeDeviceCount: activeDeviceCount,
+            connectingHostId: connectingHostId,
+            lastConnect: nil,
+            removalRetry: removalRetry,
+            lastRevocationState: nil,
+            error: nil,
+            errorScope: ""
+        )
+    }
+
+    /// Fixture mirror of Core's one landing rule, used only to stage a snapshot.
+    static func landing(for directory: [CloudDirectoryHostEntry]) -> CloudLandingAction {
+        let online = directory.filter(\.online)
+        guard online.count == 1, let sole = online.first else { return .showPicker }
+        switch sole.access {
+        case .authorized: return .openAuthorized(hostId: sole.hostId)
+        case .eligible: return .autoConnect(hostId: sole.hostId)
+        case .unavailable: return .showPicker
+        }
+    }
+
+    static func makeCloudModel(
+        cloud: CloudSnapshot = .empty,
+        errorCode: ErrorCode? = nil,
+        directoryError: ErrorCode? = nil
+    ) -> CloudSignInModel {
+        // The model reads the DEBUG-only scripted projection seam; the scenario
+        // bridge itself never runs a Cloud operation in a snapshot.
+        let bridge = try! AppStateBridge.scenario("sessions.multi-workspace")
+        bridge.cloudProjectionOverride = { cloud }
+        let model = CloudSignInModel(
+            bridge: bridge,
             fence: CloudSignInFence(instanceId: "cloud-production", activationGeneration: 0)
         )
+        if errorCode != nil || directoryError != nil {
+            CloudModelTestSeam.stagePresentation(
+                model,
+                errorCode: errorCode,
+                directoryError: directoryError
+            )
+        }
+        return model
     }
 
     // MARK: - Service selection
@@ -206,17 +331,18 @@ enum OnboardingBucketFixtures {
 
     static let malformedLink = "this-is-not-an-invitation-link"
 
-    static var pairingPrompt: PairingPrompt {
-        PairingPrompt(
-            hostId: "host-travel-laptop",
-            accessURL: URL(string: "https://hub.example.com/access")!,
-            fingerprint: "9f2c41ab77de0b356e1290c45d88a1f3aa0c22b7d4e9",
-            fingerprintDisplay: "9F2C 41AB 77DE 0B35 6E12 90C4 5D88 A1F3",
-            displayName: "Travel Laptop",
-            osFamily: "macOS",
-            expiresAt: SnapshotFixtures.fixedNow.addingTimeInterval(600)
-        )
-    }
+    // Immutable so it can be a default argument: a default argument expression
+    // is nonisolated even inside this `@MainActor` fixture enum, and a computed
+    // `static var` would be actor-isolated and fail to compile there.
+    static let pairingPrompt = PairingPrompt(
+        hostId: "host-travel-laptop",
+        accessURL: URL(string: "https://hub.example.com/access")!,
+        fingerprint: "9f2c41ab77de0b356e1290c45d88a1f3aa0c22b7d4e9",
+        fingerprintDisplay: "9F2C 41AB 77DE 0B35 6E12 90C4 5D88 A1F3",
+        displayName: "Travel Laptop",
+        osFamily: "macOS",
+        expiresAt: SnapshotFixtures.fixedNow.addingTimeInterval(600)
+    )
 
     /// Plaintext HTTP invitation used by the confirmation snapshot: Core's
     /// preflight reports `is_insecure_http`, which renders the yellow warning.
@@ -225,12 +351,6 @@ enum OnboardingBucketFixtures {
         token: "fixture-pairing-token-0001",
         hostId: "host-travel-laptop"
     )
-
-    /// Pairing model with no bridge. The DEBUG override seams replace the Host
-    /// round-trip, so state transitions stay synchronous and deterministic.
-    static func pairingModel() -> PairingModel {
-        PairingModel(bridge: nil)
-    }
 
     /// Fixed preflight facts for the secure fixture origin.
     static let securePreflight = InvitationPreflight(
@@ -263,9 +383,7 @@ enum OnboardingBucketFixtures {
             hasCA: false,
             actions: StandalonePairingFlowActions(
                 importCA: { _ in nil },
-                removeCA: { nil },
-                onCompleted: { _ in },
-                onAccessLoss: { _ in }
+                removeCA: { nil }
             )
         )
         #if DEBUG
@@ -308,6 +426,19 @@ enum OnboardingBucketFixtures {
         ]
     }
 
+    /// Fixture mirror of Core's total `HostConnectionState` parser.
+    private static func connectionState(for state: String?) -> HostConnectionState {
+        switch state {
+        case "connected": .connected
+        case "connecting": .connecting
+        case "reconnecting": .reconnecting
+        case "offline": .offline
+        case "disconnected": .disconnected
+        case "revoked": .revoked
+        default: .neverOpened
+        }
+    }
+
     static func hostEntry(
         hostId: String,
         state: String?,
@@ -324,6 +455,7 @@ enum OnboardingBucketFixtures {
             agentCount: 1,
             summaryStale: false,
             connectionState: state,
+            connection: connectionState(for: state),
             connectionCode: code,
             authorityLost: false,
             connectionSinceUnixMs: UInt64(
@@ -340,7 +472,7 @@ enum OnboardingBucketFixtures {
     static func hostRowBridge() throws -> AppStateBridge {
         let bridge = try AppStateBridge.scenario("sessions.multi-workspace")
         guard var shell = bridge.shell else {
-            throw SessionServiceError(.internalError)
+            throw ShellError(.internal)
         }
         shell.revision = shell.revision &+ 1_000
         shell.hosts = hostEntries()
@@ -354,7 +486,7 @@ enum OnboardingBucketFixtures {
     /// entry that classifies it. `appState` rows override the Cloud presence
     /// with the staged Core connection snapshot.
     struct HostRowFixture {
-        let host: CloudDirectoryHost
+        let host: CloudDirectoryHostEntry
         let expectedTitle: String
         let identifier: String
         let requiresBridge: Bool
@@ -466,9 +598,22 @@ enum OnboardingBucketFixtures {
             .background(Color(uiColor: .secondarySystemBackground))
     }
 
-    static func pairingConfirmationSheet(pairing: PairingModel) -> some View {
+    /// Fingerprint page rendered from one immutable projection slice.
+    static func pairingConfirmationSheet(
+        prompt: PairingPrompt = pairingPrompt,
+        preflight: InvitationPreflight? = nil,
+        isConfirming: Bool = false,
+        errorKey: L10nKey? = nil
+    ) -> some View {
         NavigationStack {
-            PairingConfirmationView(pairing: pairing)
+            PairingConfirmationView(
+                prompt: prompt,
+                preflight: preflight,
+                isConfirming: isConfirming,
+                errorKey: errorKey,
+                onConfirm: {},
+                onDecline: {}
+            )
         }
     }
 
@@ -500,7 +645,7 @@ enum OnboardingBucketFixtures {
     }
 
     static func hostRowSurface(
-        host: CloudDirectoryHost,
+        host: CloudDirectoryHostEntry,
         cloud: CloudSignInModel,
         appState: AppStateBridge?
     ) -> some View {
@@ -710,58 +855,6 @@ private enum OnboardingCameraStandInPreview {
             options: []
         )
     }
-}
-
-// MARK: - Stub Cloud service
-
-/// Minimal `CloudAccountService` for direct model construction. The onboarding
-/// snapshots only read the reduced presentation state, so every operation
-/// returns a fixed value and is never driven by a test.
-@MainActor
-final class OnboardingStubCloudService: CloudAccountService {
-    func cloudAuthStart() async throws -> CloudAuthAttempt {
-        CloudAuthAttempt(
-            url: URL(string: "https://auth.example.com/authorize?state=fixture-state")!,
-            attemptId: "attempt-fixture"
-        )
-    }
-
-    func cloudAuthComplete(callbackURL: URL) async throws -> CloudAccount {
-        OnboardingBucketFixtures.account
-    }
-
-    func cloudAuthCancel() async {}
-
-    func cloudStatus() async throws -> CloudAccountStatus {
-        CloudAccountStatus(account: nil, logoutPending: false)
-    }
-
-    func cloudRefreshStatus() async throws -> CloudAccount {
-        OnboardingBucketFixtures.account
-    }
-
-    func cloudSignOut() async throws -> Bool { true }
-
-    func cloudHosts() async throws -> [CloudDirectoryHost] {
-        OnboardingBucketFixtures.directoryHosts
-    }
-
-    func connectCloud(hostId: String) async throws -> CloudConnectResult {
-        CloudConnectResult(
-            operationId: nil,
-            hostId: hostId,
-            deviceId: "device-fixture",
-            fingerprint: "fingerprint-fixture"
-        )
-    }
-
-    func cloudDevices() async throws -> CloudDeviceDirectory {
-        CloudDeviceDirectory(devices: [], limit: 0, activeCount: 0)
-    }
-
-    func revokeCloudDevice(clientId: String) async throws {}
-
-    func removeCloudHost(hostId: String) async throws {}
 }
 
 // MARK: - Async gate for the in-flight confirmation snapshot

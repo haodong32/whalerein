@@ -48,6 +48,116 @@ struct ImagePipelineTests {
         #expect(first !== second)
     }
 
+    @Test func purgeFencesAnInFlightDecodeFromRepopulatingTheCache() async throws {
+        // Large enough (measured ~6-90 ms on this hardware) that the decode is
+        // still running when the test observes it as in flight, so `purge()`
+        // lands mid-decode instead of racing a completed one.
+        let fixture = try Fixture(width: 4_000, height: 3_000)
+        defer { fixture.remove() }
+        let pipeline = ImagePipeline()
+        let pendingDecode = Task.detached {
+            await pipeline.displayImage(at: fixture.url, fitting: 44, scale: 2)
+        }
+
+        var inFlight = 0
+        for _ in 0..<10_000 {
+            inFlight = pipeline.inFlightCountForTesting
+            if inFlight > 0 { break }
+            await Task.yield()
+        }
+        #expect(inFlight == 1, "the decode should be registered as in flight before purge")
+        #expect(pipeline.startedDecodeCountForTesting == 1)
+
+        pipeline.purge()
+        #expect(pipeline.inFlightCountForTesting == 0, "purge must clear the pending table synchronously")
+        #expect(
+            pipeline.cachedImageForTesting(at: fixture.url, fitting: 44, scale: 2) == nil,
+            "purge must drop the cached bitmaps synchronously"
+        )
+
+        let fenced = await pendingDecode.value
+        #expect(fenced == nil, "a caller awaiting a pre-purge decode must not render the old identity's pixels")
+        #expect(
+            pipeline.cachedImageForTesting(at: fixture.url, fitting: 44, scale: 2) == nil,
+            "a decode started before purge must not repopulate the cache"
+        )
+        #expect(pipeline.startedDecodeCountForTesting == 1, "the fenced decode must not start another one")
+
+        // A caller after the purge decodes again; only that decode may be cached.
+        let fresh = try #require(await pipeline.displayImage(at: fixture.url, fitting: 44, scale: 2))
+        #expect(pipeline.startedDecodeCountForTesting == 2)
+        #expect(pipeline.cachedImageForTesting(at: fixture.url, fitting: 44, scale: 2) === fresh)
+    }
+
+    @Test func purgeFencesWaitersThatJoinedAnInFlightDecode() async throws {
+        let fixture = try Fixture(width: 4_000, height: 3_000)
+        defer { fixture.remove() }
+        let pipeline = ImagePipeline()
+        let owner = Task.detached {
+            await pipeline.displayImage(at: fixture.url, fitting: 44, scale: 2)
+        }
+
+        var inFlight = 0
+        for _ in 0..<10_000 {
+            inFlight = pipeline.inFlightCountForTesting
+            if inFlight > 0 { break }
+            await Task.yield()
+        }
+        #expect(inFlight == 1, "the owner decode should be registered as in flight")
+
+        let waiter = Task.detached {
+            await pipeline.displayImage(at: fixture.url, fitting: 44, scale: 2)
+        }
+        var joined = 0
+        for _ in 0..<10_000 {
+            joined = pipeline.joinedDecodeCountForTesting
+            if joined == 1 { break }
+            await Task.yield()
+        }
+        #expect(joined == 1, "the second caller should have joined the in-flight decode")
+
+        pipeline.purge()
+
+        let ownerImage = await owner.value
+        let waiterImage = await waiter.value
+        #expect(ownerImage == nil)
+        #expect(waiterImage == nil, "a waiter on a pre-purge decode must not receive the old identity's pixels")
+        #expect(pipeline.startedDecodeCountForTesting == 1, "the waiter shared the owner's decode instead of starting another")
+        #expect(
+            pipeline.cachedImageForTesting(at: fixture.url, fitting: 44, scale: 2) == nil,
+            "a purge-fenced decode must not repopulate the cache"
+        )
+    }
+
+    @Test func concurrentCallersShareExactlyOneDecode() async throws {
+        let fixture = try Fixture(width: 2_400, height: 1_800)
+        defer { fixture.remove() }
+        let pipeline = ImagePipeline()
+
+        let images: [UIImage?] = await withTaskGroup(
+            of: UIImage?.self,
+            returning: [UIImage?].self
+        ) { group in
+            for _ in 0..<8 {
+                group.addTask {
+                    await pipeline.displayImage(at: fixture.url, fitting: 44, scale: 2)
+                }
+            }
+            var results: [UIImage?] = []
+            for await image in group {
+                results.append(image)
+            }
+            return results
+        }
+
+        #expect(images.count == 8)
+        let decoded = images.compactMap { $0 }
+        #expect(decoded.count == 8, "every concurrent caller should receive the decoded bitmap")
+        #expect(pipeline.startedDecodeCountForTesting == 1, "concurrent callers must share exactly one decode")
+        let first = try #require(decoded.first)
+        #expect(decoded.allSatisfy { $0 === first }, "all callers must receive the same decoded bitmap")
+    }
+
     @Test func missingFileDecodesToNil() async throws {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("missing-\(UUID().uuidString).jpg")

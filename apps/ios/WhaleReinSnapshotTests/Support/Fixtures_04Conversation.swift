@@ -121,6 +121,7 @@ enum ConversationFixtures {
         role: ItemRole,
         state: ItemState = .committed,
         blocks: [TimelineBlock],
+        isWorkOnly: Bool = false,
         offsetMs: Int64 = 0,
         turnDurationMs: UInt64? = nil
     ) -> TimelineItem {
@@ -133,7 +134,8 @@ enum ConversationFixtures {
             attemptId: nil,
             clientId: nil,
             operationId: role == .user ? "operation-" + id : nil,
-            turnDurationMs: turnDurationMs
+            turnDurationMs: turnDurationMs,
+            isWorkOnly: isWorkOnly
         )
     }
 
@@ -261,6 +263,7 @@ enum ConversationFixtures {
                     )
                 ),
             ],
+            isWorkOnly: true,
             offsetMs: 3_000,
             turnDurationMs: 42_000
         )
@@ -295,7 +298,8 @@ enum ConversationFixtures {
                         questions: []
                     )
                 )
-            ]
+            ],
+            isWorkOnly: true
         )
     }
 
@@ -303,7 +307,7 @@ enum ConversationFixtures {
 
     /// Matches `SmokeSnapshots` exactly so the three references created by the
     /// infra smoke suite stay valid.
-    static func connectionStatusSurface(_ presentation: ConnectionPresentation) -> some View {
+    static func connectionStatusSurface(_ presentation: SessionConnectionPresentation) -> some View {
         ConnectionStatusIndicator(presentation: presentation)
             .padding(.horizontal, 16)
             .padding(.vertical, 12)

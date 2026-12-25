@@ -1,81 +1,158 @@
-// Presentation classification for Cloud computers: per-device access is
-// authoritative, so an enrolled host this device never paired is not openable.
+// Presentation consumption of Core's Cloud directory classification.
+//
+// Core owns the truth table (`CloudHostAccess::classify`, covered by a
+// table-driven Rust test) and projects the typed value on every snapshot. The
+// shell now renders that generated value directly, so this suite pins the
+// projection passthrough and the landing rule's consumer instead of a mapping.
 
 import Foundation
 import Testing
+import WhaleReinMobile
 @testable import WhaleRein
 
 @Suite("Cloud directory access")
+@MainActor
 struct CloudDirectoryAccessTests {
-    private func host(
-        enrolled: Bool,
-        eligible: Bool,
-        access: String,
-        online: Bool = true
-    ) -> CloudDirectoryHost {
-        CloudDirectoryHost(
-            hostId: "host",
-            displayName: "Host",
-            enrolled: enrolled,
-            online: online,
-            presence: online ? "online" : "offline",
-            observation: "",
-            enrollmentState: enrolled ? "enrolled" : "eligible",
-            pairingEligible: eligible,
-            deviceAccess: access
-        )
-    }
+    @Test("Core's typed access classification reaches the Cloud projection verbatim")
+    func carriesTheCoreClassification() throws {
+        func projection(deviceAccess: String, enrollmentState: String, enrolled: Bool) throws
+            -> CloudDirectoryHostEntry {
+            let bridge = try AppStateBridge.fixture("""
+            {
+              "host_id": "studio-mac",
+              "active_session": "",
+              "cloud_signed_in": true,
+              "sessions": [],
+              "cloud_directory": [{
+                "host_id": "host",
+                "display_name": "Host",
+                "agent_count": 0,
+                "connected_clients": 0,
+                "summary_observed_at_unix_ms": 0,
+                "summary_stale": false,
+                "enrolled": \(enrolled),
+                "online": true,
+                "presence": "online",
+                "observation": "observed",
+                "enrollment_state": "\(enrollmentState)",
+                "pairing_eligible": true,
+                "device_access": "\(deviceAccess)"
+              }]
+            }
+            """)
+            return try #require(bridge.cloudProjection.directory.first)
+        }
 
-    @Test("only a ready device grant opens directly")
-    func readyGrantsOpen() {
-        #expect(host(enrolled: true, eligible: true, access: "ready").access == .authorized(online: true))
-        #expect(host(enrolled: true, eligible: true, access: "granted").access == .authorized(online: true))
-    }
-
-    @Test("an enrolled host without a device grant needs connect and preserves online state")
-    func absentGrantNeedsConnect() {
-        #expect(host(enrolled: true, eligible: true, access: "absent").access == .eligible(online: true))
-        #expect(host(enrolled: true, eligible: true, access: "none").access == .eligible(online: true))
-        #expect(host(enrolled: false, eligible: true, access: "pending").access == .eligible(online: true))
+        // A confirmed grant opens directly and keeps the online bit.
+        #expect(try projection(deviceAccess: "ready", enrollmentState: "enrolled", enrolled: true)
+            .access == .authorized(online: true))
+        // An absent grant on a pairing-eligible computer requires connect.
+        #expect(try projection(deviceAccess: "absent", enrollmentState: "enrolled", enrolled: true)
+            .access == .eligible(online: true))
+        // Enrollment disabled: Core projects unavailable regardless of the grant.
         #expect(
-            host(enrolled: true, eligible: true, access: "absent", online: false).access
-                == .eligible(online: false)
+            try projection(
+                deviceAccess: "granted",
+                enrollmentState: "enrollment_disabled",
+                enrolled: true
+            ).access == .unavailable
         )
+        // A revoked grant cannot be opened.
+        #expect(try projection(deviceAccess: "revoked", enrollmentState: "enrolled", enrolled: true)
+            .access == .unavailable)
     }
 
     @MainActor
-    @Test("a revoked or unavailable device grant cannot be opened")
-    func revokedGrantsAreUnavailable() {
-        let revokedOnline = host(enrolled: true, eligible: true, access: "revoked", online: true)
-        #expect(revokedOnline.access == .unavailable)
-        #expect(CloudSignInModel.isHostOnline(revokedOnline) == true)
-        #expect(host(enrolled: true, eligible: true, access: "revocation_pending").access == .unavailable)
+    @Test("an unavailable directory row never opens a computer")
+    func unavailableRowsDoNotOpen() {
+        let host = CloudTestFixtures.host(id: "host-a", access: "revoked")
+        let fake = ScriptedCloud()
+        fake.account = CloudTestFixtures.account
+        fake.hosts = [host]
+        fake.directoryFresh = true
+        let cloud = CloudTestFixtures.model(fake)
+        var opened: [String] = []
+        cloud.onOpenHost = { opened.append($0) }
+
+        cloud.directory.openHost(host)
+
+        #expect(opened.isEmpty, "only an authorized row may open a computer")
+    }
+}
+
+/// The landing decision is Core's. These tests script each `CloudLandingAction`
+/// the projection can carry and assert the presentation performs exactly that
+/// action — and nothing when Core says the picker.
+@Suite("Cloud landing projection")
+@MainActor
+struct CloudLandingProjectionTests {
+    private func model(
+        landing: CloudLandingAction,
+        hosts: [CloudDirectoryHostEntry]
+    ) -> (cloud: CloudSignInModel, fake: ScriptedCloud) {
+        let fake = ScriptedCloud()
+        fake.account = CloudTestFixtures.account
+        fake.landingOverride = landing
+        fake.connectGateEnabled = false
+        fake.hosts = hosts
+        let cloud = CloudTestFixtures.model(fake)
+        return (cloud, fake)
     }
 
-    @MainActor
-    @Test("landingRoute auto-opens or auto-connects a sole online host and shows picker otherwise")
-    func landingRouteDecisions() {
-        let onlineAuth = host(enrolled: true, eligible: true, access: "ready", online: true)
-        let onlineEligible = host(enrolled: false, eligible: true, access: "none", online: true)
-        let onlineUnavailable = host(enrolled: true, eligible: false, access: "revoked", online: true)
-        let offlineHost = host(enrolled: true, eligible: true, access: "ready", online: false)
+    @Test("Core's openAuthorized landing opens that computer without a connect")
+    func openAuthorizedLandingOpens() async throws {
+        let host = CloudTestFixtures.host(id: "host-a", access: "ready")
+        let (cloud, fake) = model(landing: .openAuthorized(hostId: "host-a"), hosts: [host])
+        var opened: [String] = []
+        cloud.onOpenHost = { opened.append($0) }
 
-        #expect(CloudSignInModel.landingRoute(for: [onlineAuth, offlineHost]) == .openAuthorized(onlineAuth))
-        #expect(CloudSignInModel.landingRoute(for: [onlineEligible, offlineHost]) == .autoConnect(onlineEligible))
-        #expect(CloudSignInModel.landingRoute(for: [onlineAuth, onlineEligible]) == .showPicker)
-        #expect(CloudSignInModel.landingRoute(for: [onlineUnavailable]) == .showPicker)
-        #expect(CloudSignInModel.landingRoute(for: [offlineHost]) == .showPicker)
-        #expect(CloudSignInModel.landingRoute(for: []) == .showPicker)
+        await cloud.restore()
+
+        #expect(opened == ["host-a"])
+        #expect(cloud.autoOpenedHostId == "host-a")
+        #expect(fake.connectHostIds.isEmpty)
     }
 
-    @Test("SessionCreateMemory persists per host and clears on sign-out")
-    func sessionCreateMemoryRoundTrip() {
-        SessionCreateMemory.clearAll()
-        SessionCreateMemory.save(hostId: "host-a", agentId: "dsh", cwd: "/tmp/a")
-        SessionCreateMemory.save(hostId: "host-b", agentId: "codex", cwd: "/tmp/b")
-        #expect(SessionCreateMemory.load(hostId: "host-a") == .init(agentId: "dsh", cwd: "/tmp/a"))
-        #expect(SessionCreateMemory.load(hostId: "host-b") == .init(agentId: "codex", cwd: "/tmp/b"))
-        SessionCreateMemory.clearAll()
-        #expect(SessionCreateMemory.load(hostId: "host-a") == nil)
+    @Test("Core's autoConnect landing connects that computer and opens the confirmed row")
+    func autoConnectLandingConnects() async throws {
+        let host = CloudTestFixtures.host(id: "host-a", access: "none")
+        let (cloud, fake) = model(landing: .autoConnect(hostId: "host-a"), hosts: [host])
+        var opened: [String] = []
+        cloud.onOpenHost = { opened.append($0) }
+
+        await cloud.restore()
+
+        #expect(fake.connectHostIds == ["host-a"])
+        #expect(opened == ["host-a"])
+    }
+
+    @Test("Core's showPicker landing performs no action")
+    func showPickerLandingDoesNothing() async throws {
+        let hosts = [
+            CloudTestFixtures.host(id: "host-a", access: "ready"),
+            CloudTestFixtures.host(id: "host-b", access: "none"),
+        ]
+        let (cloud, fake) = model(landing: .showPicker, hosts: hosts)
+        var opened: [String] = []
+        cloud.onOpenHost = { opened.append($0) }
+
+        await cloud.restore()
+
+        #expect(opened.isEmpty)
+        #expect(fake.connectHostIds.isEmpty)
+        #expect(cloud.directory.state.hosts.count == 2)
+    }
+
+    @Test("a stale directory never acts on a landing action")
+    func staleDirectoryDoesNotLand() async throws {
+        let host = CloudTestFixtures.host(id: "host-a", access: "ready")
+        let (cloud, fake) = model(landing: .openAuthorized(hostId: "host-a"), hosts: [host])
+        fake.directoryFresh = false
+        var opened: [String] = []
+        cloud.onOpenHost = { opened.append($0) }
+
+        await cloud.applyShellRestore(allowAutoRoute: true)
+
+        #expect(opened.isEmpty, "Core marks a stale directory not fresh; the shell must not land")
     }
 }

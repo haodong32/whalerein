@@ -22,7 +22,7 @@ struct RevokedInstallationForgetTests {
             activeInstance: activeInstance
         )
         let bridge = try AppStateBridge.fixture(json)
-        bridge.dataDirectory = directory
+        bridge.shellInstanceDirectory = directory
         let environment = AppEnvironment(
             appVersion: "0.1.0-test",
             dataDirectory: directory,
@@ -122,15 +122,11 @@ struct RevokedInstallationForgetTests {
         let account = try #require(runtime.cloudSignIn?.account)
         let cloud = try #require(runtime.cloudSignIn)
 
-        // An authorization failure while connecting (or loading the directory)
-        // ends the model's Cloud session and raises the revoked state. Core
-        // then clears the local identity and revoked block on ForgetLocalDevice
-        // while retaining the signed-in Cloud account.
-        cloud.endAuthorizedSession()
+        // The installation is globally revoked, so the shell raises its revoked
+        // state. Core keeps the Cloud account signed in; ForgetLocalDevice
+        // clears only the local identity and revoked block.
         runtime.enterRevoked()
-        #expect(cloud.account == nil)
-        #expect(cloud.errorCode == .revoked)
-        #expect(cloud.logoutPending)
+        #expect(cloud.account == account)
         #expect(runtime.isRevoked)
 
         await runtime.forgetAfterRevocation()
@@ -145,9 +141,9 @@ struct RevokedInstallationForgetTests {
         #expect(cloud.phase.isSignedIn)
         #expect(cloud.errorCode == nil, "the revoked error must not survive a successful Forget")
         #expect(!cloud.logoutPending, "the stale pending sign-out must not survive a local reset")
-        #expect(cloud.isDirectoryFresh, "the directory must be reloaded from Core, not left stale")
-        #expect(cloud.directory.hosts.map(\.hostId) == ["host-local"])
-        #expect(cloud.isConnectingHostId == nil, "Forget must not retry the revoked connect")
+        #expect(cloud.directory.isFresh, "the directory must be reloaded from Core, not left stale")
+        #expect(cloud.directory.state.hosts.map(\.hostId) == ["host-local"])
+        #expect(cloud.directory.isConnectingHostId == nil, "Forget must not retry the revoked connect")
         #expect(cloud.autoOpenedHostId == nil)
     }
 }
@@ -157,17 +153,16 @@ struct RevokedInstallationForgetTests {
 struct RevokedCloudRecoveryModelTests {
     @Test("resuming after a local reset replaces stale directory rows and does not auto-route")
     func resumeReplacesStaleDirectoryWithoutAutoRoute() async throws {
-        let fake = FakeCloudAccountService()
+        let fake = ScriptedCloud()
         fake.account = CloudTestFixtures.account
         fake.connectGateEnabled = false
         fake.hosts = [CloudTestFixtures.host(id: "host-stale", access: "ready")]
         let cloud = CloudTestFixtures.model(fake)
         // The model is still signed in with a loaded directory when the Host
         // reports the revocation (observed through the shell access state).
-        cloud.apply(.restored(account: CloudTestFixtures.account, logoutPending: false))
-        cloud.apply(.directoryLoaded(fake.hosts))
+        await cloud.restore(allowAutoRoute: false)
         #expect(cloud.phase.isSignedIn)
-        #expect(cloud.directory.hosts.map(\.hostId) == ["host-stale"])
+        #expect(cloud.directory.state.hosts.map(\.hostId) == ["host-stale"])
 
         fake.hosts = [CloudTestFixtures.host(id: "host-fresh", access: "none")]
         await cloud.resumeAfterDeviceReset()
@@ -176,36 +171,40 @@ struct RevokedCloudRecoveryModelTests {
         #expect(cloud.phase.isSignedIn)
         #expect(cloud.errorCode == nil)
         #expect(!cloud.logoutPending)
-        #expect(cloud.isDirectoryFresh)
+        #expect(cloud.directory.isFresh)
         #expect(
-            cloud.directory.hosts.map(\.hostId) == ["host-fresh"],
+            cloud.directory.state.hosts.map(\.hostId) == ["host-fresh"],
             "stale authorized rows must not outlive the local pairing"
         )
         #expect(fake.connectHostIds.isEmpty, "recovery must let the user choose, not retry the connect")
-        #expect(cloud.isConnectingHostId == nil)
+        #expect(cloud.directory.isConnectingHostId == nil)
         #expect(cloud.autoOpenedHostId == nil)
     }
 
     @Test("resuming after a local reset clears a revoked session error and pending sign-out")
     func resumeClearsRevokedSessionPresentation() async throws {
-        let fake = FakeCloudAccountService()
+        let fake = ScriptedCloud()
         fake.account = CloudTestFixtures.account
         fake.hosts = []
         let cloud = CloudTestFixtures.model(fake)
-        cloud.apply(.restored(account: CloudTestFixtures.account, logoutPending: false))
-        cloud.apply(.directoryLoaded([]))
-        cloud.endAuthorizedSession()
-        #expect(cloud.account == nil)
-        #expect(cloud.errorCode == .revoked)
-        #expect(cloud.logoutPending)
+        await cloud.restore(allowAutoRoute: false)
+        #expect(cloud.phase.isSignedIn)
 
+        // Core answers a lost session with a signed-out projection; the
+        // presentation follows it instead of classifying the error itself.
+        fake.account = nil
+        cloud.applyShellDirectory()
+        #expect(cloud.account == nil)
+        #expect(cloud.phase == .signedOut)
+
+        fake.account = CloudTestFixtures.account
         fake.hosts = [CloudTestFixtures.host(id: "host-a", access: "none")]
         await cloud.resumeAfterDeviceReset()
 
         #expect(cloud.account == CloudTestFixtures.account)
         #expect(cloud.errorCode == nil)
         #expect(!cloud.logoutPending)
-        #expect(cloud.directory.hosts.map(\.hostId) == ["host-a"])
+        #expect(cloud.directory.state.hosts.map(\.hostId) == ["host-a"])
         #expect(fake.connectHostIds.isEmpty)
     }
 }
@@ -231,10 +230,10 @@ struct RevokedInstallationForgetWiringTests {
 
     @Test("the revoked root forgets locally for Cloud and remotely for Standalone")
     func revokedRootForgetRouting() throws {
-        let shell = try source("App/AppRuntime+Shell.swift")
+        let shell = try source("App/ActivationCoordinator.swift")
         let start = try #require(shell.range(of: "func forgetAfterRevocation() async"))
         let end = try #require(
-            shell.range(of: "func setReasoningVisible", range: start.upperBound..<shell.endIndex),
+            shell.range(of: "func signOutCloud", range: start.upperBound..<shell.endIndex),
             "expected the next runtime action after forgetAfterRevocation"
         )
         let body = String(shell[start.lowerBound..<end.lowerBound])

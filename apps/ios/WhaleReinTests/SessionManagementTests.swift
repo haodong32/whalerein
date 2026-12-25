@@ -68,8 +68,6 @@ struct SessionManagementTests {
         let (bridge, hostId, sessionId) = try await scopedBridge()
 
         await bridge.forkSession(hostId: hostId, sessionId: sessionId)
-        bridge.refresh(.sessionManagement)
-        bridge.refresh(.sessionList)
 
         let fork = try #require(bridge.sessionManagement?.fork)
         #expect(fork.status == .confirmed)

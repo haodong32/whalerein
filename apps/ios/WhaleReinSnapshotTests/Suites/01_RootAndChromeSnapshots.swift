@@ -79,7 +79,7 @@ final class RootBlockingScreenSnapshots: XCTestCase {
     /// `.upgradeRequired`: RootView routes this to `ConversationRootPlaceholderView`.
     func test_rootUpgradeRequired() {
         let runtime = RootBucketFixtures.state(
-            .upgradeRequired(.protocolVersionIncompatible)
+            .upgradeRequired(.protocolIncompatible)
         )
         assertSnapshotView(
             foregroundRoot(runtime),
@@ -346,8 +346,7 @@ final class RootChromeSnapshots: XCTestCase {
     // MARK: Fork-in-progress banner
 
     private func forkProgressBanner() -> some View {
-        RootView(runtime: RootBucketFixtures.runtime())
-            .forkProgressBanner
+        ForkProgressBannerView()
             .frame(maxWidth: .infinity)
     }
 

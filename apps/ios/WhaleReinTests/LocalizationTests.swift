@@ -3,6 +3,7 @@
 
 import Foundation
 import Testing
+import WhaleReinMobile
 @testable import WhaleRein
 
 @Suite("Localization")
@@ -162,20 +163,34 @@ struct LocalizationTests {
                 == .errorUnauthorized
         )
         #expect(
-            HostConnectionStatus(state: "unavailable", code: "forbidden").presenceKey
+            HostConnectionStatus(connection: .revoked, code: "forbidden").presenceKey
                 == .errorUnauthorized
         )
     }
 
+    /// Every generated Core error code, listed so a new Core variant fails this
+    /// suite instead of silently rendering a generic message.
+    private static let allErrorCodes: [ErrorCode] = [
+        .invalidInput, .notFound, .unauthorized, .authenticationRequired,
+        .authorizationExpired, .revoked, .quotaExhausted, .deviceQuotaExceeded,
+        .removalReviewRequired, .hostOffline, .hostRejected, .timeout,
+        .unknownResult, .conflict, .unsupported, .protocolIncompatible,
+        .selectionRequired, .instanceUnavailable, .approvalDigestMismatch,
+        .cancelled, .notPaired, .channelMismatch, .payloadTooLarge, .rateLimited,
+        .unavailable, .internal, .staleCatalog, .notOpen, .unknownScenario,
+        .tlsUntrusted, .localNetworkDenied, .serverMismatch, .invitationExpired,
+        .invitationInvalid, .insecureDowngrade, .other,
+    ]
+
     @Test("every error code maps to a localized message")
     func errorLabels() {
-        for code in AppErrorCode.allCases {
+        for code in Self.allErrorCodes {
             let key = L10nKey.errorKey(for: code)
             #expect(!key.string.isEmpty)
             #expect(key.string != key.rawValue)
         }
         #expect(L10nKey.errorKey(for: .notPaired) == .errorNotPaired)
-        #expect(L10nKey.errorKey(for: .integrationUnavailable) == .errorIntegrationUnavailable)
+        #expect(L10nKey.errorKey(for: .unauthorized) == .errorSecurity)
         #expect(L10nKey.errorKey(for: .quotaExhausted) == .errorQuotaExhausted)
     }
 

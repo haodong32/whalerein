@@ -1,5 +1,6 @@
 package com.whalerein.android.corebridge.ports
 
+import com.whalerein.android.corebridge.CloudHostAccess
 import com.whalerein.android.state.core.CoreFailure
 import com.whalerein.android.state.core.HostId
 import com.whalerein.android.state.core.Outcome
@@ -174,9 +175,9 @@ class SupportScopeMappingTest {
         val targets = RevocableTargetPolicy.targets(
             service = RevocableTargetPolicy.CLOUD_SERVICE,
             hosts = listOf(
-                HostGrantCandidate("host-a", "ready"),
-                HostGrantCandidate("host-b", "revoked"),
-                HostGrantCandidate("host-c", "ready"),
+                HostGrantCandidate("host-a", CloudHostAccess.Authorized(online = true)),
+                HostGrantCandidate("host-b", CloudHostAccess.Unavailable),
+                HostGrantCandidate("host-c", CloudHostAccess.Authorized(online = false)),
             ),
         )
 
@@ -189,7 +190,7 @@ class SupportScopeMappingTest {
     fun ac26StandaloneNeverAdvertisesAnUnsupportedDeviceRevocation() {
         val targets = RevocableTargetPolicy.targets(
             service = "standalone",
-            hosts = listOf(HostGrantCandidate("host-a", "ready")),
+            hosts = listOf(HostGrantCandidate("host-a", CloudHostAccess.Authorized(online = true))),
         )
 
         assertTrue(targets.cloudHostGrants.isEmpty())

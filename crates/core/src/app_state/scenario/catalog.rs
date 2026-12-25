@@ -492,6 +492,8 @@ pub(super) fn scenario_cloud_directory() -> Vec<CloudDirectoryHostEntry> {
         enrollment_state: "enrolled".to_owned(),
         pairing_eligible: false,
         device_access: "granted".to_owned(),
+        // Projected by `CloudStore::snapshot` from the fields above.
+        access: CloudHostAccess::default(),
     }]
 }
 
@@ -500,6 +502,9 @@ pub(super) fn scenario_cloud() -> CloudSnapshot {
         account: Some(scenario_cloud_account()),
         current_session_id: Some("session-scenario".to_owned()),
         directory: scenario_cloud_directory(),
+        // Deterministic scenario data is an authoritative, completed directory
+        // read, so a seeded shell may act on its Hosts.
+        directory_fresh: true,
         ..CloudSnapshot::default()
     }
 }

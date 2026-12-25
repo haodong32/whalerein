@@ -62,7 +62,7 @@ struct SessionListPresentationTests {
     @Test("only a successful empty Host load claims there are no computers")
     func hostsPresentationRequiresReadyEmptyLoad() {
         #expect(
-            SessionListView.hostsOverlayState(
+            SessionListPresentation.hostsOverlayState(
                 hostsEmpty: false,
                 loadStatus: .idle,
                 loadError: nil
@@ -70,11 +70,11 @@ struct SessionListPresentationTests {
         )
         // Idle and loading are not an authoritative answer.
         #expect(
-            SessionListView.hostsOverlayState(hostsEmpty: true, loadStatus: .idle, loadError: nil)
+            SessionListPresentation.hostsOverlayState(hostsEmpty: true, loadStatus: .idle, loadError: nil)
                 == .loading
         )
         #expect(
-            SessionListView.hostsOverlayState(
+            SessionListPresentation.hostsOverlayState(
                 hostsEmpty: true,
                 loadStatus: .loading,
                 loadError: nil
@@ -83,26 +83,26 @@ struct SessionListPresentationTests {
         // Starting a retry leaves the previous attempt's error in place until
         // the new load settles; the in-flight load must still present loading.
         #expect(
-            SessionListView.hostsOverlayState(
+            SessionListPresentation.hostsOverlayState(
                 hostsEmpty: true,
                 loadStatus: .loading,
                 loadError: .hostOffline
             ) == .loading
         )
         #expect(
-            SessionListView.hostsOverlayState(hostsEmpty: true, loadStatus: .ready, loadError: nil)
+            SessionListPresentation.hostsOverlayState(hostsEmpty: true, loadStatus: .ready, loadError: nil)
                 == .noHosts
         )
         // A failed load reports the failure instead of "no Hosts".
         #expect(
-            SessionListView.hostsOverlayState(
+            SessionListPresentation.hostsOverlayState(
                 hostsEmpty: true,
                 loadStatus: .failed,
                 loadError: .hostOffline
             ) == .failed
         )
         #expect(
-            SessionListView.hostsOverlayState(
+            SessionListPresentation.hostsOverlayState(
                 hostsEmpty: true,
                 loadStatus: .ready,
                 loadError: .hostOffline
@@ -197,7 +197,7 @@ struct SessionListPresentationTests {
     func strayProjectScopeCleanup() {
         // A late scope from a popped drill-down is stray.
         #expect(
-            SessionListView.shouldClearProjectScope(
+            SessionListPresentation.shouldClearProjectScope(
                 cwdFilter: "/work/alpha",
                 activeProjectScopeCwd: nil,
                 listHostId: "host-a",
@@ -206,7 +206,7 @@ struct SessionListPresentationTests {
         )
         // The live drill-down owns its scope.
         #expect(
-            !SessionListView.shouldClearProjectScope(
+            !SessionListPresentation.shouldClearProjectScope(
                 cwdFilter: "/work/alpha",
                 activeProjectScopeCwd: "/work/alpha",
                 listHostId: "host-a",
@@ -215,7 +215,7 @@ struct SessionListPresentationTests {
         )
         // Nothing to clear without a scope.
         #expect(
-            !SessionListView.shouldClearProjectScope(
+            !SessionListPresentation.shouldClearProjectScope(
                 cwdFilter: nil,
                 activeProjectScopeCwd: nil,
                 listHostId: "host-a",
@@ -224,7 +224,7 @@ struct SessionListPresentationTests {
         )
         // A Host-scoped list for another Host must not clear its scope.
         #expect(
-            !SessionListView.shouldClearProjectScope(
+            !SessionListPresentation.shouldClearProjectScope(
                 cwdFilter: "/work/alpha",
                 activeProjectScopeCwd: nil,
                 listHostId: "host-b",
@@ -233,7 +233,7 @@ struct SessionListPresentationTests {
         )
         // Without a selected Host the root has no authoritative target.
         #expect(
-            !SessionListView.shouldClearProjectScope(
+            !SessionListPresentation.shouldClearProjectScope(
                 cwdFilter: "/work/alpha",
                 activeProjectScopeCwd: nil,
                 listHostId: "host-a",
@@ -352,7 +352,6 @@ struct SessionListPresentationTests {
         await bridge.loadSessions(hostId: hostId)
 
         try await bridge.dispatch(.searchSessions(query: "Old experiment"))
-        bridge.refresh(.sessionList)
 
         #expect(bridge.sessionList?.displayState == SessionListDisplayState.empty)
         #expect(bridge.sessionList?.emptyReason == SessionListEmptyReason.archivedOnly)
@@ -379,7 +378,7 @@ struct SessionListPresentationTests {
         hasInlineError: Bool = false,
         rows: Int = 0
     ) -> SessionListOverlay {
-        SessionListView.sessionOverlayState(
+        SessionListPresentation.sessionOverlayState(
             displayState: displayState,
             emptyReason: emptyReason,
             visibleRowCount: rows,

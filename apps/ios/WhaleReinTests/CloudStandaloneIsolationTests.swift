@@ -48,7 +48,7 @@ struct CloudStandaloneIsolationTests {
             activeInstance: activeInstance
         )
         let bridge = try AppStateBridge.scenario("sessions.multi-workspace")
-        bridge.dataDirectory = directory
+        bridge.shellInstanceDirectory = directory
         let environment = AppEnvironment(
             appVersion: "0.1.0-test",
             dataDirectory: directory,
@@ -133,13 +133,13 @@ struct CloudStandaloneIsolationTests {
     @Test("a failed temporary bridge keeps Cloud active and presents nothing")
     func failedTemporaryBridgeKeepsCloud() async throws {
         let (runtime, directory) = try makeRuntime(bridgeFactory: { _ in
-            throw SessionServiceError(.unavailable)
+            throw BootstrapError.bridgeUnavailable(.unavailable)
         })
         defer { try? FileManager.default.removeItem(at: directory) }
 
         let code = await runtime.beginStandalonePairingFlow()
 
-        #expect(code == .unavailable)
+        #expect(code == .bridgeUnavailable(.unavailable))
         #expect(runtime.standaloneFlowSession == nil)
         #expect(!runtime.presentation.showsStandalonePairing)
         #expect(runtime.activeInstance?.isStandalone == false)
@@ -182,7 +182,7 @@ struct CloudStandaloneIsolationTests {
         for url in unrelatedLinks {
             await standaloneRuntime.handleOpenURL(url)
             #expect(standaloneRuntime.router.presented == nil)
-            #expect(standaloneRuntime.pairing.invitationText.isEmpty)
+            #expect(standaloneRuntime.standaloneFlowSession == nil)
         }
     }
 
@@ -209,7 +209,10 @@ struct CloudStandaloneIsolationTests {
         await runtime.handleOpenURL(malformedPairingURL)
 
         let session = try #require(runtime.standaloneFlowSession)
-        #expect(session.model.flowErrorKey != nil)
+        #expect(
+            await waitUntil { session.model.flowErrorKey != nil },
+            "Core's typed parse failure must reach the flow as inline feedback"
+        )
         #expect(runtime.activeInstance?.id == "cloud-production")
     }
 
@@ -326,7 +329,7 @@ struct CloudStandaloneIsolationTests {
 
         let code = await runtime.beginStandalonePairingFlow()
 
-        #expect(code == .unavailable)
+        #expect(code == .bridgeUnavailable(.unavailable))
         #expect(runtime.standaloneFlowSession == nil)
         #expect(runtime.activeInstance?.isStandalone == false)
         #expect(runtime.router.presented == nil)
@@ -421,7 +424,7 @@ struct CloudStandaloneIsolationTests {
     func legacyInvitationSurfaceRemoved() throws {
         let router = try source("App/AppRouter.swift")
         #expect(!router.contains("case invitation"), "the invitation route must be removed")
-        let root = try source("Views/RootView.swift")
+        let root = try source("Views/RootSurfaceView.swift")
         #expect(!root.contains("InvitationView"))
         #expect(!root.contains("sheet(.invitation)"))
         #expect(root.contains("case .standalonePairing"))
@@ -442,7 +445,7 @@ struct CloudStandaloneIsolationTests {
         #expect(runtimeSources.contains("commitTemporaryStandalonePairing"))
         #expect(runtimeSources.contains("switchInstance(id: session.instanceId"))
 
-        let shell = try source("App/AppRuntime+Shell.swift")
+        let shell = try source("App/ActivationCoordinator.swift")
         let prepare = try #require(shell.range(of: "config.prepare(instanceID: id)"))
         let makeBridge = try #require(shell.range(of: "environment.makeBridge(for: target)"))
         let activate = try #require(shell.range(of: "config.activate(id: id)"))
@@ -455,12 +458,12 @@ struct CloudStandaloneIsolationTests {
             "switchInstance must persist the selection only after a usable bridge exists"
         )
 
-        let modal = try source("Views/RootView+Modal.swift")
+        let modal = try source("Views/StandalonePairingSheet.swift")
         #expect(modal.contains("struct StandalonePairingSheetModifier: ViewModifier"))
         #expect(modal.contains("runtime.cancelStandalonePairingFlow()"))
         #expect(
             modal.components(separatedBy: ".alert(").count - 1 == 1,
-            "RootView+Modal must attach exactly one alert (the stacked prompt alert is gone)"
+            "The pairing sheet must attach exactly one alert (the stacked prompt alert is gone)"
         )
 
         let flow = try source("Views/StandalonePairingFlowView.swift")
@@ -498,7 +501,7 @@ struct CloudStandaloneIsolationTests {
 
     @Test("Cloud view gating keeps invitation pairing out of the Cloud surfaces")
     func cloudViewsHideInvitationEntryPoints() throws {
-        let toolbar = try source("Views/SessionListView+Toolbar.swift")
+        let toolbar = try source("Views/SessionListToolbar.swift")
         #expect(toolbar.contains("if let onAddHost"), "Host switcher add-host section must be optional")
 
         let settings = try source("Views/SettingsView.swift")
@@ -535,13 +538,25 @@ struct CloudStandaloneIsolationTests {
         #expect(rootChrome.contains("L10n.hostsEmptyCloud"), "Cloud no-Host empty state must use the account guidance")
 
         let root = try source("Views/RootView.swift")
+        let settingsOnAddHost =
+            "onAddHost: app.activeInstance?.isStandalone == true ? { app.openManualPairing() } : nil"
         #expect(
-            root.contains("onAddHost: app.activeInstance?.isStandalone == true ? { app.openManualPairing() } : nil"),
-            "RootView must pass the add-host closure only for a Standalone instance"
+            root.contains(settingsOnAddHost),
+            "RootView must pass the add-host closure to Settings only for a Standalone instance"
         )
-        #expect(root.contains("app.openStandalonePairingFlow()"))
         #expect(root.contains("standaloneHosts: app.standaloneHosts"))
         #expect(root.contains(".modifier(StandalonePairingSheetModifier(runtime: runtime))"))
+
+        let pane = try source("Views/RootSessionPaneView.swift")
+        #expect(pane.contains("onAddHost: actions.standaloneAddHostAction"))
+        let flow = try source("Presentation/RootFlowPresentation.swift")
+        #expect(
+            flow.contains("app.activeInstance?.isStandalone == true ? { app.openManualPairing() } : nil"),
+            "The session-list add-host closure must exist only for a Standalone instance"
+        )
+
+        let surface = try source("Views/RootSurfaceView.swift")
+        #expect(surface.contains("app.openStandalonePairingFlow()"))
     }
 
     @Test("permissions and their localized usage strings exist in both channels")

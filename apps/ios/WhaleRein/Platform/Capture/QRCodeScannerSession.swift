@@ -39,12 +39,14 @@ enum QRRecognition: Equatable, Sendable {
     case accepted(URL)
     case ignored
     case duplicate
-    case invalid(InvitationParseError)
 }
 
-/// Pure recognition policy: accept only `whalerein://pair` payloads, parse them
-/// through `InvitationParser`, and drop a repeat of the same payload for a short
-/// window so one QR code held in frame starts a single pairing attempt.
+/// Pure recognition policy: accept only payloads that route to the pairing
+/// container and drop a repeat of the same payload for a short window so one QR
+/// code held in frame starts a single pairing attempt.
+///
+/// Invitation validation is Core's job: a malformed payload still reaches
+/// `PairingSubmit`, whose typed parse failure is projected back to the flow.
 struct QRPayloadRecognizer: Equatable, Sendable {
     private(set) var lastAcceptedPayload: String?
     private(set) var lastAcceptedAt: Date?
@@ -65,14 +67,9 @@ struct QRPayloadRecognizer: Equatable, Sendable {
            now.timeIntervalSince(at) < debounce {
             return .duplicate
         }
-        switch InvitationParser.parse(raw, now: now) {
-        case .failure(let error):
-            return .invalid(error)
-        case .success:
-            lastAcceptedPayload = raw
-            lastAcceptedAt = now
-            return .accepted(url)
-        }
+        lastAcceptedPayload = raw
+        lastAcceptedAt = now
+        return .accepted(url)
     }
 }
 

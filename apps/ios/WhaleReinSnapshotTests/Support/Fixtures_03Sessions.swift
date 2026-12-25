@@ -103,7 +103,14 @@ enum SessionBucketFixtures {
         var updated = shell
         updated.revision = shell.revision &+ 1_000
         updated.hosts = hosts
-        if let service { updated.service = service }
+        if let service {
+            updated.service = service
+            updated.serviceKind = switch service {
+            case "whalerein_cloud": .cloud
+            case "standalone": .standalone
+            default: .unknown
+            }
+        }
         bridge.apply(.shell(updated))
     }
 
@@ -125,6 +132,7 @@ enum SessionBucketFixtures {
         hasMore: Bool = false
     ) {
         let revision = (bridge.sessionList?.revision ?? 0) &+ 1_000
+        let host = bridge.hosts.first { $0.hostId == (hostId ?? self.hostId) }
         bridge.apply(
             .sessionList(
                 SessionListSnapshot(
@@ -146,7 +154,32 @@ enum SessionBucketFixtures {
                     showsArchived: showsArchived,
                     archivedCount: archivedCount,
                     emptyReason: emptyReason,
-                    suggestedCreateCwd: "/work"
+                    suggestedCreateCwd: "/work",
+                    createAgentId: nil,
+                    createCwd: nil,
+                    createCwdExplicitDefault: false,
+                    agentChips: SessionProjectionFixtures.agentChips(
+                        agents: agents,
+                        agentFilter: agentFilter,
+                        isMultiAgent: isMultiAgent
+                    ),
+                    projectSections: SessionProjectionFixtures.projectSections(
+                        workspaces: workspaces,
+                        agents: agents,
+                        isMultiAgent: isMultiAgent,
+                        agentFilter: agentFilter
+                    ),
+                    recentWorkspaces: SessionProjectionFixtures.recentWorkspaces(
+                        workspaces: workspaces,
+                        agents: agents
+                    ),
+                    connectionPresentation: SessionProjectionFixtures.connectionPresentation(
+                        host: host,
+                        displayState: displayState,
+                        error: error,
+                        showingCached: false,
+                        agents: agents
+                    )
                 )
             )
         )
@@ -185,7 +218,8 @@ enum SessionBucketFixtures {
             agentOrigin: "dsh",
             workspaceName: workspaceName,
             canFork: canFork,
-            status: status
+            status: status,
+            pinned: status == .running || status == .needsConfirmation
         )
     }
 
@@ -324,7 +358,7 @@ enum SessionBucketFixtures {
 
     static func projectSectionsScreen(
         _ bridge: AppStateBridge,
-        sections: [SessionProjectSection],
+        sections: [SessionProjectSectionView],
         canCreateEmpty: Bool = true
     ) -> some View {
         NavigationStack {
@@ -355,12 +389,22 @@ enum SessionBucketFixtures {
         initialAgentId: String? = nil,
         initialCwd: String? = nil,
         rememberAgentDefault: Bool = false
-    ) -> some View {
+    ) async -> some View {
         // The create sheet's Agent/folder selection is seeded through its
-        // initializer (and the persisted create memory for "Agent Default");
-        // its other `@State` fields are not injectable without an app change.
+        // initializer (and Core's instance-scoped create preference for "Agent
+        // Default"); its other `@State` fields are not injectable without an
+        // app change. A confirmed create records the preference.
         if rememberAgentDefault {
-            SessionCreateMemory.save(hostId: hostId, agentId: nil, cwd: nil)
+            _ = await bridge.createSession(
+                hostId: hostId,
+                request: SessionCreateRequest(
+                    cwd: nil,
+                    workspaceId: nil,
+                    agentPreset: nil,
+                    preferredSessionId: nil,
+                    instanceId: nil
+                )
+            )
         }
         return SessionCreateView(
             hostId: hostId,

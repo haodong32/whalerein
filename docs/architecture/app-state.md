@@ -59,6 +59,14 @@ itself.
 receiver expose the same stream to platforms and to Rust consumers such as the
 CLI.
 
+Platform shells are pure consumers of that channel: after a dispatch they do
+not re-read a store to observe the result, and they never poll the projection.
+The snapshot Core publishes during a dispatch is applied before that dispatch
+resumes, so a shell decision made right after it already sees the new state. A
+shell that must wait for a projection published later, such as a fenced
+background branch, waits for that push through a one-shot continuation instead
+of spinning.
+
 ## Cold start and lifecycle
 
 Three actions cover client startup, foreground re-entry and connectivity
@@ -87,13 +95,47 @@ controller.
 - `Resume` is foreground re-entry. It publishes nothing and performs no
   network I/O before returning: it reads the current Host list, clears the
   selected Host's backoff, then restarts Host monitoring and reloads the
-  current Host's sessions in the background. It is a no-op for a Cloud shell
-  with no retained session and for a shell with no Hosts, and it never presents
-  a blocking overlay.
+  current Host's sessions in the background. Once that background branch is
+  current, it reattaches the paused open conversation when the conversation
+  belongs to the resumed Host; the observation reopens under the normal
+  generation fence, so the timeline, draft and queue projection stay intact. It
+  is a no-op for a Cloud shell with no retained session and for a shell with no
+  Hosts, and it never presents a blocking overlay.
 - `NetworkRestored` is the app-global platform network callback. It resets the
   reconnect backoff of every Host the shell knows and wakes a reconnect wait
   sleeping on that backoff, so recovery starts immediately. It performs no
-  network I/O and is idempotent.
+  network I/O and is idempotent. It also wakes the same paused-conversation
+  reattach, so a shell forwards the callback and does not reconnect the
+  conversation itself.
+
+### Shell landing state
+
+`ShellSnapshot.landing` is Core's single business answer for the shell root:
+`Restoring` (no local projection yet: no Hosts, no retained last session and a
+first authoritative load is in flight), `Revoked` or
+`UpgradeRequired { error }` (from `AccessState`), `Unpaired` (signed out or no
+usable active Host), `SignedIn` (Cloud account without a paired Host) and
+`Paired { active_host_id, landing_session }`. The shell renders one root surface
+from it and keeps only overrides Core cannot observe: pre-bridge Keychain or
+configuration failures, the UI restore gate, modal presentation, deep links and
+the shell-owned "no sessions" presentation state.
+
+`active_host_id` is Core's active Host. After a load it is chosen in this order:
+the still-valid current active Host, then the retained last session's Host, then
+the configured default Host, then the first online Host, then the first Host. A
+user pick through `SetActiveHost` remains authoritative, and a refresh never
+drops a still-valid active Host.
+
+`landing_session` (Policy A) is the direct cold-launch session: Core projects it
+only while the retained last session belongs to the active Host, its row is
+present in the active Host's session list and the row is still running or
+waiting for confirmation. It is reconciled once per state transition in
+`AppState::reconcile_landing`, so no session-list rows are embedded in the shell
+snapshot and no shell re-derives the policy.
+
+A Host connection that enters a terminal authority-loss state schedules one
+deduplicated background shell refresh inside Core, so session revocation or Host
+removal lands without a shell callback.
 
 The same backoff is also woken when a Host's transport reports itself usable
 again. That wake only interrupts the sleep: it never resets the counter, so a
@@ -119,12 +161,35 @@ reloading it.
 
 | Store | Owns | Snapshot highlights |
 | --- | --- | --- |
-| `ShellStore` | Auth/pairing, Hosts, active Host, recovery signals, retained operations, Cloud account | `AuthState`, `HostRow[]`, `RecoverySignal[]`, retained/pending operations, `CloudSnapshot`, `PairingSnapshot` |
+| `ShellStore` | Auth/pairing, Hosts, active Host, landing state, recovery signals, retained operations, Cloud account | `AuthState`, `ShellLandingState` (including Core's active Host and the Policy A landing session), `HostRow[]`, `RecoverySignal[]`, retained/pending operations, `CloudSnapshot`, `PairingSnapshot` |
 | `SessionListStore` | Host-scoped inventory, sort, filter, workspace grouping | sorted `SessionRow[]`, `WorkspaceGroupView[]`, cached/archived flags |
-| `ConversationStore` | History + live merge, optimistic sends, queue, approvals, questions | `generation` for the open lifecycle, `TimelineItem[]`, `LivePreview`, composer/delivery, `QueueView`, `ApprovalItem[]`, `QuestionsView` |
-| `SessionManagementStore` | Active catalog/model, session-keyed inspection (details/model), Agents, create/fork/select, retained mutation outcome | `ModelCatalogView`, `ModelPickerView`, `EffectiveModelView`, `inspection` details/model projection, session detail/Agents, mutation states, `retained_mutation` |
+| `ConversationStore` | History + live merge, optimistic sends, queue, approvals, questions, the instance-level running-delivery preference, the page's cross-store display fields | `generation` for the open lifecycle, `TimelineItem[]`, `LivePreview`, composer/delivery (including the effective running/idle modes), resolved `title`/`workspace_name`/`is_multi_agent`/`can_fork`, `QueueView`, `ApprovalItem[]`, `QuestionsView` |
+| `SessionManagementStore` | Active catalog/model, session-keyed inspection (display/details/model), Agents, create/fork/select, retained mutation outcome | `ModelCatalogView`, `ModelPickerView`, `EffectiveModelView`, `inspection` display/details/model projection, session detail/Agents, mutation states, `retained_mutation` |
 | `AttachmentStore` | Verified downloads, export outcome and described metadata | `AttachmentTransfer[]` with progress and verified result, attachment descriptors |
-| `DiagnosticsStore` | Redacted capture and export | exact document text/bytes, Host report, capture id, sizes, export path |
+| `DiagnosticsStore` | Redacted capture and export | exact document text/bytes, the structured summary projected from the same captured facts, Host report, capture id, sizes, export path |
+
+`SessionListStore` also owns the instance-scoped create-sheet seed. A confirmed
+create records the request's `(agent_id, cwd)` for that Host in the instance's
+own SQLite cache (`session_create_preferences`), and the snapshot projects
+`create_agent_id`, `create_cwd` and `create_cwd_explicit_default`. The
+remembered Agent is projected only while the Host still lists it, the directory
+falls back to the recent-workspace suggestion, and an explicit "Use Agent
+default" stays distinct from having no memory. Shells render this projection
+instead of keeping a global preference of their own.
+
+The same snapshot carries the whole session-list display projection, so a shell
+never re-groups or re-orders rows: `SessionRow.pinned` marks the pinned active
+section (rows are already sorted active-first), `agent_chips` is the
+Multi-Agent filter row (the synthetic All chip keeps the stable
+`sessions.filter.all` id and leaves its label to shell localization),
+`project_sections` is the Projects-mode section list (`projects.all` for one
+flat section, one section per checked Agent, `projects.other` for workspaces
+whose Agent is not in the catalog), `recent_workspaces` is one deduplicated and
+capped ordering per checked Agent for the create sheet, and
+`connection_presentation` is the single connection badge. The badge is the one
+display field that joins the shell store (Host monitor state), so Core
+reconciles it once per transition after every store applied its change and
+bumps the session-list revision only when the projected badge changes.
 
 `SessionManagementStore` recomputes the model picker from the catalog and the
 passive session model, so the "default effort is really `high`" class of bug is
@@ -143,11 +208,67 @@ slot, independent of the active open conversation's scope, so inspecting
 another session never displaces the composer's model or selection and no
 shell-side restoration is needed.
 
+Page snapshots are self-sufficient. The timeline screen used to join the open
+conversation with the session list (`is_multi_agent`, the row's workspace
+folder and Agent name), the management snapshot (the detail read's title) and
+the shell (the persisted last-session title, Host status). Core now resolves
+those fields on every transition and folds them into `ConversationSnapshot`:
+`title`, `workspace_name`, `is_multi_agent` and `can_fork`, with the same
+precedence the shell applied (visible switcher row, then the detail read, then
+the persisted last session). The details sheet likewise used to join
+`sessionRows` + `inspection` + `hosts` + `agents`; `AppSessionInspection.display`
+now carries the resolved title, Host name, Agent name/origin, working
+directory, instance/parent identity, status and timestamps. Both projections
+are reconciled once per transition like the connection badge, and the store
+granularity is unchanged: each page store still publishes only its own
+snapshot.
+
+## Timeline display markers
+
+`ConversationSnapshot.timeline` stays the raw merged history/live/optimistic
+sequence: Core never folds work steps or reorders rows for a shell, so the CLI
+JSON contract keeps the source order and toggling reasoning visibility needs no
+Core round trip. Core projects the one pure semantic marker the transcript
+needs: `TimelineItem.is_work_only` is true for a tool row, or for an assistant
+message whose blocks are all reasoning/tool steps. That keeps iOS, Android and
+the CLI on one classification rule; iOS folds a run of those items into a
+single work-step disclosure and reads the marker instead of re-deriving it.
+
+`turn_end` is deliberately not projected. It is a property of the folded
+display sequence (a committed assistant row followed by a visible user row) and
+of the live tail (`running` and an empty live preview), and the 5-minute time
+divider baseline is the previous *visible* entry, which depends on the UI-only
+`reasoningVisible` state. Those decisions stay in the shell display builder so
+Core never stores a prefolding that would go stale when reasoning visibility
+changes.
+
+## Typed classifications
+
+A shell never reconstructs a business classification from a string. The
+projection carries typed enums for the classifications shells used to derive
+themselves: `InstanceServiceKind`, `InstanceAccountState`,
+`InstanceDeviceAccess`, `HostConnectionState`, `CloudHostAccess`,
+`CloudClientDeviceState`, `AgentAvailability`, `RetainedMutationKind` and
+`RetainedOperationKind`. The Cloud directory's access rule is one Core
+function, `CloudHostAccess::classify`; the store projection applies it to every
+row, so iOS, Android and the CLI cannot drift.
+
+This is the Expand phase of Expand & Contract. Both mobile shells now read the
+typed projection only (iOS since ARCH-09, Android's bridge in the same change),
+so no permission or connection decision parses a legacy string. The legacy
+string fields (`ShellSnapshot.service`/`account_state`/`device_access`,
+`HostRow.connection_state`, `CloudDirectoryHostEntry.enrollment_state`/
+`device_access`, and the retained-operation `kind`) stay in the snapshot
+because `whalerein app --json` exposes them as the versioned CLI contract
+(`whalerein/app-state/v1`); removing them would break that contract. They are
+deprecated for shell reads and may only be dropped together with a CLI schema
+version bump.
+
 ## Policies
 
 | Policy | Decision |
 | --- | --- |
-| Delivery | Queue first when advertised; start-if-idle only while idle; steer only when advertised; a legacy peer gets queue + idle send, never steer. |
+| Delivery | Queue first when advertised; start-if-idle only while idle; steer only when advertised; a legacy peer gets queue + idle send, never steer. The effective running mode is the instance's configured running preference when the source advertises it, else the source's projected default, else queue; the effective idle mode is start-if-idle when advertised, else the projected default, else queue. Both rules live in `policy` and are read by the projection and `ResendMessage`. |
 | Effective effort | An explicit choice wins; otherwise the model's catalog `default_effort`. |
 | Catalog fingerprint | Stable structural identity; a selection is rejected as `stale_catalog` when the loaded catalog no longer contains it. |
 | Timeline merge | Committed items ordered by authored time; optimistic items stay last; reconciliation prefers the committed `delivery_id`, then identical user text. |
@@ -192,6 +313,10 @@ above:
   `ExportDiagnostics`;
 - `RecoverRetainedSend` (Settings/reconnect paths without an open
   conversation) and `ReadHistoryMessage` (one exact scoped reference);
+- `SetDefaultRunningDelivery` (the shell forwards the preference it read from
+  its own configuration; unscoped, so it applies with no open conversation) and
+  `ResendMessage` (Core picks the delivery mode, replaces the failed row only
+  after a queued send is accepted, and restores a lost draft);
 - `LoadCachedMessageCount` for cold-launch routing evidence;
 - `LoadRetainedOperations`, `RecoverPendingCommand`, `DescribeAttachment` and
   every session-management read.
@@ -212,14 +337,49 @@ Cloud is a section of the shell projection rather than a seventh store:
 `ShellSnapshot.cloud` carries the pending native sign-in attempt, the verified
 account, the local sign-out state, the current app session, the account app
 sessions, the computer directory and a scoped `AppError`. Every Cloud intent is
-an `AppAction` (`CloudAuthStart`, `CloudAuthStartAndroid`, `CloudAuthRecover`,
-`CloudAuthComplete`, `CloudAuthCancel`, `RefreshCloudAccount`, `CloudSignOut`,
-`CloudAccountSessions`, `CloudRevokeSession`, `CloudRevokeAllSessions`,
-`CloudDirectory`, `ConnectCloud`, `RevokeCloudHost`). The Rust controller calls
-`CoreBackend`, applies the transition and decides when a revoked or expired
-session clears the local account, when a remote sign-out stays pending, and
-when a confirmed connect refreshes the directory. Attempt identity, PKCE
-material and credentials never leave Core.
+an `AppAction` (`CloudAuthStartFromInstance`, `CloudAuthStart`,
+`CloudAuthStartAndroid`, `CloudAuthRecover`, `CloudAuthComplete`,
+`CloudAuthCancel`, `RefreshCloudAccount`, `CloudSignOut`, `CloudAccountSessions`,
+`CloudRevokeSession`, `CloudRevokeAllSessions`, `CloudDirectory`,
+`CloudRevokeDevice`, `CloudRemoveHost`, `ConnectCloud`, `RevokeCloudHost`). The Rust controller
+calls `CoreBackend`, applies the transition and decides when an expired session
+clears the local account, when a remote sign-out stays pending, and when a
+confirmed connect refreshes the directory. Attempt identity, PKCE material and
+credentials never leave Core.
+
+`CloudAuthStartFromInstance` carries no environment: Core reads the opened
+instance's configured Cloud environment, validates it and projects it into
+`CloudSnapshot.environment`, so an iOS shell never hard-codes `"production"`.
+`CloudAuthStart { environment }` and `CloudAuthStartAndroid { environment }`
+stay for clients that still pass one explicitly, and Core's
+`cloud_auth_complete` remains the only OAuth `state` validator.
+
+Beyond the records themselves, `CloudSnapshot` projects the Cloud *decisions*
+a shell would otherwise re-derive:
+
+- `phase` (`CloudPhase`: `signed_out`, `starting`, `signed_in`, `ending`) is
+  the typed lifecycle state of the store identity; `logout_pending`
+  distinguishes an `ending` account whose remote sign-out still needs
+  confirmation.
+- `directory_fresh` is set only by a directory read that belonged to the
+  current account and was the newest read when it settled. A stale or failed
+  read leaves the retained rows visible but clears the flag, so shells gate
+  Host actions on it instead of tracking their own freshness.
+- `landing` (`CloudLandingAction`) is the one rule
+  `CloudLandingAction::classify` over a projected directory: exactly one online
+  computer with a confirmed grant opens directly, one pairing-eligible
+  computer connects through Core, and every other shape (zero or several online
+  computers, or a sole online computer that is unavailable — including an
+  unrecognized wire value) shows the picker. Shells perform the projected
+  action only while `directory_fresh` is set.
+- `removal_retry` (`CloudDeviceRemovalRetry` with `waiting`/`connecting`) is
+  the device-quota connect retry Core owns end to end: a `ConnectCloud` failure
+  on the workspace device quota remembers the computer, and a confirmed
+  `CloudRevokeDevice` retries that connect once under an account-generation
+  fence. The shell renders the block and issues only the removal.
+
+These fields are additive to the mobile contract; Android and the headless CLI
+keep rendering the same actions and records.
 
 ## Pairing domain
 
@@ -227,11 +387,23 @@ Pairing is a section of the shell projection rather than a seventh store:
 `ShellSnapshot.pairing` carries the pending prompt (`AppPairingPrompt` with the
 normalized fingerprint, the advisory directory preview and the 120 s decision
 deadline) and the terminal `AppPairingOutcome` (confirmed Host or stable
-failure code). Three actions own the flow: `PairingStart`, `PairingDecide` and
-`PairingCancel`.
+failure code). `AppPairingOutcome.failure` is the typed `PairingFailure`
+classification shells render; `code` stays as the legacy stable token for
+clients that still classify it. Four actions own the flow: `PairingSubmit`
+(shell-facing; Core owns the invitation grammar), `PairingStart` (retained for
+Android's invitation entry point), `PairingDecide` and `PairingCancel`.
+
+`PairingSubmit { uri }` parses the invitation grammar — `whalerein:` links,
+`https`/`http` links whose path names the pairing route, the `access`/`token`
+query parameters, the token charset and length, and the optional `exp`
+deadline — and publishes a parse failure as a terminal outcome with a typed
+failure instead of returning a dispatch error. A valid URI starts the same
+generation-fenced attempt as `PairingStart`; a submission while an attempt is
+open reports `conflict`. Parsing is side-effect free and does not replace the
+strict versioned wire parser inside the pairing facade.
 
 Core's `connect_standalone` takes a synchronous decision callback, so dispatch
-cannot run it inline. `PairingStart` starts a generation-fenced attempt task
+cannot run it inline. `PairingStart`/`PairingSubmit` start a generation-fenced attempt task
 that hands the confirmed prompt to the shell through a channel, and
 `PairingDecide` answers that prompt through a second channel. Dispatch returns
 before the callback runs, and the task applies the prompt and terminal outcome

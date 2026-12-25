@@ -6,12 +6,13 @@ use crate::api::{SessionList, SessionListRequest, SourceAvailability, SourceInst
 
 use crate::app_state::error::AppError;
 use crate::app_state::policy::{
-    project_workspace_summaries, session_list_empty_reason, session_status, sort_session_rows,
-    suggested_create_cwd,
+    project_agent_chips, project_project_sections, project_recent_workspaces,
+    project_workspace_summaries, resolve_create_seed, session_connection_presentation,
+    session_list_empty_reason, session_status, sort_session_rows, suggested_create_cwd,
 };
 use crate::app_state::snapshot::{
-    SessionListAgentSummary, SessionListDisplayState, SessionListEmptyReason, SessionListSnapshot,
-    SessionRow, SessionStatus, WorkspaceSummaryView,
+    HostRow, SessionConnectionPresentation, SessionListAgentSummary, SessionListDisplayState,
+    SessionListEmptyReason, SessionListSnapshot, SessionRow, SessionStatus, WorkspaceSummaryView,
 };
 use crate::app_state::stores::op_fence::{OpFence, OpToken};
 
@@ -47,6 +48,14 @@ pub(crate) struct SessionListStore {
     has_more: bool,
     loading_more: bool,
     archived_count: u32,
+    /// Remembered create-sheet `(agent_id, cwd)` for this Host, read from the
+    /// instance cache. Empty strings mean "not chosen".
+    create_preference: Option<(String, String)>,
+    /// Connection badge for this Host. It depends on the shell store's Host
+    /// connection state, so it is refreshed by
+    /// [`crate::app_state::stores::AppState::reconcile_session_list_connection`]
+    /// on every transition and bumped only when the projected value changes.
+    connection_presentation: SessionConnectionPresentation,
 }
 
 impl SessionListStore {
@@ -84,6 +93,18 @@ impl SessionListStore {
                 .count() as u32;
         }
         let empty_reason = self.empty_reason(rows.len());
+        let suggested_cwd = suggested_create_cwd(&self.workspaces);
+        // With no recent workspace there is no suggestion to fall back to, so a
+        // fresh Host keeps the Agent default instead of inventing a directory.
+        let suggested_seed = (!self.workspaces.is_empty()).then_some(suggested_cwd.as_str());
+        let create_seed = resolve_create_seed(
+            self.create_preference
+                .as_ref()
+                .map(|(agent_id, cwd)| (agent_id.as_str(), cwd.as_str())),
+            &agents,
+            suggested_seed,
+        );
+        let is_multi_agent = agents.len() > 1;
         SessionListSnapshot {
             revision: self.revision,
             host_id: self.host_id.clone(),
@@ -91,7 +112,16 @@ impl SessionListStore {
             error: self.error.clone(),
             rows,
             workspaces: self.workspaces.clone(),
-            is_multi_agent: agents.len() > 1,
+            is_multi_agent,
+            agent_chips: project_agent_chips(&agents, self.agent_filter.as_deref(), is_multi_agent),
+            project_sections: project_project_sections(
+                &self.workspaces,
+                &agents,
+                is_multi_agent,
+                self.agent_filter.as_deref(),
+            ),
+            recent_workspaces: project_recent_workspaces(&self.workspaces, &agents),
+            connection_presentation: self.connection_presentation.clone(),
             agents,
             agent_filter: self.agent_filter.clone(),
             cwd_filter: self.cwd_filter.clone(),
@@ -103,7 +133,31 @@ impl SessionListStore {
             shows_archived: self.shows_archived,
             archived_count: self.archived_count,
             empty_reason,
-            suggested_create_cwd: suggested_create_cwd(&self.workspaces),
+            suggested_create_cwd: suggested_cwd,
+            create_agent_id: create_seed.agent_id,
+            create_cwd: create_seed.cwd,
+            create_cwd_explicit_default: create_seed.explicit_default,
+        }
+    }
+
+    /// Refresh the connection badge from the selected Host's current monitor
+    /// state.
+    ///
+    /// The badge joins the shell store's Host connection state with this list's
+    /// inventory state, so Core reconciles it once per transition instead of
+    /// letting each shell recompute the join. A revision bump only happens when
+    /// the projected badge actually changes.
+    pub(crate) fn reconcile_host_connection(&mut self, host: Option<&HostRow>) {
+        let next = session_connection_presentation(
+            host,
+            self.showing_cached,
+            self.display_state,
+            self.error.is_some(),
+            &self.agents,
+        );
+        if next != self.connection_presentation {
+            self.connection_presentation = next;
+            self.bump();
         }
     }
 
@@ -137,8 +191,52 @@ impl SessionListStore {
             .filter(|row| row.host_id == host_id)
     }
 
+    /// Resolve one row exactly as the session switcher currently shows it.
+    ///
+    /// Applies the same Agent/workspace/query/archive filters as
+    /// [`Self::snapshot`], so a page projection that mirrors a visible row never
+    /// disagrees with the row the user opened.
+    pub(crate) fn visible_row(&self, host_id: &str, session_id: &str) -> Option<&SessionRow> {
+        self.rows.iter().find(|row| {
+            row.host_id == host_id
+                && row.session_id == session_id
+                && row.matches_filters(
+                    self.agent_filter.as_deref(),
+                    self.cwd_filter.as_deref(),
+                    &self.query,
+                    self.shows_archived,
+                )
+        })
+    }
+
+    /// Whether the loaded list describes a Multi-Agent Host.
+    pub(crate) fn is_multi_agent(&self) -> bool {
+        self.agents.len() > 1
+    }
+
     pub(crate) fn host_id(&self) -> &str {
         &self.host_id
+    }
+
+    /// Project the Host's remembered create-sheet choice.
+    ///
+    /// A preference only applies while the list is scoped to its Host, so a
+    /// late read from a Host switch can never seed the next Host's sheet.
+    /// `None` clears any remembered choice when the cache authoritatively has
+    /// no row; callers skip this call when the read itself failed.
+    pub(crate) fn apply_create_preference(
+        &mut self,
+        host_id: &str,
+        preference: Option<(&str, &str)>,
+    ) {
+        if self.host_id != host_id {
+            return;
+        }
+        let next = preference.map(|(agent_id, cwd)| (agent_id.to_owned(), cwd.to_owned()));
+        if self.create_preference != next {
+            self.create_preference = next;
+            self.bump();
+        }
     }
 
     /// Whether the active list is degraded (failed, showing cached rows, or
@@ -195,9 +293,11 @@ impl SessionListStore {
             self.workspaces.clear();
             self.agents.clear();
             self.archived_count = 0;
+            self.create_preference = None;
             // Agent ids are Host-scoped; project and search filters are not.
             self.agent_filter = None;
             self.cwd_filter = None;
+            self.connection_presentation = SessionConnectionPresentation::default();
             self.host_id = host_id.to_owned();
         }
         self.display_state = if self.rows.is_empty() {
@@ -379,6 +479,8 @@ impl SessionListStore {
         self.has_more = false;
         self.loading_more = false;
         self.archived_count = 0;
+        self.create_preference = None;
+        self.connection_presentation = SessionConnectionPresentation::default();
         self.bump();
     }
 
@@ -777,6 +879,17 @@ mod tests {
             next_cursor: None,
             archived_count: 0,
             workspaces: Vec::new(),
+        }
+    }
+
+    fn workspace(cwd: &str, instance_id: &str) -> crate::api::WorkspaceSummary {
+        crate::api::WorkspaceSummary {
+            cwd: cwd.into(),
+            name: cwd.rsplit('/').next().unwrap_or(cwd).to_owned(),
+            instance_id: instance_id.into(),
+            session_count: 1,
+            active_count: 0,
+            latest_updated_at_unix_ms: 1,
         }
     }
 
@@ -1437,5 +1550,302 @@ mod tests {
         assert_eq!(snapshot.rows[0].agent_name.as_deref(), Some("Codex"));
         assert_eq!(snapshot.rows[1].agent_origin.as_deref(), Some("dsh"));
         assert_eq!(snapshot.rows[1].workspace_name.as_deref(), Some("dsh"));
+    }
+
+    #[test]
+    fn create_seed_prefers_the_loaded_preference_over_the_workspace_fallback() {
+        let mut store = SessionListStore::default();
+        let token = store.begin_load("host");
+        store.apply_page(
+            token,
+            "host",
+            &SessionList {
+                sessions: vec![
+                    summary("a", "/work/alpha/a", 10, false),
+                    summary("b", "/work/alpha/b", 20, false),
+                ],
+                source: "remote".into(),
+                complete: true,
+                next_cursor: None,
+                archived_count: 0,
+                workspaces: vec![
+                    workspace("/work/alpha/a", "agent-1"),
+                    workspace("/work/alpha/b", "agent-2"),
+                ],
+            },
+            &HashMap::new(),
+            &[
+                agent("agent-1", "DSH", true),
+                agent("agent-2", "Codex", true),
+            ],
+            false,
+        );
+        // With no remembered choice the recent-workspace parent is suggested.
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.create_agent_id, None);
+        assert_eq!(snapshot.create_cwd.as_deref(), Some("/work/alpha/"));
+        assert!(!snapshot.create_cwd_explicit_default);
+
+        store.apply_create_preference("host", Some(("agent-2", "/work/beta")));
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.create_agent_id.as_deref(), Some("agent-2"));
+        assert_eq!(snapshot.create_cwd.as_deref(), Some("/work/beta"));
+        assert!(!snapshot.create_cwd_explicit_default);
+
+        // A remembered Agent that the projected rows no longer describe is
+        // dropped, while the directory choice survives.
+        store.apply_create_preference("host", Some(("agent-retired", "/work/beta")));
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.create_agent_id, None);
+        assert_eq!(snapshot.create_cwd.as_deref(), Some("/work/beta"));
+    }
+
+    #[test]
+    fn an_explicit_agent_default_is_distinct_from_no_memory() {
+        let mut store = SessionListStore::default();
+        let token = store.begin_load("host");
+        store.apply_page(
+            token,
+            "host",
+            &SessionList {
+                sessions: vec![summary("a", "/work/alpha", 10, false)],
+                source: "remote".into(),
+                complete: true,
+                next_cursor: None,
+                archived_count: 0,
+                workspaces: vec![workspace("/work/alpha", "agent-1")],
+            },
+            &HashMap::new(),
+            &[agent("agent-1", "DSH", true)],
+            false,
+        );
+        assert!(!store.snapshot().create_cwd_explicit_default);
+        store.apply_create_preference("host", Some(("agent-1", "")));
+        let snapshot = store.snapshot();
+        assert!(snapshot.create_cwd_explicit_default);
+        assert_eq!(snapshot.create_agent_id.as_deref(), Some("agent-1"));
+        // The directory still suggests the recent-workspace parent for the
+        // custom path row; only the flag tells the shell to pick Agent default.
+        assert_eq!(snapshot.create_cwd.as_deref(), Some("/work/"));
+    }
+
+    #[test]
+    fn create_preferences_are_host_scoped_and_reset_with_the_identity() {
+        let mut store = SessionListStore::default();
+        let token = store.begin_load("host");
+        store.apply_create_preference("other-host", Some(("agent-1", "/work/x")));
+        assert_eq!(store.snapshot().create_agent_id, None);
+        store.apply_page(
+            token,
+            "host",
+            &list(Vec::new(), "remote", true),
+            &HashMap::new(),
+            &[agent("agent-1", "DSH", true)],
+            false,
+        );
+        store.apply_create_preference("host", Some(("agent-1", "/work/x")));
+        assert_eq!(store.snapshot().create_agent_id.as_deref(), Some("agent-1"));
+        // A Host switch drops the previous Host's remembered choice until the
+        // new Host's cache preference is applied.
+        store.begin_load("host-2");
+        assert_eq!(store.snapshot().create_agent_id, None);
+        assert!(!store.snapshot().create_cwd_explicit_default);
+
+        let token = store.begin_load("host");
+        store.apply_page(
+            token,
+            "host",
+            &list(Vec::new(), "remote", true),
+            &HashMap::new(),
+            &[agent("agent-1", "DSH", true)],
+            false,
+        );
+        store.apply_create_preference("host", Some(("agent-1", "/work/x")));
+        store.reset_identity();
+        assert_eq!(store.snapshot().create_agent_id, None);
+        assert!(!store.snapshot().create_cwd_explicit_default);
+    }
+
+    #[test]
+    fn rows_carry_the_pinned_flag_and_display_sections() {
+        let mut store = SessionListStore::default();
+        let token = store.begin_load("host");
+        let mut running = summary("running", "/work/alpha", 5, false);
+        running.running = true;
+        running.instance_id = "agent-1".into();
+        let mut confirming = summary("confirm", "/work/beta", 6, false);
+        confirming.needs_confirmation = true;
+        confirming.instance_id = "agent-2".into();
+        let mut idle = summary("idle", "/work/alpha", 7, false);
+        idle.instance_id = "agent-1".into();
+        store.apply_page(
+            token,
+            "host",
+            &SessionList {
+                sessions: vec![running, confirming, idle],
+                source: "remote".into(),
+                complete: true,
+                next_cursor: None,
+                archived_count: 0,
+                workspaces: vec![
+                    workspace("/work/alpha", "agent-1"),
+                    workspace("/work/beta", "agent-2"),
+                ],
+            },
+            &HashMap::new(),
+            &[
+                agent("agent-1", "DSH", true),
+                agent("agent-2", "Codex", false),
+            ],
+            false,
+        );
+
+        let snapshot = store.snapshot();
+        // Pinned rows are exactly the running and needs-confirmation rows, and
+        // Core's order already puts them first.
+        assert_eq!(
+            snapshot
+                .rows
+                .iter()
+                .map(|row| (row.session_id.as_str(), row.pinned))
+                .collect::<Vec<_>>(),
+            vec![("confirm", true), ("running", true), ("idle", false)]
+        );
+        assert_eq!(
+            snapshot
+                .agent_chips
+                .iter()
+                .map(|chip| (chip.id.as_str(), chip.is_selected))
+                .collect::<Vec<_>>(),
+            vec![
+                ("sessions.filter.all", true),
+                ("agent-1", false),
+                ("agent-2", false)
+            ]
+        );
+        assert_eq!(
+            snapshot
+                .project_sections
+                .iter()
+                .map(|section| section.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["agent-1", "agent-2"]
+        );
+        assert_eq!(snapshot.recent_workspaces[0].agent_id, None);
+
+        // Both derivations recompute on every list transition: a selected
+        // Agent filter selects its chip and flattens the project sections.
+        assert!(store.set_agent_filter(Some("agent-1")));
+        let snapshot = store.snapshot();
+        assert_eq!(
+            snapshot
+                .agent_chips
+                .iter()
+                .map(|chip| (chip.id.as_str(), chip.is_selected))
+                .collect::<Vec<_>>(),
+            vec![
+                ("sessions.filter.all", false),
+                ("agent-1", true),
+                ("agent-2", false)
+            ]
+        );
+        assert_eq!(snapshot.project_sections.len(), 1);
+        assert_eq!(snapshot.project_sections[0].id, "projects.all");
+        // The local workspace summary is reprojected from the filtered rows, so
+        // only the filtered Agent's workspace remains.
+        assert_eq!(
+            snapshot.project_sections[0]
+                .projects
+                .iter()
+                .map(|project| project.cwd.as_str())
+                .collect::<Vec<_>>(),
+            vec!["/work/alpha"]
+        );
+        assert_eq!(
+            snapshot
+                .rows
+                .iter()
+                .map(|row| row.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["running", "idle"]
+        );
+        // A search narrows the visible rows but never changes the chips.
+        assert!(store.set_query("idle"));
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.rows.len(), 1);
+        assert_eq!(snapshot.agent_chips.len(), 3);
+    }
+
+    #[test]
+    fn connection_presentation_reconciles_from_the_host_and_bumps_only_on_change() {
+        use crate::app_state::snapshot::{HostConnectionState, SessionConnectionPresentation};
+
+        let host_row = |state: HostConnectionState| HostRow {
+            host_id: "host".into(),
+            display_name: "Host".into(),
+            fingerprint: String::new(),
+            access_origin: None,
+            online: true,
+            protocol_version: 1,
+            agent_count: 1,
+            summary_stale: false,
+            connection_state: Some(state.as_wire().to_owned()).filter(|wire| !wire.is_empty()),
+            connection: state,
+            connection_code: None,
+            authority_lost: false,
+            connection_since_unix_ms: 0,
+            paired_locally: true,
+            in_cloud_directory: false,
+        };
+
+        let mut store = SessionListStore::default();
+        // Before any Host evidence arrives the badge reports the opening sync.
+        assert_eq!(
+            store.snapshot().connection_presentation,
+            SessionConnectionPresentation::Connecting
+        );
+        let revision = store.revision();
+        store.reconcile_host_connection(Some(&host_row(HostConnectionState::Connecting)));
+        assert_eq!(
+            store.snapshot().connection_presentation,
+            SessionConnectionPresentation::Connecting
+        );
+        assert_eq!(
+            store.revision(),
+            revision,
+            "an unchanged badge must not republish the list"
+        );
+
+        let token = store.begin_load("host");
+        store.apply_page(
+            token,
+            "host",
+            &list(vec![summary("a", "/w", 10, false)], "remote", true),
+            &HashMap::new(),
+            &[agent("agent", "DSH", true)],
+            false,
+        );
+        let revision = store.revision();
+        store.reconcile_host_connection(Some(&host_row(HostConnectionState::Connected)));
+        let snapshot = store.snapshot();
+        assert_eq!(
+            snapshot.connection_presentation,
+            SessionConnectionPresentation::Healthy {
+                agent_count: Some(1)
+            }
+        );
+        assert!(store.revision() > revision);
+
+        let revision = store.revision();
+        store.reconcile_host_connection(Some(&host_row(HostConnectionState::Connected)));
+        assert_eq!(store.revision(), revision);
+
+        // Losing the Host row resets the badge without dropping the list.
+        store.reconcile_host_connection(None);
+        assert_eq!(
+            store.snapshot().connection_presentation,
+            SessionConnectionPresentation::Connecting
+        );
+        assert_eq!(store.snapshot().rows.len(), 1);
     }
 }

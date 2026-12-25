@@ -129,6 +129,186 @@ pub fn validate_invitation(invitation: &str) -> AppResult<()> {
     Ok(())
 }
 
+/// One parsed Standalone pairing invitation.
+///
+/// The token is pairing material: this type never derives `Debug` over it. The
+/// invitation is a local parse result, not a projection, so it stays inside
+/// Core; shells render the confirmed prompt instead.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PairingInvitation {
+    /// Canonical Access origin the Host is reached through.
+    pub access_url: String,
+    /// Pairing token carried by the invitation.
+    pub token: String,
+    /// Advisory Host identity from the link, when present.
+    pub host_hint: Option<String>,
+    /// Invitation deadline in Unix milliseconds, when one was carried.
+    pub expires_at_unix_ms: Option<i64>,
+}
+
+impl std::fmt::Debug for PairingInvitation {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never print the token: pairing material must not reach logs.
+        formatter
+            .debug_struct("PairingInvitation")
+            .field("access_url", &self.access_url)
+            .field("token", &"<redacted>")
+            .field("host_hint", &self.host_hint)
+            .field("expires_at_unix_ms", &self.expires_at_unix_ms)
+            .finish()
+    }
+}
+
+/// Parse one raw invitation URI with the shell-facing invitation grammar.
+///
+/// Two shapes are accepted, matching the grammar the invitation links have
+/// always used:
+///
+/// * `whalerein://pair?access=<url>&token=<token>` application links, where the
+///   `access` query value is the Access origin and `token`/`host`/`exp` carry
+///   the invitation material;
+/// * `https`/`http` web links whose path contains `pair`, where the origin is
+///   the link itself (query and fragment stripped) and `token`/`host`/`exp`
+///   stay query parameters.
+///
+/// Query lookup is first-wins. `exp` is Unix seconds and must be in the future
+/// of `now_unix_ms`; a token must be at least eight characters from
+/// `[A-Za-z0-9._~-]`.
+///
+/// This parser is deliberately side-effect free. It does not replace the strict
+/// versioned wire parser in the pairing facade; it lets the shell projection
+/// report a typed parse failure without a dispatch error.
+pub fn parse_invitation(
+    raw: &str,
+    now_unix_ms: i64,
+) -> Result<PairingInvitation, crate::app_state::snapshot::PairingFailure> {
+    use crate::app_state::snapshot::PairingFailure;
+    use url::Url;
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(PairingFailure::Empty);
+    }
+    if trimmed.len() > MAX_INVITATION_BYTES {
+        return Err(PairingFailure::InvalidInput);
+    }
+    let url = Url::parse(trimmed).map_err(|_| PairingFailure::Malformed)?;
+    match url.scheme().to_ascii_lowercase().as_str() {
+        "whalerein" => parse_app_link(&url, now_unix_ms),
+        "https" | "http" => parse_web_link(&url, now_unix_ms),
+        _ => Err(PairingFailure::UnsupportedScheme),
+    }
+}
+
+fn parse_app_link(
+    url: &url::Url,
+    now_unix_ms: i64,
+) -> Result<PairingInvitation, crate::app_state::snapshot::PairingFailure> {
+    use crate::app_state::snapshot::PairingFailure;
+
+    let host = url.host_str().map(str::to_ascii_lowercase);
+    let path = url.path();
+    if host.as_deref() != Some("pair") && path != "/pair" && path != "pair" {
+        return Err(PairingFailure::Malformed);
+    }
+    let query = first_query_values(url);
+    let access = query
+        .get("access")
+        .filter(|value| !value.is_empty())
+        .ok_or(PairingFailure::InvalidAccessUrl)?;
+    let access_url = url::Url::parse(access).map_err(|_| PairingFailure::InvalidAccessUrl)?;
+    let scheme = access_url.scheme().to_ascii_lowercase();
+    if (scheme != "https" && scheme != "http") || access_url.host_str().is_none() {
+        return Err(PairingFailure::InvalidAccessUrl);
+    }
+    let token = query
+        .get("token")
+        .filter(|value| !value.is_empty())
+        .ok_or(PairingFailure::MissingToken)?;
+    finish_invitation(
+        access_url,
+        token,
+        query.get("host"),
+        query.get("exp"),
+        now_unix_ms,
+    )
+}
+
+fn parse_web_link(
+    url: &url::Url,
+    now_unix_ms: i64,
+) -> Result<PairingInvitation, crate::app_state::snapshot::PairingFailure> {
+    use crate::app_state::snapshot::PairingFailure;
+
+    if !url.path().to_ascii_lowercase().contains("pair") {
+        return Err(PairingFailure::Malformed);
+    }
+    let query = first_query_values(url);
+    let token = query
+        .get("token")
+        .filter(|value| !value.is_empty())
+        .ok_or(PairingFailure::MissingToken)?;
+    let mut base = url.clone();
+    base.set_query(None);
+    base.set_fragment(None);
+    if base.host_str().is_none() {
+        return Err(PairingFailure::InvalidAccessUrl);
+    }
+    finish_invitation(
+        base,
+        token,
+        query.get("host"),
+        query.get("exp"),
+        now_unix_ms,
+    )
+}
+
+fn finish_invitation(
+    access_url: url::Url,
+    token: &str,
+    host_hint: Option<&String>,
+    expiry: Option<&String>,
+    now_unix_ms: i64,
+) -> Result<PairingInvitation, crate::app_state::snapshot::PairingFailure> {
+    use crate::app_state::snapshot::PairingFailure;
+
+    let token_valid = token.len() >= 8
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~'));
+    if !token_valid {
+        return Err(PairingFailure::Malformed);
+    }
+    let expires_at_unix_ms = match expiry.map(String::as_str).filter(|value| !value.is_empty()) {
+        Some(raw) => {
+            let seconds: f64 = raw.parse().map_err(|_| PairingFailure::Malformed)?;
+            Some((seconds * 1000.0) as i64)
+        }
+        None => None,
+    };
+    if expires_at_unix_ms.is_some_and(|expires| expires <= now_unix_ms) {
+        return Err(PairingFailure::Expired);
+    }
+    Ok(PairingInvitation {
+        access_url: access_url.to_string(),
+        token: token.to_owned(),
+        host_hint: host_hint.filter(|hint| !hint.is_empty()).cloned(),
+        expires_at_unix_ms,
+    })
+}
+
+/// First-wins query lookup; unlike a multimap, a duplicate key keeps the first
+/// value, matching how invitation links have always been interpreted.
+fn first_query_values(url: &url::Url) -> HashMap<String, String> {
+    let mut values = HashMap::new();
+    for (name, value) in url.query_pairs() {
+        values
+            .entry(name.into_owned())
+            .or_insert_with(|| value.into_owned());
+    }
+    values
+}
+
 /// Validate the fingerprint a decision expects.
 ///
 /// The value is compared by Core against the confirmed Host fingerprint; a

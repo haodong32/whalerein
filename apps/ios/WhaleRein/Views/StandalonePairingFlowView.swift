@@ -113,10 +113,12 @@ struct StandalonePairingFlowView: View {
             ProgressView()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .accessibilityIdentifier("standalone.completed")
-        } else if model.prompt != nil {
+        } else if let prompt = model.prompt {
             PairingConfirmationView(
-                pairing: model.pairing,
+                prompt: prompt,
                 preflight: model.preflight,
+                isConfirming: model.isConfirming,
+                errorKey: model.errorKey,
                 queuedLinkKey: model.queuedLinkKey,
                 onConfirm: { Task { await model.confirm() } },
                 onDecline: { Task { await model.decline() } },
@@ -141,14 +143,17 @@ struct StandalonePairingFlowView: View {
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                directLinkEntryFlow
+                StandalonePairingLinkEntryView(
+                    model: model,
+                    cameraAuthorization: cameraAuthorization
+                )
             }
 
             // Over the live camera, show only one compact dark-glass action
             // (clipboard quick-use or Paste link) — never a two-button strip.
             if isLiveCamera {
                 VStack(spacing: 12) {
-                    notices
+                    StandalonePairingNoticesView(model: model)
                     if model.isClipboardPillVisible {
                         StandalonePairingClipboardPill {
                             Task { await model.useClipboard(PlatformPasteboard.string) }

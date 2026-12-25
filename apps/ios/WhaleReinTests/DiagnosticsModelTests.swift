@@ -6,6 +6,53 @@ import WhaleReinMobile
 @Suite("Diagnostics model")
 @MainActor
 struct DiagnosticsModelTests {
+    /// A capture fixture for decoration tests; the summary is Core's record.
+    private func capture(localHostRefs: [String: String]) -> DiagnosticsCapture {
+        DiagnosticsCapture(
+            text: "",
+            bytes: Data(),
+            localHostRefs: localHostRefs,
+            appVersion: "test",
+            summary: DiagnosticsSummaryView(
+                schema: nil,
+                capturedAtUnixMs: nil,
+                coreVersion: nil,
+                protocolVersion: nil,
+                address: nil,
+                hosts: [],
+                lastFailure: nil,
+                redactionFields: [],
+                fieldNames: []
+            )
+        )
+    }
+
+    @Test("the model publishes Core's structured summary instead of parsing the document")
+    func publishesCoreStructuredSummary() async throws {
+        let bridge = try AppStateBridge.scenario("sessions.multi-workspace")
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DiagnosticsModelTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = DiagnosticsModel(bridge: bridge, stagingDirectory: directory)
+
+        await model.load()
+
+        let capture = try #require(model.capture)
+        let summary = try #require(model.summary)
+        // The scenario document is not JSON: a summary can only come from
+        // Core's structured projection, never from shell-side parsing.
+        #expect(capture.text == "scenario report")
+        #expect(summary.schema == "whalerein/diagnostics/v1")
+        #expect(summary.capturedAtUnixMs == 1_700_000_500_000)
+        #expect(summary.coreVersion == "0.1.0")
+        #expect(summary.protocolVersion == nil)
+        #expect(summary.address == nil)
+        #expect(summary.hosts.map(\.label) == ["host-1"])
+        #expect(summary.hosts.map(\.connectionState) == ["connected"])
+        #expect(summary.lastFailure == nil)
+        #expect(summary.redactionFields == ["host"])
+    }
+
     @Test("a stale share completion does not clear a newer share sheet")
     func staleShareCompletionDoesNotClearNewerShare() async throws {
         let directory = FileManager.default.temporaryDirectory
@@ -60,14 +107,7 @@ struct DiagnosticsModelTests {
           }]
         }
         """)
-        let capture = DiagnosticsCapture(
-            text: "",
-            bytes: Data(),
-            localHostRefs: ["host-1": "host-cloud"],
-            redactionFields: [],
-            appVersion: "test",
-            coreVersion: "test"
-        )
+        let capture = capture(localHostRefs: ["host-1": "host-cloud"])
 
         let hosts = await bridge.diagnosticsLocalHosts(for: capture)
 
@@ -87,14 +127,7 @@ struct DiagnosticsModelTests {
           "cloud_directory_revoked": true
         }
         """)
-        let capture = DiagnosticsCapture(
-            text: "",
-            bytes: Data(),
-            localHostRefs: ["host-1": "local"],
-            redactionFields: [],
-            appVersion: "test",
-            coreVersion: "test"
-        )
+        let capture = capture(localHostRefs: ["host-1": "local"])
 
         let hosts = await bridge.diagnosticsLocalHosts(for: capture)
 

@@ -105,7 +105,7 @@ enum SettingsBucketFixtures {
     static let showcaseCanvas = CGSize(width: 393, height: 1200)
     static let showcaseStreamingCanvas = CGSize(width: 393, height: 720)
 
-    static let cloudAccount = CloudAccount(
+    static let cloudAccount = CloudAccountProfile(
         accountId: "account-fixture-07",
         email: "operator@whalerein.test",
         issuer: "https://login.whalerein.test/oidc",
@@ -132,6 +132,7 @@ enum SettingsBucketFixtures {
             agentCount: 1,
             summaryStale: false,
             connectionState: online ? "connected" : "offline",
+            connection: online ? .connected : .offline,
             connectionCode: nil,
             authorityLost: false,
             connectionSinceUnixMs: UInt64(SnapshotFixtures.fixedNow.timeIntervalSince1970 * 1000),
@@ -214,16 +215,26 @@ enum SettingsBucketFixtures {
 
     static func cloudModel(
         bridge: AppStateBridge,
-        account: CloudAccount?,
+        account: CloudAccountProfile?,
         logoutPending: Bool = false,
         isSigningOut: Bool = false
     ) -> CloudSignInModel {
+        // Core owns the Cloud projection, so the fixture stages the exact
+        // generated record the settings surface renders. The bridge parameter
+        // stays so every settings fixture uses one signature; this model
+        // performs no dispatch.
+        bridge.cloudProjectionOverride = {
+            OnboardingBucketFixtures.cloudSnapshot(
+                phase: account == nil ? .signedOut : .signedIn,
+                account: account,
+                logoutPending: logoutPending
+            )
+        }
         let model = CloudSignInModel(
-            service: bridge,
+            bridge: bridge,
             fence: CloudSignInFence(instanceId: "cloud-production", activationGeneration: 0)
         )
-        model.apply(.restored(account: account, logoutPending: logoutPending))
-        model.isSigningOut = isSigningOut
+        CloudModelTestSeam.stagePresentation(model, isSigningOut: isSigningOut)
         return model
     }
 
@@ -232,7 +243,7 @@ enum SettingsBucketFixtures {
     /// Cloud-mode settings sheet. `account == nil` renders the signed-out
     /// account row; the sign-out section only exists while signed in.
     static func cloudSettingsScreen(
-        account: CloudAccount?,
+        account: CloudAccountProfile?,
         logoutPending: Bool = false,
         isSigningOut: Bool = false,
         hosts: [HostRow]? = nil
@@ -342,7 +353,7 @@ enum SettingsBucketFixtures {
             configuration: configuration,
             activeInstance: configuration.activeInstance,
             usesFixtures: usesFixtures,
-            bridgeFactory: { _ in throw SessionServiceError(.unavailable) }
+            bridgeFactory: { _ in throw BootstrapError.bridgeUnavailable(.unavailable) }
         )
         return AppRuntime(
             environment: environment,

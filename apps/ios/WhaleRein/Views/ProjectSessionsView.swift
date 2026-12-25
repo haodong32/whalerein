@@ -29,7 +29,7 @@ struct ProjectSessionsView: View {
                 Section {
                     HStack(spacing: 10) {
                         Label(
-                            L10nKey.errorKey(for: AppStateBridge.appErrorCode(error.code)).key,
+                            error.code.errorKey.key,
                             systemImage: "exclamationmark.triangle"
                         )
                         .font(.footnote)
@@ -251,7 +251,7 @@ struct ProjectSessionsView: View {
 
     private var failureState: some View {
         let code = bridge.sessionList?.error
-            .map { AppStateBridge.appErrorCode($0.code) } ?? .internalError
+            .map { $0.code } ?? .internal
         return ContentUnavailableView {
             Label(L10nKey.commonError.key, systemImage: "exclamationmark.triangle")
         } description: {

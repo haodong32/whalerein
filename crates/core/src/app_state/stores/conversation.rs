@@ -103,6 +103,22 @@ struct Send {
     owns_turn: bool,
 }
 
+/// Cross-store display evidence for the open conversation.
+///
+/// The timeline screen renders one snapshot, so Core resolves the title,
+/// workspace folder and Multi-Agent flag the shell used to join from the
+/// session-list, management and shell stores. Refreshed once per transition by
+/// [`crate::app_state::stores::AppState::reconcile_conversation_display`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct ConversationDisplay {
+    /// Resolved navigation-bar title.
+    pub title: Option<String>,
+    /// Folder name of the working directory shown in the empty state.
+    pub workspace_name: Option<String>,
+    /// True when the Host exposes more than one Agent.
+    pub is_multi_agent: bool,
+}
+
 /// The session's executing turn, as far as this client can attribute it.
 #[derive(Debug, Clone, Default)]
 struct Turn {
@@ -125,6 +141,7 @@ pub(crate) struct ConversationStore {
     availability: ConversationAvailability,
     agent_name: Option<String>,
     agent_origin: Option<String>,
+    display: ConversationDisplay,
     capabilities: Option<SessionCapabilities>,
     turn: Turn,
     /// Submissions for the open conversation, in submission order. Terminal
@@ -132,6 +149,15 @@ pub(crate) struct ConversationStore {
     sends: Vec<Send>,
     interrupting: bool,
     selected_delivery: Option<AppDeliveryChoice>,
+    /// The instance's configured delivery mode while the Agent is running.
+    ///
+    /// Instance-level preference, not conversation state: it is owned by the
+    /// shell's configuration and forwarded through
+    /// `AppAction::SetDefaultRunningDelivery`. `open`, `close`, `pause` and
+    /// reconnect never reset it, and a full identity reset keeps it too: the
+    /// shell re-dispatches it on every bridge activation, so Core never reads
+    /// the shell's config file and the value is never stale after a reset.
+    default_running_delivery: AppDeliveryChoice,
     timeline: Vec<TimelineItem>,
     preview: LivePreview,
     draft: Option<String>,
@@ -159,6 +185,10 @@ pub(crate) struct ConversationStore {
     history_availability: HistoryAvailability,
     watch: WatchView,
     wait: WaitView,
+    /// The shell suspended live observation (app backgrounded). A foreground
+    /// resume or network recovery reattaches this session; it is cleared as soon
+    /// as a live observation or an explicit reopen takes over.
+    paused: bool,
     client_counter: u64,
 }
 
@@ -173,11 +203,13 @@ impl Default for ConversationStore {
             availability: ConversationAvailability::Live,
             agent_name: None,
             agent_origin: None,
+            display: ConversationDisplay::default(),
             capabilities: None,
             turn: Turn::default(),
             sends: Vec::new(),
             interrupting: false,
             selected_delivery: None,
+            default_running_delivery: AppDeliveryChoice::Queue,
             timeline: Vec::new(),
             preview: LivePreview::default(),
             draft: None,
@@ -197,6 +229,7 @@ impl Default for ConversationStore {
             history_availability: HistoryAvailability::Available,
             watch: WatchView::default(),
             wait: WaitView::default(),
+            paused: false,
             client_counter: 0,
         }
     }
@@ -413,7 +446,12 @@ impl ConversationStore {
         let mut history = self.history.clone();
         history.can_load_older =
             is_live && history.has_more && !history.loading && !history.window_capped;
-        let delivery = projection.delivery_selection(running, self.selected_delivery);
+        let delivery = projection.delivery_selection(
+            running,
+            self.selected_delivery,
+            self.default_running_delivery,
+        );
+        let can_fork = self.session.is_some() && composer.can_fork;
         ConversationSnapshot {
             revision: self.revision,
             generation: self.open_generation,
@@ -423,6 +461,10 @@ impl ConversationStore {
             availability: self.availability,
             agent_name: self.agent_name.clone(),
             agent_origin: self.agent_origin.clone(),
+            title: self.display.title.clone(),
+            workspace_name: self.display.workspace_name.clone(),
+            is_multi_agent: self.display.is_multi_agent,
+            can_fork,
             running,
             working,
             timeline: self.timeline.clone(),
@@ -526,6 +568,7 @@ impl ConversationStore {
         self.availability = ConversationAvailability::Live;
         self.agent_name = None;
         self.agent_origin = None;
+        self.display = ConversationDisplay::default();
         self.capabilities = None;
         self.turn = Turn::default();
         self.sends.clear();
@@ -554,6 +597,7 @@ impl ConversationStore {
             reconnecting: false,
         };
         self.wait = WaitView::default();
+        self.paused = false;
         self.bump();
     }
 
@@ -565,6 +609,7 @@ impl ConversationStore {
     }
 
     pub(crate) fn open_failed(&mut self, error: AppError) {
+        self.paused = false;
         self.status = LoadStatus::Failed;
         self.error = Some(error.clone());
         self.availability = availability_for_error(&error);
@@ -590,6 +635,17 @@ impl ConversationStore {
         }
     }
 
+    /// Replace the cross-store display evidence resolved for this conversation.
+    ///
+    /// Bumps only when the projected display actually changes, so an unrelated
+    /// transition never republishes the timeline.
+    pub(crate) fn set_display(&mut self, display: ConversationDisplay) {
+        if self.display != display {
+            self.display = display;
+            self.bump();
+        }
+    }
+
     /// Project a terminal availability transition while keeping any cached
     /// transcript visible.
     pub(crate) fn mark_unavailable(
@@ -597,6 +653,7 @@ impl ConversationStore {
         availability: ConversationAvailability,
         error: AppError,
     ) {
+        self.paused = false;
         self.availability = availability;
         self.error = Some(error.clone());
         self.stop_live_execution();
@@ -674,6 +731,7 @@ impl ConversationStore {
         self.end_turn();
         self.interrupting = false;
         self.preview = LivePreview::default();
+        self.paused = true;
         self.bump();
     }
 
@@ -681,6 +739,7 @@ impl ConversationStore {
     pub(crate) fn begin_reconnect(&mut self) -> Option<(SessionRef, u64)> {
         let session = self.session.clone()?;
         self.open_generation = self.open_generation.wrapping_add(1);
+        self.paused = false;
         self.availability = ConversationAvailability::Reconnecting;
         self.error = None;
         self.history.error = None;
@@ -737,7 +796,26 @@ impl ConversationStore {
         ) || self.status == LoadStatus::Failed
     }
 
+    /// Whether a foreground resume or a network recovery must reattach the open
+    /// conversation for `host_id`.
+    ///
+    /// Covers the shell-paused observation (the app was backgrounded) as well as
+    /// the recoverable offline states `needs_auto_reconnect` already retries. The
+    /// controller only calls this after confirming no live observation is
+    /// running, so `Reconnecting` here means "paused, waiting for a foreground
+    /// wake" rather than "reattach already in flight".
+    pub(crate) fn needs_resume_reconnect(&self, host_id: &str) -> bool {
+        let Some(session) = self.session.as_ref() else {
+            return false;
+        };
+        if session.host_id != host_id {
+            return false;
+        }
+        self.paused || self.needs_auto_reconnect(host_id)
+    }
+
     pub(crate) fn watch_ended(&mut self) {
+        self.paused = false;
         self.watch.ended = true;
         if matches!(
             self.availability,
@@ -766,6 +844,55 @@ impl ConversationStore {
             self.bump();
         }
         true
+    }
+
+    /// Record the instance's configured running-delivery preference.
+    ///
+    /// Any advertised choice is accepted: a preference the current source does
+    /// not offer is not an error, it just falls back through the delivery
+    /// policy. The revision changes only when the effective preference changes.
+    pub(crate) fn set_default_running_delivery(&mut self, delivery: AppDeliveryChoice) -> bool {
+        if self.default_running_delivery == delivery {
+            return false;
+        }
+        self.default_running_delivery = delivery;
+        self.bump();
+        true
+    }
+
+    pub(crate) fn default_running_delivery(&self) -> AppDeliveryChoice {
+        self.default_running_delivery
+    }
+
+    /// The persisted composer draft currently projected for the open session.
+    pub(crate) fn draft(&self) -> Option<&str> {
+        self.draft.as_deref()
+    }
+
+    pub(crate) fn draft_is_empty(&self) -> bool {
+        self.draft.as_deref().is_none_or(str::is_empty)
+    }
+
+    /// Whether `item_id` still names a locally failed optimistic row. Only such
+    /// a row may stand in for a resend's text; a committed row or another state
+    /// belongs to a different attempt.
+    pub(crate) fn is_local_failed_item(&self, item_id: &str) -> bool {
+        self.timeline
+            .iter()
+            .any(|item| item.item_id == item_id && item.state == ItemState::Failed)
+    }
+
+    /// Whether the timeline already owns an uncommitted bubble for `text`.
+    ///
+    /// A pending, failed or uncertain row still renders the text, so a failed
+    /// resend must not also copy it into the composer draft.
+    pub(crate) fn has_local_bubble_owning_text(&self, text: &str) -> bool {
+        self.timeline.iter().any(|item| {
+            matches!(
+                item.state,
+                ItemState::Pending | ItemState::Failed | ItemState::Uncertain
+            ) && text_of(item) == Some(text)
+        })
     }
 
     // -- live events --------------------------------------------------------
@@ -1101,6 +1228,7 @@ impl ConversationStore {
             self.watch.live = true;
             self.watch.ended = false;
             self.watch.reconnecting = false;
+            self.paused = false;
             return changed;
         }
         if self.availability != ConversationAvailability::Live
@@ -1115,6 +1243,7 @@ impl ConversationStore {
             self.watch.live = true;
             self.watch.ended = false;
             self.watch.reconnecting = false;
+            self.paused = false;
             self.history.error = None;
             if self.status == LoadStatus::Failed {
                 self.status = LoadStatus::Ready;
@@ -1710,18 +1839,22 @@ impl ConversationStore {
     }
 
     /// A quota block stopped this submission. The attempt fails with the typed
-    /// quota error, the composer text returns as the draft (unless the user has
-    /// already typed something newer) and the retry time is exposed.
+    /// quota error, `restore_text` returns as the draft when the caller still
+    /// owns it (unless the user has already typed something newer) and the
+    /// retry time is exposed. A resend passes `None`: its text comes from a
+    /// failed row, and the controller decides whether it also needs the draft.
     pub(crate) fn fail_send_quota(
         &mut self,
         client_id: &str,
         error: &AppError,
         retry_at_unix_ms: Option<u64>,
-        text: &str,
+        restore_text: Option<&str>,
     ) {
         self.fail_send(client_id, error);
-        if self.draft.is_none() {
-            self.set_draft(Some(text.to_owned()));
+        if let Some(text) = restore_text {
+            if self.draft.is_none() {
+                self.set_draft(Some(text.to_owned()));
+            }
         }
         self.quota = Some(QuotaState { retry_at_unix_ms });
         self.bump();
@@ -1854,6 +1987,7 @@ impl ConversationStore {
 
     pub(crate) fn close(&mut self) {
         self.open_generation = self.open_generation.wrapping_add(1);
+        self.paused = false;
         self.session = None;
         self.status = LoadStatus::Idle;
         self.error = None;
@@ -2286,6 +2420,54 @@ mod tests {
         ));
         store.discard_local_item("server-1");
         assert_eq!(store.snapshot().timeline.len(), 1);
+    }
+
+    #[test]
+    fn snapshot_projects_the_work_only_marker_without_folding_the_timeline() {
+        let mut store = opened();
+        let work_only = ConversationMessage {
+            message_id: "work-1".into(),
+            role: MessageRole::Assistant,
+            blocks: vec![crate::conversation::ContentBlock {
+                block_id: "work-1-r".into(),
+                content: Some(content_block::Content::Reasoning(
+                    content_block::ReasoningContent {
+                        text: "checking".into(),
+                    },
+                )),
+            }],
+            authored_at_unix_ms: 2,
+            delivery_id: None,
+        };
+        store.timeline.push(item_from_message(&work_only, None));
+        store.timeline.push(item_from_message(
+            &message("answer-1", "done", MessageRole::Assistant, 3),
+            None,
+        ));
+        store
+            .timeline
+            .push(optimistic_user_item("local-1", "next", 4));
+
+        let snapshot = store.snapshot();
+        let markers: Vec<bool> = snapshot
+            .timeline
+            .iter()
+            .map(|item| item.is_work_only)
+            .collect();
+        assert_eq!(
+            markers,
+            vec![true, false, false],
+            "every snapshot item carries the pure classification"
+        );
+        assert_eq!(
+            snapshot
+                .timeline
+                .iter()
+                .map(|item| item.item_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["work-1", "answer-1", "local-1"],
+            "the snapshot timeline keeps the raw unfolded order"
+        );
     }
 
     #[test]
@@ -4055,6 +4237,90 @@ mod tests {
         let snapshot = store.snapshot();
         assert_eq!(snapshot.delivery.selected, Some(AppDeliveryChoice::Queue));
         assert_eq!(snapshot.delivery.choices.len(), 2);
+    }
+
+    #[test]
+    fn delivery_projects_the_effective_running_and_idle_modes() {
+        let mut store = ConversationStore::default();
+        assert_eq!(
+            store.snapshot().delivery.running,
+            Some(AppDeliveryChoice::Queue),
+            "no source advertised yet: the native queue is the last resort"
+        );
+        store.open(&session());
+        store.apply_capabilities(
+            Some(SessionCapabilities {
+                delivery_modes: vec![
+                    "START_IF_IDLE".into(),
+                    "ENQUEUE_AFTER_RUN".into(),
+                    "STEER".into(),
+                ],
+                interrupt: true,
+                ..SessionCapabilities::default()
+            }),
+            false,
+        );
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.delivery.running, Some(AppDeliveryChoice::Queue));
+        assert_eq!(snapshot.delivery.idle, Some(AppDeliveryChoice::Send));
+
+        assert!(store.set_default_running_delivery(AppDeliveryChoice::Steer));
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.delivery.running, Some(AppDeliveryChoice::Steer));
+        assert_eq!(snapshot.delivery.idle, Some(AppDeliveryChoice::Send));
+        assert_eq!(
+            snapshot.delivery.selected,
+            Some(AppDeliveryChoice::Queue),
+            "the instance preference is not the user's explicit composer choice"
+        );
+    }
+
+    #[test]
+    fn default_running_delivery_survives_open_close_pause_and_reconnect() {
+        let mut store = opened();
+        assert_eq!(store.default_running_delivery(), AppDeliveryChoice::Queue);
+        assert!(store.set_default_running_delivery(AppDeliveryChoice::Steer));
+        let revision = store.revision();
+        assert!(
+            !store.set_default_running_delivery(AppDeliveryChoice::Steer),
+            "re-recording the same preference must not bump the revision"
+        );
+        assert_eq!(store.revision(), revision);
+
+        store.close();
+        assert_eq!(store.default_running_delivery(), AppDeliveryChoice::Steer);
+        store.open(&session());
+        store.apply_capabilities(
+            Some(SessionCapabilities {
+                delivery_modes: vec!["ENQUEUE_AFTER_RUN".into(), "STEER".into()],
+                interrupt: true,
+                ..SessionCapabilities::default()
+            }),
+            true,
+        );
+        assert_eq!(
+            store.snapshot().delivery.running,
+            Some(AppDeliveryChoice::Steer)
+        );
+        store.pause();
+        assert_eq!(store.default_running_delivery(), AppDeliveryChoice::Steer);
+        store.begin_reconnect();
+        assert_eq!(store.default_running_delivery(), AppDeliveryChoice::Steer);
+        assert_eq!(
+            store.snapshot().delivery.running,
+            Some(AppDeliveryChoice::Steer)
+        );
+        store.apply_capabilities(None, false);
+        assert_eq!(
+            store.snapshot().delivery.running,
+            Some(AppDeliveryChoice::Queue),
+            "a source that does not advertise steer falls back to its own default"
+        );
+        assert_eq!(
+            store.default_running_delivery(),
+            AppDeliveryChoice::Steer,
+            "the unsupported preference is retained, not rewritten"
+        );
     }
 
     #[test]

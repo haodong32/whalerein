@@ -3,10 +3,11 @@
 // workspace and computers appear after signing in on the desktop Hub.
 
 import SwiftUI
+import WhaleReinMobile
 
 struct CloudDirectoryView: View {
     let cloud: CloudSignInModel
-    let account: CloudAccount
+    let account: CloudAccountProfile
     let appState: AppStateBridge?
 
     /// One confirmation surface for both destructive directory actions: sign-out
@@ -14,7 +15,7 @@ struct CloudDirectoryView: View {
     /// prompts on one presentation path instead of chaining alert modifiers.
     private enum DirectoryPrompt: Identifiable {
         case signOut
-        case removeHost(CloudDirectoryHost)
+        case removeHost(CloudDirectoryHostEntry)
 
         var id: String {
             switch self {
@@ -38,16 +39,16 @@ struct CloudDirectoryView: View {
             .toolbar {
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button {
-                        Task { await cloud.refreshDirectory() }
+                        Task { await cloud.directory.refreshDirectory() }
                     } label: {
-                        if cloud.isRefreshingDirectory {
+                        if cloud.directory.isRefreshing {
                             ProgressView()
                                 .controlSize(.small)
                         } else {
                             Image(systemName: "arrow.clockwise")
                         }
                     }
-                    .disabled(cloud.isRefreshingDirectory)
+                    .disabled(cloud.directory.isRefreshing)
                     .accessibilityLabel(L10n.cloudRefresh.key)
                     .accessibilityIdentifier("cloud.refresh")
 
@@ -55,7 +56,7 @@ struct CloudDirectoryView: View {
                         Text(verbatim: account.email)
                         Divider()
                         Button {
-                            cloud.openDevicesSheet()
+                            cloud.directory.openDevicesSheet()
                         } label: {
                             Label(L10n.cloudManageDevices.key, systemImage: "iphone.and.arrow.forward")
                         }
@@ -95,7 +96,7 @@ struct CloudDirectoryView: View {
                     Button(L10n.commonCancel.key, role: .cancel) { prompt = nil }
                     Button(L10n.cloudHostRemove.key, role: .destructive) {
                         prompt = nil
-                        Task { await cloud.removeHost(host) }
+                        Task { await cloud.directory.removeHost(host) }
                     }
                 }
             } message: { active in
@@ -110,7 +111,7 @@ struct CloudDirectoryView: View {
 
     @ViewBuilder
     private var directoryContent: some View {
-        switch cloud.directory {
+        switch cloud.directory.state {
         case .loaded(let hosts):
             loadedList(hosts: hosts)
         case .idle, .loading:
@@ -128,10 +129,10 @@ struct CloudDirectoryView: View {
                     Text(L10n.cloudDirectoryEmptyBody.key)
                 } actions: {
                     Button(L10n.cloudRefresh.key) {
-                        Task { await cloud.refreshDirectory() }
+                        Task { await cloud.directory.refreshDirectory() }
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(cloud.isRefreshingDirectory)
+                    .disabled(cloud.directory.isRefreshing)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .accessibilityIdentifier("cloud.directory.empty")
@@ -144,10 +145,10 @@ struct CloudDirectoryView: View {
                     Text(L10nKey.errorKey(for: code).key)
                 } actions: {
                     Button(L10n.cloudRefresh.key) {
-                        Task { await cloud.refreshDirectory() }
+                        Task { await cloud.directory.refreshDirectory() }
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(cloud.isRefreshingDirectory)
+                    .disabled(cloud.directory.isRefreshing)
                     .accessibilityIdentifier("cloud.directory.retry")
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -167,7 +168,7 @@ struct CloudDirectoryView: View {
                             .foregroundStyle(.secondary)
                             .accessibilityIdentifier("cloud.logoutPending")
                     }
-                    if let errorKey = cloud.directoryErrorKey {
+                    if let errorKey = cloud.directory.errorKey {
                         Label(errorKey.key, systemImage: "exclamationmark.triangle.fill")
                             .font(.footnote)
                             .foregroundStyle(.red)
@@ -190,7 +191,7 @@ struct CloudDirectoryView: View {
         cloud.logoutPending || cloud.errorCode != nil
     }
 
-    private func loadedList(hosts: [CloudDirectoryHost]) -> some View {
+    private func loadedList(hosts: [CloudDirectoryHostEntry]) -> some View {
         let shortIdCounts = hosts.reduce(into: [String: Int]()) { counts, host in
             counts[host.shortHostId, default: 0] += 1
         }
@@ -201,8 +202,8 @@ struct CloudDirectoryView: View {
             .filter { $0.value > 1 }
             .keys
         )
-        let onlineHosts = hosts.filter(CloudSignInModel.isHostOnline)
-        let offlineHosts = hosts.filter { !CloudSignInModel.isHostOnline($0) }
+        let onlineHosts = hosts.filter(\.online)
+        let offlineHosts = hosts.filter { !$0.online }
 
         return List {
             if cloud.logoutPending {
@@ -214,7 +215,7 @@ struct CloudDirectoryView: View {
                 }
             }
 
-            if let errorKey = cloud.directoryErrorKey {
+            if let errorKey = cloud.directory.errorKey {
                 Section {
                     VStack(alignment: .leading, spacing: 10) {
                         Label(errorKey.key, systemImage: "exclamationmark.triangle.fill")
@@ -223,7 +224,7 @@ struct CloudDirectoryView: View {
                             .accessibilityIdentifier("cloud.error")
                         if cloud.errorCode == .deviceQuotaExceeded {
                             Button(L10n.cloudManageDevices.key) {
-                                cloud.openDevicesSheet()
+                                cloud.directory.openDevicesSheet()
                             }
                             .font(.footnote.weight(.medium))
                             .accessibilityIdentifier("cloud.error.manageDevices")
@@ -265,7 +266,7 @@ struct CloudDirectoryView: View {
                             } label: {
                                 Label(L10n.cloudHostRemove.key, systemImage: "trash")
                             }
-                            .disabled(cloud.removingHostId != nil)
+                            .disabled(cloud.directory.removingHostId != nil)
                         }
                     }
                 }
@@ -273,7 +274,7 @@ struct CloudDirectoryView: View {
         }
         .listStyle(.insetGrouped)
         .refreshable {
-            await cloud.refreshDirectory()
+            await cloud.directory.refreshDirectory()
         }
     }
 }

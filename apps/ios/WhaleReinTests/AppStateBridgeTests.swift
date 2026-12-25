@@ -196,7 +196,8 @@ final class AppStateBridgeTests: XCTestCase {
             attemptId: "attempt-1",
             clientId: nil,
             operationId: nil,
-            turnDurationMs: nil
+            turnDurationMs: nil,
+            isWorkOnly: true
         )
         bridge.apply(.messageCommitted(session: active, item: committedItem))
         XCTAssertEqual(bridge.live.tools.map(\.callId), ["call-2"])
@@ -226,6 +227,52 @@ final class AppStateBridgeTests: XCTestCase {
             "unsent work in progress",
             "resending a failed message must not destroy the user's current composer draft"
         )
+        XCTAssertNil(
+            bridge.conversation?.draft,
+            "Core-owned resend must not write a composer draft when the text stays in the transcript"
+        )
+    }
+
+    func testSetDefaultRunningDeliveryForwardsAndProjectsIntoCore() async throws {
+        let bridge = try AppStateBridge.scenario("conversation.running-tools")
+        var forwarded: [AppDeliveryChoice] = []
+        bridge.actionObserver = { action in
+            if case .setDefaultRunningDelivery(let delivery) = action {
+                forwarded.append(delivery)
+            }
+        }
+        defer { bridge.actionObserver = nil }
+
+        await bridge.setDefaultRunningDelivery(.steer)
+
+        XCTAssertEqual(forwarded, [.steer], "the shell forwards the configured preference")
+        XCTAssertEqual(
+            bridge.conversation?.delivery.running,
+            .steer,
+            "the composer renders Core's running projection"
+        )
+        XCTAssertEqual(
+            bridge.conversation?.delivery.idle,
+            .send,
+            "the composer renders Core's idle projection"
+        )
+    }
+
+    func testResendForwardsTheCoreResendIntent() async throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        var forwarded: (text: String, itemId: String?)?
+        bridge.dispatchInterceptor = { action, _ in
+            if case .resendMessage(let text, let itemId) = action {
+                forwarded = (text, itemId)
+            }
+            return false
+        }
+        defer { bridge.dispatchInterceptor = nil }
+
+        await bridge.resend(itemId: "local-1", text: "  retry me  ")
+
+        XCTAssertEqual(forwarded?.text, "retry me", "the shell trims the retried text once")
+        XCTAssertEqual(forwarded?.itemId, "local-1", "the failed row identity is forwarded to Core")
     }
 
     func testDefaultHostSelectionReportsFailure() async throws {
@@ -233,7 +280,7 @@ final class AppStateBridgeTests: XCTestCase {
 
         let code = await bridge.selectDefaultHost("missing-host")
 
-        XCTAssertEqual(code, .unavailable)
+        XCTAssertEqual(code, .notFound)
     }
 
     func testConcurrentDefaultHostSelectionsCoalesceToTheNewestIntent() async throws {
@@ -241,10 +288,11 @@ final class AppStateBridgeTests: XCTestCase {
         let gate = DefaultHostGate()
         var arrivals: [String] = []
         bridge.defaultHostSelectionRequestObserver = { arrivals.append($0) }
-        bridge.selectDefaultHostBeforeDispatch = { hostId in
-            if hostId == "missing-host" {
+        bridge.dispatchInterceptor = { action, _ in
+            if case .selectDefaultHost(let hostId) = action, hostId == "missing-host" {
                 await gate.wait()
             }
+            return false
         }
 
         let superseded = Task { await bridge.selectDefaultHost("missing-host") }
@@ -256,7 +304,6 @@ final class AppStateBridgeTests: XCTestCase {
         gate.release()
         let supersededCode = await superseded.value
         let latestCode = await latest.value
-        bridge.refresh(.shell)
 
         XCTAssertNil(
             supersededCode,
@@ -264,19 +311,6 @@ final class AppStateBridgeTests: XCTestCase {
         )
         XCTAssertNil(latestCode)
         XCTAssertEqual(bridge.shell?.defaultHost, "host-local")
-    }
-
-    func testAFailedResendRestoresTheDraftWhenNoBubbleRemains() async throws {
-        let bridge = try AppStateBridge.scenario("sessions.multi-workspace")
-        bridge.draftText = ""
-
-        await bridge.resend(text: "retry failed message")
-
-        XCTAssertEqual(
-            bridge.draftText,
-            "retry failed message",
-            "a resend that fails before Core creates an optimistic item must not lose the message text"
-        )
     }
 
     func testStaleActionErrorDoesNotSurfaceAfterTheRouteMoves() async throws {
@@ -316,31 +350,10 @@ final class AppStateBridgeTests: XCTestCase {
         )
     }
 
-    func testResendAfterRouteMovePersistsDraftForTheOriginalSession() async throws {
-        let bridge = try AppStateBridge.scenario("sessions.multi-workspace")
-        let hostId = try XCTUnwrap(bridge.shell?.hosts.first?.hostId)
-        await bridge.loadSessions(hostId: hostId)
-        let row = try XCTUnwrap(bridge.sessionRows.first)
-        await bridge.openConversation(hostId: row.hostId, sessionId: row.sessionId, title: row.title)
-        let original = try XCTUnwrap(bridge.conversation?.session)
-        bridge.conversationRoute = SessionRef(
-            hostId: original.hostId,
-            sessionId: "session-other"
-        )
-
-        await bridge.resend(text: "retry failed message")
-
-        XCTAssertEqual(
-            try bridge.readDraft(hostId: original.hostId, sessionId: original.sessionId),
-            "retry failed message",
-            "a resend rejected after a route move must keep the text as the original draft"
-        )
-    }
-
     func testUnknownScenarioReportsATypedCode() {
         XCTAssertThrowsError(try AppStateBridge.scenario("missing")) { error in
             XCTAssertEqual((error as? FfiError)?.code, .unknownScenario)
-            XCTAssertEqual(error.appErrorCode, .invalidInput)
+            XCTAssertEqual(error.coreErrorCode, .unknownScenario)
         }
     }
 
@@ -352,6 +365,7 @@ final class AppStateBridgeTests: XCTestCase {
         management.create.sessionId = nil
         management.retainedMutation = AppRetainedMutation(
             kind: "create",
+            mutation: .create,
             hostId: hostId,
             sessionId: "session-retained"
         )
@@ -372,8 +386,17 @@ final class AppStateBridgeTests: XCTestCase {
 
     private func settledPairing(_ bridge: AppStateBridge) async -> PairingSnapshot? {
         for _ in 0..<400 {
-            bridge.refresh(.shell)
             if let pairing = bridge.shell?.pairing, pairing.outcome != nil {
+                return pairing
+            }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return bridge.shell?.pairing
+    }
+
+    private func promptedPairing(_ bridge: AppStateBridge) async -> PairingSnapshot? {
+        for _ in 0..<400 {
+            if let pairing = bridge.shell?.pairing, pairing.prompt != nil {
                 return pairing
             }
             try? await Task.sleep(for: .milliseconds(10))
@@ -383,20 +406,19 @@ final class AppStateBridgeTests: XCTestCase {
 
     func testPairingPromptAndApprovalCrossTheShellProjection() async throws {
         let bridge = try AppStateBridge.scenario("conversation.idle-ready")
-        let prompt = try await bridge.pair(
-            invitation: "whalerein://pair?v=1&host=host-local&token=t"
+        try await bridge.submitPairing(
+            uri: "whalerein://pair?v=1&access=https%3A%2F%2Faccess.example&host=host-local&token=fixturetoken1234"
         )
+        let promptedSnapshot = await promptedPairing(bridge)
+        let prompted = try XCTUnwrap(promptedSnapshot)
+        let prompt = try XCTUnwrap(prompted.prompt)
         XCTAssertEqual(prompt.hostId, "host-local")
         XCTAssertEqual(prompt.fingerprint, String(repeating: "ab", count: 32))
         XCTAssertFalse(prompt.fingerprintDisplay.isEmpty)
-        XCTAssertEqual(
-            prompt.expiresAt.timeIntervalSince1970,
-            1_700_000_620,
-            accuracy: 0.001
-        )
+        XCTAssertEqual(Double(prompt.expiresAtUnixMs) / 1000, 1_700_000_620, accuracy: 0.001)
         XCTAssertNotNil(bridge.shell?.pairing.prompt)
 
-        try await bridge.decidePairing(
+        await bridge.decidePairing(
             approved: true,
             expectedFingerprint: prompt.fingerprint
         )
@@ -405,41 +427,50 @@ final class AppStateBridgeTests: XCTestCase {
         XCTAssertNil(pairing.prompt)
         XCTAssertEqual(pairing.outcome?.hostId, "host-local")
         XCTAssertNil(pairing.outcome?.code)
+        XCTAssertNil(pairing.outcome?.failure)
     }
 
     func testPairingDeclineReportsCancelled() async throws {
         let bridge = try AppStateBridge.scenario("conversation.idle-ready")
-        _ = try await bridge.pair(
-            invitation: "whalerein://pair?v=1&host=host-local&token=t"
+        try await bridge.submitPairing(
+            uri: "whalerein://pair?v=1&access=https%3A%2F%2Faccess.example&host=host-local&token=fixturetoken1234"
         )
-        try await bridge.decidePairing(approved: false, expectedFingerprint: nil)
+        _ = await promptedPairing(bridge)
+        await bridge.decidePairing(approved: false, expectedFingerprint: nil)
         let settled = await settledPairing(bridge)
         let pairing = try XCTUnwrap(settled)
         XCTAssertNil(pairing.prompt)
         XCTAssertEqual(pairing.outcome?.code, "cancelled")
+        XCTAssertEqual(pairing.outcome?.failure, .cancelled)
         XCTAssertNil(pairing.outcome?.hostId)
     }
 
     func testPairingCancelClearsThePendingPrompt() async throws {
         let bridge = try AppStateBridge.scenario("conversation.idle-ready")
-        _ = try await bridge.pair(
-            invitation: "whalerein://pair?v=1&host=host-local&token=t"
+        try await bridge.submitPairing(
+            uri: "whalerein://pair?v=1&access=https%3A%2F%2Faccess.example&host=host-local&token=fixturetoken1234"
         )
+        _ = await promptedPairing(bridge)
         await bridge.cancelPairing()
         let settled = await settledPairing(bridge)
         let pairing = try XCTUnwrap(settled)
         XCTAssertNil(pairing.prompt)
         XCTAssertEqual(pairing.outcome?.code, "cancelled")
+        XCTAssertEqual(pairing.outcome?.failure, .cancelled)
     }
 
-    func testPairingInputErrorsAreTyped() async throws {
+    func testPairingParseFailureIsProjectedWithATypedFailure() async throws {
         let bridge = try AppStateBridge.scenario("conversation.idle-ready")
-        do {
-            _ = try await bridge.pair(invitation: "")
-            XCTFail("empty invitation must fail")
-        } catch let error as SessionServiceError {
-            XCTAssertEqual(error.code, .invalidInput)
-        }
+        // A parse failure is a projection, never a dispatch error: the shell
+        // renders one typed terminal outcome.
+        try await bridge.submitPairing(uri: "")
+        let settled = await settledPairing(bridge)
+        let pairing = try XCTUnwrap(settled)
+        XCTAssertNil(pairing.prompt)
+        XCTAssertNil(pairing.outcome?.hostId)
+        XCTAssertEqual(pairing.outcome?.code, "invitation_empty")
+        XCTAssertEqual(pairing.outcome?.failure, .empty)
+        XCTAssertFalse(pairing.loading)
     }
 
     func testSessionCreateResolveAgentIdPrefersExplicitSelectionOverInitial() {
@@ -477,8 +508,8 @@ final class AppStateBridgeTests: XCTestCase {
         XCTAssertEqual(row.instanceId, "agent-1")
     }
 
-    func testUnavailableErrorCodeMapsToUnavailableNotInternalError() {
-        XCTAssertEqual(AppStateBridge.appErrorCode(.unavailable), .unavailable)
+    func testUnavailableErrorCodeRendersUnavailableCopy() {
+        XCTAssertEqual(ErrorCode.unavailable.errorKey, .errorUnavailable)
     }
 
     func testCloseFollowedImmediatelyByOpenKeepsTargetConversationOpen() async throws {
@@ -506,10 +537,10 @@ final class AppStateBridgeTests: XCTestCase {
         XCTAssertNil(bridge.conversationActionError)
     }
 
-    func testAuthErrorCodesMapToSecurity() {
-        XCTAssertEqual(AppStateBridge.appErrorCode(.unauthorized), .security)
-        XCTAssertEqual(AppStateBridge.appErrorCode(.authenticationRequired), .security)
-        XCTAssertEqual(AppStateBridge.appErrorCode(.authorizationExpired), .authorizationExpired)
+    func testAuthErrorCodesRenderSecurityCopy() {
+        XCTAssertEqual(ErrorCode.unauthorized.errorKey, .errorSecurity)
+        XCTAssertEqual(ErrorCode.authenticationRequired.errorKey, .errorSecurity)
+        XCTAssertEqual(ErrorCode.authorizationExpired.errorKey, .errorAuthorizationExpired)
     }
 
     func testCloseConversationClearsDraftText() async throws {
@@ -561,5 +592,45 @@ final class AppStateBridgeTests: XCTestCase {
             try bridge.readDraft(hostId: "host-local", sessionId: "session-idle"),
             "draft behind a lifecycle action"
         )
+    }
+
+    func testProjectionWaitResolvesOnThePushedSnapshot() async throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        var shell = try XCTUnwrap(bridge.shell)
+        let baseline = shell.revision
+        let waiter = Task { @MainActor in
+            await bridge.waitForPushedProjection(timeout: .seconds(2)) {
+                (bridge.shell?.revision ?? 0) > baseline
+            }
+        }
+        await Task.yield()
+
+        shell.revision = baseline + 1
+        bridge.apply(.shell(shell))
+
+        let satisfied = await waiter.value
+        XCTAssertTrue(satisfied, "the push itself must resume the one-shot waiter")
+    }
+
+    func testProjectionWaitTimesOutWithoutAPush() async throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        let settled = await bridge.waitForPushedProjection(timeout: .milliseconds(50)) {
+            false
+        }
+        XCTAssertFalse(
+            settled,
+            "a wait that never sees a satisfying push must settle on its bounded timeout"
+        )
+    }
+
+    func testProjectionWaitSettlesWhenCancelled() async throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        let waiter = Task { @MainActor in
+            await bridge.waitForPushedProjection(timeout: .seconds(10)) { false }
+        }
+        await Task.yield()
+        waiter.cancel()
+        let settled = await waiter.value
+        XCTAssertFalse(settled, "cancellation must release the waiter instead of stranding it")
     }
 }
