@@ -9075,6 +9075,55 @@ async fn a_failed_queued_resend_restores_the_draft_without_losing_the_text() {
 }
 
 #[tokio::test]
+async fn a_failed_queued_explicit_send_restores_the_draft_without_losing_the_text() {
+    let mut backend = BarrierBackend::new();
+    backend.send_failure = SendFailure::Error;
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    let session = SessionRef::new("host", "session-1");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open");
+    controller.update_state(|state| {
+        state.conversation.apply_capabilities(
+            Some(delivery_capabilities(&["ENQUEUE_AFTER_RUN", "STEER"])),
+            true,
+        )
+    });
+    backend.send_release.notify_one();
+
+    let error = controller
+        .dispatch(AppAction::SendMessage {
+            text: "queued draft".to_owned(),
+            delivery: AppDeliveryChoice::Queue,
+        })
+        .await
+        .expect_err("the send lane fails");
+    assert_eq!(error.code, ErrorCode::Unavailable);
+    let snapshot = conversation(&controller);
+    assert!(
+        snapshot
+            .timeline
+            .iter()
+            .all(|item| item.state != ItemState::Failed),
+        "a queued submission never inserts an optimistic bubble"
+    );
+    assert_eq!(
+        snapshot.draft.as_deref(),
+        Some("queued draft"),
+        "the failed explicit queue send returns the text to the composer"
+    );
+    assert_eq!(
+        controller.read_draft(&session).await.expect("read draft"),
+        Some("queued draft".to_owned()),
+        "the text is persisted so a reopen cannot lose it"
+    );
+}
+
+#[tokio::test]
 async fn a_failed_resend_never_overwrites_an_existing_draft() {
     let mut backend = BarrierBackend::new();
     backend.send_failure = SendFailure::Error;

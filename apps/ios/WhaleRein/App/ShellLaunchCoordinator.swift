@@ -251,21 +251,28 @@ final class ShellLaunchCoordinator {
             runtime.didBootstrap = true
             return
         }
-        let host: HostRow
+        let host = resolveLandingHost(in: hosts, bridge: bridge)
+        runtime.applySelectedHost(host.hostId)
+        finishPairedLanding(host: host, bridge: bridge)
+    }
+
+    private func resolveLandingHost(in hosts: [HostRow], bridge: AppStateBridge) -> HostRow {
         if case let .openSession(targetHostId, _, _) = runtime.pendingDeepLink,
            let matched = hosts.first(where: { $0.hostId == targetHostId }) {
-            host = matched
-        } else if let activeHostId = bridge.shell?.landing.pairedActiveHostId,
-                  let matched = hosts.first(where: { $0.hostId == activeHostId }) {
-            // Core's landing is the single answer for the Host to show.
-            host = matched
-        } else {
-            host = hosts.first(where: { $0.hostId == runtime.selectedHostId })
-                ?? hosts.first(where: { $0.hostId == bridge.shell?.defaultHost })
-                ?? hosts.first(where: \.online)
-                ?? hosts[0]
+            return matched
         }
-        runtime.applySelectedHost(host.hostId)
+        if let activeHostId = bridge.shell?.landing.pairedActiveHostId,
+           let matched = hosts.first(where: { $0.hostId == activeHostId }) {
+            // Core's landing is the single answer for the Host to show.
+            return matched
+        }
+        return hosts.first(where: { $0.hostId == runtime.selectedHostId })
+            ?? hosts.first(where: { $0.hostId == bridge.shell?.defaultHost })
+            ?? hosts.first(where: \.online)
+            ?? hosts[0]
+    }
+
+    private func finishPairedLanding(host: HostRow, bridge: AppStateBridge) {
         // Policy A is Core's landing decision: a running or confirming last
         // session on the active Host opens directly. Fixture scenarios keep
         // their deterministic open behavior below.
@@ -372,19 +379,8 @@ final class ShellLaunchCoordinator {
         if !runtime.scene.defersObservationStart {
             runtime.bridge?.startHostMonitor(hostIds: hosts.map(\.hostId))
         }
-        let host: HostRow
-        if case let .openSession(targetHostId, _, _) = runtime.pendingDeepLink,
-           let matched = hosts.first(where: { $0.hostId == targetHostId }) {
-            host = matched
-        } else if let activeHostId = runtime.bridge?.shell?.landing.pairedActiveHostId,
-                  let matched = hosts.first(where: { $0.hostId == activeHostId }) {
-            host = matched
-        } else {
-            host = hosts.first(where: { $0.hostId == runtime.selectedHostId })
-                ?? hosts.first(where: { $0.hostId == runtime.bridge?.shell?.defaultHost })
-                ?? hosts.first(where: { $0.online })
-                ?? hosts[0]
-        }
+        guard let bridge = runtime.bridge else { return }
+        let host = resolveLandingHost(in: hosts, bridge: bridge)
         runtime.applySelectedHost(host.hostId)
 
         await runtime.shellLaunch.loadSessionsForRuntime(hostId: host.hostId)
@@ -432,42 +428,7 @@ final class ShellLaunchCoordinator {
             }
         }
 
-        let sessions = runtime.bridge?.sessionRows ?? []
-        // Policy A is Core's landing decision: a running or confirming last
-        // session on the active Host opens directly. Fixture scenarios keep
-        // their deterministic open behavior below.
-        if !runtime.environment.usesFixtures,
-           let landed = AppRuntime.landingConversation(
-               landing: runtime.bridge?.shell?.landing,
-               hostId: host.hostId,
-               lastSession: runtime.bridge?.shell?.lastSession
-           ) {
-            runtime.openConversation(
-                hostId: host.hostId,
-                sessionId: landed.sessionId,
-                title: landed.title
-            )
-            return
-        }
-        guard !sessions.isEmpty else {
-            runtime.pendingDeepLink = nil
-            runtime.rootState = .empty(.noSessions)
-            return
-        }
-        runtime.didBootstrap = true
-        if runtime.environment.scenario.entry == .sessionSwitcher {
-            runtime.rootState = .ready
-            return
-        }
-        if runtime.environment.usesFixtures {
-            let restored = runtime.bridge?.shell?.lastSession
-            let session = sessions.first(where: {
-                restored?.hostId == host.hostId && $0.sessionId == restored?.sessionId
-            }) ?? sessions[0]
-            runtime.openConversation(hostId: host.hostId, session: session)
-            return
-        }
-        runtime.rootState = .ready
+        finishPairedLanding(host: host, bridge: bridge)
     }
 
     /// Deep-link / push-notification entry point. Routes directly to the target

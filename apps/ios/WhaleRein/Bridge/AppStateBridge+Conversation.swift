@@ -50,20 +50,6 @@ extension AppStateBridge {
         return target
     }
 
-    /// Identify the session a failed send was meant for even when the target
-    /// could not be captured as current (for example after a route move), so
-    /// its text can still be restored to that session's draft.
-    private func failedSendTarget(
-        hostId: String,
-        sessionId: String
-    ) -> ScopedConversationTarget? {
-        guard !hostId.isEmpty, !sessionId.isEmpty else { return nil }
-        return ScopedConversationTarget(
-            session: SessionRef(hostId: hostId, sessionId: sessionId),
-            generation: 0
-        )
-    }
-
     private func routeMatches(hostId: String, sessionId: String) -> Bool {
         guard let route = conversationRoute else { return true }
         return route.hostId == hostId && route.sessionId == sessionId
@@ -93,40 +79,6 @@ extension AppStateBridge {
         return openHostId == hostId
             && openSessionId == sessionId
             && routeMatches(hostId: hostId, sessionId: sessionId)
-    }
-
-    /// Restore composer text cleared before a send that the shell could not even
-    /// dispatch (the route moved or the generation was not readable yet), so a
-    /// rejected intent never loses what the user typed. Core owns the draft
-    /// recovery for every submission that reaches it; this only covers the
-    /// pre-dispatch rejection. If the target is still the visible generation,
-    /// return the text to the composer; otherwise persist it for the original
-    /// session without touching the newly visible route.
-    private func restoreUnsentComposerDraft(
-        _ text: String,
-        target: ScopedConversationTarget?,
-        hasLocalBubble: Bool
-    ) async {
-        guard let target else {
-            if !hasLocalBubble && draftText.isEmpty {
-                draftText = text
-            }
-            return
-        }
-        if isCurrentScopedTarget(target) {
-            if !hasLocalBubble && draftText.isEmpty {
-                draftText = text
-                await dispatchBestEffort(.saveDraft(session: target.session, text: text))
-            }
-            return
-        }
-        let existing: String? = (try? readDraft(
-            hostId: target.session.hostId,
-            sessionId: target.session.sessionId
-        )) ?? nil
-        if existing?.isEmpty ?? true {
-            await dispatchBestEffort(.saveDraft(session: target.session, text: text))
-        }
     }
 
     var isConversationRunning: Bool {
@@ -332,6 +284,11 @@ extension AppStateBridge {
 
     /// Send the current draft with an explicit delivery choice. The choice is
     /// policy input from Core's capability projection, never re-derived here.
+    ///
+    /// Core owns failed-send draft recovery (quota errors, rejected Queue sends
+    /// without a local bubble, and failures after navigating away). Resolving
+    /// the scoped target before clearing `draftText` guarantees a pre-dispatch
+    /// rejection never loses what the user typed.
     func send(delivery: AppDeliveryChoice) async {
         let text = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
@@ -339,6 +296,27 @@ extension AppStateBridge {
         let sessionId = openSessionId
         let sendingKey = Self.conversationScopeKey(hostId: hostId, sessionId: sessionId)
         guard !sendingSessionKeys.contains(sendingKey) else { return }
+        let resolved: ScopedConversationTarget
+        do {
+            resolved = try conversationTarget(hostId: hostId, sessionId: sessionId)
+        } catch {
+            if !hostId.isEmpty, !sessionId.isEmpty, !routeMatches(hostId: hostId, sessionId: sessionId) {
+                draftSaveTask?.cancel()
+                draftSaveTask = nil
+                draftText = ""
+                let existing = (try? readDraft(hostId: hostId, sessionId: sessionId)) ?? nil
+                if existing?.isEmpty ?? true {
+                    await dispatchBestEffort(
+                        .saveDraft(session: SessionRef(hostId: hostId, sessionId: sessionId), text: text)
+                    )
+                }
+            }
+            guard shouldSurfaceActionError(hostId: hostId, sessionId: sessionId, target: nil) else {
+                return
+            }
+            conversationActionError = error.coreErrorCode.errorKey
+            return
+        }
         draftSaveTask?.cancel()
         draftSaveTask = nil
         draftText = ""
@@ -346,30 +324,14 @@ extension AppStateBridge {
         sendingSessionKeys.insert(sendingKey)
         conversationActionError = nil
         defer { sendingSessionKeys.remove(sendingKey) }
-        var target: ScopedConversationTarget?
         do {
-            let resolved = try conversationTarget(hostId: hostId, sessionId: sessionId)
-            target = resolved
             try await dispatch(.sendMessage(text: text, delivery: delivery), in: resolved)
             guard isCurrentScopedTarget(resolved) else { return }
         } catch {
-            let fallbackTarget = target ?? failedSendTarget(
-                hostId: hostId,
-                sessionId: sessionId
-            )
-            let hasLocalBubble = conversation?.timeline.contains(where: { item in
-                item.state == .failed || item.state == .pending || item.state == .uncertain
-            }) ?? false
-            await restoreUnsentComposerDraft(
-                text,
-                target: fallbackTarget,
-                hasLocalBubble: hasLocalBubble
-            )
-            guard shouldSurfaceActionError(
-                hostId: hostId,
-                sessionId: sessionId,
-                target: target
-            ) else { return }
+            guard isCurrentScopedTarget(resolved) else { return }
+            if draftText.isEmpty, let restored = conversation?.draft, !restored.isEmpty {
+                draftText = restored
+            }
             conversationActionError = error.coreErrorCode.errorKey
         }
     }

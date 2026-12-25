@@ -158,22 +158,14 @@ final class AppStateBridge {
 
     // MARK: - Cloud test seams
     //
-    // Cloud presentation tests script Core's Cloud domain through these narrow
-    // hooks: the production path always dispatches the generated `AppAction`s
-    // and reads `shell.cloud`, so no test double implements a service protocol.
+    // Cloud presentation tests script Core's Cloud domain through these two
+    // narrow hooks: the production path always dispatches the generated
+    // `AppAction`s and reads `shell.cloud`, so no test double implements a
+    // service protocol.
     /// Scripted projection published in place of `shell.cloud`.
     @ObservationIgnored var cloudProjectionOverride: (() -> CloudSnapshot?)?
-    @ObservationIgnored var cloudAuthStartOverride: (() async throws -> CloudAuthAttemptInfo)?
-    @ObservationIgnored var cloudAuthCompleteOverride: ((URL) async throws -> Void)?
-    @ObservationIgnored var cloudAuthCancelOverride: (() async -> Void)?
-    @ObservationIgnored var cloudStatusOverride: (() async throws -> Void)?
-    @ObservationIgnored var cloudRefreshStatusOverride: (() async throws -> Void)?
-    @ObservationIgnored var cloudSignOutOverride: (() async throws -> Void)?
-    @ObservationIgnored var cloudHostsOverride: (() async throws -> Void)?
-    @ObservationIgnored var connectCloudOverride: ((String) async throws -> Void)?
-    @ObservationIgnored var cloudDevicesOverride: (() async throws -> Void)?
-    @ObservationIgnored var revokeCloudDeviceOverride: ((String) async throws -> Void)?
-    @ObservationIgnored var removeCloudHostOverride: ((String) async throws -> Void)?
+    /// Scripted Cloud action handler replacing the Core dispatch in unit tests.
+    @ObservationIgnored var cloudActionOverride: (@MainActor (AppAction) async throws -> Void)?
     #endif
 
     /// UI-only conversation view state (disclosure toggles, draft text, in-flight flags).

@@ -223,6 +223,8 @@ final class ScriptedCloud {
         installOverrides()
     }
 
+    private var authAttempt: CloudAuthAttemptInfo?
+
     /// Core's projected Cloud state, modeled from this scripted boundary's
     /// responses. The real landing rule, freshness and retry sequence live in
     /// Rust; this mirror only feeds the scripted Core boundary.
@@ -232,7 +234,7 @@ final class ScriptedCloud {
             platform: "ios",
             environment: environment,
             phase: account != nil ? .signedIn : (authInProgress ? .starting : .signedOut),
-            authAttempt: nil,
+            authAttempt: authAttempt,
             account: account,
             logoutPending: logoutPending,
             currentSessionId: nil,
@@ -267,48 +269,39 @@ final class ScriptedCloud {
 
     private func installOverrides() {
         bridge.cloudProjectionOverride = { [weak self] in self?.projection }
-        bridge.cloudAuthStartOverride = { [weak self] in
+        bridge.cloudActionOverride = { [weak self] action in
             guard let self else { throw ShellError(.unavailable) }
-            return try await self.cloudAuthStart()
-        }
-        bridge.cloudAuthCompleteOverride = { [weak self] url in
-            guard let self else { throw ShellError(.unavailable) }
-            try await self.cloudAuthComplete(callbackURL: url)
-        }
-        bridge.cloudAuthCancelOverride = { [weak self] in
-            await self?.cloudAuthCancel()
-        }
-        bridge.cloudStatusOverride = { [weak self] in
-            guard let self else { throw ShellError(.unavailable) }
-            try await self.cloudStatus()
-        }
-        bridge.cloudRefreshStatusOverride = { [weak self] in
-            guard let self else { throw ShellError(.unavailable) }
-            try await self.cloudRefreshStatus()
-        }
-        bridge.cloudSignOutOverride = { [weak self] in
-            guard let self else { throw ShellError(.unavailable) }
-            try await self.cloudSignOut()
-        }
-        bridge.cloudHostsOverride = { [weak self] in
-            guard let self else { throw ShellError(.unavailable) }
-            try await self.cloudHosts()
-        }
-        bridge.connectCloudOverride = { [weak self] hostId in
-            guard let self else { throw ShellError(.unavailable) }
-            try await self.connectCloud(hostId: hostId)
-        }
-        bridge.cloudDevicesOverride = { [weak self] in
-            guard let self else { throw ShellError(.unavailable) }
-            try await self.cloudDevices()
-        }
-        bridge.revokeCloudDeviceOverride = { [weak self] clientId in
-            guard let self else { throw ShellError(.unavailable) }
-            try await self.revokeCloudDevice(clientId: clientId)
-        }
-        bridge.removeCloudHostOverride = { [weak self] hostId in
-            guard let self else { throw ShellError(.unavailable) }
-            try await self.removeCloudHost(hostId: hostId)
+            switch action {
+            case .cloudAuthStartFromInstance:
+                self.authAttempt = try await self.cloudAuthStart()
+            case .cloudAuthComplete(let callbackUrl):
+                guard let url = URL(string: callbackUrl) else {
+                    throw ShellError(.invalidInput)
+                }
+                try await self.cloudAuthComplete(callbackURL: url)
+                self.authAttempt = nil
+            case .cloudAuthCancel:
+                self.authAttempt = nil
+                await self.cloudAuthCancel()
+            case .refreshShell:
+                try await self.cloudStatus()
+            case .refreshCloudAccount:
+                try await self.cloudRefreshStatus()
+            case .cloudSignOut:
+                try await self.cloudSignOut()
+            case .cloudDirectory:
+                try await self.cloudHosts()
+            case .connectCloud(let hostId):
+                try await self.connectCloud(hostId: hostId)
+            case .cloudDevices:
+                try await self.cloudDevices()
+            case .cloudRevokeDevice(let clientId):
+                try await self.revokeCloudDevice(clientId: clientId)
+            case .cloudRemoveHost(let hostId):
+                try await self.removeCloudHost(hostId: hostId)
+            default:
+                throw ShellError(.unsupported)
+            }
         }
     }
 

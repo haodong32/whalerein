@@ -83,14 +83,9 @@ extension AppStateBridge {
     }
 
     func cloudAuthStart() async throws -> CloudAuthAttemptInfo {
-        #if DEBUG
-        if let cloudAuthStartOverride {
-            return try await cloudAuthStartOverride()
-        }
-        #endif
         // Core derives the environment from the opened instance; the shell
         // never hard-codes one.
-        try await dispatchMapped(.cloudAuthStartFromInstance)
+        try await dispatchCloud(.cloudAuthStartFromInstance)
         guard let attempt = cloudProjection.authAttempt,
               URL(string: attempt.url) != nil,
               !attempt.attemptId.isEmpty else {
@@ -100,20 +95,13 @@ extension AppStateBridge {
     }
 
     func cloudAuthComplete(callbackURL: URL) async throws {
-        #if DEBUG
-        if let cloudAuthCompleteOverride {
-            try await cloudAuthCompleteOverride(callbackURL)
-            return
-        }
-        #endif
-        try await dispatchMapped(.cloudAuthComplete(callbackUrl: callbackURL.absoluteString))
-
+        try await dispatchCloud(.cloudAuthComplete(callbackUrl: callbackURL.absoluteString))
     }
 
     func cloudAuthCancel() async {
         #if DEBUG
-        if let cloudAuthCancelOverride {
-            await cloudAuthCancelOverride()
+        if let cloudActionOverride {
+            try? await cloudActionOverride(.cloudAuthCancel)
             return
         }
         #endif
@@ -121,87 +109,35 @@ extension AppStateBridge {
     }
 
     func cloudStatus() async throws {
-        #if DEBUG
-        if let cloudStatusOverride {
-            try await cloudStatusOverride()
-            return
-        }
-        #endif
-        try await dispatchMapped(.refreshShell)
+        try await dispatchCloud(.refreshShell)
     }
 
     func cloudRefreshStatus() async throws {
-        #if DEBUG
-        if let cloudRefreshStatusOverride {
-            try await cloudRefreshStatusOverride()
-            return
-        }
-        #endif
-        try await dispatchMapped(.refreshCloudAccount)
+        try await dispatchCloud(.refreshCloudAccount)
     }
 
     func cloudSignOut() async throws {
-        #if DEBUG
-        if let cloudSignOutOverride {
-            try await cloudSignOutOverride()
-            return
-        }
-        #endif
-        try await dispatchMapped(.cloudSignOut)
-
+        try await dispatchCloud(.cloudSignOut)
     }
 
     func cloudHosts() async throws {
-        #if DEBUG
-        if let cloudHostsOverride {
-            try await cloudHostsOverride()
-            return
-        }
-        #endif
-        try await dispatchMapped(.cloudDirectory)
-
+        try await dispatchCloud(.cloudDirectory)
     }
 
     func connectCloud(hostId: String) async throws {
-        #if DEBUG
-        if let connectCloudOverride {
-            try await connectCloudOverride(hostId)
-            return
-        }
-        #endif
-        try await dispatchMapped(.connectCloud(hostId: hostId))
-
+        try await dispatchCloud(.connectCloud(hostId: hostId))
     }
 
     func cloudDevices() async throws {
-        #if DEBUG
-        if let cloudDevicesOverride {
-            try await cloudDevicesOverride()
-            return
-        }
-        #endif
-        try await dispatchMapped(.cloudDevices)
-
+        try await dispatchCloud(.cloudDevices)
     }
 
     func revokeCloudDevice(clientId: String) async throws {
-        #if DEBUG
-        if let revokeCloudDeviceOverride {
-            try await revokeCloudDeviceOverride(clientId)
-            return
-        }
-        #endif
-        try await dispatchMapped(.cloudRevokeDevice(clientId: clientId))
+        try await dispatchCloud(.cloudRevokeDevice(clientId: clientId))
     }
 
     func removeCloudHost(hostId: String) async throws {
-        #if DEBUG
-        if let removeCloudHostOverride {
-            try await removeCloudHostOverride(hostId)
-            return
-        }
-        #endif
-        try await dispatchMapped(.cloudRemoveHost(hostId: hostId))
+        try await dispatchCloud(.cloudRemoveHost(hostId: hostId))
     }
 
     // MARK: - Standalone hosts
@@ -214,6 +150,16 @@ extension AppStateBridge {
     }
 
     // MARK: - Helpers
+
+    private func dispatchCloud(_ action: AppAction) async throws {
+        #if DEBUG
+        if let cloudActionOverride {
+            try await cloudActionOverride(action)
+            return
+        }
+        #endif
+        try await dispatchMapped(action)
+    }
 
     private func dispatchMapped(_ action: AppAction) async throws {
         do {

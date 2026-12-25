@@ -864,15 +864,14 @@ impl AppController {
                         super::sync_conversation_session_list(state, session);
                     }
                     // Decide whether the submission's text must also survive in
-                    // the composer draft. An explicit send keeps the quota
-                    // path's restore and otherwise leaves the text in the failed
-                    // bubble; a resend restores it whenever no local bubble owns
-                    // it yet, and never overwrites a draft already present.
-                    let wants_draft = if explicit_send {
-                        quota_retry_at.is_some()
-                    } else {
-                        !same_session || !state.conversation.has_local_bubble_owning_text(text)
-                    };
+                    // the composer draft. Both explicit sends and resends keep
+                    // the quota path's restore and otherwise restore the text
+                    // whenever no local bubble owns it on the current session
+                    // (for example a rejected Queue send or a failure after
+                    // navigating away), without overwriting an existing draft.
+                    let wants_draft = (explicit_send && quota_retry_at.is_some())
+                        || !same_session
+                        || !state.conversation.has_local_bubble_owning_text(text);
                     if !wants_draft {
                         return None;
                     }
