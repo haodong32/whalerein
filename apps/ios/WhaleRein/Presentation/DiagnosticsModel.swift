@@ -126,7 +126,7 @@ final class DiagnosticsModel {
             // The report is inspectable immediately; local decoration resolves
             // separately and never delays or alters the captured bytes.
             state = DiagnosticsReduce.reduce(state, .loadSucceeded)
-            let decoration = await Self.uniqueLocalHosts(
+            let decoration = Self.uniqueLocalHosts(
                 await bridge.diagnosticsLocalHosts(for: fresh),
                 for: fresh.summary.hosts.map(\.label)
             )

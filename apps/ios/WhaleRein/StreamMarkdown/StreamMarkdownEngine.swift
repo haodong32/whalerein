@@ -51,9 +51,9 @@ enum StreamMarkdownEngine {
         lock.unlock()
         Task.detached(priority: .utility) {
             _ = parseMarkdown(text: "", options: defaultMarkdownParseOptions())
-            lock.lock()
-            warmedUp = true
-            lock.unlock()
+            lock.withLock {
+                warmedUp = true
+            }
         }
     }
 

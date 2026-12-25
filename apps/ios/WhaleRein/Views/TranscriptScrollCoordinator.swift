@@ -59,7 +59,7 @@ final class TranscriptScrollCoordinator {
         awaitingInitialReveal = false
         didNotifyInitialLayoutReady = false
         owner.collectionView?.alpha = 1
-        _ = perform(owner.anchor.handle(.reset, metrics: .empty))
+        perform(owner.anchor.handle(.reset, metrics: .empty))
     }
 
     /// Honors a deferred post-interaction convergence once a scroll gesture ends.
@@ -140,22 +140,24 @@ final class TranscriptScrollCoordinator {
         ), let anchorInViewport = selection.inViewport else { return }
         let anchorRowId = selection.rowId
         RunLoop.main.perform(inModes: [.common]) { [weak self] in
-            guard let self,
-                  self.owner.anchor.state == .readingHistory,
-                  let collectionView = self.owner.collectionView,
-                  let scrollHost = self.owner.scrollHost,
-                  let dataSource = self.owner.dataSource,
-                  !scrollHost.isDragging,
-                  let newIndexPath = dataSource.indexPath(for: anchorRowId),
-                  let newMinY = collectionView.layoutAttributesForItem(at: newIndexPath)?.frame.minY
-            else { return }
-            let desiredOffset = self.owner.pagination.clampedOffsetY(newMinY - anchorInViewport, for: scrollHost)
-            if abs(desiredOffset - scrollHost.contentOffsetY) > 0.5 {
-                self.withProgrammaticScroll {
-                    scrollHost.setOffsetY(desiredOffset, animated: false)
+            MainActor.assumeIsolated {
+                guard let self,
+                      self.owner.anchor.state == .readingHistory,
+                      let collectionView = self.owner.collectionView,
+                      let scrollHost = self.owner.scrollHost,
+                      let dataSource = self.owner.dataSource,
+                      !scrollHost.isDragging,
+                      let newIndexPath = dataSource.indexPath(for: anchorRowId),
+                      let newMinY = collectionView.layoutAttributesForItem(at: newIndexPath)?.frame.minY
+                else { return }
+                let desiredOffset = self.owner.pagination.clampedOffsetY(newMinY - anchorInViewport, for: scrollHost)
+                if abs(desiredOffset - scrollHost.contentOffsetY) > 0.5 {
+                    self.withProgrammaticScroll {
+                        scrollHost.setOffsetY(desiredOffset, animated: false)
+                    }
+                    _ = self.owner.anchor.handle(.refreshReports, metrics: self.currentMetrics())
+                    self.owner.publishAnchorReports()
                 }
-                _ = self.owner.anchor.handle(.refreshReports, metrics: self.currentMetrics())
-                self.owner.publishAnchorReports()
             }
         }
     }
@@ -258,7 +260,7 @@ final class TranscriptScrollCoordinator {
             return
         }
         let animator = UIViewPropertyAnimator(duration: 0.3, dampingRatio: 1.0) { [weak self, weak collectionView] in
-            guard let self, let collectionView = owner.collectionView else { return }
+            guard let self, let collectionView else { return }
             self.withProgrammaticScroll {
                 collectionView.setOffsetY(collectionView.bottomOffsetY, animated: false)
             }
@@ -303,7 +305,9 @@ final class TranscriptScrollCoordinator {
         // runs reliably both in live UIKit passes and inside synchronous
         // RunLoop-pumped renders (such as snapshot tests).
         RunLoop.main.perform(inModes: [.common]) { [weak self] in
-            self?.flushScheduledConvergence()
+            MainActor.assumeIsolated {
+                self?.flushScheduledConvergence()
+            }
         }
     }
 
