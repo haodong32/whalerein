@@ -108,14 +108,35 @@ pub(crate) fn should_read_inventory_page(remaining: Option<Duration>) -> bool {
     remaining.is_none_or(|remaining| remaining > PAGE_MIN_BUDGET)
 }
 
+/// Whether `value` has the canonical 36-byte hyphenated UUID shape
+/// (`8-4-4-4-12` ASCII hex).
+///
+/// Host-minted public session ids use canonical UUIDs, so a cold-cache
+/// invocation carrying a complete UUID can skip the extra recent-page lookup
+/// without assuming a magic length cutoff; truncated UUID prefixes and
+/// non-UUID opaque ids still resolve through the single bounded page.
+pub(crate) fn is_canonical_uuid(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(index, byte)| match index {
+        8 | 13 | 18 | 23 => *byte == b'-',
+        _ => byte.is_ascii_hexdigit(),
+    })
+}
+
 /// Decide whether one resolved argument needs the one bounded inventory page.
 ///
-/// An exact local id is already authoritative, so it stays a zero-request fast
-/// path. An empty argument is rejected by the key constructor and must not
-/// trigger a Host read either. Every other non-empty argument reads exactly one
-/// page, which is what makes a short prefix work on a cold local inventory.
+/// An exact local id or a canonical full UUID is already complete, so both stay
+/// on the zero-extra-request fast path. An empty argument is rejected by the
+/// key constructor and must not trigger a Host read either. Every other
+/// non-empty argument reads exactly one page, which makes short prefixes work
+/// on a cold local inventory too.
 pub(crate) fn needs_inventory_page(argument: &str, known_session_ids: &[String]) -> bool {
-    !argument.is_empty() && !known_session_ids.iter().any(|id| id == argument)
+    !argument.is_empty()
+        && !is_canonical_uuid(argument)
+        && !known_session_ids.iter().any(|id| id == argument)
 }
 
 /// Match one bounded page against one session argument.
@@ -221,10 +242,21 @@ mod tests {
     }
 
     #[test]
-    fn only_an_exact_local_id_skips_the_inventory_page() {
+    fn only_an_exact_local_id_or_full_uuid_skips_the_inventory_page() {
         let known = vec!["session-1".to_owned(), "SESSION-Alpha".to_owned()];
         assert!(!needs_inventory_page("session-1", &known));
         assert!(!needs_inventory_page("SESSION-Alpha", &known));
+        // A canonical 36-char UUID skips the page even on a cold cache.
+        let uuid = "0195a2c4-7f3b-7000-8000-123456789abc";
+        assert!(is_canonical_uuid(uuid));
+        assert!(is_canonical_uuid("0195A2C4-7F3B-7000-8000-123456789ABC"));
+        assert!(!needs_inventory_page(uuid, &[]));
+        // Truncated UUID prefixes and malformed 36-char strings still resolve via page.
+        assert!(!is_canonical_uuid(&uuid[..35]));
+        assert!(!is_canonical_uuid("0195a2c4-7f3b-7000-8000-123456789abg"));
+        assert!(!is_canonical_uuid("0195a2c4_7f3b-7000-8000-123456789abc"));
+        assert!(needs_inventory_page(&uuid[..8], &[]));
+        assert!(needs_inventory_page(&uuid[..35], &[]));
         // Unknown and short values read one page, warm or cold.
         assert!(needs_inventory_page("session-2", &known));
         assert!(needs_inventory_page("session-al", &known));

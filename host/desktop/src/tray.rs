@@ -50,7 +50,18 @@ impl TrayState {
         let state = app.state::<AppState>();
         let settings = state.service_settings();
         let login = state.sign_in_status();
-        let owner = state.owner_view().unwrap_or_default();
+        let owner = state.owner_view().ok();
+        let sources = commands::source_views(state.inner()).await.ok();
+        if let (Some(owner), Some(sources)) = (owner.as_ref(), sources.as_ref()) {
+            // Reuse this discovery pass for OS notifications instead of running
+            // a duplicate `source_views` query on every `hub-state-changed`.
+            crate::notifications::publish(
+                app,
+                crate::notifications::NotificationInput::collect(owner, sources),
+            );
+        }
+        let owner = owner.unwrap_or_default();
+        let sources = sources.unwrap_or_default();
         let mut devices = BTreeMap::new();
         for device in owner
             .paired_devices
@@ -91,9 +102,7 @@ impl TrayState {
             launch_at_login: app.autolaunch().is_enabled().unwrap_or(false),
             prevent_sleep: settings.prevent_sleep,
             sleep_guard_active: state.sleep_guard_active(),
-            sources: commands::source_views(state.inner())
-                .await
-                .unwrap_or_default(),
+            sources,
             devices: devices.into_values().collect(),
             requests: owner
                 .pairing_requests

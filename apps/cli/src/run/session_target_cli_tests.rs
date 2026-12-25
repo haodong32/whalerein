@@ -267,3 +267,27 @@ async fn prefix_no_match_returns_not_found_exit_3() {
     assert!(!error_message(&missing).is_empty());
     assert_eq!(list_calls(&f), 1);
 }
+
+#[tokio::test]
+async fn cold_cache_full_uuid_skips_list_sessions_page() {
+    let f = Fixture::paired().await;
+    let uuid = "0195a2c4-7f3b-7000-8000-123456789abc";
+    seed(&f, vec![session_row(uuid, "UUID session")]);
+    reset_list_calls(&f);
+
+    // Cold local cache + canonical full UUID: zero extra list_sessions RTTs.
+    let direct = f.run(&["session", "show", uuid]).await;
+    assert_eq!(direct.exit, 0, "{direct:?}");
+    assert_eq!(target_session(&direct), uuid);
+    assert_eq!(
+        list_calls(&f),
+        0,
+        "a canonical full UUID must not trigger an extra recent-page read"
+    );
+
+    // A short prefix of the same UUID still expands against one recent page.
+    let expanded = f.run(&["session", "show", "0195a2c4"]).await;
+    assert_eq!(expanded.exit, 0, "{expanded:?}");
+    assert_eq!(target_session(&expanded), uuid);
+    assert_eq!(list_calls(&f), 1);
+}

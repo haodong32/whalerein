@@ -134,8 +134,8 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             state::initialize(app.handle())?;
-            tray::install(app.handle())?;
             notifications::install(app.handle());
+            tray::install(app.handle())?;
             launch_hub(app.handle())?;
             Ok(())
         })

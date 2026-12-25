@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tauri::{AppHandle, Listener, Manager};
+use tauri::{AppHandle, Manager};
 use tauri_plugin_notification::{NotificationExt, PermissionState};
 
 /// Title shared by every Hub notification.
@@ -25,8 +25,6 @@ const MAX_NAME_CHARS: usize = 80;
 const FAULT_DEBOUNCE: Duration = Duration::from_millis(2_500);
 /// Exact status string of a source whose agent identity keeps changing.
 const IDENTITY_UNSTABLE_STATUS: &str = "identityUnstable";
-/// Event the tray and the Hub WebViews emit whenever Hub state may have changed.
-const STATE_CHANGED_EVENT: &str = "hub-state-changed";
 
 const PERMISSION_UNKNOWN: u8 = 0;
 const PERMISSION_GRANTED: u8 = 1;
@@ -445,13 +443,30 @@ pub(crate) fn route_reopen<R: tauri::Runtime>(app: &AppHandle<R>) {
     let _ = crate::windows::open(app, reopen_target(pending).window_kind());
 }
 
-/// Install the tracker, its `hub-state-changed` listener and one worker task.
+/// Managed channel carrying snapshots already collected by the tray loop so
+/// notifications never trigger a second redundant `source_views` discovery pass.
+struct NotificationChannel {
+    sender: tokio::sync::watch::Sender<Option<NotificationInput>>,
+}
+
+/// Publish one already-collected snapshot from the tray loop to the
+/// notification worker. No-op before [`install`] registers the channel.
+pub(crate) fn publish<R: tauri::Runtime>(app: &AppHandle<R>, input: NotificationInput) {
+    if let Some(channel) = app.try_state::<NotificationChannel>() {
+        let _ = channel.sender.send(Some(input));
+    }
+}
+
+/// Install the notification channel and its worker task.
 ///
-/// The worker evaluates on every change event and, when a fault is still inside
-/// its debounce window, sleeps once for the remaining time and re-evaluates. It
-/// never polls: with no pending work it waits for the next event.
+/// The tray loop feeds snapshots into [`publish`] on every refresh so normal
+/// state updates reuse the tray's `source_views` pass with zero duplicate
+/// discovery. Only when a fault debounce timer expires without an intervening
+/// tray snapshot does the worker perform a single targeted refresh itself.
 pub(crate) fn install(app: &tauri::AppHandle) {
-    spawn_worker(app.clone(), production_sink(app));
+    let (sender, receiver) = tokio::sync::watch::channel(None);
+    app.manage(NotificationChannel { sender });
+    spawn_worker(app.clone(), receiver, production_sink(app));
 }
 
 /// One fetch result for [`run_worker_loop`].
@@ -463,15 +478,15 @@ enum WorkerPoll {
 }
 
 /// Start the worker task for any Tauri runtime.
-fn spawn_worker<R: tauri::Runtime>(app: AppHandle<R>, sink: Arc<dyn NotificationSink>) {
-    let wake = Arc::new(tokio::sync::Notify::new());
-    let listener = Arc::clone(&wake);
-    let _ = app.listen(STATE_CHANGED_EVENT, move |_| listener.notify_one());
-
+fn spawn_worker<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    receiver: tokio::sync::watch::Receiver<Option<NotificationInput>>,
+    sink: Arc<dyn NotificationSink>,
+) {
     tauri::async_runtime::spawn(async move {
         let clock = SystemClock::new();
         run_worker_loop(
-            wake,
+            receiver,
             &clock,
             FAULT_DEBOUNCE,
             move || {
@@ -492,18 +507,15 @@ fn spawn_worker<R: tauri::Runtime>(app: AppHandle<R>, sink: Arc<dyn Notification
     });
 }
 
-/// Event-driven worker loop: waits for either a `hub-state-changed` wake or the
-/// nearest pending fault debounce deadline, and always carries forward the next
-/// deadline returned by [`NotificationTracker::evaluate`].
-///
-/// Using `tokio::select!` guarantees that a new pairing request is announced
-/// immediately even while a fault debounce is in flight, and that staggered
-/// faults across multiple Agents never drop a later Agent's remaining debounce.
+/// Event-driven worker loop: consumes pushed snapshots from the tray without
+/// redundant `source_views` queries, and sleeps until the nearest pending fault
+/// debounce deadline via `tokio::select!`. When a deadline fires without a new
+/// pushed snapshot, `fetch_on_timeout` reads fresh state once.
 async fn run_worker_loop<F, Fut>(
-    wake: Arc<tokio::sync::Notify>,
+    mut receiver: tokio::sync::watch::Receiver<Option<NotificationInput>>,
     clock: &dyn Clock,
     debounce: Duration,
-    mut fetch: F,
+    mut fetch_on_timeout: F,
     sink: &dyn NotificationSink,
 ) where
     F: FnMut() -> Fut,
@@ -512,25 +524,36 @@ async fn run_worker_loop<F, Fut>(
     let mut tracker = NotificationTracker::with_debounce(debounce);
     let mut next_deadline: Option<tokio::time::Instant> = None;
     loop {
-        match next_deadline {
+        let pushed = match next_deadline {
             Some(deadline) => {
                 tokio::select! {
-                    _ = wake.notified() => {}
-                    _ = tokio::time::sleep_until(deadline) => {}
+                    changed = receiver.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        receiver.borrow_and_update().clone()
+                    }
+                    _ = tokio::time::sleep_until(deadline) => None,
                 }
             }
             None => {
-                wake.notified().await;
+                if receiver.changed().await.is_err() {
+                    break;
+                }
+                receiver.borrow_and_update().clone()
             }
-        }
-        let input = match fetch().await {
-            WorkerPoll::Input(input) => input,
-            WorkerPoll::Skip => {
-                next_deadline = None;
-                continue;
-            }
-            #[cfg(test)]
-            WorkerPoll::Stop => break,
+        };
+        let input = match pushed {
+            Some(input) => input,
+            None => match fetch_on_timeout().await {
+                WorkerPoll::Input(input) => input,
+                WorkerPoll::Skip => {
+                    next_deadline = None;
+                    continue;
+                }
+                #[cfg(test)]
+                WorkerPoll::Stop => break,
+            },
         };
         let evaluation = tracker.evaluate(clock, input, sink);
         next_deadline = evaluation
@@ -1013,15 +1036,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn spawn_worker_ignores_events_without_a_runtime() {
-        use tauri::Emitter;
-
+    async fn spawn_worker_handles_published_snapshots_and_missing_runtime() {
         let app = crate::test_support::MockApp::new();
+        let (sender, receiver) = tokio::sync::watch::channel(None);
+        app.handle().manage(NotificationChannel { sender });
         let sink = Arc::new(RecordingSink::default());
-        spawn_worker(app.handle(), sink.clone());
-        let _ = app.handle().emit(STATE_CHANGED_EVENT, ());
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(sink.notes().is_empty());
+        spawn_worker(app.handle(), receiver, sink.clone());
+
+        publish(
+            &app.handle(),
+            NotificationInput {
+                claims: vec![PendingClaim {
+                    claim_id: "claim-1".to_string(),
+                    display_name: "Phone".to_string(),
+                }],
+                agents: Vec::new(),
+            },
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while sink.notes().is_empty() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(sink.notes().len(), 1);
+        assert_eq!(
+            sink.notes()[0].body,
+            "Phone is waiting for pairing approval"
+        );
     }
 
     #[test]
@@ -1047,25 +1087,27 @@ mod tests {
             }
         }
 
-        let wake = Arc::new(tokio::sync::Notify::new());
+        let (sender, receiver) = tokio::sync::watch::channel(None);
         let clock = Arc::new(TokioClock {
             origin: tokio::time::Instant::now(),
         });
         let sink = Arc::new(RecordingSink::default());
+        let timeout_fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let current = Arc::new(Mutex::new(Some(healthy_input(vec![shared_agent(
             "agent-a", "DSH", true, "ready",
         )]))));
 
-        let worker_wake = Arc::clone(&wake);
         let worker_clock = Arc::clone(&clock);
         let worker_sink = Arc::clone(&sink);
         let worker_input = Arc::clone(&current);
+        let worker_fetches = Arc::clone(&timeout_fetches);
         let handle = tokio::spawn(async move {
             run_worker_loop(
-                worker_wake,
+                receiver,
                 worker_clock.as_ref(),
                 Duration::from_millis(80),
                 move || {
+                    worker_fetches.fetch_add(1, Ordering::SeqCst);
                     let snapshot = worker_input.lock().unwrap().clone();
                     async move {
                         match snapshot {
@@ -1079,19 +1121,21 @@ mod tests {
             .await;
         });
 
-        // t=0: agent-a enters conflict (80ms debounce). Yield before advancing
-        // so the worker records `first_seen = 0ms` and arms `sleep_until(80ms)`.
+        // t=0: agent-a enters conflict (80ms debounce) via tray push (0 timeout fetches).
         tokio::task::yield_now().await;
-        wake.notify_one();
+        let initial = current.lock().unwrap().clone();
+        sender.send(initial).unwrap();
         tokio::task::yield_now().await;
+        assert_eq!(timeout_fetches.load(Ordering::SeqCst), 0);
+
         tokio::time::advance(Duration::from_millis(30)).await;
         tokio::task::yield_now().await;
         assert!(sink.notes().is_empty(), "agent-a must still be debouncing");
 
         // t=30ms: a pairing request AND a second staggered fault (agent-b)
-        // arrive while agent-a is mid-debounce. The pairing request must fire
-        // immediately without waiting for agent-a's remaining 50ms.
-        *current.lock().unwrap() = Some(NotificationInput {
+        // arrive via tray push while agent-a is mid-debounce. The pairing
+        // request fires immediately with 0 extra timeout fetches.
+        let second = NotificationInput {
             claims: vec![PendingClaim {
                 claim_id: "claim-fast".to_string(),
                 display_name: "Alice's iPhone".to_string(),
@@ -1100,18 +1144,22 @@ mod tests {
                 shared_agent("agent-a", "DSH", true, "ready"),
                 shared_agent("agent-b", "Codex", true, "ready"),
             ],
-        });
-        wake.notify_one();
+        };
+        *current.lock().unwrap() = Some(second.clone());
+        sender.send(Some(second)).unwrap();
         tokio::task::yield_now().await;
+        assert_eq!(timeout_fetches.load(Ordering::SeqCst), 0);
         let bodies: Vec<String> = sink.notes().into_iter().map(|note| note.body).collect();
         assert_eq!(
             bodies,
             vec!["Alice's iPhone is waiting for pairing approval"]
         );
 
-        // t=30ms -> t=90ms: agent-a's 80ms debounce expires; agent-b still has 20ms left.
+        // t=30ms -> t=90ms: agent-a's 80ms debounce expires; worker performs
+        // one timeout fetch and arms the remaining deadline for agent-b.
         tokio::time::advance(Duration::from_millis(60)).await;
         tokio::task::yield_now().await;
+        assert_eq!(timeout_fetches.load(Ordering::SeqCst), 1);
         let bodies: Vec<String> = sink.notes().into_iter().map(|note| note.body).collect();
         assert_eq!(
             bodies,
@@ -1122,9 +1170,10 @@ mod tests {
         );
 
         // t=90ms -> t=120ms: agent-b's staggered 80ms debounce (30ms + 80ms = 110ms)
-        // fires with no further wake events.
+        // fires with no further pushed snapshots.
         tokio::time::advance(Duration::from_millis(30)).await;
         tokio::task::yield_now().await;
+        assert_eq!(timeout_fetches.load(Ordering::SeqCst), 2);
         let bodies: Vec<String> = sink.notes().into_iter().map(|note| note.body).collect();
         assert_eq!(
             bodies,
@@ -1135,8 +1184,7 @@ mod tests {
             ]
         );
 
-        *current.lock().unwrap() = None;
-        wake.notify_one();
+        drop(sender);
         handle.await.unwrap();
     }
 }
