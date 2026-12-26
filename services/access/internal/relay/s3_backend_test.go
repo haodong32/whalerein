@@ -462,3 +462,44 @@ func TestS3BackendUploadPartPinsOriginAndRedirects(t *testing.T) {
 		t.Fatal("cross-origin redirect was followed")
 	}
 }
+
+func TestS3BackendReserveClampsParentDeadlineToMaxRetention(t *testing.T) {
+	now := testNow.UTC()
+	retention := 10 * time.Minute
+	fake := &fakeS3Service{
+		reserveObject: store.PayloadObject{ObjectID: "0123456789abcdef0123456789abcdef", OwnerID: "owner-1"},
+	}
+	backend := &S3Backend{
+		service: fake,
+		nodeID:  "node-1",
+		ownerID: "owner-1",
+		now:     func() time.Time { return now },
+		client:  &http.Client{},
+	}
+	backend.SetMaxRetention(retention)
+
+	// ParentDeadline beyond now + retention is clamped to now + retention.
+	_, _, err := backend.Reserve(context.Background(), payload.ReserveInput{
+		ObjectID:       "0123456789abcdef0123456789abcdef",
+		ParentDeadline: now.Add(time.Hour),
+	}, nil)
+	if err != nil {
+		t.Fatalf("reserve long deadline: %v", err)
+	}
+	if !fake.reserveIn.ExpiresAt.Equal(now.Add(retention)) {
+		t.Fatalf("clamped expiry = %v, want %v", fake.reserveIn.ExpiresAt, now.Add(retention))
+	}
+
+	// ParentDeadline shorter than now + retention remains unchanged.
+	shortDeadline := now.Add(3 * time.Minute)
+	_, _, err = backend.Reserve(context.Background(), payload.ReserveInput{
+		ObjectID:       "0123456789abcdef0123456789abcdef",
+		ParentDeadline: shortDeadline,
+	}, nil)
+	if err != nil {
+		t.Fatalf("reserve short deadline: %v", err)
+	}
+	if !fake.reserveIn.ExpiresAt.Equal(shortDeadline) {
+		t.Fatalf("short expiry = %v, want %v", fake.reserveIn.ExpiresAt, shortDeadline)
+	}
+}

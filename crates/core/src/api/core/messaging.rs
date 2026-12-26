@@ -2219,18 +2219,14 @@ impl Core {
                 },
             )
             .await
-            .map_err(|error| {
-                if error.code() == "payload_digest_mismatch" {
-                    CoreError::ApprovalDigestMismatch
-                } else {
-                    error
-                }
-            })?;
+            .map_err(map_approval_error)?;
         if matches!(
             handle.status,
             OnlineStatus::HostAccepted | OnlineStatus::Received
         ) {
-            self.await_command_terminal(host_id, handle).await
+            self.await_command_terminal(host_id, handle)
+                .await
+                .map_err(map_approval_error)
         } else {
             Ok(handle)
         }
@@ -2352,6 +2348,16 @@ impl Core {
             version,
             expires_at_unix_ms,
         ))
+    }
+}
+
+/// Normalize Host-reported approval digest mismatches across both synchronous
+/// control responses and asynchronous terminal command settlements.
+fn map_approval_error(error: CoreError) -> CoreError {
+    if error.code() == "payload_digest_mismatch" {
+        CoreError::ApprovalDigestMismatch
+    } else {
+        error
     }
 }
 

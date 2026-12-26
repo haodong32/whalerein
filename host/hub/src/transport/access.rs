@@ -888,6 +888,29 @@ impl AccessClient {
             if response.status().is_success() {
                 self.reserve_mode
                     .store(RESERVE_MODE_HTTP, Ordering::Relaxed);
+            } else {
+                self.reserve_mode
+                    .store(RESERVE_MODE_UNKNOWN, Ordering::Relaxed);
+            }
+        } else if cached_mode == RESERVE_MODE_HTTP
+            && !bytes.is_empty()
+            && matches!(
+                response.status(),
+                reqwest::StatusCode::CONFLICT | reqwest::StatusCode::BAD_REQUEST
+            )
+        {
+            // Access may have switched from access-http to S3 without a Hub
+            // restart; retry once with S3 part intents and refresh the cached
+            // dialect on success (or reset to unknown if still failing).
+            let retry_intents = Self::part_intents(bytes);
+            response = send_reserve(reserve(reserve_at, &retry_intents))
+                .await
+                .map_err(|error| AccessError::Transport(error.to_string()))?;
+            if response.status().is_success() {
+                self.reserve_mode.store(RESERVE_MODE_S3, Ordering::Relaxed);
+            } else {
+                self.reserve_mode
+                    .store(RESERVE_MODE_UNKNOWN, Ordering::Relaxed);
             }
         } else if !intents.is_empty() && response.status().is_success() {
             self.reserve_mode.store(RESERVE_MODE_S3, Ordering::Relaxed);

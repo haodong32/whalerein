@@ -850,6 +850,27 @@ async fn resolve_approval_awaits_terminal_settlement_and_leaves_zero_pending_com
     );
 }
 
+#[tokio::test]
+async fn resolve_approval_maps_async_terminal_payload_digest_mismatch() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let client = routed(&access, &dir, 1, vec![online("inst-a")]).await;
+    let (approval, _digest) = routed_approval("approval-1", "session-1", "inst-a", 3, 10);
+    {
+        let mut host = access.host.lock().unwrap();
+        host.approvals = vec![approval];
+        host.pending_result_polls = 1;
+    }
+    let error = client
+        .approve("host-1", "approval-1", &[0x11; 32], 3)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, CoreError::ApprovalDigestMismatch),
+        "async terminal payload_digest_mismatch must map to ApprovalDigestMismatch, got {error:?}"
+    );
+}
+
 // AC-12.origin metadata survives serialization for CLI/mobile JSON.
 #[test]
 fn source_catalog_and_session_origin_serialize_without_native_ids() {

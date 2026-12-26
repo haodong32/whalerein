@@ -568,3 +568,90 @@ func TestDelayedPairingCompletionCannotEscapeDeviceWideFence(t *testing.T) {
 		t.Fatal("unrelated revoked grant reopened after device-wide revocation")
 	}
 }
+
+func TestReconcileHostRestoresSameKeyReEnrollmentAndDeniesKeyRotation(t *testing.T) {
+	source := newFakeStore()
+	source.put("host-a", "device-1", true, 1)
+	source.put("host-a", "device-2", true, 1)
+	source.put("host-b", "device-1", true, 1)
+	service := newService(t, source, Config{})
+
+	// Paired devices start allowed.
+	if err := service.Reconcile(context.Background()); err != nil {
+		t.Fatalf("initial reconcile: %v", err)
+	}
+	if allowed, err := service.Authorize(context.Background(), "host-a", "device-1"); err != nil || !allowed {
+		t.Fatalf("paired device-1 should be allowed: allowed=%v err=%v", allowed, err)
+	}
+	if allowed, known := service.Check("host-a", "device-1"); !allowed || !known {
+		t.Fatalf("check paired device-1: allowed=%v known=%v", allowed, known)
+	}
+
+	// Host disabled: grants become inactive and Reconcile installs scoped denials.
+	source.put("host-a", "device-1", false, 1)
+	source.put("host-a", "device-2", false, 1)
+	if err := service.Reconcile(context.Background()); err != nil {
+		t.Fatalf("disable reconcile: %v", err)
+	}
+	if allowed, err := service.Authorize(context.Background(), "host-a", "device-1"); err != nil || allowed {
+		t.Fatalf("disabled host device-1 must be denied: allowed=%v err=%v", allowed, err)
+	}
+	if allowed, known := service.Check("host-a", "device-1"); allowed || !known {
+		t.Fatalf("check disabled host device-1: allowed=%v known=%v", allowed, known)
+	}
+
+	// Same-key re-enrollment: host re-enabled with active grants; ReconcileHost
+	// clears the stale host-level denial unless a revocation fence is active.
+	source.put("host-a", "device-1", true, 1)
+	source.put("host-a", "device-2", true, 1)
+	finishRevoke := service.BeginGrantRevoke("host-a", "device-2")
+	if err := service.ReconcileHost(context.Background(), "host-a"); err != nil {
+		t.Fatalf("same-key re-enroll reconcile: %v", err)
+	}
+	finishRevoke()
+
+	if allowed, err := service.Authorize(context.Background(), "host-a", "device-1"); err != nil || !allowed {
+		t.Fatalf("same-key re-enroll must restore device-1: allowed=%v err=%v", allowed, err)
+	}
+	if allowed, known := service.Check("host-a", "device-1"); !allowed || !known {
+		t.Fatalf("check restored device-1: allowed=%v known=%v", allowed, known)
+	}
+	if allowed, err := service.Authorize(context.Background(), "host-a", "device-2"); err != nil || allowed {
+		t.Fatalf("fenced device-2 must stay denied during ReconcileHost: allowed=%v err=%v", allowed, err)
+	}
+
+	// Device-wide revocation fence also blocks ReconcileHost from clearing denial.
+	service.Deny("host-a", "device-1")
+	service.DenyDevice("device-1")
+	if err := service.ReconcileHost(context.Background(), "host-a"); err != nil {
+		t.Fatalf("device-fenced reconcile: %v", err)
+	}
+	service.CompleteDeviceRevoke("device-1")
+	if allowed, err := service.Authorize(context.Background(), "host-a", "device-1"); err != nil || allowed {
+		t.Fatalf("device-fenced device-1 must stay denied: allowed=%v err=%v", allowed, err)
+	}
+
+	// Restore device-1 once the fence is gone, then simulate key-rotating re-enroll.
+	if err := service.ReconcileHost(context.Background(), "host-a"); err != nil {
+		t.Fatalf("post-fence reconcile: %v", err)
+	}
+	if allowed, err := service.Authorize(context.Background(), "host-a", "device-1"); err != nil || !allowed {
+		t.Fatalf("post-fence device-1 should be allowed: allowed=%v err=%v", allowed, err)
+	}
+
+	// Key-rotating re-enrollment revokes paired grants.
+	source.put("host-a", "device-1", false, 1)
+	if err := service.ReconcileHost(context.Background(), "host-a"); err != nil {
+		t.Fatalf("key-rotation reconcile: %v", err)
+	}
+	if allowed, err := service.Authorize(context.Background(), "host-a", "device-1"); err != nil || allowed {
+		t.Fatalf("key-rotating re-enroll must deny device-1: allowed=%v err=%v", allowed, err)
+	}
+	if allowed, known := service.Check("host-a", "device-1"); allowed || !known {
+		t.Fatalf("check key-rotated device-1: allowed=%v known=%v", allowed, known)
+	}
+	// Unrelated host remains unaffected.
+	if allowed, err := service.Authorize(context.Background(), "host-b", "device-1"); err != nil || !allowed {
+		t.Fatalf("unrelated host-b must remain allowed: allowed=%v err=%v", allowed, err)
+	}
+}

@@ -2205,3 +2205,125 @@ fn access_transfer_timeout_matches_documented_upload_budget() {
         "control-plane request bound stays separate and unchanged"
     );
 }
+
+#[tokio::test]
+async fn relay_upload_recovers_when_access_switches_from_http_to_s3() {
+    let payload = b"ciphertext-body";
+    let provider_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let provider_addr = provider_listener.local_addr().unwrap();
+    let provider_url = format!("http://{provider_addr}");
+    let provider_task = tokio::spawn(async move {
+        let (mut stream, _) = provider_listener.accept().await.unwrap();
+        let _req = read_http_request(&mut stream).await;
+        let response =
+            "HTTP/1.1 200 OK\r\netag: \"etag-1\"\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+        stream.write_all(response.as_bytes()).await.unwrap();
+        stream.shutdown().await.unwrap();
+    });
+
+    // Scripted Access server:
+    // Upload 1 (access-http):
+    //   1. Reserve with partIntents -> 409 Conflict (access-http rejects S3 manifest)
+    //   2. Reserve without partIntents -> 200 access-http reservation (caches RESERVE_MODE_HTTP)
+    //   3. PUT /upload -> 204
+    //   4. POST /finish -> 200
+    // Upload 2 (Access switched to S3):
+    //   5. Reserve without partIntents (cached HTTP) -> 409 Conflict (S3 requires partIntents)
+    //   6. Reserve with partIntents (auto retry) -> 200 S3 reservation (updates cache to RESERVE_MODE_S3)
+    //   7. POST /finish -> 200
+    let (access_url, access_handle) = serve_scripted(vec![
+        ScriptedResponse::Reply {
+            status: 409,
+            content_type: "application/json",
+            body: r#"{"error":"conflict"}"#.to_string(),
+        },
+        ScriptedResponse::Reply {
+            status: 200,
+            content_type: "application/json",
+            body: access_http_reservation(),
+        },
+        ScriptedResponse::Reply {
+            status: 204,
+            content_type: "application/octet-stream",
+            body: String::new(),
+        },
+        ScriptedResponse::Reply {
+            status: 200,
+            content_type: "application/json",
+            body: r#"{"ok":true}"#.to_string(),
+        },
+        ScriptedResponse::Reply {
+            status: 409,
+            content_type: "application/json",
+            body: r#"{"error":"conflict"}"#.to_string(),
+        },
+        ScriptedResponse::Reply {
+            status: 200,
+            content_type: "application/json",
+            body: s3_parts_reservation(payload.len(), &provider_url),
+        },
+        ScriptedResponse::Reply {
+            status: 200,
+            content_type: "application/json",
+            body: r#"{"ok":true}"#.to_string(),
+        },
+    ])
+    .await;
+
+    let client = AccessClient::new(access_url);
+    let identity = HostIdentity::generate();
+    let expires = crate::util::now_unix_ms() + 60_000;
+
+    client
+        .upload_attachment_object(
+            payload,
+            "host-1",
+            "device-1",
+            "session-1",
+            "channel-1",
+            "part-1",
+            expires,
+            &identity,
+        )
+        .await
+        .expect("initial access-http upload should succeed");
+    assert_eq!(
+        client
+            .reserve_mode
+            .load(std::sync::atomic::Ordering::Relaxed),
+        RESERVE_MODE_HTTP
+    );
+
+    client
+        .upload_attachment_object(
+            payload,
+            "host-1",
+            "device-1",
+            "session-1",
+            "channel-1",
+            "part-2",
+            expires,
+            &identity,
+        )
+        .await
+        .expect("upload after Access switches to S3 should recover without restart");
+    assert_eq!(
+        client
+            .reserve_mode
+            .load(std::sync::atomic::Ordering::Relaxed),
+        RESERVE_MODE_S3
+    );
+
+    provider_task.await.unwrap();
+    let requests = access_handle.await.unwrap();
+    assert_eq!(requests.len(), 7);
+    assert!(requests[4].contains("POST /v1/relay/objects "));
+    assert!(
+        requests[4].contains("\"partIntents\":[]"),
+        "cached HTTP upload should omit S3 part intents on first attempt"
+    );
+    assert!(
+        requests[5].contains("\"partNumber\":1"),
+        "fallback retry after HTTP->S3 switch must include S3 part intents"
+    );
+}

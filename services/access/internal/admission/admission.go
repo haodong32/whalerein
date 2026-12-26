@@ -298,6 +298,61 @@ func (s *Service) Reconcile(ctx context.Context) error {
 	return nil
 }
 
+// ReconcileHost reloads authoritative grant state for one Host from storage.
+// Active grants clear any stale host-level denial unless a grant revocation or
+// device-wide revocation fence is active or raced the load. Inactive grants
+// install scoped denials and are evicted from the hot cache.
+func (s *Service) ReconcileHost(ctx context.Context, hostID string) error {
+	if hostID == "" {
+		return nil
+	}
+	s.mu.RLock()
+	keyFencesBefore := make(map[Key]uint64)
+	for key, fence := range s.keyFences {
+		if key.HostID == hostID {
+			keyFencesBefore[key] = fence
+		}
+	}
+	s.mu.RUnlock()
+
+	items, err := s.store.ListAdmissionGrants(ctx)
+	if err != nil {
+		if s.metrics != nil {
+			s.metrics.AdmissionReconcileErrors.Inc()
+		}
+		return fmt.Errorf("admission: reconcile host: %w", err)
+	}
+	hostGrants := make(map[Key]Grant)
+	for _, item := range items {
+		if item.HostID != hostID {
+			continue
+		}
+		grant := grantFromStore(item)
+		key := Key{HostID: grant.HostID, DeviceID: grant.DeviceID}
+		hostGrants[key] = grant
+	}
+
+	s.mu.Lock()
+	s.reconcileEpoch++
+	for key, grant := range hostGrants {
+		if !grant.Active {
+			s.denies[key] = struct{}{}
+			s.cache.Invalidate(key)
+			continue
+		}
+		if s.grantRevokes[key] > 0 || s.deviceDenies[key.DeviceID] > 0 ||
+			s.keyFences[key] != keyFencesBefore[key] {
+			continue
+		}
+		delete(s.denies, key)
+		s.cache.Set(key, grant)
+	}
+	s.mu.Unlock()
+
+	s.logger.Debug("host grant admission reconciled", "host", s.masker.Host(hostID), "grants", len(hostGrants))
+	return nil
+}
+
 // Allow installs a confirmed pairing or repair. The durable grant is re-read so
 // only committed state can clear a denial.
 //
