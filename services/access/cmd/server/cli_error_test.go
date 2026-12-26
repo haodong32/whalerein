@@ -293,3 +293,103 @@ func TestOpenMetricsListenerRejectsAnUnusableAddress(t *testing.T) {
 		t.Fatal("invalid metrics address accepted")
 	}
 }
+
+type failingReader struct{}
+
+func (failingReader) Read([]byte) (int, error) { return 0, errors.New("stdin read error") }
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("stdout write error") }
+
+// TestAdminCLIClientResolutionAndSubcommandEdgeCases exercises the remaining
+// usage, JSON output, credential resolution and write-error branches of the
+// loopback admin CLI.
+func TestAdminCLIClientResolutionAndSubcommandEdgeCases(t *testing.T) {
+	t.Run("devices list json output and invalid json", func(t *testing.T) {
+		fixture := newAdminCLIFixture(t)
+		setAdminEnv(t, fixture)
+		var stdout, stderr bytes.Buffer
+		if code := run(context.Background(), []string{"devices", "list", "--json"}, &stdout, &stderr); code != 0 {
+			t.Fatalf("code = %d stderr=%s", code, stderr.String())
+		}
+		var decoded map[string]any
+		if err := json.Unmarshal(stdout.Bytes(), &decoded); err != nil {
+			t.Fatalf("devices list json = %q err=%v", stdout.String(), err)
+		}
+
+		fixture.responses["GET /v1/standalone/devices"] = adminCLIResponse{http.StatusOK, "not-json"}
+		stdout.Reset()
+		stderr.Reset()
+		if code := run(context.Background(), []string{"devices", "list", "--json"}, &stdout, &stderr); code != 1 {
+			t.Fatalf("invalid json code = %d stderr=%s", code, stderr.String())
+		}
+	})
+
+	t.Run("revoke flag and missing credential errors", func(t *testing.T) {
+		t.Setenv(adminURLEnv, "http://127.0.0.1:1")
+		t.Setenv(adminTokenEnv, "")
+		t.Setenv(adminTokenFallback, "")
+		for _, command := range [][]string{
+			{"hosts", "revoke", "--unknown"},
+			{"hosts", "revoke", "host-1"},
+			{"devices", "revoke", "--unknown"},
+			{"devices", "revoke", "device-1"},
+			{"devices", "list"},
+			{"hosts", "list"},
+		} {
+			var stdout, stderr bytes.Buffer
+			if code := run(context.Background(), command, &stdout, &stderr); code != 2 {
+				t.Fatalf("%v code = %d stderr=%q", command, code, stderr.String())
+			}
+		}
+	})
+
+	t.Run("newAdminClient env-file fallback, bad url and stdin read error", func(t *testing.T) {
+		t.Setenv(adminURLEnv, "")
+		t.Setenv(adminTokenEnv, "")
+		t.Setenv(adminTokenFallback, "")
+
+		// Unreadable env file fails closed.
+		if _, err := newAdminClient(adminCLIOptions{envFile: filepath.Join(t.TempDir(), "missing.env")}, nil); err == nil {
+			t.Fatal("missing env file accepted")
+		}
+		// Fallback token in env file with default URL succeeds.
+		envPath := filepath.Join(t.TempDir(), "fallback.env")
+		if err := os.WriteFile(envPath, []byte("WHALEREIN_ADMIN_TOKEN=fallback-token\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		client, err := newAdminClient(adminCLIOptions{envFile: envPath}, nil)
+		if err != nil || client.token != "fallback-token" || client.baseURL != defaultAdminBaseURL {
+			t.Fatalf("client = %+v err=%v", client, err)
+		}
+		// Stdin read error fails closed.
+		if _, err := newAdminClient(adminCLIOptions{tokenStdin: true}, failingReader{}); err == nil {
+			t.Fatal("failing stdin accepted")
+		}
+		// Non-http(s) admin URL fails closed.
+		t.Setenv(adminURLEnv, "ftp://127.0.0.1:8081")
+		t.Setenv(adminTokenEnv, "tok")
+		if _, err := newAdminClient(adminCLIOptions{}, nil); err == nil {
+			t.Fatal("invalid admin url accepted")
+		}
+	})
+
+	t.Run("stdout write failures return runtime error", func(t *testing.T) {
+		fixture := newAdminCLIFixture(t)
+		setAdminEnv(t, fixture)
+		for _, command := range [][]string{
+			{"enroll-host"},
+			{"hosts", "list"},
+			{"hosts", "list", "--json"},
+			{"hosts", "revoke", "host-1"},
+			{"devices", "list"},
+			{"devices", "revoke", "device-1"},
+		} {
+			code, err := runAdminCommand(context.Background(), command, nil, failingWriter{})
+			if code != 1 || err == nil {
+				t.Fatalf("%v write failure code=%d err=%v", command, code, err)
+			}
+		}
+	})
+}

@@ -40,6 +40,7 @@ class SessionToolsStateModel(
     private var scoped: SessionRef? = null
     private var management: SessionManagementSnapshot? = null
     private var conversation: ConversationSnapshot? = null
+    @Volatile
     private var operation: ToolsOperationState = ToolsOperationState.Idle
     private var editingItemId: String? = null
     private var editDraft: String = ""
@@ -122,6 +123,7 @@ class SessionToolsStateModel(
                     error.toCoreFailure(),
                 )
             }
+            renderOperation()
             render()
         }
     }
@@ -183,6 +185,7 @@ class SessionToolsStateModel(
             } catch (error: Throwable) {
                 operation = ToolsOperationState.Failed(kind, error.toCoreFailure())
             }
+            renderOperation()
             render()
         }
     }

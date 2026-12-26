@@ -9,7 +9,8 @@
 
 use std::sync::{Arc, Mutex};
 
-/// The user-visible reason macOS records for the assertion.
+/// The user-visible reason the OS records for the assertion.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 const REASON: &str = "WhaleRein Hub keeping host awake while sharing";
 
 /// The OS power-management operations the guard needs.

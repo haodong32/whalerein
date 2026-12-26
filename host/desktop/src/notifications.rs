@@ -410,12 +410,14 @@ fn fault_body(label: &str) -> String {
 }
 
 /// Window an application re-open should surface.
+#[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReopenTarget {
     Pairing,
     Settings,
 }
 
+#[cfg(any(target_os = "macos", test))]
 impl ReopenTarget {
     pub(crate) fn window_kind(self) -> crate::windows::WindowKind {
         match self {
@@ -426,6 +428,7 @@ impl ReopenTarget {
 }
 
 /// Pure routing decision: a pending pairing claim owns the pairing window.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn reopen_target(pending_claims: bool) -> ReopenTarget {
     if pending_claims {
         ReopenTarget::Pairing
@@ -435,6 +438,7 @@ pub(crate) fn reopen_target(pending_claims: bool) -> ReopenTarget {
 }
 
 /// Route an application re-open to the window that needs the owner.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn route_reopen<R: tauri::Runtime>(app: &AppHandle<R>) {
     let pending = app
         .try_state::<crate::state::AppState>()

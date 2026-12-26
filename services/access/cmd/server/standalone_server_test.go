@@ -5,6 +5,8 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -21,7 +23,9 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"google.golang.org/protobuf/proto"
 
+	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/services/access/internal/config"
 	"github.com/whalerein/whalerein/services/access/internal/standalone"
 	"github.com/whalerein/whalerein/services/access/pkg/identity"
@@ -438,5 +442,162 @@ func TestStandaloneEnrollmentRequiresAdminBearerOnAdminListener(t *testing.T) {
 		if status != http.StatusUnauthorized {
 			t.Fatalf("headers %v status = %d", headers, status)
 		}
+	}
+}
+
+func mintEnrollmentToken(t *testing.T, adminURL, adminToken string) string {
+	t.Helper()
+	status, body := httpJSON(t, http.MethodPost, adminURL+"/v1/standalone/host-enrollment-tokens",
+		[]byte(`{"maxUses":1,"ttlSeconds":600}`),
+		map[string]string{"Authorization": "Bearer " + adminToken})
+	if status != http.StatusOK {
+		t.Fatalf("mint token status = %d body=%s", status, body)
+	}
+	var token struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(body, &token); err != nil {
+		t.Fatal(err)
+	}
+	return token.Token
+}
+
+func dialDevice(t *testing.T, addr, token string) *websocket.Conn {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	t.Cleanup(cancel)
+	socket, response, err := websocket.Dial(ctx, "ws://"+addr+"/v1/ws", &websocket.DialOptions{
+		Subprotocols: []string{"whalerein.v1"},
+		HTTPHeader:   http.Header{"Authorization": {"Bearer " + token}},
+	})
+	if err != nil {
+		status := 0
+		if response != nil {
+			status = response.StatusCode
+		}
+		t.Fatalf("dial device status=%d err=%v", status, err)
+	}
+	return socket
+}
+
+func subscribeAndAwaitAck(t *testing.T, socket *websocket.Conn, msgID uint64, channel string) uint32 {
+	t.Helper()
+	raw, err := proto.Marshal(&whalereinv1.WsFrame{
+		Type:      whalereinv1.WsFrameType_WS_FRAME_TYPE_SUBSCRIBE,
+		MessageId: msgID,
+		Channel:   channel,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := socket.Write(ctx, websocket.MessageBinary, raw); err != nil {
+		t.Fatalf("write subscribe %s: %v", channel, err)
+	}
+	_, reply, err := socket.Read(ctx)
+	if err != nil {
+		t.Fatalf("read subscribe ack %s: %v", channel, err)
+	}
+	var ack whalereinv1.WsFrame
+	if err := proto.Unmarshal(reply, &ack); err != nil {
+		t.Fatal(err)
+	}
+	return ack.GetErrorCode()
+}
+
+// TestStandaloneHostReEnrollmentDropsRevokedDeviceScope covers the production
+// SetOnHostEnrolled hook: same-key re-enrollment kicks the Host while keeping
+// active Device scopes, whereas key-rotating re-enrollment reconciles the
+// revoked grant and drops the Device's Host scope.
+func TestStandaloneHostReEnrollmentDropsRevokedDeviceScope(t *testing.T) {
+	cfg := standaloneServerConfig(t)
+	server := startAccessServer(t, cfg, defaultStartupStoreOps())
+	waitForAdmin(t, server.adminURL, cfg.AdminToken)
+
+	const hostID = "host-reenroll"
+	const deviceID = "device-reenroll"
+	const deviceToken = "device-reenroll-secret"
+
+	// Enroll the Host initially with key 1.
+	signer1 := newHostSigner(t, hostID)
+	tok1 := mintEnrollmentToken(t, server.adminURL, cfg.AdminToken)
+	status, enrollBody := httpJSON(t, http.MethodPost, "http://"+server.publicAddr+"/v1/standalone/hosts/enroll",
+		signer1.enrollRequest(t, cfg.PublicURL, tok1, time.Now()), nil)
+	if status != http.StatusOK {
+		t.Fatalf("initial enroll status = %d body=%s", status, enrollBody)
+	}
+	var enrolled1 struct {
+		RelayCredential string `json:"relayCredential"`
+	}
+	if err := json.Unmarshal(enrollBody, &enrolled1); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed a paired Device grant for the Host in SQLite.
+	rawDB, err := sql.Open("sqlite", "file:"+cfg.DatabasePath+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rawDB.Close() }()
+	tokenHash := sha256.Sum256([]byte(deviceToken))
+	for _, stmt := range []struct {
+		sql  string
+		args []any
+	}{
+		{"INSERT INTO devices (device_id, public_key_fingerprint) VALUES (?, '')", []any{deviceID}},
+		{"INSERT INTO device_credentials (auth_hash, device_id) VALUES (?, ?)", []any{tokenHash[:], deviceID}},
+		{"INSERT INTO grants (host_id, device_id, enrollment_generation) VALUES (?, ?, 0)", []any{hostID, deviceID}},
+	} {
+		if _, err := rawDB.Exec(stmt.sql, stmt.args...); err != nil {
+			t.Fatalf("seed %q: %v", stmt.sql, err)
+		}
+	}
+
+	// Connect both Host and Device over WebSocket and subscribe the Device to
+	// the Host's event lane so DropHostScope evaluates both principals.
+	hostSock, _, err := dialHost(t, server.publicAddr, hostID, enrolled1.RelayCredential)
+	if err != nil {
+		t.Fatalf("dial host: %v", err)
+	}
+	defer func() { _ = hostSock.CloseNow() }()
+
+	deviceSock := dialDevice(t, server.publicAddr, deviceToken)
+	defer func() { _ = deviceSock.CloseNow() }()
+	eventChan := "host/" + hostID + "/device/" + deviceID + "/event"
+	if code := subscribeAndAwaitAck(t, deviceSock, 1, eventChan); code != 0 {
+		t.Fatalf("initial device subscribe code = %d, want 0", code)
+	}
+
+	// Same-key re-enrollment kicks the Host connection while preserving the
+	// Device's active grant and live WebSocket scope.
+	tok2 := mintEnrollmentToken(t, server.adminURL, cfg.AdminToken)
+	status, body := httpJSON(t, http.MethodPost, "http://"+server.publicAddr+"/v1/standalone/hosts/enroll",
+		signer1.enrollRequest(t, cfg.PublicURL, tok2, time.Now()), nil)
+	if status != http.StatusOK {
+		t.Fatalf("same-key re-enroll status = %d body=%s", status, body)
+	}
+	readCtx, readCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	for {
+		if _, _, err := hostSock.Read(readCtx); err != nil {
+			break
+		}
+	}
+	readCancel()
+	if code := subscribeAndAwaitAck(t, deviceSock, 2, "host/"+hostID+"/device/"+deviceID+"/notice"); code != 0 {
+		t.Fatalf("device subscribe after same-key re-enroll code = %d, want 0", code)
+	}
+
+	// Key-rotating re-enrollment revokes prior Device grants and drops the
+	// Device's Host scope immediately.
+	signer2 := newHostSigner(t, hostID)
+	tok3 := mintEnrollmentToken(t, server.adminURL, cfg.AdminToken)
+	status, body = httpJSON(t, http.MethodPost, "http://"+server.publicAddr+"/v1/standalone/hosts/enroll",
+		signer2.enrollRequest(t, cfg.PublicURL, tok3, time.Now()), nil)
+	if status != http.StatusOK {
+		t.Fatalf("key-rotating re-enroll status = %d body=%s", status, body)
+	}
+	if code := subscribeAndAwaitAck(t, deviceSock, 3, eventChan); code == 0 {
+		t.Fatal("device subscribe succeeded after key-rotating Host re-enrollment")
 	}
 }
