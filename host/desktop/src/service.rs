@@ -662,8 +662,18 @@ fn write_and_rename(temporary: &Path, path: &Path, bytes: &[u8]) -> Result<(), S
 
 #[cfg(not(unix))]
 fn write_and_rename(temporary: &Path, path: &Path, bytes: &[u8]) -> Result<(), String> {
-    std::fs::write(temporary, bytes)
+    use std::io::Write;
+
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(temporary)
+        .map_err(|error| format!("Hub state file could not be created: {error}"))?;
+    file.write_all(bytes)
         .map_err(|error| format!("Hub state file could not be written: {error}"))?;
+    file.sync_all()
+        .map_err(|error| format!("Hub state file could not be stored: {error}"))?;
+    drop(file);
     std::fs::rename(temporary, path)
         .map_err(|error| format!("Hub state file could not be replaced: {error}"))?;
     sync_parent_directory(path)
@@ -697,21 +707,11 @@ fn sync_directory_handle(directory: &Path) -> std::io::Result<()> {
     std::fs::File::open(directory)?.sync_all()
 }
 
-#[cfg(windows)]
-fn sync_directory_handle(directory: &Path) -> std::io::Result<()> {
-    use std::os::windows::fs::OpenOptionsExt;
-    // A directory handle requires FILE_FLAG_BACKUP_SEMANTICS; `File::open` cannot
-    // open a directory on Windows. `sync_all` then flushes the directory entry.
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(directory)?
-        .sync_all()
-}
-
-#[cfg(not(any(unix, windows)))]
+#[cfg(not(unix))]
 fn sync_directory_handle(_directory: &Path) -> std::io::Result<()> {
+    // Windows FlushFileBuffers on a directory handle fails with
+    // ERROR_ACCESS_DENIED for non-privileged callers; file contents are
+    // already flushed via `file.sync_all()` before the atomic rename.
     Ok(())
 }
 

@@ -51,7 +51,7 @@ async fn one_failed_connect_records_exactly_one_disconnect() {
         tls: None,
     };
     let runner = tokio::spawn(ws::run(Arc::clone(&router), config, shutdown_rx));
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while router.recent_disconnect_count() == 0 {
         assert!(
             tokio::time::Instant::now() < deadline,

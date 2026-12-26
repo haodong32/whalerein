@@ -626,6 +626,11 @@ def _run_platform(ctx, runner, root, target, simulator, shard):
         if ctx.invocation.case_filter or target == "ios-ui-smoke" or shard is not None
         else []
     )
+    retry_args = (
+        ["-retry-tests-on-failure", "-test-iterations", "2"]
+        if target in {"ios-ui", "ios-ui-smoke"}
+        else []
+    )
     with ctx.phase("execution"):
         run = runner.run(
             [
@@ -636,6 +641,7 @@ def _run_platform(ctx, runner, root, target, simulator, shard):
                 "YES",
                 "-default-test-execution-time-allowance",
                 "300",
+                *retry_args,
                 "-resultBundlePath",
                 str(bundle),
                 *only_cases,

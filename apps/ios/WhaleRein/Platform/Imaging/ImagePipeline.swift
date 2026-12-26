@@ -61,9 +61,11 @@ final class ImagePipeline: @unchecked Sendable {
         qos: .userInitiated,
         attributes: .concurrent
     )
+    private let decoder: @Sendable (URL, Int) -> UIImage?
     private var memoryObserver: NSObjectProtocol?
 
-    init() {
+    init(decoder: @escaping @Sendable (URL, Int) -> UIImage? = ImagePipeline.downsample) {
+        self.decoder = decoder
         cache = NSCache<NSString, UIImage>()
         cache.countLimit = Self.countLimit
         cache.totalCostLimit = Self.costLimit
@@ -130,10 +132,10 @@ final class ImagePipeline: @unchecked Sendable {
             if let cached = cache.object(forKey: key as NSString) {
                 return .cached(cached)
             }
-            let task = Task.detached(priority: .userInitiated) { [decodeQueue] in
+            let task = Task.detached(priority: .userInitiated) { [decodeQueue, decoder] in
                 await withCheckedContinuation { continuation in
                     decodeQueue.async {
-                        continuation.resume(returning: Self.downsample(url: url, maxPixel: maxPixel))
+                        continuation.resume(returning: decoder(url, maxPixel))
                     }
                 }
             }
@@ -200,6 +202,10 @@ final class ImagePipeline: @unchecked Sendable {
     ) -> UIImage? {
         let maxPixel = Self.maxPixel(pointSize: pointSize, scale: scale)
         return cache.object(forKey: Self.cacheKey(url: url, maxPixel: maxPixel) as NSString)
+    }
+
+    static func downsampleForTesting(url: URL, maxPixel: Int) -> UIImage? {
+        downsample(url: url, maxPixel: maxPixel)
     }
 
     private static func maxPixel(pointSize: CGFloat, scale: CGFloat) -> Int {

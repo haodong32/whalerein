@@ -84,33 +84,33 @@ struct StreamMarkdownQuoteBlockView: View {
     private var tint: Color { alert.map(color(for:)) ?? theme.quoteDefaultBar }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
+        VStack(alignment: .leading, spacing: 6) {
+            if let alert {
+                Label {
+                    Text(verbatim: copy.alertTitle(for: alert))
+                } icon: {
+                    Image(systemName: icon(for: alert))
+                }
+                .font(theme.captionStrongFont)
+                .foregroundStyle(tint)
+                .accessibilityLabel(Text(verbatim: copy.alertTitle(for: alert)))
+            }
+            StreamMarkdownBlockListView(
+                context: context,
+                ids: childBlockIds,
+                depth: depth,
+                visited: visited
+            )
+            .foregroundStyle(alert == nil ? theme.quoteDefaultText : theme.label)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.leading, theme.quoteBarWidth + 10)
+        .overlay(alignment: .leading) {
             RoundedRectangle(cornerRadius: 1.5)
                 .fill(tint)
                 .frame(width: theme.quoteBarWidth)
                 .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 6) {
-                if let alert {
-                    Label {
-                        Text(verbatim: copy.alertTitle(for: alert))
-                    } icon: {
-                        Image(systemName: icon(for: alert))
-                    }
-                    .font(theme.captionStrongFont)
-                    .foregroundStyle(tint)
-                    .accessibilityLabel(Text(verbatim: copy.alertTitle(for: alert)))
-                }
-                StreamMarkdownBlockListView(
-                    context: context,
-                    ids: childBlockIds,
-                    depth: depth,
-                    visited: visited
-                )
-                .foregroundStyle(alert == nil ? theme.quoteDefaultText : theme.label)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .fixedSize(horizontal: false, vertical: true)
         .accessibilityElement(children: .contain)
     }
 
