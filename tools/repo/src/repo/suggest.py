@@ -16,7 +16,9 @@ ACCESS_FLOW = tuple(
         "auth",
         "authority",
         "control",
+        "enforce",
         "line",
+        "meter",
         "pairing",
         "payload",
         "policy",
@@ -24,6 +26,9 @@ ACCESS_FLOW = tuple(
         "relay",
         "requests",
         "route",
+        "s3payload",
+        "standalone",
+        "store",
     )
 )
 
@@ -102,7 +107,12 @@ def suggest(root: Path, paths: list[str]) -> dict:
     if paths and not projects:
         notes.append("No registered project is affected; review links and run git diff --check.")
     if any(path.startswith("apps/ios/") for path in paths):
-        notes.append("iOS changes use ./repo test ios-unit on macOS; see docs/ios.md.")
+        notes.append(
+            "iOS changes use ./repo test ios-unit (and ./repo test ios-snapshot for UI changes) "
+            "on macOS; see docs/ios.md."
+        )
+    if any(path.startswith("host/desktop/ui/") for path in paths):
+        notes.append("Hub UI changes use ./repo test hub-snapshot; see docs/testing.md.")
     if any(path.startswith("apps/android/") for path in paths):
         notes.append("Android device suites are explicit targets; see apps/android/README.md.")
     return {

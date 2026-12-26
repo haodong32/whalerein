@@ -8,6 +8,7 @@ import hashlib
 import html
 import json
 import os
+import shlex
 import shutil
 import struct
 import subprocess
@@ -285,8 +286,8 @@ def _reproduce(item):
         # Node selects against the full test name, which joins the describe and
         # test names with a space; `test` is recorded as `<describe>/<test>`.
         subject = subject.replace("/", " ", 1)
-        return f"./repo test hub-snapshot --only {subject}"
-    return f"./repo test ios-snapshot --only {subject}"
+        return f"./repo test hub-snapshot --only {shlex.quote(subject)}"
+    return f"./repo test ios-snapshot --only {shlex.quote(subject)}"
 
 
 MAX_IMAGE_DIMENSION = 1200
@@ -393,7 +394,11 @@ def _resolve_image(value, repo_root, output_dir, bundle, embed, copied, embedded
     path = Path(raw)
     if not path.is_absolute():
         path = repo_root / path
-    path = Path(os.path.abspath(path))
+    path = path.resolve()
+    allowed_roots = (artifact_root(repo_root), *reference_roots(repo_root))
+    if not any(path.is_relative_to(allowed) for allowed in allowed_roots):
+        report["missing"] += 1
+        return None
     if not path.is_file():
         report["missing"] += 1
         return None

@@ -558,7 +558,7 @@ func (s *Service) validateReference(reference *whalereinv1.PayloadReference, pur
 		return fmt.Errorf("%w: invalid object id", ErrInvalidRequest)
 	}
 	owner := reference.GetOwnerNodeId()
-	if owner == "" || len(owner) > 200 || strings.ContainsAny(owner, "|\x00\r\n") {
+	if owner == "" || len(owner) > 128 || strings.ContainsAny(owner, "|\x00\r\n") {
 		return fmt.Errorf("%w: invalid owner node", ErrInvalidRequest)
 	}
 	if s.cfg.PayloadOwnerID != "" && owner != s.cfg.PayloadOwnerID {

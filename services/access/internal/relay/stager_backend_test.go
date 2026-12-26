@@ -155,3 +155,58 @@ func TestStagerS3PendingCompletionIsNotAborted(t *testing.T) {
 		t.Fatal("pending completion must stay charged for reconciliation")
 	}
 }
+
+func TestStagerClampsParentDeadlineToRetention(t *testing.T) {
+	now := testNow.UTC()
+	retention := 10 * time.Minute
+	ciphertext := []byte("bounded-body")
+	digest := sha256.Sum256(ciphertext)
+	finished := testObject()
+	finished.Backend = store.ObjectBackendS3
+	finished.Purpose = "PAYLOAD_PURPOSE_EVENT"
+	finished.Length = int64(len(ciphertext))
+	finished.Digest = digest[:]
+	finished.ExpiresAt = now.Add(retention)
+
+	backend := &fakeBackend{mode: BackendS3, finishObject: finished}
+	metadata := &fakeStore{objects: map[string]store.PayloadObject{}, grant: testGrant()}
+	stager, err := NewStagerWithBackend(metadata, backend, StagerConfig{
+		Enabled: true, Backend: string(BackendS3), NodeID: "node-1", OwnerID: "owner-1",
+		Retention: retention,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stager.now = func() time.Time { return now }
+
+	// ParentDeadline exceeding now + retention is clamped to now + retention.
+	_, err = stager.Stage(context.Background(), StageRequest{
+		HostID: "host-1", DeviceID: "device-1", ChannelID: "channel-1",
+		Purpose:    whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_EVENT,
+		MessageID:  "message-long",
+		ExpiresAt:  now.Add(time.Hour),
+		Ciphertext: ciphertext,
+	})
+	if err != nil {
+		t.Fatalf("stage long deadline: %v", err)
+	}
+	if !backend.reservedInput.ParentDeadline.Equal(now.Add(retention)) {
+		t.Fatalf("clamped deadline = %v, want %v", backend.reservedInput.ParentDeadline, now.Add(retention))
+	}
+
+	// ParentDeadline shorter than now + retention remains unchanged.
+	shortDeadline := now.Add(3 * time.Minute)
+	_, err = stager.Stage(context.Background(), StageRequest{
+		HostID: "host-1", DeviceID: "device-1", ChannelID: "channel-1",
+		Purpose:    whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_EVENT,
+		MessageID:  "message-short",
+		ExpiresAt:  shortDeadline,
+		Ciphertext: ciphertext,
+	})
+	if err != nil {
+		t.Fatalf("stage short deadline: %v", err)
+	}
+	if !backend.reservedInput.ParentDeadline.Equal(shortDeadline) {
+		t.Fatalf("short deadline = %v, want %v", backend.reservedInput.ParentDeadline, shortDeadline)
+	}
+}

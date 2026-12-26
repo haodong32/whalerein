@@ -217,6 +217,7 @@ extension AppRuntime {
         startNotificationIdentityObservation()
         notificationOpenRouteKey = nil
         notificationOpenSession = nil
+        lastSyncedNotificationMetadataRevision = (nil, nil)
     }
 
     // MARK: - Projection driven bridging
@@ -250,7 +251,11 @@ extension AppRuntime {
         if let activity {
             notificationOpenRouteKey = activity.routeKey
         }
-        syncSessionMetadata(rows: bridge.sessionRows, hosts: bridge.hosts)
+        let metadataRevision = (bridge.sessionList?.revision, bridge.shell?.revision)
+        if metadataRevision != lastSyncedNotificationMetadataRevision {
+            lastSyncedNotificationMetadataRevision = metadataRevision
+            syncSessionMetadata(rows: bridge.sessionRows, hosts: bridge.hosts)
+        }
         let alerts = bridge.shell?.sessionAlerts ?? []
         let openRouteKey = notificationOpenRouteKey
         let appIsActive = scene.phase == .active
@@ -359,6 +364,7 @@ extension AppRuntime {
         notificationOpenRouteKey = nil
         notificationOpenSession = nil
         notificationDenialCleared = false
+        lastSyncedNotificationMetadataRevision = (nil, nil)
         if let bridge {
             Task { @MainActor in
                 // Best-effort: Core already sends its own DELETE on sign-out and
@@ -400,40 +406,63 @@ extension AppRuntime {
            activity.session.sessionId == sessionId {
             return activity.routeKey
         }
+        if let row = bridge?.sessionRows.first(where: {
+            $0.hostId == hostId && $0.sessionId == sessionId && !$0.routeKey.isEmpty
+        }) {
+            return row.routeKey
+        }
         if let alert = bridge?.shell?.sessionAlerts.first(where: {
             $0.session.hostId == hostId && $0.session.sessionId == sessionId
         }) {
             return alert.routeKey
         }
+        if let host = bridge?.hosts.first(where: { $0.hostId == hostId }) {
+            return sessionRouteKey(
+                hostId: hostId,
+                hostFingerprint: host.fingerprint,
+                sessionId: sessionId
+            )
+        }
         let entries = (try? notificationMetadataStore.load()) ?? [:]
-        return entries.first(where: {
-            $0.value.hostId == hostId && $0.value.sessionId == sessionId
-        })?.key
+        return entries
+            .filter { $0.value.hostId == hostId && $0.value.sessionId == sessionId }
+            .max { lhs, rhs in
+                if lhs.value.updatedAt != rhs.value.updatedAt {
+                    return lhs.value.updatedAt < rhs.value.updatedAt
+                }
+                return lhs.key < rhs.key
+            }?
+            .key
     }
 
     /// Keeps the App Group metadata index warm with every known session row so
     /// the Notification Service Extension can resolve local titles and routing
     /// identities even for sessions that have not opened a Live Activity yet.
     func syncSessionMetadata(rows: [SessionRow], hosts: [HostRow]) {
-        guard !rows.isEmpty else { return }
-        let hostsById = Dictionary(uniqueKeysWithValues: hosts.map { ($0.hostId, $0) })
-        let fallbackNow = Date().timeIntervalSince1970
+        let activeHostIds: Set<String>? = hosts.isEmpty
+            ? nil
+            : Set(hosts.map(\.hostId))
+        guard !rows.isEmpty || activeHostIds != nil else { return }
         var batch: [String: NotificationMetadataEntry] = [:]
+        var evictingRouteKeys: Set<String> = []
         batch.reserveCapacity(rows.count)
         for row in rows {
-            let host = hostsById[row.hostId]
-            let rawHostName = host?.displayName.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let hostLabel = rawHostName.isEmpty ? row.hostId : rawHostName
-            let routeKey = sessionRouteKey(
+            let fallbackKey = sessionRouteKey(
                 hostId: row.hostId,
-                hostFingerprint: host?.fingerprint ?? "",
+                hostFingerprint: "",
                 sessionId: row.sessionId
             )
+            let routeKey = row.routeKey.isEmpty ? fallbackKey : row.routeKey
+            if routeKey != fallbackKey {
+                evictingRouteKeys.insert(fallbackKey)
+            }
+            let trimmedHostLabel = row.hostLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+            let hostLabel = trimmedHostLabel.isEmpty ? row.hostId : row.hostLabel
             let trimmedTitle = row.title.trimmingCharacters(in: .whitespacesAndNewlines)
             let title = trimmedTitle.isEmpty ? row.sessionId : row.title
             let updatedAt = row.updatedAtUnixMs > 0
                 ? TimeInterval(row.updatedAtUnixMs) / 1000.0
-                : fallbackNow
+                : 0
             batch[routeKey] = NotificationMetadataEntry(
                 hostId: row.hostId,
                 sessionId: row.sessionId,
@@ -444,7 +473,11 @@ extension AppRuntime {
                 updatedAt: updatedAt
             )
         }
-        try? notificationMetadataStore.syncBatch(batch)
+        try? notificationMetadataStore.syncBatch(
+            batch,
+            evictingRouteKeys: evictingRouteKeys,
+            activeHostIds: activeHostIds
+        )
     }
 
     // MARK: - Presentation / routing

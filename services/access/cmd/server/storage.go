@@ -35,6 +35,7 @@ func openObjectStorage(ctx context.Context, cfg config.Config, db *store.Store, 
 		if err != nil {
 			return objectStorage{}, fmt.Errorf("s3 payload storage: %w", err)
 		}
+		s3Backend.SetMaxRetention(cfg.Storage.Retention.D())
 		storage.backend = s3Backend
 		storage.readiness = s3Backend
 		// A bounded reconciliation pass settles a lost Complete or a crash

@@ -350,13 +350,34 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	var adminHandler http.Handler
 	if enrollmentService != nil {
 		enrollmentService.SetOnHostEnrolled(func(hostID string) {
+			reconcileFailed := false
+			if admissionService != nil {
+				if err := admissionService.ReconcileHost(context.Background(), hostID); err != nil {
+					reconcileFailed = true
+					logger.Warn("host enrollment admission reconcile failed; dropping host device connections",
+						"host", masker.Host(hostID), "error", err.Error())
+				}
+			}
 			wsServer.KickHost(hostID)
+			wsServer.DropHostScope(func(pr ws.Principal) bool {
+				if pr.Kind != ws.KindDevice {
+					return false
+				}
+				if reconcileFailed {
+					return true
+				}
+				if admissionService == nil {
+					return false
+				}
+				allowed, known := admissionService.Check(hostID, pr.DeviceID)
+				return !known || !allowed
+			}, hostID)
 		})
 		admin, adminErr := standalone.NewAdminHandler(standalone.AdminDeps{
 			Auth:       authService,
 			Store:      db,
 			Enrollment: enrollmentService,
-			Presence:   standalonePresence{server: wsServer},
+			Presence:   standalonePresence{server: wsServer, admission: admissionService},
 			Devices:    authService,
 			Logger:     logger,
 		})

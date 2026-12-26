@@ -29,6 +29,26 @@ struct DeepLinkRoute: Equatable, Hashable, Sendable {
         self.target = target
     }
 
+    /// Destination URL for a Live Activity tap, focusing pending input when the
+    /// activity is awaiting approval or a question answer.
+    static func liveActivityURL(
+        hostId: String,
+        sessionId: String,
+        phase: SessionActivityPhaseValue
+    ) -> URL {
+        let focus: Focus? = switch phase {
+        case .awaitingApproval:
+            .approval
+        case .awaitingQuestion:
+            .question
+        case .running, .completed, .failed:
+            nil
+        }
+        return DeepLinkRoute(
+            target: .session(hostId: hostId, sessionId: sessionId, focus: focus)
+        ).url
+    }
+
     /// Parses `whalerein://session?host=<id>&session=<id>[&focus=approval|question]`.
     /// Rejects unknown scheme/path/host, duplicate or missing query items,
     /// unknown focus values, and oversized ids.

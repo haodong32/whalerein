@@ -24,6 +24,7 @@ import (
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/services/access/internal/clientaddr"
+	"github.com/whalerein/whalerein/services/access/internal/identifier"
 	"gopkg.in/yaml.v3"
 )
 
@@ -984,6 +985,48 @@ func (c Config) validateVerifyLimit() []string {
 	return problems
 }
 
+// validateEnabledObjectStorage checks the node identity, byte/count quotas,
+// cleanup cadence, and lifetime budgets shared by both enabled object backends.
+func (c Config) validateEnabledObjectStorage() []string {
+	var problems []string
+	add := func(condition bool, message string) {
+		if condition {
+			problems = append(problems, message)
+		}
+	}
+	nodeID := strings.TrimSpace(c.Storage.NodeID)
+	switch {
+	case nodeID == "":
+		add(true, "storage.node_id is required")
+	case !identifier.ValidOpaqueID(c.Storage.NodeID, 128):
+		add(true, "storage.node_id must be a valid opaque identifier (at most 128 bytes)")
+	}
+	if !identifier.ValidOpaqueField(c.Storage.OwnerID, 128) {
+		add(true, "storage.owner_id must be a valid opaque identifier (at most 128 bytes)")
+	}
+	add(c.Storage.MaxObjectBytes <= 0 || c.Storage.MaxHostBytes <= 0 || c.Storage.MaxNodeBytes <= 0,
+		"storage byte limits must be positive")
+	add(c.Storage.MaxHostBytes < c.Storage.MaxObjectBytes,
+		"storage.max_host_bytes must be at least storage.max_object_bytes")
+	add(c.Storage.MaxNodeBytes < c.Storage.MaxHostBytes,
+		"storage.max_node_bytes must be at least storage.max_host_bytes")
+	add(c.Storage.MaxObjects <= 0, "storage.max_objects must be positive")
+	add(c.Storage.MaxActiveUploads <= 0 || c.Storage.MaxActiveUploads > c.Storage.MaxObjects,
+		"storage.max_active_uploads must be positive and at most storage.max_objects")
+	add(c.Storage.Retention <= 0, "storage.retention must be positive")
+	add(c.Storage.CleanupInterval <= 0, "storage.cleanup_interval must be positive")
+	add(c.Storage.CleanupBatch <= 0, "storage.cleanup_batch must be positive")
+	add(c.Storage.UploadTimeout <= 0, "storage.upload_timeout must be positive")
+	add(c.Storage.ReadTimeout <= 0, "storage.read_timeout must be positive")
+	add(c.Storage.Retention.D() <= c.Storage.UploadTimeout.D()+RelayClockSkewMargin,
+		"storage.retention must exceed storage.upload_timeout by at least the clock-skew margin")
+	add(c.Storage.Retention.D() <= c.Storage.ReadTimeout.D()+RelayClockSkewMargin,
+		"storage.retention must exceed storage.read_timeout by at least the clock-skew margin")
+	add(c.Storage.Retention.D() <= RelaySignatureWindow+RelayClockSkewMargin,
+		"storage.retention must exceed the Host signature window by at least the clock-skew margin")
+	return problems
+}
+
 // validateHTTPStorage checks the temporary ciphertext quota settings and proves
 // the root directory is writable before any listener opens. S3 settings are not
 // read in this mode.
@@ -999,30 +1042,9 @@ func (c Config) validateHTTPStorage() []string {
 	}
 	add(strings.TrimSpace(c.Storage.RootDir) == "" || !filepath.IsAbs(c.Storage.RootDir),
 		"storage.root_dir must be an absolute path")
-	add(strings.TrimSpace(c.Storage.NodeID) == "",
-		"storage.node_id is required")
-	add(c.Storage.MaxObjectBytes <= 0 || c.Storage.MaxHostBytes <= 0 || c.Storage.MaxNodeBytes <= 0,
-		"storage byte limits must be positive")
-	add(c.Storage.MaxHostBytes < c.Storage.MaxObjectBytes,
-		"storage.max_host_bytes must be at least storage.max_object_bytes")
-	add(c.Storage.MaxNodeBytes < c.Storage.MaxHostBytes,
-		"storage.max_node_bytes must be at least storage.max_host_bytes")
-	add(c.Storage.MaxObjects <= 0, "storage.max_objects must be positive")
-	add(c.Storage.MaxActiveUploads <= 0 || c.Storage.MaxActiveUploads > c.Storage.MaxObjects,
-		"storage.max_active_uploads must be positive and at most storage.max_objects")
+	problems = append(problems, c.validateEnabledObjectStorage()...)
 	add(c.Storage.FreeSpaceReserveBytes <= 0,
 		"storage.free_space_reserve_bytes must be positive")
-	add(c.Storage.Retention <= 0, "storage.retention must be positive")
-	add(c.Storage.CleanupInterval <= 0, "storage.cleanup_interval must be positive")
-	add(c.Storage.CleanupBatch <= 0, "storage.cleanup_batch must be positive")
-	add(c.Storage.UploadTimeout <= 0, "storage.upload_timeout must be positive")
-	add(c.Storage.ReadTimeout <= 0, "storage.read_timeout must be positive")
-	add(c.Storage.Retention.D() <= c.Storage.UploadTimeout.D()+RelayClockSkewMargin,
-		"storage.retention must exceed storage.upload_timeout by at least the clock-skew margin")
-	add(c.Storage.Retention.D() <= c.Storage.ReadTimeout.D()+RelayClockSkewMargin,
-		"storage.retention must exceed storage.read_timeout by at least the clock-skew margin")
-	add(c.Storage.Retention.D() <= RelaySignatureWindow+RelayClockSkewMargin,
-		"storage.retention must exceed the Host signature window by at least the clock-skew margin")
 	// A disabled access-http backend never touches the payload directory, so it
 	// must not require a writable one at startup. Enable it only with a
 	// dedicated writable quota volume.
@@ -1038,7 +1060,7 @@ func (c Config) validateHTTPStorage() []string {
 // deliberately does not require root_dir and never touches the filesystem, so
 // an s3 deployment needs no payload volume.
 func (c Config) validateS3Storage() []string {
-	var problems []string
+	problems := c.validateEnabledObjectStorage()
 	add := func(condition bool, message string) {
 		if condition {
 			problems = append(problems, message)
@@ -1053,7 +1075,7 @@ func (c Config) validateS3Storage() []string {
 		`storage.s3.prefix must be printable, must not start with "/" and must not contain ".."`)
 	// Match s3payload.New's startup validation so -check-config refuses the
 	// same values the provider constructor would, before the database is
-	// opened: an absolute URL with a host, https unless it is a loopback test
+	// opened: an absolute URL with a host, https unless it is loopback test
 	// endpoint, and no credentials embedded in the URL (Access authenticates
 	// with the static access key fields).
 	if endpoint := strings.TrimSpace(s3.Endpoint); endpoint != "" {
@@ -1072,15 +1094,6 @@ func (c Config) validateS3Storage() []string {
 	}
 	add(s3.PresignTTL <= 0, "storage.s3.presign_ttl must be positive")
 	add(s3.PresignTTL.D() > MaxS3PresignTTL, "storage.s3.presign_ttl must not exceed 7 days")
-	add(c.Storage.UploadTimeout <= 0, "storage.upload_timeout must be positive")
-	add(c.Storage.ReadTimeout <= 0, "storage.read_timeout must be positive")
-	add(c.Storage.Retention <= 0, "storage.retention must be positive")
-	add(c.Storage.Retention.D() <= c.Storage.UploadTimeout.D()+RelayClockSkewMargin,
-		"storage.retention must exceed storage.upload_timeout by at least the clock-skew margin")
-	add(c.Storage.Retention.D() <= c.Storage.ReadTimeout.D()+RelayClockSkewMargin,
-		"storage.retention must exceed storage.read_timeout by at least the clock-skew margin")
-	add(c.Storage.Retention.D() <= RelaySignatureWindow+RelayClockSkewMargin,
-		"storage.retention must exceed the Host signature window by at least the clock-skew margin")
 	add(s3.PresignTTL.D()+RelayClockSkewMargin > c.Storage.Retention.D(),
 		"storage.s3.presign_ttl must leave a positive clock-skew budget below storage.retention")
 	return problems

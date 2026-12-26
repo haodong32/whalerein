@@ -760,6 +760,7 @@ async fn handle_update(
                     ApprovalsRead::Failed(error) => return Err(error),
                 }
                 next.approvals = approvals.items.clone();
+                next.approvals_loaded = !approvals.stale;
                 if !send_event(
                     events,
                     key,

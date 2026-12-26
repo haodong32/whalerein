@@ -1109,6 +1109,7 @@ async fn run_connection(
         }
         let mut baseline = crate::conversation::SessionState::try_from(initial.clone())?;
         baseline.approvals = approvals.items.clone();
+        baseline.approvals_loaded = !approvals.stale;
         if paged.is_some() {
             paged_state = Some(baseline.clone());
         }
@@ -1318,6 +1319,7 @@ async fn conversation_loop(
                         approvals.items = items;
                         approvals.stale = false;
                         baseline.approvals = approvals.items.clone();
+                        baseline.approvals_loaded = true;
                         let mut sink = paged_sink(core, events, key, observation_id, generation);
                         if !sink.emit(&ViewUpdate::State(baseline)).await {
                             pump.finish().await;
@@ -1544,6 +1546,7 @@ async fn conversation_loop(
                             projection_id: lease.projection_id.clone(),
                             run_phase: lease_phase,
                             approvals: approvals.items.clone(),
+                            approvals_loaded: !approvals.stale,
                         };
                         if !send_event(
                             events,

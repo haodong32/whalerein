@@ -10099,6 +10099,7 @@ async fn opening_a_running_session_preserves_host_known_queued_prompts() {
             projection_id: "projection".to_owned(),
             run_phase: RunPhase::Idle,
             approvals: Vec::new(),
+            approvals_loaded: true,
         }),
     ));
     wait_until(&controller, |controller| !conversation(controller).running).await;

@@ -51,10 +51,13 @@ pub async fn run_live(
 ) -> CliOutcome {
     let host = match host {
         Some(host) => host.to_owned(),
-        None => core
-            .resolve_operation_host(None)
-            .await
-            .unwrap_or_else(|_| String::new()),
+        None => match core.resolve_operation_host(None).await {
+            Ok(resolved) => resolved,
+            Err(error) if action_requires_host(action) => {
+                return failure(command, &AppError::from(error));
+            }
+            Err(_) => String::new(),
+        },
     };
     let controller = AppController::new(live_backend(Arc::new(core.clone())));
     execute(&controller, &host, action, command, json, output).await
@@ -238,7 +241,7 @@ async fn execute(
         AppCommand::Send { text, delivery } => {
             let delivery = match delivery {
                 Some(delivery) => delivery_choice(*delivery),
-                None => selected_delivery(controller).unwrap_or(AppDeliveryChoice::Queue),
+                None => effective_delivery(controller),
             };
             if let Err(error) = controller
                 .dispatch(AppAction::SendMessage {
@@ -324,10 +327,17 @@ async fn wait_ready(controller: &AppController) {
     }
 }
 
-/// A State event can mark the conversation ready before the first bounded
-/// history page settles. Wait for that page (or its failure/cap) so `app open`
-/// reports the real first projection instead of the intermediate empty one.
+/// A State event or cache-first paint can mark the conversation ready before
+/// the first live bounded history page settles. Wait until any cached baseline
+/// is superseded by the live attach (or an offline/error state) and the first
+/// page settles so `app open` reports the authoritative projection.
 fn initial_history_settled(snapshot: &ConversationSnapshot) -> bool {
+    if snapshot.history.cached
+        && snapshot.availability == whalerein_core::app_state::ConversationAvailability::Live
+        && snapshot.error.is_none()
+    {
+        return false;
+    }
     !snapshot.history.loading
         && (snapshot.history.complete
             || snapshot.history.error.is_some()
@@ -392,10 +402,37 @@ fn delivery_choice(delivery: Delivery) -> AppDeliveryChoice {
     }
 }
 
-fn selected_delivery(controller: &AppController) -> Option<AppDeliveryChoice> {
+fn action_requires_host(action: &AppCommand) -> bool {
+    matches!(
+        action,
+        AppCommand::Sessions
+            | AppCommand::Open { .. }
+            | AppCommand::Create { .. }
+            | AppCommand::SelectModel {
+                session: Some(_),
+                ..
+            }
+    )
+}
+
+fn effective_delivery(controller: &AppController) -> AppDeliveryChoice {
     match controller.snapshot(StoreScope::Conversation) {
-        StoreSnapshot::Conversation(snapshot) => snapshot.delivery.selected,
-        _ => None,
+        StoreSnapshot::Conversation(snapshot) => {
+            let projected = if snapshot.running {
+                snapshot.delivery.running
+            } else {
+                snapshot.delivery.idle
+            };
+            projected
+                .or(snapshot.delivery.selected)
+                .or(snapshot.delivery.default_choice)
+                .unwrap_or(if snapshot.running {
+                    AppDeliveryChoice::Queue
+                } else {
+                    AppDeliveryChoice::Send
+                })
+        }
+        _ => AppDeliveryChoice::Send,
     }
 }
 
@@ -1433,7 +1470,23 @@ mod tests {
         .await;
         assert_eq!(send.exit, 0);
         assert_eq!(
-            send.data.expect("data")["snapshot"]["state"]["delivery"]["selected"],
+            send.data.expect("data")["snapshot"]["state"]["command"]["delivery"],
+            "send"
+        );
+        let running_send = run_scenario(
+            "conversation.running-tools",
+            &AppCommand::Send {
+                text: "no explicit delivery while running".to_owned(),
+                delivery: None,
+            },
+            &command(),
+            true,
+            &mut output,
+        )
+        .await;
+        assert_eq!(running_send.exit, 0);
+        assert_eq!(
+            running_send.data.expect("data")["snapshot"]["state"]["command"]["delivery"],
             "queue"
         );
     }

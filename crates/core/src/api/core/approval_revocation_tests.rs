@@ -21,14 +21,14 @@ async fn fake_host_accepts_approval_submissions_then_self_revocation_clears_loca
         .approve("host-1", "approval-1", &first_digest, 3)
         .await
         .unwrap();
-    assert_eq!(approved.status, OnlineStatus::HostAccepted);
+    assert_eq!(approved.status, OnlineStatus::Succeeded);
     let rejected = core
         .reject("host-1", "approval-2", &second_digest, 4)
         .await
         .unwrap();
-    assert_eq!(rejected.status, OnlineStatus::HostAccepted);
+    assert_eq!(rejected.status, OnlineStatus::Succeeded);
     assert_eq!(access.host.lock().unwrap().commands_seen, 2);
-    assert_eq!(core.cache().unwrap().command_counts().unwrap(), (2, 0));
+    assert_eq!(core.cache().unwrap().command_counts().unwrap(), (0, 0));
     let revoked = core.revoke().await.unwrap();
     assert_eq!(revoked.device_id, outcome.device_id);
     assert!(!core.is_paired());
@@ -255,7 +255,7 @@ async fn approve_and_reject_name_candidates_and_route_only_the_scoped_host() {
         .approve("host-1", "approval-1", &digest_1, 3)
         .await
         .unwrap();
-    assert_eq!(handle.status, OnlineStatus::HostAccepted);
+    assert_eq!(handle.status, OnlineStatus::Succeeded);
     assert_eq!(access.host.lock().unwrap().commands_seen, before + 1);
     assert_eq!(
         access.host.lock().unwrap().approval_resolutions,
@@ -270,7 +270,7 @@ async fn approve_and_reject_name_candidates_and_route_only_the_scoped_host() {
         .reject("host-2", "approval-2", &digest_2, 4)
         .await
         .unwrap();
-    assert_eq!(handle.status, OnlineStatus::HostAccepted);
+    assert_eq!(handle.status, OnlineStatus::Succeeded);
     assert_eq!(
         access.host.lock().unwrap().approval_resolutions,
         vec![

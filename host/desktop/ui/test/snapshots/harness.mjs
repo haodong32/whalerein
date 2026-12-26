@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { appendFile, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { arch, platform as osPlatform, release } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -139,6 +139,12 @@ export async function createSnapshotHarness() {
     }
   });
   await mkdir(dirname(resultsPath), { recursive: true });
+  const hasNameFilter =
+    process.execArgv.some((arg) => arg.startsWith('--test-name-pattern')) ||
+    process.argv.some((arg) => arg.startsWith('--test-name-pattern'));
+  if (!hasNameFilter) {
+    await writeFile(resultsPath, '', 'utf8');
+  }
 
   async function openWindow({
     route = '/settings',
@@ -239,6 +245,7 @@ export async function createSnapshotHarness() {
     if (isRecordMode()) {
       await mkdir(dirname(refPath), { recursive: true });
       await writeFile(refPath, actualBuf);
+      await rm(diffPath, { force: true });
       status = existingRef ? 'matched' : 'new';
     } else if (!existingRef) {
       status = 'new';
@@ -248,6 +255,7 @@ export async function createSnapshotHarness() {
     } else {
       const comparison = comparePngBuffers(existingRef, actualBuf);
       if (comparison.matched) {
+        await rm(diffPath, { force: true });
         status = 'matched';
       } else {
         status = 'changed';

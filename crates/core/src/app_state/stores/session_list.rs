@@ -28,6 +28,8 @@ pub(crate) struct SessionListStore {
     load: OpFence,
     more: OpFence,
     host_id: String,
+    host_fingerprint: String,
+    host_label: String,
     display_state: SessionListDisplayState,
     error: Option<AppError>,
     rows: Vec<SessionRow>,
@@ -155,7 +157,36 @@ impl SessionListStore {
             self.error.is_some(),
             &self.agents,
         );
-        if next != self.connection_presentation {
+        let next_fingerprint = host
+            .filter(|row| row.host_id == self.host_id)
+            .map(|row| row.fingerprint.clone())
+            .unwrap_or_default();
+        let next_label = host
+            .filter(|row| row.host_id == self.host_id)
+            .map(|row| {
+                let trimmed = row.display_name.trim();
+                if trimmed.is_empty() {
+                    row.host_id.clone()
+                } else {
+                    row.display_name.clone()
+                }
+            })
+            .unwrap_or_else(|| self.host_id.clone());
+        let host_identity_changed =
+            self.host_fingerprint != next_fingerprint || self.host_label != next_label;
+        if host_identity_changed {
+            self.host_fingerprint = next_fingerprint;
+            self.host_label = next_label;
+            for row in &mut self.rows {
+                stamp_host_routing(row, &self.host_fingerprint, &self.host_label);
+            }
+            for row in self.inventory.values_mut() {
+                stamp_host_routing(row, &self.host_fingerprint, &self.host_label);
+            }
+        }
+        let rows_changed =
+            host_identity_changed && (!self.rows.is_empty() || !self.inventory.is_empty());
+        if next != self.connection_presentation || rows_changed {
             self.connection_presentation = next;
             self.bump();
         }
@@ -299,6 +330,8 @@ impl SessionListStore {
             self.cwd_filter = None;
             self.connection_presentation = SessionConnectionPresentation::default();
             self.host_id = host_id.to_owned();
+            self.host_fingerprint.clear();
+            self.host_label = host_id.to_owned();
         }
         self.display_state = if self.rows.is_empty() {
             SessionListDisplayState::Loading
@@ -337,7 +370,9 @@ impl SessionListStore {
                             .seen_at
                             .entry(summary.session_id.clone())
                             .or_insert(summary.updated_at_unix_ms);
-                        SessionRow::from_summary(host_id, summary, seen_at)
+                        let mut row = SessionRow::from_summary(host_id, summary, seen_at);
+                        stamp_host_routing(&mut row, &self.host_fingerprint, &self.host_label);
+                        row
                     });
             }
             return;
@@ -356,7 +391,12 @@ impl SessionListStore {
                 SessionRow::from_summary(host_id, summary, seen_at)
             })
             .collect();
-        decorate_rows(&mut rows, &self.agents);
+        decorate_rows(
+            &mut rows,
+            &self.agents,
+            &self.host_fingerprint,
+            &self.host_label,
+        );
         self.inventory = rows
             .iter()
             .cloned()
@@ -424,7 +464,12 @@ impl SessionListStore {
         } else {
             self.rows = incoming;
         }
-        decorate_rows(&mut self.rows, &self.agents);
+        decorate_rows(
+            &mut self.rows,
+            &self.agents,
+            &self.host_fingerprint,
+            &self.host_label,
+        );
         let window = self.rows.clone();
         self.remember_rows(&window);
         self.workspaces = list
@@ -464,6 +509,8 @@ impl SessionListStore {
         self.load.invalidate();
         self.more.invalidate();
         self.host_id.clear();
+        self.host_fingerprint.clear();
+        self.host_label.clear();
         self.display_state = SessionListDisplayState::Loading;
         self.error = None;
         self.rows.clear();
@@ -714,7 +761,12 @@ impl SessionListStore {
         let seen_at = summary.updated_at_unix_ms;
         self.seen_at.insert(summary.session_id.clone(), seen_at);
         let mut row = SessionRow::from_summary(host_id, summary, seen_at);
-        decorate_rows(std::slice::from_mut(&mut row), &self.agents);
+        decorate_rows(
+            std::slice::from_mut(&mut row),
+            &self.agents,
+            &self.host_fingerprint,
+            &self.host_label,
+        );
         if let Some(existing) = self
             .rows
             .iter()
@@ -763,7 +815,12 @@ impl SessionListStore {
             .copied()
             .unwrap_or(summary.updated_at_unix_ms);
         let mut row = SessionRow::from_summary(host_id, summary, seen_at);
-        decorate_rows(std::slice::from_mut(&mut row), &self.agents);
+        decorate_rows(
+            std::slice::from_mut(&mut row),
+            &self.agents,
+            &self.host_fingerprint,
+            &self.host_label,
+        );
         if let Some(existing) = self
             .rows
             .iter_mut()
@@ -835,7 +892,22 @@ pub(crate) fn agent_summaries(agents: &[SourceInstance]) -> Vec<SessionListAgent
         .collect()
 }
 
-fn decorate_rows(rows: &mut [SessionRow], agents: &[SessionListAgentSummary]) {
+fn stamp_host_routing(row: &mut SessionRow, host_fingerprint: &str, host_label: &str) {
+    row.route_key =
+        crate::app_state::session_route_key(&row.host_id, host_fingerprint, &row.session_id);
+    row.host_label = if host_label.trim().is_empty() {
+        row.host_id.clone()
+    } else {
+        host_label.to_owned()
+    };
+}
+
+fn decorate_rows(
+    rows: &mut [SessionRow],
+    agents: &[SessionListAgentSummary],
+    host_fingerprint: &str,
+    host_label: &str,
+) {
     for row in rows {
         if !agents.is_empty() {
             if let Some(agent) = agents
@@ -848,6 +920,7 @@ fn decorate_rows(rows: &mut [SessionRow], agents: &[SessionListAgentSummary]) {
         }
         row.workspace_name =
             (!row.cwd.trim().is_empty()).then(|| crate::app_state::policy::display_name(&row.cwd));
+        stamp_host_routing(row, host_fingerprint, host_label);
     }
 }
 

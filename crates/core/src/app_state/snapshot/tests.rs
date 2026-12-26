@@ -11,6 +11,8 @@ fn session_identity_helpers_are_stable() {
         SessionRow {
             host_id: "host".into(),
             session_id: "session".into(),
+            route_key: String::new(),
+            host_label: "host".into(),
             title: String::new(),
             cwd: String::new(),
             created_at_unix_ms: 0,
@@ -105,6 +107,7 @@ fn a_store_snapshot_reports_its_revision_and_scope() {
             queue_status: LoadStatus::Idle,
             queue_error: None,
             approvals: Vec::new(),
+            approvals_loaded: false,
             questions: AppQuestionsView::default(),
             command: AppCommandView::default(),
             quota: None,

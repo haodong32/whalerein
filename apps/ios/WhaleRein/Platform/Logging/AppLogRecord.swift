@@ -107,6 +107,8 @@ enum LogRedactor {
         "screen",
         "mode",
         "attempt",
+        "environment",
+        "remote",
         // Stable reason a transition happened (for example the CA reload that
         // rebuilt a Standalone pairing bridge). Never carries user content.
         "cause",

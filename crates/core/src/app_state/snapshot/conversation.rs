@@ -617,6 +617,10 @@ pub struct ConversationSnapshot {
     pub queue_status: LoadStatus,
     pub queue_error: Option<AppError>,
     pub approvals: Vec<ApprovalItem>,
+    /// True once the live observation's bounded approval query has completed at
+    /// least once for the current open/reconnect lifecycle.
+    #[serde(default)]
+    pub approvals_loaded: bool,
     pub questions: AppQuestionsView,
     pub command: AppCommandView,
     /// Set while a quota block holds back the last submission; the draft is

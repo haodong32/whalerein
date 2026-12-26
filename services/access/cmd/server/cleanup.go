@@ -12,6 +12,7 @@ import (
 type cleanupStore interface {
 	ClearExpiredBodies(context.Context, time.Time) (int64, error)
 	DeleteExpiredPairingTokens(context.Context, time.Time) (int64, error)
+	DeleteExpiredStandaloneEnrollmentTokens(context.Context, time.Time) (int64, error)
 	DeleteExpiredQueries(context.Context, time.Time) (int64, error)
 	DeleteExpiredAttachmentFences(context.Context, time.Time, time.Time) (int64, error)
 }
@@ -55,6 +56,11 @@ func runCleanup(ctx context.Context, db cleanupStore, interval, retention, fence
 			cutoff: func(now time.Time) time.Time { return now.Add(-retention) },
 			run: func(ctx context.Context, cutoff, _ time.Time) (int64, error) {
 				return db.DeleteExpiredPairingTokens(ctx, cutoff)
+			}},
+		{operation: "enrollment_tokens", success: "expired standalone enrollment tokens deleted", failure: "standalone enrollment token cleanup failed",
+			cutoff: func(now time.Time) time.Time { return now.Add(-retention) },
+			run: func(ctx context.Context, cutoff, _ time.Time) (int64, error) {
+				return db.DeleteExpiredStandaloneEnrollmentTokens(ctx, cutoff)
 			}},
 		// Read-only request identities have a finite window. Control identities
 		// are never part of this sweep, even when their payloads have expired.

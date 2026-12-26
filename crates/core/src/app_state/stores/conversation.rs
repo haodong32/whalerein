@@ -206,6 +206,7 @@ pub(crate) struct ConversationStore {
     /// Scopes concurrent queue refreshes so only the newest response applies.
     queue_fence: OpFence,
     approvals: Vec<ApprovalInfo>,
+    approvals_loaded: bool,
     questions: QuestionView,
     /// Locally resolved approval versions and question batches. Observation
     /// snapshots that predate a successful command settlement must not revive
@@ -263,6 +264,7 @@ impl Default for ConversationStore {
             queue_error: None,
             queue_fence: OpFence::default(),
             approvals: Vec::new(),
+            approvals_loaded: false,
             questions: QuestionView::loading(),
             resolved_approvals: Vec::new(),
             resolved_questions: Vec::new(),
@@ -576,6 +578,7 @@ impl ConversationStore {
             queue_status: self.queue_status,
             queue_error: self.queue_error.clone(),
             approvals: self.approvals.iter().map(approval_item).collect(),
+            approvals_loaded: self.approvals_loaded,
             questions: questions_view(&self.questions),
             command: self.command.clone(),
             quota: self.quota,
@@ -721,6 +724,7 @@ impl ConversationStore {
         self.queue_error = None;
         self.queue_fence.invalidate();
         self.approvals.clear();
+        self.approvals_loaded = false;
         self.questions = QuestionView::loading();
         self.resolved_approvals.clear();
         self.resolved_questions.clear();
@@ -863,6 +867,7 @@ impl ConversationStore {
             return;
         }
         self.open_generation = self.open_generation.wrapping_add(1);
+        self.approvals_loaded = false;
         self.availability = ConversationAvailability::Reconnecting;
         self.watch = WatchView {
             live: false,
@@ -880,6 +885,7 @@ impl ConversationStore {
     pub(crate) fn begin_reconnect(&mut self) -> Option<(SessionRef, u64)> {
         let session = self.session.clone()?;
         self.open_generation = self.open_generation.wrapping_add(1);
+        self.approvals_loaded = false;
         self.paused = false;
         self.availability = ConversationAvailability::Reconnecting;
         self.error = None;
@@ -1147,15 +1153,18 @@ impl ConversationStore {
                 if cleared_preview {
                     self.preview = LivePreview::default();
                 }
+                let approvals_loaded = self.approvals_loaded || state.approvals_loaded;
                 let changed = before_running != effective_running
                     || before_working != effective_working
                     || self.approvals != approvals
+                    || self.approvals_loaded != approvals_loaded
                     || recovered_live
                     || cleared_preview;
                 if let Some(queue) = self.queue.as_mut() {
                     queue.running = effective_running;
                 }
                 self.approvals = approvals;
+                self.approvals_loaded = approvals_loaded;
                 if changed {
                     self.bump();
                 }
@@ -2314,6 +2323,7 @@ impl ConversationStore {
             .into_iter()
             .filter(|approval| !self.approval_resolved(&approval.approval_id, approval.version))
             .collect();
+        self.approvals_loaded = true;
         self.bump();
     }
 
@@ -2328,6 +2338,7 @@ impl ConversationStore {
     /// Seed a scenario with already-known approvals.
     pub(crate) fn seed_approvals(&mut self, approvals: Vec<ApprovalInfo>) {
         self.approvals = approvals;
+        self.approvals_loaded = true;
         self.bump();
     }
 
@@ -2350,6 +2361,7 @@ impl ConversationStore {
         // carried stops are dropped with the transient send rows.
         self.carried_deferred_stops.clear();
         self.open_generation = self.open_generation.wrapping_add(1);
+        self.approvals_loaded = false;
         self.paused = false;
         self.session = None;
         self.status = LoadStatus::Idle;
@@ -2370,6 +2382,7 @@ impl ConversationStore {
         self.queue_error = None;
         self.queue_fence.invalidate();
         self.approvals.clear();
+        self.approvals_loaded = false;
         self.questions = QuestionView::loading();
         self.resolved_approvals.clear();
         self.resolved_questions.clear();
@@ -2728,6 +2741,7 @@ mod tests {
                 RunPhase::Idle
             },
             approvals,
+            approvals_loaded: true,
         }
     }
 
@@ -5116,6 +5130,7 @@ mod tests {
                 projection_id: "p1".into(),
                 run_phase: crate::conversation::RunPhase::Idle,
                 approvals: vec![],
+                approvals_loaded: true,
             },
         )));
         assert!(!store.snapshot().running);
@@ -5475,6 +5490,7 @@ mod tests {
                 projection_id: "p1".into(),
                 run_phase: crate::conversation::RunPhase::Running,
                 approvals: vec![],
+                approvals_loaded: true,
             },
         )));
         let _ = store.begin_send("queued item", 10, AppDeliveryChoice::Queue);
@@ -6149,6 +6165,7 @@ mod tests {
             projection_id: "p1".into(),
             run_phase: RunPhase::Running,
             approvals: Vec::new(),
+            approvals_loaded: true,
         }
     }
 

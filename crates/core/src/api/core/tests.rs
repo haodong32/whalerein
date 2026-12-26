@@ -331,11 +331,11 @@ async fn completes_pairing_session_control_diagnostics_and_revocation_workflow()
         .approve("host-1", "approval-1", &digest, 3)
         .await
         .unwrap();
-    assert_eq!(approval.status, OnlineStatus::HostAccepted);
+    assert_eq!(approval.status, OnlineStatus::Succeeded);
 
     let report = core.doctor().unwrap();
     assert_eq!(report.address.as_deref(), Some(access.url().as_str()));
-    assert_eq!(report.commands.non_terminal, 1);
+    assert_eq!(report.commands.non_terminal, 0);
     assert_eq!(report.commands.unknown, 0);
     let json = serde_json::to_string(&report).unwrap();
     assert!(!json.contains("session-1"));

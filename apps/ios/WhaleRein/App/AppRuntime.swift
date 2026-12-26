@@ -126,6 +126,9 @@ final class AppRuntime {
     @ObservationIgnored var notificationsAuthorized = false
     /// True once the system-denial reverse sync cleared the registration.
     @ObservationIgnored var notificationDenialCleared = false
+    /// Revision watermark for `(sessionList?.revision, shell?.revision)` so
+    /// unchanged notification ticks skip redundant metadata batch passes.
+    @ObservationIgnored var lastSyncedNotificationMetadataRevision: (UInt64?, UInt64?) = (nil, nil)
 
     /// Target for notification or URL deep-linking (APNs seam).
     enum SessionFocus: Equatable, Sendable {

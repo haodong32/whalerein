@@ -1294,7 +1294,7 @@ def test_hub_snapshot_reproduce_matches_the_native_describe_test_name(tmp_path, 
     embedded = json.loads(page.split('id="snapshot-data">', 1)[1].split("</script>", 1)[0])
     item = embedded["items"][0]
     assert item["reproduce"] == (
-        "./repo test hub-snapshot --only hub-01-settings settings/cloud-ready"
+        "./repo test hub-snapshot --only 'hub-01-settings settings/cloud-ready'"
     )
 
 

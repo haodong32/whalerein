@@ -150,7 +150,10 @@ impl Core {
                     error
                 }
             })?;
-        if handle.status != OnlineStatus::HostAccepted {
+        if !matches!(
+            handle.status,
+            OnlineStatus::HostAccepted | OnlineStatus::Received
+        ) {
             return Ok(handle);
         }
         self.await_command_terminal(host, handle).await

@@ -1409,6 +1409,7 @@ impl CoreBackend for ScenarioBackend {
                             projection_id: "projection".to_owned(),
                             run_phase: RunPhase::Running,
                             approvals: scenario_state.approvals.iter().map(core_approval).collect(),
+                            approvals_loaded: true,
                         };
                         backend.push_view_update(&key, ViewUpdate::State(running));
                         tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
@@ -1420,6 +1421,7 @@ impl CoreBackend for ScenarioBackend {
                             projection_id: "projection".to_owned(),
                             run_phase: RunPhase::Idle,
                             approvals: scenario_state.approvals.iter().map(core_approval).collect(),
+                            approvals_loaded: true,
                         };
                         backend.push_view_update(&key, ViewUpdate::State(idle));
                     }
@@ -1899,6 +1901,7 @@ impl CoreBackend for ScenarioBackend {
                     RunPhase::Idle
                 },
                 approvals: scenario.approvals.iter().map(core_approval).collect(),
+                approvals_loaded: true,
             };
             let _ = sender.try_send(event_payload(
                 &key,

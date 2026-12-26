@@ -268,6 +268,61 @@ final class NotificationMetadataStoreTests: XCTestCase {
         XCTAssertEqual(before, after)
     }
 
+    func testSyncBatchEvictsStaleRouteKeyForSameSessionAndPrunesRemovedHosts() throws {
+        let store = NotificationTestSupport.makeMetadataStore(in: directory, instanceId: "cloud-local")
+        // Initial cold-start write used hostId-derived route key before fingerprint arrived.
+        try store.upsert(
+            NotificationMetadataEntry(
+                hostId: "host-1",
+                sessionId: "session-1",
+                title: "Initial",
+                workspaceLabel: "whalerein",
+                hostLabel: "host-1",
+                agentLabel: "DSH",
+                updatedAt: 300
+            ),
+            for: "legacy-hostid-route"
+        )
+        try store.upsert(
+            entry(title: "Removed Host", updatedAt: 400, hostId: "host-removed", sessionId: "session-9"),
+            for: "removed-host-route"
+        )
+
+        // Alert upsert without workspaceLabel preserves existing workspaceLabel.
+        try store.upsert(
+            routeKey: "legacy-hostid-route",
+            hostId: "host-1",
+            sessionId: "session-1",
+            title: "Alert Title",
+            workspaceLabel: nil,
+            hostLabel: "MacBook",
+            agentLabel: "DSH"
+        )
+        XCTAssertEqual(try store.entry(for: "legacy-hostid-route")?.workspaceLabel, "whalerein")
+
+        // Fingerprint-backed syncBatch replaces legacy route key and prunes removed hosts.
+        try store.syncBatch(
+            [
+                "fingerprint-route": NotificationMetadataEntry(
+                    hostId: "host-1",
+                    sessionId: "session-1",
+                    title: "Synced",
+                    workspaceLabel: "whalerein",
+                    hostLabel: "MacBook",
+                    agentLabel: "DSH",
+                    updatedAt: 100
+                ),
+            ],
+            evictingRouteKeys: ["legacy-hostid-route"],
+            activeHostIds: ["host-1"]
+        )
+
+        let loaded = try store.load()
+        XCTAssertEqual(loaded.keys.sorted(), ["fingerprint-route"])
+        XCTAssertEqual(loaded["fingerprint-route"]?.title, "Synced")
+        XCTAssertEqual(loaded["fingerprint-route"]?.workspaceLabel, "whalerein")
+    }
+
     func testFileProtectionAttributeIsRequested() throws {
         // The simulator does not report file-protection attributes back, so the
         // assertion only runs on a real device.

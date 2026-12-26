@@ -172,7 +172,7 @@ impl LiveActivityRegistration {
                 "route key is not 32 lowercase hexadecimal characters".into(),
             ));
         }
-        if self.host_id.is_empty() || self.host_id.len() > 128 {
+        if whalerein_proto::validate_id(whalerein_proto::IdKind::Host, &self.host_id).is_err() {
             return Err(AccountError::InvalidInput(
                 "host id is not a valid identifier".into(),
             ));
@@ -309,9 +309,11 @@ impl AccountApi {
         if !crate::valid_device_id(device_id) {
             return Err(AccountError::InvalidInput("invalid Cloud client id".into()));
         }
-        self.api
-            .join(&format!("api/v1/devices/{device_id}/{suffix}"))
-            .map_err(|_| AccountError::Protocol)
+        let encoded = whalerein_endpoint::encoded_endpoint(
+            self.api.as_str(),
+            &["api", "v1", "devices", device_id, suffix],
+        );
+        Url::parse(&encoded).map_err(|_| AccountError::Protocol)
     }
 }
 

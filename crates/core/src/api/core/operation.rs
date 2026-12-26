@@ -956,40 +956,7 @@ impl Core {
                     && (error.is_retryable_transport()
                         || matches!(error, CoreError::Unavailable(_)))
                 {
-                    let mut cached = self.sync_service()?.load_hosts()?;
-                    if cached.is_empty() {
-                        // Pairing may predate the first cached directory. The
-                        // profile still knows its authorized hosts, so present
-                        // them as offline instead of an empty list.
-                        if let Ok(config) = self.require_config() {
-                            let mut seen = std::collections::HashSet::new();
-                            let mut hosts = Vec::new();
-                            // A standalone profile keeps its primary Host in
-                            // `host_id`/`host_fingerprint`, not in the map.
-                            if !config.host_id.is_empty() && seen.insert(config.host_id.clone()) {
-                                hosts.push(HostInfo {
-                                    host_id: config.host_id.clone(),
-                                    fingerprint: config
-                                        .host_fingerprint
-                                        .clone()
-                                        .unwrap_or_default(),
-                                    online: false,
-                                    ..HostInfo::default()
-                                });
-                            }
-                            for (host_id, fingerprint) in &config.host_fingerprints {
-                                if seen.insert(host_id.clone()) {
-                                    hosts.push(HostInfo {
-                                        host_id: host_id.clone(),
-                                        fingerprint: fingerprint.clone(),
-                                        online: false,
-                                        ..HostInfo::default()
-                                    });
-                                }
-                            }
-                            cached = hosts;
-                        }
-                    }
+                    let cached = self.hydrate_cached_hosts(self.sync_service()?.load_hosts()?);
                     return Ok(cached
                         .into_iter()
                         .map(|mut host| {
@@ -1007,6 +974,53 @@ impl Core {
             ));
         }
         Ok(hosts.into_iter().map(Into::into).collect())
+    }
+
+    /// Backfill configured Host identities and pinned fingerprints into a
+    /// cached Host directory so cold-start projections derive stable
+    /// fingerprint-backed `route_key`s before the first `/v1/hosts` response.
+    pub(super) fn hydrate_cached_hosts(&self, mut cached: Vec<HostInfo>) -> Vec<HostInfo> {
+        let Ok(config) = self.require_config() else {
+            return cached;
+        };
+        if cached.is_empty() {
+            let mut seen = std::collections::HashSet::new();
+            if !config.host_id.is_empty() && seen.insert(config.host_id.clone()) {
+                cached.push(HostInfo {
+                    host_id: config.host_id.clone(),
+                    fingerprint: config.host_fingerprint.clone().unwrap_or_default(),
+                    online: false,
+                    ..HostInfo::default()
+                });
+            }
+            for (host_id, fingerprint) in &config.host_fingerprints {
+                if seen.insert(host_id.clone()) {
+                    cached.push(HostInfo {
+                        host_id: host_id.clone(),
+                        fingerprint: fingerprint.clone(),
+                        online: false,
+                        ..HostInfo::default()
+                    });
+                }
+            }
+            return cached;
+        }
+        for host in &mut cached {
+            if host.fingerprint.is_empty() {
+                if let Some(fp) = config
+                    .host_fingerprints
+                    .get(&host.host_id)
+                    .filter(|fp| !fp.is_empty())
+                {
+                    host.fingerprint = fp.clone();
+                } else if host.host_id == config.host_id {
+                    if let Some(fp) = config.host_fingerprint.as_ref().filter(|fp| !fp.is_empty()) {
+                        host.fingerprint = fp.clone();
+                    }
+                }
+            }
+        }
+        cached
     }
 }
 
@@ -2201,6 +2215,24 @@ mod tests {
             1,
             "cached_hosts performs no network read"
         );
+    }
+
+    #[tokio::test]
+    async fn cached_hosts_falls_back_to_configured_host_fingerprint_before_first_sync() {
+        let (_directory, _path, core, access, _secrets) = paired_instance().await;
+        assert_eq!(access.host.lock().unwrap().hosts_queries, 0);
+        let cached = core.cached_hosts().await.unwrap();
+        assert_eq!(
+            cached.len(),
+            1,
+            "freshly paired profile must expose its configured Host before first /v1/hosts sync"
+        );
+        assert_eq!(cached[0].host_id, "host-1");
+        assert!(
+            !cached[0].fingerprint.is_empty(),
+            "configured Host fallback must include pinned fingerprint so route_key matches Hub"
+        );
+        assert_eq!(access.host.lock().unwrap().hosts_queries, 0);
     }
 
     // End to end through the projection layer's live backend: a paired Cloud

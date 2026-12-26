@@ -127,10 +127,7 @@ struct ComposerView: View {
         .onChange(of: queueCount) { _, count in
             if count == 0 { queueExpanded = false }
         }
-        .onChange(of: conversation?.status) { _, _ in
-            bridge.clearStalePendingFocusIfSettled(hostId: hostId, sessionId: sessionId)
-        }
-        .onChange(of: conversation?.availability) { _, _ in
+        .onChange(of: conversation?.revision) { _, _ in
             bridge.clearStalePendingFocusIfSettled(hostId: hostId, sessionId: sessionId)
         }
         .onChange(of: bridge.pendingSessionFocus) { _, _ in

@@ -685,7 +685,7 @@ where
         // runs; forwarding the literal input would open a conversation named
         // `-` or a truncated id instead of the selected session.
         let mut action = action.clone();
-        let mut resolved_host: Option<String> = None;
+        let mut resolved_host: Option<String> = cli.host.clone();
         if let AppCommand::Open { session } = &mut action {
             let resolved = match resolution_or_interrupt(
                 &mut signal,

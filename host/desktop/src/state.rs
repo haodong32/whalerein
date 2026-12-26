@@ -572,6 +572,7 @@ impl AppState {
             (service.account.take(), was_enrolled)
         };
         self.sign_in().view = SignInView::default();
+        self.sync_sleep_guard();
         notify();
 
         let has_stored_credential = account.as_ref().is_some_and(|account| {
@@ -1011,6 +1012,9 @@ impl AppState {
 }
 
 fn changed<R: tauri::Runtime>(app: &AppHandle<R>) {
+    if let Some(state) = app.try_state::<AppState>() {
+        state.sync_sleep_guard();
+    }
     let _ = app.emit("hub-state-changed", ());
 }
 
@@ -3487,7 +3491,6 @@ mod harness_tests {
             .toggle_owner_agent("synthetic-sleep", false)
             .await
             .unwrap();
-        state.sync_sleep_guard();
         assert!(!state.sleep_guard_active());
         assert_eq!(backend.release_count(), 1);
 
@@ -3496,7 +3499,6 @@ mod harness_tests {
             .toggle_owner_agent("synthetic-sleep", true)
             .await
             .unwrap();
-        state.sync_sleep_guard();
         assert!(state.sleep_guard_active());
         assert_eq!(backend.acquire_count(), 2);
 

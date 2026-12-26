@@ -73,6 +73,12 @@ def test_hub_snapshot_only_without_matches_fails(monkeypatch, capsys, tmp_path):
     assert "no-such-snapshot" in captured.err
     assert len(calls) == 1
 
+    # Node --test-name-pattern also reports all non-matching tests as skipped
+    # (`tests > 0, passed == 0, failed == 0`).
+    _install_runner(monkeypatch, events=_summary(14, skipped=14))
+    assert cli.main(["test", "hub-snapshot", "--only", "no-such-snapshot", "--json"]) == 2
+    capsys.readouterr()
+
 
 def test_hub_snapshot_only_is_literal_and_forces_exit(monkeypatch, capsys, tmp_path):
     monkeypatch.chdir(tmp_path)

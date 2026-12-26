@@ -7,8 +7,6 @@ from .output import redact
 
 def describe(case):
     """Preserve authored guarantees; never present name expansion as authored intent."""
-    if case.get("description_zh"):
-        case["description_zh"] = redact(case["description_zh"])
     behavior = case.get("behavior", {})
     if behavior.get("ensures"):
         case["description"] = redact(behavior["ensures"])

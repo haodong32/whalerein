@@ -102,7 +102,13 @@ struct ApprovalCardView: View {
     private var approvalSheet: some View {
         NavigationStack {
             List {
-                if !isOnline {
+                if let errorKey = bridge.conversationActionError {
+                    Section {
+                        Label(errorKey.key, systemImage: "exclamationmark.triangle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
+                } else if !isOnline {
                     Section {
                         Label(L10n.approvalOffline.key, systemImage: "wifi.slash")
                             .font(.footnote)
@@ -144,10 +150,12 @@ struct ApprovalCardView: View {
                 if isPending {
                     Section {
                         Button(role: .destructive) {
-                            rejectFeedback += 1
                             Task {
                                 await bridge.resolveApproval(id: approval.approvalId, allow: false)
-                                if bridge.conversationActionError == nil { showsSheet = false }
+                                if bridge.conversationActionError == nil {
+                                    rejectFeedback += 1
+                                    showsSheet = false
+                                }
                             }
                         } label: {
                             Text(L10n.approvalReject.key).frame(maxWidth: .infinity)
@@ -170,10 +178,12 @@ struct ApprovalCardView: View {
                             ProgressView()
                         } else {
                             Button(L10n.approvalAllowOnce.key) {
-                                allowFeedback += 1
                                 Task {
                                     await bridge.resolveApproval(id: approval.approvalId, allow: true)
-                                    if bridge.conversationActionError == nil { showsSheet = false }
+                                    if bridge.conversationActionError == nil {
+                                        allowFeedback += 1
+                                        showsSheet = false
+                                    }
                                 }
                             }
                             .disabled(!canAct)

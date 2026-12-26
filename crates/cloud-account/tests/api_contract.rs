@@ -764,16 +764,76 @@ async fn push_rejections_map_to_the_scoped_error_taxonomy() {
 }
 
 #[tokio::test]
+async fn push_routes_accept_wire_valid_identifiers_and_percent_encode_device_path() {
+    let device_id = format!("iphone.alice:1?tag=a%20&{}", "d".repeat(150));
+    assert!(device_id.len() > 128 && device_id.len() <= 200);
+    let host_id = format!("studio.mac~{}", "h".repeat(160));
+    assert!(host_id.len() > 128 && host_id.len() <= 200);
+
+    let (origin, request) = respond_once("204 No Content", "", Vec::new()).await;
+    let binding = LiveActivityRegistration {
+        host_id: host_id.clone(),
+        route_key: "c".repeat(32),
+        activity_token: "0011aabbccdd".to_owned(),
+        started_at_unix_ms: 1_798_092_000_000,
+    };
+    api(origin)
+        .put_live_activity("session-bearer", &device_id, &binding)
+        .await
+        .expect(
+            "WIRE.md routing identifiers up to 200 bytes with dots/colons/query chars must succeed",
+        );
+    let request = request.recv().unwrap();
+    let expected_segment = format!("iphone.alice%3A1%3Ftag%3Da%2520%26{}", "d".repeat(150));
+    assert_eq!(
+        request.lines().next().unwrap(),
+        format!("PUT /api/v1/devices/{expected_segment}/live-activity HTTP/1.1")
+    );
+}
+
+#[tokio::test]
 async fn push_invalid_inputs_never_open_a_connection() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
     let api = api(origin);
-    for device_id in ["", "../escape", "device/1", "a".repeat(129).as_str()] {
+    for device_id in [
+        "",
+        ".",
+        "..",
+        "../escape",
+        "device/1",
+        "device|1",
+        "a".repeat(201).as_str(),
+    ] {
         let error = api
             .delete_push_token("session-bearer", device_id)
             .await
             .expect_err("invalid device id must fail");
         assert!(matches!(error, AccountError::InvalidInput(_)));
+    }
+    for bad_host in [
+        "",
+        ".",
+        "..",
+        "host:1",
+        "host/1",
+        "host|1",
+        "h".repeat(201).as_str(),
+    ] {
+        let bad_activity = LiveActivityRegistration {
+            host_id: bad_host.to_owned(),
+            route_key: "c".repeat(32),
+            activity_token: "0011aabb".to_owned(),
+            started_at_unix_ms: 1,
+        };
+        let error = api
+            .put_live_activity("session-bearer", "device_1", &bad_activity)
+            .await
+            .expect_err("invalid host id must fail");
+        assert!(
+            matches!(error, AccountError::InvalidInput(_)),
+            "accepted bad host_id: {bad_host}"
+        );
     }
     for bad in [
         registration(""),

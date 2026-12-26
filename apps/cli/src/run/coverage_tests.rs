@@ -518,7 +518,7 @@ async fn approval_approve_submits_incomplete_and_complete_reviews_without_a_deta
         assert_eq!(outcome.exit, 0, "{request}: {outcome:?}");
         let envelope = outcome.to_json();
         assert_eq!(envelope["command"], "session.approval.approve");
-        assert_eq!(envelope["data"]["status"], "host_accepted");
+        assert_eq!(envelope["data"]["status"], "succeeded");
         let host = f.access.host.lock().unwrap();
         // Exactly one resolution carrying the requested approval, decision and
         // the CLI's digest/version guard. The fake records the resolved

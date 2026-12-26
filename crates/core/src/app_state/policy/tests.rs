@@ -140,6 +140,8 @@ fn row(id: &str, cwd: &str, updated: i64, archived: bool) -> SessionRow {
     SessionRow {
         host_id: "host".into(),
         session_id: id.into(),
+        route_key: crate::app_state::session_route_key("host", "", id),
+        host_label: "host".into(),
         title: format!("title {id}"),
         cwd: cwd.into(),
         created_at_unix_ms: 1,

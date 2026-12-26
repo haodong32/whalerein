@@ -202,6 +202,12 @@ func (s *Stager) Stage(ctx context.Context, request StageRequest) (*whalereinv1.
 	default:
 		return nil, fmt.Errorf("%w: unsupported staging purpose", ErrStagingFailed)
 	}
+	if s.config.Retention > 0 {
+		maxDeadline := s.now().UTC().Add(s.config.Retention)
+		if input.ParentDeadline.IsZero() || input.ParentDeadline.After(maxDeadline) {
+			input.ParentDeadline = maxDeadline
+		}
+	}
 	parts, chunks, err := s.stageParts(request.Ciphertext)
 	if err != nil {
 		return nil, err
