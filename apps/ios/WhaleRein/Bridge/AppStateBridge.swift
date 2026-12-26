@@ -220,11 +220,13 @@ final class AppStateBridge {
 
     func clearStalePendingFocusIfSettled(hostId: String, sessionId: String) {
         guard let conversation,
-              conversation.status == .ready || conversation.status == .failed,
               let focus = pendingSessionFocus,
               focus.hostId == hostId,
               focus.sessionId == sessionId
         else { return }
+        let settled = conversation.status == .failed
+            || (conversation.status == .ready && conversation.availability == .live)
+        guard settled else { return }
         switch focus.target {
         case .approval where !conversation.approvals.contains(where: \.actionable):
             pendingSessionFocus = nil

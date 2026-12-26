@@ -187,6 +187,64 @@ final class LocalNotificationCoordinatorTests: XCTestCase {
         XCTAssertEqual(nested?.phase, "awaiting_question")
     }
 
+    func testPendingInputSlotMatchingIndexSelectsExpectedApprovalOrQuestion() {
+        let approvalA = ApprovalItem(
+            approvalId: "appr-a",
+            sessionId: "sess-1",
+            toolName: "shell",
+            callId: "call-a",
+            reason: "Run A",
+            version: 1,
+            expiresAtUnixMs: 0,
+            state: "pending",
+            decision: "",
+            instanceId: "inst-1",
+            reviewAction: "Run",
+            reviewTarget: "echo a",
+            reviewImpact: "",
+            reviewAvailability: "complete",
+            actionable: true
+        )
+        let approvalB = ApprovalItem(
+            approvalId: "appr-b",
+            sessionId: "sess-1",
+            toolName: "shell",
+            callId: "call-b",
+            reason: "Run B",
+            version: 1,
+            expiresAtUnixMs: 0,
+            state: "pending",
+            decision: "",
+            instanceId: "inst-1",
+            reviewAction: "Run",
+            reviewTarget: "echo b",
+            reviewImpact: "",
+            reviewAvailability: "complete",
+            actionable: true
+        )
+        let question = AppQuestionBatchView(
+            batchId: "batch-1",
+            phase: "QUESTION_OPEN",
+            answerable: true,
+            canCancel: true,
+            contentUnavailable: false,
+            questions: [],
+            guardToken: "guard-1"
+        )
+        let items: [PendingInputSlotView.Item] = [
+            .approval(approvalA),
+            .approval(approvalB),
+            .question(question),
+        ]
+
+        XCTAssertEqual(PendingInputSlotView.matchingIndex(for: .approval(nil), in: items), 0)
+        XCTAssertEqual(PendingInputSlotView.matchingIndex(for: .approval("appr-b"), in: items), 1)
+        XCTAssertNil(PendingInputSlotView.matchingIndex(for: .approval("missing"), in: items))
+        XCTAssertEqual(PendingInputSlotView.matchingIndex(for: .question(nil), in: items), 2)
+        XCTAssertEqual(PendingInputSlotView.matchingIndex(for: .question("batch-1"), in: items), 2)
+        XCTAssertNil(PendingInputSlotView.matchingIndex(for: .question("missing"), in: items))
+    }
+
     func testHidesTitleUsesGenericTitle() async throws {
         preferences.hidesTitleOnLockScreen = true
         let alert = NotificationTestSupport.alert(phase: .failed, title: "SECRET-SESSION-TITLE")

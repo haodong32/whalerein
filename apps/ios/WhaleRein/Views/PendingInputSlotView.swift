@@ -121,6 +121,9 @@ struct PendingInputSlotView: View {
                 .onChange(of: bridge.conversation?.status) { _, _ in
                     reconcilePendingFocus()
                 }
+                .onChange(of: bridge.conversation?.availability) { _, _ in
+                    reconcilePendingFocus()
+                }
                 .onChange(of: sessionKey) { _, _ in
                     index = 0
                     autoPresentItemID = nil
@@ -140,8 +143,12 @@ struct PendingInputSlotView: View {
             index = matchedIndex
             autoPresentItemID = items[matchedIndex].id
             bridge.clearPendingSessionFocus()
-        } else if bridge.conversation?.status == .ready || bridge.conversation?.status == .failed {
-            bridge.clearPendingSessionFocus()
+        } else {
+            let settled = bridge.conversation?.status == .failed
+                || (bridge.conversation?.status == .ready && bridge.conversation?.availability == .live)
+            if settled {
+                bridge.clearPendingSessionFocus()
+            }
         }
     }
 

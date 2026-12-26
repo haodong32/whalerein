@@ -130,6 +130,9 @@ struct ComposerView: View {
         .onChange(of: conversation?.status) { _, _ in
             bridge.clearStalePendingFocusIfSettled(hostId: hostId, sessionId: sessionId)
         }
+        .onChange(of: conversation?.availability) { _, _ in
+            bridge.clearStalePendingFocusIfSettled(hostId: hostId, sessionId: sessionId)
+        }
         .onChange(of: bridge.pendingSessionFocus) { _, _ in
             bridge.clearStalePendingFocusIfSettled(hostId: hostId, sessionId: sessionId)
         }

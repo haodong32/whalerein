@@ -246,9 +246,17 @@ final class SessionRoutingCoordinator {
         if let route = DeepLinkRoute(url: url) {
             guard generation == runtime.activationGeneration else { return }
             switch route.target {
-            case let .session(hostId, sessionId):
+            case let .session(hostId, sessionId, routeFocus):
+                let focus: AppRuntime.SessionFocus? = switch routeFocus {
+                case .approval:
+                    .approval()
+                case .question:
+                    .question()
+                case nil:
+                    nil
+                }
                 runtime.handleDeepLink(
-                    .openSession(hostId: hostId, sessionId: sessionId, focus: nil)
+                    .openSession(hostId: hostId, sessionId: sessionId, focus: focus)
                 )
             }
             return

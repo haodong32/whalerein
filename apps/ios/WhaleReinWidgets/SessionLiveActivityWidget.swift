@@ -11,12 +11,16 @@ struct SessionLiveActivityWidget: Widget {
         ActivityConfiguration(for: SessionActivityAttributes.self) { context in
             SessionLiveActivityLockScreenView(
                 model: SessionLiveActivityPresentation.displayModel(for: context),
-                destinationURL: SessionLiveActivityPresentation.destinationURL(for: context.attributes)
+                destinationURL: SessionLiveActivityPresentation.destinationURL(
+                    for: context.attributes,
+                    phase: context.state.phase
+                )
             )
         } dynamicIsland: { context in
             let model = SessionLiveActivityPresentation.displayModel(for: context)
             let destinationURL = SessionLiveActivityPresentation.destinationURL(
-                for: context.attributes
+                for: context.attributes,
+                phase: context.state.phase
             )
             return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
@@ -88,9 +92,24 @@ private enum SessionLiveActivityPresentation {
         )
     }
 
-    static func destinationURL(for attributes: SessionActivityAttributes) -> URL {
-        DeepLinkRoute(
-            target: .session(hostId: attributes.hostId, sessionId: attributes.sessionId)
+    static func destinationURL(
+        for attributes: SessionActivityAttributes,
+        phase: SessionActivityPhaseValue
+    ) -> URL {
+        let focus: DeepLinkRoute.Focus? = switch phase {
+        case .awaitingApproval:
+            .approval
+        case .awaitingQuestion:
+            .question
+        case .running, .completed, .failed:
+            nil
+        }
+        return DeepLinkRoute(
+            target: .session(
+                hostId: attributes.hostId,
+                sessionId: attributes.sessionId,
+                focus: focus
+            )
         ).url
     }
 

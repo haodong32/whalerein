@@ -486,7 +486,7 @@ extension AppRuntime {
             target: .session(hostId: routeHostId, sessionId: routeSessionId)
         )
         guard let parsed = DeepLinkRoute(url: codec.url),
-              case let .session(hostId, sessionId) = parsed.target
+              case let .session(hostId, sessionId, _) = parsed.target
         else {
             logNotificationOpen(route, outcome: "invalid_route")
             return
