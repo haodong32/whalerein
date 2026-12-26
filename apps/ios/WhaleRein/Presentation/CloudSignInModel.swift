@@ -318,7 +318,7 @@ final class CloudSignInModel {
                 }
             }
         } catch {
-            guard stillCurrent() else { return }
+            guard stillCurrent(), transientPhase == .starting else { return }
             transientPhase = nil
             if reconcileAccountReset() { return }
             errorCode = Self.code(for: error)

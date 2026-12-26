@@ -120,37 +120,40 @@ class CloudSignInViewModel(
             auth.start(instance, environment)
         }
         when (result) {
-            is Outcome.Success -> {
-                val attempt = result.value
-                if (!isSecureAuthorizationUrl(attempt.authorizationUrl)) {
-                    failAttempt(
-                        "authorization_url_insecure",
-                        "The hosted sign-in endpoint is not secure.",
+            is Outcome.Success -> when (val started = result.value) {
+                is CloudAuthStartResult.Recovered -> installRecoveredSession(started.session)
+                is CloudAuthStartResult.Attempt -> {
+                    val attempt = started.attempt
+                    if (!isSecureAuthorizationUrl(attempt.authorizationUrl)) {
+                        failAttempt(
+                            "authorization_url_insecure",
+                            "The hosted sign-in endpoint is not secure.",
+                        )
+                        return
+                    }
+                    if (attempt.environment != environment || !isExpectedRedirect(attempt.redirectUri)) {
+                        failAttempt(
+                            "attempt_binding_mismatch",
+                            "The sign-in attempt did not match this environment.",
+                        )
+                        return
+                    }
+                    knownStates[attempt.state] = attempt.attemptId
+                    setState(
+                        state.value.copy(
+                            phase = CloudSignInPhase.AwaitingBrowser,
+                            attempt = attempt,
+                            error = null,
+                            canRestart = false,
+                        ),
                     )
-                    return
-                }
-                if (attempt.environment != environment || !isExpectedRedirect(attempt.redirectUri)) {
-                    failAttempt(
-                        "attempt_binding_mismatch",
-                        "The sign-in attempt did not match this environment.",
+                    diagnostics.accessEvent(
+                        level = DiagnosticLevel.Info,
+                        event = "login_attempt_started",
+                        stage = AccessStage.Login,
+                        instanceId = instance,
                     )
-                    return
                 }
-                knownStates[attempt.state] = attempt.attemptId
-                setState(
-                    state.value.copy(
-                        phase = CloudSignInPhase.AwaitingBrowser,
-                        attempt = attempt,
-                        error = null,
-                        canRestart = false,
-                    ),
-                )
-                diagnostics.accessEvent(
-                    level = DiagnosticLevel.Info,
-                    event = "login_attempt_started",
-                    stage = AccessStage.Login,
-                    instanceId = instance,
-                )
             }
 
             else -> {
@@ -271,7 +274,7 @@ class CloudSignInViewModel(
                     CoreFailure("exchange_unconfirmed", "The sign-in result is unconfirmed.", true),
                 )
             }
-            applyResult(attempt, result, recoveryAllowed = true)
+            applyResult(attempt, result)
         }
     }
 
@@ -356,10 +359,9 @@ class CloudSignInViewModel(
         }
     }
 
-    private suspend fun applyResult(
+    private fun applyResult(
         expected: CloudAttempt,
         result: CloudAuthResult,
-        recoveryAllowed: Boolean,
     ) {
         when (result) {
             is CloudAuthResult.Success -> install(expected, result.session)
@@ -386,24 +388,18 @@ class CloudSignInViewModel(
                     code = result.failure.code,
                     instanceId = instance,
                 )
-                if (recoveryAllowed) {
-                    setState(
-                        state.value.copy(
-                            phase = CloudSignInPhase.Recovering,
-                            error = result.failure,
-                        ),
-                    )
-                    recoverInternal(expected)
-                } else {
-                    setState(
-                        state.value.copy(
-                            phase = CloudSignInPhase.Unconfirmed,
-                            attempt = expected,
-                            error = result.failure,
-                            canRestart = false,
-                        ),
-                    )
-                }
+                // Core's `cloud_auth_complete` already attempts one immediate
+                // recovery on uncertain exchange errors before returning, so
+                // surface the unconfirmed state for explicit user retry rather
+                // than firing a second back-to-back recovery call.
+                setState(
+                    state.value.copy(
+                        phase = CloudSignInPhase.Unconfirmed,
+                        attempt = expected,
+                        error = result.failure,
+                        canRestart = false,
+                    ),
+                )
             }
 
             CloudAuthResult.Cancelled -> cancelInternal(
@@ -435,7 +431,42 @@ class CloudSignInViewModel(
         if (state.value.attempt?.attemptId != expected.attemptId) {
             return
         }
-        applyResult(expected, result, recoveryAllowed = false)
+        applyResult(expected, result)
+    }
+
+    private fun installRecoveredSession(session: CloudSession) {
+        if (session.instance != instance ||
+            session.environment != environment ||
+            session.accountId.isBlank() ||
+            session.workspaceId.isBlank()
+        ) {
+            diagnostics.accessEvent(
+                level = DiagnosticLevel.Warn,
+                event = "login_scope_mismatch",
+                stage = AccessStage.Login,
+                code = "callback_scope",
+                instanceId = instance,
+            )
+            failAttempt("callback_scope", "The sign-in response did not match this app.")
+            return
+        }
+        setState(
+            state.value.copy(
+                phase = CloudSignInPhase.Succeeded,
+                attempt = null,
+                previousSession = session,
+                session = session,
+                destination = Route.Directory,
+                error = null,
+                canRestart = false,
+            ),
+        )
+        diagnostics.accessEvent(
+            level = DiagnosticLevel.Info,
+            event = "login_session_installed",
+            stage = AccessStage.Login,
+            instanceId = instance,
+        )
     }
 
     private fun install(expected: CloudAttempt, session: CloudSession) {

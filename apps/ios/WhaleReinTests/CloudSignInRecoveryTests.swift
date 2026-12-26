@@ -191,6 +191,31 @@ struct CloudSignInRecoveryTests {
         #expect(cloud.errorCode == nil)
     }
 
+    @Test("cancelling while sign-in is starting ignores a subsequent start failure")
+    func cancelWhileStartingIgnoresSubsequentStartFailure() async throws {
+        let fake = ScriptedCloud()
+        fake.authStartGateEnabled = true
+        let (cloud, _) = makeModel(fake)
+
+        let signInTask = Task { await cloud.signIn() }
+        await fake.waitForAuthStart()
+        #expect(cloud.phase == .starting)
+
+        await cloud.cancelSignIn()
+        #expect(cloud.wasCancelled)
+        #expect(cloud.errorCode == nil)
+        #expect(cloud.phase == .signedOut)
+
+        // Start now fails with .unavailable; the concurrent cancel must not be
+        // overwritten with an error code.
+        fake.releaseAuthStart()
+        await signInTask.value
+
+        #expect(cloud.wasCancelled)
+        #expect(cloud.errorCode == nil)
+        #expect(cloud.phase == .signedOut)
+    }
+
     @Test("the Cloud callback parser accepts the registered route and rejects foreign links")
     func callbackRouteMatching() throws {
         #expect(CloudSignInModel.isCloudCallback(callback))

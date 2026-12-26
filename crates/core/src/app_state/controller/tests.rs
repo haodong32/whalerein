@@ -4841,6 +4841,50 @@ async fn cloud_auth_recovery_policy_lives_in_core_for_complete_and_retry_start()
     assert_eq!(backend.cloud_recover_calls.load(Ordering::SeqCst), 2);
     assert_eq!(backend.cloud_start_calls.load(Ordering::SeqCst), 2);
     assert!(shell(&controller).cloud.auth_attempt.is_some());
+
+    // 4. When recovery definitively rejects a pending attempt and the fallback
+    //    fresh start also fails, the dead pending attempt is cleared so the
+    //    next start does not retry recovering it.
+    let backend = Arc::new(cloud_auth_recovery_backend());
+    *backend.cloud_complete_error.lock().expect("complete") =
+        Some(|| crate::api::CoreError::Timeout);
+    *backend.cloud_recover_error.lock().expect("recover") =
+        Some(|| crate::api::CoreError::Unauthorized);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::CloudAuthStartFromInstance)
+        .await
+        .expect("initial start");
+    let _ = controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=c&state=s".to_owned(),
+        })
+        .await
+        .expect_err("timeout");
+    assert!(shell(&controller).cloud.auth_attempt.is_some());
+
+    *backend.cloud_start_error.lock().expect("start") =
+        Some(|| crate::api::CoreError::Unavailable("start failed".to_owned()));
+    let err = controller
+        .dispatch(AppAction::CloudAuthStartFromInstance)
+        .await
+        .expect_err("fallback start fails");
+    assert_eq!(err.code, ErrorCode::Unavailable);
+    assert_eq!(backend.cloud_recover_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(backend.cloud_start_calls.load(Ordering::SeqCst), 2);
+    assert!(
+        shell(&controller).cloud.auth_attempt.is_none(),
+        "dead pending attempt must be cleared after definitive recovery rejection"
+    );
+
+    *backend.cloud_start_error.lock().expect("start") = None;
+    controller
+        .dispatch(AppAction::CloudAuthStartFromInstance)
+        .await
+        .expect("next start skips dead recovery and starts fresh");
+    assert_eq!(backend.cloud_recover_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(backend.cloud_start_calls.load(Ordering::SeqCst), 3);
+    assert!(shell(&controller).cloud.auth_attempt.is_some());
 }
 
 #[tokio::test]
@@ -5886,6 +5930,7 @@ struct BarrierBackend {
     cloud_recover_calls: std::sync::atomic::AtomicUsize,
     cloud_complete_error: std::sync::Mutex<Option<fn() -> crate::api::CoreError>>,
     cloud_recover_error: std::sync::Mutex<Option<fn() -> crate::api::CoreError>>,
+    cloud_start_error: std::sync::Mutex<Option<fn() -> crate::api::CoreError>>,
     cloud_signout_entered: Option<Arc<tokio::sync::Notify>>,
     cloud_signout_release: Option<Arc<tokio::sync::Notify>>,
     cloud_sign_out_confirmed: bool,
@@ -6078,6 +6123,7 @@ impl BarrierBackend {
             cloud_recover_calls: std::sync::atomic::AtomicUsize::new(0),
             cloud_complete_error: std::sync::Mutex::new(None),
             cloud_recover_error: std::sync::Mutex::new(None),
+            cloud_start_error: std::sync::Mutex::new(None),
             cloud_signout_entered: None,
             cloud_signout_release: None,
             cloud_sign_out_confirmed: true,
@@ -6544,8 +6590,14 @@ impl CoreBackend for BarrierBackend {
     > {
         self.cloud_start_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let error = *self.cloud_start_error.lock().expect("start error");
         let attempt = self.cloud_attempt.clone();
-        Box::pin(async move { attempt.ok_or(crate::api::CoreError::Unsupported) })
+        Box::pin(async move {
+            if let Some(make_err) = error {
+                return Err(make_err());
+            }
+            attempt.ok_or(crate::api::CoreError::Unsupported)
+        })
     }
     fn cloud_sign_out(
         &self,

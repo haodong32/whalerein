@@ -1177,7 +1177,7 @@ impl AppController {
                     generation,
                     crate::app_state::stores::cloud::SCOPE_AUTH,
                     error.clone(),
-                    false,
+                    has_pending_attempt,
                 ) {
                     return Ok(());
                 }
