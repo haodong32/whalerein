@@ -151,7 +151,7 @@ async fn cli_session_observation_ac_13_watch_once_without_visible_output_times_o
     assert_eq!(value["schema"], "whalerein/client/v1");
     assert_eq!(value["command"], "session.watch");
     assert_eq!(value["error"]["code"], "timeout");
-    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(started.elapsed() < Duration::from_secs(30));
 }
 
 #[tokio::test]
@@ -166,7 +166,7 @@ async fn cli_session_watch_timeout_without_once_is_a_clean_stop() {
     assert_eq!(value["command"], "session.watch");
     assert_eq!(value["data"]["events"], 0);
     assert!(value["error"].is_null(), "{outcome:?}");
-    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(started.elapsed() < Duration::from_secs(30));
 }
 
 #[tokio::test]

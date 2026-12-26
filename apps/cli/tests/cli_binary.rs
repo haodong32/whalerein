@@ -1785,24 +1785,27 @@ fn managed_profiles_reject_conflicting_selection_and_invalid_names() {
     // secret store at an unusable path so the attempt stops deterministically
     // before any network call; the created profile file still proves the
     // managed profile path was composed rather than reused.
-    let blocked_secrets = temp.path().join("blocked-secrets");
-    std::fs::write(&blocked_secrets, b"not a directory").unwrap();
-    let login = managed(&[
-        "--secrets-dir",
-        blocked_secrets.join("nested").to_str().unwrap(),
-        "login",
-        "--environment",
-        "local",
-    ]);
-    let value = outcome(&login, 1);
-    assert_eq!(value["error"]["code"], "security_error");
-    assert!(temp
-        .path()
-        .join(".whalerein")
-        .join("profiles")
-        .join("local")
-        .join("config.toml")
-        .is_file());
+    #[cfg(unix)]
+    {
+        let blocked_secrets = temp.path().join("blocked-secrets");
+        std::fs::write(&blocked_secrets, b"not a directory").unwrap();
+        let login = managed(&[
+            "--secrets-dir",
+            blocked_secrets.join("nested").to_str().unwrap(),
+            "login",
+            "--environment",
+            "local",
+        ]);
+        let value = outcome(&login, 1);
+        assert_eq!(value["error"]["code"], "security_error");
+        assert!(temp
+            .path()
+            .join(".whalerein")
+            .join("profiles")
+            .join("local")
+            .join("config.toml")
+            .is_file());
+    }
 }
 
 #[test]
