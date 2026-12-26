@@ -49,23 +49,24 @@ struct ImagePipelineTests {
     }
 
     @Test func purgeFencesAnInFlightDecodeFromRepopulatingTheCache() async throws {
-        // Large enough (measured ~6-90 ms on this hardware) that the decode is
-        // still running when the test observes it as in flight, so `purge()`
-        // lands mid-decode instead of racing a completed one.
-        let fixture = try Fixture(width: 4_000, height: 3_000)
+        let fixture = try Fixture(width: 640, height: 480)
         defer { fixture.remove() }
-        let pipeline = ImagePipeline()
+        let decodeStarted = DispatchSemaphore(value: 0)
+        let allowDecodeToFinish = DispatchSemaphore(value: 0)
+        let firstDecode = LockFlag()
+        let pipeline = ImagePipeline { url, maxPixel in
+            if firstDecode.claim() {
+                decodeStarted.signal()
+                allowDecodeToFinish.wait()
+            }
+            return ImagePipeline.downsampleForTesting(url: url, maxPixel: maxPixel)
+        }
         let pendingDecode = Task.detached {
             await pipeline.displayImage(at: fixture.url, fitting: 44, scale: 2)
         }
 
-        var inFlight = 0
-        for _ in 0..<10_000 {
-            inFlight = pipeline.inFlightCountForTesting
-            if inFlight > 0 { break }
-            await Task.yield()
-        }
-        #expect(inFlight == 1, "the decode should be registered as in flight before purge")
+        decodeStarted.wait()
+        #expect(pipeline.inFlightCountForTesting == 1, "the decode should be registered as in flight before purge")
         #expect(pipeline.startedDecodeCountForTesting == 1)
 
         pipeline.purge()
@@ -74,6 +75,7 @@ struct ImagePipelineTests {
             pipeline.cachedImageForTesting(at: fixture.url, fitting: 44, scale: 2) == nil,
             "purge must drop the cached bitmaps synchronously"
         )
+        allowDecodeToFinish.signal()
 
         let fenced = await pendingDecode.value
         #expect(fenced == nil, "a caller awaiting a pre-purge decode must not render the old identity's pixels")
@@ -90,20 +92,21 @@ struct ImagePipelineTests {
     }
 
     @Test func purgeFencesWaitersThatJoinedAnInFlightDecode() async throws {
-        let fixture = try Fixture(width: 4_000, height: 3_000)
+        let fixture = try Fixture(width: 640, height: 480)
         defer { fixture.remove() }
-        let pipeline = ImagePipeline()
+        let decodeStarted = DispatchSemaphore(value: 0)
+        let allowDecodeToFinish = DispatchSemaphore(value: 0)
+        let pipeline = ImagePipeline { url, maxPixel in
+            decodeStarted.signal()
+            allowDecodeToFinish.wait()
+            return ImagePipeline.downsampleForTesting(url: url, maxPixel: maxPixel)
+        }
         let owner = Task.detached {
             await pipeline.displayImage(at: fixture.url, fitting: 44, scale: 2)
         }
 
-        var inFlight = 0
-        for _ in 0..<10_000 {
-            inFlight = pipeline.inFlightCountForTesting
-            if inFlight > 0 { break }
-            await Task.yield()
-        }
-        #expect(inFlight == 1, "the owner decode should be registered as in flight")
+        decodeStarted.wait()
+        #expect(pipeline.inFlightCountForTesting == 1, "the owner decode should be registered as in flight")
 
         let waiter = Task.detached {
             await pipeline.displayImage(at: fixture.url, fitting: 44, scale: 2)
@@ -117,6 +120,7 @@ struct ImagePipelineTests {
         #expect(joined == 1, "the second caller should have joined the in-flight decode")
 
         pipeline.purge()
+        allowDecodeToFinish.signal()
 
         let ownerImage = await owner.value
         let waiterImage = await waiter.value
@@ -193,5 +197,18 @@ private struct Fixture {
 
     func remove() {
         try? FileManager.default.removeItem(at: directory)
+    }
+}
+
+private final class LockFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var claimed = false
+
+    func claim() -> Bool {
+        lock.withLock {
+            if claimed { return false }
+            claimed = true
+            return true
+        }
     }
 }
