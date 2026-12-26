@@ -726,9 +726,14 @@ impl CoreBackend for ScenarioBackend {
         })
     }
 
-    fn cloud_revoke_session(&self, _session_id: &str) -> BoxFuture<'_, CoreResult<String>> {
+    fn cloud_revoke_session(&self, session_id: &str) -> BoxFuture<'_, CoreResult<String>> {
         if self.behavior.cloud_failure {
             return Box::pin(async { Err(CoreError::HostOffline) });
+        }
+        // Revoking the scenario's current session ends this installation's
+        // Cloud sign-in, so its push projection is cleared like sign-out.
+        if session_id == "session-scenario" {
+            *self.push.lock().expect("push") = PushSnapshot::default();
         }
         Box::pin(async { Ok("revoked".to_owned()) })
     }
@@ -737,6 +742,7 @@ impl CoreBackend for ScenarioBackend {
         if self.behavior.cloud_failure {
             return Box::pin(async { Err(CoreError::HostOffline) });
         }
+        *self.push.lock().expect("push") = PushSnapshot::default();
         Box::pin(async { Ok("pending".to_owned()) })
     }
 

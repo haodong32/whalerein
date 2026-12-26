@@ -178,6 +178,12 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "too many connections", http.StatusTooManyRequests)
 		return
 	}
+	// Capture the revocation epoch before authentication. A revocation or
+	// enforcement action that lands before this connection registers moves
+	// the epoch and makes its admission fail closed, so a handshake that
+	// authenticated against the pre-revocation state cannot join the revoked
+	// scope.
+	handshakeEpoch := s.registry.revocationEpoch()
 	principal, permitExpiry, err := s.authenticate(r)
 	if err != nil {
 		s.releaseIP(remote)
@@ -219,7 +225,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		s.releasePrincipal(principal)
 		return
 	}
-	conn := newConn(s, principal, socket, remote, s.connID.Add(1), s.epoch, permitExpiry)
+	conn := newConn(s, principal, socket, remote, s.connID.Add(1), s.epoch, permitExpiry, handshakeEpoch)
 	s.logger.Info("ws connection accepted",
 		"kind", principal.Kind, "session", pseudonym(principal.SessionID),
 		"device", pseudonym(principal.DeviceID), "host", pseudonym(principal.HostID))

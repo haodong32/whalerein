@@ -25,7 +25,7 @@ without executing a task.
 | `generate ios` | Generate the Xcode project on macOS. Xcode prepares Rust bindings during builds. |
 | `test [TARGET]` | Run native unit tests by default; see selection below. |
 | `report RUN_DIRECTORY` | Render saved report.json as report.html in the run directory. |
-| `report snapshots [--bundle-images\|--embed-images\|--serve [--port N] [--no-open]] [--output PATH]` | Aggregate saved golden snapshot results and rerender the offline gallery (default `.local-docs/snapshots/index.html`). `--embed-images` inlines every image as a `data:` URI into one self-contained HTML file; `--serve` keeps relative images and serves the gallery from the repository root over `127.0.0.1` until interrupted. |
+| `report snapshots [--bundle-images\|--embed-images\|--serve [--port N] [--no-open]] [--output PATH]` | Aggregate saved golden snapshot results and rerender the offline gallery (default `.local-docs/snapshots/index.html`). `--embed-images` inlines every image as a `data:` URI into one self-contained HTML file; `--serve` keeps relative images and serves the gallery and its snapshot images (not the rest of the repository) over `127.0.0.1` until interrupted. |
 | `recover RUN_DIRECTORY` | Clean up resources whose ownership is recorded in an abandoned run. |
 | `proto` | Generate committed Go/JS bindings. Use `check proto` to verify consistency. |
 | `bench` | Measure the plugin–Access–client path under controlled network conditions. |
@@ -207,7 +207,9 @@ runner, which owns image building, execution and verified cleanup.
 ## Output and exit status
 
 Global `--json` writes one `whalerein/repo/v1` result envelope to stdout; progress
-and diagnostics go to stderr. `--verbose` enables bounded, sanitized diagnostics.
+and diagnostics go to stderr. Under `--json`, the long-running
+`report snapshots --serve` reports its URL on stderr and writes the envelope only
+after the server stops. `--verbose` enables bounded, sanitized diagnostics.
 Help and version requests produce informational text. Native subprocess exit
 codes are retained in results; the CLI reports:
 
@@ -584,9 +586,13 @@ RECORD_SNAPSHOTS=1 ./repo test hub-snapshot --only settings/cloud-ready
   default; it opens automatically only when something needs review. By default
   image references are relative so the file opens directly via `file://`;
   `--serve` (optionally `--port N`, `--no-open`) serves the relative gallery
-  from the repository root over `127.0.0.1` and prints its URL until
-  interrupted; `--bundle-images` copies referenced images content-addressed into
-  `<output dir>/images/` for artifact uploads; `--embed-images` inlines every
+  and its snapshot images over `127.0.0.1` and prints its URL until interrupted;
+  in `--json` mode that URL is announced on stderr when the server is ready and
+  the single result envelope is written to stdout only after the server stops;
+  requests for other repository paths are refused, and loopback binds accept
+  only loopback `Host` headers; `--bundle-images` copies referenced images
+  content-addressed into `<output dir>/images/` for artifact uploads;
+  `--embed-images` inlines every
   image as a `data:` URI so a single HTML file works in sandboxed previews
   (blob/srcdoc iframes) that cannot resolve relative subresources. Embedded
   mode prefers downscaled WebP via `cwebp` (max dimension 1200px, quality 82,
@@ -677,7 +683,10 @@ select a new run directory. `report.json` is authoritative and the tool renders
 `report.html` from those facts. Environment-backed verification reports include
 source and artifact identities, runtime checks, measured phase outcomes and
 cleanup. Interrupted runs retain available observations. The offline HTML shows
-the run outcome separately from inventory and case outcomes.
+the run outcome separately from inventory and case outcomes. Its top-line stats
+partition every observed case outcome into Passed, Failed, Interrupted /
+Cancelled, Skipped / Blocked and Not run / Todo; those counts sum to the case
+total, and each stat's View tests action selects exactly that bucket.
 
 ```bash
 ./repo test repo --output .data/runs/my-check

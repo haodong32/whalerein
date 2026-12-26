@@ -100,6 +100,10 @@ type Conn struct {
 	// fence is the registry fence epoch this connection last proved. Registry
 	// subscription compares it under the registry lock.
 	fence uint64
+	// handshakeEpoch is the registry revocation epoch captured before the
+	// handshake authenticated the principal. Registration refuses the
+	// connection when a revocation or enforcement action happened since then.
+	handshakeEpoch uint64
 
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -110,11 +114,12 @@ type Conn struct {
 	authCache map[string]time.Time
 }
 
-func newConn(server *Server, principal Principal, socket *websocket.Conn, remote string, id uint64, epoch string, expiry time.Time) *Conn {
+func newConn(server *Server, principal Principal, socket *websocket.Conn, remote string, id uint64, epoch string, expiry time.Time, handshakeEpoch uint64) *Conn {
 	ctx, cancel := context.WithCancel(context.Background())
 	conn := &Conn{
 		server: server, principal: principal, socket: socket, remote: remote, id: id, epoch: epoch,
-		send: make(chan Frame, sendQueue), closed: make(chan struct{}),
+		handshakeEpoch: handshakeEpoch,
+		send:           make(chan Frame, sendQueue), closed: make(chan struct{}),
 		pending: map[uint64]*pendingMessage{}, ackWaiters: map[uint64]chan bool{},
 		authCache: map[string]time.Time{}, ctx: ctx, cancel: cancel,
 	}
@@ -201,10 +206,23 @@ func (c *Conn) publisher() Publisher {
 func (c *Conn) run() {
 	expired := c.permitExpiry.Load() > 0 && c.permitExpiry.Load() <= time.Now().UnixMilli()
 	c.presenceDeferred.Store(expired)
-	if c.server.registry.add(c) {
-		if !expired {
-			c.server.registry.publishPresence(c.principal, true)
-		}
+	admitted, transition := c.server.registry.tryAdd(c)
+	if !admitted {
+		// A revocation or enforcement action landed between this handshake's
+		// authentication and registration. Refuse the connection before any
+		// subscription exists; 1013 is a retryable close so an unrelated
+		// enforcement does not look like a credential rejection.
+		c.server.logger.Debug("ws handshake admission fenced by a concurrent revocation",
+			"kind", c.principal.Kind, "device", pseudonym(c.principal.DeviceID),
+			"host", pseudonym(c.principal.HostID))
+		c.closeWith(int(websocket.StatusTryAgainLater), "authority changed during handshake")
+		c.cancel()
+		c.server.releaseIP(c.remote)
+		c.server.releasePrincipal(c.principal)
+		return
+	}
+	if transition && !expired {
+		c.server.registry.publishPresence(c.principal, true)
 	}
 	c.socket.SetReadLimit(int64(c.server.config.MaxFrame))
 	go c.writeLoop()

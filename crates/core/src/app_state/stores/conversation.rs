@@ -109,6 +109,19 @@ struct Send {
     owns_turn: bool,
 }
 
+/// Upper bound on stops carried across conversation switches while their send
+/// proof is still outstanding.
+const CARRIED_DEFERRED_STOPS: usize = 8;
+
+/// A stop armed on a turn-starting send that was in flight when the user
+/// switched conversations. Its proofs still belong to the submitting session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CarriedDeferredStop {
+    session: SessionRef,
+    client_id: String,
+    operation_id: Option<String>,
+}
+
 /// Cross-store display evidence for the open conversation.
 ///
 /// The timeline screen renders one snapshot, so Core resolves the title,
@@ -164,6 +177,10 @@ pub(crate) struct ConversationStore {
     /// Submissions for the open conversation, in submission order. Terminal
     /// entries stay until `open`/`close` so a late event can be attributed.
     sends: Vec<Send>,
+    /// Stops armed on in-flight sends of a conversation that was switched away
+    /// from. The send proof that settles such a send still dispatches the stop
+    /// to the submitting session instead of losing the user's request.
+    carried_deferred_stops: Vec<CarriedDeferredStop>,
     interrupting: bool,
     selected_delivery: Option<AppDeliveryChoice>,
     /// The instance's configured delivery mode while the Agent is running.
@@ -229,6 +246,7 @@ impl Default for ConversationStore {
             capabilities: None,
             turn: Turn::default(),
             sends: Vec::new(),
+            carried_deferred_stops: Vec::new(),
             interrupting: false,
             selected_delivery: None,
             default_running_delivery: AppDeliveryChoice::Queue,
@@ -619,18 +637,17 @@ impl ConversationStore {
         })
     }
 
-    /// Converge a submission whose command-lane reply failed after the live
-    /// event lane had already reconciled its committed user message.
+    /// Converge a command-lane failure after the live event lane has already
+    /// committed this submission.
     ///
     /// The Host committed the submission (the live commit is the proof), so a
     /// transport error or timeout on the send RPC is not a send failure: the
     /// tracked send is already `Settled`, and the deferred interrupt still
-    /// Reconcile a command-lane failure after the live event lane has already
-    /// committed this submission. Returns `true` when the live proof exists;
-    /// the caller runs [`Self::claim_deferred_interrupt`] in the same
-    /// transition so the proof and any armed stop claim are atomic. Returns
-    /// `false` when the submission is genuinely still unconfirmed so the caller
-    /// reports the original failure.
+    /// belongs to the proof. Returns `true` when the live proof exists; the
+    /// caller runs [`Self::claim_deferred_interrupt`] in the same transition so
+    /// the proof and any armed stop claim are atomic. Returns `false` when the
+    /// submission is genuinely still unconfirmed so the caller reports the
+    /// original failure.
     pub(crate) fn converge_send_after_live_commit(&mut self, client_id: &str) -> bool {
         let Some(index) = self.send_index(client_id) else {
             return false;
@@ -665,6 +682,10 @@ impl ConversationStore {
     }
 
     pub(crate) fn open(&mut self, session: &SessionRef) {
+        // Preserve a stop armed on an in-flight send of the conversation being
+        // left behind: `sends` is about to be cleared, and the send proof that
+        // arrives later must still reach the submitting session.
+        self.carry_deferred_stops();
         self.open_generation = self.open_generation.wrapping_add(1);
         self.session = Some(session.clone());
         self.status = LoadStatus::Loading;
@@ -1716,6 +1737,78 @@ impl ConversationStore {
         self.bump();
     }
 
+    /// Move stops armed on in-flight sends of the current conversation into
+    /// the cross-switch set before `open` clears their send rows. `close`
+    /// drops them with the conversation instead of carrying them.
+    fn carry_deferred_stops(&mut self) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        for send in &self.sends {
+            if !send.interrupt_after_send {
+                continue;
+            }
+            if self
+                .carried_deferred_stops
+                .iter()
+                .any(|carried| carried.session == session && carried.client_id == send.id)
+            {
+                continue;
+            }
+            self.carried_deferred_stops.push(CarriedDeferredStop {
+                session: session.clone(),
+                client_id: send.id.clone(),
+                operation_id: send.operation_id.clone(),
+            });
+        }
+        while self.carried_deferred_stops.len() > CARRIED_DEFERRED_STOPS {
+            self.carried_deferred_stops.remove(0);
+        }
+    }
+
+    /// Claim the carried stop that belongs to one submitting send proof.
+    ///
+    /// Matches the send's client identity, or its durable operation identity
+    /// for a recovery proof. The claimed stop is removed so no later proof can
+    /// dispatch a duplicate interrupt.
+    pub(crate) fn take_carried_deferred_stop(
+        &mut self,
+        session: &SessionRef,
+        client_id: Option<&str>,
+        operation_id: Option<&str>,
+    ) -> bool {
+        let Some(index) = self.carried_deferred_stops.iter().position(|carried| {
+            carried.session == *session
+                && match (client_id, operation_id) {
+                    (Some(client), _) => carried.client_id == client,
+                    (None, Some(operation)) => carried.operation_id.as_deref() == Some(operation),
+                    (None, None) => false,
+                }
+        }) else {
+            return false;
+        };
+        self.carried_deferred_stops.remove(index);
+        true
+    }
+
+    /// Drop a carried stop whose send proof failed before admission, so a late
+    /// unrelated proof can never claim it.
+    pub(crate) fn discard_carried_deferred_stop(
+        &mut self,
+        session: &SessionRef,
+        client_id: Option<&str>,
+        operation_id: Option<&str>,
+    ) {
+        self.carried_deferred_stops.retain(|carried| {
+            !(carried.session == *session
+                && match (client_id, operation_id) {
+                    (Some(client), _) => carried.client_id == client,
+                    (None, Some(operation)) => carried.operation_id.as_deref() == Some(operation),
+                    (None, None) => false,
+                })
+        });
+    }
+
     /// Whether an accepted or settled turn-starting submission still owns a
     /// deferred stop that no interrupt RPC has consumed yet.
     ///
@@ -1834,16 +1927,32 @@ impl ConversationStore {
             if already_committed {
                 self.timeline
                     .retain(|item| item.client_id.as_deref() != Some(client_id));
-            } else if let Some(item) = self
-                .timeline
-                .iter_mut()
-                .find(|item| item.client_id.as_deref() == Some(client_id))
-            {
-                item.item_id = message_id.to_owned();
-                item.state = ItemState::Committed;
-                item.client_id = None;
-                item.operation_id = None;
-                crate::app_state::timeline::resort(&mut self.timeline);
+            } else {
+                let newest_committed = self
+                    .timeline
+                    .iter()
+                    .filter(|item| !is_optimistic(item))
+                    .map(|item| item.authored_at_unix_ms)
+                    .max();
+                if let Some(item) = self
+                    .timeline
+                    .iter_mut()
+                    .find(|item| item.client_id.as_deref() == Some(client_id))
+                {
+                    item.item_id = message_id.to_owned();
+                    item.state = ItemState::Committed;
+                    item.client_id = None;
+                    item.operation_id = None;
+                    // The local send clock can trail timestamps the Host
+                    // authored for earlier rows. A just-accepted message is the
+                    // newest row, so it must not jump ahead of them; the
+                    // authoritative committed timestamp restores its final
+                    // position when the echo arrives.
+                    if let Some(newest_committed) = newest_committed {
+                        item.authored_at_unix_ms = item.authored_at_unix_ms.max(newest_committed);
+                    }
+                    crate::app_state::timeline::resort(&mut self.timeline);
+                }
             }
         } else if status == AppCommandStatus::Rejected {
             if let Some(item) = self
@@ -2174,6 +2283,9 @@ impl ConversationStore {
     }
 
     pub(crate) fn close(&mut self) {
+        // A closed conversation owns no further interrupt target; pending
+        // carried stops are dropped with the transient send rows.
+        self.carried_deferred_stops.clear();
         self.open_generation = self.open_generation.wrapping_add(1);
         self.paused = false;
         self.session = None;
@@ -5115,6 +5227,66 @@ mod tests {
     }
 
     #[test]
+    fn an_optimistic_promotion_and_authoritative_echo_keep_chronological_order() {
+        let mut store = opened();
+        store.apply_history_snapshot(&HistorySnapshot {
+            page: history_page(
+                vec![message("a1", "earlier", MessageRole::Assistant, 1_000)],
+                Some("older"),
+            ),
+            continuity: HistoryContinuity::Replacement,
+        });
+        // The device clock trails the Host clock: the local send time is 900
+        // while the Host authored the previous row at 1_000.
+        let client = store.begin_send("hello", 900, AppDeliveryChoice::Send);
+        store.apply_send_receipt(
+            &client,
+            &CommandHandle {
+                command_id: "cmd".into(),
+                request_id: "req".into(),
+                status: OnlineStatus::Succeeded,
+                message_id: Some("u1".into()),
+                delivery_id: None,
+                model_selection: None,
+                lifecycle_receipt: None,
+                question_receipt: None,
+            },
+        );
+        let ids = |store: &ConversationStore| {
+            store
+                .snapshot()
+                .timeline
+                .iter()
+                .map(|item| item.item_id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids(&store),
+            ["a1", "u1"],
+            "a just-accepted message must not jump ahead of earlier committed rows"
+        );
+        // A committed row can land between the local promotion and the
+        // authoritative echo of the user's own message.
+        store.apply_event(&conversation(ViewUpdate::Message {
+            message: message("a2", "in between", MessageRole::Assistant, 1_002),
+            origin: None,
+            preview_prefix: None,
+        }));
+        // The authoritative echo carries the Host timestamp and must restore
+        // the chronological position, not stay where the optimistic row sat.
+        store.apply_event(&conversation(ViewUpdate::Message {
+            message: message("u1", "hello", MessageRole::User, 1_005),
+            origin: None,
+            preview_prefix: None,
+        }));
+        assert_eq!(
+            ids(&store),
+            ["a1", "a2", "u1"],
+            "the authoritative echo must place the committed message in order"
+        );
+    }
+
+    #[test]
     fn observation_interrupted_maps_to_host_offline_and_recovers_on_live_events() {
         let mut store = opened();
         let _ = store.begin_send("hello", 10, AppDeliveryChoice::Send);
@@ -6159,5 +6331,109 @@ mod tests {
         assert!(store.set_activity(None));
         assert_eq!(store.snapshot().activity, None);
         assert!(!store.set_activity(None));
+    }
+
+    #[test]
+    fn a_failed_turn_end_after_a_committed_step_reports_failed() {
+        for turn_end_attempt in ["step-1", "step-2", "turn:1"] {
+            let mut store = opened();
+            store.mark_ready();
+            store.apply_event(&conversation(ViewUpdate::State(running_state())));
+            store.apply_event(&conversation(ViewUpdate::Preview {
+                attempt: attempt("step-1"),
+                block_id: "b1".into(),
+                kind: crate::conversation::BlockKind::Text,
+                text: "working".into(),
+                replace: false,
+                incomplete: false,
+            }));
+            store.apply_event(&conversation(ViewUpdate::Message {
+                message: message("m-step", "working", MessageRole::Assistant, 10),
+                origin: Some(attempt("step-1")),
+                preview_prefix: None,
+            }));
+            // The turn fails after its committed step. The turn-end outcome can
+            // carry the committed step's attempt id, the next attempt's id, or a
+            // synthetic turn identity; all must end the turn as failed.
+            store.apply_event(&conversation(ViewUpdate::AttemptEnded {
+                attempt: attempt(turn_end_attempt),
+                outcome: AttemptOutcome::Abandoned,
+            }));
+            store.apply_event(&conversation(ViewUpdate::State(idle_state())));
+            assert_eq!(
+                store.activity_inputs().expect("terminal activity").phase,
+                SessionActivityPhase::Failed,
+                "turn end {turn_end_attempt} after a committed step"
+            );
+            assert!(
+                store.snapshot().preview.is_empty(),
+                "preview cleared for {turn_end_attempt}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_armed_deferred_stop_is_carried_across_a_conversation_switch() {
+        let mut store = opened();
+        let submitting = session();
+        let other = SessionRef::new("host", "other");
+        let client_id = store.begin_send("work", 1, AppDeliveryChoice::Send);
+        assert!(
+            !store.request_interrupt(),
+            "the queued send defers its stop"
+        );
+        store.open(&other);
+        assert!(
+            store.sends.is_empty(),
+            "opening another conversation resets transient send rows"
+        );
+        assert!(
+            !store.take_carried_deferred_stop(&other, Some(&client_id), None),
+            "a carried stop belongs to the submitting session only"
+        );
+        assert!(
+            store.take_carried_deferred_stop(&submitting, Some(&client_id), None),
+            "the proof still claims the stop of the submitting session"
+        );
+        assert!(
+            !store.take_carried_deferred_stop(&submitting, Some(&client_id), None),
+            "a carried stop is claimed once"
+        );
+    }
+
+    #[test]
+    fn a_carried_deferred_stop_matches_its_durable_operation_identity() {
+        let mut store = opened();
+        let submitting = session();
+        let client_id = store.begin_send("work", 1, AppDeliveryChoice::Send);
+        store.set_send_operation_id(&client_id, "operation-1".into());
+        assert!(!store.request_interrupt());
+        store.open(&SessionRef::new("host", "other"));
+        assert!(
+            store.take_carried_deferred_stop(&submitting, None, Some("operation-1")),
+            "a recovery proof claims the carried stop by durable operation id"
+        );
+
+        // A non-accepted proof discards its carried stop instead of leaving it
+        // for a later unrelated proof.
+        let second = store.begin_send("work", 2, AppDeliveryChoice::Send);
+        assert!(!store.request_interrupt());
+        store.open(&SessionRef::new("host", "other"));
+        store.discard_carried_deferred_stop(&submitting, Some(&second), None);
+        assert!(!store.take_carried_deferred_stop(&submitting, Some(&second), None));
+    }
+
+    #[test]
+    fn closing_a_conversation_drops_carried_stops() {
+        let mut store = opened();
+        let submitting = session();
+        let client_id = store.begin_send("work", 1, AppDeliveryChoice::Send);
+        assert!(!store.request_interrupt());
+        store.open(&SessionRef::new("host", "other"));
+        store.close();
+        assert!(
+            !store.take_carried_deferred_stop(&submitting, Some(&client_id), None),
+            "a closed conversation owns no carried stop"
+        );
     }
 }

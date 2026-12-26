@@ -422,6 +422,8 @@ struct Runtime {
     resolve_count: AtomicUsize,
     answer_count: AtomicUsize,
     list_calls: AtomicUsize,
+    approval_list_reads: AtomicUsize,
+    state_reads: AtomicUsize,
     max_pull_bytes: AtomicUsize,
     attachment_open_count: AtomicUsize,
     attachment_close_count: AtomicUsize,
@@ -430,6 +432,13 @@ struct Runtime {
     /// fixture can replace them to model a desktop user resolving one.
     approvals: Mutex<Vec<ApprovalRequest>>,
     questions: Mutex<Vec<QuestionRequest>>,
+    /// One-shot replacement for the fixed `approval_list_error` /
+    /// `question_read_error` fixture, so a test can fail an inventory read
+    /// after a baseline was already established and recover later.
+    #[cfg(test)]
+    approval_list_failure: Mutex<Option<fn() -> AdapterError>>,
+    #[cfg(test)]
+    question_list_failure: Mutex<Option<fn() -> AdapterError>>,
     sessions: Mutex<Vec<SessionSummary>>,
     inventory_mode: Mutex<InventoryMode>,
     list_gate: Mutex<Option<Gate>>,
@@ -446,6 +455,8 @@ impl Runtime {
         // Clone before `spec` moves into the runtime.
         let pending_approvals = spec.approvals.clone();
         let pending_questions = spec.questions.clone();
+        #[cfg(test)]
+        let approval_list_failure = spec.approval_list_error;
         let guards = spec
             .approvals
             .iter()
@@ -471,12 +482,18 @@ impl Runtime {
             resolve_count: AtomicUsize::new(0),
             answer_count: AtomicUsize::new(0),
             list_calls: AtomicUsize::new(0),
+            approval_list_reads: AtomicUsize::new(0),
+            state_reads: AtomicUsize::new(0),
             max_pull_bytes: AtomicUsize::new(0),
             attachment_open_count: AtomicUsize::new(0),
             attachment_close_count: AtomicUsize::new(0),
             watchers: Mutex::new(Vec::new()),
             approvals: Mutex::new(pending_approvals),
             questions: Mutex::new(pending_questions),
+            #[cfg(test)]
+            approval_list_failure: Mutex::new(approval_list_failure),
+            #[cfg(test)]
+            question_list_failure: Mutex::new(None),
             resolved: Mutex::new(HashSet::new()),
             answered: Mutex::new(HashSet::new()),
         }
@@ -567,6 +584,42 @@ impl SyntheticAdapter {
             .questions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = questions;
+        true
+    }
+
+    /// Replace the failure returned by subsequent approval inventory reads.
+    /// `None` restores a healthy read. Only available to unit tests.
+    #[cfg(test)]
+    pub fn set_approval_list_error(
+        &self,
+        registration: &str,
+        error: Option<fn() -> AdapterError>,
+    ) -> bool {
+        let Some(runtime) = self.runtime(registration) else {
+            return false;
+        };
+        *runtime
+            .approval_list_failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = error;
+        true
+    }
+
+    /// Replace the failure returned by subsequent question inventory reads.
+    /// `None` restores a healthy read. Only available to unit tests.
+    #[cfg(test)]
+    pub fn set_question_list_error(
+        &self,
+        registration: &str,
+        error: Option<fn() -> AdapterError>,
+    ) -> bool {
+        let Some(runtime) = self.runtime(registration) else {
+            return false;
+        };
+        *runtime
+            .question_list_failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = error;
         true
     }
 
@@ -689,6 +742,20 @@ impl SyntheticAdapter {
     pub fn list_calls(&self, registration: &str) -> usize {
         self.runtime(registration)
             .map(|runtime| runtime.list_calls.load(Ordering::SeqCst))
+            .unwrap_or(0)
+    }
+
+    /// Number of `approvals` inventory reads made by one synthetic instance.
+    pub fn approval_list_reads(&self, registration: &str) -> usize {
+        self.runtime(registration)
+            .map(|runtime| runtime.approval_list_reads.load(Ordering::SeqCst))
+            .unwrap_or(0)
+    }
+
+    /// Number of `read_state` calls made by one synthetic instance.
+    pub fn state_reads(&self, registration: &str) -> usize {
+        self.runtime(registration)
+            .map(|runtime| runtime.state_reads.load(Ordering::SeqCst))
             .unwrap_or(0)
     }
 
@@ -950,6 +1017,7 @@ impl AgentConnection for SyntheticConnection {
     }
 
     async fn read_state(&self, session: &NativeSessionId) -> Result<RuntimeState, AdapterError> {
+        self.runtime.state_reads.fetch_add(1, Ordering::SeqCst);
         let phase = self
             .runtime
             .runtime_phase
@@ -1064,8 +1132,16 @@ impl AgentConnection for SyntheticConnection {
         &self,
         _session: Option<&NativeSessionId>,
     ) -> Result<Vec<ApprovalRequest>, AdapterError> {
+        self.runtime
+            .approval_list_reads
+            .fetch_add(1, Ordering::SeqCst);
         #[cfg(test)]
-        if let Some(error) = self.runtime.spec.approval_list_error {
+        if let Some(error) = *self
+            .runtime
+            .approval_list_failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        {
             return Err(error());
         }
         Ok(self
@@ -1080,6 +1156,15 @@ impl AgentConnection for SyntheticConnection {
         &self,
         _session: Option<&NativeSessionId>,
     ) -> Result<Vec<QuestionRequest>, AdapterError> {
+        #[cfg(test)]
+        if let Some(error) = *self
+            .runtime
+            .question_list_failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        {
+            return Err(error());
+        }
         Ok(self
             .runtime
             .questions

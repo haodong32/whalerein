@@ -1,10 +1,16 @@
 """Snapshot gallery serving validates its bind options and reports bind failures."""
 
 import json
+import os
+import select
+import signal
 import socket
+import subprocess
+import sys
 import threading
 import urllib.error
 import urllib.request
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
@@ -189,3 +195,179 @@ def test_serve_rejects_non_loopback_host_headers(tmp_path):
                 assert response.status == 200
     finally:
         _stop(server, thread)
+
+
+def _write_png(path, payload=b"\x89PNG\r\n\x1a\n"):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(payload)
+
+
+def _snapshot_repo(tmp_path):
+    """Create a repository with snapshot artifacts and files the gallery never references."""
+    root = tmp_path / "repo"
+    (root / ".local-docs/snapshots").mkdir(parents=True, exist_ok=True)
+    (root / ".local-docs/snapshots/index.html").write_text("<!doctype html>")
+    (root / ".git").mkdir()
+    (root / ".git/config").write_text(
+        '[remote "origin"]\n\turl = https://example.invalid/whalerein-private.git\n'
+    )
+    (root / "AGENTS.md").write_text("private repository instructions")
+    (root / ".local-docs/notes.txt").write_text("outside the snapshot artifact root")
+    (root / "apps/ios/WhaleReinSnapshotTests").mkdir(parents=True, exist_ok=True)
+    (root / "apps/ios/WhaleReinSnapshotTests/App.swift").write_text("private app source")
+    (root / "apps/ios/WhaleReinSnapshotTests/__Snapshots__").mkdir(parents=True)
+    _write_png(
+        root / "apps/ios/WhaleReinSnapshotTests/__Snapshots__/01-root/screen/root-view/"
+        "ready__iphone_light.png"
+    )
+    _write_png(
+        root / "host/desktop/ui/test/__Snapshots__/hub-01-settings/screen/settings/"
+        "cloud-ready__desktop_light.png"
+    )
+    _write_png(root / ".local-docs/snapshots/latest/actual.png")
+    return root
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/.git/config",
+        "/AGENTS.md",
+        "/.local-docs/notes.txt",
+        "/apps/ios/WhaleReinSnapshotTests/App.swift",
+    ],
+    ids=["git-config", "repo-root-file", "artifact-sibling", "app-source"],
+)
+def test_serve_refuses_repository_files_outside_the_snapshot_artifacts(tmp_path, path):
+    """`--serve` must expose the gallery and its images, not the whole repository."""
+    root = _snapshot_repo(tmp_path)
+    server, url = snapshot_html.create_server(root, root / ".local-docs/snapshots/index.html")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = url.rsplit("/.local-docs/", 1)[0]
+        response = _raw_request(base + path, "127.0.0.1")
+        assert _status(response) == 403, response[:200]
+        assert b"private" not in response
+    finally:
+        _stop(server, thread)
+
+
+def test_serve_refuses_symlink_escape_from_an_allowed_snapshot_root(tmp_path):
+    root = _snapshot_repo(tmp_path)
+    leak = root / ".local-docs/snapshots/leak.png"
+    leak.symlink_to(root / ".git/config")
+    loop = root / ".local-docs/snapshots/loop.png"
+    loop.symlink_to(loop)
+    server, url = snapshot_html.create_server(root, root / ".local-docs/snapshots/index.html")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = url.rsplit("/.local-docs/", 1)[0]
+        response = _raw_request(base + "/.local-docs/snapshots/leak.png", "127.0.0.1")
+        assert _status(response) == 403, response[:200]
+        assert b"private.git" not in response
+        response = _raw_request(base + "/.local-docs/snapshots/loop.png", "127.0.0.1")
+        assert _status(response) in (403, 404), response[:200]
+    finally:
+        _stop(server, thread)
+
+
+def test_serve_still_serves_gallery_artifacts_references_and_bundled_images(tmp_path):
+    root = _snapshot_repo(tmp_path)
+    server, url = snapshot_html.create_server(root, root / ".local-docs/snapshots/index.html")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = url.rsplit("/.local-docs/", 1)[0]
+        for allowed in (
+            "/.local-docs/snapshots/index.html",
+            "/.local-docs/snapshots/latest/actual.png",
+            "/apps/ios/WhaleReinSnapshotTests/__Snapshots__/01-root/screen/root-view/"
+            "ready__iphone_light.png",
+            "/host/desktop/ui/test/__Snapshots__/hub-01-settings/screen/settings/"
+            "cloud-ready__desktop_light.png",
+        ):
+            response = _raw_request(base + allowed, "127.0.0.1")
+            assert _status(response) == 200, (allowed, response[:200])
+    finally:
+        _stop(server, thread)
+
+    bundled = root / "docs/gallery"
+    (bundled / "images").mkdir(parents=True)
+    (bundled / "index.html").write_text("<!doctype html>")
+    _write_png(bundled / "images/abc.png")
+    (root / "docs/other.txt").write_text("outside the gallery directory")
+    server, url = snapshot_html.create_server(root, bundled / "index.html")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = url.rsplit("/docs/", 1)[0]
+        assert _status(_raw_request(base + "/docs/gallery/images/abc.png", "127.0.0.1")) == 200
+        assert _status(_raw_request(base + "/docs/other.txt", "127.0.0.1")) == 403
+    finally:
+        _stop(server, thread)
+
+
+def test_serve_json_announces_url_before_exit_and_writes_one_envelope_after_stop(tmp_path):
+    """`--serve` is long-running: URL is a stderr diagnostic and JSON waits for exit."""
+    if os.name == "nt":
+        pytest.skip("SIGINT server shutdown test is POSIX-specific")
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "AGENTS.md").write_text("# test\n")
+    (root / "tools" / "repo").mkdir(parents=True)
+    source = Path(__file__).resolve().parents[1] / "src"
+    environment = {
+        **os.environ,
+        "PYTHONPATH": str(source),
+        "WHALEREIN_ROOT": str(root),
+    }
+    environment.pop("WHALEREIN_SNAPSHOT_ARTIFACT_ROOT", None)
+    process = subprocess.Popen(
+        [sys.executable, "-m", "repo", "report", "snapshots", "--serve", "--no-open", "--json"],
+        cwd=root,
+        env=environment,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    stderr_lines = []
+    ready = threading.Event()
+
+    def read_stderr():
+        for line in process.stderr:
+            stderr_lines.append(line)
+            if "Serving snapshot gallery at http://" in line:
+                ready.set()
+
+    reader = threading.Thread(target=read_stderr, daemon=True)
+    reader.start()
+    try:
+        assert ready.wait(timeout=15), "".join(stderr_lines)
+        url = next(
+            line.split("Serving snapshot gallery at ", 1)[1].split(" ", 1)[0]
+            for line in stderr_lines
+            if "Serving snapshot gallery at " in line
+        )
+        with urllib.request.urlopen(url, timeout=5) as response:
+            assert response.status == 200
+            assert b"<!doctype html>" in response.read()
+        assert process.poll() is None
+        assert select.select([process.stdout], [], [], 0)[0] == [], (
+            "JSON output must wait until the blocking server stops"
+        )
+        process.send_signal(signal.SIGINT)
+        process.wait(timeout=10)
+        stdout = process.stdout.read()
+        assert process.returncode == 0, "".join(stderr_lines)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        reader.join(timeout=2)
+    payload = json.loads(stdout)
+    assert payload["ok"] is True
+    assert payload["data"]["url"] == url
+    assert payload["data"]["image_mode"] == "relative"
+    assert payload["data"]["html"].endswith(".local-docs/snapshots/index.html")

@@ -6420,13 +6420,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Import the mkcert rootCA.pem used by app.whalerein.test. The Simulator must trust it; the app only pins it for this local instance."
+            "value" : "Local uses a publicly trusted *.local.whalerein.com certificate by default. Import the mkcert rootCA.pem only when the local stack signs local.whalerein.com with mkcert; the app pins it for this local instance."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请导入 app.whalerein.test 使用的 mkcert rootCA.pem。Simulator 需要信任该根证书；App 仅将其固定到本地实例。"
+            "value" : "本地环境默认使用受公开信任的 *.local.whalerein.com 证书。仅当本地服务使用 mkcert 签发 local.whalerein.com 证书时，才需要导入 mkcert rootCA.pem；App 会将其固定到该本地实例。"
           }
         }
       }
@@ -9372,13 +9372,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Show session title on lock screen"
+            "value" : "Hide session title on lock screen"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "锁屏显示任务标题"
+            "value" : "锁屏隐藏任务标题"
           }
         }
       }
@@ -9661,13 +9661,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Privacy option: when off, alerts and the Live Activity show a generic status instead of the session title. The system preview setting also hides content on the lock screen."
+            "value" : "Privacy option: when on, alerts and the Live Activity show a generic status instead of the session title. The system preview setting also hides content on the lock screen."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "隐私选项：关闭后，通知与实时活动显示通用状态而不是会话标题；系统“显示预览”设置也会在锁屏上隐藏内容。"
+            "value" : "隐私选项：开启后，通知与实时活动显示通用状态而不是会话标题；系统“显示预览”设置也会在锁屏上隐藏内容。"
           }
         }
       }

@@ -73,6 +73,49 @@ final class NotificationSettingsModelTests: XCTestCase {
         XCTAssertFalse(model.showsPermissionPrompt)
     }
 
+    func testHideTitleToggleStaysAvailableWhileLiveActivitiesAreOn() {
+        func state(
+            alerts: Bool,
+            liveActivities: Bool,
+            liveActivitySystem: LiveActivitySystemState
+        ) -> NotificationSettingsState {
+            NotificationSettingsState(
+                alertsEnabled: alerts,
+                approvalsEnabled: alerts,
+                completionEnabled: alerts,
+                liveActivitiesEnabled: liveActivities,
+                hidesTitleOnLockScreen: false,
+                authorization: .authorized,
+                liveActivitySystem: liveActivitySystem
+            )
+        }
+
+        // The flag also hides the Live Activity title, so turning alerts off
+        // must not lock the privacy control while a Live Activity can show one.
+        XCTAssertTrue(
+            state(alerts: false, liveActivities: true, liveActivitySystem: .available)
+                .hidesTitleToggleEnabled
+        )
+        XCTAssertTrue(
+            state(alerts: false, liveActivities: true, liveActivitySystem: .systemDisabled)
+                .hidesTitleToggleEnabled,
+            "the preference still applies once the user re-enables Live Activities in Settings"
+        )
+        // A platform that can never render a Live Activity has nothing to hide.
+        XCTAssertFalse(
+            state(alerts: false, liveActivities: true, liveActivitySystem: .unsupported)
+                .hidesTitleToggleEnabled
+        )
+        XCTAssertTrue(
+            state(alerts: true, liveActivities: false, liveActivitySystem: .unsupported)
+                .hidesTitleToggleEnabled
+        )
+        XCTAssertFalse(
+            state(alerts: false, liveActivities: false, liveActivitySystem: .available)
+                .hidesTitleToggleEnabled
+        )
+    }
+
     func testEnablingMasterSwitchOffersFirstRunPrompt() {
         model.actions.setAlertsEnabled(true)
         XCTAssertTrue(model.showsPermissionPrompt)

@@ -18,9 +18,9 @@ examples; cross-language test vectors live in `tests/fixtures/`.
 | `v1/compat/baseline.json` | Frozen schema baseline. Additions are compatible; removals, tag reuse, type/JSON-name changes and oneof membership changes fail. |
 | `v1/compat/vectors.json` | Portable old/new reader vectors for unknown fields, unknown enums, a missing oneof and 64-bit integers near 2^53. |
 | `v1/compat/surface.json` | Route, channel, type and error-code snapshot checked against WIRE.md, the generated descriptor and the Harness contract. |
-| `v1/endpoint_url_vectors.json` | Shared accepted/rejected endpoint strings asserted by the Rust origin/openable/relay validators and the desktop UI projection tests. |
-| `v1/bindings/swift/ios-surface.json` | Swift-visible classification of every wire error code, including recorded mobile follow-ups. |
-| `v1/bindings/swift/check_swift_surface.py` | Script-level drift check for the generated UniFFI Swift module and the flat mobile error surface. |
+| `v1/endpoint_url_vectors.json` | Shared accepted/rejected endpoint strings asserted by the Rust origin/openable/relay validators, the desktop Host's access-origin validator and the desktop UI projection tests. |
+| `v1/bindings/swift/ios-surface.json` | Per-wire `ErrorCode` classification recorded as the Swift `L10nKey` case returned by `ErrorCode.errorKey(surface: .host)` in `L10nKeys.swift`, including recorded mobile follow-ups. |
+| `v1/bindings/swift/check_swift_surface.py` | Drift check from `error_codes.json` through Core's explicit `ErrorCode::from_wire` arm to the exhaustive Swift `ErrorCode.errorKey(surface:)` switch and `L10nKey` definitions, plus required generated UniFFI symbols. |
 
 The `bindings` directory groups generated language bindings with hand-written
 build configuration and wire tests. Edit the schema when changing messages, and
@@ -50,3 +50,16 @@ additive baseline growth, but refuses a breaking change; `--update-baseline
 appends it to `v1/compat/CHANGELOG.md`. The Rust `compat` tests enforce the same
 rules during `./repo test proto`, so regenerating bindings cannot
 silently bless a deletion, a reused tag number or a changed oneof.
+
+The Swift error surface is anchored on
+`apps/ios/WhaleRein/Presentation/L10nKeys.swift`, not on a hand-written Swift
+error enum. Every wire `ErrorCode` must have an explicit
+`ErrorCode::from_wire` arm in Core and map through its Rust variant to the
+`L10nKey` case returned by the exhaustive `ErrorCode.errorKey(surface:)` base
+switch (no `default` arm). `v1/bindings/swift/ios-surface.json` schema v2
+records that `L10nKey` case in `swiftCase`; the `wireAction` field mirrors
+`error_codes.json`. A `follow-up` status records a wire action or recovery
+wording that still presents through a generic key, is printed by the checker,
+and cannot grow without a deliberate JSON edit. A new wire code with no recorded
+classification, no explicit Core arm, no Swift case or no defined `L10nKey`
+fails the check.

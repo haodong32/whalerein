@@ -697,7 +697,11 @@ impl Core {
                 )
                 .await?;
             let Some(response_payload::Payload::HistoryPage(page)) = response.payload else {
-                return Err(CoreError::Security("unexpected history repair".into()));
+                // A repair read expects a `HistoryPage`; another payload
+                // variant is a peer shape mismatch and terminates the
+                // observation with the upgrade contract instead of retrying
+                // as a transient security failure.
+                return Err(CoreError::ProtocolIncompatible);
             };
             let Some(batch) = page.batch else {
                 return Err(CoreError::Security(

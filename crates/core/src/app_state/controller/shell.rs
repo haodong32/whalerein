@@ -1382,6 +1382,12 @@ impl AppController {
                         cloud.revoked(&state_name, session_id.as_deref());
                     });
                 });
+                // A revocation can end this installation's session and reclaim
+                // its Cloud push rows (Cloud keeps the registration on a
+                // single-session revoke but purges the workspace surface on a
+                // bulk sign-out). Republish Core's push projection so the shell
+                // never keeps offering a registration that was dropped.
+                self.refresh_push_projection().await;
                 Ok(())
             }
             Err(error) => {
@@ -1505,19 +1511,45 @@ impl AppController {
         }
         // Connecting grants directory visibility; refresh it so the caller sees
         // the confirmed enrollment without a second user action.
+        self.refresh_directory_after_mutation(&token).await;
+        Ok(())
+    }
+
+    /// Refresh the Cloud directory after a confirmed mutation (a connect or a
+    /// removal) whose grant the retained rows no longer describe.
+    ///
+    /// The read is fenced like the explicit [`Self::cloud_directory`] read so a
+    /// newer read wins, and its failure follows the same rule: the retained
+    /// rows stay visible for context, but they are no longer fresh because they
+    /// predate the confirmed mutation. The mutation itself stays confirmed.
+    async fn refresh_directory_after_mutation(&self, token: &ScopeToken) {
         let read_token = self
             .shared
             .mutate_mut(|state| state.mutate_cloud(|cloud| cloud.fence_directory_read()));
-        if let Ok(hosts) = self.shared.backend.cloud_directory().await {
-            self.shared.commit(&token, |state| {
-                state.mutate_cloud(|cloud| {
-                    if cloud.directory_read_applies(read_token) {
-                        cloud.directory(hosts);
-                    }
+        match self.shared.backend.cloud_directory().await {
+            Ok(hosts) => {
+                self.shared.commit(token, |state| {
+                    state.mutate_cloud(|cloud| {
+                        if cloud.directory_read_applies(read_token) {
+                            cloud.directory(hosts);
+                        }
+                    });
                 });
-            });
+            }
+            Err(error) => {
+                let error = AppError::from(error);
+                self.shared.commit(token, |state| {
+                    state.mutate_cloud(|cloud| {
+                        if cloud.directory_read_applies(read_token) {
+                            cloud.fail_signed_in(
+                                crate::app_state::stores::cloud::SCOPE_DIRECTORY,
+                                error.clone(),
+                            );
+                        }
+                    });
+                });
+            }
         }
-        Ok(())
     }
 
     pub(super) async fn cloud_devices(&self) -> AppResult<()> {
@@ -1686,18 +1718,7 @@ impl AppController {
             );
             return Err(error);
         }
-        let read_token = self
-            .shared
-            .mutate_mut(|state| state.mutate_cloud(|cloud| cloud.fence_directory_read()));
-        if let Ok(hosts) = self.shared.backend.cloud_directory().await {
-            self.shared.commit(&token, |state| {
-                state.mutate_cloud(|cloud| {
-                    if cloud.directory_read_applies(read_token) {
-                        cloud.directory(hosts);
-                    }
-                });
-            });
-        }
+        self.refresh_directory_after_mutation(&token).await;
         // Removal also retires the Host's local pairing (and any default or
         // last-session pointer). Reload the shell projection now so the
         // removed Host disappears even when it was locally paired; a failed

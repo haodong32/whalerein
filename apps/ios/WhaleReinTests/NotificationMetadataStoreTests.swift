@@ -119,6 +119,71 @@ final class NotificationMetadataStoreTests: XCTestCase {
         XCTAssertNotNil(try JSONSerialization.jsonObject(with: data))
     }
 
+    func testNewerSchemaLoadsEmptyAndIsReplacedOnNextWrite() throws {
+        let store = NotificationTestSupport.makeMetadataStore(in: directory)
+        let fileURL = try XCTUnwrap(store.fileURL)
+        // A newer client wrote schema v2 with an unknown field. This build must
+        // not trust (or silently rewrite) that document.
+        let newer = """
+        {
+          "schemaVersion": 2,
+          "hidesTitleOnLockScreen": true,
+          "futureField": "unknown",
+          "instances": {
+            "test-instance": {
+              "route-a": {
+                "hostId": "host-1",
+                "sessionId": "session-1",
+                "title": "From newer schema",
+                "hostLabel": "MacBook",
+                "updatedAt": 1
+              }
+            }
+          }
+        }
+        """
+        try Data(newer.utf8).write(to: fileURL)
+
+        XCTAssertEqual(try store.load().count, 0, "a newer schema must recover as empty")
+        XCTAssertNil(try store.entry(forRouteKey: "route-a"))
+        XCTAssertFalse(store.hidesTitleOnLockScreen)
+
+        // The next write replaces the foreign document with the current schema.
+        try store.upsert(entry(title: "A", updatedAt: 2), for: "route-a")
+        let json = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(contentsOf: fileURL)) as? [String: Any]
+        )
+        XCTAssertEqual(json["schemaVersion"] as? Int, NotificationMetadataStore.schemaVersion)
+        XCTAssertNil(json["futureField"])
+        XCTAssertEqual(try store.load()["route-a"]?.title, "A")
+    }
+
+    func testOlderSchemaLoadsEmpty() throws {
+        let store = NotificationTestSupport.makeMetadataStore(in: directory)
+        let fileURL = try XCTUnwrap(store.fileURL)
+        let older = """
+        {
+          "schemaVersion": 0,
+          "hidesTitleOnLockScreen": false,
+          "instances": {
+            "test-instance": {
+              "route-a": {
+                "hostId": "host-1",
+                "sessionId": "session-1",
+                "title": "From older schema",
+                "hostLabel": "MacBook",
+                "updatedAt": 1
+              }
+            }
+          }
+        }
+        """
+        try Data(older.utf8).write(to: fileURL)
+
+        XCTAssertEqual(try store.load().count, 0)
+        XCTAssertNil(try store.entry(forRouteKey: "route-a"))
+    }
+
     func testRemoveSingleRouteAndRemoveAll() throws {
         let store = NotificationTestSupport.makeMetadataStore(in: directory)
         try store.upsert(entry(title: "A", updatedAt: 1), for: "route-a")

@@ -309,7 +309,7 @@ fn wire_error_table() -> BTreeMap<String, (u8, String)> {
 #[test]
 fn swift_surface_classifies_every_wire_error_code() {
     let surface = read_json("proto/v1/bindings/swift/ios-surface.json");
-    assert_eq!(surface["schema"].as_str(), Some("whalerein/ios-surface/v1"));
+    assert_eq!(surface["schema"].as_str(), Some("whalerein/ios-surface/v2"));
     let entries = surface["errorCodes"].as_object().expect("errorCodes");
     for code in whalerein_proto::ALL_ERROR_CODES {
         let name = whalerein_proto::error_code_name(code);
@@ -329,15 +329,36 @@ fn swift_surface_classifies_every_wire_error_code() {
         );
     }
     assert_eq!(entries.len(), whalerein_proto::ALL_ERROR_CODES.len());
+    // A wire action or recovery wording still presented through a generic
+    // L10nKey must stay explicitly recorded: fixed follow-ups move to `mapped`
+    // in lockstep with this list, and a new wire code cannot silently join it.
+    let mut follow_ups: Vec<&str> = entries
+        .iter()
+        .filter(|(_, entry)| entry["status"].as_str() == Some("follow-up"))
+        .map(|(name, _)| name.as_str())
+        .collect();
+    follow_ups.sort_unstable();
+    assert_eq!(
+        follow_ups,
+        [
+            "approval_rejected",
+            "pairing_committed_unavailable",
+            "pairing_committed_unconfirmed",
+            "pairing_fenced",
+            "policy_denied",
+            "route_stale",
+        ],
+        "recorded follow-ups changed; update ios-surface.json deliberately"
+    );
     // A version mismatch must be an upgrade action in the wire contract, and
-    // iOS now has distinct non-retryable upgrade cases for both.
+    // iOS now has distinct non-retryable upgrade L10nKeys for both.
     assert_eq!(
         entries["protocol_version_incompatible"]["status"].as_str(),
         Some("mapped")
     );
     assert_eq!(
         entries["protocol_version_incompatible"]["swiftCase"].as_str(),
-        Some("protocolVersionIncompatible")
+        Some("errorProtocolIncompatible")
     );
     assert_eq!(
         entries["unsupported_capability"]["status"].as_str(),
@@ -345,7 +366,7 @@ fn swift_surface_classifies_every_wire_error_code() {
     );
     assert_eq!(
         entries["unsupported_capability"]["swiftCase"].as_str(),
-        Some("unsupportedCapability")
+        Some("errorUnsupportedCapability")
     );
 }
 

@@ -806,7 +806,7 @@ func (s *Service) checkOwner(requested string) error {
 		return nil
 	}
 	if requested != s.config.owner() {
-		return &WrongOwnerError{Requested: requested}
+		return &WrongOwnerError{Requested: requested, Authoritative: s.config.owner()}
 	}
 	return nil
 }

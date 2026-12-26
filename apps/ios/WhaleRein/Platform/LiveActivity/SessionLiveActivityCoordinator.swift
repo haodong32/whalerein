@@ -57,6 +57,10 @@ final class SessionLiveActivityCoordinator {
         /// True when the activity was requested with `pushType: .token` and the
         /// OS accepted it, so APNs updates can keep the card fresh.
         var remoteUpdatesActive: Bool
+        /// True when this activation was already requested with remote pushes
+        /// enabled. A tokenless fallback stays local for the rest of the
+        /// activation instead of restart-looping on every projection.
+        var remotePushRequested: Bool
     }
 
     private let provider: any LiveActivityProviding
@@ -318,6 +322,33 @@ final class SessionLiveActivityCoordinator {
                 return
             }
 
+            // A tokenless activity cannot start receiving remote updates later:
+            // replace it with a `.token` activity once the Cloud registration is
+            // confirmed and the scene can request one. Only a start that was
+            // never made eligible is upgraded, so a provider fallback cannot
+            // restart-loop for the same activation.
+            if latest.remotePushEligible,
+               isForeground,
+               !tracked.remoteUpdatesActive,
+               !tracked.remotePushRequested {
+                provider.cancelPushTokenObservation(activityId: tracked.activityId)
+                await provider.end(
+                    activityId: tracked.activityId,
+                    state: state,
+                    dismissal: .immediate,
+                    staleDate: staleDate(tracked)
+                )
+                self.tracked = nil
+                notifyUnbound(tracked)
+                logEvent(
+                    "liveActivity.ended",
+                    routeKey: projection.routeKey,
+                    fields: ["outcome": "remote_upgrade"]
+                )
+                await startActivity(projection: projection, state: state, activation: activation)
+                return
+            }
+
             guard tracked.contentState != state else { return }
             await provider.update(
                 activityId: tracked.activityId,
@@ -386,7 +417,8 @@ final class SessionLiveActivityCoordinator {
                 activationKey: activation,
                 hidesTitle: hidesTitle,
                 contentState: state,
-                remoteUpdatesActive: remoteUpdatesActive
+                remoteUpdatesActive: remoteUpdatesActive,
+                remotePushRequested: remotePushEligible
             )
             endedActivationKey = nil
             dismissedActivationKey = nil

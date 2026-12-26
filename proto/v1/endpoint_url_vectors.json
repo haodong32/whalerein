@@ -2,14 +2,15 @@
   "schema": "whalerein/v1/endpoint-url-vectors",
   "description": "Accepted and rejected endpoint strings shared by every Rust endpoint validator and the desktop UI. The grammar is implemented once in crates/endpoint (whalerein-endpoint); Rust tests read this file with include_str! and the desktop UI test reads the same file and drives the shipped TypeScript projection, so the two sides cannot drift silently.",
   "origin": {
-    "description": "Cloud service origins validated by the shared endpoint grammar (whalerein-endpoint) and consumed by crates/cloud-account, the Core catalog and the Hub. HTTPS is required outside loopback; paths are accepted here because the origin parser normalizes to scheme://host[:port]. Plain HTTP is accepted for the whole IPv4 loopback range (127.0.0.0/8) plus the localhost and [::1] aliases. The raw authority must be explicit: hostless and backslash-ambiguous spellings are rejected before URL normalization.",
+    "description": "Cloud service origins validated by the shared endpoint grammar (whalerein-endpoint) and consumed by crates/cloud-account, the Core catalog and the Hub. HTTPS is required outside loopback; paths are accepted here because the origin parser normalizes to scheme://host[:port]. Plain HTTP is accepted for the whole IPv4 loopback range (127.0.0.0/8) plus the localhost and [::1] aliases. The raw authority must be explicit: hostless and backslash-ambiguous spellings are rejected before URL normalization. This grammar consumes the raw value as-is: surrounding whitespace is not trimmed, so edge-trim cases are rejected here (callers with a trim policy, such as the desktop access-origin and opener projections, trim explicitly before validating).",
     "accepted": [
       "https://app.whalerein.com",
       "https://app.whalerein.com/",
       "https://app.whalerein.com:443",
       "https://app.whalerein.com:8443",
       "https://app.whalerein.com/base",
-      "https://app.whalerein.com:8443/base"
+      "https://app.whalerein.com:8443/base",
+      "https://app.whalerein.com/a\ufeffb"
     ],
     "loopback_http": [
       "http://127.0.0.1",
@@ -44,7 +45,24 @@
       "https://app.whalerein.com\\base",
       "https://app.whalerein.com@evil.example",
       "https://\tapp.whalerein.com",
-      "https://app.whalerein.com\n"
+      "https://app.whalerein.com\n",
+      "https://app.whalerein.com:",
+      "https://app.whalerein.com:/path",
+      "https://app.whalerein.com:?x=1",
+      "http://127.0.0.1:",
+      "https://[::1]:",
+      "http://127.0.0.1:0",
+      "https://app.whalerein.com/a\u0085b",
+      "https://app.whalerein.com/a\u0080b",
+      "https://app.whalerein.com/a\u000bb",
+      "https://app.whalerein.com/a\u00a0b",
+      "https://exa\u0085mple.test",
+      "https://exa\u0080mple.test",
+      "\u0085https://app.whalerein.com",
+      "https://app.whalerein.com\u0085",
+      "https://app.whalerein.com ",
+      "https://app.whalerein.com?",
+      "https://app.whalerein.com#"
     ]
   },
   "hub_origin": {
@@ -82,11 +100,88 @@
       "https://account.test/?bad=path",
       "https://account.test?x=1",
       "https://account.test/#fragment",
-      "https://\\account.test"
+      "https://\\account.test",
+      "https://account.test:",
+      "https://account.test:/",
+      "https://account.test:?x=1",
+      "https://[::1]:",
+      "http://127.0.0.1:",
+      "http://127.0.0.1:0",
+      "https://account\u0085.test",
+      "https://account\u0080.test",
+      "https://account.test\u0085",
+      "https://account.test\u00a0",
+      "\u0085https://account.test",
+      "\ufeffhttps://account.test",
+      "https://account.test?",
+      "https://account.test#",
+      "https://account.test/?#"
+    ]
+  },
+  "access_origin": {
+    "description": "Standalone self-hosted server origins validated by the desktop Host (`host/desktop/src/service.rs::validate_access_origin`) and projected by the desktop UI (`safeOrigin` in `host/desktop/ui/src/lib/bridge.project.ts`). Callers trim surrounding Unicode White_Space and bound the trimmed raw value to 2048 UTF-8 bytes before parsing. Plain HTTP and HTTPS are accepted on any host; the value must be one absolute origin with no credentials, path, query or fragment (including a bare `?` or `#`). Empty ports (`host:`), port 0, out-of-range ports and embedded controls/whitespace are rejected. A single trailing dot on a DNS name is preserved as the same RFC 1034 absolute-name authority. `normalized` maps accepted values whose canonical `scheme://host[:port]` expectation differs from the input; accepted values absent from it must normalize to themselves.",
+    "accepted": [
+      "https://access.example.test",
+      "https://access.example.test/",
+      "https://access.example.test:443",
+      "https://access.example.test:8443",
+      "http://192.168.1.20:8080",
+      "http://127.0.0.1:8080",
+      "http://macbook.local.:8080",
+      "https://[::1]:8443",
+      "https://ACCESS.Example.Test",
+      " http://192.168.1.20:8080 ",
+      "\u0085http://192.168.1.20:8080\u0085",
+      "\u00a0https://access.example.test\u00a0",
+      "https://access.example.test\ufeff",
+      "https://access.example.test/\u0085",
+      "https://access.example.test.",
+      "https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ],
+    "normalized": {
+      "https://access.example.test/": "https://access.example.test",
+      "https://access.example.test:443": "https://access.example.test",
+      "https://ACCESS.Example.Test": "https://access.example.test",
+      " http://192.168.1.20:8080 ": "http://192.168.1.20:8080",
+      "\u0085http://192.168.1.20:8080\u0085": "http://192.168.1.20:8080",
+      "\u00a0https://access.example.test\u00a0": "https://access.example.test",
+      "https://access.example.test\ufeff": "https://access.example.test",
+      "https://access.example.test/\u0085": "https://access.example.test"
+    },
+    "rejected": [
+      "",
+      "   ",
+      "https://access.example.test/path",
+      "https://access.example.test/a\ufeff",
+      "ftp://access.example.test",
+      "https://user:pass@access.example.test",
+      "https://user@access.example.test",
+      "https://access.example.test:0",
+      "https://access.example.test:0/",
+      "https://access.example.test:/",
+      "https://access.example.test:",
+      "https://[::1]:0",
+      "https://access.example.test:65536",
+      "https://access.example.test?x=1",
+      "https://access.example.test#frag",
+      "https://access.example.test?x=1#frag",
+      "https://access.example.test?",
+      "https://access.example.test#",
+      "https://access.example.test/?#",
+      "\ufeffhttps://access.example.test",
+      "https://access\u0085.example.test",
+      "https://access\u0080.example.test",
+      "https://access.example.test/a\u0085b",
+      "https:///path",
+      "https://:443/path",
+      "https://\\access.example.test",
+      "relay.example.test:8443",
+      "https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "https://\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea.\u81ea"
     ]
   },
   "openable": {
-    "description": "HTTP(S) URLs handed to the OS opener by host/desktop and projected as a sign-in link by the desktop UI, validated by the shared endpoint grammar (whalerein-endpoint). Paths, queries and fragments are allowed; plain HTTP is limited to 127.0.0.1 for the opener.",
+    "description": "HTTP(S) URLs handed to the OS opener by host/desktop and projected as a sign-in link by the desktop UI, validated by the shared endpoint grammar (whalerein-endpoint). Paths, queries and fragments are allowed; plain HTTP is limited to 127.0.0.1 for the opener. The opener trims surrounding Unicode whitespace before validating (the shared grammar itself rejects it), while control characters and embedded whitespace are rejected everywhere. The opener also bounds the trimmed value to 2048 UTF-8 bytes, the same byte limit the desktop UI's `safeHttpUrl` projection applies.",
     "accepted": [
       "https://example.test",
       "https://example.test/",
@@ -102,7 +197,14 @@
       "http://127.0.0.1/",
       "http://127.0.0.1:80/status?x=1#f",
       "http://127.0.0.1:18090/status",
-      "http://127.0.0.1:65535/"
+      "http://127.0.0.1:65535/",
+      "https://example.test/a\ufeffb",
+      "https://example.test/path\ufeff",
+      "https://exa\ufeffmple.test/",
+      "https://example.test/a\u200bb",
+      "\u0085https://example.test/path",
+      "https://example.test/path\u0085",
+      "\u00a0https://example.test/path\u00a0"
     ],
     "rejected": [
       "",
@@ -129,11 +231,26 @@
       "https://example.test/a\tb",
       "https://example.test/\u0000",
       "https://\\example.test/path",
-      "https://example.test\\path"
+      "https://example.test\\path",
+      "https://example.test:",
+      "https://example.test:/path",
+      "http://127.0.0.1:",
+      "http://127.0.0.1:/status",
+      "https://[::1]:",
+      "https://example.test/a\u0085b",
+      "https://example.test/a\u0080b",
+      "https://example.test/a\u009fb",
+      "https://example.test/a\u000bb",
+      "https://example.test/a\u00a0b",
+      "https://example.test/a\u2028b",
+      "https://example.test/path\u0080",
+      "https://exa\u0085mple.test/",
+      "https://exa\u0080mple.test/",
+      "\ufeffhttps://example.test/path"
     ]
   },
   "relay": {
-    "description": "Standalone relay addresses accepted by the desktop Host and the desktop UI. A bare host:port or a ws:// and wss:// URL is valid; credentials and port 0 are not. Plaintext ws:// is accepted only for loopback hosts (127.0.0.0/8, localhost or [::1]); every other host must use wss://.",
+    "description": "Standalone relay addresses accepted by the desktop Host and the desktop UI. A bare host:port or a ws:// and wss:// URL is valid; credentials, empty ports and port 0 are not. Surrounding Unicode whitespace is trimmed before validation; control characters and embedded whitespace are rejected. Plaintext ws:// is accepted only for loopback hosts (127.0.0.0/8, localhost or [::1]); every other host must use wss://. Bare `host:port` spellings are a legacy display form accepted only by the desktop UI projection (`isRelayAddress`): the shared Rust grammar parses only ws:// and wss:// URLs, the persisted legacy relay field is display-only, and the Host's `set_standalone_relay` command refuses relay addresses.",
     "accepted": [
       "relay.example.test:8443",
       "localhost:8443",
@@ -143,7 +260,14 @@
       "ws://127.0.0.1:8443/v1/ws",
       "ws://127.0.0.3:8443/v1/ws",
       "wss://relay.example.test",
-      "wss://relay.example.test:8443/v1/ws"
+      "wss://relay.example.test:8443/v1/ws",
+      "\u0085wss://relay.example.test/v1/ws",
+      "wss://relay.example.test/v1/ws\u0085",
+      "wss://relay.example.test/v1/ws\ufeff",
+      "wss://relay.example.test/a\ufeffb",
+      "\u00a0wss://relay.example.test/v1/ws\u00a0",
+      "relay.example.test:8443\u0085",
+      "\u0085relay.example.test:8443"
     ],
     "rejected": [
       "",
@@ -163,7 +287,19 @@
       "ws://relay.example.test:8443/v1/ws",
       "ws:///relay.example.test/v1/ws",
       "wss:///relay.example.test",
-      "ws://\\relay.example.test/v1/ws"
+      "ws://\\relay.example.test/v1/ws",
+      "wss://relay.example.test:/v1/ws",
+      "ws://127.0.0.1:/v1/ws",
+      "relay.example.test:",
+      "wss://relay.example.test/v1/ws a",
+      "wss://relay.example.test/a b",
+      "wss://relay.example.test/a\tb",
+      "wss://relay.example.test/a\u0085b",
+      "wss://relay.example.test/a\u0080b",
+      "wss://relay.example.test/a\u00a0b",
+      "relay.example.test:8443 a",
+      "relay.example.test:8443\u0080",
+      "relay.example.test:8443\ufeff"
     ]
   }
 }

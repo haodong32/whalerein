@@ -727,6 +727,21 @@ fn unobservable_interrupt_hint(command: &Command) -> String {
     }
 }
 
+/// Outcome for a signal observed before any command submission.
+///
+/// Dispatch has not started (or has not submitted anything), so the command
+/// reports the documented local cancellation (exit 2) instead of claiming an
+/// uncertain Host effect. Shared by the dispatch-time pending snapshot and the
+/// pre-dispatch Host/Session resolution reads.
+pub fn pre_submission_cancelled(command: &Command) -> CliOutcome {
+    CliOutcome::local_failure(
+        command,
+        "cancelled",
+        "Interrupted before the command was submitted. Nothing was sent to the Host.".to_owned(),
+        2,
+    )
+}
+
 /// Build the terminal envelope for an interrupt.
 ///
 /// `before` and `after` are the unfinished request identities observed before
@@ -764,13 +779,7 @@ pub fn interruption_outcome(
             }));
             return outcome;
         }
-        return CliOutcome::local_failure(
-            command,
-            "cancelled",
-            "Interrupted before the command was submitted. Nothing was sent to the Host."
-                .to_owned(),
-            2,
-        );
+        return pre_submission_cancelled(command);
     }
     let retained: Vec<serde_json::Value> = submitted
         .iter()

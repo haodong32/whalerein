@@ -79,6 +79,33 @@ async fn wait_uses_remote_state_and_rejects_invalid_deadlines() {
 }
 
 #[tokio::test]
+async fn unknown_wait_enums_report_protocol_version_incompatible() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    let key = key("host-1", "session-1");
+    // A newer Host may add a pending-input kind; an older Core must report an
+    // upgrade problem instead of an internal failure.
+    access.host.lock().unwrap().wait_pending_input = vec![99];
+    let state = core.read_wait_state(&key).await.unwrap_err();
+    assert_eq!(state.code(), "protocol_version_incompatible");
+    assert_eq!(state.exit_code(), 9);
+    assert_eq!(state.action(), "upgrade");
+    let observation = core.wait_session(&key, 3000).await.unwrap_err();
+    assert_eq!(observation.code(), "protocol_version_incompatible");
+    // A newer Host may also add a wait reason; the same rule applies.
+    access.host.lock().unwrap().wait_pending_input = Vec::new();
+    access.host.lock().unwrap().wait_reason = Some(99);
+    let reason = core.wait_session(&key, 3000).await.unwrap_err();
+    assert_eq!(reason.code(), "protocol_version_incompatible");
+    assert_eq!(reason.exit_code(), 9);
+    assert_eq!(reason.action(), "upgrade");
+}
+
+#[tokio::test]
 async fn lost_host_channel_does_not_revoke_device() {
     let access = FakeAccess::start().await;
     let dir = tempfile::tempdir().unwrap();
@@ -1538,4 +1565,254 @@ fn the_node_probe_gate_is_single_flight_and_per_instance() {
         first.begin(false).is_some(),
         "logout resets the cooldown for the next account"
     );
+}
+
+#[tokio::test]
+async fn an_unexpected_query_payload_is_a_protocol_version_error() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    let key = key("host-1", "session-1");
+    // A newer Host answers a query with another response variant.
+    access.host.lock().unwrap().wrong_payload = true;
+    let mut cases: Vec<(&str, CoreError)> = Vec::new();
+    cases.push((
+        "sessions_page",
+        core.sessions_page(&SessionListRequest::first_page("host-1"))
+            .await
+            .unwrap_err(),
+    ));
+    cases.push((
+        "session_details",
+        core.session_details(&key).await.unwrap_err(),
+    ));
+    cases.push((
+        "list_sources",
+        core.list_sources("host-1").await.unwrap_err(),
+    ));
+    cases.push((
+        "runtime_snapshot",
+        core.runtime_snapshot("host-1").await.unwrap_err(),
+    ));
+    cases.push(("pending_queue", core.pending_queue(&key).await.unwrap_err()));
+    cases.push((
+        "get_approval",
+        core.get_approval("host-1", "approval-1").await.unwrap_err(),
+    ));
+    cases.push((
+        "list_approvals",
+        core.list_approvals("host-1", "session-1")
+            .await
+            .unwrap_err(),
+    ));
+    cases.push((
+        "list_questions",
+        core.list_questions(&key, "").await.unwrap_err(),
+    ));
+    cases.push((
+        "get_question",
+        core.get_question(&key, "batch-1").await.unwrap_err(),
+    ));
+    cases.push((
+        "cancel_question_answer",
+        core.cancel_question_answer(&key, "command-1")
+            .await
+            .unwrap_err(),
+    ));
+    for (name, error) in cases {
+        assert_eq!(
+            error.code(),
+            "protocol_version_incompatible",
+            "{name}: {error}"
+        );
+        assert_eq!(error.exit_code(), 9, "{name}: {error}");
+        assert_eq!(error.action(), "upgrade", "{name}: {error}");
+    }
+}
+
+#[tokio::test]
+async fn scope_echo_mismatches_are_security_errors() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    let key = key("host-1", "session-1");
+
+    // A question list or single read that names another session is a scope
+    // failure, not an internal error.
+    access.host.lock().unwrap().question_session_override = Some("session-2".into());
+    let listed = core.list_questions(&key, "").await.unwrap_err();
+    assert_eq!(listed.code(), "security_error", "{listed}");
+    let fetched = core.get_question(&key, "batch-1").await.unwrap_err();
+    assert_eq!(fetched.code(), "security_error", "{fetched}");
+    access.host.lock().unwrap().question_session_override = None;
+
+    // A batch identity that differs from the requested one is also a scope
+    // failure.
+    access.host.lock().unwrap().question_batch_override = Some("batch-2".into());
+    let fetched = core.get_question(&key, "batch-1").await.unwrap_err();
+    assert_eq!(fetched.code(), "security_error", "{fetched}");
+    access.host.lock().unwrap().question_batch_override = None;
+
+    // An approval reply whose identity differs from the requested approval is
+    // rejected rather than reported as an internal failure.
+    access.host.lock().unwrap().approvals = vec![whalerein_proto::Approval {
+        approval_id: "approval-1".into(),
+        session_id: "session-1".into(),
+        state: whalerein_proto::ApprovalState::Pending as i32,
+        version: 1,
+        ..Default::default()
+    }];
+    access.host.lock().unwrap().approval_id_override = Some("approval-2".into());
+    let identity = core.get_approval("host-1", "approval-1").await.unwrap_err();
+    assert_eq!(identity.code(), "security_error", "{identity}");
+    access.host.lock().unwrap().approval_id_override = None;
+}
+
+#[tokio::test]
+async fn a_newer_lifecycle_disposition_is_a_protocol_version_error() {
+    // A newer lifecycle disposition on a create receipt must surface the
+    // upgrade contract instead of a retryable unknown result.
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    {
+        let mut host = access.host.lock().unwrap();
+        host.routing_version = 1;
+        host.session_create_supported = true;
+        host.lifecycle_disposition_override = Some(99);
+    }
+    let error = core
+        .create_session("host-1", CreateSessionInput::default())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "protocol_version_incompatible", "{error}");
+    assert_eq!(error.exit_code(), 9);
+    assert_eq!(error.action(), "upgrade");
+}
+
+#[tokio::test]
+async fn a_newer_question_receipt_phase_is_a_protocol_version_error() {
+    // A newer question-receipt phase must not be silently dropped and turned
+    // into a retryable unknown answer result.
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    core.sessions("host-1").await.unwrap();
+    let key = key("host-1", "session-1");
+    let batch = core.get_question(&key, "batch-1").await.unwrap();
+    access.host.lock().unwrap().question_receipt_phase_override = Some(99);
+    let answer = crate::api::QuestionAnswer {
+        id: "q".into(),
+        selected: vec!["A".into()],
+        custom: None,
+    };
+    let error = core
+        .answer_question(&key, &batch, vec![answer])
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "protocol_version_incompatible", "{error}");
+    assert_eq!(error.exit_code(), 9);
+    assert_eq!(error.action(), "upgrade");
+}
+
+#[tokio::test]
+async fn a_newer_command_result_status_is_a_protocol_version_error() {
+    // A newer durable command-result status must not fold into the known
+    // retryable `unknown` status.
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    core.sessions("host-1").await.unwrap();
+    access.host.lock().unwrap().settled_command_status_raw = Some(99);
+    let error = core
+        .send_message(&key("host-1", "session-1"), "fixture")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "protocol_version_incompatible", "{error}");
+    assert_eq!(error.exit_code(), 9);
+    assert_eq!(error.action(), "upgrade");
+}
+
+#[tokio::test]
+async fn a_newer_command_result_error_code_is_a_protocol_version_error() {
+    // A newer durable command-result error code must not degrade to
+    // `internal` or lose the code.
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    core.sessions("host-1").await.unwrap();
+    {
+        let mut host = access.host.lock().unwrap();
+        host.settled_command_status = whalerein_proto::OnlineStatus::Failed;
+        host.settled_error_code_raw = Some(99);
+    }
+    let error = core
+        .send_message(&key("host-1", "session-1"), "fixture")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "protocol_version_incompatible", "{error}");
+    assert_eq!(error.exit_code(), 9);
+    assert_eq!(error.action(), "upgrade");
+}
+
+#[tokio::test]
+async fn a_newer_query_result_status_is_a_protocol_version_error() {
+    // A newer Host result status must not fold into the known retryable
+    // `unknown` status. Raw status values cannot be represented in the HTTP
+    // protojson fixture, so exercise the protobuf WebSocket query lane.
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    core.use_ws_queries();
+    access.host.lock().unwrap().query_status_raw = Some(99);
+    let error = core
+        .read_wait_state(&key("host-1", "session-1"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "protocol_version_incompatible", "{error}");
+    assert_eq!(error.exit_code(), 9);
+    assert_eq!(error.action(), "upgrade");
+}
+
+#[tokio::test]
+async fn a_wait_result_without_state_is_a_protocol_version_error() {
+    // A wait result without its required state is an incomplete response
+    // shape, never an internal failure.
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    access.host.lock().unwrap().wait_omit_state = true;
+    let key = key("host-1", "session-1");
+    let error = core.read_wait_state(&key).await.unwrap_err();
+    assert_eq!(error.code(), "protocol_version_incompatible", "{error}");
+    assert_eq!(error.exit_code(), 9);
+    assert_eq!(error.action(), "upgrade");
+    let error = core.wait_session(&key, 3000).await.unwrap_err();
+    assert_eq!(error.code(), "protocol_version_incompatible", "{error}");
+    assert_eq!(error.exit_code(), 9);
+    assert_eq!(error.action(), "upgrade");
 }

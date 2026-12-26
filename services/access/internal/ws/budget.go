@@ -3,6 +3,7 @@ package ws
 import (
 	"errors"
 	"fmt"
+	"time"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/services/access/internal/config"
@@ -87,6 +88,11 @@ func validateAdvertisement(advertisement *whalereinv1.ReceiveAdvertisement) (con
 	if err := validateRelayEpoch(advertisement.GetRelayVersion()); err != nil {
 		return config.TransportEffective{}, 0, err
 	}
+	profile := advertisement.GetProfile()
+	if _, ok := whalereinv1.TransportProfile_name[int32(profile)]; !ok ||
+		profile == whalereinv1.TransportProfile_TRANSPORT_PROFILE_UNSPECIFIED {
+		return config.TransportEffective{}, 0, transportReject(transportCodeBudgetBad, ErrPeerTransportUnsupported)
+	}
 	generation := advertisement.GetConnectionGeneration()
 	if generation == 0 {
 		return config.TransportEffective{}, 0, transportReject(transportCodeBudgetBad, ErrPeerTransportUnsupported)
@@ -100,11 +106,13 @@ func validateAdvertisement(advertisement *whalereinv1.ReceiveAdvertisement) (con
 		EnvelopeBytes:   wire.GetEnvelopeBytes(),
 		BulkConcurrency: wire.GetBulkConcurrency(),
 		ReservedBytes:   wire.GetReservedBytes(),
+		TransferTimeout: time.Duration(wire.GetTransferTimeoutMs()) * time.Millisecond,
 	}
-	if budget.PacketBytes == 0 || budget.EnvelopeBytes == 0 || budget.BulkConcurrency == 0 || budget.ReservedBytes == 0 {
-		return config.TransportEffective{}, 0, transportReject(transportCodeBudgetBad, ErrPeerTransportUnsupported)
-	}
-	if uint64(budget.PacketBytes) > budget.EnvelopeBytes || budget.EnvelopeBytes > budget.ReservedBytes {
+	// The advertised budget obeys the same transport relations as local
+	// configuration: frame ceiling, positive and representable transfer
+	// timeout, and the packet/envelope/reservation ordering. A peer budget
+	// that fails this check is never registered as a ready receiver.
+	if err := config.ValidateTransportEffective(budget); err != nil {
 		return config.TransportEffective{}, 0, transportReject(transportCodeBudgetBad, ErrPeerTransportUnsupported)
 	}
 	return budget, generation, nil
@@ -114,17 +122,40 @@ func accessReceiveAdvertisement(budget config.TransportEffective, generation uin
 	if budget.EnvelopeBytes == 0 {
 		budget = config.DefaultTransportEffective()
 	}
+	if budget.TransferTimeout <= 0 {
+		budget.TransferTimeout = config.DefaultTransportEffective().TransferTimeout
+	}
+	if budget.WireProfile == whalereinv1.TransportProfile_TRANSPORT_PROFILE_UNSPECIFIED {
+		budget.WireProfile = config.DefaultTransportEffective().WireProfile
+	}
 	if generation == 0 {
 		generation = 1
 	}
 	return &whalereinv1.ReceiveAdvertisement{
+		Profile:              budget.WireProfile,
 		RelayVersion:         RelayEpoch,
 		ConnectionGeneration: generation,
 		Budget: &whalereinv1.TransportBudget{
-			PacketBytes:     budget.PacketBytes,
-			EnvelopeBytes:   budget.EnvelopeBytes,
-			BulkConcurrency: budget.BulkConcurrency,
-			ReservedBytes:   budget.ReservedBytes,
+			PacketBytes:       budget.PacketBytes,
+			EnvelopeBytes:     budget.EnvelopeBytes,
+			BulkConcurrency:   budget.BulkConcurrency,
+			ReservedBytes:     budget.ReservedBytes,
+			TransferTimeoutMs: transferTimeoutMillis(budget.TransferTimeout),
 		},
 	}
+}
+
+// transferTimeoutMillis encodes a validated transfer timeout for the wire. The
+// local transport validation already rejects zero, negative and
+// non-representable values; this clamp only keeps a hand-built test budget from
+// wrapping.
+func transferTimeoutMillis(timeout time.Duration) uint32 {
+	ms := timeout / time.Millisecond
+	if ms <= 0 {
+		return 0
+	}
+	if ms > time.Duration(^uint32(0)) {
+		return ^uint32(0)
+	}
+	return uint32(ms)
 }

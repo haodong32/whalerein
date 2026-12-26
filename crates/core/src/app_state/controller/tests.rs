@@ -4437,6 +4437,116 @@ async fn a_failed_directory_read_clears_freshness() {
 }
 
 #[tokio::test]
+async fn a_failed_directory_refresh_after_a_confirmed_connect_clears_freshness() {
+    let mut backend = BarrierBackend::new();
+    backend.service = crate::api::ClientService::WhaleReinCloud;
+    backend.cloud_connect = Some(crate::app_state::snapshot::CloudConnectOutcome {
+        operation_id: Some("connect-a".into()),
+        host_id: "host-a".into(),
+        device_id: "device-a".into(),
+        fingerprint: "ab".repeat(32),
+    });
+    // The first directory read describes the pre-connect grant; the
+    // authoritative post-connect refresh fails.
+    backend.cloud_dir_sequence = Some(std::sync::Mutex::new(std::collections::VecDeque::from([
+        Ok(vec![cloud_directory_host("host-a", "absent", true)]),
+        Err(crate::api::CoreError::Unavailable("offline".into())),
+    ])));
+    *backend.cloud_account.lock().expect("cloud account") =
+        Some(crate::app_state::scenario::scenario_cloud_account());
+    let controller = AppController::new(Arc::new(backend));
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a&state=b".into(),
+        })
+        .await
+        .expect("sign in");
+    controller
+        .dispatch(AppAction::CloudDirectory)
+        .await
+        .expect("directory");
+    let snapshot = shell(&controller).cloud;
+    assert!(snapshot.directory_fresh);
+    assert_eq!(
+        snapshot.directory[0].access,
+        crate::app_state::CloudHostAccess::Eligible { online: true }
+    );
+
+    controller
+        .dispatch(AppAction::ConnectCloud {
+            host_id: "host-a".into(),
+        })
+        .await
+        .expect("connect");
+    let snapshot = shell(&controller).cloud;
+    assert_eq!(
+        snapshot.last_connect.expect("confirmed connect").host_id,
+        "host-a"
+    );
+    assert_eq!(
+        snapshot.directory.len(),
+        1,
+        "the retained directory rows stay visible for context"
+    );
+    assert!(
+        !snapshot.directory_fresh,
+        "a failed post-connect directory read must not leave the pre-connect rows marked fresh"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_directory_refresh_after_a_confirmed_removal_clears_freshness() {
+    let account = crate::app_state::scenario::scenario_cloud_account();
+    let mut backend = BarrierBackend::new();
+    backend.shell_first = Some(cloud_shell_status(account.clone()));
+    let mut after = cloud_shell_status(account.clone());
+    after.hosts.clear();
+    backend.shell_after = Some(after);
+    *backend.cloud_account.lock().expect("cloud account") = Some(account);
+    // The initial read lists the computer; the post-removal refresh fails.
+    backend.cloud_dir_sequence = Some(std::sync::Mutex::new(std::collections::VecDeque::from([
+        Ok(vec![cloud_directory_host("host-cloud", "ready", true)]),
+        Err(crate::api::CoreError::Unavailable("offline".into())),
+    ])));
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend);
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("cloud shell");
+    controller
+        .dispatch(AppAction::CloudDirectory)
+        .await
+        .expect("directory");
+    assert!(shell(&controller).cloud.directory_fresh);
+
+    controller
+        .dispatch(AppAction::CloudRemoveHost {
+            host_id: "host-cloud".into(),
+        })
+        .await
+        .expect("remove host");
+    let cloud = shell(&controller).cloud;
+    assert!(
+        shell(&controller).hosts.is_empty(),
+        "the confirmed removal still retires the local Host projection"
+    );
+    assert_eq!(
+        cloud.directory.len(),
+        1,
+        "the retained directory rows stay visible for context"
+    );
+    assert!(
+        !cloud.directory_fresh,
+        "a failed post-removal directory read must not leave the removed row marked fresh"
+    );
+    assert_eq!(
+        cloud.error_scope,
+        Some(crate::app_state::stores::cloud::SCOPE_DIRECTORY)
+    );
+}
+
+#[tokio::test]
 async fn cloud_sign_out_and_relogin_clear_stale_host_connection_snapshots() {
     let (controller, _backend) = scenario_controller("conversation.idle-ready");
     controller
@@ -9020,6 +9130,54 @@ async fn a_running_steer_preference_resend_steers_in_place() {
 }
 
 #[tokio::test]
+async fn a_resend_preserves_the_failed_rows_exact_text_and_bubble() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    let original = "  indented retry  ";
+    let item_id = seed_failed_user_row(&controller, original);
+    controller
+        .dispatch(AppAction::ResendMessage {
+            text: original.to_owned(),
+            item_id: Some(item_id.clone()),
+        })
+        .await
+        .expect("resend");
+
+    let snapshot = conversation(&controller);
+    let text_of = |item: &crate::app_state::snapshot::TimelineItem| {
+        item.blocks.iter().find_map(|block| match &block.payload {
+            crate::app_state::snapshot::BlockPayload::Text { text } => Some(text.clone()),
+            _ => None,
+        })
+    };
+    let retried: Vec<_> = snapshot
+        .timeline
+        .iter()
+        .filter(|item| {
+            item.role == ItemRole::User
+                && text_of(item).is_some_and(|text| text.contains("indented retry"))
+        })
+        .collect();
+    assert_eq!(
+        retried.len(),
+        1,
+        "the failed bubble is retried in place, without a duplicate user row"
+    );
+    assert_eq!(retried[0].state, ItemState::Committed);
+    assert_eq!(
+        text_of(retried[0]).as_deref(),
+        Some(original),
+        "a resend must submit the failed row's text verbatim"
+    );
+    assert!(
+        !snapshot
+            .timeline
+            .iter()
+            .any(|item| item.item_id == item_id && item.state == ItemState::Failed),
+        "the seeded failed bubble must be reused, not left behind"
+    );
+}
+
+#[tokio::test]
 async fn a_resend_falls_back_when_the_source_does_not_offer_the_preference() {
     let (controller, _) = scenario_controller("conversation.running-tools");
     // The Host now only advertises the native queue while running.
@@ -10239,6 +10397,160 @@ async fn a_converged_deferred_stop_targets_its_own_conversation_after_a_switch()
             .clone(),
         vec!["session-a"],
         "a converged deferred stop must target the conversation it was requested for"
+    );
+}
+
+#[tokio::test]
+async fn a_deferred_stop_survives_a_switch_before_the_send_receipt() {
+    let backend = Arc::new(BarrierBackend::new());
+    let controller = Arc::new(AppController::new(backend.clone()));
+    let session_a = SessionRef::new("host", "session-a");
+    let session_b = SessionRef::new("host", "session-b");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session_a.clone(),
+        })
+        .await
+        .expect("open a");
+
+    let send_controller = Arc::clone(&controller);
+    let send_task = tokio::spawn(async move {
+        send_controller
+            .dispatch(AppAction::SendMessage {
+                text: "in flight".into(),
+                delivery: AppDeliveryChoice::Send,
+            })
+            .await
+    });
+    backend.send_entered.notified().await;
+    controller
+        .dispatch(AppAction::Interrupt)
+        .await
+        .expect("defer interrupt");
+
+    // The user opens another conversation while the send receipt is still in
+    // flight. The stop stays armed for the conversation that requested it.
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session_b.clone(),
+        })
+        .await
+        .expect("open b");
+    backend.send_release.notify_one();
+    send_task.await.expect("join send").expect("send ok");
+
+    assert_eq!(
+        backend
+            .interrupt_sessions
+            .lock()
+            .expect("interrupt sessions")
+            .clone(),
+        vec!["session-a"],
+        "the deferred stop must still reach the submitting conversation after a switch"
+    );
+}
+
+#[tokio::test]
+async fn a_deferred_stop_survives_a_switch_back_before_the_send_receipt() {
+    let backend = Arc::new(BarrierBackend::new());
+    let controller = Arc::new(AppController::new(backend.clone()));
+    let session_a = SessionRef::new("host", "session-a");
+    let session_b = SessionRef::new("host", "session-b");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session_a.clone(),
+        })
+        .await
+        .expect("open a");
+
+    let send_controller = Arc::clone(&controller);
+    let send_task = tokio::spawn(async move {
+        send_controller
+            .dispatch(AppAction::SendMessage {
+                text: "in flight".into(),
+                delivery: AppDeliveryChoice::Send,
+            })
+            .await
+    });
+    backend.send_entered.notified().await;
+    controller
+        .dispatch(AppAction::Interrupt)
+        .await
+        .expect("defer interrupt");
+
+    // Switching away and back reopens the submitting conversation, which
+    // resets its transient send rows before the receipt arrives.
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session_b.clone(),
+        })
+        .await
+        .expect("open b");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session_a.clone(),
+        })
+        .await
+        .expect("reopen a");
+    backend.send_release.notify_one();
+    send_task.await.expect("join send").expect("send ok");
+
+    assert_eq!(
+        backend
+            .interrupt_sessions
+            .lock()
+            .expect("interrupt sessions")
+            .clone(),
+        vec!["session-a"],
+        "the deferred stop must still reach the submitting conversation after a round trip"
+    );
+}
+
+#[tokio::test]
+async fn a_deferred_stop_is_dropped_when_the_send_fails_after_a_switch() {
+    let mut backend = BarrierBackend::new();
+    backend.send_failure = SendFailure::Error;
+    let backend = Arc::new(backend);
+    let controller = Arc::new(AppController::new(backend.clone()));
+    let session_a = SessionRef::new("host", "session-a");
+    let session_b = SessionRef::new("host", "session-b");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session_a.clone(),
+        })
+        .await
+        .expect("open a");
+
+    let send_controller = Arc::clone(&controller);
+    let send_task = tokio::spawn(async move {
+        send_controller
+            .dispatch(AppAction::SendMessage {
+                text: "in flight".into(),
+                delivery: AppDeliveryChoice::Send,
+            })
+            .await
+    });
+    backend.send_entered.notified().await;
+    controller
+        .dispatch(AppAction::Interrupt)
+        .await
+        .expect("defer interrupt");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session_b.clone(),
+        })
+        .await
+        .expect("open b");
+    backend.send_release.notify_one();
+    let _ = send_task.await.expect("join send");
+
+    assert!(
+        backend
+            .interrupt_sessions
+            .lock()
+            .expect("interrupt sessions")
+            .is_empty(),
+        "a send that never reached admission must not dispatch a stop after a switch"
     );
 }
 
@@ -13723,4 +14035,57 @@ async fn cloud_sign_out_drops_the_push_projection() {
         shell(&controller).push.registration.is_none(),
         "a signed-out shell must not project a remote registration"
     );
+}
+
+#[tokio::test]
+async fn revoking_the_current_account_session_drops_the_push_projection() {
+    let (controller, _backend) = scenario_controller("conversation.idle-ready");
+    set_scenario_push_registration(&controller).await;
+    assert!(shell(&controller).push.registration_ready);
+
+    controller
+        .dispatch(AppAction::CloudRevokeSession {
+            session_id: "session-scenario".to_owned(),
+        })
+        .await
+        .expect("revoke dispatch");
+    assert!(
+        shell(&controller).push.registration.is_none(),
+        "revoking the session this installation holds signs it out and drops the push projection"
+    );
+    assert!(!shell(&controller).push.registration_ready);
+}
+
+#[tokio::test]
+async fn revoking_another_account_session_keeps_the_push_projection() {
+    let (controller, _backend) = scenario_controller("conversation.idle-ready");
+    set_scenario_push_registration(&controller).await;
+
+    controller
+        .dispatch(AppAction::CloudRevokeSession {
+            session_id: "session-other".to_owned(),
+        })
+        .await
+        .expect("revoke dispatch");
+    assert!(
+        shell(&controller).push.registration.is_some(),
+        "revoking a sibling session leaves this installation's registration in place"
+    );
+    assert!(shell(&controller).push.registration_ready);
+}
+
+#[tokio::test]
+async fn revoking_all_account_sessions_drops_the_push_projection() {
+    let (controller, _backend) = scenario_controller("conversation.idle-ready");
+    set_scenario_push_registration(&controller).await;
+
+    controller
+        .dispatch(AppAction::CloudRevokeAllSessions)
+        .await
+        .expect("revoke-all dispatch");
+    assert!(
+        shell(&controller).push.registration.is_none(),
+        "a bulk sign-out reclaims the workspace's push surface"
+    );
+    assert!(!shell(&controller).push.registration_ready);
 }

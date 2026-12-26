@@ -104,7 +104,12 @@ fn launch_hub<R: tauri::Runtime>(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let settings = app.state::<state::AppState>().service_settings();
     let autostart = std::env::args_os().any(|argument| argument == "--autostart");
-    if should_open_at_launch(autostart, &settings.mode, settings.account_email.is_some()) {
+    if should_open_at_launch(
+        autostart,
+        &settings.mode,
+        settings.account_email.is_some(),
+        settings.error.is_some(),
+    ) {
         windows::open(app, windows::WindowKind::Settings)?;
     }
     Ok(())
@@ -145,8 +150,13 @@ pub fn run() {
     application.run(handle_run_event);
 }
 
-fn should_open_at_launch(autostart: bool, mode: &str, signed_in: bool) -> bool {
-    !autostart && mode == "cloud" && !signed_in
+fn should_open_at_launch(
+    autostart: bool,
+    mode: &str,
+    signed_in: bool,
+    startup_error: bool,
+) -> bool {
+    !autostart && (startup_error || (mode == "cloud" && !signed_in))
 }
 
 #[cfg(test)]
@@ -189,6 +199,19 @@ mod harness_tests {
         launch_hub(&app.handle()).expect("launch decision");
         assert!(app.handle().get_webview_window("settings").is_some());
     }
+
+    #[test]
+    fn launch_hub_opens_settings_for_an_interactive_startup_failure() {
+        let app = MockApp::new();
+        app.configure(crate::service::Mode::Standalone, None);
+        app.state()
+            .set_startup_error("the Hub could not start: stored installation id is empty");
+        launch_hub(&app.handle()).expect("launch decision");
+        assert!(
+            app.handle().get_webview_window("settings").is_some(),
+            "an interactive startup failure must open the window that explains it"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -197,9 +220,23 @@ mod tests {
 
     #[test]
     fn only_interactive_signed_out_cloud_launch_opens_hub() {
-        assert!(should_open_at_launch(false, "cloud", false));
-        assert!(!should_open_at_launch(true, "cloud", false));
-        assert!(!should_open_at_launch(false, "cloud", true));
-        assert!(!should_open_at_launch(false, "standalone", false));
+        assert!(should_open_at_launch(false, "cloud", false, false));
+        assert!(!should_open_at_launch(true, "cloud", false, false));
+        assert!(!should_open_at_launch(false, "cloud", true, false));
+        assert!(!should_open_at_launch(false, "standalone", false, false));
+    }
+
+    #[test]
+    fn interactive_startup_failures_open_settings_but_autostart_stays_in_the_tray() {
+        for (mode, signed_in) in [("cloud", true), ("standalone", false), ("cloud", false)] {
+            assert!(
+                should_open_at_launch(false, mode, signed_in, true),
+                "{mode} signed_in={signed_in} with a startup error must show Settings"
+            );
+            assert!(
+                !should_open_at_launch(true, mode, signed_in, true),
+                "autostart must never pop a window"
+            );
+        }
     }
 }

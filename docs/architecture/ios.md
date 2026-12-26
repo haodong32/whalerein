@@ -8,35 +8,43 @@ changing it. Rules for day-to-day edits live in
 ## Layer map
 
 ```
-App/            WhaleReinApp, AppEnvironment, AppRuntime, AppRouter
+App/            WhaleReinApp, AppEnvironment, AppRuntime, AppRouter, lifecycle and activation coordinators
 Bridge/         AppStateBridge, Core-backed service methods, shell projections
-Domain/         shared values, activation errors, Scenario
-Presentation/   observable screen models, localization, Markdown, viewport state
-Platform/       storage locations, logging, image decoding and scroll adapters
-DesignSystem/   stateless view primitives
-Debug/          ScenarioCatalog, StateGallery (Debug only)
-Fixtures/       deterministic services driven by a Scenario
+Debug/          ScenarioCatalog, StateGallery and developer tools (Debug only)
+Domain/         lightweight client values, activation/bootstrap errors, invitation parser, secret stores
+Features/       transition notes only; legacy feature code is removed
+Fixtures/       deterministic fixtures driven by a Scenario (#if DEBUG)
+Platform/       logging, imaging, keyboard, background execution, notifications and Live Activity adapters
+Presentation/   @Observable sheet models, presentation helpers, L10n and Markdown support
+StreamMarkdown/ explicit-part Markdown renderer (see its README)
+Views/          SwiftUI screens, sheets and reusable rows
+Resources/      Localizable.xcstrings and Assets.xcassets
 ```
 
-Dependencies point down only:
+Core owns business state; the Swift tree renders projections and dispatches
+`AppAction` values. The thin-shell contract is enforced by
+`apps/ios/scripts/architecture_gate.py --thin-shell` in CI:
 
-```
-App -> Features -> Domain -> Platform
-```
-
-- The app shell may import Bridge, Domain and Platform.
-- A screen model may import Domain, DesignSystem and its own files.
-- A screen model must not import another screen's model, view or state.
+- No Swift code lives under `Features/`, and no Swift file declares delivery,
+  effort, catalog-fingerprint or history-merge policy.
 - A view must not reference a service protocol, call a service, or use `as?`.
+- No Swift file uses `@Environment(AppModel.self)` or `-ui-*` launch flags other
+  than `-ui-scenario`.
+- Only `Platform/Imaging/` decodes image files.
+- `Debug/` types are referenced only inside `#if DEBUG` or `Debug/`.
+- File budgets and the `AppRuntime` group budget are enforced per the rules in
+  [`apps/ios/AGENTS.md`](../../apps/ios/AGENTS.md).
 
 ## Generated records and errors
 
 The shell consumes Core's UniFFI records directly: `CloudSignInModel` reads
 `CloudSnapshot` (phase, account, directory freshness, landing action, devices
-and removal retry), and `AccountSettingsModel` reads `ShellSnapshot`
-(`serviceKind`, `accountPhase`, `deviceAccessState`, `defaultHost`). There is
-no hand-written Cloud or instance-status mirror type and no
-`CloudAccountService` / `InstanceStatusService` protocol.
+and removal retry) and drives `CloudAuthStart`/`CloudAuthComplete`/
+`CloudAuthRecover`/`CloudAuthCancel`, offering Cancel only while the phase is
+cancellable (`starting` or `authorizing`). `AccountSettingsModel` reads
+`ShellSnapshot` (`serviceKind`, `accountPhase`, `deviceAccessState`,
+`defaultHost`). There is no hand-written Cloud or instance-status mirror type
+and no `CloudAccountService` / `InstanceStatusService` protocol.
 
 Every error Core reports is the generated `ErrorCode`. Its one presentation
 mapping is `ErrorCode.errorKey(surface:)` in
@@ -47,7 +55,6 @@ type: the three-case `BootstrapError` (`keychainUnavailable`,
 Shell guards that raise the same vocabulary wrap the generated code in
 `ShellError`; runtime and model properties carry `ErrorCode?`, never a Swift
 copy of the Core enum.
-- `as? any Service` exists only while `FeatureSet` is assembled.
 
 Boundaries are enforced by `apps/ios/scripts/architecture_gate.py` in CI, not by
 separate Swift modules. The project uses file-system synchronized groups, so a
@@ -59,14 +66,16 @@ new file under `WhaleRein/` is part of the app target automatically.
 | --- | --- | --- |
 | Activation, instance switching, generation fence | `AppRuntime` | process |
 | Navigation, presented route | `AppRouter` | process |
-| Capabilities | `FeatureSet`, built per runtime | runtime group |
-| Business state per screen | `Bridge/<X>` / `Presentation/<X>Model` | screen model |
+| Injected OS seams (clock, background execution, notifications, Live Activity) | `AppEnvironment` | runtime |
+| Page projections | `AppStateBridge`, applying Core snapshots and deltas | process |
+| Platform-local sheet state | `Presentation/<X>Model` | screen model |
 | Core truth (queue order, approvals, authorization) | Core | process |
 
-One screen has exactly one `Equatable` state value. Every dimension is an enum,
-so illegal combinations cannot be constructed. There is no second
-DomainState/ScreenState layer: Core is authoritative and the screens are 1:1, so
-a second layer would add reconciliation without a consumer.
+Where a screen keeps platform-local state (sheet, alert, permission or export),
+it is one `Equatable` value with enum dimensions, so illegal combinations cannot
+be constructed. There is no second DomainState/ScreenState layer: Core is
+authoritative and the screens are 1:1, so a second layer would add reconciliation
+without a consumer.
 
 Cross-platform business state lives in `crates/core/src/app_state`.
 `AppStateBridge` applies controller snapshots and deltas directly to
@@ -247,7 +256,8 @@ file and opens the system share sheet. Nothing is uploaded automatically.
 
 | Layer | Scope | Does not depend on |
 | --- | --- | --- |
-| State | every reducer transition and invariant | service, UI, Core |
+| Core policy | cross-platform state transitions, invariants and projections (Rust tests) | Swift UI |
+| State | platform model reducers and Core-facing projections | service, UI |
 | Model | intent orchestration, error mapping, activation/fencing | UI, Core |
 | Contract | same script against Live and Fixture projections | UI |
 | UI | one flow per scenario through `-ui-scenario` | fixtures only, no network |
@@ -260,21 +270,21 @@ construction path.
 
 | Change | Place |
 | --- | --- |
-| A new screen or a screen state | `Features/<Name>/` |
-| A rule two or more features share | `Domain/Values/` |
-| A service contract | `Domain/Protocols/` |
-| A Core/UniFFI adapter | `Platform/` |
-| A reusable button, row, empty state | `DesignSystem/` |
+| A new screen or a screen state | `Views/`, plus `Presentation/<Name>Model.swift` when the screen owns platform/sheet state |
+| A rule two or more screens share | Core `crates/core/src/app_state` when it is cross-platform business policy; a `Bridge/` projection when it only shapes Core snapshots for display |
+| A service contract | Core's UniFFI surface and an injected seam in `AppEnvironment`/`Platform/`; never a protocol consumed directly by a view |
+| A Core/UniFFI adapter | `Bridge/` |
+| A reusable button, row, empty state | `Views/` (there is no separate design-system module) |
 | A debuggable state | `Debug/Scenario/ScenarioCatalog.swift` |
 | A new log event | call `AppLog` with an allowlisted field set |
 
 ## Commands
 
 ```bash
-./repo test ios-unit --only ConversationBridgeModelTests
+./repo test ios-unit --only AppStateBridgeTests
 ./repo test ios-unit --only AppLogStoreTests
-./repo test ios-ui --only StateGalleryUITests
-python3 apps/ios/scripts/architecture_gate.py
+./repo test ios-ui --only ScenarioSmokeUITests
+python3 apps/ios/scripts/architecture_gate.py --thin-shell
 apps/ios/scripts/release-surface-scan.sh
 ```
 
@@ -282,21 +292,25 @@ Focused tests first; full plans only for acceptance.
 
 ## Review checklist
 
-- [ ] State is one value, `Equatable`, with enums instead of parallel booleans.
-- [ ] Transitions go through `reduce`; the model has no direct state mutation.
-- [ ] The view renders state and sends intents only.
-- [ ] No feature-to-feature import; no service reference in a view.
-- [ ] A new state is reachable from the scenario catalog.
+- [ ] Cross-platform business state and transitions stay in Core; Swift forwards
+      `AppAction` values instead of mirroring or re-deriving the rule.
+- [ ] Platform-local state (sheet, permission, export) is one `Equatable` value
+      with enum dimensions, and its reducer is the only mutation path.
+- [ ] The view renders projected state and forwards intents; it has no service
+      reference and no `as?` probe.
+- [ ] No `Features/` code or cross-feature import; a shared display rule lives
+      in `Bridge/` or `Presentation/`, a shared policy lives in Core.
+- [ ] A new scenario state is reachable from the Rust scenario catalog.
 - [ ] Log records use allowlisted fields and carry a correlation id.
 - [ ] Debug-only code is under `Debug/` or `#if DEBUG`.
 - [ ] Focused tests cover the new transition and pass.
 
-## Thin-shell target contract (staged)
+## Thin-shell contract
 
 Cross-platform client policy moved to Core's `app_state` module: delivery choice,
 effective model/effort, catalog fingerprint and staleness, history/live merge,
 optimistic-send reconciliation, approval and question transitions, and recovery
-signals. The target Swift layout keeps only four responsibilities:
+signals. The Swift layout keeps only four responsibilities:
 
 1. **Platform injection** — Keychain `SecretStore`, OSLog `DiagnosticSink`,
    storage roots.
@@ -307,15 +321,14 @@ signals. The target Swift layout keeps only four responsibilities:
 4. **A thin bridge** — forward `AppController` snapshots/deltas to an
    `@Observable`, send `AppAction` values on user input.
 
-After the cutover no Swift file may declare delivery/effort/fingerprint/merge
-policy, and the legacy `Features/`, state-machine `Presentation/*Model.swift`
-and hand-written DTO mappers are deleted. `architecture_gate.py --thin-shell`
-enforces this contract; CI flips the flag with the cutover. Until then the
-default gate keeps the current tree green and the strict report lists the
-remaining work:
+No Swift file may declare delivery/effort/fingerprint/merge policy, and the
+legacy `Features/` tree is removed. `Presentation/*Model.swift` and `Domain/`
+may still hold platform-facing sheet state and generated-record helpers, but
+they must not recreate Core business rules. `architecture_gate.py --thin-shell`
+runs in CI and passes on the current tree:
 
 ```bash
-python3 apps/ios/scripts/architecture_gate.py --thin-shell --report
+python3 apps/ios/scripts/architecture_gate.py --thin-shell
 ```
 
 The same Rust scenarios back iOS Debug, previews, UI tests and
@@ -355,15 +368,34 @@ the `ActivityAttributes`/`ContentState` contract (field names match the APNs
 `content-state` JSON), the pure content views reused by the WidgetKit
 configuration and the golden snapshots, the App Group `NotificationMetadataStore`
 (per-instance bucket, atomic writes, `completeUntilFirstUserAuthentication`,
-200-entry LRU) that Phase 2's Notification Service Extension will read, and the
-`DeepLinkRoute` codec for `whalerein://session?host&session`.
+200-entry LRU, schema-version check that recovers corrupt or foreign-version
+files as empty) that the Notification Service Extension reads, and
+the `DeepLinkRoute` codec for `whalerein://session?host&session`, plus the pure
+Notification Service Extension decisions and exactly-once delivery gate
+(`NotificationPushPlan`, `NotificationPushRouting`,
+`NotificationPushEnrichment.plan`, `NotificationPushUserInfo`,
+`NotificationPushContent`, `resolvedContent` and `NotificationDeliveryGate`)
+shared with the extension.
 
 `SessionLiveActivityContentViews.swift` renders from a resolved
 `SessionActivityDisplayModel` value (localized labels, fixed `staticElapsedText`
 for deterministic snapshots, privacy flag, stale hint) and covers lock screen,
 expanded island, compact and minimal form factors with the repository brand
-mark, SF Symbols, semantic colors and `monospacedDigit` timers. The widget
-threads ActivityKit's `context.isStale` into the model, which adds a localized
+mark, SF Symbols, semantic colors and `monospacedDigit` timers. The resolved
+model also owns the form-factor-independent `accessibilityLabel`: privacy mode
+replaces the title with the phase label, the phase is announced once, and empty
+title/host/pending/stale parts are skipped; the widget and snapshot fixture
+pass only resolved values so their spoken labels cannot drift from the visible
+card. The compact island labels only its trailing status (the leading brand
+mark is decorative and hidden); the shared expanded bottom content owns the
+expanded island's label, button trait and `.accessibility1` clamp, and the
+widget's expanded trailing region clamps too; every tappable lock-screen,
+expanded, compact and minimal surface advertises a button trait. All
+text-bearing form factors clamp Dynamic Type at `.accessibility1`.
+`LiveActivityAccessibilityWiringTests` guards this source-level grouping, trait
+and clamp wiring because a WidgetKit extension's VoiceOver tree is not
+observable from the unit or snapshot targets. The widget threads ActivityKit's
+`context.isStale` into the model, which adds a localized
 refresh hint to the lock screen, expanded and compact presentations instead of
 presenting an outdated phase as current. Every ActivityKit symbol is gated by
 `#if canImport(ActivityKit) && !targetEnvironment(macCatalyst)`; the extension
@@ -380,26 +412,35 @@ target is iOS-only (`SUPPORTS_MACCATALYST: NO`) and embedded with
   events only: it applies the switches, suppresses a foreground notification for
   the session already on screen, posts a generic body (never transcript content)
   with `threadIdentifier = route_key`, keeps the badge at 0/1 for attention
-  states, and mirrors display labels into the metadata index.
+  states, mirrors display labels into the metadata index, and clears delivered
+  notifications by route or identity. Remote APNs copies never enter its local
+  identifier map, so clearing also matches the system's delivered inventory and
+  a whole-identity reset removes every delivered notification the app owns.
 - `Platform/LiveActivity/` wraps ActivityKit behind `LiveActivityProviding`
   (unsupported stub elsewhere). `SessionLiveActivityCoordinator` tracks exactly
   one activity: it requests only while the scene is active, updates in place for
-  one activation, ends with the system dismissal window on a terminal phase, ends
+  one activation (apart from the two restarts that immutable attributes force: a
+  lock-screen privacy change and a local-only activity upgraded to remote
+  updates), ends with the system dismissal window on a terminal phase, ends
   everything immediately when the switch is turned off or the identity goes
   away, and reconciles activities the user dismissed in the system UI. The
   provider requests the activity with `pushType: .token` when the runtime proves
   remote pushes are eligible (Cloud instance, granted permission and a confirmed
   registration) and falls back to a tokenless request instead of losing the
-  card. Every `ActivityContent` carries a caller-computed stale deadline (one
-  hour while remote updates are active, five minutes for a local-only card);
+  card. A tokenless activity requested before the registration is confirmed is
+  replaced by a `.token` activity once the registration becomes ready (deferred
+  while backgrounded); a tokenless fallback after an eligible request stays
+  local for that activation so it cannot restart-loop. Every `ActivityContent`
+  carries a caller-computed stale deadline (one hour while remote updates are
+  active, five minutes for a local-only card);
   ending for any reason - terminal phase, session switch, privacy change,
   disable, identity reset or a system swipe-away found by reconciliation -
   cancels the push-token observation and forwards the Cloud unbind.
 - `AppDelegate` installs the notification-center delegate and routes responses.
-  `AppRuntime+Notifications` bridges pushed snapshots to both coordinators,
-  acknowledges consumed alerts, wires scene phase, identity cleanup, session
-  open/close badge handling and notification taps through the existing
-  `pendingDeepLink` cold-start buffer. `AppEnvironment` injects the seams with
+  `App/NotificationRuntimeCoordinator.swift` bridges pushed snapshots to both
+  coordinators, acknowledges consumed alerts, wires scene phase, identity
+  cleanup, session open/close badge handling and notification taps through the
+  existing `pendingDeepLink` cold-start buffer. `AppEnvironment` injects the seams with
   inert defaults so previews and tests never touch the OS.
 - Settings renders the value-driven `NotificationSettingsView` from
   `NotificationSettingsModel` state/actions; the permission prompt is only shown
@@ -408,7 +449,15 @@ target is iOS-only (`SUPPORTS_MACCATALYST: NO`) and embedded with
   which events alert the user and re-reads the OS authorization and
   Live-Activity capability on appear/foreground, so "not asked yet", "denied"
   and "unsupported on this device" each get their own explanation instead of a
-  switch that claims to work while the system would drop the notification.
+  switch that claims to work while the system would drop the notification. The
+  lock-screen title privacy control is enabled while alerts or a supported Live
+  Activity can show a title (a preference kept on while iOS Settings disables
+  Live Activities still counts; a platform that cannot render them does not).
+  The prompt is presented as a medium sheet at standard text sizes; at
+  accessibility Dynamic Type sizes `NotificationPermissionPromptView` uses a
+  large, scrollable sheet (`usesLargeSheet(for:)` checks
+  `dynamicTypeSize.isAccessibilitySize`) so its title, body and primary action
+  label wrap instead of being compressed.
 
 ### Remote APNs registration
 
@@ -427,11 +476,29 @@ truncated token fingerprint, the per-event preferences, `sync_pending`,
   `preview`/`prod` → production), never `#if DEBUG`. The app target carries
   per-channel `aps-environment` entitlements (`Config/WhaleRein-Debug.entitlements`
   for dev, production for Preview/Release).
-- `SessionLiveActivityCoordinator` forwards `pushTokenUpdates` and the iOS 18
-  `pushToStartTokenUpdates` through `AppAction::SetLiveActivityRegistration`;
-  every token rotation replaces the previous Cloud binding, and ending,
-  dismissing or resetting the activity forwards the unbind. Tokens are never
-  logged: only the byte length, the outcome and the truncated route key are.
+- Remote alerts request the time-sensitive interruption level: the local
+  coordinator uses `.timeSensitive` for attention phases and Cloud sends
+  `interruption-level: time-sensitive`. The checked-in app entitlements do not
+  yet contain `com.apple.developer.usernotifications.time-sensitive` and the
+  App IDs (`com.whalerein.ios`, `com.whalerein.ios.preview`) have not been
+  verified with the Time Sensitive Notifications capability, so the system
+  currently treats these as active. Enabling the capability and refreshing
+  profiles requires a signed-device build; see
+  [`apps/ios/README.md`](../../apps/ios/README.md#device-signing). Cloud also
+  sends `time-sensitive` for terminal phases while the local fallback uses
+  `.active`, so terminal severity should be aligned on both sides.
+- `SessionLiveActivityCoordinator` forwards each activity's `pushTokenUpdates`
+  through `AppAction::SetLiveActivityRegistration`; every token rotation
+  replaces the previous Cloud binding, and ending, dismissing or resetting the
+  activity forwards the unbind. The APNs device token (from `AppDelegate`) and
+  the app-wide iOS 18 `pushToStartTokenUpdates` (observed by the coordinator and
+  forwarded by `NotificationRuntimeCoordinator`) instead travel together
+  through `AppAction::SetPushRegistration`. Tokens are never logged: only the
+  byte length, the outcome and the truncated route key are.
+- The iOS 18 push-to-start token is included only while a device token is also
+  present: a push-to-start token alone does not register a delivery channel.
+  The token is stored and forwarded with the device registration; Cloud
+  currently has no push-to-start consumer.
 - Single delivery: when the registration is confirmed and the system permission
   is granted, `LocalNotificationCoordinator` mirrors the alert labels into the
   App Group index but does not post the local fallback, so the same alert never
@@ -439,7 +506,15 @@ truncated token fingerprint, the per-event preferences, `sync_pending`,
   system-disables notifications, or turns the master switch off.
 - Sign-out, revocation, forget and Host removal let Core send the Cloud DELETE
   and drop its durable journal; the runtime also clears identity-scoped
-  notifications, activities and metadata.
+  notifications, activities and metadata. Clearing delivered notifications
+  covers remote APNs copies as well: a session visit removes its own delivered
+  copy by route (leaving other sessions' deliveries alone), while turning alerts
+  off or ending an identity removes every delivered notification the app owns.
+- A 401-detected session loss (expiry or an external sign-out) retains the
+  durable push journal instead of dropping it. The next sign-in drops a
+  foreign-scope journal, marks retained same-scope legs pending and re-syncs
+  them, so `registration_ready` is re-confirmed by Cloud rather than inherited
+  from the previous session.
 
 ### Notification Service Extension
 
@@ -453,21 +528,53 @@ entitlement and bundle id (`com.whalerein.ios.notification-service`,
 `com.whalerein.ios.preview.notification-service`), and its own en/zh-Hans
 `Localizable.xcstrings`.
 
-`NotificationService` parses the `whalerein` dictionary
-(`v`, `route_key`, `event_id`, `phase`), looks up the App Group
-`NotificationMetadataStore` by `route_key` across instance buckets, and sets the
-locally-known title unless `hidesTitleOnLockScreen` is on, falling back to its own
-generic localized copy otherwise. It adds the local host/session routing ids so a
-tap deep-links. A malformed or foreign payload is left untouched, the content
-handler is called exactly once, and the time-expiry callback delivers the best
-attempt so the system never drops the notification.
+The pure routing/content decisions, the shared `userInfo` keys and the
+exactly-once delivery gate live in `SharedLiveActivity/NotificationPushPlan.swift`.
+`NotificationPushUserInfo` is the single definition of the `route_key`,
+`host_id` and `session_id` delivery keys that the app's `NotificationRoute`
+reads; `NotificationPushRouting.userInfo` produces those entries, and
+`NotificationPushContent.applying(to:)` merges them into a delivery's existing
+`userInfo` while preserving unrelated keys. `NotificationPushEnrichment.plan`
+resolves the locally-known title (the privacy switch wins over metadata), the
+generic body localization key and the routing ids (attached only when the App
+Group index has an entry, including in privacy mode so a tap still deep-links);
+a missing entry or blank title falls back to the generic localized title.
+`NotificationPushPlan.resolvedContent(fallbackTitle:localize:)` is the
+bundle-free final title/body/routing resolution. `NotificationDeliveryGate`
+invokes the content handler at most once across `didReceive` and the
+time-expiry callback; the time-expiry path delivers the remembered best attempt,
+so the system never drops the notification. `NotificationService` keeps only OS
+glue: it parses the `whalerein` dictionary (`v`, `route_key`, `event_id`,
+`phase`), looks up the App Group `NotificationMetadataStore` by `route_key`
+across instance buckets, starts the gate, makes a mutable copy, resolves the
+content and assigns `title`/`body`, merges routing entries into `userInfo`, and
+delivers the best attempt from `serviceExtensionTimeWillExpire`. A malformed or
+foreign payload is delivered untouched. A valid alert whose route key has no
+local metadata keeps only the route key. Current route-less policy:
+the app still presents a foreground banner for it, but it has no session to
+deep-link to; a tap closes any open conversation to show the session list (a
+cold-start tap then continues with the normal landing) and never opens a
+foreign session.
 
 Privacy: titles and labels stay on the device; notification payloads carry only
 Core's desensitized phase enum and the opaque `route_key`; tokens and titles are
 never logged. See [security](../security.md#notifications-and-live-activity-metadata).
 
 Tests: `./repo test ios-unit` covers the coordinators, preferences, metadata
-store and deep-link codec with injected doubles; `./repo test ios-snapshot`
-records the notification settings states, the permission prompt and every
-Live Activity content state (light/dark/large font, plus the stale fallback) in
-bucket `07-settings`.
+store, notification routing (including route-key-only remote alerts), the NSE
+routing/content seam and exactly-once decisions (`NotificationPushPlanTests`,
+13 tests, including routing-key resolution and the app-router round-trip), the
+Live Activity VoiceOver label (`SessionActivityDisplayModelTests`), the Live
+Activity accessibility wiring guardrail
+(`LiveActivityAccessibilityWiringTests`), the adaptive permission-prompt sheet
+policy (`NotificationPermissionPromptTests`) and the deep-link codec with
+injected doubles; `./repo test ios-snapshot` records the notification settings
+states (including the largefont `system-permission-denied` golden), the
+permission prompt (including the AX3 largefont and AX5 override goldens) and
+every Live Activity content state (light/dark/large font, the expanded-content
+largefont golden, plus the stale fallback) in bucket `07-settings`. The
+Notification Service Extension's own sources are not compiled into a unit
+target, so the remaining shell glue (mutable-copy fallback,
+`UNMutableNotificationContent` property assignment, `Bundle.main` App Group
+store/localization lookups and the system callbacks) remains untested and needs
+the extension bundle/OS.

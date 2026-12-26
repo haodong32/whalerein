@@ -1,21 +1,44 @@
 # Client environment contract
 
 The official environment catalog is embedded in Rust Core. CLI and mobile
-select the client instance TOML described in the [CLI guide](../../apps/cli/README.md).
-The corpus also records the version 1 environment document and its stable
-validation results for compatibility.
+select the client instance TOML described in the [Core architecture
+guide](../../docs/architecture/core.md#client-instance) and the [CLI
+guide](../../apps/cli/README.md). The corpus also retains the retired version 1
+environment document and its stable validation results as a historical record.
 
 | File | Meaning |
 | --- | --- |
 | `catalog.json` | Built-in official environments: service identity, mode, API/issuer origins, native registration, trust defaults and the environment token the service metadata must report. |
-| `cases.json` | Golden corpus: per fixture, the normalized document, the stable error code, and expected resolution results. |
-| `fixtures/valid/*.toml` | Valid version-1 documents. |
-| `fixtures/invalid/*.toml` | Documents that must be rejected without rewriting. |
+| `cases.json` | Historical golden corpus for the retired version-1 environment document: per fixture, the normalized document, the stable error code and expected resolution results. No current code or test reads it. |
+| `fixtures/valid/*.toml` | Historical valid version-1 environment documents; no current code or test reads them. |
+| `fixtures/invalid/*.toml` | Historical documents that had to be rejected without rewriting; no current code or test reads them. |
 
-The corpus records the expected normalized result or stable error code for
-each entry.
+## Current usage
 
-## Document schema (version 1)
+`catalog.json` is the only file in this directory consumed by current code.
+Rust Core embeds it with `include_str!`
+(`crates/core/src/configuration/document.rs`), revalidates its schema,
+built-in set and origins on every open, and resolves the built-in `local`,
+`staging` and `production` environments from it. The iOS binding fingerprint
+includes `catalog.json`, and the Linux integration builder reads this contract
+directory from its frozen public source.
+
+`cases.json` and `fixtures/` are not read by current code or tests. The
+`[environments.<name>]` environment-document parser, import and patch support
+that defined the version 1 environment document are no longer part of Core.
+Current clients use the explicit client instance TOML (`version = 1`,
+`service`, `data_dir`, optional `cloud_environment`, CA and transport fields)
+documented in [Core architecture](../../docs/architecture/core.md#client-instance).
+The retired schema, rules, error codes and normalized shapes below are kept
+only as historical reference; reintroducing custom environment documents would
+also require restoring a parser and a test that drives this corpus.
+
+## Historical version-1 environment document
+
+The sections below describe the retired format and are not current
+client-configuration behavior.
+
+### Document schema (version 1)
 
 ```toml
 version = 1                              # required, integer, exactly 1
@@ -59,7 +82,7 @@ Version 1 document rules:
 - Values are literal strings. No shell, JavaScript, environment-variable
   interpolation, includes, `extends` or remote synchronization.
 
-## Stable error codes
+### Stable error codes
 
 `invalid_syntax`, `duplicate_key`, `unsupported_version`, `unknown_field`,
 `invalid_identifier`, `invalid_url`, `invalid_tls`, `invalid_mode`,
@@ -82,7 +105,7 @@ The version 1 validation order defines the first reported error:
 Errors carry a stable code plus a short non-secret message and optional
 environment name. They never echo file bytes or URL credentials.
 
-## Normalized shapes
+### Normalized shapes
 
 `cases.json` `document`:
 

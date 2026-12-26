@@ -259,7 +259,7 @@ def test_contract_surface_snapshot():
 
 
 @pytest.mark.description(
-    "When the Swift surface classifier runs, every wire code is classified and upgrade-critical follow-ups are named instead of degrading silently."
+    "When the Swift surface classifier runs, every wire code maps to its recorded L10nKey case and recorded follow-ups stay explicit instead of degrading silently."
 )
 def test_swift_surface_classification():
     result = run([sys.executable, str(SWIFT_CHECK)])
@@ -268,18 +268,152 @@ def test_swift_surface_classification():
     surface = json.loads(
         (ROOT / "proto/v1/bindings/swift/ios-surface.json").read_text(encoding="utf-8")
     )
+    assert surface["schema"] == "whalerein/ios-surface/v2"
     follow_ups = {
         name for name, entry in surface["errorCodes"].items() if entry["status"] == "follow-up"
     }
+    assert follow_ups == {
+        "approval_rejected",
+        "pairing_committed_unavailable",
+        "pairing_committed_unconfirmed",
+        "pairing_fenced",
+        "policy_denied",
+        "route_stale",
+    }, "recorded follow-ups changed; update ios-surface.json deliberately"
     codes = json.loads(ERROR_CODES.read_text(encoding="utf-8"))["codes"]
     upgrade = {entry["name"] for entry in codes if entry["action"] == "upgrade"}
-    # The app now has distinct non-retryable upgrade cases, so these are mapped
-    # rather than silently degrading to a retryable unavailable error.
+    # The app now has distinct non-retryable upgrade L10nKeys, so these are
+    # mapped rather than silently degrading to a retryable unavailable error.
     assert "protocol_version_incompatible" not in follow_ups
     assert "unsupported_capability" not in follow_ups
     for name in ("protocol_version_incompatible", "unsupported_capability"):
         assert surface["errorCodes"][name]["status"] == "mapped"
     assert upgrade <= set(surface["errorCodes"])
+
+
+SWIFT_SURFACE_FILES = (
+    "proto/v1/error_codes.json",
+    "proto/v1/bindings/swift/ios-surface.json",
+    "crates/core/src/app_state/error.rs",
+    "apps/ios/WhaleRein/Presentation/L10nKeys.swift",
+    "apps/ios/WhaleRein/Presentation/L10n.swift",
+)
+
+
+def _copy_swift_surface_tree(destination: Path) -> Path:
+    for relative in SWIFT_SURFACE_FILES:
+        target = destination / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(ROOT / relative, target)
+    return destination
+
+
+@pytest.mark.description(
+    "When the Swift ErrorCode.errorKey switch redirects, drops, defaults or misnames a wire code's L10nKey, or a new Core variant lacks a Swift case, the drift checker fails with the specific drift."
+)
+def test_swift_surface_checker_rejects_drift(tmp_path):
+    def check(root: Path) -> subprocess.CompletedProcess:
+        return run([sys.executable, str(SWIFT_CHECK), "--root", str(root)])
+
+    baseline = _copy_swift_surface_tree(tmp_path / "clean")
+    result = check(baseline)
+    assert result.returncode == 0, result.stderr[-2000:]
+    assert "Swift surface drift check passed" in result.stdout
+
+    mutations = [
+        (
+            "redirected-l10n-key",
+            "apps/ios/WhaleRein/Presentation/L10nKeys.swift",
+            (
+                "        case .conflict, .staleCatalog, .approvalDigestMismatch:\n"
+                "            return .errorConflict\n"
+            ),
+            (
+                "        case .conflict, .staleCatalog, .approvalDigestMismatch:\n"
+                "            return .errorTimeout\n"
+            ),
+            "conflict maps to Swift L10nKey .errorTimeout, recorded .errorConflict",
+        ),
+        (
+            "missing-case-arm",
+            "apps/ios/WhaleRein/Presentation/L10nKeys.swift",
+            (
+                "        case .notFound, .instanceUnavailable, .unavailable:\n"
+                "            return .errorUnavailable\n"
+            ),
+            "",
+            "Swift ErrorCode.errorKey mapping is missing notFound",
+        ),
+        (
+            "default-arm",
+            "apps/ios/WhaleRein/Presentation/L10nKeys.swift",
+            (
+                "        case .insecureDowngrade:\n"
+                "            return .errorInsecureDowngrade\n"
+                "        }"
+            ),
+            (
+                "        case .insecureDowngrade:\n"
+                "            return .errorInsecureDowngrade\n"
+                "        default:\n"
+                "            return .errorInternal\n"
+                "        }"
+            ),
+            "ErrorCode.errorKey base switch has a default arm",
+        ),
+        (
+            "remapped-from-wire",
+            "crates/core/src/app_state/error.rs",
+            '            "conflict" => Self::Conflict,\n',
+            '            "conflict" => Self::Unavailable,\n',
+            "conflict maps to Swift L10nKey .errorUnavailable, recorded .errorConflict",
+        ),
+        (
+            "new-core-variant",
+            "crates/core/src/app_state/error.rs",
+            "    /// A failure code this build does not classify.\n    Other,\n",
+            (
+                "    /// A failure code this build does not classify.\n    Other,\n"
+                "    /// A newly added fault.\n    NewFault,\n"
+            ),
+            "Swift ErrorCode.errorKey mapping is missing newFault",
+        ),
+        (
+            "undefined-l10n-case",
+            "apps/ios/WhaleRein/Presentation/L10n.swift",
+            '    case errorConflict = "error.conflict"\n',
+            "",
+            "records L10nKey case 'errorConflict' that is not defined",
+        ),
+    ]
+    for name, relative, old, new, expected in mutations:
+        root = _copy_swift_surface_tree(tmp_path / name)
+        path = root / relative
+        text = path.read_text(encoding="utf-8")
+        assert old in text, f"{name}: fixture text not found in {relative}"
+        path.write_text(text.replace(old, new, 1), encoding="utf-8")
+        result = check(root)
+        assert result.returncode != 0, f"{name} was accepted: {result.stdout}"
+        assert expected in result.stderr, (
+            f"{name}: expected {expected!r}, got {result.stderr!r}"
+        )
+
+    root = _copy_swift_surface_tree(tmp_path / "unclassified-wire")
+    codes_path = root / "proto/v1/error_codes.json"
+    codes = json.loads(codes_path.read_text(encoding="utf-8"))
+    codes["codes"].append(
+        {
+            "name": "new_wire_code",
+            "number": 32,
+            "exitCode": 1,
+            "action": "retry",
+            "meaning": "A newly added wire code.",
+        }
+    )
+    codes_path.write_text(json.dumps(codes, indent=2) + "\n", encoding="utf-8")
+    result = check(root)
+    assert result.returncode != 0
+    assert "new_wire_code has no Swift classification" in result.stderr
 
 
 @pytest.mark.description(

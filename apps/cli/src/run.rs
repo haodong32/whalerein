@@ -274,6 +274,57 @@ async fn resolve_session_target(
     }
 }
 
+/// Result of racing one pre-dispatch step against the process interrupt.
+enum Resolution<T> {
+    Completed(T),
+    Interrupted,
+}
+
+/// Race one pre-dispatch resolution read against SIGINT/SIGTERM.
+///
+/// Host and Session resolution perform authorized reads (a directory listing or
+/// one bounded recent-page query) before dispatch. Awaiting those reads outside
+/// the signal select would buffer Ctrl-C until the network call returns, up to
+/// the Core request timeout. A signal before dispatch is still a signal before
+/// submission, so the read is dropped and the caller reports the documented
+/// local cancellation instead.
+async fn resolution_or_interrupt<S, T>(
+    signal: &mut std::pin::Pin<&mut S>,
+    work: impl std::future::Future<Output = T>,
+) -> Resolution<T>
+where
+    S: std::future::Future<Output = ()>,
+{
+    tokio::select! {
+        biased;
+        _ = signal.as_mut() => Resolution::Interrupted,
+        value = work => Resolution::Completed(value),
+    }
+}
+
+/// Report a signal that arrived while pre-dispatch resolution was in flight.
+///
+/// Resolution performs only authorized reads, so no request with an effect was
+/// submitted; the command reports the documented local cancellation (exit 2)
+/// before dispatch or any pending-command snapshot exists. Commands with a
+/// dedicated pre-submission cancellation message keep it, so the outcome does
+/// not depend on whether the interrupt landed during resolution or just after
+/// dispatch started.
+fn interrupted_before_dispatch(command: &Command) -> CliOutcome {
+    match command {
+        Command::Answer { .. } => CliOutcome::local_failure(
+            command,
+            "cancelled",
+            "Question answer cancelled before submission.",
+            2,
+        ),
+        Command::SessionDownload { .. } => {
+            crate::output::core_error_outcome(command, CoreError::Cancelled)
+        }
+        _ => crate::signal::pre_submission_cancelled(command),
+    }
+}
+
 impl SessionResolveError {
     fn from_input(error: SessionInputError) -> Self {
         Self::Local {
@@ -627,12 +678,44 @@ where
         action,
     } = &command
     {
-        let mut work = Box::pin(crate::app::run_live(&core, action, &command, json, output));
+        // `app open <SESSION_ID>` carries the headless journeys' one
+        // `<SESSION_ID>` positional. Apply the same selector policy as every
+        // other session command (`-` reads WHALEREIN_SESSION and a unique
+        // prefix expands against one bounded recent page) before the journey
+        // runs; forwarding the literal input would open a conversation named
+        // `-` or a truncated id instead of the selected session.
+        let mut action = action.clone();
+        if let AppCommand::Open { session } = &mut action {
+            let resolved = match resolution_or_interrupt(
+                &mut signal,
+                resolve_session_target(&core, &cli, session, None),
+            )
+            .await
+            {
+                Resolution::Completed(resolved) => resolved,
+                Resolution::Interrupted => {
+                    // Read-only resolution sent nothing; `app open` is
+                    // read-only, so this is the documented exit 2 cancellation.
+                    return app_interruption_outcome(&command, &action, core.diagnostic_id());
+                }
+            };
+            log_target_resolution(
+                diagnostics,
+                &core,
+                "session",
+                resolved.as_ref().err().map(SessionResolveError::code),
+            );
+            match resolved {
+                Ok(key) => session.clone_from(&key.session_id),
+                Err(error) => return error.into_outcome(&command),
+            }
+        }
+        let mut work = Box::pin(crate::app::run_live(&core, &action, &command, json, output));
         let outcome = tokio::select! {
             biased;
             _ = signal.as_mut() => {
                 drop(work);
-                app_interruption_outcome(&command, action, core.diagnostic_id())
+                app_interruption_outcome(&command, &action, core.diagnostic_id())
             },
             result = &mut work => result,
         };
@@ -648,21 +731,34 @@ where
             Err(error) => core_error_outcome(&command, error),
         };
     }
-    if let Command::Sessions { host, .. }
-    | Command::Models { host, .. }
-    | Command::SessionCreate { host, .. } = &mut command
-    {
-        let resolved = core.resolve_operation_host(cli.host.as_deref()).await;
+    if matches!(
+        &command,
+        Command::Sessions { .. } | Command::Models { .. } | Command::SessionCreate { .. }
+    ) {
+        let resolved = match resolution_or_interrupt(
+            &mut signal,
+            core.resolve_operation_host(cli.host.as_deref()),
+        )
+        .await
+        {
+            Resolution::Completed(resolved) => resolved,
+            Resolution::Interrupted => return interrupted_before_dispatch(&command),
+        };
         log_target_resolution(
             diagnostics,
             &core,
             "host",
             resolved.as_ref().err().map(CoreError::code),
         );
-        *host = match resolved {
-            Ok(host) => host,
+        match resolved {
+            Ok(host) => match &mut command {
+                Command::Sessions { host: selected, .. }
+                | Command::Models { host: selected, .. }
+                | Command::SessionCreate { host: selected, .. } => *selected = host,
+                _ => {}
+            },
             Err(error) => return core_error_outcome(&command, error),
-        };
+        }
     }
     // The total `wait`/`tail` deadline starts before session resolution, so a
     // slow authorized-Host discovery cannot extend the observation window.
@@ -680,13 +776,19 @@ where
     // also the one place that reads `WHALEREIN_SESSION` and expands a unique
     // short session prefix, so every session command shares the policy.
     let key = if let Some(session) = command.session_id() {
-        let resolve = resolve_session_target(&core, &cli, session, deadline);
-        let resolved = match deadline {
-            Some(deadline) => match tokio::time::timeout_at(deadline, resolve).await {
-                Ok(resolved) => resolved,
-                Err(_) => Err(SessionResolveError::Core(CoreError::Timeout)),
-            },
-            None => resolve.await,
+        let resolve = async {
+            let resolve = resolve_session_target(&core, &cli, session, deadline);
+            match deadline {
+                Some(deadline) => match tokio::time::timeout_at(deadline, resolve).await {
+                    Ok(resolved) => resolved,
+                    Err(_) => Err(SessionResolveError::Core(CoreError::Timeout)),
+                },
+                None => resolve.await,
+            }
+        };
+        let resolved = match resolution_or_interrupt(&mut signal, resolve).await {
+            Resolution::Completed(resolved) => resolved,
+            Resolution::Interrupted => return interrupted_before_dispatch(&command),
         };
         log_target_resolution(
             diagnostics,

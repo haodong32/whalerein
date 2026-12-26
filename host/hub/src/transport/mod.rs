@@ -1,6 +1,7 @@
 //! Host-side remote transport.
 
 pub mod access;
+pub mod alert_metrics;
 pub mod attachment_handle;
 pub mod attachment_media;
 pub mod attachment_metrics;

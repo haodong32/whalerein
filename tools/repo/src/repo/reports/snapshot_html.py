@@ -76,6 +76,7 @@ FONT_ORDER = {"default": 0, "largefont": 1}
 UNKNOWN_BAND_ORDER = (len(FORM_FACTOR_ORDER), len(THEME_ORDER), len(FONT_ORDER))
 ARTIFACT_RELATIVE = Path(".local-docs") / "snapshots"
 REFERENCE_RELATIVE = Path("apps") / "ios" / "WhaleReinSnapshotTests" / "__Snapshots__"
+HUB_REFERENCE_RELATIVE = Path("host") / "desktop" / "ui" / "test" / "__Snapshots__"
 
 
 def artifact_root(repo_root):
@@ -92,6 +93,15 @@ def reference_root(repo_root):
     if override:
         return Path(override).expanduser().resolve()
     return (Path(repo_root) / REFERENCE_RELATIVE).resolve()
+
+
+def reference_roots(repo_root):
+    """Golden roots the gallery may link to: iOS references and Hub references."""
+    roots = [reference_root(repo_root)]
+    hub = (Path(repo_root) / HUB_REFERENCE_RELATIVE).resolve()
+    if hub not in roots:
+        roots.append(hub)
+    return tuple(roots)
 
 
 def _text(value):
@@ -1292,6 +1302,11 @@ class _QuietHandler(SimpleHTTPRequestHandler):
     # a usable Host (HTTP/1.0 or hand-crafted) fail closed on those binds only;
     # explicitly non-loopback programmatic binds keep their previous behavior.
     ALLOWED_HOSTS: frozenset[str] | None = None
+    # The gallery server is scoped to the gallery page and its snapshot images,
+    # not the repository that happens to contain them; `.git`, source and
+    # adjacent local files must stay unreadable even on loopback.
+    ALLOWED_ROOTS: tuple[Path, ...] = ()
+    ALLOWED_FILES: frozenset[Path] = frozenset()
 
     def log_message(self, format, *args):  # noqa: A002
         return
@@ -1314,19 +1329,35 @@ class _QuietHandler(SimpleHTTPRequestHandler):
         self.send_error(403, "Forbidden host")
         return True
 
+    def _allowed_path(self):
+        candidate = Path(super().translate_path(self.path))
+        try:
+            resolved = candidate.resolve(strict=False)
+        except (OSError, RuntimeError):
+            return False
+        if resolved in self.ALLOWED_FILES:
+            return True
+        return any(resolved == root or root in resolved.parents for root in self.ALLOWED_ROOTS)
+
+    def _reject_forbidden_path(self):
+        if self._allowed_path():
+            return False
+        self.send_error(403, "Forbidden path")
+        return True
+
     def do_GET(self):
-        if self._reject_foreign_host():
+        if self._reject_foreign_host() or self._reject_forbidden_path():
             return
         super().do_GET()
 
     def do_HEAD(self):
-        if self._reject_foreign_host():
+        if self._reject_foreign_host() or self._reject_forbidden_path():
             return
         super().do_HEAD()
 
 
 def create_server(repo_root, html_path, *, host="127.0.0.1", port=0):
-    """Bind a local read-only HTTP server rooted at repo_root for the gallery."""
+    """Bind a local read-only HTTP server scoped to the gallery and its images."""
     if not 0 <= port <= 65535:
         raise ValueError("--port must be between 0 and 65535")
     repo_root = Path(repo_root).resolve()
@@ -1337,13 +1368,18 @@ def create_server(repo_root, html_path, *, host="127.0.0.1", port=0):
         raise ValueError(
             f"gallery path {html_path} must be inside repository root {repo_root} to use --serve"
         ) from exc
-    handler_cls = _QuietHandler
+    allowed_roots = (
+        artifact_root(repo_root),
+        *reference_roots(repo_root),
+        (html_path.parent / "images").resolve(),
+    )
+    attributes = {
+        "ALLOWED_ROOTS": allowed_roots,
+        "ALLOWED_FILES": frozenset({html_path}),
+    }
     if host in _LOOPBACK_HOSTS:
-        handler_cls = type(
-            "_LoopbackHandler",
-            (_QuietHandler,),
-            {"ALLOWED_HOSTS": _LOOPBACK_HOSTS},
-        )
+        attributes["ALLOWED_HOSTS"] = _LOOPBACK_HOSTS
+    handler_cls = type("_GalleryHandler", (_QuietHandler,), attributes)
     handler = functools.partial(handler_cls, directory=str(repo_root))
     try:
         server = ThreadingHTTPServer((host, port), handler)

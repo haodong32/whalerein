@@ -326,6 +326,12 @@ impl AccountClient {
             return Err(error);
         }
         state.ios = None;
+        // A fresh sign-in revalidates any retained push journal: a workspace
+        // sign-out, account disable or session revocation may have purged the
+        // Cloud rows while this installation was signed out, and a journal
+        // stamped for another account must never be replayed with this one.
+        let next_scope = push::account_scope(&active.account);
+        state.push.reconcile_after_sign_in(&next_scope);
         if let Some(mut previous) = state.active.take() {
             if previous.id != active.session_id {
                 state.logouts.push(Logout {

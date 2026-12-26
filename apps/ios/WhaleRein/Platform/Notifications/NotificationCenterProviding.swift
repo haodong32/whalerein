@@ -8,6 +8,15 @@
 import Foundation
 import UserNotifications
 
+/// One delivered notification the app owns, reduced to the fields the
+/// coordinator matches on. Remote APNs copies are not in the local identifier
+/// bookkeeping, so the coordinator needs this inventory to clear them by route
+/// or as a whole.
+struct DeliveredNotification: Equatable, Sendable {
+    let identifier: String
+    let routeKey: String
+}
+
 @MainActor
 protocol NotificationCenterProviding: AnyObject {
     func authorizationStatus() async -> UNAuthorizationStatus
@@ -15,6 +24,14 @@ protocol NotificationCenterProviding: AnyObject {
     func add(_ request: UNNotificationRequest) async throws
     func removePending(identifiers: [String])
     func removeDelivered(identifiers: [String])
+    /// Clears every delivered notification for this app. Used on identity
+    /// reset and when notifications are switched off: remote APNs copies are
+    /// delivered by the system and never pass through `add(_:)`, so they are
+    /// not in the local identifier bookkeeping.
+    func removeAllDelivered()
+    /// Delivered notifications with a routable identifier. Foreign or
+    /// malformed entries are omitted.
+    func deliveredNotifications() async -> [DeliveredNotification]
     func setBadge(_ count: Int) async
     func setDelegate(_ delegate: UNUserNotificationCenterDelegate?)
 }
@@ -43,6 +60,24 @@ final class SystemNotificationCenter: NotificationCenterProviding {
 
     func removeDelivered(identifiers: [String]) {
         center.removeDeliveredNotifications(withIdentifiers: identifiers)
+    }
+
+    func removeAllDelivered() {
+        center.removeAllDeliveredNotifications()
+    }
+
+    func deliveredNotifications() async -> [DeliveredNotification] {
+        await center.deliveredNotifications().compactMap { notification in
+            guard let routeKey = NotificationRoute.routeKey(
+                from: notification.request.content.userInfo
+            ) else {
+                return nil
+            }
+            return DeliveredNotification(
+                identifier: notification.request.identifier,
+                routeKey: routeKey
+            )
+        }
     }
 
     func setBadge(_ count: Int) async {
@@ -76,6 +111,14 @@ final class InertNotificationCenter: NotificationCenterProviding {
 
     func removeDelivered(identifiers: [String]) {
         _ = identifiers
+    }
+
+    func removeAllDelivered() {
+        // Inert: no app notification was ever delivered.
+    }
+
+    func deliveredNotifications() async -> [DeliveredNotification] {
+        []
     }
 
     func setBadge(_ count: Int) async {

@@ -236,11 +236,15 @@ impl Core {
                 other => other?,
             };
             let Some(response_payload::Payload::HistoryPage(page)) = response.payload else {
-                return Err(CoreError::Security("unexpected history response".into()));
+                return Err(CoreError::ProtocolIncompatible);
             };
             if page.session.as_ref() != Some(&wire_key) || page.snapshot != snapshot {
                 return Err(CoreError::Security("history scope mismatch".into()));
             }
+            // This is an online read: the page must attest the online source.
+            // An unknown source value means a newer peer (upgrade); a known
+            // non-online source is an invalid response for this read.
+            crate::history::HistorySource::online_from_wire(page.source)?;
             if page.projection_id.is_empty()
                 || page.projection_id.len() > 128
                 || page.cut_cursor.is_empty()

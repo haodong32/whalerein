@@ -443,9 +443,10 @@ async fn handshake(
     )
     .await?;
     if !result.is_empty() {
-        return Err(CoreError::Security(
-            "unexpected payload in handshake completion".into(),
-        ));
+        // WIRE: the Msg 3 reply is an empty successful result. A body here is
+        // a peer shape mismatch (for example a newer completion variant that
+        // an older reader cannot interpret), not a security decision.
+        return Err(CoreError::ProtocolIncompatible);
     }
 
     let channel = SecureChannel::from_keys(session.keys, &negotiation_id, host_id, device_id)?;
@@ -1373,5 +1374,35 @@ mod fake_host_tests {
         assert!(matches!(error, CoreError::HostOffline));
         assert_eq!(runtime.handshake_phase("host-1"), HandshakePhase::Failed);
         assert_eq!(runtime.recent_errors(), vec!["host_offline".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn a_nonempty_handshake_completion_payload_is_a_protocol_version_error() {
+        let access = FakeAccess::start().await;
+        let (pin, grant_id) = fixture_authority(&access);
+        access.host.lock().unwrap().handshake_completion_body = b"unexpected".to_vec();
+        let client = AccessClient::new(access.url(), Some("device-token".into())).unwrap();
+        let identity = StaticIdentity::generate();
+        let runtime = Runtime::new();
+        let error = ensure_channel(
+            &runtime,
+            &client,
+            &identity,
+            "host-1",
+            "d-1",
+            false,
+            Some(&pin),
+            Some(&grant_id),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, CoreError::ProtocolIncompatible),
+            "{error:?}"
+        );
+        assert_eq!(error.code(), "protocol_version_incompatible");
+        assert_eq!(error.exit_code(), 9);
+        assert_eq!(error.action(), "upgrade");
+        assert!(runtime.host_receive("host-1").is_none());
     }
 }

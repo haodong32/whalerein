@@ -40,8 +40,8 @@ WhaleRein Hub (host/hub) ── DSH (@whalerein/dsh-app-server) / Codex App Serv
 
 ## Repository layout
 ```text
-apps/                   # CLI, Hub tray, iOS and Android applications
-host/                   # Hub Host, agent adapters and local plugins
+apps/                   # CLI, iOS and Android applications
+host/                   # Hub tray, Host, agent adapters and local plugins
 services/               # Access relay and server-side Go packages
 crates/                 # Rust Core, cryptography and mobile bindings
 ui/                     # shared Svelte 5 Soft Glass component library
@@ -166,8 +166,10 @@ Run `git config core.hooksPath tools/hooks` once to enable the `commit-msg` chec
   both `ws.tls_cert` and `ws.tls_key`.
 - Access terminates the WebSocket data plane in-process; there is no broker image.
 - All deployment secrets live in mode-0600 environment files.
-- The built-in `local` Cloud environment trusts the platform's per-user mkcert
-  root; never use development trust material in production.
+- The built-in `local` Cloud environment uses the platform trust store for
+  `*.local.whalerein.com` by default; a developer running a local mkcert CA can
+  still opt into it with `ca_provider = "mkcert"`. Never use development trust
+  material in production.
 - See [AGENTS.md](AGENTS.md) for repository-wide rules.
 
 ## Release validation

@@ -606,7 +606,7 @@ async fn act<R: tauri::Runtime>(
         }
         "prevent-sleep" => {
             let enabled = state.service_settings().prevent_sleep;
-            state.set_prevent_sleep(!enabled)?;
+            state.set_prevent_sleep(!enabled).await?;
             commands::notify_changed(app);
         }
         "disconnect-all" => {
@@ -1231,6 +1231,101 @@ mod harness_tests {
             .await
             .unwrap();
         assert!(!state.service_settings().prevent_sleep);
+    }
+
+    #[tokio::test]
+    async fn keep_awake_toggle_does_not_revert_a_disconnect_in_flight() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // A relay that accepts TCP but never answers the WebSocket handshake
+        // keeps the old transport task inside its connect timeout, so the
+        // disconnect path awaits the task for up to two seconds after it has
+        // persisted the cleared profile.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicBool::new(false));
+        let accepted_flag = Arc::clone(&accepted);
+        let held = tokio::spawn(async move {
+            let mut sockets = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                accepted_flag.store(true, Ordering::SeqCst);
+                sockets.push(socket);
+            }
+        });
+
+        let app = crate::test_support::MockApp::new();
+        app.configure(crate::service::Mode::Standalone, None);
+        let _runtime = crate::test_support::start_runtime(&app).await;
+        let state = app.state();
+        let profile = crate::test_support::standalone_profile(&format!("ws://{address}/v1/ws"));
+        state
+            .connect_standalone_server(app.handle(), profile, None)
+            .await
+            .expect("bind the stalled profile");
+
+        // Wait until the relay task is really inside the stalled handshake.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !accepted.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the relay entered its connect attempt");
+
+        let disconnect_handle = app.handle();
+        let disconnect = tokio::spawn(async move {
+            let state = disconnect_handle.state::<AppState>();
+            state
+                .disconnect_standalone_server(disconnect_handle.clone())
+                .await
+        });
+
+        // Wait for the persisted profile to be cleared while the call is still
+        // awaiting the old relay: memory still reports the bound profile.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let persisted = crate::service::load_config(&app.state_dir())
+                    .unwrap()
+                    .unwrap();
+                if persisted.standalone.is_none() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("disconnect persisted the cleared profile");
+        assert!(
+            state.service_settings().standalone.is_some(),
+            "the disconnect is still awaiting the stalled relay"
+        );
+
+        // The owner clicks "Keep awake while sharing" in the tray while the
+        // disconnect is in flight.
+        act(&app.handle(), state.clone(), "prevent-sleep")
+            .await
+            .unwrap();
+        disconnect.await.unwrap().expect("disconnect completes");
+
+        let settings = state.service_settings();
+        let persisted = crate::service::load_config(&app.state_dir())
+            .unwrap()
+            .unwrap();
+        assert_eq!(settings.mode, "standalone");
+        assert!(
+            settings.standalone.is_none(),
+            "the selected mode is disconnected"
+        );
+        assert!(
+            settings.prevent_sleep,
+            "the keep-awake choice survives the concurrent disconnect"
+        );
+        assert!(
+            persisted.standalone.is_none(),
+            "the persisted selection must stay disconnected instead of reverting to the old server"
+        );
+        assert!(persisted.prevent_sleep);
+        held.abort();
     }
 }
 

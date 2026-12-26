@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicI64, AtomicU64, AtomicU8, Ordering};
 use std::time::Instant;
 
 use crate::runtime::{CloudState, RuntimeSnapshot, SourceState, HOST_SOURCE};
+use crate::transport::alert_metrics::AlertMetrics;
 use crate::transport::attachment_metrics::AttachmentMetrics;
 use crate::types::{ExecutionOutcome, OperationKind};
 
@@ -105,6 +106,8 @@ pub struct HubMetrics {
     /// Attachment counters owned by the transport router. Rendering reads them
     /// through this handle so `/metrics` has one surface, not two.
     attachment: std::sync::Mutex<Option<std::sync::Arc<AttachmentMetrics>>>,
+    /// Host session-alert lane counters owned by the transport router.
+    alert: std::sync::Mutex<Option<std::sync::Arc<AlertMetrics>>>,
     /// Serializes snapshot observation with rendering. A scrape must never
     /// interleave its gauge writes with another scrape's reads.
     scrape: std::sync::Mutex<()>,
@@ -126,6 +129,7 @@ impl HubMetrics {
             recent_errors: AtomicU64::new(0),
             errors_total: AtomicU64::new(0),
             attachment: std::sync::Mutex::new(None),
+            alert: std::sync::Mutex::new(None),
             scrape: std::sync::Mutex::new(()),
         }
     }
@@ -138,6 +142,15 @@ impl HubMetrics {
     pub fn set_attachment_metrics(&self, metrics: std::sync::Arc<AttachmentMetrics>) {
         *self
             .attachment
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(metrics);
+    }
+
+    /// Install the transport-owned session-alert counters rendered by
+    /// `/metrics`.
+    pub fn set_alert_metrics(&self, metrics: std::sync::Arc<AlertMetrics>) {
+        *self
+            .alert
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(metrics);
     }
@@ -445,6 +458,15 @@ impl HubMetrics {
             text.push_str(&attachment.render());
         }
 
+        if let Some(alert) = self
+            .alert
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+        {
+            text.push_str(&alert.render());
+        }
+
         text
     }
 }
@@ -552,6 +574,10 @@ mod tests {
                             CLOUD_STATES.iter().any(|state| state.as_str() == value)
                                 || SOURCE_STATES.iter().any(|state| state.as_str() == value)
                         ),
+                        "disposition" => assert!(
+                            ["retained", "carried", "replayed", "dropped"].contains(&value),
+                            "disposition {value}"
+                        ),
                         other => panic!("unexpected label {other}"),
                     }
                 }
@@ -631,6 +657,29 @@ mod tests {
             "whalerein_hub_attachment_upload_failure_reasons_total{reason=\"transport\"} 1",
             "whalerein_hub_attachment_flights 1",
             "whalerein_hub_attachment_ttl_evictions_total 2",
+        ] {
+            assert!(text.contains(expected), "missing {expected} in {text}");
+        }
+    }
+
+    #[test]
+    fn unified_metrics_keep_the_documented_session_alert_families() {
+        let metrics = HubMetrics::new();
+        let alerts = std::sync::Arc::new(AlertMetrics::default());
+        alerts.record_retained();
+        alerts.record_carried();
+        alerts.record_replayed();
+        alerts.record_dropped();
+        alerts.record_target_refresh_failure();
+        metrics.set_alert_metrics(alerts);
+
+        let text = metrics.render_prometheus();
+        for expected in [
+            "whalerein_hub_session_alerts_total{disposition=\"retained\"} 1",
+            "whalerein_hub_session_alerts_total{disposition=\"carried\"} 1",
+            "whalerein_hub_session_alerts_total{disposition=\"replayed\"} 1",
+            "whalerein_hub_session_alerts_total{disposition=\"dropped\"} 1",
+            "whalerein_hub_session_alert_target_refresh_failures_total 1",
         ] {
             assert!(text.contains(expected), "missing {expected} in {text}");
         }

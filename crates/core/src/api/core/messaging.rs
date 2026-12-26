@@ -1396,7 +1396,10 @@ impl Core {
             {
                 Ok(queue.into())
             }
-            _ => Err(CoreError::Internal("invalid pending queue response".into())),
+            Some(whalerein_proto::response_payload::Payload::PendingQueue(_)) => {
+                Err(CoreError::Security("pending queue scope mismatch".into()))
+            }
+            _ => Err(CoreError::ProtocolIncompatible),
         }
     }
 
@@ -1696,9 +1699,9 @@ impl Core {
                 Ok(ApprovalInfo::from(approval))
             }
             Some(whalerein_proto::response_payload::Payload::Approval(_)) => Err(
-                CoreError::Internal("approval response identity mismatch".into()),
+                CoreError::Security("approval response identity mismatch".into()),
             ),
-            _ => Err(CoreError::Internal("unexpected approval response".into())),
+            _ => Err(CoreError::ProtocolIncompatible),
         }
     }
 
@@ -1728,11 +1731,17 @@ impl Core {
             .await?;
         match response.payload {
             Some(whalerein_proto::response_payload::Payload::ApprovalList(list)) => {
+                if !session_id.is_empty()
+                    && list
+                        .approvals
+                        .iter()
+                        .any(|approval| approval.session_id != session_id)
+                {
+                    return Err(CoreError::Security("approval list scope mismatch".into()));
+                }
                 Ok(list.approvals.into_iter().map(ApprovalInfo::from).collect())
             }
-            _ => Err(CoreError::Internal(
-                "unexpected approval list response".into(),
-            )),
+            _ => Err(CoreError::ProtocolIncompatible),
         }
     }
 
@@ -1764,7 +1773,7 @@ impl Core {
                     .iter()
                     .any(|batch| batch.session_id != session_id)
                 {
-                    return Err(CoreError::Internal(
+                    return Err(CoreError::Security(
                         "question response scope mismatch".into(),
                     ));
                 }
@@ -1777,9 +1786,7 @@ impl Core {
                     encoded_bytes,
                 })
             }
-            _ => Err(CoreError::Internal(
-                "unexpected question list response".into(),
-            )),
+            _ => Err(CoreError::ProtocolIncompatible),
         }
     }
 
@@ -1829,7 +1836,10 @@ impl Core {
             {
                 Ok(batch.into())
             }
-            _ => Err(CoreError::Internal("unexpected question response".into())),
+            Some(whalerein_proto::response_payload::Payload::QuestionBatch(_)) => Err(
+                CoreError::Security("question response scope mismatch".into()),
+            ),
+            _ => Err(CoreError::ProtocolIncompatible),
         }
     }
 
@@ -2135,9 +2145,7 @@ impl Core {
             Some(whalerein_proto::response_payload::Payload::QuestionCancelReceipt(result)) => {
                 Ok(result.cancellation_requested)
             }
-            _ => Err(CoreError::Internal(
-                "unexpected question cancellation response".into(),
-            )),
+            _ => Err(CoreError::ProtocolIncompatible),
         }
     }
 
@@ -2255,7 +2263,12 @@ impl Core {
         }
     }
 
-    /// Decode an approval event payload's base64 digest for CLI comparison.
+    /// Compute the canonical `whalerein/v2/approval` digest as hex for CLI
+    /// comparison.
+    ///
+    /// This is an alias of [`Self::approval_digest_v2_hex`]: both helpers call
+    /// [`crate::security::approval_digest`], the single canonical value bound
+    /// by the checked-in approval-digest vectors.
     #[allow(clippy::too_many_arguments)]
     pub fn approval_digest_hex(
         &self,
@@ -2289,12 +2302,10 @@ impl Core {
     /// Public routed-approval digest over Hub-issued approval and session ids.
     ///
     /// Clients compute this from the displayed facts to verify a routed
-    /// approval. It is deliberately a different value from the legacy
-    /// reviewed-facts digest; the Host keeps the native guard separate.
-    /// Public routed-approval digest over Hub-issued approval and session ids.
-    ///
-    /// The displayed review facts are part of the canonical value, so a
-    /// changed target or impact invalidates a decision made after review.
+    /// approval. The displayed review facts are part of the canonical value,
+    /// so a changed target or impact invalidates a decision made after review.
+    /// The explicit `v2` name is retained for callers; there is no separate
+    /// legacy reviewed-facts value.
     #[allow(clippy::too_many_arguments)]
     pub fn approval_digest_v2_hex(
         &self,

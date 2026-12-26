@@ -69,7 +69,9 @@ type StagerConfig struct {
 	Observation   *observation.Sink
 }
 
-// Stager implements ws.PayloadStager and the requests PayloadChecker.
+// Stager implements the requests PayloadChecker and owns exact-ciphertext
+// staging through the relay Backend seam. It also serves the object-storage
+// worker's stale-scope sweep; the WebSocket publish path does not call Stage.
 type Stager struct {
 	store   StagerStore
 	backend Backend

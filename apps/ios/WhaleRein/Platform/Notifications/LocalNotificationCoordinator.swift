@@ -56,7 +56,13 @@ final class LocalNotificationCoordinator {
     ) async {
         guard dependencies.preferences.alertsEnabled else {
             remember(alerts.map(\.eventId))
-            if !postedIdentifiersByRoute.isEmpty || !attentionRouteKeys.isEmpty {
+            // Remote APNs copies are not in the local route map, so a switch
+            // turned off on this device may still have delivered copies to
+            // clear even when nothing was posted locally.
+            let delivered = await dependencies.center.deliveredNotifications()
+            if !postedIdentifiersByRoute.isEmpty
+                || !attentionRouteKeys.isEmpty
+                || !delivered.isEmpty {
                 await clearDeliveredState()
                 log("notifications.disabled", routeKey: nil, fields: ["outcome": "cleared"])
             }
@@ -116,7 +122,16 @@ final class LocalNotificationCoordinator {
     /// Called when a session opens: its delivered notifications and the badge
     /// belong to the visit that is starting, not to the previous one.
     func removeDelivered(routeKey: String) async {
-        let identifiers = postedIdentifiersByRoute.removeValue(forKey: routeKey) ?? []
+        var identifiers = postedIdentifiersByRoute.removeValue(forKey: routeKey) ?? []
+        // Remote APNs copies never enter `postedIdentifiersByRoute`; match the
+        // delivered inventory so a visit clears its own remote copy without
+        // touching notifications for other sessions.
+        let remoteIdentifiers = await dependencies.center.deliveredNotifications()
+            .filter { $0.routeKey == routeKey }
+            .map(\.identifier)
+        for identifier in remoteIdentifiers where !identifiers.contains(identifier) {
+            identifiers.append(identifier)
+        }
         if !identifiers.isEmpty {
             dependencies.center.removePending(identifiers: identifiers)
             dependencies.center.removeDelivered(identifiers: identifiers)
@@ -217,6 +232,10 @@ final class LocalNotificationCoordinator {
             dependencies.center.removePending(identifiers: identifiers)
             dependencies.center.removeDelivered(identifiers: identifiers)
         }
+        // Also clear remote-delivered copies (and anything untracked from an
+        // earlier launch). All delivered notifications this app owns are
+        // identity-scoped session alerts.
+        dependencies.center.removeAllDelivered()
         postedIdentifiersByRoute.removeAll()
         attentionRouteKeys.removeAll()
         await dependencies.center.setBadge(0)

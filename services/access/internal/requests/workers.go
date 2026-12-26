@@ -16,9 +16,10 @@ func (s *Service) ForwardDue(ctx context.Context) error {
 	ctx = store.WithDeviceSessionAuthority(ctx, s.cfg.SessionAuthorityRevision)
 	now := s.now()
 	if !s.presence.Available() {
-		// WebSocket state is not established yet. Leave queued rows untouched so
-		// the next tick can forward them instead of publishing into a channel
-		// with no subscriber or closing them as host_offline.
+		// The presence source cannot report state yet (for example a custom or
+		// test transport). Leave queued rows untouched so the next tick can
+		// forward them instead of publishing into a channel with no subscriber
+		// or closing them as host_offline.
 		return nil
 	}
 	requeued, err := s.store.RequeueDuePublished(ctx, now, s.cfg.MaxAttempts)

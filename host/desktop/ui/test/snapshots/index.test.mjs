@@ -98,6 +98,11 @@ describe('hub-01-settings', () => {
       wait: async (p) => expect(p.getByText('No self-hosted server connected')).toBeVisible()
     },
     {
+      state: 'standalone-unset-error',
+      scenario: 'standalone-unset-error',
+      wait: async (p) => expect(p.getByText(/service settings are missing/i)).toBeVisible()
+    },
+    {
       state: 'standalone-connected',
       scenario: 'standalone',
       owner: 'devices',

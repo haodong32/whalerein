@@ -7,7 +7,8 @@ previews, and UI/unit tests.
 
 - Product/app target: `WhaleRein`
 - Bundle identifier: `com.whalerein.ios` (Preview `com.whalerein.ios.preview`,
-  staging `com.whalerein.ios.staging`)
+  staging is a Cloud service environment exposed with developer tools in Debug
+  and Preview, not a build channel or a separate bundle id)
 - Deployment target: iOS 18.0, Swift 5 language mode
 - Device family: iPhone and iPad (`TARGETED_DEVICE_FAMILY = "1,2"`); Mac
   Catalyst is enabled for the app and test targets
@@ -27,7 +28,8 @@ keep-list, the test and this note together.
 
 ## Requirements and environment
 
-- macOS with Xcode 27.2 at `/Applications/Xcode.app`.
+- macOS with Xcode 27.3 at `/Applications/Xcode.app` (CI pins its own Xcode
+  lanes; see [docs/ios.md](../../docs/ios.md)).
 - Rust targets `aarch64-apple-ios`, `aarch64-apple-ios-sim` and
   `aarch64-apple-ios-macabi` (the last only for Mac Catalyst builds).
 - `xcode-select` points at CommandLineTools on the reference host, so every
@@ -38,15 +40,14 @@ keep-list, the test and this note together.
   ```
 
   `scripts/build.sh` uses the default installation when available.
-- Simulator runtime installed on the reference host: iOS 26.4.1
-  (`iPhone 17`, `iPad Pro 13-inch (M5)`), plus iOS 27.2. There is no iOS 18
-  runtime installed.
+- Simulator runtime installed on the reference host: iOS 27.2 (`iPhone 17`,
+  `iPad Pro 13-inch (M5)`). There is no iOS 18 or iOS 26.4.1 runtime installed.
 - Mac Catalyst builds use the same project and bundle identifier with signing
   disabled for verification; no Mac App Store signing identity is required.
-- The documented destination is `platform=iOS Simulator,name=iPhone 17,OS=26.4`,
-  but the installed runtime reports `26.4.1`, so `OS=26.4` does not match. Use
-  `OS=26.4.1` (or omit `OS`). This is an environment difference, not a project
-  setting: the deployment target remains 18.0.
+- `scripts/build.sh` and the build commands below omit `OS` so the destination
+  resolves to an installed runtime; pass an explicit `OS`/`DESTINATION` only to
+  pin one. The deployment target remains 18.0; this is an environment
+  difference, not a project setting.
 - No physical iPhone or iPad is attached; all device evidence is Simulator
   evidence.
 - Mac Catalyst is built with signing disabled. There is no signed Catalyst app
@@ -93,6 +94,21 @@ so set `PRODUCT_BUNDLE_IDENTIFIER` in the same file when it is already taken.
 `CODE_SIGN_STYLE` stays `Automatic`, and a free personal team produces
 seven-day profiles.
 
+Remote alert delivery requests the Time Sensitive interruption level: the local
+coordinator uses `.timeSensitive` for attention phases and Cloud sends
+`interruption-level: time-sensitive`. That requires the Time Sensitive
+Notifications capability on the App IDs (`com.whalerein.ios` and
+`com.whalerein.ios.preview`) and
+`com.apple.developer.usernotifications.time-sensitive` in
+`WhaleRein.entitlements`, `WhaleRein-Debug.entitlements` and
+`WhaleRein-Preview.entitlements`. The checked-in entitlements do not carry the
+key yet, so until the capability is enabled the system treats these
+notifications as active (no Focus break-through and no Time Sensitive toggle).
+This cannot be validated on the Simulator; enable the capability and refresh
+the provisioning profiles before treating signed-device delivery as verified.
+Cloud also sends `time-sensitive` for terminal phases while the local fallback
+uses `.active`; terminal severity should be aligned on both sides.
+
 The project has a `WhaleReinMobile` framework target that compiles the generated
 `WhaleReinMobile.swift` and links `Vendor/WhaleReinMobile.xcframework`.
 The app and integration test targets link that framework and
@@ -106,11 +122,11 @@ export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 
 # Build for iPhone
 xcodebuild -project apps/ios/WhaleRein.xcodeproj -scheme WhaleRein \
-  -destination 'platform=iOS Simulator,name=iPhone 17,OS=26.4.1' build
+  -destination 'platform=iOS Simulator,name=iPhone 17' build
 
 # Build for iPad
 xcodebuild -project apps/ios/WhaleRein.xcodeproj -scheme WhaleRein \
-  -destination 'platform=iOS Simulator,name=iPad Pro 13-inch (M5),OS=26.4.1' \
+  -destination 'platform=iOS Simulator,name=iPad Pro 13-inch (M5)' \
   -derivedDataPath .data/ios-derived/ipad CODE_SIGNING_ALLOWED=NO build
 
 # Build for Mac Catalyst (compile/link verification, no signing identity)
@@ -123,7 +139,7 @@ xcodebuild -project apps/ios/WhaleRein.xcodeproj -scheme WhaleRein \
 UDID=<simulator-udid>
 ./repo test ios-unit --simulator "$UDID"
 ./repo test ios-integration --simulator "$UDID"
-./repo test ios-ui --simulator "$UDID"   # four fixture smoke tests
+./repo test ios-ui --simulator "$UDID"   # five fixture smoke tests
 ```
 
 Run the commands from the repository root. Results and native result bundles
@@ -230,14 +246,18 @@ distribution.
 
 ```
 WhaleRein/
-  App/            App entry, composition root, launch options, preferences, configuration
+  App/            App entry, composition root, launch options, preferences, configuration, coordinators
   Bridge/         AppStateBridge (+Conversation, +Sessions, +Pairing, +Services)
+  Debug/          Scenario catalog and State Gallery (Debug only)
   Domain/         lightweight client values, UniFFI extensions, errors, Keychain/File secret stores
+  Features/       transition notes only; legacy feature code is removed
   Fixtures/       ScenarioBuilder preview helper (#if DEBUG)
+  Platform/       logging, imaging, keyboard, background execution, notifications, Live Activity
   Presentation/   @Observable platform sheet models, Markdown parser, L10n
+  StreamMarkdown/ explicit-part Markdown renderer (see its README)
   Views/          SwiftUI screens and reusable rows
   Resources/      Localizable.xcstrings, Assets.xcassets
-WhaleReinTests/         Swift Testing unit tests
+WhaleReinTests/         XCTest + Swift Testing unit tests
 WhaleReinSnapshotTests/ Golden-image suites (Suites/) + harness/fixtures (Support/)
                         and committed baselines (__Snapshots__/)
 WhaleReinUITests/       XCTest UI tests
@@ -366,7 +386,10 @@ temporary directory.
    a self-hosted action that switches to Standalone; a Standalone invitation
    accepts `whalerein://pair?...` via `onOpenURL` or a paste field, validates
    locally, and shows the explicit Host fingerprint prompt with confirm/decline,
-   expiry and lost-result copy. Pairing success goes straight to the
+   expiry and lost-result copy. A Cloud sign-in whose exchange response is lost
+   is recovered through Core (`CloudAuthRecover`) before a retry starts a new
+   attempt, and Cancel is shown only while the sign-in attempt is cancellable
+   (`starting`/`authorizing`). Pairing success goes straight to the
    conversation. Service selection lives in Settings (Cloud production or
    Standalone) and, in Debug and Preview builds, Developer Tools (Staging and
    Local) with explicit switch confirmation.
@@ -536,11 +559,27 @@ service for tests.
   `.regularMaterial`, not a hardcoded light color, and selection is carried by
   checkmarks and `Selected`/`Last opened` text as well as color.
 - The Cloud sign-in progress screen combines its spinner and status text into
-  one `cloud.signingIn` accessibility element and keeps the optional Cancel
-  button (`cloud.signIn.cancel`) a separate focus stop, so VoiceOver can cancel
-  sign-in without activating the status element. VoiceOver focus order itself is
+  one `cloud.signingIn` accessibility element and, while the attempt is
+  cancellable (`starting`/`authorizing`), keeps the optional Cancel button
+  (`cloud.signIn.cancel`) a separate focus stop, so VoiceOver can cancel
+  sign-in without activating the status element. The Cancel action is omitted
+  during launch restore and the in-flight callback exchange
+  (`CloudSignInPhase.isCancellable`). VoiceOver focus order itself is
   not observable from the unit or snapshot targets; that part is manual/UI
   coverage.
+- The Live Activity lock-screen, expanded-island, compact and minimal views
+  assemble their VoiceOver label in
+  `SessionActivityDisplayModel.accessibilityLabel`: privacy mode replaces the
+  hidden title with the phase label, the phase is announced once, and empty
+  title/host/pending/stale parts are skipped. The compact island labels only
+  its trailing status (the leading brand mark is decorative), the widget's
+  expanded bottom content owns the expanded-island label and clamp, and every
+  tappable surface carries the button trait; all text-bearing form factors
+  clamp Dynamic Type at `.accessibility1`. `LiveActivityAccessibilityWiringTests`
+  guards this source wiring. The first-run permission prompt keeps the medium
+  sheet at standard text sizes and uses a large, scrollable sheet at
+  accessibility Dynamic Type sizes so its title, body and primary action label
+  wrap instead of truncating.
 - At accessibility sizes and for transcripts of 50 messages or fewer the
   transcript uses an eager `VStack` because `LazyVStack` did not reliably
   realize rows after a large text-size change or an adaptive session
@@ -565,9 +604,9 @@ view.
 
 ## Tests
 
-- Unit (`WhaleReinTests`, XCTest + Swift Testing): **645 cases in the full
-  `ios-unit` plan** (639 passed; 6 gated StreamMarkdown benchmarks skip unless
-  `WHALEREIN_STREAM_MARKDOWN_BENCHMARKS=1`) covering
+- Unit (`WhaleReinTests`, XCTest + Swift Testing): the full `ios-unit` plan
+  (gated StreamMarkdown benchmarks skip unless
+  `WHALEREIN_STREAM_MARKDOWN_BENCHMARKS=1`) covers
   invitation parsing, pairing state machine and queued deep links,
   conversation-first launch
   restoration, bounded background assertion ordering/expiration,
@@ -580,24 +619,35 @@ view.
   (decided/terminal cards survive pending-only lists), offline/concurrent
   approval actionability, draft lifecycle and flush on close/background,
   diagnostics redaction/preview/export, localization completeness and plurals,
-  Chinese error/empty states, protocol compatibility including legacy peers, recoverable locked/unavailable
-  Keychain launches,
+  Chinese error/empty states, protocol compatibility including legacy peers,
+  Cloud sign-in lost-exchange recovery and cancellable-phase boundaries,
+  recoverable locked/unavailable Keychain launches,
+  notification push-plan routing/content, the shared resolved-content seam and
+  exactly-once decisions, the Live Activity VoiceOver label and source-level
+  accessibility wiring guardrail (`LiveActivityAccessibilityWiringTests`), the
+  adaptive permission-prompt sheet policy,
   scroll anchor/jump logic, the 720 pt adaptive breakpoint (below/at/above and
   representative device widths including Split View widths), Markdown tables and
   the documented link/image policy, the parsed-block cache, and fixture
-  determinism.
-- UI (`WhaleReinUITests`, XCTest/XCUIAutomation): **4 fixture smoke tests** —
+  determinism. Run `./repo test ios-unit --list` for the current case inventory;
+  [docs/testing.md](../../docs/testing.md) records a dated run and warns that
+  quoted counts are not current inventory.
+- UI (`WhaleReinUITests`, XCTest/XCUIAutomation): **5 fixture smoke tests** —
   idle-ready launch into a conversation, running-tools launch, multi-workspace
-  session switcher, and model-picker launch. The broader pairing/revocation/
-  approval/accessibility UI scenarios listed in earlier revisions are **not
-  present in this tree**; those flows are uncovered by the UI plan (unit tests
-  cover the underlying state machines). `ios-ui` passes 4/4 on the simulator.
+  session switcher, model-picker launch, and composer edge-tap focus. The
+  broader pairing/revocation/approval/accessibility UI scenarios listed in
+  earlier revisions are **not present in this tree**; those flows are uncovered
+  by the UI plan (unit tests cover the underlying state machines), and the plan
+  contains no automated accessibility audit or VoiceOver test. Real-device
+  VoiceOver remains a manual pass; `LiveActivityAccessibilityWiringTests`
+  provides source-level wiring evidence for Live Activity grouping, button
+  traits and Dynamic Type clamps but does not replace it.
 - Integration (`WhaleReinIntegrationTests`): **3 stack-backed XCTest cases**
   present in this tree — pair/list/open conversation, diagnostics capture on a
   live bridge, and same-device draft persistence across restart. The earlier
   21-case AC-01..AC-11 matrix is **not present in this tree**; the stack-backed
-  plan was not run in this patrol because it needs the local stack/Docker. Each
-  case skips with an explicit reason when the stack environment is absent. CI
+  plan requires the local stack/Docker and is not run by default. Each case
+  skips with an explicit reason when the stack environment is absent. CI
   owns the plan through the nightly schedule and the `integration` manual
   dispatch suite; hosted macOS runners have no Docker daemon, so the job reads
   `vars.WHALEREIN_IOS_STACK_RUNNER` for a self-hosted macOS runner with Docker
@@ -639,12 +689,27 @@ constraint rather than a UI regression. `assertSnapshotAlert` captures the
 alert's labels and buttons but not its Liquid-Glass card, so dense Settings
 content can show the copy over the rows behind it (production is unaffected);
 `assertSnapshotSheet` does not model full sheet chrome. On the Golden baseline,
-the 2026-12-25 full verify reported **248 total / 232 passed / 16 known
-failures**: `diagnostics/idle-loading` embeds the live Core revision,
-`pending-queue-edit` expands its medium sheet during capture, and 14
-composer-area goldens predate `#187`. These are not re-recorded during a
+the 2026-12-26 full verify reports **307 cases / 306 comparisons, 298 passed /
+9 known failures**: `diagnostics/idle-loading` embeds the live Core revision,
+`pending-queue-edit` expands its medium sheet during capture, and 7
+composer-area goldens predate `#187` (`composer-options` active-models-efforts
+dark and largefont, four conversation screens and
+`session-create/agent-selection`). These are not re-recorded during a
 regression-freeze run; they need a separate golden-refresh pass after a pinned
-Core-revision seam and a stable sheet capture exist.
+Core-revision seam and a stable sheet capture exist. During the same patrol,
+after visual review, 11 stale baselines caused by `#191` (the 8 `07-settings`
+screens that gained the Notifications & Live Activity row, the `sign-out-cloud`
+confirmation background and the two `state-gallery` frames that lacked device
+chrome) were re-recorded and now pass, and the
+`notification-permission-prompt/default__iphone_light_largefont` baseline for
+the accessibility-size prompt was added. Three more goldens were added:
+`live-activity-island-expanded-content/awaiting-approval__iphone_light_largefont.png`,
+`notification-permission-prompt/default-ax5__iphone_light_largefont.png` (AX5 is
+pinned by a fixture-level `dynamicTypeSize` override with an `-ax5` state
+suffix because the shared `largefont` variant is AX3) and
+`notification-settings/system-permission-denied__iphone_light_largefont.png`;
+the compact `largefont` goldens were re-recorded at the AX1 clamp. All reviewed
+re-records and new goldens pass.
 
 References live under
 `apps/ios/WhaleReinSnapshotTests/__Snapshots__/<bucket>/<kind>/<component>/<state>__<variant>.png`
@@ -698,11 +763,11 @@ pointer files. The Snapshot plan is not a required CI gate yet.
 
 ## Known limitations
 
-- No iOS 18 simulator runtime is installed, so Simulator evidence is from iOS
-  26.4.1 against a deployment target of 18.0. No physical-device or iOS 18
-  evidence exists.
-- The required destination string `OS=26.4` does not match the installed
-  `26.4.1` runtime; verification commands use `OS=26.4.1`.
+- No iOS 18 simulator runtime is installed, so Simulator evidence on the
+  current reference host is from iOS 27.2 against a deployment target of 18.0.
+  No physical-device or iOS 18 evidence exists.
+- Build and verification destinations omit `OS` so they resolve to an installed
+  runtime; `scripts/build.sh` accepts an explicit `DESTINATION` to pin one.
 - The system share sheet is not completed by UI automation; export content and
   staging/cleanup are verified by unit and integration tests.
 - The local stack uses plaintext loopback HTTP/WebSocket and one seeded session
@@ -720,12 +785,41 @@ pointer files. The Snapshot plan is not a required CI gate yet.
 - UI test execution adds `-AppleLanguages (en)` for English runs so results do
   not depend on the host simulator language; Simplified Chinese runs pass
   `-AppleLanguages (zh-Hans)`.
-- No push notifications are implemented. A remote approval or a watch ending
-  while the app is backgrounded is only visible after the app returns to the
-  foreground and resyncs; there is no notification permission, APNs token or
-  background delivery. The in-app `onOpenURL` path and the queued-link behavior
-  are covered by unit tests; the UI plan cannot inject an OS URL delivery, so
-  the deep-link delivery itself has no UI-automation evidence.
+- Push notifications and Live Activities are implemented, but their coverage is
+  layered rather than end-to-end. Unit tests cover the local-notification
+  coordinator, remote registration and token mapping, the shared push-payload
+  parser and enrichment helpers, the App Group metadata index (including
+  corrupt/foreign-schema recovery), notification routing, the NSE
+  content/routing seam (`NotificationPushUserInfo`, `NotificationPushContent`,
+  `resolvedContent`), including routing-key/content resolution and the
+  app-router round-trip, the exactly-once delivery gate
+  (`NotificationPushPlanTests`), the Live Activity VoiceOver label and
+  source-level accessibility wiring (`LiveActivityAccessibilityWiringTests`),
+  the adaptive permission-prompt sheet policy, and the settings model;
+  snapshot tests cover the notification settings page (including its largefont
+  golden), the permission prompt (including the AX3 largefont and AX5 override
+  goldens) and the Live Activity content views (including the expanded-content
+  largefont golden). The Notification Service Extension's own sources
+  (`WhaleReinNotificationService/NotificationService.swift`) are not compiled
+  into any test target, so the remaining shell wiring (mutable-copy fallback,
+  `UNMutableNotificationContent` property assignment, `Bundle.main` App Group
+  store/localization lookups and system callbacks) is not covered by automated
+  tests. APNs delivery, extension execution and ActivityKit rendering require a
+  signed physical device, and the UI plan cannot inject an OS URL or
+  notification delivery. The in-app `onOpenURL` path and the queued-link
+  behavior are covered by unit tests, so the deep-link delivery itself has no
+  UI-automation evidence.
+- Real-device VoiceOver grouping/activation for Live Activity remains a
+  physical-device pass: whether ActivityKit exposes compact trailing as a
+  separate focus stop, groups the expanded bottom element, and triggers the
+  `.isButton`/`widgetURL` action correctly cannot be verified from unit or
+  snapshot targets. The source-level grouping, button traits and
+  `.accessibility1` clamps are guarded by `LiveActivityAccessibilityWiringTests`,
+  and the notification settings page now has a largefont golden. At AX5 the
+  permission prompt needs a scroll gesture on a real sheet on a typical-height
+  device; the structural `ScrollView` + large detent is policy-tested and the
+  tall-canvas golden proves the content wraps, but the gesture is not
+  UI-automated.
 - Background suspension relies on a UIKit background task assertion bounded by
   iOS (roughly 30 seconds). Work that outlives the assertion window, such as a
   Core dispatch wedged for its 60-second bound, may be cut off by suspension;

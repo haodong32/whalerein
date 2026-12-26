@@ -1068,3 +1068,195 @@ fn client_enum_labels_round_trip_and_default_to_unspecified() {
         3 => "CANCELLED", 4 => "COMPLETED", 5 => "FAILED", 6 => "REACHED",
     ]);
 }
+
+// ---------------------------------------------------------------------------
+// Turn settlement after a committed step and committed-attempt accounting
+// ---------------------------------------------------------------------------
+
+fn frame_for(attempt_id: &str, seq: u64, payload: Payload) -> LiveFrame {
+    let mut frame = frame(seq, payload);
+    frame.attempt.as_mut().unwrap().attempt_id = attempt_id.into();
+    frame
+}
+
+fn ended(attempt_id: &str, seq: u64, outcome: WireAttemptOutcome) -> LiveFrame {
+    frame_for(
+        attempt_id,
+        seq,
+        Payload::Ended(AttemptEnded {
+            outcome: outcome as i32,
+        }),
+    )
+}
+
+#[test]
+fn a_failed_turn_end_overrides_a_committed_step_for_the_same_attempt() {
+    let mut state = Conversation::default();
+    state.reset("epoch");
+    state
+        .live(&frame(1, Payload::Started(AttemptStarted {})))
+        .unwrap();
+    state.live(&delta(2, WireBlockKind::Text, "x")).unwrap();
+    // The step commits: its origin links and settles the preview attempt.
+    let ViewUpdate::Message { preview_prefix, .. } = state.committed(&message()).unwrap() else {
+        panic!("expected a committed message");
+    };
+    assert_eq!(
+        preview_prefix,
+        Some(PreviewPrefix {
+            text_bytes: 1,
+            reasoning_bytes: 0
+        })
+    );
+
+    // The authoritative turn-end failure carries the same attempt identity. It
+    // must still reach the turn state machine instead of being dropped as a
+    // late frame for a settled attempt.
+    let failure = state
+        .live(&ended("a", 3, WireAttemptOutcome::Abandoned))
+        .unwrap();
+    assert!(
+        matches!(
+            failure,
+            Some(ViewUpdate::AttemptEnded {
+                outcome: AttemptOutcome::Abandoned,
+                ..
+            })
+        ),
+        "the turn-end failure must override the committed step: {failure:?}"
+    );
+
+    // One failure settles the turn; a repeated failure end is stale.
+    assert!(state
+        .live(&ended("a", 4, WireAttemptOutcome::Abandoned))
+        .unwrap()
+        .is_none());
+    // A committed end for the settled attempt stays stale as well.
+    assert!(state
+        .live(&ended("a", 5, WireAttemptOutcome::Committed))
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn a_committed_end_settles_the_attempt_without_losing_its_preview_prefix() {
+    let mut state = Conversation::default();
+    state.reset("epoch");
+    state
+        .live(&frame(1, Payload::Started(AttemptStarted {})))
+        .unwrap();
+    state.live(&delta(2, WireBlockKind::Text, "x")).unwrap();
+    // Ordering: the end frame arrives before the durable committed message
+    // that links the same attempt through its origin.
+    let end = state
+        .live(&ended("a", 3, WireAttemptOutcome::Committed))
+        .unwrap();
+    assert!(matches!(
+        end,
+        Some(ViewUpdate::AttemptEnded {
+            outcome: AttemptOutcome::Committed,
+            ..
+        })
+    ));
+    // The preview is settled: a late chunk cannot reopen it...
+    assert!(state
+        .live(&delta(4, WireBlockKind::Text, "late"))
+        .unwrap()
+        .is_none());
+    // ...but the following origin-linked commit still reconciles the streamed
+    // prefix so the committed text is not printed twice.
+    let ViewUpdate::Message { preview_prefix, .. } = state.committed(&message()).unwrap() else {
+        panic!("expected a committed message");
+    };
+    assert_eq!(
+        preview_prefix,
+        Some(PreviewPrefix {
+            text_bytes: 1,
+            reasoning_bytes: 0
+        })
+    );
+    assert!(state.active.is_empty());
+}
+
+#[test]
+fn committed_attempts_do_not_exhaust_the_preview_admission_budget() {
+    let mut state = Conversation::default();
+    state.reset("epoch");
+    // Ten origin-less committed turns (the Codex shape: the assistant commit
+    // carries no origin attempt and the committed end is its only settlement).
+    for turn in 0..(ATTEMPTS as u32 + 2) {
+        let attempt_id = format!("turn-{turn}");
+        state
+            .live(&frame_for(
+                &attempt_id,
+                1,
+                Payload::Started(AttemptStarted {}),
+            ))
+            .unwrap();
+        state
+            .live(&frame_for(
+                &attempt_id,
+                2,
+                Payload::Delta(LiveBlockDelta {
+                    kind: WireBlockKind::Text as i32,
+                    text: "step".into(),
+                }),
+            ))
+            .unwrap();
+        let mut upsert = message();
+        upsert.origin = None;
+        upsert.message.as_mut().unwrap().message_id = format!("m-{turn}");
+        upsert.message.as_mut().unwrap().blocks = vec![text_block("text", "step")];
+        state.committed(&upsert).unwrap();
+        assert!(matches!(
+            state
+                .live(&ended(&attempt_id, 3, WireAttemptOutcome::Committed))
+                .unwrap(),
+            Some(ViewUpdate::AttemptEnded {
+                outcome: AttemptOutcome::Committed,
+                ..
+            })
+        ));
+    }
+    assert!(
+        state.active.len() < ATTEMPTS,
+        "settled committed attempts must not consume preview admission slots: {:?}",
+        state.active.keys().collect::<Vec<_>>()
+    );
+    // A late chunk for an ended committed attempt is stale, not a reopened
+    // preview.
+    assert!(state
+        .live(&frame_for(
+            "turn-0",
+            4,
+            Payload::Delta(LiveBlockDelta {
+                kind: WireBlockKind::Text as i32,
+                text: "late".into(),
+            }),
+        ))
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn a_committed_end_without_a_preview_does_not_leave_an_active_attempt() {
+    let mut state = Conversation::default();
+    state.reset("epoch");
+    // A completed turn whose attempt was never previewed (for example a watch
+    // that joined mid-turn) reports a synthetic attempt identity.
+    let end = state
+        .live(&ended("turn:1", 1, WireAttemptOutcome::Committed))
+        .unwrap();
+    assert!(matches!(
+        end,
+        Some(ViewUpdate::AttemptEnded {
+            outcome: AttemptOutcome::Committed,
+            ..
+        })
+    ));
+    assert!(
+        state.active.is_empty(),
+        "a committed end must not allocate a preview slot: {:?}",
+        state.active.keys().collect::<Vec<_>>()
+    );
+}

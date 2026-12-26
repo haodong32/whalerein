@@ -827,20 +827,27 @@ impl From<whalerein_proto::Approval> for Approval {
     }
 }
 
-impl From<whalerein_proto::SessionState> for SessionState {
-    fn from(value: whalerein_proto::SessionState) -> Self {
-        Self {
+impl TryFrom<whalerein_proto::SessionState> for SessionState {
+    type Error = CoreError;
+
+    /// Project one wire state. An unknown `RunPhase` means the peer speaks a
+    /// newer contract: reject it instead of falling back to the zero value and
+    /// treating an unknown phase as idle.
+    fn try_from(value: whalerein_proto::SessionState) -> CoreResult<Self> {
+        let run_phase =
+            RunPhase::try_from(value.run_phase).map_err(|_| CoreError::ProtocolIncompatible)?;
+        Ok(Self {
             session: value.session.map(Into::into),
             live_epoch: value.live_epoch,
             revision: value.revision as i64,
             history_head: value.history_head,
             projection_id: value.projection_id,
-            run_phase: RunPhase::try_from(value.run_phase).unwrap_or_default(),
+            run_phase,
             // Approvals are content. They arrive only through the bounded
             // ApprovalList query and are merged by the observation that emits
             // this state.
             approvals: Vec::new(),
-        }
+        })
     }
 }
 
@@ -848,6 +855,9 @@ const ATTEMPTS: usize = 8;
 const PREVIEW_BYTES: usize = 1024 * 1024;
 const TOTAL_BYTES: usize = 8 * PREVIEW_BYTES;
 const SETTLED: usize = 4096;
+/// Ended committed attempts whose preview is retained briefly so a durable
+/// commit that arrives after its end can still reconcile the streamed prefix.
+const SETTLED_PREVIEWS: usize = 2;
 /// Bound on the delivered committed-message identities kept for reconnect
 /// dedupe. It covers a large replayed tail without growing without bound.
 const DELIVERED: usize = 16_384;
@@ -907,6 +917,10 @@ struct Attempt {
     /// checked kind; a later frame cannot change that kind.
     blocks: Vec<PreviewBlock>,
     intact: bool,
+    /// The attempt already reported `Ended(Committed)`. Its preview is kept
+    /// only for a following origin-linked commit and no longer occupies an
+    /// admission slot or accepts frames.
+    settled: bool,
 }
 
 impl Attempt {
@@ -975,6 +989,12 @@ pub(crate) struct Conversation {
     epoch: String,
     active: HashMap<String, Attempt>,
     completed: VecDeque<(String, Instant)>,
+    /// Settled attempt identities that already reported a non-committed
+    /// terminal outcome; a repeated failure end is stale.
+    failed: HashSet<String>,
+    /// Ended committed attempts whose preview is still retained for a commit
+    /// that follows its end, oldest first.
+    settled_previews: VecDeque<String>,
     tools: ToolActivities,
     pending_activity_updates: Vec<ToolActivity>,
     // Committed message identities already delivered to this viewer. This set
@@ -1003,6 +1023,8 @@ impl Conversation {
         }
         self.active.clear();
         self.completed.clear();
+        self.failed.clear();
+        self.settled_previews.clear();
         self.pending_activity_updates.clear();
         ViewUpdate::Reset
     }
@@ -1128,14 +1150,12 @@ impl Conversation {
             return Err(CoreError::Security("invalid live frame".into()));
         }
         let block_kind = match frame.payload.as_ref() {
-            Some(live_frame::Payload::Delta(delta)) => Some(
-                BlockKind::try_from(delta.kind)
-                    .map_err(|_| CoreError::Security("invalid live block kind".into()))?,
-            ),
-            Some(live_frame::Payload::Reset(reset)) => Some(
-                BlockKind::try_from(reset.kind)
-                    .map_err(|_| CoreError::Security("invalid live block kind".into()))?,
-            ),
+            Some(live_frame::Payload::Delta(delta)) => {
+                Some(BlockKind::try_from(delta.kind).map_err(|_| CoreError::ProtocolIncompatible)?)
+            }
+            Some(live_frame::Payload::Reset(reset)) => {
+                Some(BlockKind::try_from(reset.kind).map_err(|_| CoreError::ProtocolIncompatible)?)
+            }
             _ => None,
         };
         if let Some(kind) = block_kind {
@@ -1155,6 +1175,65 @@ impl Conversation {
             return Ok((None, LiveDisposition::Stale));
         }
         self.expire();
+        // Terminal outcomes settle the attempt without admitting a preview.
+        if let Some(live_frame::Payload::Ended(end)) = frame.payload.as_ref() {
+            // An unknown outcome means the peer speaks a newer contract; never
+            // settle the Attempt by falling back to the zero value. The
+            // normalized Core enum folds unknown values to its default, so
+            // validate the raw wire value first.
+            if whalerein_proto::AttemptOutcome::try_from(end.outcome).is_err() {
+                return Err(CoreError::ProtocolIncompatible);
+            }
+            let outcome = AttemptOutcome::try_from(end.outcome).unwrap_or_default();
+            let attempt_id = reference.attempt_id.as_str();
+            // A duplicate or out-of-order end for the attempt its preview still
+            // tracks is stale.
+            if self
+                .active
+                .get(attempt_id)
+                .is_some_and(|attempt| frame.last_seq <= attempt.last)
+            {
+                return Ok((None, LiveDisposition::Duplicate));
+            }
+            let settled = self.completed.iter().any(|(id, _)| id == attempt_id);
+            // A committed step can be followed by an authoritative turn-end
+            // failure for the same attempt identity. Deliver that one failure;
+            // a late preview frame, a duplicate committed end or a repeated
+            // failure end for an already-settled attempt stays stale.
+            let failure = matches!(
+                outcome,
+                AttemptOutcome::Abandoned
+                    | AttemptOutcome::Interrupted
+                    | AttemptOutcome::AttemptFailed
+            );
+            if settled && !(failure && !self.failed.contains(attempt_id)) {
+                return Ok((None, LiveDisposition::Stale));
+            }
+            match outcome {
+                AttemptOutcome::Committed => {
+                    // Block late frames now, but retain an in-flight preview
+                    // briefly so a durable commit that arrives after its end
+                    // can still reconcile the streamed prefix.
+                    self.retain_settled_preview(attempt_id);
+                    self.note_completed(attempt_id);
+                }
+                // An unspecified outcome settles the preview but writes no
+                // terminal phase; a later authoritative failure may still
+                // classify the turn.
+                AttemptOutcome::Unspecified => self.settle(attempt_id),
+                _ => {
+                    self.tools.abandon_attempt(&reference.clone().into());
+                    self.settle_failed(attempt_id);
+                }
+            }
+            return Ok((
+                Some(ViewUpdate::AttemptEnded {
+                    attempt: reference.clone().into(),
+                    outcome,
+                }),
+                LiveDisposition::Applied,
+            ));
+        }
         if self
             .completed
             .iter()
@@ -1162,12 +1241,22 @@ impl Conversation {
         {
             return Ok((None, LiveDisposition::Stale));
         }
-        if !self.active.contains_key(&reference.attempt_id) && self.active.len() >= ATTEMPTS {
+        let unsettled = self
+            .active
+            .values()
+            .filter(|attempt| !attempt.settled)
+            .count();
+        if !self.active.contains_key(&reference.attempt_id) && unsettled >= ATTEMPTS {
             return Err(CoreError::Unavailable(
                 "preview admission budget exceeded".into(),
             ));
         }
-        let total: usize = self.active.values().map(Attempt::text_len).sum();
+        let total: usize = self
+            .active
+            .values()
+            .filter(|attempt| !attempt.settled)
+            .map(Attempt::text_len)
+            .sum();
         let attempt = self.active.entry(reference.attempt_id.clone()).or_default();
         if frame.last_seq <= attempt.last {
             return Ok((None, LiveDisposition::Duplicate));
@@ -1252,19 +1341,8 @@ impl Conversation {
                     LiveDisposition::Applied,
                 ))
             }
-            live_frame::Payload::Ended(end) => {
-                let outcome = AttemptOutcome::try_from(end.outcome).unwrap_or_default();
-                if outcome != AttemptOutcome::Committed {
-                    self.tools.abandon_attempt(&reference.clone().into());
-                    self.settle(&reference.attempt_id);
-                }
-                Ok((
-                    Some(ViewUpdate::AttemptEnded {
-                        attempt: reference.clone().into(),
-                        outcome,
-                    }),
-                    LiveDisposition::Applied,
-                ))
+            live_frame::Payload::Ended(_) => {
+                unreachable!("ended frames are handled before preview admission")
             }
         }
     }
@@ -1327,11 +1405,43 @@ impl Conversation {
 
     fn settle(&mut self, id: &str) {
         self.active.remove(id);
+        self.settled_previews.retain(|known| known != id);
+        self.note_completed(id);
+    }
+    /// Record a non-committed terminal outcome. A subsequent duplicate failure
+    /// end for the same attempt is stale.
+    fn settle_failed(&mut self, id: &str) {
+        self.active.remove(id);
+        self.settled_previews.retain(|known| known != id);
+        self.failed.insert(id.to_owned());
+        self.note_completed(id);
+    }
+    /// Mark one attempt as settled, retaining its preview (bounded) until a
+    /// following origin-linked commit consumes the prefix.
+    fn retain_settled_preview(&mut self, id: &str) {
+        let Some(attempt) = self.active.get_mut(id) else {
+            return;
+        };
+        attempt.settled = true;
+        if !self.settled_previews.iter().any(|known| known == id) {
+            self.settled_previews.push_back(id.to_owned());
+        }
+        while self.settled_previews.len() > SETTLED_PREVIEWS {
+            if let Some(evicted) = self.settled_previews.pop_front() {
+                self.active.remove(&evicted);
+            }
+        }
+    }
+    fn note_completed(&mut self, id: &str) {
         if !self.completed.iter().any(|(known, _)| known == id) {
             self.completed.push_back((id.into(), Instant::now()));
         }
         while self.completed.len() > SETTLED {
-            self.completed.pop_front();
+            if let Some((evicted, _)) = self.completed.pop_front() {
+                self.failed.remove(&evicted);
+                self.settled_previews.retain(|known| known != &evicted);
+                self.active.remove(&evicted);
+            }
         }
     }
     fn expire(&mut self) {
@@ -1340,7 +1450,11 @@ impl Conversation {
             .front()
             .is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(60))
         {
-            self.completed.pop_front();
+            if let Some((evicted, _)) = self.completed.pop_front() {
+                self.failed.remove(&evicted);
+                self.settled_previews.retain(|known| known != &evicted);
+                self.active.remove(&evicted);
+            }
         }
     }
 }

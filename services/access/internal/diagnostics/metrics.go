@@ -58,6 +58,12 @@ type Metrics struct {
 
 	ClientPollStale prometheus.Counter
 
+	// Session alert forwarding to Central. Labels are bounded enums and no
+	// host, route, event, phase-from-invalid-input or token value is attached.
+	SessionAlertSentTotal    prometheus.Counter
+	SessionAlertDroppedTotal *prometheus.CounterVec
+	SessionAlertFailedTotal  *prometheus.CounterVec
+
 	AdmissionHits            prometheus.Counter
 	AdmissionLoads           prometheus.Counter
 	AdmissionLoadErrors      prometheus.Counter
@@ -188,6 +194,18 @@ func NewMetrics() *Metrics {
 			Name: "event_route_dropped_total",
 			Help: "Events dropped because the device grant is missing or revoked.",
 		}),
+		SessionAlertSentTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "session_alert_sent_total",
+			Help: "Session alert signals accepted by Central with a 2xx.",
+		}),
+		SessionAlertDroppedTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "session_alert_dropped_total",
+			Help: "Session alert signals dropped before delivery by bounded reason.",
+		}, []string{"reason"}),
+		SessionAlertFailedTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "session_alert_failed_total",
+			Help: "Session alert signals whose bounded delivery attempts were exhausted, by phase.",
+		}, []string{"phase"}),
 		RevocationLatency: prometheus.NewHistogram(prometheus.HistogramOpts{
 			Name:    "revocation_latency_ms",
 			Help:    "Time from revocation commit to host acknowledgement in milliseconds.",
@@ -430,6 +448,9 @@ func NewMetrics() *Metrics {
 		m.HostRequestErrors,
 		m.WSRouteErrors,
 		m.EventRouteDropped,
+		m.SessionAlertSentTotal,
+		m.SessionAlertDroppedTotal,
+		m.SessionAlertFailedTotal,
 		m.RevocationLatency,
 		m.RequestForwardRetries,
 		m.ResultBoundRejected,
@@ -559,6 +580,29 @@ func (m *Metrics) RouteError() {
 func (m *Metrics) EventDropped() {
 	if m != nil {
 		m.EventRouteDropped.Inc()
+	}
+}
+
+// SessionAlertSent records one session alert signal accepted by Central.
+func (m *Metrics) SessionAlertSent() {
+	if m != nil && m.SessionAlertSentTotal != nil {
+		m.SessionAlertSentTotal.Inc()
+	}
+}
+
+// SessionAlertDropped records one session alert signal dropped before delivery
+// by a bounded reason (invalid, queue_full, backlog_full).
+func (m *Metrics) SessionAlertDropped(reason string) {
+	if m != nil && m.SessionAlertDroppedTotal != nil {
+		m.SessionAlertDroppedTotal.WithLabelValues(reason).Inc()
+	}
+}
+
+// SessionAlertFailed records one session alert signal whose bounded delivery
+// attempts were exhausted, by the bounded phase enum.
+func (m *Metrics) SessionAlertFailed(phase string) {
+	if m != nil && m.SessionAlertFailedTotal != nil {
+		m.SessionAlertFailedTotal.WithLabelValues(phase).Inc()
 	}
 }
 

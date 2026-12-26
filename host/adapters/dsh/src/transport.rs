@@ -270,22 +270,28 @@ impl Transport {
 
 async fn read_frame(reader: &mut (impl AsyncBufRead + Unpin)) -> io::Result<Option<Value>> {
     let invalid_length = || io::Error::new(io::ErrorKind::InvalidData, "invalid DSH frame length");
-    let Some(mut bytes) =
-        read_line(reader, MAX_FRAME_BYTES + 1)
+    loop {
+        let Some(mut bytes) = read_line(reader, MAX_FRAME_BYTES + 1)
             .await
             .map_err(|error| match error {
                 FrameError::Io(error) => error,
                 FrameError::TooLarge => invalid_length(),
             })?
-    else {
-        return Ok(None);
-    };
-    if bytes.pop() != Some(b'\n') {
-        return Err(invalid_length());
+        else {
+            return Ok(None);
+        };
+        if bytes.pop() != Some(b'\n') {
+            return Err(invalid_length());
+        }
+        // A blank or whitespace-only line carries no frame. `None` means the
+        // stream closed, so this must skip, not fail the connection.
+        if bytes.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        return serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(io::Error::other);
     }
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .map_err(io::Error::other)
 }
 
 async fn read_loop(mut reader: BufReader<impl AsyncRead + Unpin>, shared: Arc<Shared>) {
@@ -515,6 +521,38 @@ mod tests {
             .expect("notification with null params must be delivered")
             .expect("notification channel stays open");
         assert_eq!(notification.method, "session.event");
+    }
+
+    /// A blank or whitespace-only NDJSON frame is noise between JSON-RPC
+    /// frames, not end of stream. Treating it as a malformed frame closed the
+    /// connection and failed every pending request even though the reply
+    /// followed immediately.
+    #[tokio::test]
+    async fn blank_and_whitespace_frames_are_skipped() {
+        let (client, peer) = tokio::io::duplex(1024);
+        let rpc = Arc::new(Transport::start(client));
+        let (reader, mut writer) = tokio::io::split(peer);
+        let mut reader = BufReader::new(reader);
+        let pending = tokio::spawn({
+            let rpc = Arc::clone(&rpc);
+            async move {
+                rpc.request_with_timeout("ping", json!({}), Duration::from_millis(1_500))
+                    .await
+            }
+        });
+        let frame = request_frame(&mut reader).await;
+        writer.write_all(b"\n \t \n").await.unwrap();
+        send_frame(
+            &mut writer,
+            json!({"jsonrpc": "2.0", "id": frame["id"], "result": {"ok": true}}),
+        )
+        .await;
+        assert_eq!(
+            pending.await.unwrap().unwrap(),
+            json!({"ok": true}),
+            "blank and whitespace frames must be skipped without closing the connection"
+        );
+        assert!(!*rpc.closed().borrow());
     }
 
     #[tokio::test]

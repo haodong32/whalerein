@@ -345,3 +345,31 @@ async fn list_approvals_honours_the_host_scope_and_keeps_the_session_filter() {
         Err(CoreError::NotFound(_))
     ));
 }
+
+#[tokio::test]
+async fn a_cross_session_approval_from_the_host_is_rejected_by_scope() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    let mut foreign = fixture_approval("approval-2", whalerein_proto::ApprovalState::Pending);
+    foreign.session_id = "session-2".into();
+    {
+        let mut host = access.host.lock().unwrap();
+        host.approvals = vec![
+            fixture_approval("approval-1", whalerein_proto::ApprovalState::Pending),
+            foreign,
+        ];
+        // A buggy or mixed-version Host ignores the requested session filter.
+        host.approval_filter_ignored = true;
+    }
+    let error = core
+        .list_approvals("host-1", "session-1")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "security_error", "{error}");
+    // An empty filter legitimately lists every approval on the Host.
+    assert_eq!(core.list_approvals("host-1", "").await.unwrap().len(), 2);
+}

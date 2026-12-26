@@ -115,14 +115,14 @@ pub struct PushRegistrationStatus {
     pub registration: Option<PushRegistrationProjection>,
     /// A desired state still awaits a Cloud round trip.
     pub sync_pending: bool,
-    /// Content-free failure code of the last sync attempt.
+    /// Content-free failure code of the last failed sync leg.
     pub last_error_code: Option<String>,
     pub live_activity: Option<PushLiveActivityProjection>,
-}
-
-impl PushRegistrationStatus {
-    /// Whether Cloud push delivery is confirmed for the current session.
-    pub fn registration_ready(&self) -> bool {
-        self.registration.is_some() && !self.sync_pending && self.last_error_code.is_none()
-    }
+    /// Whether Cloud alert delivery is confirmed for the current session.
+    ///
+    /// Only the alert-registration leg decides this: a pending or failed Live
+    /// Activity binding does not affect alert delivery, so shells must keep
+    /// suppressing the local fallback while alert registration is confirmed.
+    #[serde(default)]
+    pub registration_ready: bool,
 }

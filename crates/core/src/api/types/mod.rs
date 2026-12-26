@@ -9,8 +9,10 @@ use serde::{Deserialize, Serialize};
 ///
 /// A value this build does not know becomes `UNKNOWN_ENUM_<number>` instead of
 /// the zero value, so a newer peer is visible instead of being rendered as a
-/// valid unspecified value. This is the Core side of the unknown-enum policy in
-/// `proto/v1/WIRE.md`.
+/// valid unspecified value. This is a deliberately non-claiming presentation
+/// policy for display projections; actionable readers and response
+/// classification still reject unknown enum values with
+/// `protocol_version_incompatible` (WIRE reader policy #2).
 pub(super) fn enum_label<E>(value: i32, known_name: impl Fn(E) -> &'static str) -> String
 where
     E: TryFrom<i32>,

@@ -319,6 +319,109 @@ final class NotificationRuntimeWiringTests: XCTestCase {
         XCTAssertFalse(runtime.notificationsPending)
     }
 
+    func testIdentityCleanupClearsRemoteDeliveredNotifications() async throws {
+        let runtime = try makeRuntime()
+        center.simulateRemoteDelivery(
+            identifier: "remote-approval",
+            userInfo: [
+                NotificationRoute.routeKeyKey: "11111111111111111111111111111111",
+                NotificationRoute.hostIdKey: "host-1",
+                NotificationRoute.sessionIdKey: "session-1",
+            ]
+        )
+
+        runtime.cleanupIdentityScopedNotifications()
+        await drainMainActor()
+
+        XCTAssertTrue(
+            center.deliveredRequests.isEmpty,
+            "sign-out/instance switch must clear remote-delivered notifications"
+        )
+    }
+
+    func testDisablingAlertsClearsRemoteDeliveredNotifications() async throws {
+        let runtime = try makeRuntime()
+        center.simulateRemoteDelivery(
+            identifier: "remote-approval",
+            userInfo: [
+                NotificationRoute.routeKeyKey: "11111111111111111111111111111111",
+                NotificationRoute.hostIdKey: "host-1",
+                NotificationRoute.sessionIdKey: "session-1",
+            ]
+        )
+
+        preferences.alertsEnabled = false
+        runtime.notificationPreferencesDidChange()
+        await drainMainActor()
+
+        XCTAssertTrue(
+            center.deliveredRequests.isEmpty,
+            "the master switch must clear the remote copies already in Notification Center"
+        )
+    }
+
+    private static func routeKeyOnlyRemoteUserInfo(
+        routeKey: String = "55555555555555555555555555555555"
+    ) -> [AnyHashable: Any] {
+        [
+            WhalereinPushPayload.dictionaryKey: [
+                "v": 1,
+                "route_key": routeKey,
+                "event_id": "fedcba9876543210fedcba9876543210",
+                "phase": "awaiting_approval",
+            ],
+        ]
+    }
+
+    func testRouteKeyOnlyRemoteAlertPresentsForegroundBanner() throws {
+        let runtime = try makeRuntime()
+        let route = try XCTUnwrap(
+            NotificationRoute(userInfo: Self.routeKeyOnlyRemoteUserInfo())
+        )
+        let routing = runtime.makeNotificationRouting()
+
+        XCTAssertEqual(
+            routing.shouldPresent(route),
+            [.banner, .sound],
+            "a valid remote alert without local metadata must still show a foreground banner"
+        )
+        runtime.notificationOpenRouteKey = route.routeKey
+        XCTAssertEqual(
+            routing.shouldPresent(route),
+            [],
+            "the session already on screen stays silent"
+        )
+        runtime.notificationOpenRouteKey = nil
+        preferences.alertsEnabled = false
+        XCTAssertEqual(routing.shouldPresent(route), [])
+    }
+
+    func testRouteKeyOnlyNotificationTapFallsBackToSessionList() throws {
+        let runtime = try makeRuntime()
+        runtime.conversation = AppRuntime.ActiveConversation(
+            hostId: "host-1",
+            sessionId: "session-9",
+            title: "Another session"
+        )
+        let route = try XCTUnwrap(
+            NotificationRoute(userInfo: Self.routeKeyOnlyRemoteUserInfo())
+        )
+        let sequence = runtime.deepLinkSequence
+
+        runtime.handleNotificationOpen(route)
+
+        XCTAssertNil(
+            runtime.conversation,
+            "a route-less alert must fall back to the session list"
+        )
+        XCTAssertNil(runtime.pendingDeepLink)
+        XCTAssertEqual(
+            runtime.deepLinkSequence,
+            sequence,
+            "no foreign session deep link is dispatched"
+        )
+    }
+
     func testDisablingAlertsWhileLiveActivitiesEnabledKeepsRemoteRegistration() async throws {
         let runtime = try makeRuntime()
         let delegate = AppDelegate()

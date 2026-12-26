@@ -35,10 +35,24 @@ enum NotificationSettingsBucketFixtures {
 
     /// The settings page is a full iPhone screen (default harness canvas).
     static let settingsCanvas = CGSize(width: 393, height: 852)
+    /// At accessibility text sizes the settings form grows taller than the
+    /// screen; this canvas covers the full denied-state content so one golden
+    /// locks every row, footnote and action without scrolling.
+    static let settingsLargeFontCanvas = CGSize(width: 393, height: 1750)
     /// The first-run prompt is a medium sheet; the canvas covers its content.
     static let promptCanvas = CGSize(width: 393, height: 400)
+    /// At accessibility text sizes the prompt is presented as a large,
+    /// scrollable sheet; this canvas covers its full-height content.
+    static let promptLargeFontCanvas = CGSize(width: 393, height: 760)
+    /// The same large sheet at the largest accessibility size (AX5): the copy
+    /// and both actions wrap instead of truncating, and the scrollable content
+    /// is taller than a device sheet.
+    static let promptAX5Canvas = CGSize(width: 393, height: 1200)
     static let lockScreenCanvas = CGSize(width: 360, height: 140)
     static let expandedCanvas = CGSize(width: 360, height: 160)
+    /// The expanded island's bottom content alone, which is what the widget's
+    /// `.bottom` region renders and where its VoiceOver element lives.
+    static let expandedContentCanvas = CGSize(width: 360, height: 160)
     static let compactCanvas = CGSize(width: 210, height: 44)
 
     // MARK: Page states
@@ -60,6 +74,18 @@ enum NotificationSettingsBucketFixtures {
         approvalsEnabled: false,
         completionEnabled: false,
         liveActivitiesEnabled: false,
+        hidesTitleOnLockScreen: false,
+        authorization: .authorized,
+        liveActivitySystem: .available
+    )
+
+    /// Alerts off while Live Activities stay on: the lock-screen title privacy
+    /// switch also hides the Live Activity title, so it must remain enabled.
+    static let alertsOffLiveActivityOnState = NotificationSettingsState(
+        alertsEnabled: false,
+        approvalsEnabled: false,
+        completionEnabled: false,
+        liveActivitiesEnabled: true,
         hidesTitleOnLockScreen: false,
         authorization: .authorized,
         liveActivitySystem: .available
@@ -131,6 +157,14 @@ enum NotificationSettingsBucketFixtures {
             onAllow: {},
             onNotNow: {}
         )
+    }
+
+    /// The prompt at the largest accessibility text size. The harness's
+    /// `largeFont` variant pins `.accessibility3`; AX5 needs an explicit
+    /// environment override so the golden exercises the largest layout.
+    static func permissionPromptViewAX5() -> some View {
+        permissionPromptView()
+            .environment(\.dynamicTypeSize, .accessibility5)
     }
 
     // MARK: Settings-screen injection
@@ -210,17 +244,6 @@ enum NotificationSettingsBucketFixtures {
         let phaseLabel = phaseLabel(for: phase)
         let pendingLabel = pendingLabel(for: phase)
         let staleLabel = stale ? staleHint : nil
-        var accessibilityParts = [
-            hidesTitleOnLockScreen ? phaseLabel : sessionTitle,
-            phaseLabel,
-            hostLabel,
-        ]
-        if let pendingLabel {
-            accessibilityParts.append(pendingLabel)
-        }
-        if let staleLabel {
-            accessibilityParts.append(staleLabel)
-        }
         return SessionActivityDisplayModel(
             phase: phase,
             title: sessionTitle,
@@ -232,8 +255,7 @@ enum NotificationSettingsBucketFixtures {
             startedAt: SnapshotFixtures.fixedNow.addingTimeInterval(elapsedSeconds),
             hidesTitleOnLockScreen: hidesTitleOnLockScreen,
             staticElapsedText: staticElapsedText,
-            staleLabel: staleLabel,
-            accessibilityLabel: accessibilityParts.joined(separator: ", ")
+            staleLabel: staleLabel
         )
     }
 
@@ -245,6 +267,15 @@ enum NotificationSettingsBucketFixtures {
 
     static func expandedView(model: SessionActivityDisplayModel) -> some View {
         SessionLiveActivityExpandedView(model: model)
+    }
+
+    /// The widget's expanded `.bottom` region on its own: the shared view owns
+    /// the expanded island's Dynamic Type clamp and VoiceOver element.
+    static func expandedBottomView(model: SessionActivityDisplayModel) -> some View {
+        SessionLiveActivityExpandedBottomView(model: model)
+            .padding(12)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+            .background(Color(uiColor: .systemBackground))
     }
 
     /// The compact presentation is split across the island's leading and

@@ -563,19 +563,26 @@ impl SessionListStore {
                     row.updated_at_unix_ms,
                     seen_at,
                 );
+                let next_pinned = next_status.is_pinned();
                 let changed = row.running != running
                     || row.queued_prompts != queued_prompts
-                    || row.status != next_status;
+                    || row.status != next_status
+                    || row.pinned != next_pinned;
                 if changed {
                     row.running = running;
                     row.queued_prompts = queued_prompts;
                     row.status = next_status;
+                    // `pinned` is a projection of the status; a live status
+                    // transition must keep the row in the section its badge
+                    // names, and Core's active-first ordering reads this flag.
+                    row.pinned = next_pinned;
                 }
                 let updated = row.clone();
                 if let Some(inventory) = self.inventory.get_mut(session_id) {
                     inventory.running = updated.running;
                     inventory.queued_prompts = updated.queued_prompts;
                     inventory.status = updated.status;
+                    inventory.pinned = updated.pinned;
                 }
                 changed
             })
@@ -1847,5 +1854,82 @@ mod tests {
             SessionConnectionPresentation::Connecting
         );
         assert_eq!(store.snapshot().rows.len(), 1);
+    }
+
+    #[test]
+    fn live_status_sync_recomputes_the_pinned_flag_and_active_order() {
+        let mut store = SessionListStore::default();
+        let token = store.begin_load("host");
+        store.apply_page(
+            token,
+            "host",
+            &list(
+                vec![
+                    summary("a", "/work/one", 10, false),
+                    summary("b", "/work/two", 20, false),
+                ],
+                "remote",
+                true,
+            ),
+            &HashMap::new(),
+            &[agent("agent", "DSH", true)],
+            false,
+        );
+        // Both rows start idle and unpinned, newest first.
+        assert_eq!(
+            store
+                .snapshot()
+                .rows
+                .iter()
+                .map(|row| (row.session_id.as_str(), row.pinned))
+                .collect::<Vec<_>>(),
+            vec![("b", false), ("a", false)]
+        );
+
+        // A live State event for the open idle session starts a turn. The row
+        // joins the pinned active section and Core's order puts it first.
+        store.sync_live_status("host", "a", false, true, Some(0));
+        let snapshot = store.snapshot();
+        let running = snapshot
+            .rows
+            .iter()
+            .find(|row| row.session_id == "a")
+            .expect("row a");
+        assert_eq!(running.status, SessionStatus::Running);
+        assert!(
+            running.pinned,
+            "a row that starts running belongs to the pinned active section"
+        );
+        assert_eq!(
+            snapshot.rows[0].session_id, "a",
+            "Core's row order puts the running row first"
+        );
+
+        // The turn ends: the row leaves the pinned active section.
+        store.sync_live_status("host", "a", false, false, Some(0));
+        let snapshot = store.snapshot();
+        let idle = snapshot
+            .rows
+            .iter()
+            .find(|row| row.session_id == "a")
+            .expect("row a");
+        assert_eq!(idle.status, SessionStatus::Idle);
+        assert!(!idle.pinned, "an idle row leaves the pinned active section");
+        assert_eq!(snapshot.rows[0].session_id, "b");
+
+        // A pending confirmation pins a row the same way a live turn does.
+        store.sync_live_status("host", "b", true, false, Some(0));
+        let snapshot = store.snapshot();
+        let confirming = snapshot
+            .rows
+            .iter()
+            .find(|row| row.session_id == "b")
+            .expect("row b");
+        assert_eq!(confirming.status, SessionStatus::NeedsConfirmation);
+        assert!(
+            confirming.pinned,
+            "a row waiting for confirmation belongs to the pinned active section"
+        );
+        assert_eq!(snapshot.rows[0].session_id, "b");
     }
 }

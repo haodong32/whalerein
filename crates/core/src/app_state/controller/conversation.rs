@@ -1,6 +1,7 @@
 //! Drafts, session list, conversation observation, history, send, queue, approvals and questions.
 
 use super::*;
+use crate::app_state::stores::conversation::command_status;
 use crate::app_state::stores::op_fence::OpToken;
 
 /// Extra bookkeeping a resend carries through the shared send pipeline.
@@ -10,6 +11,36 @@ struct ResendRequest {
     /// Whether the Agent was running when the resend started. A queued resend
     /// discards the stale row only while the original turn still runs.
     was_running: bool,
+}
+
+/// Outcome of applying one send proof while the user may have switched
+/// conversations.
+enum SendProofOutcome {
+    /// The receipt settled the currently open conversation.
+    Applied {
+        status: AppCommandStatus,
+        claimed: bool,
+        generation: u64,
+    },
+    /// The submitting conversation is not the open one; only a carried
+    /// deferred stop was claimed for its captured session.
+    Carried { generation: u64 },
+}
+
+/// Outcome of applying one recovered-send proof while the user may have
+/// switched conversations.
+enum FollowProofOutcome {
+    /// The recovered receipt settled the currently open conversation.
+    Applied {
+        status: AppCommandStatus,
+        command_id: Option<String>,
+        message_id: Option<String>,
+        claimed: bool,
+        generation: u64,
+    },
+    /// The submitting conversation is not the open one; only a carried
+    /// deferred stop was claimed for its captured session.
+    Carried { generation: u64 },
 }
 
 pub(super) fn command_handle_failure(handle: &CommandHandle) -> Option<AppError> {
@@ -589,8 +620,38 @@ impl AppController {
         generation: u64,
         result: SendFollowResult,
     ) -> AppResult<()> {
+        let accepted = result.receipt.as_ref().is_some_and(|receipt| {
+            matches!(
+                command_status(receipt.status),
+                AppCommandStatus::Accepted | AppCommandStatus::Settled
+            )
+        });
         let (settled, snapshots) = self.shared.mutate(|state| {
             if !state.conversation.is_current(generation, session) {
+                // The user switched while the recovered receipt was in flight.
+                // A stop carried for the submitting session still owns this
+                // proof; use its current generation when it is open again.
+                if accepted
+                    && state.conversation.take_carried_deferred_stop(
+                        session,
+                        None,
+                        Some(&result.operation_id),
+                    )
+                {
+                    let generation = if state.conversation.session() == Some(session) {
+                        state.conversation.generation()
+                    } else {
+                        generation
+                    };
+                    return Some(FollowProofOutcome::Carried { generation });
+                }
+                if !accepted {
+                    state.conversation.discard_carried_deferred_stop(
+                        session,
+                        None,
+                        Some(&result.operation_id),
+                    );
+                }
                 return None;
             }
             if let Some(receipt) = result.receipt.as_ref() {
@@ -611,30 +672,55 @@ impl AppController {
             let status = state.conversation.command_status();
             // The recovered receipt can be the proof that arms the stop; claim
             // it in the same transition so no other proof path can also claim.
-            let claimed = state.conversation.claim_deferred_interrupt();
-            Some((
+            // A conversation reopened while the receipt was in flight has no
+            // transient send row left, so its carried stop is matched by the
+            // durable operation identity.
+            let claimed = state.conversation.claim_deferred_interrupt()
+                || (accepted
+                    && state.conversation.take_carried_deferred_stop(
+                        session,
+                        None,
+                        Some(&result.operation_id),
+                    ));
+            Some(FollowProofOutcome::Applied {
                 status,
-                command.command_id,
-                command.message_id,
+                command_id: command.command_id,
+                message_id: command.message_id,
                 claimed,
-                state.conversation.generation(),
-            ))
+                generation: state.conversation.generation(),
+            })
         });
-        if let Some((status, command_id, message_id, claimed, current_generation)) = settled {
-            self.shared.publish(
-                snapshots,
-                vec![LiveDelta::CommandSettled {
-                    session: session.clone(),
-                    status,
-                    command_id,
-                    message_id,
-                }],
-            );
-            if claimed {
+        match settled {
+            Some(FollowProofOutcome::Applied {
+                status,
+                command_id,
+                message_id,
+                claimed,
+                generation: current_generation,
+            }) => {
+                self.shared.publish(
+                    snapshots,
+                    vec![LiveDelta::CommandSettled {
+                        session: session.clone(),
+                        status,
+                        command_id,
+                        message_id,
+                    }],
+                );
+                if claimed {
+                    let _ = self
+                        .dispatch_deferred_interrupt(session, current_generation)
+                        .await;
+                }
+            }
+            Some(FollowProofOutcome::Carried {
+                generation: current_generation,
+            }) => {
                 let _ = self
                     .dispatch_deferred_interrupt(session, current_generation)
                     .await;
             }
+            None => {}
         }
         Ok(())
     }
@@ -679,8 +765,7 @@ impl AppController {
     /// running, otherwise the idle policy.
     pub(super) async fn resend_message(&self, text: &str, item_id: Option<&str>) -> AppResult<()> {
         let (session, generation) = self.session_scope()?;
-        let text = text.trim();
-        if text.is_empty() {
+        if text.trim().is_empty() {
             return Err(AppError::new(ErrorCode::InvalidInput));
         }
         let (capabilities, running) = self.capabilities();
@@ -781,59 +866,104 @@ impl AppController {
                         None
                     }
                 });
+                let accepted = matches!(
+                    command_status(handle.status),
+                    AppCommandStatus::Accepted | AppCommandStatus::Settled
+                );
                 let (result, snapshots) = self.shared.mutate(|state| {
-                    if state.conversation.session() != Some(session)
-                        || !state.conversation.accepts_send_receipt(&client_id)
+                    if state.conversation.session() == Some(session)
+                        && state.conversation.accepts_send_receipt(&client_id)
                     {
-                        return None;
-                    }
-                    state.conversation.apply_send_receipt(&client_id, &handle);
-                    if let Some(item_id) = discard_after_accept {
+                        state.conversation.apply_send_receipt(&client_id, &handle);
+                        if let Some(item_id) = discard_after_accept {
+                            let status = state.conversation.command_status();
+                            if matches!(
+                                status,
+                                AppCommandStatus::Accepted | AppCommandStatus::Settled
+                            ) && state.conversation.is_local_failed_item(item_id)
+                            {
+                                state.conversation.discard_local_item(item_id);
+                            }
+                        }
+                        // Capture the receipt settlement before the claim, because
+                        // `begin_interrupt` resets the command banner to
+                        // `Submitted` while the interrupt RPC is in flight.
                         let status = state.conversation.command_status();
-                        if matches!(
+                        // The accepted receipt is the proof; claim the deferred
+                        // stop in the same transition as the receipt application.
+                        let claimed = state.conversation.claim_deferred_interrupt();
+                        let conv = state.conversation.snapshot();
+                        super::sync_session_list_from_conversation(state, session, &conv);
+                        return Some(SendProofOutcome::Applied {
                             status,
-                            AppCommandStatus::Accepted | AppCommandStatus::Settled
-                        ) && state.conversation.is_local_failed_item(item_id)
-                        {
-                            state.conversation.discard_local_item(item_id);
+                            claimed,
+                            generation: state.conversation.generation(),
+                        });
+                    }
+                    // The user switched conversations while this send was in
+                    // flight. The receipt cannot settle the newly open
+                    // conversation, but a stop armed for the submitting one
+                    // still owns this proof.
+                    if accepted
+                        && state.conversation.take_carried_deferred_stop(
+                            session,
+                            Some(&client_id),
+                            None,
+                        )
+                    {
+                        let generation = if state.conversation.session() == Some(session) {
+                            state.conversation.generation()
+                        } else {
+                            generation
+                        };
+                        return Some(SendProofOutcome::Carried { generation });
+                    }
+                    if !accepted {
+                        state.conversation.discard_carried_deferred_stop(
+                            session,
+                            Some(&client_id),
+                            None,
+                        );
+                    }
+                    None
+                });
+                match result {
+                    Some(SendProofOutcome::Applied {
+                        status,
+                        claimed,
+                        generation: current_generation,
+                    }) => {
+                        // The deferred dispatch keeps the captured target; clone
+                        // the session before moving it into the settled delta.
+                        self.shared.publish(
+                            snapshots,
+                            vec![LiveDelta::CommandSettled {
+                                session: session.clone(),
+                                status,
+                                command_id: Some(handle.command_id.clone()),
+                                message_id: handle.message_id.clone(),
+                            }],
+                        );
+                        if claimed {
+                            let _ = self
+                                .dispatch_deferred_interrupt(session, current_generation)
+                                .await;
+                        } else if delivery == AppDeliveryChoice::Queue && can_read_queue {
+                            let _ = self.refresh_queue().await;
                         }
                     }
-                    // Capture the receipt settlement before the claim, because
-                    // `begin_interrupt` resets the command banner to
-                    // `Submitted` while the interrupt RPC is in flight.
-                    let status = state.conversation.command_status();
-                    // The accepted receipt is the proof; claim the deferred
-                    // stop in the same transition as the receipt application.
-                    let claimed = state.conversation.claim_deferred_interrupt();
-                    let conv = state.conversation.snapshot();
-                    super::sync_session_list_from_conversation(state, session, &conv);
-                    Some((status, claimed, state.conversation.generation()))
-                });
-                let mut should_interrupt = false;
-                let mut deferred_generation = None;
-                if let Some((status, claimed, current_generation)) = result {
-                    should_interrupt = claimed;
-                    deferred_generation = Some(current_generation);
-                    // The deferred dispatch keeps the captured target; clone
-                    // the session before moving it into the settled delta.
-                    self.shared.publish(
-                        snapshots,
-                        vec![LiveDelta::CommandSettled {
-                            session: session.clone(),
-                            status,
-                            command_id: Some(handle.command_id.clone()),
-                            message_id: handle.message_id.clone(),
-                        }],
-                    );
-                }
-                if should_interrupt {
-                    if let Some(current_generation) = deferred_generation {
+                    Some(SendProofOutcome::Carried {
+                        generation: current_generation,
+                    }) => {
                         let _ = self
                             .dispatch_deferred_interrupt(session, current_generation)
                             .await;
                     }
-                } else if delivery == AppDeliveryChoice::Queue && can_read_queue {
-                    let _ = self.refresh_queue().await;
+                    None => {
+                        if delivery == AppDeliveryChoice::Queue && can_read_queue {
+                            let _ = self.refresh_queue().await;
+                        }
+                    }
                 }
                 Ok(())
             }
@@ -845,6 +975,14 @@ impl AppController {
                 // command banner in Submitted forever.
                 let (converged, snapshots) = self.shared.mutate(|state| {
                     if state.conversation.session() != Some(session) {
+                        // The user switched while the command lane was in
+                        // flight; a carried stop belongs to this failed proof's
+                        // own conversation, not the newly open one.
+                        state.conversation.discard_carried_deferred_stop(
+                            session,
+                            Some(&client_id),
+                            None,
+                        );
                         return None;
                     }
                     if !state
@@ -855,10 +993,19 @@ impl AppController {
                     }
                     // The live commit proves the send; claim any deferred stop
                     // it carries in the same transition.
-                    let claimed = state.conversation.claim_deferred_interrupt();
+                    // A conversation reopened while the send was in flight has
+                    // no transient send row left, so its carried stop is
+                    // matched by the client identity.
+                    let claimed = state.conversation.claim_deferred_interrupt()
+                        || state.conversation.take_carried_deferred_stop(
+                            session,
+                            Some(&client_id),
+                            None,
+                        );
                     let conv = state.conversation.snapshot();
                     super::sync_session_list_from_conversation(state, session, &conv);
-                    Some((claimed, state.conversation.generation()))
+                    let generation = state.conversation.generation();
+                    Some((claimed, generation))
                 });
                 if let Some((claimed, current_generation)) = converged {
                     self.shared.publish(snapshots, Vec::new());
@@ -884,6 +1031,14 @@ impl AppController {
                 };
                 let error = AppError::from(error);
                 let restore = self.shared.mutate_mut(|state| {
+                    // A non-converged failure cannot consume a stop; drop any
+                    // carried stop for this submission so a later proof cannot
+                    // claim it.
+                    state.conversation.discard_carried_deferred_stop(
+                        session,
+                        Some(&client_id),
+                        None,
+                    );
                     // A pause bumps the open generation while keeping the same
                     // conversation and its optimistic send; settle that send
                     // against the same open session. A close/reopen resets

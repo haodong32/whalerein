@@ -213,20 +213,53 @@ pub(super) struct PushState {
     live_activity: Option<DesiredLiveActivity>,
     #[serde(default)]
     live_activity_pending: bool,
+    /// Failure code of the alert-registration leg, cleared when a newer alert
+    /// intent replaces it or the leg settles.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    last_error_code: Option<String>,
+    registration_error: Option<String>,
+    /// Failure code of the Live Activity leg, independent of alert delivery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    live_activity_error: Option<String>,
     /// Account scope (`issuer\nsubject\nworkspace`) the journal belongs to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     account_scope: Option<String>,
 }
 
 impl PushState {
-    /// Stamp the journal with the account scope that owns it.
-    pub(super) fn set_account_scope(&mut self, scope: String) {
-        if self.account_scope.as_deref() != Some(scope.as_str()) {
-            self.account_scope = Some(scope);
-            self.bump();
+    /// Reconcile the retained journal with a fresh App session.
+    ///
+    /// A registration confirmed under an earlier session cannot be assumed to
+    /// still exist on Cloud: a workspace sign-out, account disable or session
+    /// revocation purges the workspace's push rows while this installation is
+    /// signed out. Mark every retained leg pending so the next flush
+    /// re-establishes delivery with the new credential instead of projecting
+    /// `registration_ready` for a row Cloud no longer has. A journal stamped
+    /// for another account is dropped rather than replayed under this one.
+    ///
+    /// The revision is bumped even when a leg was already pending so a stale
+    /// settlement computed under the previous session cannot clear it.
+    pub(super) fn reconcile_after_sign_in(&mut self, next_scope: &str) {
+        let previous_revision = self.revision;
+        if self
+            .account_scope
+            .as_deref()
+            .is_some_and(|scope| scope != next_scope)
+        {
+            self.clear();
+            // Keep the revision monotone so an in-flight result computed from
+            // the dropped journal can never match the re-stamped one.
+            self.revision = previous_revision;
         }
+        self.account_scope = Some(next_scope.to_owned());
+        if !self.is_empty() {
+            if self.registration.is_some() || self.registration_pending {
+                self.registration_pending = true;
+            }
+            if self.live_activity.is_some() || self.live_activity_pending {
+                self.live_activity_pending = true;
+            }
+        }
+        self.bump();
     }
 
     fn bump(&mut self) {
@@ -242,11 +275,16 @@ impl PushState {
             && !self.registration_pending
             && self.live_activity.is_none()
             && !self.live_activity_pending
+            && self.registration_error.is_none()
+            && self.live_activity_error.is_none()
     }
 }
 
 /// Content-free projection of one journal snapshot.
 fn projection(state: &PushState) -> PushRegistrationStatus {
+    let registration_ready = state.registration.is_some()
+        && !state.registration_pending
+        && state.registration_error.is_none();
     PushRegistrationStatus {
         registration: state
             .registration
@@ -269,7 +307,10 @@ fn projection(state: &PushState) -> PushRegistrationStatus {
                 },
             }),
         sync_pending: state.registration_pending || state.live_activity_pending,
-        last_error_code: state.last_error_code.clone(),
+        last_error_code: state
+            .registration_error
+            .clone()
+            .or_else(|| state.live_activity_error.clone()),
         live_activity: state
             .live_activity
             .as_ref()
@@ -279,6 +320,7 @@ fn projection(state: &PushState) -> PushRegistrationStatus {
                 has_activity_token: !binding.activity_token.is_empty(),
                 started_at_unix_ms: binding.started_at_unix_ms,
             }),
+        registration_ready,
     }
 }
 
@@ -341,11 +383,12 @@ impl AccountClient {
             let clearing = desired.is_none();
             push.registration = desired;
             push.registration_pending = true;
+            push.registration_error = None;
             if clearing {
                 push.live_activity = None;
                 push.live_activity_pending = false;
+                push.live_activity_error = None;
             }
-            push.last_error_code = None;
             push.bump();
         })
         .await?;
@@ -374,7 +417,7 @@ impl AccountClient {
             push.account_scope = Some(scope);
             push.live_activity = desired;
             push.live_activity_pending = true;
-            push.last_error_code = None;
+            push.live_activity_error = None;
             push.bump();
         })
         .await?;
@@ -451,6 +494,7 @@ impl AccountClient {
         self.mutate_push(|push| {
             push.live_activity = None;
             push.live_activity_pending = true;
+            push.live_activity_error = None;
             push.bump();
         })
         .await?;
@@ -543,25 +587,25 @@ impl AccountClient {
         match result {
             Ok(()) => {
                 state.push.registration_pending = false;
-                state.push.last_error_code = None;
+                state.push.registration_error = None;
             }
             Err(error @ (AccountError::Timeout | AccountError::Unavailable)) => {
-                state.push.last_error_code = Some(sync_error_code(&error).to_owned());
+                state.push.registration_error = Some(sync_error_code(&error).to_owned());
             }
             Err(error @ (AccountError::Unauthorized | AccountError::SessionExpired)) => {
                 // Keep the desired state so a fresh sign-in can flush it; the
                 // shell still reports that remote delivery is not ready.
-                state.push.last_error_code = Some(sync_error_code(&error).to_owned());
+                state.push.registration_error = Some(sync_error_code(&error).to_owned());
             }
             Err(error @ (AccountError::NotFound | AccountError::InvalidInput(_))) => {
                 // A definitive rejection can never converge by replaying it.
                 state.push.registration = None;
                 state.push.registration_pending = false;
-                state.push.last_error_code = Some(sync_error_code(&error).to_owned());
+                state.push.registration_error = Some(sync_error_code(&error).to_owned());
             }
             Err(error @ AccountError::Protocol) => {
                 state.push.registration_pending = false;
-                state.push.last_error_code = Some(sync_error_code(&error).to_owned());
+                state.push.registration_error = Some(sync_error_code(&error).to_owned());
             }
         }
         self.save(&state)
@@ -582,22 +626,22 @@ impl AccountClient {
         match result {
             Ok(()) => {
                 state.push.live_activity_pending = false;
-                state.push.last_error_code = None;
+                state.push.live_activity_error = None;
             }
             Err(error @ (AccountError::Timeout | AccountError::Unavailable)) => {
-                state.push.last_error_code = Some(sync_error_code(&error).to_owned());
+                state.push.live_activity_error = Some(sync_error_code(&error).to_owned());
             }
             Err(error @ (AccountError::Unauthorized | AccountError::SessionExpired)) => {
-                state.push.last_error_code = Some(sync_error_code(&error).to_owned());
+                state.push.live_activity_error = Some(sync_error_code(&error).to_owned());
             }
             Err(error @ (AccountError::NotFound | AccountError::InvalidInput(_))) => {
                 state.push.live_activity = None;
                 state.push.live_activity_pending = false;
-                state.push.last_error_code = Some(sync_error_code(&error).to_owned());
+                state.push.live_activity_error = Some(sync_error_code(&error).to_owned());
             }
             Err(error @ AccountError::Protocol) => {
                 state.push.live_activity_pending = false;
-                state.push.last_error_code = Some(sync_error_code(&error).to_owned());
+                state.push.live_activity_error = Some(sync_error_code(&error).to_owned());
             }
         }
         self.save(&state)
@@ -789,7 +833,7 @@ mod tests {
         assert_eq!(registration.device_token_fingerprint.len(), 8);
         assert!(!status.sync_pending, "204 settles the journal");
         assert!(status.last_error_code.is_none());
-        assert!(status.registration_ready());
+        assert!(status.registration_ready);
         assert_eq!(counter.load(Ordering::SeqCst), 1);
 
         // The projection never carries the token.
@@ -802,7 +846,7 @@ mod tests {
             .set_push_registration("device-1", Some(push_input(&token("cd"))))
             .await
             .unwrap();
-        assert!(status.registration_ready());
+        assert!(status.registration_ready);
         assert_eq!(counter.load(Ordering::SeqCst), 2);
     }
 
@@ -819,7 +863,7 @@ mod tests {
         assert!(status.registration.is_some());
         assert!(status.sync_pending);
         assert_eq!(status.last_error_code.as_deref(), Some("unavailable"));
-        assert!(!status.registration_ready());
+        assert!(!status.registration_ready);
     }
 
     #[tokio::test]
@@ -835,6 +879,22 @@ mod tests {
         assert!(status.registration.is_none());
         assert!(!status.sync_pending);
         assert_eq!(status.last_error_code.as_deref(), Some("rejected"));
+    }
+
+    #[tokio::test]
+    async fn protocol_failures_keep_the_registration_visible_but_not_ready() {
+        let server = MockServer::start(Arc::new(|_request| MockResponse::empty(426))).await;
+        let root = tempfile::tempdir().unwrap();
+        let (client, _secrets) = client_with_state(root.path(), &server).await;
+
+        let status = client
+            .set_push_registration("device-1", Some(push_input(&token("ab"))))
+            .await
+            .unwrap();
+        assert!(status.registration.is_some());
+        assert!(!status.sync_pending, "a protocol rejection settles the leg");
+        assert_eq!(status.last_error_code.as_deref(), Some("protocol"));
+        assert!(!status.registration_ready);
     }
 
     #[tokio::test]
@@ -862,7 +922,7 @@ mod tests {
         assert!(status.registration.is_none());
         assert!(!status.sync_pending);
         assert_eq!(deleted.load(Ordering::SeqCst), 1);
-        assert!(!status.registration_ready());
+        assert!(!status.registration_ready);
     }
 
     #[tokio::test]
@@ -996,7 +1056,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn account_switch_drops_a_journal_from_another_scope() {
+    async fn set_push_registration_replaces_a_foreign_scope_journal_and_flushes_it() {
         let counter = Arc::new(AtomicUsize::new(0));
         let counter_for_server = Arc::clone(&counter);
         let server = MockServer::start(Arc::new(move |_request| {
@@ -1018,7 +1078,7 @@ mod tests {
             .await
             .unwrap();
         // The new set re-stamps the journal for the current account and flushes.
-        assert!(status.registration_ready());
+        assert!(status.registration_ready);
         assert_eq!(counter.load(Ordering::SeqCst), 1);
     }
 
@@ -1064,7 +1124,7 @@ mod tests {
         assert!(status.sync_pending);
 
         let status = client.retry_push_registration("device-1").await.unwrap();
-        assert!(status.registration_ready());
+        assert!(status.registration_ready);
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
 
         // Nothing pending: no further request.
@@ -1209,5 +1269,152 @@ mod tests {
         assert!(!status.sync_pending);
         assert_eq!(counter.load(Ordering::SeqCst), 0);
         assert!(load_state(&secrets).unwrap().push.is_empty());
+    }
+
+    /// A failed Live Activity bind must not revoke the alert-registration
+    /// readiness the shell uses to suppress the local fallback notification.
+    #[tokio::test]
+    async fn live_activity_failure_keeps_alert_registration_ready() {
+        let server = MockServer::start(Arc::new(|request| {
+            if request.path.ends_with("/live-activity") {
+                MockResponse::empty(503)
+            } else {
+                MockResponse::empty(204)
+            }
+        }))
+        .await;
+        let root = tempfile::tempdir().unwrap();
+        let (client, _secrets) = client_with_state(root.path(), &server).await;
+
+        let status = client
+            .set_push_registration("device-1", Some(push_input(&token("cc"))))
+            .await
+            .unwrap();
+        assert!(status.registration_ready);
+
+        let binding = LiveActivityRegistrationInput {
+            host_id: "host-1".to_owned(),
+            route_key: "e".repeat(32),
+            activity_token: Some(token("dd")),
+            started_at_unix_ms: 1_000,
+        };
+        let status = client
+            .set_live_activity_registration("device-1", "", Some(binding))
+            .await
+            .unwrap();
+        assert!(status.registration.is_some());
+        assert!(status.sync_pending, "the Live Activity leg is pending");
+        assert_eq!(status.last_error_code.as_deref(), Some("unavailable"));
+        assert!(
+            status.registration_ready,
+            "alert delivery is still registered while only the Live Activity leg failed"
+        );
+    }
+
+    /// A successful Live Activity leg must not erase a still-failing alert
+    /// registration leg: the reported error must describe the leg that failed.
+    #[tokio::test]
+    async fn live_activity_success_does_not_erase_registration_error() {
+        let server = MockServer::start(Arc::new(|request| {
+            if request.path.ends_with("/push-token") {
+                MockResponse::empty(503)
+            } else {
+                MockResponse::empty(204)
+            }
+        }))
+        .await;
+        let root = tempfile::tempdir().unwrap();
+        let (client, _secrets) = client_with_state(root.path(), &server).await;
+
+        let status = client
+            .set_push_registration("device-1", Some(push_input(&token("ee"))))
+            .await
+            .unwrap();
+        assert!(status.sync_pending);
+        assert_eq!(status.last_error_code.as_deref(), Some("unavailable"));
+
+        let binding = LiveActivityRegistrationInput {
+            host_id: "host-1".to_owned(),
+            route_key: "f".repeat(32),
+            activity_token: Some(token("12")),
+            started_at_unix_ms: 1_000,
+        };
+        let status = client
+            .set_live_activity_registration("device-1", "", Some(binding))
+            .await
+            .unwrap();
+        assert!(status.registration.is_some());
+        assert!(status.sync_pending, "the registration leg is still pending");
+        assert_eq!(
+            status.last_error_code.as_deref(),
+            Some("unavailable"),
+            "the failing registration leg's error must survive the Live Activity success"
+        );
+        assert!(!status.registration_ready);
+    }
+
+    #[test]
+    fn sign_in_revalidation_drops_a_foreign_scope_journal_and_marks_confirmed_legs_pending() {
+        let registration = DesiredRegistration {
+            platform: "ios".to_owned(),
+            bundle_id: "com.whalerein.ios".to_owned(),
+            environment: "sandbox".to_owned(),
+            device_token: token("ab"),
+            push_to_start_token: None,
+            preferences: StoredPreferences::default(),
+        };
+        let binding = DesiredLiveActivity {
+            host_id: "host-1".to_owned(),
+            route_key: "a".repeat(32),
+            activity_token: token("cd"),
+            started_at_unix_ms: 5,
+        };
+
+        // A confirmed journal from another account is dropped, and the
+        // re-stamped revision stays ahead of the dropped one so an in-flight
+        // settlement from the old journal cannot apply to the new scope.
+        let mut foreign = PushState {
+            revision: 7,
+            registration: Some(registration.clone()),
+            registration_pending: false,
+            live_activity: Some(binding.clone()),
+            live_activity_pending: false,
+            account_scope: Some("issuer\nother\nworkspace".to_owned()),
+            ..PushState::default()
+        };
+        foreign.reconcile_after_sign_in("issuer\nsubject\nworkspace");
+        assert!(foreign.registration.is_none());
+        assert!(foreign.live_activity.is_none());
+        assert!(!foreign.registration_pending);
+        assert!(!foreign.live_activity_pending);
+        assert_eq!(
+            foreign.account_scope.as_deref(),
+            Some("issuer\nsubject\nworkspace")
+        );
+        assert_eq!(foreign.revision, 8);
+
+        // A same-scope journal keeps its desired state but both confirmed legs
+        // become pending, and an already pending leg still advances the
+        // revision.
+        let mut retained = PushState {
+            revision: 3,
+            registration: Some(registration),
+            registration_pending: false,
+            live_activity: Some(binding),
+            live_activity_pending: false,
+            account_scope: Some("issuer\nsubject\nworkspace".to_owned()),
+            ..PushState::default()
+        };
+        retained.reconcile_after_sign_in("issuer\nsubject\nworkspace");
+        assert!(retained.registration.is_some());
+        assert!(retained.live_activity.is_some());
+        assert!(retained.registration_pending);
+        assert!(retained.live_activity_pending);
+        assert_eq!(retained.revision, 4);
+        let projection = projection(&retained);
+        assert!(projection.sync_pending);
+        assert!(!projection.registration_ready);
+        retained.reconcile_after_sign_in("issuer\nsubject\nworkspace");
+        assert_eq!(retained.revision, 5);
     }
 }

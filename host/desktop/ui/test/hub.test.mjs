@@ -421,6 +421,20 @@ test('Settings and Advanced explain a Hub startup failure', async (t) => {
   );
 });
 
+test('Settings explains a lost selection on an unbound Standalone Hub', async (t) => {
+  const settings = await windowTest(t, { scenario: 'standalone-unset-error' });
+  // The Hub stays Standalone: a lost service.json must not look like the
+  // Cloud sign-in screen, and the loss must be explained even though no
+  // self-hosted server is bound.
+  await expect(settings.getByRole('heading', { name: 'Sign in to WhaleRein' })).toHaveCount(0);
+  await expect(
+    settings.getByText('No self-hosted server connected', { exact: true })
+  ).toBeVisible();
+  await expect(
+    settings.getByRole('alert').filter({ hasText: 'service settings are missing' })
+  ).toContainText('service settings are missing although this Hub has existing state.');
+});
+
 test('Settings surfaces initial source and runtime load failures with retry', async (t) => {
   const discovery = await windowTest(t, { scenario: 'discovery-error' });
   // The account/settings shell still loads; only the agents read failed.
@@ -1678,6 +1692,438 @@ test('Endpoint URL projections use the shared Rust vector table', async (t) => {
   ]);
 });
 
+test('Endpoint URL projections use the shared Standalone access-origin vector table', async (t) => {
+  // `validate_access_origin` (host/desktop/src/service.rs) and `safeOrigin`
+  // enforce one Standalone origin policy. Driving the shipped projection with
+  // the shared section pins acceptance, rejection and canonicalization, and
+  // catches the UTF-16-code-unit vs UTF-8-byte length drift the table added.
+  const vectors = JSON.parse(
+    await readFile(
+      new URL('../../../../proto/v1/endpoint_url_vectors.json', import.meta.url),
+      'utf8'
+    )
+  );
+  const page = await fixturePage(t);
+  await page.route('**/access-origin-vectors', (route) =>
+    route.fulfill({ contentType: 'text/html', body: '' })
+  );
+  await page.goto(harness.baseURL + '/access-origin-vectors');
+  const result = await page.evaluate(
+    async ({ moduleUrl, section }) => {
+      const replies = {};
+      window.__TAURI_INTERNALS__ = {
+        transformCallback() {
+          return 1;
+        },
+        async invoke(command) {
+          return replies[command];
+        }
+      };
+      const { bridge } = await import(moduleUrl);
+      const project = async (value) => {
+        replies.service_settings = {
+          mode: 'standalone',
+          cloudEnvironment: 'production',
+          standalone: {
+            accessOrigin: value,
+            displayName: 'Studio',
+            hostId: 'host-1',
+            authorityId: 'authority-1'
+          }
+        };
+        return (await bridge.serviceSettings()).standalone?.accessOrigin ?? null;
+      };
+      const accepted = [];
+      for (const value of section.accepted) accepted.push(await project(value));
+      const rejected = [];
+      for (const value of section.rejected) rejected.push(await project(value));
+      return { accepted, rejected };
+    },
+    { moduleUrl: '/' + harness.bridgeModule, section: vectors.access_origin }
+  );
+  assert.deepEqual(
+    result.accepted,
+    vectors.access_origin.accepted.map((value) => vectors.access_origin.normalized[value] ?? value)
+  );
+  assert.deepEqual(
+    result.rejected,
+    vectors.access_origin.rejected.map(() => null)
+  );
+});
+
+test('Browser mock enrollment parser follows the Rust trim and URI rules', async (t) => {
+  // The browser-only mock stands in for the native bridge in fixture runs; its
+  // parser must agree with `parse_enrollment_uri` in
+  // host/desktop/src/commands/standalone.rs. JavaScript `trim` differs from
+  // Rust `str::trim` (U+0085 vs U+FEFF), and the hand-written URI regex missed
+  // fragments, extra paths, host case and last-wins query pairs.
+  const page = await fixturePage(t);
+  await page.route('**/mock-enroll-parser', (route) =>
+    route.fulfill({ contentType: 'text/html', body: '' })
+  );
+  await page.goto(harness.baseURL + '/mock-enroll-parser');
+  const result = await page.evaluate(async (moduleUrl) => {
+    const { bridge } = await import(moduleUrl);
+    const token = 'A'.repeat(43);
+    const access = encodeURIComponent('https://access.example.test');
+    const code = (prefix = '', suffix = '', query = '') =>
+      `${prefix}whalerein://enroll?v=1&access=${access}&token=${token}${query}${suffix}`;
+    const cases = {
+      plain: code(),
+      spaced: `  ${code()}  `,
+      nelEdges: code('\u0085', '\u0085'),
+      feffPrefix: code('\uFEFF'),
+      feffSuffix: code('', '\uFEFF'),
+      fragment: code('', '#ignored'),
+      extraPath: `whalerein://enroll/extra?v=1&access=${access}&token=${token}`,
+      userinfo: `whalerein://user@enroll?v=1&access=${access}&token=${token}`,
+      upperScheme: `WHALEREIN://enroll?v=1&access=${access}&token=${token}`,
+      upperHost: `WHALEREIN://ENROLL?v=1&access=${access}&token=${token}`,
+      duplicateVersionInvalid: code('', '', '&v=2'),
+      duplicateVersionValid: `whalerein://enroll?v=2&v=1&access=${access}&token=${token}`,
+      duplicateAccessInvalid: code(
+        '',
+        '',
+        `&access=${encodeURIComponent('https://access.example.test?x=1')}`
+      ),
+      nonCanonicalToken: `whalerein://enroll?v=1&access=${access}&token=${'A'.repeat(42)}B`
+    };
+    const out = {};
+    for (const [name, raw] of Object.entries(cases)) {
+      const info = await bridge.parseStandaloneEnrollUri(raw);
+      out[name] = {
+        accessOrigin: info.accessOrigin,
+        hasToken: info.hasToken,
+        isInsecureHttp: info.isInsecureHttp,
+        isValid: info.isValid
+      };
+    }
+    return out;
+  }, '/' + harness.bridgeModule);
+  const valid = {
+    accessOrigin: 'https://access.example.test',
+    hasToken: true,
+    isInsecureHttp: false,
+    isValid: true
+  };
+  const invalid = {
+    accessOrigin: '',
+    hasToken: false,
+    isInsecureHttp: false,
+    isValid: false
+  };
+  assert.deepEqual(result, {
+    plain: valid,
+    spaced: valid,
+    nelEdges: valid,
+    feffPrefix: invalid,
+    feffSuffix: invalid,
+    fragment: valid,
+    extraPath: valid,
+    userinfo: valid,
+    upperScheme: valid,
+    upperHost: invalid,
+    duplicateVersionInvalid: invalid,
+    duplicateVersionValid: valid,
+    duplicateAccessInvalid: invalid,
+    nonCanonicalToken: invalid
+  });
+});
+
+test('Browser mock relay setter mirrors the retired native command', async (t) => {
+  // `set_standalone_relay` in host/desktop/src/commands/account.rs always
+  // refuses: the enrollment code is the only write path for a self-hosted
+  // server, and the bare `host:port` relay grammar survives only as a display
+  // projection of the persisted legacy field. The browser mock must not keep
+  // accepting a relay address that the native command rejects.
+  const page = await fixturePage(t);
+  await page.route('**/mock-relay-setter', (route) =>
+    route.fulfill({ contentType: 'text/html', body: '' })
+  );
+  await page.goto(harness.baseURL + '/mock-relay-setter');
+  const result = await page.evaluate(async (moduleUrl) => {
+    const { bridge } = await import(moduleUrl);
+    const errors = [];
+    for (const address of ['relay.example.test:8443', 'wss://relay.example.test/v1/ws']) {
+      errors.push(
+        await bridge.setStandaloneRelay(address).then(
+          () => null,
+          (error) => error.message
+        )
+      );
+    }
+    const settings = await bridge.serviceSettings();
+    return { errors, relay: settings.standaloneRelay };
+  }, '/' + harness.bridgeModule);
+  assert.deepEqual(result.errors, [
+    'Relay addresses are no longer supported. Re-enroll this Hub with a new enrollment code from your self-hosted server.',
+    'Relay addresses are no longer supported. Re-enroll this Hub with a new enrollment code from your self-hosted server.'
+  ]);
+  assert.equal(result.relay, null);
+});
+
+test('Endpoint URL projections enforce empty-port, origin-port and Rust Unicode rules', async (t) => {
+  // Rust's shared endpoint grammar (`crates/endpoint::parse_raw` and
+  // `validate_http_url`) rejects an empty port spelling (`host:`) and an
+  // explicit port 0 for every endpoint kind. WHATWG `new URL` silently drops a
+  // trailing colon, so the desktop projections must check the raw authority
+  // before normalizing, or they report values no Rust validator will accept.
+  // The same raw-input rule covers Rust's Unicode classes: a control character
+  // (C0, DEL, C1) or any Unicode White_Space character is rejected, while a
+  // format character such as U+FEFF is not whitespace to Rust and is accepted
+  // (at the edges only Rust whitespace is trimmed).
+  const page = await fixturePage(t);
+  await page.route('**/port-spelling-contract', (route) =>
+    route.fulfill({ contentType: 'text/html', body: '' })
+  );
+  await page.goto(harness.baseURL + '/port-spelling-contract');
+  const result = await page.evaluate(
+    async ({ moduleUrl, cases }) => {
+      const replies = {};
+      window.__TAURI_INTERNALS__ = {
+        transformCallback() {
+          return 1;
+        },
+        async invoke(command) {
+          return replies[command];
+        }
+      };
+      const { bridge } = await import(moduleUrl);
+
+      const signIn = [];
+      for (const value of cases.signIn) {
+        replies.sign_in_status = { state: 'waiting', url: value };
+        signIn.push((await bridge.signInStatus()).url);
+      }
+
+      const origins = [];
+      for (const value of cases.origins) {
+        replies.service_settings = {
+          mode: 'standalone',
+          cloudEnvironment: 'production',
+          standalone: {
+            accessOrigin: value,
+            displayName: 'Studio',
+            hostId: 'host-1',
+            authorityId: 'authority-1'
+          }
+        };
+        origins.push((await bridge.serviceSettings()).standalone?.accessOrigin ?? null);
+      }
+
+      const relays = [];
+      for (const value of cases.relays) {
+        replies.service_settings = { mode: 'standalone', standaloneRelay: value };
+        relays.push((await bridge.serviceSettings()).standaloneRelay);
+      }
+
+      // The enrollment reply comes from the Rust parser, so this drives the
+      // projection's own re-validation: a malformed origin must not become a
+      // usable enrollment result just because the reply claimed `isValid`.
+      const enroll = [];
+      for (const value of cases.enrollOrigins) {
+        replies.parse_standalone_enroll_uri = {
+          accessOrigin: value,
+          hasToken: true,
+          isInsecureHttp: value.startsWith('http://'),
+          isValid: true
+        };
+        const info = await bridge.parseStandaloneEnrollUri(
+          'whalerein://enroll?v=1&access=x&token=y'
+        );
+        enroll.push({ accessOrigin: info.accessOrigin, isValid: info.isValid });
+      }
+
+      return { signIn, origins, relays, enroll };
+    },
+    {
+      moduleUrl: '/' + harness.bridgeModule,
+      cases: {
+        signIn: [
+          'https://example.test',
+          'https://example.test:8443/path',
+          'https://example.test:443/path',
+          'http://127.0.0.1:18090/status',
+          'https://example.test:/path',
+          'https://example.test:',
+          'http://127.0.0.1:/status',
+          'https://example.test:0/',
+          'https://example.test/a\uFEFFb',
+          'https://example.test/path\uFEFF',
+          'https://exa\uFEFFmple.test/',
+          'https://example.test/a\u200bb',
+          '\u0085https://example.test/path',
+          'https://example.test/path\u0085',
+          '\u00a0https://example.test/path\u00a0',
+          'https://example.test/a\u0085b',
+          'https://example.test/a\u0080b',
+          'https://example.test/path\u0080',
+          '\uFEFFhttps://example.test/path',
+          'https://example.test/' + 'é'.repeat(1100)
+        ],
+        origins: [
+          'https://access.example.test',
+          'https://access.example.test/',
+          'https://access.example.test:8443',
+          'http://192.168.1.20:8080',
+          'http://127.0.0.1:8080',
+          'https://access.example.test:0',
+          'https://access.example.test:0/',
+          'https://access.example.test:/',
+          'https://access.example.test:',
+          'https://[::1]:0',
+          'https://access.example.test\u0085',
+          'https://access.example.test\uFEFF',
+          'https://access.example.test\uFEFF/',
+          'https://access.example.test/\uFEFF',
+          'https://access.example.test/\u0085',
+          '\uFEFFhttps://access.example.test',
+          'https://access.example.test?a=1',
+          'https://access.example.test#frag',
+          'https://access.example.test?',
+          'https://access.example.test#',
+          'https://access.example.test/?#',
+          'https://access.example.test/a\u0085b'
+        ],
+        relays: [
+          'wss://relay.example.test/v1/ws',
+          'wss://relay.example.test:8443/v1/ws',
+          'ws://127.0.0.1:8443/v1/ws',
+          'relay.example.test:8443',
+          'wss://relay.example.test:/v1/ws',
+          'ws://127.0.0.1:/v1/ws',
+          'relay.example.test:',
+          'ws://127.0.0.1:8443/a b',
+          'ws://127.0.0.1:8443/a\tb',
+          '\u0085wss://relay.example.test/v1/ws',
+          'wss://relay.example.test/v1/ws\u0085',
+          'wss://relay.example.test/a\u0085b',
+          'wss://relay.example.test/a\u0080b',
+          'relay.example.test:8443\u0085',
+          'relay.example.test:8443\u0080'
+        ],
+        enrollOrigins: [
+          'https://access.example.test',
+          'http://192.168.1.20:8080',
+          'https://access.example.test:/',
+          'https://access.example.test:0',
+          'https://access.example.test?x=1',
+          'https://access.example.test#frag',
+          'https://access.example.test?',
+          'https://access.example.test#',
+          'https://access.example.test\u0085',
+          'https://access.example.test/\uFEFF'
+        ]
+      }
+    }
+  );
+  assert.deepEqual(result.signIn, [
+    'https://example.test/',
+    'https://example.test:8443/path',
+    'https://example.test/path',
+    'http://127.0.0.1:18090/status',
+    null,
+    null,
+    null,
+    null,
+    'https://example.test/a%EF%BB%BFb',
+    'https://example.test/path%EF%BB%BF',
+    'https://example.test/',
+    'https://example.test/a%E2%80%8Bb',
+    'https://example.test/path',
+    'https://example.test/path',
+    'https://example.test/path',
+    null,
+    null,
+    null,
+    null,
+    null
+  ]);
+  assert.deepEqual(result.origins, [
+    'https://access.example.test',
+    'https://access.example.test',
+    'https://access.example.test:8443',
+    'http://192.168.1.20:8080',
+    'http://127.0.0.1:8080',
+    null,
+    null,
+    null,
+    null,
+    null,
+    'https://access.example.test',
+    'https://access.example.test',
+    'https://access.example.test',
+    null,
+    'https://access.example.test',
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null
+  ]);
+  assert.deepEqual(result.relays, [
+    'wss://relay.example.test/v1/ws',
+    'wss://relay.example.test:8443/v1/ws',
+    'ws://127.0.0.1:8443/v1/ws',
+    'relay.example.test:8443',
+    null,
+    null,
+    null,
+    null,
+    null,
+    'wss://relay.example.test/v1/ws',
+    'wss://relay.example.test/v1/ws',
+    null,
+    null,
+    'relay.example.test:8443',
+    null
+  ]);
+  assert.deepEqual(result.enroll, [
+    { accessOrigin: 'https://access.example.test', isValid: true },
+    { accessOrigin: 'http://192.168.1.20:8080', isValid: true },
+    { accessOrigin: '', isValid: false },
+    { accessOrigin: '', isValid: false },
+    { accessOrigin: '', isValid: false },
+    { accessOrigin: '', isValid: false },
+    { accessOrigin: '', isValid: false },
+    { accessOrigin: '', isValid: false },
+    { accessOrigin: 'https://access.example.test', isValid: true },
+    { accessOrigin: '', isValid: false }
+  ]);
+});
+
+test('Manual enrollment rejects server URLs with unusable ports', async (t) => {
+  // The browser-only mock mirrors the Rust enrollment parser; an empty port
+  // (`host:`) or explicit port 0 is rejected by `validate_access_origin`, so
+  // the manual form must not report "Server recognized" or enable Connect.
+  const page = await windowTest(t, { scenario: 'signed-out' });
+  await openEnrollDialog(page);
+  await button(page, 'Enter the URL and token manually').click();
+  const serverUrl = page.getByLabel('Server URL');
+  await page.getByLabel('Enrollment token').fill(ENROLL_TOKEN);
+  for (const invalid of [
+    'https://access.example.test:/',
+    'https://access.example.test:0',
+    'https://access.example.test?x=1',
+    'https://access.example.test#frag',
+    'https://access.example.test?',
+    'https://access.example.test#'
+  ]) {
+    await serverUrl.fill(invalid);
+    await expect(page.getByRole('alert'), `URL ${invalid}`).toHaveText(
+      'Enter a valid server URL and enrollment token.'
+    );
+    await expect(button(page, 'Connect and verify')).toBeDisabled();
+    await expect(page.getByText(/Server recognized:/)).toHaveCount(0);
+  }
+  await serverUrl.fill('https://access.example.test');
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await expect(page.getByText(/Server recognized:/)).toBeVisible();
+  await expect(button(page, 'Connect and verify')).toBeEnabled();
+});
+
 test('An expired pairing invitation can be replaced and cancelled with the keyboard', async (t) => {
   const page = await windowTest(t, { route: '/pairing', pairing: 'expired' });
   await expect(page.getByText('Invitation expired', { exact: true })).toBeVisible();
@@ -1819,6 +2265,15 @@ test('A deprecated host:port relay prompts re-enrollment in Settings, Advanced a
   await expect(settings.getByText('Older relay configuration', { exact: true })).toBeVisible();
   await expect(settings.getByText(/no longer supported/)).toBeVisible();
   await expect(settings.getByLabel('Relay address')).toHaveCount(0);
+  // A legacy relay is still an unbound Standalone selection: sharing stays
+  // paused until the owner re-enrolls, so a checked row must not look actionable.
+  await expect(
+    settings.getByText('Connect a self-hosted server to change which agents are shared.')
+  ).toBeVisible();
+  const legacyRow = settings.locator('li.agent').filter({ hasText: 'Codex · Studio Mac' });
+  await expect(legacyRow.getByRole('switch')).toBeChecked();
+  await expect(legacyRow.getByRole('switch')).toBeDisabled();
+  await expect(legacyRow).toContainText('Paused until server connected');
   await button(settings, 'Re-enroll with a new code').click();
   await expect(settings.getByRole('dialog')).toBeVisible();
   await button(settings, 'Cancel').click();

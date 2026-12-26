@@ -1182,7 +1182,7 @@ impl crate::AgentConnection for CodexConnection {
     async fn watch(
         &self,
         session: &NativeSessionId,
-        _interests: Interests,
+        interests: Interests,
     ) -> Result<WatchStream, AdapterError> {
         if !self
             .capabilities
@@ -1191,7 +1191,7 @@ impl crate::AgentConnection for CodexConnection {
             return Err(AdapterError::Unsupported);
         }
         if self.config.read_only {
-            return shared_history::watch(Arc::clone(&self.rpc), session.clone()).await;
+            return shared_history::watch(Arc::clone(&self.rpc), session.clone(), interests).await;
         }
         let mut receiver = self.state.events.subscribe();
         // Load the thread for live notifications (a listed thread may be
@@ -1210,7 +1210,8 @@ impl crate::AgentConnection for CodexConnection {
                 };
                 match event {
                     Ok(mut event) => {
-                        if !event_matches(&event, &session) {
+                        if !event_matches(&event, &session) || !interest_matches(&event, &interests)
+                        {
                             continue;
                         }
                         if let SourceEvent::HistoryBatch {
@@ -2154,6 +2155,34 @@ fn event_matches(event: &SourceEvent, session: &NativeSessionId) -> bool {
         SourceEvent::RunPhaseChanged { session: event, .. } => event == session,
         SourceEvent::QueueChanged { session: event, .. } => event == session,
         SourceEvent::Gap { scope, .. } => scope.as_str() == session.0 || scope == "codex",
+    }
+}
+
+/// Whether a watch subscriber asked for this event class. Direct embedders can
+/// observe only conversation, only approvals, only questions, or any mix;
+/// session lifecycle, queue and gap signals are view bookkeeping and always
+/// pass so a watcher can still tell that its view is stale.
+fn interest_matches(event: &SourceEvent, interests: &Interests) -> bool {
+    match event {
+        // Omission/error notices ride HistoryBatch as bookkeeping about the
+        // view itself, so a watcher with no conversation interest still sees
+        // that content was omitted or the source reported a failure.
+        SourceEvent::HistoryBatch { messages, .. } => {
+            interests.conversation || messages.iter().any(|message| message.role == "notice")
+        }
+        SourceEvent::HistoryReset { .. }
+        | SourceEvent::Live { .. }
+        | SourceEvent::RunPhaseChanged { .. } => interests.conversation,
+        SourceEvent::QuestionRequested(_)
+        | SourceEvent::QuestionResolved { .. }
+        | SourceEvent::QuestionsChanged { .. } => interests.questions,
+        SourceEvent::ApprovalRequested(_) | SourceEvent::ApprovalResolved { .. } => {
+            interests.approvals
+        }
+        SourceEvent::SessionUpserted(_)
+        | SourceEvent::SessionWithdrawn { .. }
+        | SourceEvent::QueueChanged { .. }
+        | SourceEvent::Gap { .. } => true,
     }
 }
 

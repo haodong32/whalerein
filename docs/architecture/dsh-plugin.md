@@ -41,12 +41,53 @@ connections, grants, public identities and the command journal.
 
 DSH remains authoritative for its sessions. The adapter listens to committed
 `session/event` and transient `agent/assistant-stream` independently. It emits
-normalized Messages, text deltas/resets, Attempt outcomes and state invalidations.
+normalized Messages, text deltas/resets, Attempt settlements and authoritative
+turn outcomes, and state invalidations.
 Native revision/index handling and cumulative/native block completion checks stay
 here. Source-specific fields never require Core or CLI JSON parsing.
 A committed user message can carry the same delivery ID as its send receipt.
 The adapter derives it from the native submission identity and keeps the
 canonical history message ID scoped to the history projection and position.
+
+### Turn outcomes
+
+The native `turn/end` boundary decides whether a turn completed; a per-attempt
+stream settlement does not. The adapter maps DSH 0.3
+`turn/end.data.reason.kind` as follows:
+
+| Native turn-end reason | Wire outcome | Rationale |
+| --- | --- | --- |
+| `completed` | `Ended { committed: true }` | Normal completion. |
+| `max-tokens` | `Ended { committed: true }` | The committed answer was truncated at the output-token ceiling; history already carries the `MaxOutput` notice. |
+| `error`, `aborted`, `interrupted`, `blocked`, `forked`, plugin-extended or unknown reason, absent reason | `Ended { committed: false }` | No committed successful turn. `blocked`/`forked` fail closed because the live outcome is boolean and a non-failure "blocked" state would need a wire contract change. |
+
+A bare legacy `session/interrupted` event has no completion proof and ends the
+turn non-committed. The adapter emits the authoritative turn-level `Ended`
+immediately before `RunPhaseChanged(false)`, using the last observed attempt
+identity or a deterministic turn-scoped identity when no attempt was observed
+(for example a turn that fails before its first request or a source gap drops
+the attempt identity). Hub derives `completed`/`failed` from the last `Ended`
+before `RunPhaseChanged(false)`, so this mapping is the remote alert and Live
+Activity outcome when delivered. The outcome frame uses the best-effort live
+lane; a lost failure `Ended` while the idle state arrives is still read as
+`completed` (see [Hub current limits](hub.md#current-limits)).
+
+`assistant-stream` frames settle one LLM attempt and are never the turn
+outcome. An uninterrupted committed `assistant/message` emits an attempt
+`Ended { committed: true }`; a failed `assistant/attempt` settlement may be
+retried inside the same turn and emits no turn failure; `abandoned` emits a
+non-committed attempt settlement; an unrecognized settlement or a frame outside
+an observed open turn is deferred to the turn boundary. A durable assistant
+message with `interrupted: true` settles its attempt as non-committed before
+its history batch, carries no `origin_attempt` and has its late preview chunks
+rejected; the later `turn/end` failure remains authoritative. Only
+uninterrupted assistant messages keep an `origin_attempt` association.
+
+`follow_send_operation`'s `MESSAGE_REPLY_COMMITTED` proves only that the Source
+associated the exact submission with a canonical committed message; it is not
+a turn-success claim. Clients read the typed turn phase and session alert for
+the outcome. See [Live conversation streaming](../streaming.md) and the
+[wire contract](../../proto/v1/WIRE.md#live-delivery-class).
 
 Archive state is a source fact, not a Session record field. The DSH adapter reads
 the workspace registry's `archivedSessionIds` when it lists Sessions and marks

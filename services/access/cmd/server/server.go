@@ -257,7 +257,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	// Session alerts share the node bearer and the Cloud base URL of the control
 	// client. They forward only desensitized transitions through a bounded queue,
 	// so they are built exactly when the node has a Cloud control URL.
-	sessionAlertClient, err := newSessionAlertForwarder(cfg, controlClient != nil, logger)
+	sessionAlertClient, err := newSessionAlertForwarder(cfg, controlClient != nil, logger, metrics)
 	if err != nil {
 		return fmt.Errorf("session alert forwarder: %w", err)
 	}
@@ -403,9 +403,10 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		return fmt.Errorf("relay directory: %w", err)
 	}
 
-	// Production staging adapter: exact ciphertext reservation and transfer
-	// through the deployment-selected backend. The relay blocks a reference
-	// publish until Stage returns a readable object.
+	// Production object-storage adapter: exact ciphertext reservation and
+	// transfer through the deployment-selected backend. The requests service
+	// uses it as its PayloadChecker and the object-storage worker uses it for
+	// stale-scope cleanup; the WebSocket publish path does not call Stage.
 	stager, err := relay.NewStagerWithBackend(db, storage.backend, relay.StagerConfig{
 		Enabled:     storageEnabled,
 		Backend:     cfg.Storage.Backend,
@@ -957,7 +958,7 @@ func wsAuthError(err error) error {
 // newSessionAlertForwarder builds the bounded Cloud session-alert forwarder
 // only when a Cloud control plane is configured. It shares the node bearer and
 // base URL of the control client.
-func newSessionAlertForwarder(cfg config.Config, cloudConfigured bool, logger *slog.Logger) (*alerts.Client, error) {
+func newSessionAlertForwarder(cfg config.Config, cloudConfigured bool, logger *slog.Logger, metrics *diagnostics.Metrics) (*alerts.Client, error) {
 	if !cloudConfigured {
 		return nil, nil
 	}
@@ -965,5 +966,6 @@ func newSessionAlertForwarder(cfg config.Config, cloudConfigured bool, logger *s
 		BaseURL: cfg.External.ControlURL,
 		Token:   cfg.External.NodeToken,
 		Logger:  logger,
+		Metrics: metrics,
 	})
 }

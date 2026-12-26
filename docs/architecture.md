@@ -13,7 +13,7 @@ flowchart LR
     Core -->|HTTPS commands, recovery and objects| Access["Go Access"]
     Access --> DB[(Node-local SQLite)]
     Access <-->|WebSocket channels| Hub["Hub Host (host/hub)"]
-    Access <-->|WebSocket queries, replies, control and previews| Core
+    Access <-->|WebSocket queries, replies, control and device live| Core
     Hub -->|0600 UDS / Pipe JSON-RPC| DSH["DSH + @whalerein/dsh-app-server"]
     Hub -->|0600 UDS / stdio JSON-RPC| Codex["Codex App Server"]
 ```
@@ -137,8 +137,13 @@ Result:  Host --WS host result--> Access/SQLite --HTTPS result read--> Core
 Query:   Core --WS device query--> Access --WS host request--> Host
 Reply:   Host --WS host result--> Access --WS device reply--> Core
 Event:   Host --WS host event--> Access --WS device event--> Core
-Preview: Host --WS host live--> Access --WS device live--> Core
+Preview: Host --WS device/{id}/live (direct, best effort)--> Access --WS device/{id}/live--> Core
 ```
+
+Previews are published directly by the Host on the granted Device's `/live`
+channel and are never relayed on the retired Host `.../live` channel or the
+control `event` lane; Access authorizes and delivers them best effort without a
+durable copy (see [WIRE](../proto/v1/WIRE.md#live-delivery-class)).
 
 After pairing, hybrid SIGMA-I handshakes and session queries use the WebSocket query lane;
 durable commands use the device request channels (`command`, `heartbeat`,

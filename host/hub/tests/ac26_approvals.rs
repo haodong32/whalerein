@@ -656,3 +656,68 @@ async fn ac26_same_native_question_id_on_two_instances_stays_distinct() {
     );
     assert_eq!(fixture.adapter.answer_count("reg-b"), 1);
 }
+
+/// The legacy question fallback (an adapter that reports a legacy question
+/// list but no native batch inventory) reads pending facts from the alias
+/// store. A question resolved natively on the desktop is no longer pending for
+/// `sessions_needing_confirmation`, the alert derivation, or dispatch; it must
+/// not keep listing as an open, answerable batch or resolve by public id.
+#[tokio::test]
+async fn ac26_natively_resolved_legacy_question_is_no_longer_pending() {
+    use whalerein_hub::{HubError, RoutedEvent};
+
+    let spec = SyntheticInstanceSpec::new("reg-a", "Instance A", "fp-a", isolated_store())
+        .with_send()
+        .with_session(session("native-shared", "Session", true, true, None))
+        .with_question(question_fixture("question-1", "native-shared", "q-guard"));
+    let fixture = fixture(vec![spec]).await;
+    let instance = attach_shared(&fixture, "reg-a").await;
+    let session = session_id(
+        &fixture
+            .hub
+            .sessions(&device(PHONE), &instance.public_id)
+            .expect("sessions"),
+    );
+    let mut events = watch_session(&fixture.hub, &device(PHONE), &session).await;
+    fixture.adapter.emit(
+        "reg-a",
+        SourceEvent::QuestionRequested(question_fixture("question-1", "native-shared", "q-guard")),
+    );
+    let question = next_question(&mut events).await;
+    let pending = fixture
+        .hub
+        .questions(&device(PHONE), Some(&session))
+        .expect("pending questions");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].question_id, question.question_id);
+
+    // The desktop resolves the native question; no device answered it.
+    fixture.adapter.emit(
+        "reg-a",
+        SourceEvent::QuestionResolved {
+            native_id: "question-1".into(),
+        },
+    );
+    match next_event(&mut events, Duration::from_secs(2)).await {
+        Some(RoutedEvent::QuestionResolved { question: resolved }) => {
+            assert_eq!(resolved, question.question_id)
+        }
+        other => panic!("resolved question event: {other:?}"),
+    }
+
+    let pending = fixture
+        .hub
+        .questions(&device(PHONE), Some(&session))
+        .expect("pending questions");
+    assert!(
+        pending.is_empty(),
+        "a natively resolved question must not list as pending: {pending:?}"
+    );
+    assert!(
+        matches!(
+            fixture.hub.question(&device(PHONE), &question.question_id),
+            Err(HubError::QuestionNotFound)
+        ),
+        "a natively resolved question must not resolve by public id"
+    );
+}

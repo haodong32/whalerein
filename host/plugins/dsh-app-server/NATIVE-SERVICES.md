@@ -26,6 +26,23 @@ different wire contract.
 | Question | `user-questions/request(request, next)` exposes the open request, with optional `wait: { callId, timed }`. `userQuestions.attachWait(agent, callId, signal)` yields the remaining duration for a timed foreground question. `projections({ sessionId }, signal).values.userQuestions` supplies unresolved continued calls and committed answers. `userQuestions.answer(agent, callId, { answers })` returns whether the reply entered the live root inbox. The cancellation RPC applies to an open request. Continued questions remain in the native inbox. |
 | Attachment | `attachments.readImage(ref, signal?)` returns a stored reference and `Uint8Array` bytes. `attachments.readFileStream(ref, signal?)` returns an `AsyncIterable<Uint8Array>`. Images use the durable `attachmentId`, media type, byte size, width and height. Files use `attachmentId`, name and byte size. |
 
+## Turn outcome
+
+`turn/end` carries the authoritative turn outcome in `data.reason`. DSH 0.3
+`TurnEndReasonMap` values are `completed`, `max-tokens`, `blocked` (pre-step
+rejection), `error`, `aborted`, `interrupted` (crash-orphan closer) and `forked`
+(fork-boundary closer); plugins may extend the union. A bare legacy
+`session/interrupted` event is also a turn boundary but has no completion proof.
+
+`max-tokens` is a committed answer truncated at the output ceiling.
+`assistant-stream` `end` frames settle one LLM attempt only: a committed
+durable `assistant/message` or `assistant/attempt`, or `abandoned` when the
+append failed. A failed attempt can be retried inside the same turn, so the
+adapter keeps `turn/end` authoritative: `completed` and `max-tokens` end
+committed, while `blocked`, `forked`, `error`, `aborted`, `interrupted`,
+unknown/absent reasons end non-committed. See
+[DSH adapter turn outcomes](../../../docs/architecture/dsh-plugin.md#turn-outcomes).
+
 ## Error mapping
 
 DSH 0.3 reports definite request rejections with native codes. The App Server

@@ -276,6 +276,159 @@ async fn interrupted_connect_after_pairing_commit_reports_the_pairing() {
     assert!(!message.contains("Nothing was sent"), "{message}");
 }
 
+/// Pair one Standalone profile, drop its chosen default Host so a session
+/// selector has to fall back to the Host directory, and make that directory
+/// read wait before answering. `hosts_queries` is reset so a caller can observe
+/// when the CLI actually reached the delayed network read.
+#[cfg(unix)]
+fn paired_with_slow_host_directory(
+    delay: Duration,
+) -> (
+    tokio::runtime::Runtime,
+    tempfile::TempDir,
+    PathBuf,
+    whalerein_core::api::test_support::FakeAccess,
+) {
+    use whalerein_core::api::test_support::FakeAccess;
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let access = runtime.block_on(FakeAccess::start());
+    let temp = tempfile::tempdir().unwrap();
+    let config = selected(temp.path(), "standalone");
+    let mut pairing = invocation(&config)
+        .args(["--yes", "host", "connect", "--invite-stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    pairing
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(access.pairing_uri().as_bytes())
+        .unwrap();
+    let paired = pairing.wait_with_output().unwrap();
+    assert_eq!(paired.status.code(), Some(0), "{paired:?}");
+
+    // The profile keeps its Host authorization; only the chosen default is
+    // absent, so resolution must list the Host directory to select the Host.
+    std::fs::remove_file(temp.path().join("instance/state/default-host.json")).unwrap();
+    {
+        let mut host = access.host.lock().unwrap();
+        host.hosts_delay_ms = delay.as_millis() as u64;
+        host.hosts_queries = 0;
+        host.sessions = vec![whalerein_proto::SessionSummary {
+            session_id: "session-alpha".into(),
+            title: "Alpha".into(),
+            cwd: "/work".into(),
+            updated_at_unix_ms: 1,
+            agent_available: true,
+            instance_id: "test-agent".into(),
+            ..Default::default()
+        }];
+    }
+    (runtime, temp, config, access)
+}
+
+/// Deliver SIGINT once a pre-dispatch resolution read is in flight and require
+/// prompt, documented pre-submission cancellation. A signal that only reaches
+/// the dispatch select after the network read returns is observed here as a
+/// long buffered delay.
+#[cfg(unix)]
+fn assert_sigint_cancels_slow_resolution(
+    config: &Path,
+    access: &whalerein_core::api::test_support::FakeAccess,
+    args: &[&str],
+    expected_command: &str,
+) {
+    let mut child = invocation(config)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Wait until the command reached the delayed Host-directory read. This is
+    // the point where resolution is waiting on the network.
+    let reached = Instant::now() + Duration::from_secs(10);
+    loop {
+        if access.host.lock().unwrap().hosts_queries > 0 {
+            break;
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            let output = child.wait_with_output().unwrap();
+            panic!(
+                "command exited before resolution reached the Host directory: {status}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        assert!(
+            Instant::now() < reached,
+            "resolution never reached the Host directory read"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let signaled = Instant::now();
+    assert_eq!(
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) },
+        0
+    );
+    let deadline = signaled + Duration::from_secs(12);
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let output = child.wait_with_output().unwrap();
+            panic!(
+                "SIGINT during a slow resolution did not stop the command within 12s: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let elapsed = signaled.elapsed();
+    let output = child.wait_with_output().unwrap();
+    let value = outcome(&output, 2);
+    assert_eq!(value["command"], expected_command);
+    assert_eq!(value["error"]["code"], "cancelled");
+    let message = value["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("Nothing was sent to the Host"),
+        "{message}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "SIGINT was buffered for {elapsed:?} while resolution waited on the Host directory; \
+         a signal before submission must cancel promptly: {value}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn sigint_during_slow_session_resolution_cancels_promptly() {
+    let (_runtime, _temp, config, access) = paired_with_slow_host_directory(Duration::from_secs(8));
+    assert_sigint_cancels_slow_resolution(
+        &config,
+        &access,
+        &["session", "show", "SESSION-ALP"],
+        "session.show",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn sigint_during_slow_app_open_resolution_cancels_promptly() {
+    let (_runtime, _temp, config, access) = paired_with_slow_host_directory(Duration::from_secs(8));
+    assert_sigint_cancels_slow_resolution(
+        &config,
+        &access,
+        &["app", "open", "SESSION-ALP"],
+        "app.open",
+    );
+}
+
 #[test]
 fn fresh_cloud_status_only_reads_selected_file() {
     let temp = tempfile::tempdir().unwrap();
@@ -1627,19 +1780,28 @@ fn managed_profiles_reject_conflicting_selection_and_invalid_names() {
     let invalid = managed(&["--profile", "Bad_Name", "status"]);
     assert_eq!(outcome(&invalid, 2)["error"]["code"], "invalid_argument");
 
-    // A fresh named profile is composed before the sign-in attempt. The built-in
-    // local environment then rejects this machine's missing mkcert root, which
-    // still proves the managed profile path was created rather than reused.
-    let login = managed(&["login", "--environment", "local"]);
-    let value = outcome(&login, 2);
-    assert_eq!(value["error"]["code"], "invalid_configuration");
-    assert!(value["error"]["message"].as_str().unwrap().contains(
-        Path::new("profiles")
-            .join("local")
-            .join("config.toml")
-            .to_string_lossy()
-            .as_ref()
-    ));
+    // A fresh named profile is composed before the sign-in attempt. Point the
+    // secret store at an unusable path so the attempt stops deterministically
+    // before any network call; the created profile file still proves the
+    // managed profile path was composed rather than reused.
+    let blocked_secrets = temp.path().join("blocked-secrets");
+    std::fs::write(&blocked_secrets, b"not a directory").unwrap();
+    let login = managed(&[
+        "--secrets-dir",
+        blocked_secrets.join("nested").to_str().unwrap(),
+        "login",
+        "--environment",
+        "local",
+    ]);
+    let value = outcome(&login, 1);
+    assert_eq!(value["error"]["code"], "security_error");
+    assert!(temp
+        .path()
+        .join(".whalerein")
+        .join("profiles")
+        .join("local")
+        .join("config.toml")
+        .is_file());
 }
 
 #[test]

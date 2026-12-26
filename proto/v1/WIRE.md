@@ -179,6 +179,11 @@ host/{host_id}/device/{device_id}/reply
 host/{host_id}/device/{device_id}/live
 ```
 
+`host/{host_id}/live` is a retired spelling retained only for rejection
+compatibility: Access still parses it, but no principal may publish to it and
+nothing is delivered on it (a Host subscription to its own spelling receives
+nothing); live previews use `host/{host_id}/device/{device_id}/live`.
+
 Every channel carries exactly one complete message per WebSocket binary frame.
 There is no device ACK channel and no fragment channel: the durable command lane
 answers on the server-only `receipt`, `state` and `heartbeat-ack` channels, and
@@ -199,7 +204,7 @@ never by a second connection or a second publish path:
 | envelope | Every `WsFrame` protobuf defines one `reliable` flag bit; other flag bits are protocol errors. | - | - |
 | control | `.../request`, `.../result`, `.../event`, `.../svc/alerts`, `.../device/{device_id}/event`, `.../device/{device_id}/notice`, `.../device/{device_id}/command`, `.../device/{device_id}/read`, `.../device/{device_id}/heartbeat`, `.../device/{device_id}/receipt`, `.../device/{device_id}/state`, `.../device/{device_id}/heartbeat-ack` | reliable | Ordered and acknowledged at most once. Every delivery frame carries `FLAG_RELIABLE` and a per-connection `message_id`; the receiver ACKs it and Access drops its pending accounting entry. Access keeps no payload copy, so a lost frame is not retransmitted: recovery uses the durable application identity. A `command` submission is durably admitted before its `receipt` reply; `read` and `heartbeat` are answered on `state` and `heartbeat-ack`. |
 | query | `.../device/{device_id}/query`, `.../device/{device_id}/reply`, and the existing `.../request` / `.../result` channels while a query is admitted | reliable | Deadline-bound request/reply (`correlation` + `deadline_unix_ms` frame fields) for post-pairing SIGMA-I and session queries. Access holds one transient waiter; there is no durable request row, outbox or application acknowledgement. |
-| live | `.../live` | best effort | Fire-and-forget derived state published by the Host directly to the granted Device. A live preview may drop, coalesce or be repaired; it never enters an outbox or receipt, never uses the HTTPS reference carrier, and the final committed message supersedes it. |
+| live | `.../live` | best effort | Fire-and-forget derived state published by the Host directly to the granted Device. A live preview may drop, coalesce or be repaired; it never enters a durable outbox or receipt, never uses the HTTPS reference carrier, and the final committed message supersedes it. |
 
 Live is never used for control or query intent. Control and query are never
 carried on a `/live` channel. All classes use the same authenticated WebSocket
@@ -244,32 +249,116 @@ Device's `.../device/{device_id}/live`; the server re-checks the publisher's
 Host identity, the exact Host/Device channel and the current grant before
 delivery.
 
-Live publication never waits for an acknowledgement and never uses the ordered
-control queue. A live preview that is lost, duplicated or coalesced leaves
-derived display state incomplete; it does not affect control delivery,
-authority or committed content. The final committed message travels on the
-control path (or is read over authoritative HTTPS) and repairs or replaces the
-preview.
+By contract, live publication never waits for an acknowledgement and never uses
+the ordered control queue; the Host uses a dedicated bounded live lane, so its
+previews are never queued ahead of control frames. A live preview that is lost,
+duplicated or coalesced leaves derived display state incomplete; it
+does not affect control delivery, authority or committed content. The final
+committed message travels on the control path (or is read over authoritative
+HTTPS) and repairs or replaces the preview.
 
 ### Session alert signals
 
 `host/{host_id}/svc/alerts` is the Host-to-Access desensitized session
 transition lane. The Host derives one activity phase per managed session
 independent of any Device watch and publishes a `SessionAlertSignal` on every
-key transition: `running` is coalesced to at most one signal per 15 seconds per
-session, while `awaiting_approval`, `awaiting_question`, `completed` and
-`failed` are sent immediately, including the transition that withdraws an
-alert after a desktop user resolves the pending approval or question. The
-signal carries only the phase enum, pending count, a timestamp, `relay_version
-= 6`, and two opaque 32-lowercase-hex ids: `route_key` (deterministic, shared
-with the client Core) and `event_id` (idempotent per transition). It never
-carries message content, titles, prompts, tool names, paths or tokens.
+key transition (phase change): `awaiting_approval`, `awaiting_question`,
+`completed` and `failed` are sent immediately, including the transition that
+withdraws a pending alert after a desktop user resolves the approval or
+question while the session derives a non-idle phase. `running` is
+transition-only: a continuous turn emits one `running` signal (there is no
+periodic heartbeat), and entering `running` again within 15 seconds of the last
+`running` emission is coalesced, except a withdrawal after an attention phase,
+which is always sent. An idle session with no observed turn has no derived
+phase. The phase enum has no idle or withdrawn value, so resolving or expiring
+an attention alert in that state, or removing/unsharing the session, emits no
+withdrawal signal; a remote card then remains until another transition or the
+Cloud binding expiry. When a prior terminal phase was observed for that session,
+resolving or expiring an attention alert instead re-derives the stored terminal
+and emits it again with a fresh `event_id`, which Cloud can treat as another
+completion or failure event; suppressing that re-emission is part of the idle /
+withdrawn phase decision. The signal carries only `host_id` (equal to the
+publishing Host's verified identity), the phase enum, pending count, a
+timestamp, `relay_version = 6`, and two opaque 32-lowercase-hex ids: `route_key`
+(deterministic, shared with the client Core) and `event_id` (idempotent per
+transition). It never carries message content, titles, prompts, tool names,
+paths or tokens.
+
+`pending_count` is the Host's count of pending, unexpired approval items or
+question items for an attention phase (zero for other phases; a multi-question
+native request contributes one item per question). The client Core projection
+counts answerable question batches instead, so a multi-question batch can yield
+different remote and local counts. Aligning the derivation is an open owner
+decision; this section records the Host's current wire value.
+
+`route_key` hashes the Host fingerprint (see `alert.proto`). Hub requires a
+non-empty fingerprint and has no host-id fallback; the client Core falls back to
+the Host id when a cached Host row has no fingerprint, so a fingerprint-less
+row can derive a different key on each side. Paired Hosts carry a fingerprint.
 
 Access validates that `host_id` equals the verified Host principal, that
 `relay_version` is 6 and that both ids and the phase are well formed before it
 acknowledges the reliable publish. It then forwards the signal to Central over
-`POST /api/v1/nodes/session-alerts` through a bounded in-memory queue
-coalescing by `(host_id, route_key)` and never blocks the WebSocket data plane.
+`POST /api/v1/nodes/session-alerts` through a bounded in-memory queue and never
+blocks the WebSocket data plane. The queue bounds distinct
+`(host_id, route_key)` pairs at 256 and pending signals per pair at 8; overflow
+drops the incoming pair or evicts that pair's oldest pending signal. `running`
+and attention phases are latest-state signals and coalesce per pair (a
+`running` after an attention phase is the withdrawal and replaces the pending
+attention), while a pending terminal transition is retained ahead of any newer
+state and a newer terminal appends behind it. Attention and terminal signals are
+retried at most once on a 5xx or timeout; a 4xx is definitive; `running` is
+attempted once. The queue is volatile: on shutdown, the in-flight request
+ends (completed or cancelled) and still-pending signals are counted as dropped,
+never attempted.
+
+On the Host side, a transition observed while the transport is connected is not
+lost merely because the 512-frame control outbound queue is full or closing.
+When that queue refuses a control publish, the transport records the overflow
+as a bounded `transport_outbox_overflow` diagnostic and recycles the connection;
+the alert monitor retains the refused transition (bounded FIFO of 64, oldest
+dropped with a bounded warning), and alerts already queued in the recycled
+connection's outbox are carried to the replacement connection (bounded FIFO of
+512, oldest dropped). Carried transitions are re-published right after
+`HostReady` and before new outbound traffic; retained transitions are flushed on
+the next monitor tick before any fresh watch opens. Retained transitions queue
+behind carried ones and later transitions queue behind retained ones; the flush
+of retained transitions and a newer transition's enqueue are serialized on the
+retained queue, so per-session order is preserved even while the last retained
+signal is being flushed. Retention ends at the connection writer's write
+attempt: an alert still queued behind a failed write is returned to the carry
+buffer and re-published on the replacement connection, while the alert whose
+own write failed is at-most-once (it may have reached the socket) and is not
+retransmitted if the connection drops before its ACK (Access keeps no payload
+copy for this lane and the signal has no durable application identity). A
+signal generated while no outbox is installed (the transport is already
+disconnected) is not retained.
+The Host exposes the retention/carry handoffs and target-refresh failures in
+bounded, identifier-free counters
+(`whalerein_hub_session_alerts_total{disposition}` for `retained`, `carried`,
+`replayed` and `dropped`, plus
+`whalerein_hub_session_alert_target_refresh_failures_total`), so Access's
+`session_alert_dropped_total` is no longer the only lens; a failed eligible
+session read is logged and diagnosed as `session_alert_targets_unavailable`
+and still releases then reopens watches. On Host graceful shutdown, carried
+alerts, alerts still queued in the control outbox, alerts the connection writer
+never attempted, and the monitor-owned retained alerts (bounded at 64) are
+counted as `dropped` and reported once with a bounded
+`transport_shutdown_alerts_dropped` warning; process shutdown has no
+replacement connection, so those unsent alerts are lost. The retained buffer is
+closed under its own lock, so a transition observed after the drain is counted
+as dropped instead of being retained. An alert whose own write failed (and any
+alert already written to the socket) remains at-most-once and is not counted as
+dropped.
+
+On a reconnect, retained and carried transitions are delivered first as
+described above; the replacement connection then installs a fresh baseline
+silently, so transitions that occur while disconnected are not replayed. A
+source gap always re-baselines silently, so transitions missed during the gap
+are not replayed. A `Gap` re-baseline read that fails is retried on the monitor
+tick like the opening baseline; while a previously announced attention alert is
+pending, the recovered inputs still withdraw it instead of being installed
+silently.
 
 The Host learns the Device receive budget through the authenticated SIGMA-I
 `ChannelHello.receive`, and learns Access's own Host-to-Access budget through
@@ -712,6 +801,15 @@ budget or connection generation changes. The Host does not answer it and does
 not treat it as a business request. This is how the Host obtains the middle-hop
 budget; `ChannelHello.receive` supplies the Device budget used for preview
 splitting. A Device cannot submit `REQUEST_KIND_ACCESS_READY`.
+
+Current implementation: Access validates `HostReady.receive` against the shared
+transport relations and emits its own advertisement with a named profile and
+transfer timeout, but it does not yet retain the Host's advertised budget or
+rewrite an oversized inline body into a reference; the stock Host does not
+record `REQUEST_KIND_ACCESS_READY` and derives its result inline threshold from
+the packaged default profile. The default profiles agree, so no live failure is
+known; the hop-fit rule remains the contract. See [Access known
+gaps](../../docs/architecture/access.md#known-gaps-and-open-decisions).
 
 ### Host route attachment
 
@@ -1911,7 +2009,10 @@ range. A peer that reconnects after a transient code presents a fresh permit;
 
 Standard WebSocket codes also apply: `1002` for an unknown frame type, unknown
 flag bit or client-sent DELIVER, `1003` for a non-binary (text) message, `1009`
-for an oversize frame, and `1011` when the authority store is unavailable. A handshake without a valid permit is
+for an oversize frame, `1011` when the authority store is unavailable, and
+`1013` when a revocation or enforcement action advanced the revocation epoch
+between handshake authentication and registration (retryable; the connection
+was never subscribed). A handshake without a valid permit is
 refused with HTTP `401` before the upgrade, so no close code is sent. A handshake
 from a principal blocked by a workspace quota block is refused with HTTP `429`
 before the upgrade; the client keeps its pairing and grants and retries with
@@ -2007,12 +2108,22 @@ or the connection closes. A blocked bulk HTTPS transfer cannot stall an
 eligible small frame, and a slow consumer cannot pin memory without bound.
 
 The Host client side of the same link is deliberately asymmetric: it uses a
-512-frame outbound queue and the same 8 MiB unacknowledged-payload budget, but
-it caps that budget by bytes only (Access additionally caps unacknowledged
-deliveries at 1024). Host queue or budget exhaustion is not a wire close code:
-the Host records the link as degraded and reconnects. A full queue drops a
-live-class (best-effort) frame, while overflow of an authoritative control
-frame forces the reconnect so clients resynchronize from their watch baseline.
+512-frame control outbound queue (previews use the separate live lane described
+below) and the same 8 MiB unacknowledged-payload budget, but it caps that budget
+by bytes only (Access additionally caps unacknowledged deliveries at 1024).
+Host queue or budget exhaustion is not a wire close code:
+the Host records the link as degraded and reconnects. Overflow of an
+authoritative control frame forces the reconnect so clients resynchronize from
+their watch baseline (the session-alert lane has no watch baseline; a refused
+alert is retained and replayed as described under Session alert signals); a
+full live lane drops the oldest pending preview. The Host records the control
+overflow once as a bounded `transport_outbox_overflow` diagnostic before
+reconnecting. Other Host recycle causes (publish retry exhaustion, the
+unacknowledged byte budget, ping/writer/publish-enqueue failures and keepalive
+timeout) likewise record one bounded `transport_*` diagnostic before
+reconnecting; no wire behavior changes. An alert handed to the connection
+writer but never attempted is returned to the carry buffer and re-published on
+the replacement connection; an alert whose own write failed stays at-most-once.
 A reliable Host publish is tracked by ACK deadline and byte accounting only —
 no payload copy is retained — and an unacknowledged publish also recycles the
 connection after its bounded ACK retries.
@@ -2022,8 +2133,12 @@ connection after its bounded ACK retries.
 The live class is best effort on the dedicated `/live` channels. It is not
 ordered by the control queue, never waits for an acknowledgement, never enters a
 durable outbox or receipt and never uses the HTTPS reference carrier. A live
-send failure is a drop, not a retry. Control messages are never queued behind a
-live preview.
+send failure is a drop, not a retry. Turn-level `Ended` outcomes also travel in
+this best-effort class; a lost or dropped outcome is not retried, and the next
+authoritative state (for example an idle run phase) cannot by itself distinguish
+completion from failure. Control messages are never queued
+behind a live preview: the Host writes control frames first and routes previews
+through a dedicated bounded live lane.
 
 **Host live publication.** The Host sends each frame-sized preview as one
 best-effort `EventEnvelope` directly on the granted Device's
@@ -2032,10 +2147,16 @@ nor republishes it. The frame-fit and UTF-8-safe split rules still apply, so a
 preview above the route frame budget is split into ordered pieces before
 sending; a live preview never becomes a reference. There is no ACK wait and no
 per-watch or per-channel live serialization chain. A bounded per-connection live
-queue protects memory; when it is full the Host drops the oldest pending preview
-or coalesces text and never blocks or displaces a control or query message. If
-the connection is not ready, the preview is dropped. Previews are never sent on
-the control `event` channel.
+queue protects memory: at most 64 previews are held, a full lane drops the
+oldest pending preview, and previews are held until `HostReady` and any carried
+session alerts have been queued. The connection writer drains control first,
+so a queued preview is never written ahead of a control or query frame and
+never displaces one; a slow socket can delay a queued control frame by at most
+the one preview already being written. Previews still queued when the
+connection is recycled or shut down are discarded.
+Previews are never sent on the control `event` channel. Text deltas coalesce in
+the watch layer (40 ms window) before sealing, so the lane drops sealed frames
+oldest-first rather than re-coalescing ciphertext.
 
 The server's authorization check for that channel requires an authenticated Host
 publisher, the exact Host/Device channel and a current grant for the receiving
@@ -2213,9 +2334,12 @@ The cutover is one coordinated hard cut to epoch 6:
 - **Legacy artifact rejection.** An older Access, Host, Core, CLI, mobile build
   or channel authorization that attempts v2 framing, a removed receipt/ack channel, a retired
   epoch-4 query or preview path, an epoch-3 or epoch-4 advertisement, or the
-  retired Host `.../live` channel fails explicitly with
-  `protocol_version_incompatible` before business delivery. A mixed artifact
-  set is not a supported release.
+  retired Host `.../live` channel fails explicitly before business delivery;
+  those paths reject with `protocol_version_incompatible`. Current Access still
+  recognizes the retired `.../live` spelling at parse time and refuses a Host
+  publish to it with a `forbidden` ACK instead of `protocol_version_incompatible`;
+  whether to make that rejection a version error is an owner decision (see
+  Channels). A mixed artifact set is not a supported release.
 - **Separate application version.** The application protocol is version 1 and the relay epoch remains 6.
   The epoch is the transport cut: it changes the query ingress, removes the
   preview relay and watch renewal, and does not change the semantics of grants,
@@ -2436,21 +2560,41 @@ digest/snapshot repair.
   Each page carries `entries`, the next cursor as `next`, and the additive
   `compactedThrough` int64 watermark: the highest sequence a purge has
   permanently deleted. A node whose durable cursor is below
-  `compactedThrough`, or whose first retained entry skips past `cursor + 1`,
-  has lost a permanent revocation. It must fail closed with
+  `compactedThrough` has lost a permanent revocation. It must fail closed with
   `ErrRevocationGap`, advance neither its cursor nor its freshness timestamp,
-  and remain unavailable until it is rebuilt or re-enrolled. The page and the
-  watermark are read in one transaction, so a concurrent purge cannot hide an
-  entry without reporting the gap; a Central that predates the field omits it
-  and the node reads zero.
+  and remain unavailable until its database is rebuilt; re-enrolling while
+  retaining the database does not clear the durable sync proof. A database that
+  has never completed a sync is the one exception: cursor 0 is its initial
+  state, so it baselines at `compactedThrough` while still applying retained
+  entries (including any below the watermark), and later compactions remain
+  detectable. A previously synced cursor 0 is not exempt. Sequence continuity
+  is not a gap signal: environment-filtered pages and rolled-back sequences
+  legitimately leave unused sequence ids, so only `compactedThrough` proves a
+  loss and a first retained entry skipping past `cursor + 1` is accepted. The
+  page and the watermark are read in one transaction, so a concurrent purge
+  cannot hide an entry without reporting the gap; a Central that predates the
+  field omits it and the node reads zero.
 - **`POST /api/v1/nodes/session-alerts`**: desensitized session-transition
   forwarding. The JSON body is exactly
   `{"host_id","route_key","event_id","phase","pending_count","timestamp_unix_ms","relay_version"}`
   where `phase` is one of `running`, `awaiting_approval`, `awaiting_question`,
   `completed`, `failed`, `route_key`/`event_id` are 32 lowercase hex characters
-  and `relay_version` is 6. Any 2xx means accepted; a 4xx is a definitive drop;
-  a 5xx or timeout is retried at most once for an attention or terminal phase
-  and never for `running`. No plaintext content is carried.
+  and `relay_version` is 6. No plaintext content is carried. Any 2xx means
+  accepted. Acceptance is anchored at Central's durable `(workspace, event_id)`
+  dedupe claim: once that claim commits, Central completes the fan-out even if
+  the Access request is cancelled or times out, and a retry after acceptance is
+  an idempotent 2xx without a second fan-out. A 4xx is a definitive drop; a 5xx
+  or timeout is retried at most once for an attention or terminal phase and
+  never for `running`. Fan-out after acceptance is at-most-once with a delivery
+  attempt, not exactly-once: a process crash, an ambiguous database failure, or
+  a claim write that reaches Central's bounded claim-write budget as it commits
+  can still leave a committed claim without a fan-out; closing that needs
+  claim/delivered state. Central's APNs sender allows at most one retry for
+  `429`/`5xx` or one transport error: a `Retry-After` that fits the remaining
+  delivery budget is honored, otherwise the retry is skipped (no other backoff
+  or retry queue); `403 ExpiredProviderToken` remains one-shot by design.
+  Ordering is preserved through the Host and Access lanes only: Central does
+  not serialize fan-out per binding, so APNs delivery order is not guaranteed.
 - **`POST /api/v1/nodes/usage`**: per-workspace usage reporting. The JSON body
   carries `nodeId`, a durable random `incarnation`, a monotonic `seq`, and
   per-workspace `samples` (`workspaceId`, `meter`, `bytesIn`, `bytesOut`,

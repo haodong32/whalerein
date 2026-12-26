@@ -166,13 +166,14 @@ pub struct PushSnapshot {
     pub live_activity: Option<PushLiveActivityView>,
     /// True when Cloud push delivery is confirmed for the current session.
     /// Shells use it to suppress the local fallback notification so the same
-    /// alert is never delivered twice.
+    /// alert is never delivered twice. Only the alert-registration leg decides
+    /// it; a pending or failed Live Activity leg keeps it true.
     pub registration_ready: bool,
 }
 
 impl From<crate::api::PushRegistrationStatus> for PushSnapshot {
     fn from(value: crate::api::PushRegistrationStatus) -> Self {
-        let registration_ready = value.registration_ready();
+        let registration_ready = value.registration_ready;
         Self {
             registration: value.registration.map(Into::into),
             sync_pending: value.sync_pending,
@@ -212,6 +213,7 @@ mod tests {
                 has_activity_token: true,
                 started_at_unix_ms: 5,
             }),
+            registration_ready: true,
         };
         let snapshot: PushSnapshot = status.into();
         assert!(snapshot.registration_ready);
@@ -229,7 +231,7 @@ mod tests {
     }
 
     #[test]
-    fn pending_or_failed_sync_is_not_ready() {
+    fn conversion_preserves_alert_readiness_independently_of_live_activity_sync() {
         let base = crate::api::PushRegistrationStatus {
             registration: Some(crate::api::PushRegistrationProjection {
                 platform: "ios".to_owned(),
@@ -241,21 +243,23 @@ mod tests {
                 preferences: crate::api::PushPreferences::default(),
             }),
             sync_pending: true,
-            last_error_code: None,
+            last_error_code: Some("unavailable".to_owned()),
             live_activity: None,
+            registration_ready: true,
         };
-        let snapshot: PushSnapshot = base.clone().into();
-        assert!(!snapshot.registration_ready);
+        let snapshot: PushSnapshot = base.into();
+        assert!(
+            snapshot.registration_ready,
+            "a pending or failed Live Activity leg must not unset alert readiness"
+        );
+        assert!(snapshot.sync_pending);
+        assert_eq!(snapshot.last_error_code.as_deref(), Some("unavailable"));
 
         let snapshot: PushSnapshot = crate::api::PushRegistrationStatus {
-            sync_pending: false,
-            last_error_code: Some("unavailable".to_owned()),
-            ..base.clone()
+            registration_ready: false,
+            ..crate::api::PushRegistrationStatus::default()
         }
         .into();
-        assert!(!snapshot.registration_ready);
-
-        let snapshot: PushSnapshot = crate::api::PushRegistrationStatus::default().into();
         assert!(snapshot.registration.is_none());
         assert!(!snapshot.registration_ready);
         assert!(snapshot.last_error_code.is_none());

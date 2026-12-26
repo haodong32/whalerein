@@ -114,9 +114,24 @@ fn continuation_tokens_round_trip_and_reject_tampering() {
 
 #[test]
 fn history_sources_round_trip_through_the_wire_enum() {
-    for source in [HistorySource::Online, HistorySource::Cache] {
-        assert_eq!(HistorySource::from_wire(source.as_wire()), Some(source));
-    }
-    assert_eq!(HistorySource::from_wire(0), None);
-    assert_eq!(HistorySource::from_wire(99), None);
+    assert_eq!(
+        HistorySource::online_from_wire(HistorySource::Online.as_wire()).unwrap(),
+        HistorySource::Online
+    );
+    // A known non-online source cannot attest an online read.
+    assert_eq!(
+        HistorySource::online_from_wire(HistorySource::Cache.as_wire())
+            .unwrap_err()
+            .code(),
+        "security_error"
+    );
+    assert_eq!(
+        HistorySource::online_from_wire(0).unwrap_err().code(),
+        "security_error"
+    );
+    // An unknown value means the peer speaks a newer contract.
+    let unknown = HistorySource::online_from_wire(99).unwrap_err();
+    assert_eq!(unknown.code(), "protocol_version_incompatible");
+    assert_eq!(unknown.exit_code(), 9);
+    assert_eq!(unknown.action(), "upgrade");
 }

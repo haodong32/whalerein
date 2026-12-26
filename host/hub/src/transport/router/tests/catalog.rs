@@ -1,7 +1,7 @@
 //! Best-effort `HostCatalogChanged` broadcast: capability gating, channel
 //! coverage and restart-safe version ordering.
 
-use super::super::Outbound;
+use super::super::{Outbound, OverflowSignal};
 use super::*;
 
 /// Decrypt one Host event with the device receive key.
@@ -217,7 +217,7 @@ async fn catalog_version_advances_across_a_host_router_restart() {
     // hub state; its first broadcast must sort after the previous process's.
     let restarted = HostRouter::new(hub.clone(), "host-1", HostIdentity::generate());
     let (outbox, mut restarted_published) = tokio::sync::mpsc::channel(64);
-    restarted.set_outbox(outbox, Arc::new(tokio::sync::Notify::new()));
+    restarted.set_outbox(outbox, Arc::new(OverflowSignal::new()));
     let mut restarted_device = capable_device(&hub, "fixture-laptop", "fixture-laptop-channel");
     establish(&restarted, &mut restarted_device).await;
     // Let the restarted broadcaster subscribe before the next invalidation.
@@ -258,7 +258,7 @@ async fn a_full_outbox_catalog_hint_requests_a_reconnect_instead_of_dropping() {
             envelope: whalerein_proto::EventEnvelope::default(),
         })
         .expect("prefill the one-slot outbox");
-    let overflow = Arc::new(tokio::sync::Notify::new());
+    let overflow = Arc::new(OverflowSignal::new());
     router.set_outbox(filler_tx, Arc::clone(&overflow));
     let notified = overflow.notified();
     hub.mark_offline(&instance).expect("mark offline");

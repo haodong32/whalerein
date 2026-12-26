@@ -29,9 +29,15 @@ struct SessionLiveActivityWidget: Widget {
                         font: .system(.title2, design: .rounded, weight: .bold),
                         tint: model.phase.tint
                     )
+                    // The expanded bottom content clamps itself; the decorative
+                    // leading/trailing regions must clamp too so the live island
+                    // matches the golden composite at accessibility text sizes.
+                    .dynamicTypeSize(.xSmall ... .accessibility1)
                     .padding(.trailing, 6)
                 }
                 DynamicIslandExpandedRegion(.bottom) {
+                    // Owns the expanded island's VoiceOver label, button trait
+                    // and Dynamic Type clamp (see the shared view).
                     SessionLiveActivityExpandedBottomView(model: model)
                         .padding(.horizontal, 6)
                         .padding(.top, 2)
@@ -76,15 +82,7 @@ private enum SessionLiveActivityPresentation {
             startedAt: attributes.startedAt,
             hidesTitleOnLockScreen: attributes.hidesTitleOnLockScreen,
             staticElapsedText: nil,
-            staleLabel: staleLabel,
-            accessibilityLabel: accessibilityLabel(
-                title: attributes.title,
-                phaseLabel: phaseLabel,
-                hostLabel: attributes.hostLabel,
-                pendingLabel: pendingLabel,
-                staleLabel: staleLabel,
-                hidesTitleOnLockScreen: attributes.hidesTitleOnLockScreen
-            )
+            staleLabel: staleLabel
         )
     }
 
@@ -92,29 +90,6 @@ private enum SessionLiveActivityPresentation {
         DeepLinkRoute(
             target: .session(hostId: attributes.hostId, sessionId: attributes.sessionId)
         ).url
-    }
-
-    /// The label describes the phase and host only; the title is replaced by the
-    /// phase label in privacy mode so VoiceOver matches the visible surface.
-    private static func accessibilityLabel(
-        title: String,
-        phaseLabel: String,
-        hostLabel: String,
-        pendingLabel: String?,
-        staleLabel: String?,
-        hidesTitleOnLockScreen: Bool
-    ) -> String {
-        var parts = [hidesTitleOnLockScreen ? phaseLabel : title, phaseLabel]
-        if !hostLabel.isEmpty {
-            parts.append(hostLabel)
-        }
-        if let pendingLabel {
-            parts.append(pendingLabel)
-        }
-        if let staleLabel {
-            parts.append(staleLabel)
-        }
-        return parts.joined(separator: ", ")
     }
 
     private static func phaseLabel(for phase: SessionActivityPhaseValue) -> String {

@@ -41,6 +41,118 @@ mock fixtures. Useful query parameters: `?debug=1` (environment switch),
 `?scenario=ready|codex-setup|dsh-app-server-conflict|...`, `?owner=devices` and
 `?pairing=expired|paired|error`.
 
+## Snapshot fixtures
+
+`./repo test hub-snapshot [--record] [--only TEXT]` drives the UI fixtures
+through Playwright against Vite. The harness freezes the page clock and
+suppresses `setInterval` callbacks scheduled at ≥1 s
+(`host/desktop/ui/test/snapshots/harness.mjs`), so timer-driven states (polling
+refresh, delayed retry, ≥1 s debounce) are not exercised by Hub goldens; cover
+those in unit or browser tests. See
+[testing](../../docs/testing.md#platform-specific-tests) and
+[repository tasks](../../tools/repo/README.md).
+
+## Tray behavior
+
+- **Keep awake while sharing.** The tray item is opt-in and holds an
+  idle-system sleep assertion only while the selected service is ready (Cloud
+  signed in or Standalone server enrolled) and at least one Agent is checked and
+  shared. On macOS it is `PreventUserIdleSystemSleep` with reason "WhaleRein Hub
+  keeping host awake while sharing"; on Windows it is a process-scoped
+  `PowerRequestSystemRequired` request. Display sleep and manual sleep are
+  unaffected. Toggling the item off, signing out, unsharing or unenrolling,
+  quitting, or dropping the last shared Agent releases it; the tooltip only
+  claims `awake` while the assertion is held. A failed acquire stays inactive
+  and a later active sync retries it. The preference is saved before it is
+  applied and serialized with other config mutations, so a failed save changes
+  neither memory nor OS state.
+- **Owner notifications.** A waiting pairing claim notifies immediately and is
+  deduplicated by `claim_id`; the dedupe entry is pruned once the claim is no
+  longer waiting, so a re-request notifies again. A shared-Agent fault
+  (`conflict` or `identityUnstable`) must persist for 2.5 s before one
+  notification is posted per episode; it re-arms after recovery or unshare, and
+  a change of fault class restarts the debounce. When macOS notification
+  permission is denied or unsupported, the answer is cached for the run and no
+  banner appears.
+- **Reopen routing.** Reopening the app while a pairing claim waits routes to
+  the Pairing window; otherwise it opens Settings.
+
+## Damaged state and startup errors
+
+Hub preserves owner-local state on damage instead of silently regenerating it:
+
+- `installation-id` is written atomically. An unreadable, empty or non-UTF-8
+  file is reported rather than replaced: the startup error names the file and
+  offers the two recovery choices, restore it from backup or remove it to start
+  with a new Host identity (existing Cloud sign-in and pairings do not carry
+  over).
+- `host-identity-seed-v1` is likewise preserved; restore it from backup before
+  retrying. Removing it changes the Host identity.
+- An older `service.json` remains a re-enrollment hint; a corrupt Cloud
+  route-generation counter fails closed and is not overwritten.
+
+Startup failures that can be represented without aborting Tauri setup (a damaged
+identity file, an unusable state directory, an unbound authority, or an initial
+Hub bind/save failure) are published through `ServiceSettings.error` and the
+runtime's startup error. An interactive launch opens Settings on that error;
+`--autostart` keeps the tray available so the owner can open Settings. The
+persisted service selection stays visible instead of falling back to the Cloud
+sign-in screen.
+
+**Sign-out ordering.** Sign-out deletes the stored Cloud credential before
+clearing the in-memory account/session, stopping transport or requesting remote
+Host disable. If the OS credential store refuses deletion, sign-out returns the
+Keychain error with account, transport, pairing and remote enrollment untouched,
+so the owner stays signed in and can retry after unlocking the store. A failed
+remote disable after a successful local clear still shows a native warning.
+
+## URL and origin validation
+
+Standalone server addresses and sign-in URLs use the shared Rust endpoint
+grammar; the desktop UI projections mirror the same raw-input rules so the UI
+cannot display or submit a value the backend rejects.
+`proto/v1/endpoint_url_vectors.json` is the shared accepted/rejected corpus for
+its `origin`, `hub_origin`, `access_origin`, `openable` and `relay` sections.
+The desktop Host drives `validate_access_origin` from the `access_origin`
+section and the desktop UI drives `safeOrigin` from the same entries, so the
+two sides cannot drift silently.
+
+- `validate_access_origin` (`host/desktop/src/service.rs`) accepts one absolute
+  `http(s)` origin. After Rust `str::trim` it rejects an empty value, a trimmed
+  raw value longer than 2048 UTF-8 bytes, non-http(s) schemes, credentials, a
+  missing or backslash-ambiguous authority, an empty port (`host:`), port 0 or
+  out-of-range ports, any embedded control (C0/DEL/C1) or Unicode White_Space, a
+  path other than `/`, and any query or fragment including a bare `?` or `#`.
+  Plain HTTP is accepted for Standalone; the default port is stripped and the
+  normalized `scheme://host[:port]` is returned.
+- `safeHttpUrl` (sign-in/opener in
+  `host/desktop/ui/src/lib/bridge.project.ts`) trims Rust whitespace, rejects
+  embedded controls/whitespace, credentials and empty ports, bounds the trimmed
+  value to 2048 UTF-8 bytes, requires HTTPS except for `http://127.0.0.1`, and
+  allows paths/queries/fragments.
+- `safeOrigin` (Standalone `accessOrigin`) applies the same trim and predicate,
+  bounds the trimmed raw value to 2048 UTF-8 bytes (not UTF-16 code units),
+  rejects credentials, empty ports, port 0 and non-service ports, requires path
+  `/`, and rejects any query/fragment including present-but-empty `?`/`#`
+  (WHATWG `search`/`hash` are empty for those), matching
+  `validate_access_origin`.
+- `isRelayAddress` rejects controls/whitespace across the whole value (not only
+  the authority), empty ports and credentials; plaintext `ws://` is accepted
+  only for loopback addresses. Its bare `host:port` branch is a display helper
+  with no Rust counterpart: the persisted legacy relay field is display-only
+  and `set_standalone_relay` is refused, and the browser mock's
+  `setStandaloneRelay` mirrors that refusal.
+- `is_local_network_host` (`crates/endpoint`) treats a single trailing dot as
+  the RFC 1034 absolute spelling of the same DNS name, so `localhost.` and
+  `macbook.local.` get the local-network timeout guidance like their dotless
+  spellings. That is a diagnostic classification only; `is_loopback_host` stays
+  the literal alias set, so plaintext transport to `localhost.` remains refused.
+
+Known parity limits: `origin` and `hub_origin` vectors are Rust-only because
+Cloud/Hub origin policy differs from Standalone `safeOrigin`; the shared corpus
+is parse-only (no equality vectors); and pairing-invitation parsing lives in
+`crates/core/src/pairing`, outside this endpoint corpus.
+
 ## Self-hosted (Standalone) enrollment
 
 A self-hosted server is connected from Settings with a one-time enrollment code:

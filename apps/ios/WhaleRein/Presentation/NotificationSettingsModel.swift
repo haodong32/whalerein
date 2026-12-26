@@ -47,6 +47,17 @@ struct NotificationSettingsState: Equatable, Sendable {
     var hidesTitleOnLockScreen: Bool
     var authorization: NotificationAuthorizationState
     var liveActivitySystem: LiveActivitySystemState
+
+    /// Whether the lock-screen title privacy control can be changed. Extracted
+    /// from the view so the predicate is testable. The flag also hides the Live
+    /// Activity title, so either surface can justify changing it: alerts, or
+    /// Live Activities that this platform can render (a preference kept on
+    /// while iOS Settings disables them still becomes effective once re-enabled;
+    /// an unsupported platform never renders one).
+    var hidesTitleToggleEnabled: Bool {
+        alertsEnabled
+            || (liveActivitiesEnabled && liveActivitySystem != .unsupported)
+    }
 }
 
 struct NotificationSettingsActions {

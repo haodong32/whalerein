@@ -31,6 +31,22 @@ func (s *Store) RevocationCursor(ctx context.Context) (int64, time.Time, error) 
 	return seq, time.UnixMilli(syncedAt).UTC(), nil
 }
 
+// RevocationEverSynced reports whether this node has ever completed a sync and
+// proven its cursor current. Cursor 0 alone is ambiguous: a brand-new database
+// has never synced, while a node that synced an empty log keeps cursor 0 after
+// building grants and sessions. The durable latch lets the sync client treat
+// only the former as a bootstrap baseline and still fail closed when Central
+// compacts past a previously proven zero cursor. The latch is never cleared, so
+// clearing freshness on a compaction gap cannot turn a gapped node into a fresh
+// one; rebuilding the node database is what resets it.
+func (s *Store) RevocationEverSynced(ctx context.Context) (bool, error) {
+	var ever bool
+	if err := s.db.QueryRow(ctx, `SELECT ever_synced FROM revocation_cursor WHERE id=1`).Scan(&ever); err != nil {
+		return false, wrapRequestScan(err)
+	}
+	return ever, nil
+}
+
 // FenceRevocations commits the durable local fence for every revoked session.
 // It must happen before the matching connections are closed: an admission that
 // races the kick then still sees the fence and is refused.
@@ -60,10 +76,12 @@ func (s *Store) FenceRevocations(ctx context.Context, entries []RevocationEntry)
 }
 
 // AdvanceRevocationCursor records a proven-current cursor. It only moves
-// forward, so a racing replica or a retried page can never rewind it.
+// forward, so a racing replica or a retried page can never rewind it. A
+// complete sync also latches that this node has proven a cursor current, even
+// when the cursor stays 0 because the log was empty.
 func (s *Store) AdvanceRevocationCursor(ctx context.Context, seq int64, at time.Time) error {
 	_, err := s.db.Exec(ctx, `
-		UPDATE revocation_cursor SET seq=MAX(seq,?1), synced_at_unix_ms=?2 WHERE id=1`,
+		UPDATE revocation_cursor SET seq=MAX(seq,?1), synced_at_unix_ms=?2, ever_synced=1 WHERE id=1`,
 		seq, at.UTC().UnixMilli())
 	return err
 }

@@ -111,6 +111,83 @@ pub(crate) fn is_retry_lifecycle_event(event: &WireSessionEvent) -> bool {
         "llm/retry" | "llm/retry-started" | "step/end" | "turn/end"
     )
 }
+
+/// `interrupted` marks a cancelled assistant message; JSON `null` is absence.
+pub(crate) fn assistant_message_interrupted(data: &Value) -> bool {
+    data.get("interrupted")
+        .is_some_and(|marker| !marker.is_null())
+}
+
+/// Whether a durable turn boundary (`turn/end` or the legacy
+/// `session/interrupted` event) proves a completed turn.
+///
+/// DSH's `turn/end.data.reason.kind` is the authoritative turn outcome. Only
+/// `completed` and `max-tokens` finish a turn successfully: `max-tokens` is a
+/// committed answer truncated at the output-token ceiling, which the history
+/// projection already surfaces as a `MaxOutput` notice. `error`, `aborted`,
+/// `interrupted` (crash-orphan closer), `blocked` (pre-step rejection),
+/// `forked` (fork-boundary closer), a plugin-extended reason and an absent
+/// reason are not a completed turn and must not claim completion.
+pub(crate) fn turn_end_committed(data: &Value) -> bool {
+    matches!(
+        data.get("reason")
+            .and_then(|reason| reason.get("kind"))
+            .and_then(Value::as_str),
+        Some("completed" | "max-tokens")
+    )
+}
+
+/// Settlement recorded by a native `assistant-stream` `end` frame.
+///
+/// The frame proves only that one LLM attempt settled, not that its turn
+/// succeeded. DSH may retry a failed attempt inside the same turn and reports
+/// the turn outcome separately in `turn/end`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AttemptEnd {
+    /// Durable `assistant/message` settlement. The durable event, not this
+    /// frame, says whether the message was interrupted.
+    Message { seq: Option<i64> },
+    /// Durable `assistant/attempt` settlement for a failed/aborted attempt.
+    Attempt,
+    /// No durable settlement could be committed (`abandoned`).
+    Abandoned,
+    /// Missing or unrecognized outcome.
+    Unknown,
+}
+
+/// Classify a native `assistant-stream` `end` frame.
+pub(crate) fn attempt_end(frame: &Value) -> Option<AttemptEnd> {
+    if frame.get("type").and_then(Value::as_str) != Some("end") {
+        return None;
+    }
+    frame
+        .get("attemptId")
+        .and_then(Value::as_str)
+        .filter(|attempt| !attempt.is_empty())?;
+    let outcome = frame.get("outcome");
+    Some(
+        match outcome
+            .and_then(|value| value.get("kind"))
+            .and_then(Value::as_str)
+        {
+            Some("committed") => {
+                let seq = outcome
+                    .and_then(|value| value.get("seq"))
+                    .and_then(Value::as_i64);
+                match outcome
+                    .and_then(|value| value.get("eventType"))
+                    .and_then(Value::as_str)
+                {
+                    Some("assistant/message") => AttemptEnd::Message { seq },
+                    Some("assistant/attempt") => AttemptEnd::Attempt,
+                    _ => AttemptEnd::Unknown,
+                }
+            }
+            Some("abandoned") => AttemptEnd::Abandoned,
+            _ => AttemptEnd::Unknown,
+        },
+    )
+}
 /// Project one durable Session event with no cross-event retry state.
 #[cfg(test)]
 pub fn message_from_event(event: &WireSessionEvent) -> Option<HistoryMessage> {
@@ -208,9 +285,7 @@ pub(crate) fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
             let text = content_text(content);
             let blocks = content_blocks(content);
             // `interrupted: null` is absence, not an interrupt marker.
-            let interrupted = data
-                .get("interrupted")
-                .is_some_and(|marker| !marker.is_null());
+            let interrupted = assistant_message_interrupted(data);
             if text.trim().is_empty() && blocks.is_empty() && !interrupted {
                 return None;
             }
@@ -843,7 +918,10 @@ pub fn content_text(content: &Value) -> String {
     out
 }
 
-/// Normalize one native assistant stream frame (`start`/`chunk`/`end`).
+/// Normalize one native assistant stream preview frame (`start`/`chunk`).
+///
+/// Terminal `end` frames are classified by [`attempt_end`]; their attempt
+/// settlement is not the turn outcome (see [`turn_end_committed`]).
 pub fn live_from_native_frame(frame: &Value) -> Option<(String, whalerein_hub::LiveUpdate)> {
     use whalerein_hub::{LiveBlockKind, LiveUpdate};
     let attempt = frame.get("attemptId").and_then(Value::as_str)?.to_string();
@@ -905,17 +983,6 @@ pub fn live_from_native_frame(frame: &Value) -> Option<(String, whalerein_hub::L
                 }
                 _ => None,
             }
-        }
-        "end" => {
-            let outcome = frame.get("outcome");
-            Some((
-                attempt,
-                LiveUpdate::Ended {
-                    committed: outcome.and_then(|v| v.get("kind")).and_then(Value::as_str)
-                        == Some("committed"),
-                    committed_seq: outcome.and_then(|v| v.get("seq")).and_then(Value::as_i64),
-                },
-            ))
         }
         _ => None,
     }
@@ -1504,17 +1571,105 @@ mod live_tests {
         );
         let end = serde_json::json!({
             "type": "end", "attemptId": "a1", "revision": 5,
-            "outcome": {"kind": "committed", "seq": 9}
+            "outcome": {"kind": "committed", "eventType": "assistant/message", "seq": 9}
         });
+        assert!(
+            live_from_native_frame(&end).is_none(),
+            "terminal frames are not preview frames; attempt_end classifies them"
+        );
+    }
+
+    #[test]
+    fn turn_end_reason_is_the_authoritative_turn_outcome() {
+        for (reason, expected, label) in [
+            (serde_json::json!({"kind": "completed"}), true, "completed"),
+            (
+                serde_json::json!({"kind": "max-tokens"}),
+                true,
+                "max-tokens",
+            ),
+            (
+                serde_json::json!({"kind": "error", "error": {"message": "provider down", "code": "UNKNOWN"}}),
+                false,
+                "error",
+            ),
+            (
+                serde_json::json!({"kind": "aborted", "reason": {"kind": "user"}}),
+                false,
+                "aborted",
+            ),
+            (
+                serde_json::json!({"kind": "interrupted"}),
+                false,
+                "interrupted",
+            ),
+            (serde_json::json!({"kind": "blocked"}), false, "blocked"),
+            (serde_json::json!({"kind": "forked"}), false, "forked"),
+            (
+                serde_json::json!({"kind": "plugin-extended"}),
+                false,
+                "unknown kind",
+            ),
+            (serde_json::Value::Null, false, "null reason"),
+        ] {
+            assert_eq!(
+                turn_end_committed(&serde_json::json!({"turn": 1, "reason": reason})),
+                expected,
+                "turn/end reason {label}"
+            );
+        }
+        assert!(
+            !turn_end_committed(&serde_json::json!({"turn": 1})),
+            "a turn/end without a reason must not claim completion"
+        );
+    }
+
+    #[test]
+    fn attempt_end_frames_classify_settlement_not_turn_completion() {
+        let end = |outcome: serde_json::Value| {
+            serde_json::json!({
+                "type": "end", "attemptId": "a1", "revision": 5, "index": 2,
+                "outcome": outcome
+            })
+        };
         assert_eq!(
-            live_from_native_frame(&end),
-            Some((
-                "a1".into(),
-                whalerein_hub::LiveUpdate::Ended {
-                    committed: true,
-                    committed_seq: Some(9),
-                }
-            ))
+            attempt_end(&end(serde_json::json!({
+                "kind": "committed", "eventType": "assistant/message", "seq": 9
+            }))),
+            Some(AttemptEnd::Message { seq: Some(9) })
+        );
+        assert_eq!(
+            attempt_end(&end(serde_json::json!({
+                "kind": "committed", "eventType": "assistant/attempt", "seq": 9
+            }))),
+            Some(AttemptEnd::Attempt),
+            "a failed LLM attempt settlement is not a committed turn"
+        );
+        assert_eq!(
+            attempt_end(&end(serde_json::json!({"kind": "abandoned"}))),
+            Some(AttemptEnd::Abandoned)
+        );
+        assert_eq!(
+            attempt_end(&end(serde_json::json!({
+                "kind": "committed", "eventType": "unknown", "seq": 9
+            }))),
+            Some(AttemptEnd::Unknown),
+            "an unknown durable settlement type must not claim success"
+        );
+        assert_eq!(
+            attempt_end(&end(serde_json::json!({"kind": "mystery"}))),
+            Some(AttemptEnd::Unknown)
+        );
+        assert_eq!(
+            attempt_end(&serde_json::json!({"type": "chunk", "attemptId": "a1"})),
+            None
+        );
+        assert_eq!(
+            attempt_end(&serde_json::json!({
+                "type": "end", "attemptId": "", "outcome": {"kind": "abandoned"}
+            })),
+            None,
+            "an end frame without an attempt identity cannot be emitted"
         );
     }
 
@@ -1690,7 +1845,7 @@ mod projection_tests {
         ));
         assert!(message_from_event(&event(
             "turn/end",
-            serde_json::json!({"reason": {"kind": "stop"}}),
+            serde_json::json!({"reason": {"kind": "completed"}}),
         ))
         .is_none());
     }

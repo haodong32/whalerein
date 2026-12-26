@@ -68,7 +68,7 @@ struct NotificationSettingsView: View {
                     set: actions.setHidesTitleOnLockScreen
                 )
             )
-            .disabled(!state.alertsEnabled)
+            .disabled(!state.hidesTitleToggleEnabled)
             .accessibilityIdentifier("settings.notifications.hideTitle")
             authorizationStatusRow
         } footer: {

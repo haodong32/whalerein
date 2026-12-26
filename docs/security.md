@@ -75,8 +75,10 @@ The desired Cloud push registration and its Live Activity binding are persisted
 in the same SecretStore account document as the durable remote sign-outs, under
 the existing profile lock. Core reconciles them with the Cloud push gateway
 through an idempotent outbox: a transport failure keeps the desired state and
-retries on foreground re-entry, connectivity recovery and the next authoritative
-shell read, while a definitive rejection drops it. Snapshots, CLI `app --json`
+retries on foreground resume, connectivity recovery and after sign-in or
+revocation reconciliation, while a definitive rejection drops it. A
+401-detected session loss retains the journal and the next sign-in re-confirms
+it; snapshots, CLI `app --json`
 and diagnostics expose only presence booleans, the platform/APNs environment and
 a truncated token fingerprint. Sign-out, device revocation, forget, Host removal
 and account switch send the matching Cloud DELETE (best effort while the App
@@ -97,13 +99,14 @@ rejected as `unknown_field` rather than stored. Secrets stay in Core
 `SecretStore` and in Host native credential records under their existing names;
 configuration never reads, copies, moves or rekeys them.
 
-TLS trust is scoped to the selected environment: the platform store, the fixed
-per-user mkcert root for built-in `local`, or an explicit public CA file. The
-configuration path never installs a CA, copies a CA private key, runs a shell
-helper, or changes a process-global TLS store. A missing or wrong CA fails with
-`invalid_tls` and does not change the selected environment. Existing Standalone
-`WHALEREIN_CA_FILE` and `WHALEREIN_WS_URL` transport overrides are separate
-and outside this contract.
+TLS trust is scoped to the selected environment: the platform store (the
+default, including built-in `local`), the fixed per-user mkcert root when a
+developer selects `ca_provider = "mkcert"` for built-in `local`, or an explicit
+public CA file. The configuration path never installs a CA, copies a CA private
+key, runs a shell helper, or changes a process-global TLS store. A missing or
+wrong CA fails with `invalid_tls` and does not change the selected environment.
+Existing Standalone `WHALEREIN_CA_FILE` and `WHALEREIN_WS_URL` transport
+overrides are separate and outside this contract.
 
 Legacy import is read-only until confirmation. Preview reports literal secrets
 only as a conflict or secure-handoff requirement and never prints their values;

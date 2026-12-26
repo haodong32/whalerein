@@ -4,8 +4,9 @@
 [DSH adapter](architecture/dsh-plugin.md) · [Wire](../proto/v1/WIRE.md)
 
 Application protocol remains v1. The current implementation forwards typed
-conversation state, not raw native event JSON. DSH is the only current connector;
-other Harness implementations use the SourceAdapter seam in the shared Host.
+conversation state, not raw native event JSON. DSH and Codex are the current
+connectors; other Harness implementations use the SourceAdapter seam in the
+shared Host.
 
 ## Ownership
 
@@ -55,6 +56,12 @@ Core never persists preview text or advances committed cursors with it. Duplicat
 or stale live frames are filtered; gaps/reset/memory pressure mark the provisional
 view incomplete. Final content wins, including when it arrives before the preview.
 Bounded completed-Attempt metadata prevents late chunks reopening settled output.
+Terminal outcomes settle before preview admission: an unknown `AttemptOutcome`
+or live-frame block kind is `protocol_version_incompatible`, a committed end
+blocks late frames while briefly retaining its preview for a commit that arrives
+after the end, an unspecified end writes no terminal phase, and a later
+authoritative non-committed end overrides an earlier committed step once
+(duplicate or repeated failure ends stay stale).
 CLI prints a suffix only when Core reports an exact UTF-8 prefix; otherwise it
 shows the complete corrected Message. GUI consumers replace content by identity.
 JSON output contains normalized block types and correlation, not native paths.

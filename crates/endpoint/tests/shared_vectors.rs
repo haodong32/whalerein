@@ -6,8 +6,8 @@
 
 use serde_json::Value;
 use whalerein_endpoint::{
-    parse_http_endpoint, parse_origin, require_no_query_or_fragment, require_root_path,
-    EndpointError, LoopbackHttp,
+    parse_http_endpoint, parse_origin, parse_websocket_url, require_no_query_or_fragment,
+    require_root_path, EndpointError, LoopbackHttp,
 };
 
 fn vectors() -> Value {
@@ -112,4 +112,58 @@ fn openable_vectors_match_the_shared_grammar() {
             "shared openable vector was accepted: {value:?}"
         );
     }
+}
+
+#[test]
+fn relay_url_vectors_match_the_shared_websocket_grammar() {
+    // The relay section mixes bare `host:port` spellings (the desktop UI's
+    // legacy relay projection; its shared-vector UI test pins those) with
+    // `ws://`/`wss://` endpoints that the shared grammar parses. Every URL-form
+    // entry must agree with the strict WebSocket grammar after the caller's
+    // surrounding-whitespace trim; embedded controls/whitespace and an empty
+    // port must stay rejected. Bare forms are deliberately outside the shared
+    // Rust grammar: the persisted legacy relay field is display-only and the
+    // Host's `set_standalone_relay` command refuses relay addresses, so the
+    // only accepted bare forms must stay rejected here.
+    let vectors = vectors();
+    let relay = section(&vectors, "relay");
+    let mut url_forms = 0;
+    let mut bare_forms = 0;
+    for value in strings(relay, "accepted") {
+        if !value.contains("://") {
+            bare_forms += 1;
+            assert!(
+                parse_websocket_url(value.trim()).is_err(),
+                "bare relay vector must stay a desktop-UI-only legacy display form: {value:?}"
+            );
+            continue;
+        }
+        url_forms += 1;
+        assert!(
+            parse_websocket_url(value.trim()).is_ok(),
+            "shared relay URL vector was rejected: {value:?}"
+        );
+    }
+    for value in strings(relay, "rejected") {
+        if !value.contains("://") {
+            assert!(
+                parse_websocket_url(value.trim()).is_err(),
+                "rejected bare relay vector was accepted by the shared grammar: {value:?}"
+            );
+            continue;
+        }
+        url_forms += 1;
+        assert!(
+            parse_websocket_url(value.trim()).is_err(),
+            "shared relay URL vector was accepted: {value:?}"
+        );
+    }
+    assert!(
+        url_forms > 0,
+        "the relay section must keep URL-form vectors pinned here"
+    );
+    assert!(
+        bare_forms > 0,
+        "the relay section must keep the legacy bare-form vectors pinned as UI-only"
+    );
 }

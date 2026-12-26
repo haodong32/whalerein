@@ -41,7 +41,7 @@ struct AppInstance: Identifiable, Equatable, Sendable {
     let configPath: URL
     var hasStandaloneCA: Bool
     var standaloneCAPath: URL?
-    /// True when the local Cloud instance pins an imported mkcert root bundle.
+    /// True when the local Cloud instance pins an imported local CA bundle.
     var hasCloudCA: Bool = false
     /// Absolute imported local Cloud CA bundle.
     var cloudCAPath: URL? = nil
@@ -82,7 +82,7 @@ struct AppInstanceInput: Equatable, Sendable {
     var environment: AppCloudEnvironment?
     var dataDirectory: String
     var standaloneCAPEM: String?
-    /// Imported mkcert root for the local Cloud instance.
+    /// Imported local CA bundle for the local Cloud instance.
     var cloudCAPEM: String? = nil
 }
 
@@ -312,7 +312,7 @@ final class AppConfigurationStore {
         return try apply { try $0.setDefaultRunningDelivery(path: documentPath, mode: mode) }
     }
 
-    /// Save the local Cloud instance with its imported mkcert root and select it.
+    /// Save the local Cloud instance with its imported local CA bundle and select it.
     @discardableResult
     func enableLocal(pem: String) throws -> AppConfiguration {
         let input = AppInstanceInput(
@@ -426,8 +426,9 @@ final class AppConfigurationStore {
     /// Builds the options shown by the welcome and Settings selectors.
     ///
     /// Production builds never show Staging or Local. A Debug or test build may
-    /// show both; Local still needs the desktop mkcert root to be trusted by iOS
-    /// before it can connect.
+    /// show both; Local targets `*.local.whalerein.com` with the iOS platform
+    /// verifier by default. Only a stack that falls back to an mkcert-issued
+    /// certificate needs that root imported.
     nonisolated static func serviceOptions(
         for instances: [AppInstance],
         showsStaging: Bool = AppConfigurationStore.defaultShowsStaging,
@@ -525,8 +526,9 @@ final class AppConfigurationStore {
     }
 
     /// Local is a developer-only environment. It is exposed only when
-    /// `ENABLE_DEV_TOOLS` is compiled in (dev and preview channels); the
-    /// desktop mkcert CA must still be trusted by iOS at runtime.
+    /// `ENABLE_DEV_TOOLS` is compiled in (dev and preview channels). It uses the
+    /// publicly trusted `*.local.whalerein.com` certificate by default; a stack
+    /// that falls back to mkcert needs that root imported.
     nonisolated static var defaultShowsLocal: Bool {
         #if ENABLE_DEV_TOOLS
         true

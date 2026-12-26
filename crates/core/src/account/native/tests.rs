@@ -1984,6 +1984,93 @@ async fn native_ios_begin_and_exchange_create_a_session_and_clear_the_attempt() 
         .contains("credential"));
 }
 
+/// The native iOS callback exchange is a fresh sign-in too: a push journal
+/// confirmed under a previous session must be re-synced instead of reporting
+/// `registration_ready` for a Cloud row a workspace sign-out may have purged.
+#[tokio::test]
+async fn native_ios_sign_in_resyncs_a_retained_push_registration() {
+    let server = MockServer::start(Arc::new(|request| {
+        match (request.method.as_str(), request.path.as_str()) {
+            ("POST", "/api/v1/client/ios/attempts") => {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let attempt_id = body["attemptId"].as_str().unwrap();
+                MockResponse::json(
+                    201,
+                    &json!({
+                        "authorizationUrl": format!(
+                            "{IOS_TEST_ISSUER}/auth?client_id=ios&state=state-{attempt_id}&code_challenge=x"
+                        ),
+                        "expiresAt": unix_now() + 600,
+                    }),
+                )
+            }
+            ("POST", "/api/v1/client/ios/exchange") => MockResponse::json(200, &ios_active_body()),
+            _ => MockResponse::empty(404),
+        }
+    }))
+    .await;
+
+    let root = tempfile::tempdir().unwrap();
+    let (instance, secrets, _) = native_test_instance(root.path());
+    let client = native_test_client(&instance, &secrets, &server, true).await;
+    // The previous App session was dropped by a 401 (workspace sign-out or
+    // account disable); only the confirmed journal remains.
+    let scope = format!("{IOS_TEST_ISSUER}\nsubject-ios\nws-ios");
+    let stored = json!({
+        "active": null,
+        "attempt": null,
+        "logouts": [],
+        "push": {
+            "revision": 1,
+            "registration": {
+                "platform": "ios",
+                "bundle_id": "com.whalerein.ios",
+                "environment": "sandbox",
+                "device_token": "0011aabb",
+                "preferences": {
+                    "alerts_enabled": true,
+                    "approvals_enabled": true,
+                    "completion_enabled": true,
+                    "live_activities_enabled": true,
+                },
+            },
+            "registration_pending": false,
+            "live_activity": null,
+            "live_activity_pending": false,
+            "account_scope": scope,
+        },
+    });
+    secrets
+        .save(ACCOUNT_SESSION, &serde_json::to_vec(&stored).unwrap())
+        .unwrap();
+
+    client.auth_start().await.unwrap();
+    let state = load_state(&secrets).unwrap().ios.unwrap().state.clone();
+    client
+        .auth_complete(&callback_with_state(&state))
+        .await
+        .unwrap();
+
+    let after = load_state(&secrets).unwrap();
+    assert_eq!(
+        after.active.as_ref().map(|session| session.id.as_str()),
+        Some("ios-session")
+    );
+    let status = client.push_status().unwrap();
+    assert!(
+        status.registration.is_some(),
+        "the retained registration must survive the sign-in for re-sync"
+    );
+    assert!(
+        status.sync_pending,
+        "a fresh App session cannot inherit confirmation from the previous one"
+    );
+    assert!(
+        !status.registration_ready,
+        "readiness must wait for the re-PUT under the new App session"
+    );
+}
+
 #[tokio::test]
 async fn native_ios_uninstallable_exchange_queues_revocation_of_the_issued_session() {
     // Cloud committed an App Session for this exchange, but the response is not

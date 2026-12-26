@@ -42,7 +42,13 @@ pub(super) fn decrypt_response_raw(
 /// A successful `CommandResult` with no payload is a protocol violation, with
 /// the shared actionable `invalid_argument` text.
 pub(super) fn response_error(payload: &ResponsePayload) -> CoreError {
-    let code = ErrorCode::try_from(payload.error_code).ok();
+    let code = match ErrorCode::try_from(payload.error_code) {
+        Ok(code) => Some(code),
+        // WIRE: an enum value this build does not know is a version problem,
+        // never an internal retry. A malformed negative result must not be
+        // reported as `internal` just because its error code is newer.
+        Err(_) => return CoreError::ProtocolIncompatible,
+    };
     let mut message = payload.error_detail.replace(['\n', '\r'], " ");
     crate::util::truncate_utf8(&mut message, 200);
     CoreError::Host {
@@ -117,7 +123,11 @@ pub(super) fn lifecycle_receipt_of(
         }
         Ok(whalerein_proto::LifecycleDisposition::Failed) => "FAILED",
         Ok(whalerein_proto::LifecycleDisposition::Unknown) => "UNKNOWN",
-        _ => return Err(CoreError::UnknownResult),
+        // A known disposition in an invalid combination is an ambiguous
+        // receipt and stays recoverable. An unknown wire value is a newer
+        // peer and must surface the upgrade contract instead of `unknown`.
+        Ok(_) => return Err(CoreError::UnknownResult),
+        Err(_) => return Err(CoreError::ProtocolIncompatible),
     };
     if !matches!(receipt.operation.as_str(), "create" | "fork") {
         return Err(CoreError::UnknownResult);
@@ -181,38 +191,63 @@ pub(super) fn message_id_of(payload: &ResponsePayload) -> Option<String> {
     }
 }
 
-pub(super) fn question_receipt_of(payload: &ResponsePayload) -> Option<QuestionReceiptInfo> {
+pub(super) fn question_receipt_of(
+    payload: &ResponsePayload,
+) -> CoreResult<Option<QuestionReceiptInfo>> {
     let Some(whalerein_proto::response_payload::Payload::QuestionReceipt(receipt)) =
         &payload.payload
     else {
-        return None;
+        return Ok(None);
     };
-    let phase = whalerein_proto::QuestionPhase::try_from(receipt.phase).ok()?;
+    let phase = match whalerein_proto::QuestionPhase::try_from(receipt.phase) {
+        Ok(phase) => phase,
+        // An unknown phase cannot be rendered as a receipt; fail with the
+        // upgrade contract instead of silently dropping the receipt and
+        // reporting a retryable unknown result at the answer boundary.
+        Err(_) => return Err(CoreError::ProtocolIncompatible),
+    };
     if !matches!(
         phase,
         whalerein_proto::QuestionPhase::QuestionSettled
             | whalerein_proto::QuestionPhase::QuestionReplyQueued
     ) || receipt.batch_id.is_empty()
     {
-        return None;
+        return Ok(None);
     }
-    Some(QuestionReceiptInfo {
+    Ok(Some(QuestionReceiptInfo {
         batch_id: receipt.batch_id.clone(),
         phase: phase.as_str_name().to_owned(),
-    })
+    }))
 }
 
-pub(super) fn error_code_of(state: &RequestState) -> Option<ErrorCode> {
-    ErrorCode::try_from(state.error_code)
-        .ok()
-        .filter(|code| *code as i32 != 0)
+/// Decode one Host result status without folding an unknown wire value into
+/// `Unknown`. The zero value is the known `UNSPECIFIED` placeholder and keeps
+/// the existing retryable unknown-result path; a value this build does not
+/// know is a protocol mismatch per WIRE and must never look like an
+/// unconfirmed (retryable) outcome.
+pub(super) fn command_status(value: i32) -> CoreResult<DomainStatus> {
+    match whalerein_proto::OnlineStatus::try_from(value) {
+        Ok(whalerein_proto::OnlineStatus::Unspecified) => Ok(DomainStatus::Unknown),
+        Ok(_) => DomainStatus::from_proto(value).ok_or(CoreError::ProtocolIncompatible),
+        Err(_) => Err(CoreError::ProtocolIncompatible),
+    }
+}
+
+/// Decode the optional Host error code. Zero means no code; a non-zero value
+/// this build does not know is a version problem, not an internal failure.
+pub(super) fn error_code_of(state: &RequestState) -> CoreResult<Option<ErrorCode>> {
+    match ErrorCode::try_from(state.error_code) {
+        Ok(ErrorCode::Unspecified) => Ok(None),
+        Ok(code) => Ok(Some(code)),
+        Err(_) => Err(CoreError::ProtocolIncompatible),
+    }
 }
 
 /// A proven state is a terminal outcome or, for control commands, an explicit
 /// host acceptance. `received`/`unknown` are never proof of execution.
-pub(super) fn state_is_proven(state: &RequestState, allow_host_accepted: bool) -> bool {
-    let status = DomainStatus::from_proto(state.status).unwrap_or(DomainStatus::Unknown);
-    status.is_terminal() || (allow_host_accepted && status == DomainStatus::HostAccepted)
+pub(super) fn state_is_proven(state: &RequestState, allow_host_accepted: bool) -> CoreResult<bool> {
+    let status = command_status(state.status)?;
+    Ok(status.is_terminal() || (allow_host_accepted && status == DomainStatus::HostAccepted))
 }
 
 pub(super) fn status_error(status: DomainStatus, code: Option<ErrorCode>) -> CoreError {

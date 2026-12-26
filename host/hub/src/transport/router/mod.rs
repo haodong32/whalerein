@@ -20,12 +20,14 @@ mod attachments;
 #[cfg(feature = "test-support")]
 mod fixture_replies;
 mod handshake;
+mod live;
 mod owner;
 mod pairing;
 mod question;
 mod wait;
 mod watch;
 
+pub(crate) use live::{LiveLane, LIVE_OUTBOUND_CAPACITY};
 pub use owner::OwnerSnapshot;
 
 use std::collections::HashMap;
@@ -163,10 +165,49 @@ pub enum Outbound {
     },
 }
 
+/// One-shot control-overflow signal shared by outbox producers and the
+/// transport loop.
+///
+/// `Notify` wakes an idle loop, while the flag keeps the pending condition
+/// visible when several `select!` branches are ready at once. That makes an
+/// overflow deterministic: the loop handles it once, logs one diagnostic, and
+/// an alert dequeued in the same wake is carried to the replacement connection
+/// instead of being written to a connection about to be recycled.
+#[derive(Default)]
+pub(crate) struct OverflowSignal {
+    pending: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl OverflowSignal {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Mark the control queue overflowed and wake the transport loop.
+    pub(crate) fn signal(&self) {
+        self.pending.store(true, Ordering::SeqCst);
+        self.notify.notify_one();
+    }
+
+    /// Consume a pending overflow signal. Exactly one caller observes `true`.
+    pub(crate) fn take(&self) -> bool {
+        self.pending.swap(false, Ordering::SeqCst)
+    }
+
+    /// Future that resolves when an overflow is signalled.
+    pub(crate) fn notified(&self) -> impl std::future::Future<Output = ()> + '_ {
+        self.notify.notified()
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Outbox {
+    /// Reliable control class: device watch/catalog events and session alerts.
     pub(crate) sender: mpsc::Sender<Outbound>,
-    pub(crate) overflow: Arc<tokio::sync::Notify>,
+    /// Dedicated best-effort live lane for previews (control never enters it).
+    pub(crate) live: Arc<LiveLane>,
+    pub(crate) overflow: Arc<OverflowSignal>,
     #[cfg(all(feature = "benchmark-trace", target_os = "linux"))]
     pub(crate) preview_trace: Option<Arc<preview_trace::Queue>>,
 }
@@ -180,6 +221,17 @@ impl Outbox {
             .preview_trace
             .as_ref()
             .map(|trace| trace.admission(&mut outbound));
+        if live {
+            let dropped = self.live.push(outbound);
+            #[cfg(all(feature = "benchmark-trace", target_os = "linux"))]
+            if let Some(admission) = admission {
+                admission.accepted();
+            }
+            // A full live lane keeps the incoming preview and drops the oldest
+            // pending one (best effort). `Ok(false)` reports that a preview was
+            // lost to eviction; the lane never blocks or requests a reconnect.
+            return Ok(!dropped);
+        }
         match self.sender.try_send(outbound) {
             Ok(()) => {
                 #[cfg(all(feature = "benchmark-trace", target_os = "linux"))]
@@ -188,11 +240,10 @@ impl Outbox {
                 }
                 Ok(true)
             }
-            Err(mpsc::error::TrySendError::Full(_)) if live => Ok(false),
             Err(mpsc::error::TrySendError::Full(_)) => {
                 // Control delivery is authoritative. Reconnect so clients
                 // detect the gap and recover through their watch baseline.
-                self.overflow.notify_one();
+                self.overflow.signal();
                 Err(())
             }
             Err(mpsc::error::TrySendError::Closed(_)) => Err(()),
@@ -1018,6 +1069,9 @@ pub struct HostRouter {
     /// Process metrics, installed by the app runtime. Kept separate from the
     /// attachment-only [`AttachmentMetrics`] so both surfaces stay explicit.
     hub_metrics: Mutex<Option<Arc<HubMetrics>>>,
+    /// Host session-alert lane counters, registered into [`HubMetrics`] when
+    /// the app runtime installs it.
+    alert_metrics: Arc<crate::transport::alert_metrics::AlertMetrics>,
     authority_public_key: Mutex<Option<[u8; 32]>>,
     session_authorities: Arc<Mutex<HashMap<String, whalerein_proto::ScopedAuthority>>>,
     cloud_route: Mutex<Option<CloudRoute>>,
@@ -1043,6 +1097,9 @@ pub struct HostRouter {
     /// Set once when the Cloud relay composition enables background session
     /// alert detection. A standalone Host never enables it.
     session_alerts_started: AtomicBool,
+    /// Monitor-owned retained session-alert buffer, shared with the monitor
+    /// task so graceful WebSocket shutdown can close and count it.
+    retained_session_alerts: Mutex<Option<session_alerts::PendingAlerts>>,
     /// Set on every WebSocket connect and cleared only by the final authoritative
     /// revocation replay. Handshake, pairing and watch are fenced meanwhile.
     revocations_pending: AtomicBool,

@@ -259,6 +259,189 @@ async fn send(writer: &mut (impl AsyncWrite + Unpin), value: Value) {
     writer.write_all(&bytes).await.unwrap();
 }
 
+async fn send_watch_event(
+    writer: &mut (impl AsyncWrite + Unpin),
+    watch_id: &str,
+    session_id: &str,
+    seq: i64,
+    event: Value,
+) {
+    send(
+        writer,
+        json!({
+            "jsonrpc": "2.0",
+            "method": "session.event",
+            "params": {
+                "watch_id": watch_id,
+                "session_id": session_id,
+                "seq": seq,
+                "event": event,
+            }
+        }),
+    )
+    .await;
+}
+
+/// Script one native watch turn with the same frame order the DSH App Server
+/// produces: opening snapshot, `turn/start`, assistant-stream frames, the
+/// durable settlement, and the authoritative `turn/end`.
+async fn send_turn_outcome_fixture(
+    writer: &mut (impl AsyncWrite + Unpin),
+    watch_id: &str,
+    session_id: &str,
+    outcome: &str,
+) {
+    send_watch_event(
+        writer,
+        watch_id,
+        session_id,
+        1,
+        json!({"type": "snapshot", "cursor": 1, "records": []}),
+    )
+    .await;
+    send_watch_event(
+        writer,
+        watch_id,
+        session_id,
+        2,
+        json!({"type": "event", "event": {"type": "turn/start", "seq": 2, "data": {"turn": 1}}}),
+    )
+    .await;
+    send_watch_event(
+        writer,
+        watch_id,
+        session_id,
+        2,
+        json!({"type": "assistant-stream", "frame": {
+            "type": "start", "attemptId": "attempt-1", "revision": 1, "turn": 1, "step": 1
+        }}),
+    )
+    .await;
+    send_watch_event(
+        writer,
+        watch_id,
+        session_id,
+        2,
+        json!({"type": "assistant-stream", "frame": {
+            "type": "chunk", "attemptId": "attempt-1", "revision": 2, "index": 0,
+            "chunk": {"type": "text-delta", "index": 0, "text": "partial"}
+        }}),
+    )
+    .await;
+    match outcome {
+        "failed" => {
+            send_watch_event(
+                writer,
+                watch_id,
+                session_id,
+                3,
+                json!({"type": "event", "event": {
+                    "type": "assistant/attempt", "seq": 3, "data": {"turn": 1, "step": 1}
+                }}),
+            )
+            .await;
+            send_watch_event(
+                writer,
+                watch_id,
+                session_id,
+                3,
+                json!({"type": "assistant-stream", "frame": {
+                    "type": "end", "attemptId": "attempt-1", "revision": 3, "index": 1,
+                    "outcome": {"kind": "committed", "eventType": "assistant/attempt", "seq": 3}
+                }}),
+            )
+            .await;
+            send_watch_event(
+                writer,
+                watch_id,
+                session_id,
+                4,
+                json!({"type": "event", "event": {
+                    "type": "turn/end", "seq": 4,
+                    "data": {"turn": 1, "reason": {"kind": "error", "error": {"message": "provider unavailable", "code": "UNKNOWN"}}}
+                }}),
+            )
+            .await;
+        }
+        "interrupted" => {
+            send_watch_event(
+                writer,
+                watch_id,
+                session_id,
+                3,
+                json!({"type": "event", "attempt_id": "attempt-1", "event": {
+                    "type": "assistant/message", "seq": 3,
+                    "data": {
+                        "turn": 1, "step": 1, "interrupted": true,
+                        "message": {"id": "a-interrupted", "content": [{"type": "text", "text": "partial"}]}
+                    }
+                }}),
+            )
+            .await;
+            send_watch_event(
+                writer,
+                watch_id,
+                session_id,
+                3,
+                json!({"type": "assistant-stream", "frame": {
+                    "type": "end", "attemptId": "attempt-1", "revision": 3, "index": 1,
+                    "outcome": {"kind": "committed", "eventType": "assistant/message", "seq": 3}
+                }}),
+            )
+            .await;
+            send_watch_event(
+                writer,
+                watch_id,
+                session_id,
+                4,
+                json!({"type": "event", "event": {
+                    "type": "turn/end", "seq": 4,
+                    "data": {"turn": 1, "reason": {"kind": "aborted", "reason": {"kind": "user"}}}
+                }}),
+            )
+            .await;
+        }
+        "completed" => {
+            send_watch_event(
+                writer,
+                watch_id,
+                session_id,
+                3,
+                json!({"type": "event", "attempt_id": "attempt-1", "event": {
+                    "type": "assistant/message", "seq": 3,
+                    "data": {
+                        "turn": 1, "step": 1,
+                        "message": {"id": "a-done", "content": [{"type": "text", "text": "partial"}]}
+                    }
+                }}),
+            )
+            .await;
+            send_watch_event(
+                writer,
+                watch_id,
+                session_id,
+                3,
+                json!({"type": "assistant-stream", "frame": {
+                    "type": "end", "attemptId": "attempt-1", "revision": 3, "index": 1,
+                    "outcome": {"kind": "committed", "eventType": "assistant/message", "seq": 3}
+                }}),
+            )
+            .await;
+            send_watch_event(
+                writer,
+                watch_id,
+                session_id,
+                4,
+                json!({"type": "event", "event": {
+                    "type": "turn/end", "seq": 4, "data": {"turn": 1, "reason": {"kind": "completed"}}
+                }}),
+            )
+            .await;
+        }
+        other => panic!("unexpected turn outcome fixture {other}"),
+    }
+}
+
 fn approval() -> Value {
     json!({
         "approval_id": "permission", "session_id": "session", "tool_name": "fixture",
@@ -915,14 +1098,28 @@ async fn serve_client(socket: impl AsyncRead + AsyncWrite + Unpin, hello: Value)
         )
         .await;
         if method == "session.watch" {
-            send(&mut writer, json!({
-                "jsonrpc":"2.0","method":"session.event",
-                "params":{"watch_id":"watch","session_id":"session","seq":1,"event":{"type":"event","event":event()}}
-            })).await;
-            send(&mut writer, json!({
-                "jsonrpc":"2.0","method":"session.gap",
-                "params":{"watch_id":"watch","session_id":"session","latest_seq":1,"reason":"overflow"}
-            })).await;
+            let session_id = params["session_id"].as_str().unwrap_or_default();
+            match session_id {
+                "failed-turn" => {
+                    send_turn_outcome_fixture(&mut writer, "watch", session_id, "failed").await
+                }
+                "interrupted-turn" => {
+                    send_turn_outcome_fixture(&mut writer, "watch", session_id, "interrupted").await
+                }
+                "completed-turn" => {
+                    send_turn_outcome_fixture(&mut writer, "watch", session_id, "completed").await
+                }
+                _ => {
+                    send(&mut writer, json!({
+                        "jsonrpc":"2.0","method":"session.event",
+                        "params":{"watch_id":"watch","session_id":"session","seq":1,"event":{"type":"event","event":event()}}
+                    })).await;
+                    send(&mut writer, json!({
+                        "jsonrpc":"2.0","method":"session.gap",
+                        "params":{"watch_id":"watch","session_id":"session","latest_seq":1,"reason":"overflow"}
+                    })).await;
+                }
+            }
         } else if method == "approval.subscribe" {
             send(
                 &mut writer,
@@ -1176,6 +1373,97 @@ async fn socket_rpc_round_trip_and_mutation_fences() {
             .unwrap()
             .is_none()
     );
+    server.abort();
+}
+
+/// Turn outcomes observed through the real adapter watch must come from the
+/// durable `turn/end` reason: a failed attempt settlement must not become a
+/// committed turn, an interrupted partial message must not become a completed
+/// turn, and a completed message keeps its attempt association.
+#[tokio::test]
+async fn watch_turn_outcomes_are_authoritative_at_turn_end() {
+    let home = TestHome::new();
+    let server = home.serve(INCARNATION);
+    let adapter = home.adapter();
+    let row = adapter.discover().await.unwrap().remove(0);
+    let connection = adapter.attach(&row).await.unwrap().connection;
+    for (name, expected_committed, expected_origin) in [
+        ("failed-turn", false, None),
+        ("interrupted-turn", false, Some(None)),
+        ("completed-turn", true, Some(Some("attempt-1"))),
+    ] {
+        let session = NativeSessionId(name.into());
+        let mut watch = connection
+            .watch(
+                &session,
+                Interests {
+                    conversation: true,
+                    questions: false,
+                    approvals: false,
+                },
+            )
+            .await
+            .unwrap();
+        let mut events = Vec::new();
+        let ended = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let event = watch
+                    .events
+                    .recv()
+                    .await
+                    .unwrap_or_else(|| panic!("watch for {name} closed early"));
+                events.push(event);
+                if matches!(
+                    events.last(),
+                    Some(SourceEvent::RunPhaseChanged { running: false, .. })
+                ) {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(ended.is_ok(), "watch for {name} did not reach its turn end");
+        let outcomes: Vec<bool> = events
+            .iter()
+            .filter_map(|event| match event {
+                SourceEvent::Live {
+                    update: whalerein_hub::LiveUpdate::Ended { committed, .. },
+                    ..
+                } => Some(*committed),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            outcomes.last(),
+            Some(&expected_committed),
+            "{name}: the turn outcome must match turn/end: {events:?}"
+        );
+        assert!(
+            events.windows(2).any(|pair| matches!(
+                pair,
+                [
+                    SourceEvent::Live {
+                        update: whalerein_hub::LiveUpdate::Ended { committed, .. },
+                        ..
+                    },
+                    SourceEvent::RunPhaseChanged { running: false, .. },
+                ] if *committed == expected_committed
+            )),
+            "{name}: the turn outcome must immediately precede the run phase end: {events:?}"
+        );
+        let origin = events.iter().find_map(|event| match event {
+            SourceEvent::HistoryBatch { messages, .. } => messages
+                .iter()
+                .find(|message| message.role == "assistant")
+                .map(|message| message.origin_attempt.clone()),
+            _ => None,
+        });
+        assert_eq!(
+            origin,
+            expected_origin.map(|origin| origin.map(str::to_owned)),
+            "{name}: unexpected committed assistant attempt association: {events:?}"
+        );
+    }
     server.abort();
 }
 

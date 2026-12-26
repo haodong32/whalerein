@@ -3,6 +3,8 @@
 import base64
 import json
 import re
+import shutil
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -548,6 +550,32 @@ def test_snapshot_gallery_inline_script_only_references_existing_element_ids(gal
     assert not missing
     assert "Object.values(filterIds)" not in script
     assert "filterIds" not in script
+
+
+def test_snapshot_gallery_inline_scripts_parse_as_javascript(gallery, tmp_path):
+    """The gallery's inline filters and lightbox still need parse-level protection."""
+    if not shutil.which("node"):
+        pytest.skip("node unavailable")
+    root, artifacts = gallery
+    snapshot_html.render(root)
+    page = (artifacts / "index.html").read_text()
+    scripts = []
+    for match in re.finditer(r"<script([^>]*)>(.*?)</script>", page, re.S):
+        attributes, body = match.groups()
+        if "application/json" in attributes or "src=" in attributes:
+            continue
+        scripts.append(body)
+    assert len(scripts) >= 3
+    for index, script in enumerate(scripts):
+        source = tmp_path / f"gallery-inline-{index}.js"
+        source.write_text(script)
+        completed = subprocess.run(
+            ["node", "--check", str(source)],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert completed.returncode == 0, completed.stderr
 
 
 OVERSIZED_PNG = (

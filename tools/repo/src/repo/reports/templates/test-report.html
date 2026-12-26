@@ -26,7 +26,7 @@ h1 { font-size:2rem; font-weight:700; line-height:1.2; }
 header { display:flex; align-items:center; justify-content:space-between; gap:24px; }
 .header-copy { display:grid; gap:12px; }
 .metadata { opacity:.65; font-size:.875rem; }
-.report-stats { display:grid; grid-auto-flow:row; grid-template-columns:repeat(6,minmax(0,1fr)); }
+.report-stats { display:grid; grid-auto-flow:row; grid-template-columns:repeat(4,minmax(0,1fr)); }
 .report-stats .stat { min-width:0; }
 .report-stats .stat-desc, .report-stats .stat-title { white-space:normal; }
 .panel-heading { display:flex; align-items:center; justify-content:space-between; gap:16px; }
@@ -118,7 +118,7 @@ $verification
 <section class="card card-border surface"><div class="card-body"><h2 class="card-title" id="test-browser">Test browser</h2>
 <div class="toolbar" id="test-filters"><label>Search tests<input class="input" type="search" id="search" placeholder="Description or native ID"></label>
 <label>Module<select class="select" id="module-filter"><option value="">All modules</option>$module_options</select></label>
-<label>Status<select class="select" id="status-filter"><option value="">All statuses</option>$status_options<option value="attention">Skipped / Blocked</option></select></label>
+<label>Status<select class="select" id="status-filter"><option value="">All statuses</option>$status_options</select></label>
 <label>Order<select class="select" id="duration-sort"><option value="default">Default</option><option value="slowest">Slowest first</option></select></label>
 <button type="button" class="btn" id="show-all">Show all tests</button>
 <button type="button" class="btn btn-ghost" id="clear-filters">Clear filters</button></div>
@@ -132,6 +132,14 @@ $sections
 </main></div>
 <script>
 const controls = ['search', 'module-filter', 'status-filter'].map(id => document.getElementById(id));
+const statusGroups = new Map([...document.getElementById('status-filter').options]
+  .filter(option => option.dataset.statuses)
+  .map(option => [option.value, option.dataset.statuses.split(' ')]));
+function matchesStatus(state, status) {
+  if (!status) return true;
+  const group = statusGroups.get(status);
+  return group ? group.includes(state) : state === status;
+}
 let showPassed = false;
 document.getElementById('duration-sort').addEventListener('change', event => {
   const slowest = event.target.value === 'slowest';
@@ -149,9 +157,9 @@ function filterTests() {
   const rows = document.querySelectorAll('.case-table tbody tr');
   for (const row of rows) {
     const state = row.dataset.status;
-    const matchesStatus = !status || (status === 'attention' ? ['skipped','blocked'].includes(state) : state === status);
+    const statusMatch = matchesStatus(state, status);
     row.hidden = !row.textContent.toLowerCase().includes(query) ||
-      (module && row.dataset.module.toLowerCase() !== module) || !matchesStatus;
+      (module && row.dataset.module.toLowerCase() !== module) || !statusMatch;
   }
   for (const section of document.querySelectorAll('.module')) {
     section.hidden = !!module && section.dataset.module.toLowerCase() !== module;

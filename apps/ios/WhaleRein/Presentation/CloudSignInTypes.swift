@@ -28,6 +28,24 @@ enum CloudSignInPhase: Equatable, Sendable {
     var isSignedIn: Bool { account != nil }
 }
 
+extension CloudSignInPhase {
+    /// Cancel is offered only while the system sheet is being prepared or is on
+    /// screen. Once a callback is handed to Core, the exchange is in flight:
+    /// cancelling cannot revoke an already-accepted session, and dropping the
+    /// completion would also skip the signed-in directory load.
+    var isCancellable: Bool {
+        self == .starting || self == .authorizing
+    }
+}
+
+enum CloudSignInRecovery {
+    /// A failed exchange whose remote outcome is unknown. Core keeps the
+    /// pending attempt for `CloudAuthRecover` on exactly these codes.
+    static func isUncertain(_ code: ErrorCode) -> Bool {
+        code == .timeout || code == .unavailable || code == .hostOffline
+    }
+}
+
 /// Directory presentation states. `unavailable` is a failed read, never an
 /// empty account.
 enum CloudDirectoryState: Equatable, Sendable {

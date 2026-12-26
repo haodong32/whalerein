@@ -92,6 +92,12 @@ extension AppStateBridge {
         try await dispatchMapped(.cloudAuthComplete(callbackUrl: callbackURL.absoluteString))
     }
 
+    /// Recover a lost exchange response from Core's pending attempt credential.
+    /// Never re-exchanges the authorization code.
+    func cloudAuthRecover() async throws {
+        try await dispatchMapped(.cloudAuthRecover)
+    }
+
     func cloudAuthCancel() async {
         await dispatchBestEffort(.cloudAuthCancel)
     }

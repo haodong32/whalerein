@@ -491,12 +491,14 @@ func relaySignatureHeader(r *http.Request) []byte {
 	return decoded
 }
 
-// writeRelayError names the requested owner on a wrong-owner answer and then
-// uses the shared wire error mapping.
+// writeRelayError names the authoritative owner on a wrong-owner answer and
+// then uses the shared wire error mapping. The rejected requested value is
+// never echoed as the authoritative owner; an error that does not carry the
+// authoritative owner emits no owner header.
 func (s *Server) writeRelayError(w http.ResponseWriter, r *http.Request, err error) {
 	var wrongOwner *relay.WrongOwnerError
-	if errors.As(err, &wrongOwner) && wrongOwner.Requested != "" {
-		w.Header().Set(RelayOwnerNodeHeader, wrongOwner.Requested)
+	if errors.As(err, &wrongOwner) && wrongOwner.Authoritative != "" {
+		w.Header().Set(RelayOwnerNodeHeader, wrongOwner.Authoritative)
 	}
 	// An active object block is a typed cost-control refusal, not a generic
 	// relay error. It carries the meter and the absolute reset time.

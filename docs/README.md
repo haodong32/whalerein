@@ -14,5 +14,6 @@
 | Deployment | [Server](../deploy/README.md), [Host](../host/README.md), [operations runbook](operations/access-runbook.md), [attachment objects](operations/attachments.md), [attachment drills](operations/attachment-drills.md) |
 | Brand assets | [Logo, icons, and geometry spec](../assets/brand/README.md) |
 
+- [Codex App Server adapter](codex-app-server.md): pinned protocol surface, framing, item and error mapping.
 - [Live conversation streaming](streaming.md): preview ownership, history budgets and recovery.
 - [Access deployment and identity redesign](architecture/access-evolution.md): proposed self-hosting, managed identity, regional roles and implementation gates.

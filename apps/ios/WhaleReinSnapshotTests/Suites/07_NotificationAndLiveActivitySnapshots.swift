@@ -14,6 +14,14 @@
 // (`running`, `awaiting-approval`, `completed`) also in
 // `iphone_light_largefont`. Canvases are fixed: lock screen 360x140, expanded
 // island 360x160, compact island 210x44.
+//
+// The shared Live Activity views clamp Dynamic Type at `.accessibility1` to
+// fit the fixed Lock Screen / Dynamic Island canvases, so `largefont` captures
+// the clamped layout. The expanded `.bottom` content has its own golden because
+// the widget renders it directly (outside any composite clamp). The
+// notification settings page gets a taller `largefont` canvas covering the
+// full denied state, and the permission prompt has an AX5 capture via an
+// explicit environment override (the harness `largefont` variant is AX3).
 
 import SwiftUI
 import XCTest
@@ -105,6 +113,52 @@ final class Bucket07NotificationAndLiveActivitySettingsSnapshots: XCTestCase {
         )
     }
 
+    /// The longest settings state at an accessibility text size: every toggle
+    /// label wraps, the footnotes and both denied-state "Open Settings" actions
+    /// stay fully visible, and the form is captured at its full height.
+    func test_systemPermissionDenied_largeFont() {
+        assertSnapshotView(
+            NotificationSettingsBucketFixtures.settingsView(
+                state: NotificationSettingsBucketFixtures.systemPermissionDeniedState
+            ),
+            bucket: .settings,
+            kind: .component,
+            component: "notification-settings",
+            state: "system-permission-denied",
+            variant: .largeFont,
+            canvas: NotificationSettingsBucketFixtures.settingsLargeFontCanvas
+        )
+    }
+
+    /// Alerts off while Live Activities stay on: the lock-screen title privacy
+    /// control stays enabled because it also hides the Live Activity title.
+    func test_alertsOffLiveActivityOn() {
+        assertSnapshotView(
+            NotificationSettingsBucketFixtures.settingsView(
+                state: NotificationSettingsBucketFixtures.alertsOffLiveActivityOnState
+            ),
+            bucket: .settings,
+            kind: .component,
+            component: "notification-settings",
+            state: "alerts-off-live-activity-on",
+            canvas: NotificationSettingsBucketFixtures.settingsCanvas
+        )
+    }
+
+    func test_alertsOffLiveActivityOn_dark() {
+        assertSnapshotView(
+            NotificationSettingsBucketFixtures.settingsView(
+                state: NotificationSettingsBucketFixtures.alertsOffLiveActivityOnState
+            ),
+            bucket: .settings,
+            kind: .component,
+            component: "notification-settings",
+            state: "alerts-off-live-activity-on",
+            variant: .dark,
+            canvas: NotificationSettingsBucketFixtures.settingsCanvas
+        )
+    }
+
     /// The OS has not asked yet: the page explains it and offers the one-time
     /// enable action instead of a system-settings button.
     func test_notYetAuthorized() {
@@ -188,6 +242,37 @@ final class Bucket07NotificationAndLiveActivityPermissionPromptSnapshots: XCTest
             state: "default",
             variant: .dark,
             canvas: NotificationSettingsBucketFixtures.promptCanvas
+        )
+    }
+
+    /// Accessibility text sizes present the prompt as a large scrollable sheet
+    /// so the title, body and actions wrap instead of truncating. The canvas
+    /// covers the full-height sheet content.
+    func test_default_largeFont() {
+        assertSnapshotView(
+            NotificationSettingsBucketFixtures.permissionPromptView(),
+            bucket: .settings,
+            kind: .sheet,
+            component: "notification-permission-prompt",
+            state: "default",
+            variant: .largeFont,
+            canvas: NotificationSettingsBucketFixtures.promptLargeFontCanvas
+        )
+    }
+
+    /// Largest accessibility text size (AX5), where the large sheet's
+    /// `ScrollView` has to wrap the longest copy and both actions instead of
+    /// truncating them. The fixture overrides the environment to AX5; the
+    /// canvas covers the scrollable content height.
+    func test_default_ax5() {
+        assertSnapshotView(
+            NotificationSettingsBucketFixtures.permissionPromptViewAX5(),
+            bucket: .settings,
+            kind: .sheet,
+            component: "notification-permission-prompt",
+            state: "default-ax5",
+            variant: .largeFont,
+            canvas: NotificationSettingsBucketFixtures.promptAX5Canvas
         )
     }
 }
@@ -310,6 +395,29 @@ final class Bucket07NotificationAndLiveActivityIslandExpandedSnapshots: XCTestCa
     }
     func test_completed_largeFont() {
         snapshot(phase: .completed, state: "completed", variant: .largeFont)
+    }
+}
+
+// MARK: - Live Activity: expanded island bottom content
+
+@MainActor
+final class Bucket07NotificationAndLiveActivityExpandedContentSnapshots: XCTestCase {
+    /// The widget's expanded `.bottom` region rendered alone. At an
+    /// accessibility size an unclamped bottom content truncates its title,
+    /// phase and badge, so this golden locks the shared view's own Dynamic Type
+    /// clamp instead of relying on the composite's environment.
+    func test_awaitingApproval_largeFont() {
+        assertSnapshotView(
+            NotificationSettingsBucketFixtures.expandedBottomView(
+                model: NotificationSettingsBucketFixtures.displayModel(phase: .awaitingApproval)
+            ),
+            bucket: .settings,
+            kind: .component,
+            component: "live-activity-island-expanded-content",
+            state: "awaiting-approval",
+            variant: .largeFont,
+            canvas: NotificationSettingsBucketFixtures.expandedContentCanvas
+        )
     }
 }
 

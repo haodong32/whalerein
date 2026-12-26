@@ -200,8 +200,10 @@ final class NotificationMetadataStore {
             return .empty
         }
         let data = try Data(contentsOf: fileURL)
-        guard let document = try? JSONDecoder().decode(Document.self, from: data) else {
-            // Corrupt or newer-schema file: recover as empty; the next write
+        guard let document = try? JSONDecoder().decode(Document.self, from: data),
+              document.schemaVersion == Self.schemaVersion
+        else {
+            // Corrupt or foreign-schema file: recover as empty; the next write
             // replaces it atomically.
             return .empty
         }

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/whalerein/whalerein/services/access/internal/config"
 )
 
 // Attachment fence bounds. Fences are small per-(host, scope) rows, but a
@@ -21,7 +22,7 @@ import (
 const (
 	// DefaultAttachmentFenceRetention is the fallback age at which an unused
 	// fence row is pruned.
-	DefaultAttachmentFenceRetention = 30 * 24 * time.Hour
+	DefaultAttachmentFenceRetention = config.DefaultFenceRetention
 	// DefaultAttachmentFenceMaxPerHost bounds how many scopes one Host may
 	// keep fenced. The oldest rows by updated_at are evicted first.
 	DefaultAttachmentFenceMaxPerHost = 4096
@@ -126,7 +127,10 @@ func (s *Store) TrimAttachmentFences(ctx context.Context, hostID string, maxPerH
 //
 // Deleting a fence row is only safe once every object that could reference it
 // has expired. The configuration enforces fence_retention > storage.retention,
-// so this cutoff never prunes a fence that a live object still needs.
+// but the store also refuses to prune a row still referenced by a live
+// reservation: reading it back as generation zero would resurrect ciphertext
+// the Host explicitly fenced. This mirrors TrimAttachmentFences and keeps the
+// invariant at the owning boundary even if a cutoff or configuration is wrong.
 func (s *Store) DeleteExpiredAttachmentFences(ctx context.Context, before time.Time) (int64, error) {
 	if before.IsZero() {
 		return 0, errors.New("attachment fence: a retention cutoff is required")
@@ -134,10 +138,16 @@ func (s *Store) DeleteExpiredAttachmentFences(ctx context.Context, before time.T
 	cmd, err := s.poolExec(ctx, `
 		DELETE FROM attachment_fences
 		WHERE (host_id, scope) IN (
-			SELECT host_id, scope FROM attachment_fences
-			WHERE updated_at <= ?1
-			ORDER BY updated_at, host_id, scope
-			LIMIT ?2)`, before.UTC(), CleanupBatchSize)
+			SELECT f.host_id, f.scope FROM attachment_fences f
+			WHERE f.updated_at <= ?1
+			  AND NOT EXISTS (
+				SELECT 1 FROM temporary_ciphertext_objects o
+				WHERE o.host_id = f.host_id
+				  AND o.attachment_scope = f.scope
+				  AND o.state IN ('reserved', 'ready')
+				  AND o.expires_at > ?3)
+			ORDER BY f.updated_at, f.host_id, f.scope
+			LIMIT ?2)`, before.UTC(), CleanupBatchSize, time.Now().UTC())
 	if err != nil {
 		return 0, fmt.Errorf("delete expired attachment fences: %w", err)
 	}

@@ -327,7 +327,7 @@ func TestReserveWrongOwnerDoesNotTouchStorage(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 	var wrong *WrongOwnerError
-	if !errors.As(err, &wrong) || wrong.Requested != "node-2" {
+	if !errors.As(err, &wrong) || wrong.Requested != "node-2" || wrong.Authoritative != "owner-1" {
 		t.Fatalf("wrong owner detail = %+v", err)
 	}
 	if len(payloads.reserved) != 0 {

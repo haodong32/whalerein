@@ -754,8 +754,13 @@ func applyHostResult(ctx context.Context, begin func(context.Context) (pgx.Tx, e
 	cmd, err := tx.Exec(ctx, `
 		UPDATE requests
 		SET status = CASE WHEN ?13 AND (NOT forward_provenance_known OR published_once OR forward_attempts <> 1) THEN 'unknown' ELSE ?4 END,
+		    -- The result representation is a pair: a newer authoritative result
+		    -- replaces both columns together, so an earlier body or reference
+		    -- can never survive alongside the new representation (or after a
+		    -- packet-sized terminal result carries neither). When retention
+		    -- withholds the new body, both old columns stay as they were.
 		    result_body = CASE WHEN ?10 THEN ?5 ELSE result_body END,
-		    result_reference = CASE WHEN ?15 IS NULL THEN result_reference ELSE ?15 END,
+		    result_reference = CASE WHEN ?10 THEN ?15 ELSE result_reference END,
 		    error_code = CASE WHEN ?13 AND (NOT forward_provenance_known OR published_once OR forward_attempts <> 1) THEN ?14 ELSE ?6 END,
 		    error_message = ?7,
 		    channel_id = CASE WHEN ?8 <> '' THEN ?8 ELSE channel_id END,

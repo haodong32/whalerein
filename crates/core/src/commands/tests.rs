@@ -1248,3 +1248,161 @@ fn only_wait_session_uses_the_caller_owned_deadline() {
         }
     );
 }
+
+#[test]
+fn unknown_command_result_enums_are_protocol_mismatches() {
+    use whalerein_proto::{LifecycleDisposition, LifecycleReceipt as WireReceipt, QuestionPhase};
+    let receipt = |disposition: i32| {
+        response(
+            whalerein_proto::response_payload::Payload::LifecycleReceipt(WireReceipt {
+                session_id: "session".into(),
+                operation: "create".into(),
+                disposition,
+                ..Default::default()
+            }),
+        )
+    };
+    // A newer peer's disposition value is a version problem, never a
+    // retryable `unknown` result.
+    let error = lifecycle_receipt_of(&receipt(99)).unwrap_err();
+    assert_eq!(error.code(), "protocol_version_incompatible");
+    assert_eq!(error.exit_code(), 9);
+    assert_eq!(error.action(), "upgrade");
+    // The known unspecified placeholder keeps the recoverable unknown
+    // outcome, while a valid disposition still projects normally.
+    let error =
+        lifecycle_receipt_of(&receipt(LifecycleDisposition::Unspecified as i32)).unwrap_err();
+    assert_eq!(error.code(), "unknown");
+    assert_eq!(
+        lifecycle_receipt_of(&receipt(LifecycleDisposition::Ready as i32))
+            .unwrap()
+            .unwrap()
+            .disposition,
+        "READY"
+    );
+
+    let question = |phase: i32, batch_id: &str| {
+        response(whalerein_proto::response_payload::Payload::QuestionReceipt(
+            whalerein_proto::QuestionReceipt {
+                batch_id: batch_id.into(),
+                phase,
+            },
+        ))
+    };
+    let error = question_receipt_of(&question(99, "batch")).unwrap_err();
+    assert_eq!(error.code(), "protocol_version_incompatible");
+    // Known but non-receipt or empty combinations are still ignored.
+    for (phase, batch_id) in [
+        (QuestionPhase::Unspecified as i32, "batch"),
+        (QuestionPhase::QuestionOpen as i32, "batch"),
+        (QuestionPhase::QuestionSettled as i32, ""),
+    ] {
+        assert!(
+            question_receipt_of(&question(phase, batch_id))
+                .unwrap()
+                .is_none(),
+            "phase {phase}, batch {batch_id:?}"
+        );
+    }
+    assert_eq!(
+        question_receipt_of(&question(QuestionPhase::QuestionSettled as i32, "batch"))
+            .unwrap()
+            .unwrap()
+            .phase,
+        "QUESTION_SETTLED"
+    );
+
+    // Unknown error codes on a response payload and on a request state are
+    // version mismatches, not `internal`.
+    let payload = ResponsePayload {
+        error_code: 99,
+        error_detail: "newer code".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        response_error(&payload).code(),
+        "protocol_version_incompatible"
+    );
+    assert_eq!(
+        error_code_of(&RequestState {
+            error_code: 99,
+            ..Default::default()
+        })
+        .unwrap_err()
+        .code(),
+        "protocol_version_incompatible"
+    );
+    assert_eq!(error_code_of(&RequestState::default()).unwrap(), None);
+    assert_eq!(
+        error_code_of(&RequestState {
+            error_code: ErrorCode::Conflict as i32,
+            ..Default::default()
+        })
+        .unwrap(),
+        Some(ErrorCode::Conflict)
+    );
+}
+
+#[test]
+fn unknown_command_status_values_are_protocol_mismatches() {
+    // Status values newer than this build must never fold into `Unknown`,
+    // which is itself a legitimate (retryable) Host outcome.
+    let error = command_status(99).unwrap_err();
+    assert_eq!(error.code(), "protocol_version_incompatible");
+    assert_eq!(error.exit_code(), 9);
+    assert_eq!(
+        command_status(OnlineStatus::Unknown as i32).unwrap(),
+        DomainStatus::Unknown
+    );
+    assert_eq!(command_status(0).unwrap(), DomainStatus::Unknown);
+    assert_eq!(
+        command_status(OnlineStatus::Succeeded as i32).unwrap(),
+        DomainStatus::Succeeded
+    );
+
+    let state = |status: i32| RequestState {
+        status,
+        ..Default::default()
+    };
+    assert_eq!(
+        state_is_proven(&state(99), true).unwrap_err().code(),
+        "protocol_version_incompatible"
+    );
+    assert!(state_is_proven(&state(OnlineStatus::Unknown as i32), false).unwrap());
+    assert!(state_is_proven(&state(OnlineStatus::HostAccepted as i32), true).unwrap());
+    assert!(!state_is_proven(&state(OnlineStatus::HostAccepted as i32), false).unwrap());
+
+    let cache = Arc::new(Cache::open_in_memory([1; 32]).unwrap());
+    let access =
+        Arc::new(AccessClient::new(url::Url::parse("http://127.0.0.1:1").unwrap(), None).unwrap());
+    let service = CommandService::new(access, cache);
+    let result = |status: i32, error_code: i32| CommandResult {
+        found: true,
+        status,
+        error_code,
+        result_payload: ResponsePayload::default().encode_to_vec(),
+    };
+    assert_eq!(
+        service
+            .handle_from_command_result("r", "c", &result(99, 0))
+            .unwrap_err()
+            .code(),
+        "protocol_version_incompatible"
+    );
+    assert_eq!(
+        service
+            .handle_from_command_result("r", "c", &result(OnlineStatus::Succeeded as i32, 99))
+            .unwrap_err()
+            .code(),
+        "protocol_version_incompatible"
+    );
+    // A known terminal failure without an error code keeps its stable Host
+    // error; a zero error code means "no code".
+    assert_eq!(
+        service
+            .handle_from_command_result("r", "c", &result(OnlineStatus::Failed as i32, 0))
+            .unwrap_err()
+            .code(),
+        "internal"
+    );
+}

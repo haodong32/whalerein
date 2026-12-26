@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/whalerein/whalerein/services/access/internal/store"
@@ -75,6 +76,12 @@ type Registry struct {
 	// built or enqueued.
 	seqMu sync.Mutex
 	seqs  map[string]*presenceSeq
+	// revocationEpoch advances whenever a revocation or enforcement action
+	// runs. A handshake captures it before authentication and a connection is
+	// only registered while the epoch is unchanged, so a revocation that
+	// commits between authentication and registration cannot admit the
+	// connection into a scope the revocation already fenced.
+	revocationEpochCounter atomic.Uint64
 }
 
 // presenceSeq orders the presence transitions of one principal. Its mutex is
@@ -113,6 +120,18 @@ func (r *Registry) addChannelLocked(conn *Conn, ch string) {
 	r.connChannels[conn][ch] = struct{}{}
 }
 
+// revocationEpoch returns the current revocation epoch. A handshake captures
+// it before authentication and passes it to tryAdd.
+func (r *Registry) revocationEpoch() uint64 {
+	return r.revocationEpochCounter.Load()
+}
+
+// bumpRevocationEpoch records one revocation or enforcement action so that
+// handshakes authorized before it cannot register after it.
+func (r *Registry) bumpRevocationEpoch() {
+	r.revocationEpochCounter.Add(1)
+}
+
 func (r *Registry) notifySubscribersLocked() {
 	if r.subChanged != nil {
 		close(r.subChanged)
@@ -120,13 +139,18 @@ func (r *Registry) notifySubscribersLocked() {
 	r.subChanged = make(chan struct{})
 }
 
-// add registers one admitted connection and reports whether it caused a
-// presence transition: the principal's global online edge, or (for a Device
-// bound to a Host) the first live connection for that (Host, Device) scope.
-// The second bound-Host edge is needed even while the Device is already online
-// through another Host.
-func (r *Registry) add(conn *Conn) bool {
+// tryAdd registers one admitted connection when the revocation epoch captured
+// by its handshake is still current. It reports whether the connection was
+// admitted and whether it caused a presence transition: the principal's global
+// online edge, or (for a Device bound to a Host) the first live connection for
+// that (Host, Device) scope. The second bound-Host edge is needed even while
+// the Device is already online through another Host.
+func (r *Registry) tryAdd(conn *Conn) (admitted, transition bool) {
 	r.mu.Lock()
+	if conn.handshakeEpoch != r.revocationEpochCounter.Load() {
+		r.mu.Unlock()
+		return false, false
+	}
 	wasOnline := r.onlineLocked(conn.principal)
 	bound := conn.principal.Kind == KindDevice && conn.principal.HostID != "" && conn.principal.DeviceID != ""
 	hostWasOnline := bound && r.liveHostLocked(conn.principal.HostID, conn.principal.DeviceID)
@@ -175,7 +199,15 @@ func (r *Registry) add(conn *Conn) bool {
 	// A bound-Host edge has no global transition when the Device is already
 	// online elsewhere, but the caller must still run publishPresence so the
 	// Host that gained this connection learns the Device is present.
-	return becameOnline || (bound && !hostWasOnline)
+	return true, becameOnline || (bound && !hostWasOnline)
+}
+
+// add registers one admitted connection and reports whether it caused a
+// presence transition. A connection whose handshake raced a revocation is not
+// registered and reports false; conn.run uses tryAdd to distinguish the two.
+func (r *Registry) add(conn *Conn) bool {
+	admitted, transition := r.tryAdd(conn)
+	return admitted && transition
 }
 
 func hostFixedChannels(hostID string) []string {
@@ -792,16 +824,18 @@ func (r *Registry) publishPresence(principal Principal, online bool) {
 		grantOK = grantCheck != nil && grantCheck(principal.HostID, principal.DeviceID)
 	}
 
-	r.publishPrincipalPresence(principal, online)
+	_, delivered := r.publishPrincipalPresence(principal, online)
 	if bound && grantOK {
-		r.publishBoundDevicePresence(principal, online)
+		r.publishBoundDevicePresence(principal, online, delivered)
 	}
 }
 
 // publishPrincipalPresence emits the global first-online/last-offline edge of
-// one principal. The body is a single byte so the presence channel stays
-// content-free.
-func (r *Registry) publishPrincipalPresence(principal Principal, online bool) {
+// one principal. It reports the transition result and returns the connections
+// that actually received it on the presence channel, so the bound-Host fan-out
+// can avoid duplicate frames without guessing from a later subscriber snapshot.
+// The body is a single byte so the presence channel stays content-free.
+func (r *Registry) publishPrincipalPresence(principal Principal, online bool) (bool, map[*Conn]bool) {
 	seq, key := r.acquirePresenceSeq(presenceKey(principal))
 	defer r.releasePresenceSeq(seq, key)
 
@@ -811,7 +845,7 @@ func (r *Registry) publishPrincipalPresence(principal Principal, online bool) {
 	if live != online || seq.online == online {
 		// Either the state moved since the caller decided (the newer transition
 		// publishes it), or this state is already published.
-		return
+		return false, nil
 	}
 	seq.online = online
 
@@ -823,16 +857,51 @@ func (r *Registry) publishPrincipalPresence(principal Principal, online bool) {
 	// Presence is best effort: a reliable frame is dropped, not retried, when a
 	// slow peer's queue is full. A reconnecting subscriber learns the current
 	// state from its next handshake rather than from a snapshot replay.
+	var delivered map[*Conn]bool
 	for _, channel := range presenceChannels(principal) {
-		r.publish(channel, body, "", true, deadline)
+		delivered = r.publishPresenceChannel(channel, body, deadline)
 	}
+	return true, delivered
+}
+
+// publishPresenceChannel delivers one presence body to the channel's current
+// subscribers and reports the connections that were enqueued. The subscriber
+// set and the delivery decision are taken together, so a push planned around
+// this snapshot cannot duplicate a frame delivered here or miss a subscriber
+// that arrives after it.
+func (r *Registry) publishPresenceChannel(channel string, body []byte, deadline time.Time) map[*Conn]bool {
+	type subscriber struct {
+		conn  *Conn
+		fence uint64
+	}
+	r.mu.RLock()
+	subscribers := make([]subscriber, 0, len(r.channels[channel]))
+	for conn := range r.channels[channel] {
+		subscribers = append(subscribers, subscriber{conn: conn, fence: r.fences[principalKey(conn.principal)]})
+	}
+	r.mu.RUnlock()
+	delivered := make(map[*Conn]bool, len(subscribers))
+	for _, subscriber := range subscribers {
+		if subscriber.conn.isClosed() {
+			continue
+		}
+		subscriber.conn.deliver(subscriber.fence, channel, body, "", true, deadline, 0)
+		delivered[subscriber.conn] = true
+	}
+	return delivered
 }
 
 // publishBoundDevicePresence emits the per-(Host, Device) edge for a Device
 // connection bound to one Host. It is independent of the global Device state so
 // a partial disconnect is delivered to the Host whose connection ended while
 // another Host keeps the Device online.
-func (r *Registry) publishBoundDevicePresence(principal Principal, online bool) {
+//
+// A bound Host that explicitly subscribed to presence/device/{id} already
+// received the frame when the global feed published the same transition (it is
+// in delivered). When the global feed published nothing, or the Host subscribed
+// after that publish, the subscription would otherwise hide the per-Host edge,
+// so that Host connection receives it directly.
+func (r *Registry) publishBoundDevicePresence(principal Principal, online bool, delivered map[*Conn]bool) {
 	seq, key := r.acquirePresenceSeq(hostPresenceKey(principal.HostID, principal.DeviceID))
 	defer r.releasePresenceSeq(seq, key)
 
@@ -851,14 +920,13 @@ func (r *Registry) publishBoundDevicePresence(principal Principal, online bool) 
 	deadline := time.Now().Add(30 * time.Second)
 	channel := DevicePresenceChannel(principal.DeviceID)
 	r.mu.RLock()
-	subscribed := r.channels[channel]
 	var targets []*Conn
 	fences := make(map[*Conn]uint64)
 	for conn := range r.conns {
 		if conn.principal.Kind != KindHost || conn.principal.HostID != principal.HostID {
 			continue
 		}
-		if _, already := subscribed[conn]; already {
+		if delivered[conn] {
 			continue
 		}
 		targets = append(targets, conn)
@@ -905,6 +973,7 @@ func (r *Registry) PrincipalConnections(principal Principal) int {
 // a revoked Device grant. A revoked grant must stop deliveries immediately even
 // though the socket stays open for other Hosts.
 func (r *Registry) DropHostScope(match func(Principal) bool, hostID string) int {
+	r.bumpRevocationEpoch()
 	prefix := "host/" + hostID + "/"
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -1100,6 +1169,7 @@ func (r *Registry) HostOnline(hostID string) bool {
 // Kick closes every connection of one session, device or Host with the given
 // application close code. It runs only after the durable fence committed.
 func (r *Registry) Kick(code int, reason string, match func(Principal) bool) int {
+	r.bumpRevocationEpoch()
 	r.mu.RLock()
 	targets := make([]*Conn, 0)
 	for conn := range r.conns {
@@ -1207,6 +1277,7 @@ func (r *Registry) refs(match func(Principal) bool) []Ref {
 // kickRefs closes every matching connection and reports the instances that
 // were live when enforcement started.
 func (r *Registry) kickRefs(code int, reason string, match func(Principal) bool) []Ref {
+	r.bumpRevocationEpoch()
 	r.mu.RLock()
 	targets := make([]*Conn, 0)
 	for conn := range r.conns {
@@ -1228,6 +1299,7 @@ func (r *Registry) kickRef(ref Ref) bool {
 	if ref.Epoch == "" || ref.ID == 0 {
 		return false
 	}
+	r.bumpRevocationEpoch()
 	r.mu.RLock()
 	var target *Conn
 	for conn := range r.conns {

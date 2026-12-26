@@ -531,9 +531,78 @@ final class SessionLiveActivityCoordinatorTests: XCTestCase {
             remotePushEligible: true
         )
         XCTAssertEqual(
+            provider.startRequests.count,
+            1,
+            "a tokenless fallback must not restart-loop while eligibility stays true"
+        )
+        XCTAssertEqual(
             provider.updates.last?.staleDate,
             fixedNow.addingTimeInterval(SessionLiveActivityCoordinator.localStaleWindow)
         )
+    }
+
+    func testLocalActivityUpgradesToRemoteOncePushRegistrationIsReady() async throws {
+        // Cold start: the activity is requested before Cloud push is confirmed,
+        // so it starts tokenless with the five-minute local stale policy.
+        await coordinator.apply(
+            projection: running(),
+            hidesTitleOnLockScreen: false,
+            remotePushEligible: false
+        )
+        XCTAssertEqual(provider.startRequests.count, 1)
+        XCTAssertFalse(provider.startRequests[0].remotePushEligible)
+        XCTAssertEqual(
+            provider.startRequests[0].staleDate,
+            fixedNow.addingTimeInterval(SessionLiveActivityCoordinator.localStaleWindow)
+        )
+
+        // The registration confirms while the same activation is still open.
+        // The tokenless activity cannot receive remote updates, so it must be
+        // replaced by a `.token` activity instead of staying local-only.
+        await coordinator.apply(
+            projection: running(),
+            hidesTitleOnLockScreen: false,
+            remotePushEligible: true
+        )
+
+        XCTAssertEqual(provider.startRequests.count, 2)
+        XCTAssertTrue(provider.startRequests[1].remotePushEligible)
+        XCTAssertEqual(
+            provider.startRequests[1].staleDate,
+            fixedNow.addingTimeInterval(SessionLiveActivityCoordinator.remoteStaleWindow)
+        )
+        XCTAssertEqual(provider.ends.map(\.id), ["activity-1"])
+        XCTAssertEqual(provider.ends.first?.dismissal, .immediate)
+        XCTAssertEqual(provider.cancelledPushTokenObservationIds, ["activity-1"])
+        XCTAssertEqual(coordinator.currentSessionKey, running().routeKey)
+        let activeIds = await provider.activeActivityIds()
+        XCTAssertEqual(activeIds, ["activity-2"])
+    }
+
+    func testRemoteUpgradeIsDeferredWhileBackgrounded() async {
+        await coordinator.apply(
+            projection: running(),
+            hidesTitleOnLockScreen: false,
+            remotePushEligible: false
+        )
+        await coordinator.sceneDidLeaveForeground()
+
+        // Eligibility changes while the app is in the background: ending the
+        // card now would lose it, because a scene cannot request a replacement.
+        await coordinator.apply(
+            projection: running(),
+            hidesTitleOnLockScreen: false,
+            remotePushEligible: true
+        )
+        XCTAssertEqual(provider.startRequests.count, 1)
+        XCTAssertTrue(provider.ends.isEmpty, "the local card must survive until foreground")
+
+        await coordinator.sceneDidBecomeActive()
+        XCTAssertEqual(provider.startRequests.count, 2)
+        XCTAssertTrue(provider.startRequests.last?.remotePushEligible ?? false)
+        XCTAssertEqual(provider.ends.map(\.id), ["activity-1"])
+        let activeIds = await provider.activeActivityIds()
+        XCTAssertEqual(activeIds, ["activity-2"])
     }
 
     func testProviderReportedRemoteModeDrivesStalePolicy() async throws {

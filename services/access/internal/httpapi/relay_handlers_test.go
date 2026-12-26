@@ -401,7 +401,7 @@ func TestRelayDeleteRoute(t *testing.T) {
 
 func TestRelayWrongOwnerHeaderAndReason(t *testing.T) {
 	f, fake := newRelayFixture(t)
-	fake.fetchErr = &relay.WrongOwnerError{Requested: "node-2"}
+	fake.fetchErr = &relay.WrongOwnerError{Requested: "node-1", Authoritative: "node-2"}
 	recorder := doRequest(t, f.server.PublicHandler(), http.MethodGet,
 		"/v1/relay/objects/"+relayTestObjectID, nil, map[string]string{RelayEpochHeader: "6"})
 	assertError(t, recorder, http.StatusConflict, whalereinv1.ErrorCode_conflict)

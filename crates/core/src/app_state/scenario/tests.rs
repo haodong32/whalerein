@@ -415,14 +415,12 @@ mod activity_scenario_tests {
             shell.session_alerts.is_empty(),
             "seeding a brand-new focus is not a transition"
         );
-        let expected = route_key_for("fingerprint", "session-activity");
-        assert_eq!(activity("activity.multi-session").route_key, expected);
-    }
-
-    /// The scenario Host fingerprint is the same one the CLI contract test
-    /// uses, so the routing key derivation is pinned end to end.
-    fn route_key_for(host_identity: &str, session_id: &str) -> String {
-        let material = format!("whalerein/push-route/v1\n{host_identity}\n{session_id}");
-        crate::util::sha256_hex(material.as_bytes())[..32].to_owned()
+        // Literal vector for `whalerein/push-route/v1\nfingerprint\nsession-activity`,
+        // shared with Hub/Access/Cloud derivations; do not recompute it with the
+        // production hash helper.
+        assert_eq!(
+            activity("activity.multi-session").route_key,
+            "f92de42a8183875938f3ac0d937f4a49"
+        );
     }
 }

@@ -217,7 +217,7 @@ async fn timeout_bounds_the_object_stream_and_leaves_no_partial_file() {
         host.attachment_streaming = true;
         // The open query is fast; the object stream itself stalls, so only
         // a stream-level deadline can stop it.
-        host.attachment_relay_delay_ms = 5_000;
+        host.attachment_relay_delay_ms = 20_000;
         host.put_attachment(attachment(
             "attachment-slow",
             "slow.bin",
@@ -228,8 +228,10 @@ async fn timeout_bounds_the_object_stream_and_leaves_no_partial_file() {
     let timed_out = run_download(&f, "attachment-slow", &directory, &["--timeout", "0.1"]).await;
     assert_eq!(timed_out.exit, 7, "{timed_out:?}");
     assert_eq!(timed_out.to_json()["error"]["code"], "timeout");
+    // The relay stall is 20 s: a generous 10 s bound still proves the 0.1 s
+    // stream deadline stopped the download, without failing on a loaded CI host.
     assert!(
-        started.elapsed() < Duration::from_secs(3),
+        started.elapsed() < Duration::from_secs(10),
         "the stream deadline must stop the download, took {:?}",
         started.elapsed()
     );

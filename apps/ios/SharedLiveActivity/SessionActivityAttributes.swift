@@ -73,7 +73,6 @@ struct SessionActivityDisplayModel: Equatable, Hashable, Sendable {
     /// Localized "the card may be outdated" hint. Nil while ActivityKit reports
     /// a fresh content state, so every existing baseline renders unchanged.
     var staleLabel: String?
-    var accessibilityLabel: String
 
     var primaryTitle: String {
         hidesTitleOnLockScreen ? phaseLabel : title
@@ -81,6 +80,29 @@ struct SessionActivityDisplayModel: Equatable, Hashable, Sendable {
 
     /// True when ActivityKit marked the content as stale (`context.isStale`).
     var isStale: Bool { staleLabel != nil }
+
+    /// VoiceOver label shared by every form factor. The title is replaced by the
+    /// phase label in privacy mode so the spoken surface matches the visible
+    /// card; the phase is announced once, never twice. Assembled from the
+    /// resolved (already localized) values so the widget and the snapshot
+    /// fixtures cannot drift apart.
+    var accessibilityLabel: String {
+        var parts: [String] = []
+        if !hidesTitleOnLockScreen, !title.isEmpty {
+            parts.append(title)
+        }
+        parts.append(phaseLabel)
+        if !hostLabel.isEmpty {
+            parts.append(hostLabel)
+        }
+        if let pendingLabel, !pendingLabel.isEmpty {
+            parts.append(pendingLabel)
+        }
+        if let staleLabel, !staleLabel.isEmpty {
+            parts.append(staleLabel)
+        }
+        return parts.joined(separator: ", ")
+    }
 
     func metadataSubtitle(compact: Bool) -> String {
         if compact { return hostLabel }

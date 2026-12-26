@@ -980,7 +980,7 @@ async fn run_connection(
         )
         .await?;
     let Some(response_payload::Payload::WatchReady(ready)) = response.payload else {
-        return Err(CoreError::Security("unexpected watch response".into()));
+        return Err(CoreError::ProtocolIncompatible);
     };
     *last_watch = Some(ready.watch_id.clone());
     let wire_key = whalerein_proto::SessionKey::from(key);
@@ -1095,18 +1095,19 @@ async fn run_connection(
         // baseline is emitted only with what Core actually read.
         if paged.is_none() {
             match fetch_approvals(core, key).await {
-                Some(items) => {
+                ApprovalsRead::Ready(items) => {
                     approvals.items = items;
                     approvals.stale = false;
                 }
-                None => {
+                ApprovalsRead::Retry => {
                     approvals.stale = true;
                 }
+                ApprovalsRead::Failed(error) => return Err(error),
             }
         } else {
             approvals.stale = true;
         }
-        let mut baseline: crate::conversation::SessionState = initial.clone().into();
+        let mut baseline = crate::conversation::SessionState::try_from(initial.clone())?;
         baseline.approvals = approvals.items.clone();
         if paged.is_some() {
             paged_state = Some(baseline.clone());
@@ -1311,8 +1312,10 @@ async fn conversation_loop(
                 let mut baseline = paged_state.take().expect("pending approvals baseline");
                 // An authoritative state event may have already superseded
                 // this bounded initial read while it was in flight.
-                if let Some(fresh) = fresh.filter(|_| state_revision == initial_revision) {
-                        approvals.items = fresh;
+                match fresh {
+                    ApprovalsRead::Failed(error) => return Err(error),
+                    ApprovalsRead::Ready(items) if state_revision == initial_revision => {
+                        approvals.items = items;
                         approvals.stale = false;
                         baseline.approvals = approvals.items.clone();
                         let mut sink = paged_sink(core, events, key, observation_id, generation);
@@ -1323,6 +1326,8 @@ async fn conversation_loop(
                         if let Some(paged) = paged.as_deref_mut() {
                             paged.mark_live_recovery();
                         }
+                    }
+                    _ => {}
                 }
             }
             received = control_rx.recv() => {
@@ -1509,20 +1514,22 @@ async fn conversation_loop(
                 // state event is retried here for the same revision. Rebuild
                 // the same bounded state the event would have carried: markers
                 // from the lease and approvals from their own paged query.
-                let lease_phase =
-                    crate::conversation::RunPhase::try_from(lease.run_phase).unwrap_or_default();
+                let lease_phase = crate::conversation::RunPhase::try_from(lease.run_phase)
+                    .map_err(|_| CoreError::ProtocolIncompatible)?;
                 let phase_changed = last_run_phase != Some(lease_phase);
                 let rebuild = lease.revision > state_revision
                     || (approvals.stale && lease.revision >= state_revision);
                 if rebuild || phase_changed {
                     let approvals_ready = if rebuild {
-                        if let Some(fresh) = fetch_approvals(core, key).await {
-                            approvals.items = fresh;
-                            approvals.stale = false;
-                            state_revision = lease.revision;
-                            true
-                        } else {
-                            false
+                        match fetch_approvals(core, key).await {
+                            ApprovalsRead::Ready(fresh) => {
+                                approvals.items = fresh;
+                                approvals.stale = false;
+                                state_revision = lease.revision;
+                                true
+                            }
+                            ApprovalsRead::Retry => false,
+                            ApprovalsRead::Failed(error) => return Err(error),
                         }
                     } else {
                         true
@@ -1605,14 +1612,27 @@ async fn conversation_loop(
     }
 }
 
+/// Outcome of one bounded approvals read.
+enum ApprovalsRead {
+    /// The authoritative pending approvals for this session.
+    Ready(Vec<crate::conversation::Approval>),
+    /// A transient read failure; keep the previous approvals and let the next
+    /// lease tick retry instead of emitting a state that erases them.
+    Retry,
+    /// A deterministic protocol or scope failure; end the observation with it.
+    Failed(CoreError),
+}
+
 /// Fetch the pending approvals of this session through their own bounded
-/// query. `None` means the read failed; the next lease tick retries it rather
-/// than emitting a state that would erase visible approvals.
-async fn fetch_approvals(
-    core: &Core,
-    key: &SessionKey,
-) -> Option<Vec<crate::conversation::Approval>> {
-    let response = core
+/// query.
+///
+/// A transient read failure explains itself to the next lease tick. An
+/// unexpected response payload, an approval out of the requested session scope,
+/// or an unknown `ApprovalState`/`ApprovalDecision` value is a deterministic
+/// compatibility failure: the observation drives actionable state, so an
+/// unknown enum must never collapse to the zero value or be retried forever.
+async fn fetch_approvals(core: &Core, key: &SessionKey) -> ApprovalsRead {
+    let response = match core
         .query(
             &key.host_id,
             whalerein_proto::RequestPayload {
@@ -1624,11 +1644,39 @@ async fn fetch_approvals(
             },
         )
         .await
-        .ok()?;
-    let Some(response_payload::Payload::ApprovalList(list)) = response.payload else {
-        return None;
+    {
+        Ok(response) => response,
+        Err(error)
+            if matches!(
+                error.code(),
+                "protocol_version_incompatible"
+                    | "invalid_argument"
+                    | "unsupported_capability"
+                    | "security_error"
+            ) =>
+        {
+            return ApprovalsRead::Failed(error);
+        }
+        Err(_) => return ApprovalsRead::Retry,
     };
-    Some(list.approvals.into_iter().map(Into::into).collect())
+    let Some(response_payload::Payload::ApprovalList(list)) = response.payload else {
+        return ApprovalsRead::Failed(CoreError::ProtocolIncompatible);
+    };
+    let mut approvals = Vec::with_capacity(list.approvals.len());
+    for approval in list.approvals {
+        if approval.session_id != key.session_id {
+            return ApprovalsRead::Failed(CoreError::Security(
+                "approval list scope mismatch".into(),
+            ));
+        }
+        if whalerein_proto::ApprovalState::try_from(approval.state).is_err()
+            || whalerein_proto::ApprovalDecision::try_from(approval.decision).is_err()
+        {
+            return ApprovalsRead::Failed(CoreError::ProtocolIncompatible);
+        }
+        approvals.push(approval.into());
+    }
+    ApprovalsRead::Ready(approvals)
 }
 
 /// Outcome of one read-only version check.
@@ -1687,16 +1735,22 @@ async fn check_versions(core: &Core, key: &SessionKey, watch_id: &str) -> LeaseR
         }
     };
     let Some(response_payload::Payload::VersionChecks(checks)) = response.payload else {
-        return LeaseRenewal::Terminal(CoreError::Security(
-            "unexpected version check response".into(),
-        ));
+        return LeaseRenewal::Terminal(CoreError::ProtocolIncompatible);
     };
     match checks
         .checks
         .into_iter()
         .find(|check| check.watch_id == watch_id)
     {
-        Some(check) => LeaseRenewal::Extended(check),
+        Some(check) => {
+            // An unknown run phase means the peer speaks a newer contract.
+            // Reject it here instead of extending the lease and later
+            // collapsing the phase to the zero value.
+            if whalerein_proto::RunPhase::try_from(check.run_phase).is_err() {
+                return LeaseRenewal::Terminal(CoreError::ProtocolIncompatible);
+            }
+            LeaseRenewal::Extended(check)
+        }
         // An absent check means the observation is no longer authoritative.
         None => LeaseRenewal::Terminal(CoreError::AuthorityClosed("session_deleted".into())),
     }

@@ -538,7 +538,7 @@ jobs:
       - name: Check Swift surface drift
         run: |
           python3 proto/v1/bindings/swift/check_swift_surface.py || {
-            echo "::error::Swift surface drift. Update proto/v1/bindings/swift/ios-surface.json and the hand-written MobileError mapping together; see proto/v1/bindings/swift/check_swift_surface.py."
+            echo "::error::Swift surface drift. Update proto/v1/bindings/swift/ios-surface.json and L10nKeys.swift's ErrorCode.errorKey(surface:) mapping together; see proto/v1/bindings/swift/check_swift_surface.py."
             exit 1
           }
 

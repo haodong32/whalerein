@@ -109,32 +109,37 @@ impl<R: AsyncRead + Unpin + Send> LineReader<R> {
 #[async_trait]
 impl<R: AsyncRead + Unpin + Send> JsonReader for LineReader<R> {
     async fn read(&mut self) -> Result<Option<Value>, TransportError> {
-        // `read_line` counts the framing newline in its bound. The 16 MiB limit
-        // is inclusive payload bytes, matching the WebSocket transport.
-        let Some(mut bytes) = read_line(&mut self.lines, MAX_FRAME_BYTES + 1)
-            .await
-            .map_err(|error| match error {
-                FrameError::Io(error) => TransportError::from(error),
-                FrameError::TooLarge => TransportError::Protocol("frame exceeds limit".into()),
-            })?
-        else {
-            return Ok(None);
-        };
-        if bytes.last() == Some(&b'\n') {
-            bytes.pop();
+        loop {
+            // `read_line` counts the framing newline in its bound. The 16 MiB
+            // limit is inclusive payload bytes, matching the WebSocket
+            // transport.
+            let Some(mut bytes) = read_line(&mut self.lines, MAX_FRAME_BYTES + 1)
+                .await
+                .map_err(|error| match error {
+                    FrameError::Io(error) => TransportError::from(error),
+                    FrameError::TooLarge => TransportError::Protocol("frame exceeds limit".into()),
+                })?
+            else {
+                return Ok(None);
+            };
+            if bytes.last() == Some(&b'\n') {
+                bytes.pop();
+            }
+            if bytes.len() > MAX_FRAME_BYTES {
+                return Err(TransportError::Protocol("frame exceeds limit".into()));
+            }
+            let line = String::from_utf8(bytes)
+                .map_err(|_| TransportError::Io("stream did not contain valid UTF-8".into()))?;
+            let trimmed = line.trim();
+            // A blank or whitespace-only line carries no frame. `None` means
+            // the stream closed, so this must skip, not report EOF.
+            if trimmed.is_empty() {
+                continue;
+            }
+            return serde_json::from_str(trimmed)
+                .map(Some)
+                .map_err(|error| TransportError::Protocol(error.to_string()));
         }
-        if bytes.len() > MAX_FRAME_BYTES {
-            return Err(TransportError::Protocol("frame exceeds limit".into()));
-        }
-        let line = String::from_utf8(bytes)
-            .map_err(|_| TransportError::Io("stream did not contain valid UTF-8".into()))?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            return Ok(None);
-        }
-        serde_json::from_str(trimmed)
-            .map(Some)
-            .map_err(|error| TransportError::Protocol(error.to_string()))
     }
 }
 
@@ -395,17 +400,86 @@ mod tests {
         tokio::spawn(async move {
             let mut server = server;
             server
-                .write_all(b"{\"id\":1,\"result\":{}}\n\n{\"method\":\"x\"}\n")
+                .write_all(b"{\"id\":1,\"result\":{}}\n\n  \t \n{\"method\":\"x\"}\n")
                 .await
                 .unwrap();
         });
         let mut reader = LineReader::new(client);
         let first = reader.read().await.unwrap().unwrap();
         assert_eq!(first["id"], 1);
+        // A blank or whitespace-only NDJSON line is not end of stream: the
+        // caller only sees `None` when the peer actually closes the stream.
+        let second = reader
+            .read()
+            .await
+            .unwrap()
+            .expect("a blank NDJSON line must be skipped, not reported as EOF");
+        assert_eq!(second["method"], "x");
         assert!(reader.read().await.unwrap().is_none());
-        let third = reader.read().await.unwrap().unwrap();
-        assert_eq!(third["method"], "x");
-        assert!(reader.read().await.unwrap().is_none());
+    }
+
+    /// A blank NDJSON line used to make `LineReader` return `Ok(None)`, which
+    /// `RpcClient` treats as transport closure: every pending request failed
+    /// and the connection died even though the reply followed on the next
+    /// line. Only an actual EOF may close the connection.
+    #[tokio::test]
+    async fn blank_ndjson_lines_do_not_close_the_rpc_connection() {
+        use crate::rpc::RpcClient;
+        use tokio::io::{ReadHalf, WriteHalf};
+
+        struct DuplexWriter(WriteHalf<tokio::io::DuplexStream>);
+
+        #[async_trait]
+        impl JsonWriter for DuplexWriter {
+            async fn write(&mut self, value: Value) -> Result<(), TransportError> {
+                let mut line = serde_json::to_vec(&value)
+                    .map_err(|error| TransportError::Protocol(error.to_string()))?;
+                line.push(b'\n');
+                self.0.write_all(&line).await?;
+                self.0.flush().await?;
+                Ok(())
+            }
+
+            async fn close(&mut self) {}
+        }
+
+        let (client, server) = tokio::io::duplex(4096);
+        let (client_reader, client_writer) = tokio::io::split(client);
+        let (server_reader, mut server_writer) = tokio::io::split(server);
+
+        let responder = tokio::spawn(async move {
+            let mut lines = BufReader::new(server_reader);
+            let request = read_line(&mut lines, 4096)
+                .await
+                .unwrap()
+                .expect("one request frame");
+            let request: Value =
+                serde_json::from_slice(request.strip_suffix(&b"\n"[..]).unwrap()).unwrap();
+            let reply = format!(
+                "\n \t \n{{\"id\":{},\"result\":{{\"ok\":true}}}}\n",
+                request["id"]
+            );
+            server_writer.write_all(reply.as_bytes()).await.unwrap();
+            server_writer.flush().await.unwrap();
+            // Keep the peer's read and write halves open until the caller has
+            // checked liveness: closing them here would race an EOF against
+            // the assertion.
+            (lines, server_writer)
+        });
+
+        let reader: ReadHalf<tokio::io::DuplexStream> = client_reader;
+        let (rpc, _requests) = RpcClient::start(
+            Box::new(DuplexWriter(client_writer)),
+            Box::new(LineReader::new(reader)),
+            std::time::Duration::from_secs(2),
+        );
+        let reply = rpc
+            .request("ping", serde_json::json!({}))
+            .await
+            .expect("a blank frame before the reply must not fail the request");
+        assert_eq!(reply.unwrap(), serde_json::json!({"ok": true}));
+        assert!(rpc.is_alive());
+        let _keep_peer_open = responder.await.unwrap();
     }
 
     /// Build one JSON object padded to exactly `len` payload bytes.
