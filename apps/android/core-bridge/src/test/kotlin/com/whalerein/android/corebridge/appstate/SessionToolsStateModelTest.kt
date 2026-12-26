@@ -15,6 +15,8 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import com.whalerein.android.corebridge.AppAction
+import com.whalerein.android.corebridge.StoreScope
+import kotlinx.coroutines.delay
 
 class SessionToolsStateModelTest {
     private fun session(id: String) = SessionRef(
@@ -67,6 +69,36 @@ class SessionToolsStateModelTest {
             }
             val target = (ready.models as ModelsUiState.Ready).models.first { !it.current }.modelId
             bridge.dispatch(AppAction.CloseConversation)
+            model.selectModel(target)
+            val failed = withTimeout(5_000) {
+                model.state.first { it.operation is ToolsOperationState.Failed }
+            }
+            val operation = failed.operation as ToolsOperationState.Failed
+            assertEquals("not_open", operation.failure.code)
+        } finally {
+            model.close()
+            bridge.close()
+        }
+    }
+
+    @Test
+    fun `select model after close snapshot is observed fails typed not open`() = runBlocking {
+        val bridge = AppControllerBridge.scenario("management.model-picker")
+        val model = SessionToolsStateModel(bridge)
+        try {
+            bridge.dispatch(
+                AppAction.OpenConversation(
+                    com.whalerein.android.corebridge.SessionRef("host-local", "session-models"),
+                ),
+            )
+            model.open(session("session-models"))
+            val ready = withTimeout(5_000) {
+                model.state.first { it.models is ModelsUiState.Ready }
+            }
+            val target = (ready.models as ModelsUiState.Ready).models.first { !it.current }.modelId
+            bridge.dispatch(AppAction.CloseConversation)
+            bridge.refresh(StoreScope.SESSION_MANAGEMENT)
+            delay(50)
             model.selectModel(target)
             val failed = withTimeout(5_000) {
                 model.state.first { it.operation is ToolsOperationState.Failed }

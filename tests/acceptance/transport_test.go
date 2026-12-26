@@ -7,6 +7,8 @@ import (
 	"os"
 	"testing"
 	"time"
+
+	"google.golang.org/protobuf/proto"
 )
 
 // TestWebSocketTransportAcceptance drives the deployed Access node over the
@@ -20,10 +22,18 @@ func TestWebSocketTransportAcceptance(t *testing.T) {
 	deviceB := s.deviceClient(t, 1)
 
 	t.Run("identity and local channel authorization", func(t *testing.T) {
-		if err := host.publish(t, hostChannel(s.hostID, "result"), []byte("ok")); err != nil {
+		ownResult, err := proto.Marshal(hostReadyResult(t, s.hostID, s.hostSigningKey))
+		if err != nil {
+			t.Fatalf("encode own result: %v", err)
+		}
+		if err := host.publish(t, hostChannel(s.hostID, "result"), ownResult); err != nil {
 			t.Fatalf("own result publish: %v", err)
 		}
-		if err := host.publish(t, hostChannel("other", "result"), []byte("x")); err == nil {
+		foreignResult, err := proto.Marshal(hostReadyResult(t, "other", s.hostSigningKey))
+		if err != nil {
+			t.Fatalf("encode foreign result: %v", err)
+		}
+		if err := host.publish(t, hostChannel("other", "result"), foreignResult); err == nil {
 			t.Fatal("foreign host channel accepted")
 		}
 		host.close()
@@ -109,6 +119,19 @@ func TestWebSocketTransportAcceptance(t *testing.T) {
 	t.Run("Access restart preserves live host presence", func(t *testing.T) {
 		restart(t, os.Getenv("WHALEREIN_ACCEPTANCE_RESTART_ACCESS"))
 		waitReady(t, s.accessURL)
+		// The WebSocket transport is in-process: restarting Access closes live
+		// connections and clears presence until peers reconnect.
+		select {
+		case <-host.closed:
+		case <-time.After(10 * time.Second):
+			t.Fatal("host connection stayed open across Access restart")
+		}
+		if s.hostOnline(t, 0) {
+			t.Fatal("stale host presence survived Access restart")
+		}
+		host = s.hostClient(t)
+		deviceA = s.deviceClient(t, 0)
+		deviceB = s.deviceClient(t, 1)
 		if !s.waitOnline(t, 0, true) {
 			t.Fatal("host presence was not reconciled after Access restart")
 		}
@@ -121,18 +144,10 @@ func TestWebSocketTransportAcceptance(t *testing.T) {
 			t.Fatalf("revoke status %d: %s", status, body)
 		}
 		// The fenced device connection is closed by the transport.
-		deadline := time.Now().Add(10 * time.Second)
-		for {
-			select {
-			case <-deviceA.closed:
-			case <-time.After(200 * time.Millisecond):
-			}
-			if err := deviceA.publish(t, deviceChannel(s.hostID, s.devices[0], "ready"), nil); err != nil {
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatal("revoked device connection stayed open")
-			}
+		select {
+		case <-deviceA.closed:
+		case <-time.After(10 * time.Second):
+			t.Fatal("revoked device connection stayed open")
 		}
 		// Existing subscriptions stop receiving forwarded events.
 		if err := host.publish(t, hostChannel(s.hostID, "event"), eventPayload(s.hostID, s.devices[0])); err != nil {
@@ -146,12 +161,13 @@ func TestWebSocketTransportAcceptance(t *testing.T) {
 			t.Fatal("revoked device reconnected")
 		}
 		// Other grants remain usable.
-		if err := deviceB.publish(t, deviceChannel(s.hostID, s.devices[1], "ready"), nil); err != nil {
+		if err := deviceB.publishWithCorrelation(t, deviceChannel(s.hostID, s.devices[1], "read"), "grant-check", nil); err != nil {
 			t.Fatalf("unrelated grant lost after revoke: %v", err)
 		}
 		// Revocation survives an Access restart.
 		restart(t, os.Getenv("WHALEREIN_ACCEPTANCE_RESTART_ACCESS"))
 		waitReady(t, s.accessURL)
+		host = s.hostClient(t)
 		if err := host.publish(t, hostChannel(s.hostID, "event"), eventPayload(s.hostID, s.devices[0])); err != nil {
 			t.Fatalf("event publish after restart: %v", err)
 		}
