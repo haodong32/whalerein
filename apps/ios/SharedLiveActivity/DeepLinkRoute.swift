@@ -4,8 +4,13 @@
 import Foundation
 
 struct DeepLinkRoute: Equatable, Hashable, Sendable {
+    enum Focus: String, Equatable, Hashable, Sendable {
+        case approval
+        case question
+    }
+
     enum Target: Equatable, Hashable, Sendable {
-        case session(hostId: String, sessionId: String)
+        case session(hostId: String, sessionId: String, focus: Focus? = nil)
     }
 
     static let scheme = "whalerein"
@@ -15,6 +20,7 @@ struct DeepLinkRoute: Equatable, Hashable, Sendable {
 
     private static let hostQueryItem = "host"
     private static let sessionQueryItem = "session"
+    private static let focusQueryItem = "focus"
     private static let fallbackURL = URL(string: "\(scheme)://\(sessionHost)")!
 
     var target: Target
@@ -23,8 +29,9 @@ struct DeepLinkRoute: Equatable, Hashable, Sendable {
         self.target = target
     }
 
-    /// Parses `whalerein://session?host=<id>&session=<id>`. Rejects unknown
-    /// scheme/path/host, duplicate or missing query items, and oversized ids.
+    /// Parses `whalerein://session?host=<id>&session=<id>[&focus=approval|question]`.
+    /// Rejects unknown scheme/path/host, duplicate or missing query items,
+    /// unknown focus values, and oversized ids.
     init?(url: URL) {
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
             return nil
@@ -34,12 +41,15 @@ struct DeepLinkRoute: Equatable, Hashable, Sendable {
         guard components.fragment == nil else { return nil }
         let path = components.path
         guard path.isEmpty || path == "/" else { return nil }
-        guard let queryItems = components.queryItems, queryItems.count == 2 else {
+        guard let queryItems = components.queryItems,
+              queryItems.count == 2 || queryItems.count == 3
+        else {
             return nil
         }
 
         var hostId: String?
         var sessionId: String?
+        var focus: Focus?
         for item in queryItems {
             guard let value = item.value, !value.isEmpty else { return nil }
             switch item.name {
@@ -49,6 +59,9 @@ struct DeepLinkRoute: Equatable, Hashable, Sendable {
             case Self.sessionQueryItem:
                 guard sessionId == nil else { return nil }
                 sessionId = value
+            case Self.focusQueryItem:
+                guard focus == nil, let parsedFocus = Focus(rawValue: value) else { return nil }
+                focus = parsedFocus
             default:
                 return nil
             }
@@ -59,19 +72,23 @@ struct DeepLinkRoute: Equatable, Hashable, Sendable {
         else {
             return nil
         }
-        self.target = .session(hostId: hostId, sessionId: sessionId)
+        self.target = .session(hostId: hostId, sessionId: sessionId, focus: focus)
     }
 
     var url: URL {
         switch target {
-        case let .session(hostId, sessionId):
+        case let .session(hostId, sessionId, focus):
             var components = URLComponents()
             components.scheme = Self.scheme
             components.host = Self.sessionHost
-            components.queryItems = [
+            var items = [
                 URLQueryItem(name: Self.hostQueryItem, value: hostId),
                 URLQueryItem(name: Self.sessionQueryItem, value: sessionId),
             ]
+            if let focus {
+                items.append(URLQueryItem(name: Self.focusQueryItem, value: focus.rawValue))
+            }
+            components.queryItems = items
             // The components above are always valid; the static fallback only
             // keeps the accessor total.
             return components.url ?? Self.fallbackURL

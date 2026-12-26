@@ -57,6 +57,13 @@ pub fn resolved_effort_name(
     )
 }
 
+/// Deterministic opaque routing key for one Host and session, used by shells
+/// to index local notification metadata for the Notification Service Extension.
+#[uniffi::export]
+pub fn session_route_key(host_id: String, host_fingerprint: String, session_id: String) -> String {
+    state::session_route_key(&host_id, &host_fingerprint, &session_id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -117,6 +124,19 @@ mod tests {
             )
             .as_deref(),
             Some("High")
+        );
+    }
+
+    #[test]
+    fn session_route_key_prefers_fingerprint_and_falls_back_to_host_id() {
+        let with_fp = session_route_key("host-1".into(), "fp-1".into(), "sess-1".into());
+        let with_id_only = session_route_key("host-1".into(), String::new(), "sess-1".into());
+        assert_eq!(with_fp.len(), 32);
+        assert_eq!(with_id_only.len(), 32);
+        assert_ne!(with_fp, with_id_only);
+        assert_eq!(
+            with_fp,
+            session_route_key("host-other".into(), "fp-1".into(), "sess-1".into())
         );
     }
 }

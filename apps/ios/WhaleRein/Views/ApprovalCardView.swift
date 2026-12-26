@@ -7,6 +7,8 @@ struct ApprovalCardView: View {
     let bridge: AppStateBridge
     let approval: ApprovalItem
     var pager: PendingSlotPager? = nil
+    var autoPresent: Bool = false
+    var onAutoPresentConsumed: (() -> Void)? = nil
 
     @State private var showsSheet = false
     /// Distinct haptics: allowing is a success, rejecting is a warning.
@@ -83,6 +85,18 @@ struct ApprovalCardView: View {
         .sheet(isPresented: $showsSheet) {
             approvalSheet
         }
+        .onAppear {
+            triggerAutoPresentIfNeeded()
+        }
+        .onChange(of: autoPresent) { _, _ in
+            triggerAutoPresentIfNeeded()
+        }
+    }
+
+    private func triggerAutoPresentIfNeeded() {
+        guard autoPresent else { return }
+        showsSheet = true
+        onAutoPresentConsumed?()
     }
 
     private var approvalSheet: some View {

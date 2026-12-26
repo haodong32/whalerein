@@ -201,6 +201,7 @@ final class LocalNotificationCoordinator {
             NotificationRoute.routeKeyKey: alert.routeKey,
             NotificationRoute.hostIdKey: alert.session.hostId,
             NotificationRoute.sessionIdKey: alert.session.sessionId,
+            NotificationRoute.phaseKey: Self.phaseWireValue(alert.phase),
         ]
         content.interruptionLevel = Self.needsAttention(alert.phase) ? .timeSensitive : .active
 
@@ -295,6 +296,21 @@ final class LocalNotificationCoordinator {
 
     static func needsAttention(_ phase: SessionActivityPhase) -> Bool {
         phase == .awaitingApproval || phase == .awaitingQuestion
+    }
+
+    static func phaseWireValue(_ phase: SessionActivityPhase) -> String {
+        switch phase {
+        case .running:
+            return SessionActivityPhaseValue.running.rawValue
+        case .awaitingApproval:
+            return SessionActivityPhaseValue.awaitingApproval.rawValue
+        case .awaitingQuestion:
+            return SessionActivityPhaseValue.awaitingQuestion.rawValue
+        case .completed:
+            return SessionActivityPhaseValue.completed.rawValue
+        case .failed:
+            return SessionActivityPhaseValue.failed.rawValue
+        }
     }
 
     /// Generic per-phase body. It never contains session content.

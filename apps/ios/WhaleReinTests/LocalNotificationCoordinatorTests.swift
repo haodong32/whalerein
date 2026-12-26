@@ -141,6 +141,10 @@ final class LocalNotificationCoordinatorTests: XCTestCase {
             request.content.userInfo[NotificationRoute.sessionIdKey] as? String,
             alert.session.sessionId
         )
+        XCTAssertEqual(
+            request.content.userInfo[NotificationRoute.phaseKey] as? String,
+            SessionActivityPhaseValue.completed.rawValue
+        )
         XCTAssertEqual(request.content.interruptionLevel, .active)
     }
 
@@ -150,6 +154,95 @@ final class LocalNotificationCoordinatorTests: XCTestCase {
         await coordinator.consume(alerts: [approval, question], openRouteKey: nil, appIsActive: false)
         XCTAssertEqual(center.addedRequests.count, 2)
         XCTAssertTrue(center.addedRequests.allSatisfy { $0.content.interruptionLevel == .timeSensitive })
+        XCTAssertEqual(
+            center.addedRequests.first?.content.userInfo[NotificationRoute.phaseKey] as? String,
+            SessionActivityPhaseValue.awaitingApproval.rawValue
+        )
+        XCTAssertEqual(
+            center.addedRequests.last?.content.userInfo[NotificationRoute.phaseKey] as? String,
+            SessionActivityPhaseValue.awaitingQuestion.rawValue
+        )
+    }
+
+    func testNotificationRouteParsesPhaseFromDirectKeyAndPushPayload() {
+        let direct = NotificationRoute(userInfo: [
+            NotificationRoute.routeKeyKey: "0123456789abcdef0123456789abcdef",
+            NotificationRoute.hostIdKey: "host-1",
+            NotificationRoute.sessionIdKey: "sess-1",
+            NotificationRoute.phaseKey: "awaiting_approval",
+        ])
+        XCTAssertEqual(direct?.phase, "awaiting_approval")
+
+        let nested = NotificationRoute(userInfo: [
+            NotificationRoute.routeKeyKey: "0123456789abcdef0123456789abcdef",
+            NotificationRoute.hostIdKey: "host-1",
+            NotificationRoute.sessionIdKey: "sess-1",
+            WhalereinPushPayload.dictionaryKey: [
+                "v": WhalereinPushPayload.supportedVersion,
+                "route_key": "0123456789abcdef0123456789abcdef",
+                "event_id": "fedcba9876543210fedcba9876543210",
+                "phase": "awaiting_question",
+            ],
+        ])
+        XCTAssertEqual(nested?.phase, "awaiting_question")
+    }
+
+    func testPendingInputSlotMatchingIndexSelectsExpectedApprovalOrQuestion() {
+        let approvalA = ApprovalItem(
+            approvalId: "appr-a",
+            sessionId: "sess-1",
+            toolName: "shell",
+            callId: "call-a",
+            reason: "Run A",
+            version: 1,
+            expiresAtUnixMs: 0,
+            state: "pending",
+            decision: "",
+            instanceId: "inst-1",
+            reviewAction: "Run",
+            reviewTarget: "echo a",
+            reviewImpact: "",
+            reviewAvailability: "complete",
+            actionable: true
+        )
+        let approvalB = ApprovalItem(
+            approvalId: "appr-b",
+            sessionId: "sess-1",
+            toolName: "shell",
+            callId: "call-b",
+            reason: "Run B",
+            version: 1,
+            expiresAtUnixMs: 0,
+            state: "pending",
+            decision: "",
+            instanceId: "inst-1",
+            reviewAction: "Run",
+            reviewTarget: "echo b",
+            reviewImpact: "",
+            reviewAvailability: "complete",
+            actionable: true
+        )
+        let question = AppQuestionBatchView(
+            batchId: "batch-1",
+            phase: "QUESTION_OPEN",
+            answerable: true,
+            canCancel: true,
+            contentUnavailable: false,
+            questions: [],
+            guardToken: "guard-1"
+        )
+        let items: [PendingInputSlotView.Item] = [
+            .approval(approvalA),
+            .approval(approvalB),
+            .question(question),
+        ]
+
+        XCTAssertEqual(PendingInputSlotView.matchingIndex(for: .approval(nil), in: items), 0)
+        XCTAssertEqual(PendingInputSlotView.matchingIndex(for: .approval("appr-b"), in: items), 1)
+        XCTAssertNil(PendingInputSlotView.matchingIndex(for: .approval("missing"), in: items))
+        XCTAssertEqual(PendingInputSlotView.matchingIndex(for: .question(nil), in: items), 2)
+        XCTAssertEqual(PendingInputSlotView.matchingIndex(for: .question("batch-1"), in: items), 2)
+        XCTAssertNil(PendingInputSlotView.matchingIndex(for: .question("missing"), in: items))
     }
 
     func testHidesTitleUsesGenericTitle() async throws {

@@ -19,11 +19,12 @@ final class DeepLinkRouteTests: XCTestCase {
         let sessionId = "session?with#reserved%chars"
         let route = DeepLinkRoute(target: .session(hostId: hostId, sessionId: sessionId))
         let parsed = try XCTUnwrap(DeepLinkRoute(url: route.url))
-        guard case let .session(parsedHost, parsedSession) = parsed.target else {
+        guard case let .session(parsedHost, parsedSession, parsedFocus) = parsed.target else {
             return XCTFail("expected a session target")
         }
         XCTAssertEqual(parsedHost, hostId)
         XCTAssertEqual(parsedSession, sessionId)
+        XCTAssertNil(parsedFocus)
     }
 
     func testRejectsWrongScheme() {
@@ -82,5 +83,17 @@ final class DeepLinkRouteTests: XCTestCase {
         let other = DeepLinkRoute(target: .session(hostId: "h", sessionId: "t"))
         XCTAssertEqual(first, second)
         XCTAssertNotEqual(first, other)
+    }
+
+    func testSessionRouteFocusRoundTripsAndRejectsInvalidValues() throws {
+        let approval = DeepLinkRoute(target: .session(hostId: "h", sessionId: "s", focus: .approval))
+        XCTAssertEqual(try XCTUnwrap(DeepLinkRoute(url: approval.url)), approval)
+
+        let question = DeepLinkRoute(target: .session(hostId: "h", sessionId: "s", focus: .question))
+        XCTAssertEqual(try XCTUnwrap(DeepLinkRoute(url: question.url)), question)
+
+        XCTAssertNil(DeepLinkRoute(url: URL(string: "whalerein://session?host=h&session=s&focus=unknown")!))
+        XCTAssertNil(DeepLinkRoute(url: URL(string: "whalerein://session?host=h&session=s&focus=")!))
+        XCTAssertNil(DeepLinkRoute(url: URL(string: "whalerein://session?host=h&session=s&focus=approval&focus=question")!))
     }
 }

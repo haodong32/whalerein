@@ -7,6 +7,8 @@ struct QuestionCardView: View {
     let bridge: AppStateBridge
     let batch: AppQuestionBatchView
     var pager: PendingSlotPager? = nil
+    var autoPresent: Bool = false
+    var onAutoPresentConsumed: (() -> Void)? = nil
 
     @State private var showsSheet = false
     @State private var draft: QuestionDraft
@@ -15,11 +17,15 @@ struct QuestionCardView: View {
     init(
         bridge: AppStateBridge,
         batch: AppQuestionBatchView,
-        pager: PendingSlotPager? = nil
+        pager: PendingSlotPager? = nil,
+        autoPresent: Bool = false,
+        onAutoPresentConsumed: (() -> Void)? = nil
     ) {
         self.bridge = bridge
         self.batch = batch
         self.pager = pager
+        self.autoPresent = autoPresent
+        self.onAutoPresentConsumed = onAutoPresentConsumed
         _draft = State(initialValue: QuestionDraft(guardToken: batch.guardToken))
     }
 
@@ -103,10 +109,22 @@ struct QuestionCardView: View {
         .sheet(isPresented: $showsSheet) {
             questionSheet
         }
+        .onAppear {
+            triggerAutoPresentIfNeeded()
+        }
+        .onChange(of: autoPresent) { _, _ in
+            triggerAutoPresentIfNeeded()
+        }
         .onChange(of: batch.guardToken) { _, token in
             draft.reconcile(guardToken: token)
             showsSheet = false
         }
+    }
+
+    private func triggerAutoPresentIfNeeded() {
+        guard autoPresent, !batch.contentUnavailable else { return }
+        showsSheet = true
+        onAutoPresentConsumed?()
     }
 
     private var questionSheet: some View {

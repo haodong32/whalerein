@@ -38,6 +38,7 @@ mod observer;
 mod policy;
 mod scope;
 
+pub use activity::session_route_key;
 pub use policy::{catalog_fingerprint, delivery_modes, resolved_effort_id, resolved_effort_name};
 mod scenario;
 mod snapshot;

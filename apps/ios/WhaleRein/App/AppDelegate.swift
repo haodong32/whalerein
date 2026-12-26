@@ -27,6 +27,7 @@ struct NotificationRoute: Equatable, Sendable {
     static let routeKeyKey = NotificationPushUserInfo.routeKey
     static let hostIdKey = NotificationPushUserInfo.hostId
     static let sessionIdKey = NotificationPushUserInfo.sessionId
+    static let phaseKey = NotificationPushUserInfo.phase
 
     /// Route key of a delivered notification: the top-level key the app or the
     /// Notification Service Extension wrote, or the nested `whalerein` payload
@@ -41,6 +42,21 @@ struct NotificationRoute: Equatable, Sendable {
     let routeKey: String
     let hostId: String?
     let sessionId: String?
+    /// Desensitized alert phase (`awaiting_approval`, `awaiting_question`, ...)
+    /// when known, used to focus the matching action sheet on tap.
+    let phase: String?
+
+    init(
+        routeKey: String,
+        hostId: String?,
+        sessionId: String?,
+        phase: String? = nil
+    ) {
+        self.routeKey = routeKey
+        self.hostId = hostId
+        self.sessionId = sessionId
+        self.phase = phase
+    }
 
     /// Safe parse: a notification that does not carry a route key is not
     /// routable and is never logged with its contents.
@@ -49,6 +65,8 @@ struct NotificationRoute: Equatable, Sendable {
         self.routeKey = routeKey
         self.hostId = Self.nonEmptyString(userInfo[Self.hostIdKey])
         self.sessionId = Self.nonEmptyString(userInfo[Self.sessionIdKey])
+        self.phase = Self.nonEmptyString(userInfo[Self.phaseKey])
+            ?? WhalereinPushPayload.parse(userInfo: userInfo)?.phase.rawValue
     }
 
     private static func nonEmptyString(_ value: Any?) -> String? {

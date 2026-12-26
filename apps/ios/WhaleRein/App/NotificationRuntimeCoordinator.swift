@@ -250,6 +250,7 @@ extension AppRuntime {
         if let activity {
             notificationOpenRouteKey = activity.routeKey
         }
+        syncSessionMetadata(rows: bridge.sessionRows, hosts: bridge.hosts)
         let alerts = bridge.shell?.sessionAlerts ?? []
         let openRouteKey = notificationOpenRouteKey
         let appIsActive = scene.phase == .active
@@ -410,6 +411,42 @@ extension AppRuntime {
         })?.key
     }
 
+    /// Keeps the App Group metadata index warm with every known session row so
+    /// the Notification Service Extension can resolve local titles and routing
+    /// identities even for sessions that have not opened a Live Activity yet.
+    func syncSessionMetadata(rows: [SessionRow], hosts: [HostRow]) {
+        guard !rows.isEmpty else { return }
+        let hostsById = Dictionary(uniqueKeysWithValues: hosts.map { ($0.hostId, $0) })
+        let fallbackNow = Date().timeIntervalSince1970
+        var batch: [String: NotificationMetadataEntry] = [:]
+        batch.reserveCapacity(rows.count)
+        for row in rows {
+            let host = hostsById[row.hostId]
+            let rawHostName = host?.displayName.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let hostLabel = rawHostName.isEmpty ? row.hostId : rawHostName
+            let routeKey = sessionRouteKey(
+                hostId: row.hostId,
+                hostFingerprint: host?.fingerprint ?? "",
+                sessionId: row.sessionId
+            )
+            let trimmedTitle = row.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let title = trimmedTitle.isEmpty ? row.sessionId : row.title
+            let updatedAt = row.updatedAtUnixMs > 0
+                ? TimeInterval(row.updatedAtUnixMs) / 1000.0
+                : fallbackNow
+            batch[routeKey] = NotificationMetadataEntry(
+                hostId: row.hostId,
+                sessionId: row.sessionId,
+                title: title,
+                workspaceLabel: row.workspaceName,
+                hostLabel: hostLabel,
+                agentLabel: row.agentName,
+                updatedAt: updatedAt
+            )
+        }
+        try? notificationMetadataStore.syncBatch(batch)
+    }
+
     // MARK: - Presentation / routing
 
     private func notificationPresentationOptions(
@@ -449,7 +486,7 @@ extension AppRuntime {
             target: .session(hostId: routeHostId, sessionId: routeSessionId)
         )
         guard let parsed = DeepLinkRoute(url: codec.url),
-              case let .session(hostId, sessionId) = parsed.target
+              case let .session(hostId, sessionId, _) = parsed.target
         else {
             logNotificationOpen(route, outcome: "invalid_route")
             return
@@ -460,7 +497,15 @@ extension AppRuntime {
             closeConversation()
             return
         }
-        handleDeepLink(.openSession(hostId: hostId, sessionId: sessionId, focus: nil))
+        let focus: SessionFocus? = switch route.phase {
+        case SessionActivityPhaseValue.awaitingApproval.rawValue:
+            .approval()
+        case SessionActivityPhaseValue.awaitingQuestion.rawValue:
+            .question()
+        default:
+            nil
+        }
+        handleDeepLink(.openSession(hostId: hostId, sessionId: sessionId, focus: focus))
     }
 
     // MARK: - Remote APNs registration
