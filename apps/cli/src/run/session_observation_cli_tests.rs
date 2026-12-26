@@ -159,7 +159,7 @@ async fn cli_session_watch_timeout_without_once_is_a_clean_stop() {
     let fixture = Fixture::paired().await;
     let started = std::time::Instant::now();
     let outcome = fixture
-        .run(&["session", "watch", "session-1", "--timeout", "0.2"])
+        .run(&["session", "watch", "session-1", "--timeout", "1"])
         .await;
     assert_eq!(outcome.exit, 0, "{outcome:?}");
     let value = outcome.to_json();

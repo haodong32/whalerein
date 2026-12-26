@@ -17,6 +17,7 @@ use crate::output::CliOutcome;
 /// Why a bounded stdin read stopped before EOF.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StdinReadError {
+    #[cfg_attr(not(unix), allow(dead_code))]
     Interrupted,
     Io,
     TooLarge,
@@ -24,6 +25,7 @@ pub(crate) enum StdinReadError {
 
 /// Prompt input is bounded like other stdin reads. A pasted line above this
 /// limit is refused rather than accumulated without bound.
+#[cfg(unix)]
 pub(crate) const MAX_PROMPT_LINE_BYTES: u64 = 1024 * 1024;
 
 #[cfg(unix)]
