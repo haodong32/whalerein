@@ -497,7 +497,15 @@ extension AppRuntime {
             closeConversation()
             return
         }
-        handleDeepLink(.openSession(hostId: hostId, sessionId: sessionId, focus: nil))
+        let focus: SessionFocus? = switch route.phase {
+        case SessionActivityPhaseValue.awaitingApproval.rawValue:
+            .approval()
+        case SessionActivityPhaseValue.awaitingQuestion.rawValue:
+            .question()
+        default:
+            nil
+        }
+        handleDeepLink(.openSession(hostId: hostId, sessionId: sessionId, focus: focus))
     }
 
     // MARK: - Remote APNs registration

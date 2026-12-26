@@ -141,6 +141,10 @@ final class LocalNotificationCoordinatorTests: XCTestCase {
             request.content.userInfo[NotificationRoute.sessionIdKey] as? String,
             alert.session.sessionId
         )
+        XCTAssertEqual(
+            request.content.userInfo[NotificationRoute.phaseKey] as? String,
+            SessionActivityPhaseValue.completed.rawValue
+        )
         XCTAssertEqual(request.content.interruptionLevel, .active)
     }
 
@@ -150,6 +154,37 @@ final class LocalNotificationCoordinatorTests: XCTestCase {
         await coordinator.consume(alerts: [approval, question], openRouteKey: nil, appIsActive: false)
         XCTAssertEqual(center.addedRequests.count, 2)
         XCTAssertTrue(center.addedRequests.allSatisfy { $0.content.interruptionLevel == .timeSensitive })
+        XCTAssertEqual(
+            center.addedRequests.first?.content.userInfo[NotificationRoute.phaseKey] as? String,
+            SessionActivityPhaseValue.awaitingApproval.rawValue
+        )
+        XCTAssertEqual(
+            center.addedRequests.last?.content.userInfo[NotificationRoute.phaseKey] as? String,
+            SessionActivityPhaseValue.awaitingQuestion.rawValue
+        )
+    }
+
+    func testNotificationRouteParsesPhaseFromDirectKeyAndPushPayload() {
+        let direct = NotificationRoute(userInfo: [
+            NotificationRoute.routeKeyKey: "0123456789abcdef0123456789abcdef",
+            NotificationRoute.hostIdKey: "host-1",
+            NotificationRoute.sessionIdKey: "sess-1",
+            NotificationRoute.phaseKey: "awaiting_approval",
+        ])
+        XCTAssertEqual(direct?.phase, "awaiting_approval")
+
+        let nested = NotificationRoute(userInfo: [
+            NotificationRoute.routeKeyKey: "0123456789abcdef0123456789abcdef",
+            NotificationRoute.hostIdKey: "host-1",
+            NotificationRoute.sessionIdKey: "sess-1",
+            WhalereinPushPayload.dictionaryKey: [
+                "v": WhalereinPushPayload.supportedVersion,
+                "route_key": "0123456789abcdef0123456789abcdef",
+                "event_id": "fedcba9876543210fedcba9876543210",
+                "phase": "awaiting_question",
+            ],
+        ])
+        XCTAssertEqual(nested?.phase, "awaiting_question")
     }
 
     func testHidesTitleUsesGenericTitle() async throws {

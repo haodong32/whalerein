@@ -129,8 +129,8 @@ final class AppRuntime {
 
     /// Target for notification or URL deep-linking (APNs seam).
     enum SessionFocus: Equatable, Sendable {
-        case approval(String)
-        case question(String)
+        case approval(String? = nil)
+        case question(String? = nil)
         case latest
     }
 

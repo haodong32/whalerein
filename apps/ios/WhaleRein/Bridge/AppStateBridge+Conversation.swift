@@ -216,6 +216,7 @@ extension AppStateBridge {
         resetLivePreview()
         flushCurrentDraftIfNeeded(nextHostId: nil, nextSessionId: nil)
         conversationRoute = nil
+        pendingSessionFocus = nil
         draftText = ""
         conversationGeneration &+= 1
         let generation = conversationGeneration

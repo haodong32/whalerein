@@ -18,7 +18,12 @@ final class SessionRoutingCoordinator {
         openConversation(hostId: hostId, sessionId: session.sessionId, title: session.title)
     }
 
-    func openConversation(hostId: String, sessionId: String, title: String = "") {
+    func openConversation(
+        hostId: String,
+        sessionId: String,
+        title: String = "",
+        focus: AppRuntime.SessionFocus? = nil
+    ) {
         guard !runtime.isRevoked, runtime.isPaired, !runtime.isAccessBlocked else { return }
         runtime.bridge?.shellInstanceDirectory = AppStorageLocations.shellInstanceDirectory(
             for: runtime.activeInstance,
@@ -41,6 +46,7 @@ final class SessionRoutingCoordinator {
             && runtime.bridge?.sessionHostId == hostId
         runtime.dismissSheet()
         runtime.rootState = .ready
+        runtime.bridge?.setPendingSessionFocus(hostId: hostId, sessionId: sessionId, focus: focus)
         if !alreadyOpen {
             if runtime.scene.defersObservationStart {
                 runtime.deferredForegroundOpen = next
@@ -271,8 +277,18 @@ extension AppRuntime {
         openConversation(hostId: hostId, sessionId: session.sessionId, title: session.title)
     }
 
-    func openConversation(hostId: String, sessionId: String, title: String = "") {
-        sessionRouting.openConversation(hostId: hostId, sessionId: sessionId, title: title)
+    func openConversation(
+        hostId: String,
+        sessionId: String,
+        title: String = "",
+        focus: SessionFocus? = nil
+    ) {
+        sessionRouting.openConversation(
+            hostId: hostId,
+            sessionId: sessionId,
+            title: title,
+            focus: focus
+        )
     }
 
     func closeConversation() {

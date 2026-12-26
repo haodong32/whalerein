@@ -42,6 +42,7 @@ struct PendingSlotPagerControls: View {
 struct PendingInputSlotView: View {
     let bridge: AppStateBridge
     @State private var index = 0
+    @State private var autoPresentItemID: String?
 
     /// The row identity includes the guard token so SwiftUI recreates the
     /// question card (and its draft state) when the batch guard changes.
@@ -49,7 +50,7 @@ struct PendingInputSlotView: View {
         "question/\(batch.batchId)/\(batch.guardToken)"
     }
 
-    private enum Item: Identifiable {
+    enum Item: Identifiable {
         case approval(ApprovalItem)
         case question(AppQuestionBatchView)
 
@@ -57,6 +58,24 @@ struct PendingInputSlotView: View {
             switch self {
             case .approval(let value): "approval/\(value.approvalId)"
             case .question(let value): PendingInputSlotView.questionItemID(batch: value)
+            }
+        }
+    }
+
+    static func matchingIndex(
+        for target: PendingSessionFocus.Target,
+        in items: [Item]
+    ) -> Int? {
+        switch target {
+        case let .approval(requestedID):
+            return items.firstIndex { item in
+                guard case let .approval(approval) = item else { return false }
+                return requestedID == nil || approval.approvalId == requestedID
+            }
+        case let .question(requestedID):
+            return items.firstIndex { item in
+                guard case let .question(batch) = item else { return false }
+                return requestedID == nil || batch.batchId == requestedID
             }
         }
     }
@@ -71,9 +90,14 @@ struct PendingInputSlotView: View {
         return approvals + questions
     }
 
+    private var sessionKey: String {
+        "\(bridge.openHostId)/\(bridge.openSessionId)"
+    }
+
     var body: some View {
         if !items.isEmpty {
             let safeIndex = min(index, items.count - 1)
+            let activeItem = items[safeIndex]
             let pager: PendingSlotPager? = items.count > 1
                 ? PendingSlotPager(
                     current: safeIndex + 1,
@@ -82,26 +106,65 @@ struct PendingInputSlotView: View {
                     next: { index = (safeIndex + 1) % items.count }
                 )
                 : nil
-            slot(items[safeIndex], pager: pager)
-                .id("\(bridge.openHostId)/\(bridge.openSessionId)/\(items[safeIndex].id)")
-                .onChange(of: items.count) { _, count in
-                    if index >= count { index = max(0, count - 1) }
+            slot(activeItem, pager: pager)
+                .id("\(sessionKey)/\(activeItem.id)")
+                .onAppear {
+                    reconcilePendingFocus()
                 }
-                .onChange(of: "\(bridge.openHostId)/\(bridge.openSessionId)") { _, _ in
+                .onChange(of: bridge.pendingSessionFocus) { _, _ in
+                    reconcilePendingFocus()
+                }
+                .onChange(of: items.map(\.id)) { _, _ in
+                    if index >= items.count { index = max(0, items.count - 1) }
+                    reconcilePendingFocus()
+                }
+                .onChange(of: bridge.conversation?.status) { _, _ in
+                    reconcilePendingFocus()
+                }
+                .onChange(of: sessionKey) { _, _ in
                     index = 0
+                    autoPresentItemID = nil
+                    reconcilePendingFocus()
                 }
                 .sensoryFeedback(.impact(weight: .light), trigger: items.first?.id)
                 .accessibilityIdentifier("composer.pendingSlot")
         }
     }
 
+    private func reconcilePendingFocus() {
+        guard let focus = bridge.pendingSessionFocus,
+              focus.hostId == bridge.openHostId,
+              focus.sessionId == bridge.openSessionId
+        else { return }
+        if let matchedIndex = Self.matchingIndex(for: focus.target, in: items) {
+            index = matchedIndex
+            autoPresentItemID = items[matchedIndex].id
+            bridge.clearPendingSessionFocus()
+        } else if bridge.conversation?.status == .ready || bridge.conversation?.status == .failed {
+            bridge.clearPendingSessionFocus()
+        }
+    }
+
     @ViewBuilder
     private func slot(_ item: Item, pager: PendingSlotPager?) -> some View {
+        let shouldAutoPresent = autoPresentItemID == item.id
         switch item {
         case .approval(let approval):
-            ApprovalCardView(bridge: bridge, approval: approval, pager: pager)
+            ApprovalCardView(
+                bridge: bridge,
+                approval: approval,
+                pager: pager,
+                autoPresent: shouldAutoPresent,
+                onAutoPresentConsumed: { autoPresentItemID = nil }
+            )
         case .question(let batch):
-            QuestionCardView(bridge: bridge, batch: batch, pager: pager)
+            QuestionCardView(
+                bridge: bridge,
+                batch: batch,
+                pager: pager,
+                autoPresent: shouldAutoPresent,
+                onAutoPresentConsumed: { autoPresentItemID = nil }
+            )
         }
     }
 }

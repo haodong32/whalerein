@@ -39,6 +39,20 @@ struct LiveReplyState: Sendable {
     }
 }
 
+/// One-shot UI cue carried from a notification tap so an actionable approval
+/// or question sheet opens immediately once the conversation loads.
+struct PendingSessionFocus: Equatable, Sendable {
+    enum Target: Equatable, Sendable {
+        case approval(String? = nil)
+        case question(String? = nil)
+    }
+
+    let hostId: String
+    let sessionId: String
+    let target: Target
+    let nonce: UInt64
+}
+
 enum DefaultHostSelectionResult {
     case success
     case failure(ErrorCode)
@@ -168,6 +182,58 @@ final class AppStateBridge {
     var submittingQuestionBatchIds: Set<String> = []
     var conversationActionError: L10nKey?
     var scrollToBottomNonce: Int = 0
+    /// One-shot focus cue from an action notification tap. Cleared on
+    /// consumption, conversation close/switch, or once the conversation settles
+    /// with no matching actionable item.
+    var pendingSessionFocus: PendingSessionFocus?
+    @ObservationIgnored private var pendingSessionFocusNonce: UInt64 = 0
+
+    func setPendingSessionFocus(
+        hostId: String,
+        sessionId: String,
+        focus: AppRuntime.SessionFocus?
+    ) {
+        let target: PendingSessionFocus.Target? = switch focus {
+        case let .approval(id):
+            .approval(id)
+        case let .question(id):
+            .question(id)
+        case .latest, nil:
+            nil
+        }
+        guard let target else {
+            pendingSessionFocus = nil
+            return
+        }
+        pendingSessionFocusNonce &+= 1
+        pendingSessionFocus = PendingSessionFocus(
+            hostId: hostId,
+            sessionId: sessionId,
+            target: target,
+            nonce: pendingSessionFocusNonce
+        )
+    }
+
+    func clearPendingSessionFocus() {
+        pendingSessionFocus = nil
+    }
+
+    func clearStalePendingFocusIfSettled(hostId: String, sessionId: String) {
+        guard let conversation,
+              conversation.status == .ready || conversation.status == .failed,
+              let focus = pendingSessionFocus,
+              focus.hostId == hostId,
+              focus.sessionId == sessionId
+        else { return }
+        switch focus.target {
+        case .approval where !conversation.approvals.contains(where: \.actionable):
+            pendingSessionFocus = nil
+        case .question where !conversation.questions.batches.contains(where: { $0.answerable && !$0.contentUnavailable }):
+            pendingSessionFocus = nil
+        default:
+            break
+        }
+    }
 
     @ObservationIgnored var draftSaveTask: Task<Void, Never>?
     @ObservationIgnored var conversationLifecycleTask: Task<Void, Never>?

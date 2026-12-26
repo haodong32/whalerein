@@ -447,7 +447,7 @@ final class ShellLaunchCoordinator {
     /// in-flight list stays pending so the completing load can resolve it.
     func resolvePendingDeepLink() {
         guard !runtime.isRevoked, runtime.isPaired, let target = runtime.pendingDeepLink,
-              case let .openSession(hostId, sessionId, _) = target,
+              case let .openSession(hostId, sessionId, focus) = target,
               let bridge = runtime.bridge
         else { return }
         guard bridge.hostsLoadStatus != .loading else { return }
@@ -465,7 +465,7 @@ final class ShellLaunchCoordinator {
             $0.hostId == hostId && $0.sessionId == sessionId
         })?.title ?? ""
         runtime.pendingDeepLink = nil
-        runtime.openConversation(hostId: hostId, sessionId: sessionId, title: title)
+        runtime.openConversation(hostId: hostId, sessionId: sessionId, title: title, focus: focus)
     }
 
     func retryLaunch() async {

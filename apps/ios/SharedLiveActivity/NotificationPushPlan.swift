@@ -41,6 +41,7 @@ enum NotificationPushUserInfo {
     static let routeKey = "route_key"
     static let hostId = "host_id"
     static let sessionId = "session_id"
+    static let phase = "phase"
 }
 
 extension NotificationPushRouting {
