@@ -76,16 +76,20 @@ extension AppStateBridge {
         return shell?.cloud ?? .empty
     }
 
-    func cloudAuthStart() async throws -> CloudAuthAttemptInfo {
-        // Core derives the environment from the opened instance; the shell
-        // never hard-codes one.
+    func cloudAuthStart() async throws -> CloudAuthAttemptInfo? {
+        // Core derives the environment from the opened instance and recovers
+        // any pending attempt before starting a new one. Returning nil means
+        // Core already recovered a signed-in account (see `cloudProjection`).
         try await dispatchMapped(.cloudAuthStartFromInstance)
-        guard let attempt = cloudProjection.authAttempt,
-              URL(string: attempt.url) != nil,
-              !attempt.attemptId.isEmpty else {
-            throw ShellError(.unavailable)
+        if let attempt = cloudProjection.authAttempt,
+           URL(string: attempt.url) != nil,
+           !attempt.attemptId.isEmpty {
+            return attempt
         }
-        return attempt
+        if cloudProjection.phase == .signedIn {
+            return nil
+        }
+        throw ShellError(.unavailable)
     }
 
     func cloudAuthComplete(callbackURL: URL) async throws {

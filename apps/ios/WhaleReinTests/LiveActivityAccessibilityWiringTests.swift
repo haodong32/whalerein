@@ -1,154 +1,231 @@
-// Source guardrails for the Live Activity / Dynamic Island accessibility
-// wiring.
+// Behavioral and structural tests for Live Activity / Dynamic Island
+// accessibility and Dynamic Type policy.
 //
-// The VoiceOver tree of a WidgetKit extension is not observable from the
-// snapshot or unit targets, so the grouping and affordance decisions are
-// locked at the source boundary:
-//
-// - The compact island's leading brand mark is decorative; only the trailing
-//   status announces the state, so the full label is never read twice.
-// - The expanded island's shared bottom content owns the label and the button
-//   trait (the widget's leading brand mark and trailing timer are hidden).
-// - Every surface that opens the card's `widgetURL` advertises a button.
-// - Every text-bearing form factor clamps Dynamic Type at `.accessibility1`
-//   inside the shared view, not only in the snapshot composite.
-//
-// Actual VoiceOver grouping/activation still needs a physical-device pass
-// (docs/ios.md "VoiceOver verification"); these guardrails keep the code from
-// silently drifting away from the intended grouping.
+// Every surface shares `SessionLiveActivitySurface` via
+// `.sessionLiveActivitySurface(_:model:)`, so these tests verify both:
+// - the typed surface policy (compact trailing-only announcement, expanded
+//   bottom label/button ownership, card surfaces, and Dynamic Type clamping),
+// - `SessionActivityDisplayModel.accessibilityLabel` assembly, and
+// - live SwiftUI rendering in `UIHostingController` proving that text-bearing
+//   views clamp Dynamic Type at `.accessibility1`.
 
-import Foundation
+import SwiftUI
 import Testing
+import UIKit
+@testable import WhaleRein
 
 @Suite("Live Activity accessibility wiring")
+@MainActor
 struct LiveActivityAccessibilityWiringTests {
-    private static let contentViewsPath = "SharedLiveActivity/SessionLiveActivityContentViews.swift"
-    private static let widgetPath = "WhaleReinWidgets/SessionLiveActivityWidget.swift"
-    private static let labelModifier = ".accessibilityLabel(model.accessibilityLabel)"
-    private static let buttonTrait = ".accessibilityAddTraits(.isButton)"
-    private static let typeClamp = ".dynamicTypeSize(.xSmall ... .accessibility1)"
-
-    private static func iosRoot() -> URL? {
-        var directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-        for _ in 0..<4 {
-            let candidate = directory.appendingPathComponent("SharedLiveActivity", isDirectory: true)
-            if FileManager.default.fileExists(atPath: candidate.path) {
-                return directory
-            }
-            directory.deleteLastPathComponent()
-        }
-        return nil
-    }
-
-    private func source(_ relativePath: String) throws -> String {
-        let root = try #require(
-            Self.iosRoot(),
-            "apps/ios source root not found from #filePath"
-        )
-        return try String(
-            contentsOf: root.appendingPathComponent(relativePath),
-            encoding: .utf8
+    private func makeModel(
+        phase: SessionActivityPhaseValue = .running,
+        title: String = "Fix the failing build",
+        hostLabel: String = "Mac Studio",
+        workspaceLabel: String? = "whalerein",
+        agentLabel: String? = "DSH",
+        phaseLabel: String = "Running",
+        pendingLabel: String? = nil,
+        hidesTitleOnLockScreen: Bool = false,
+        staticElapsedText: String? = "02:14",
+        staleLabel: String? = nil
+    ) -> SessionActivityDisplayModel {
+        SessionActivityDisplayModel(
+            phase: phase,
+            title: title,
+            hostLabel: hostLabel,
+            workspaceLabel: workspaceLabel,
+            agentLabel: agentLabel,
+            phaseLabel: phaseLabel,
+            pendingLabel: pendingLabel,
+            startedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            hidesTitleOnLockScreen: hidesTitleOnLockScreen,
+            staticElapsedText: staticElapsedText,
+            staleLabel: staleLabel
         )
     }
 
-    /// Slice `text` from the first occurrence of `start` up to `end` (exclusive).
-    private func slice(
-        _ text: String,
-        from start: String,
-        to end: String
-    ) throws -> String {
-        let startRange = try #require(
-            text.range(of: start),
-            "\(start) not found"
+    private func renderedSize<V: View>(
+        of view: V,
+        dynamicTypeSize: DynamicTypeSize,
+        width: CGFloat? = 320
+    ) -> CGSize {
+        let controller = UIHostingController(
+            rootView: view.environment(\.dynamicTypeSize, dynamicTypeSize)
         )
-        let remainder = text[startRange.lowerBound...]
-        let endRange = try #require(
-            remainder.range(of: end),
-            "\(end) not found after \(start)"
+        let target = CGSize(
+            width: width ?? UIView.layoutFittingCompressedSize.width,
+            height: UIView.layoutFittingCompressedSize.height
         )
-        return String(remainder[..<endRange.lowerBound])
+        return controller.sizeThatFits(in: target)
     }
 
     @Test("compact island announces the state once, from the trailing status")
-    func compactIslandLabelsOnlyTheTrailingStatus() throws {
-        let source = try source(Self.contentViewsPath)
-        let compact = try slice(
-            source,
-            from: "struct SessionLiveActivityCompactView",
-            to: "struct SessionLiveActivityMinimalView"
+    func compactIslandLabelsOnlyTheTrailingStatus() {
+        let model = makeModel(
+            phase: .awaitingApproval,
+            phaseLabel: "Needs approval",
+            pendingLabel: "2 pending"
         )
-        let leading = try slice(compact, from: "case .leading:", to: "case .trailing:")
-        let trailing = try slice(compact, from: "case .trailing:", to: "}")
+        let leadingView = SessionLiveActivityCompactView(model: model, placement: .leading)
+        let trailingView = SessionLiveActivityCompactView(model: model, placement: .trailing)
+
+        #expect(leadingView.surface == .compactLeading)
+        #expect(trailingView.surface == .compactTrailing)
         #expect(
-            !leading.contains("accessibilityLabel("),
-            "the leading brand mark is decorative and must not announce the state"
+            leadingView.surface.accessibilityRole == .hidden,
+            "the leading brand mark is decorative and must be hidden from VoiceOver"
         )
         #expect(
-            leading.contains("accessibilityHidden(true)"),
-            "the leading brand mark must be hidden from VoiceOver"
+            leadingView.surface.accessibilityLabel(for: model) == nil,
+            "the leading brand mark must not announce the state"
         )
-        #expect(trailing.contains(Self.labelModifier))
-        #expect(trailing.contains(Self.buttonTrait))
+        #expect(trailingView.surface.accessibilityRole == .announcedButton)
+        #expect(trailingView.surface.accessibilityLabel(for: model) == model.accessibilityLabel)
+
+        let compactSurfaces: [SessionLiveActivitySurface] = [.compactLeading, .compactTrailing]
+        let announcedCount = compactSurfaces.compactMap { $0.accessibilityLabel(for: model) }.count
         #expect(
-            compact.components(separatedBy: Self.labelModifier).count - 1 == 1,
+            announcedCount == 1,
             "the compact presentation must carry the full label exactly once"
         )
-        #expect(compact.contains(Self.typeClamp), "the compact island must clamp Dynamic Type")
+        #expect(leadingView.surface.clampsDynamicType)
+        #expect(trailingView.surface.clampsDynamicType)
     }
 
     @Test("expanded island label, button trait and clamp live on the shared bottom content")
-    func expandedIslandOwnsLabelAndClampOnBottomContent() throws {
-        let source = try source(Self.contentViewsPath)
-        let bottom = try slice(
-            source,
-            from: "struct SessionLiveActivityExpandedBottomView",
-            to: "struct SessionLiveActivityExpandedView"
-        )
-        #expect(bottom.contains(Self.labelModifier))
-        #expect(bottom.contains(Self.buttonTrait))
-        #expect(bottom.contains(Self.typeClamp))
+    func expandedIslandOwnsLabelAndClampOnBottomContent() {
+        let model = makeModel()
+
+        #expect(SessionLiveActivitySurface.expandedBottom.accessibilityRole == .announcedButton)
         #expect(
-            !bottom.contains(".accessibilityHidden(true)"),
-            "the bottom content is the expanded island's accessible element"
+            SessionLiveActivitySurface.expandedBottom.accessibilityLabel(for: model)
+                == model.accessibilityLabel
+        )
+        #expect(SessionLiveActivitySurface.expandedBottom.clampsDynamicType)
+
+        #expect(SessionLiveActivitySurface.expandedLeading.accessibilityRole == .hidden)
+        #expect(SessionLiveActivitySurface.expandedTrailing.accessibilityRole == .hidden)
+        #expect(
+            SessionLiveActivitySurface.expandedTrailing.clampsDynamicType,
+            "the decorative expanded trailing timer must clamp Dynamic Type too"
         )
 
-        let composite = try slice(
-            source,
-            from: "struct SessionLiveActivityExpandedView",
-            to: "enum SessionLiveActivityCompactPlacement"
-        )
         #expect(
-            !composite.contains("accessibilityLabel("),
+            SessionLiveActivitySurface.expandedComposite.accessibilityRole == .passthrough,
             "the composite must not duplicate the label the shared bottom content owns"
         )
-        #expect(composite.contains(Self.typeClamp))
+        #expect(SessionLiveActivitySurface.expandedComposite.accessibilityLabel(for: model) == nil)
+        #expect(SessionLiveActivitySurface.expandedComposite.clampsDynamicType)
+
+        let expandedWidgetRegions: [SessionLiveActivitySurface] = [
+            .expandedLeading,
+            .expandedTrailing,
+            .expandedBottom,
+        ]
+        let announcedCount = expandedWidgetRegions
+            .compactMap { $0.accessibilityLabel(for: model) }
+            .count
+        #expect(announcedCount == 1)
     }
 
-    @Test("lock screen and minimal card carry the label and button trait")
-    func cardSurfacesAnnounceStateAndButtonAffordance() throws {
-        let source = try source(Self.contentViewsPath)
-        let lockScreen = try slice(
-            source,
-            from: "struct SessionLiveActivityLockScreenView",
-            to: "struct SessionLiveActivityExpandedBottomView"
-        )
-        #expect(lockScreen.contains(Self.labelModifier))
-        #expect(lockScreen.contains(Self.buttonTrait))
+    @Test("lock screen and minimal card carry the label and button affordance")
+    func cardSurfacesAnnounceStateAndButtonAffordance() {
+        let model = makeModel()
 
-        let minimalStart = try #require(source.range(of: "struct SessionLiveActivityMinimalView"))
-        let minimal = String(source[minimalStart.lowerBound...])
-        #expect(minimal.contains(Self.labelModifier))
-        #expect(minimal.contains(Self.buttonTrait))
-    }
-
-    @Test("widget expanded regions clamp like the golden composite")
-    func widgetExpandedRegionsClampDynamicType() throws {
-        let widget = try source(Self.widgetPath)
-        #expect(widget.contains("SessionLiveActivityExpandedBottomView(model: model)"))
-        #expect(widget.contains(Self.typeClamp))
+        #expect(SessionLiveActivitySurface.lockScreen.accessibilityRole == .announcedButton)
         #expect(
-            widget.components(separatedBy: Self.typeClamp).count - 1 >= 1,
-            "the decorative expanded trailing timer must clamp too"
+            SessionLiveActivitySurface.lockScreen.accessibilityLabel(for: model)
+                == model.accessibilityLabel
         )
+        #expect(SessionLiveActivitySurface.lockScreen.clampsDynamicType)
+
+        #expect(SessionLiveActivitySurface.minimal.accessibilityRole == .announcedButton)
+        #expect(
+            SessionLiveActivitySurface.minimal.accessibilityLabel(for: model)
+                == model.accessibilityLabel
+        )
+    }
+
+    @Test("display model accessibility label reflects privacy, pending count and stale state")
+    func displayModelAccessibilityLabelAssembly() {
+        let standard = makeModel(
+            phase: .awaitingApproval,
+            title: "Ship release",
+            hostLabel: "MacBook Pro",
+            phaseLabel: "Needs approval",
+            pendingLabel: "2 pending",
+            staleLabel: "May be outdated"
+        )
+        #expect(
+            standard.accessibilityLabel
+                == "Ship release, Needs approval, MacBook Pro, 2 pending, May be outdated"
+        )
+
+        let privateCard = makeModel(
+            phase: .running,
+            title: "Secret task",
+            hostLabel: "MacBook Pro",
+            phaseLabel: "Running",
+            hidesTitleOnLockScreen: true
+        )
+        #expect(privateCard.primaryTitle == "Running")
+        #expect(privateCard.accessibilityLabel == "Running, MacBook Pro")
+        #expect(!privateCard.accessibilityLabel.contains("Secret task"))
+    }
+
+    @Test("text-bearing Live Activity views clamp Dynamic Type at accessibility1")
+    func textBearingViewsClampDynamicTypeBehaviorally() {
+        #expect(SessionLiveActivitySurface.dynamicTypeRange == (.xSmall ... .accessibility1))
+
+        let model = makeModel(
+            phase: .running,
+            title: "Refactor session synchronization state machine",
+            hostLabel: "Mac Studio",
+            workspaceLabel: "whalerein",
+            phaseLabel: "Running",
+            staticElapsedText: "14:28"
+        )
+
+        let bottomAtClamp = renderedSize(
+            of: SessionLiveActivityExpandedBottomView(model: model),
+            dynamicTypeSize: .accessibility1
+        )
+        let bottomBeyondClamp = renderedSize(
+            of: SessionLiveActivityExpandedBottomView(model: model),
+            dynamicTypeSize: .accessibility5
+        )
+        #expect(bottomAtClamp == bottomBeyondClamp)
+
+        let lockAtClamp = renderedSize(
+            of: SessionLiveActivityLockScreenView(model: model),
+            dynamicTypeSize: .accessibility1
+        )
+        let lockBeyondClamp = renderedSize(
+            of: SessionLiveActivityLockScreenView(model: model),
+            dynamicTypeSize: .accessibility5
+        )
+        #expect(lockAtClamp == lockBeyondClamp)
+
+        let expandedAtClamp = renderedSize(
+            of: SessionLiveActivityExpandedView(model: model),
+            dynamicTypeSize: .accessibility1
+        )
+        let expandedBeyondClamp = renderedSize(
+            of: SessionLiveActivityExpandedView(model: model),
+            dynamicTypeSize: .accessibility5
+        )
+        #expect(expandedAtClamp == expandedBeyondClamp)
+
+        let compactAtClamp = renderedSize(
+            of: SessionLiveActivityCompactView(model: model, placement: .trailing),
+            dynamicTypeSize: .accessibility1,
+            width: nil
+        )
+        let compactBeyondClamp = renderedSize(
+            of: SessionLiveActivityCompactView(model: model, placement: .trailing),
+            dynamicTypeSize: .accessibility5,
+            width: nil
+        )
+        #expect(compactAtClamp == compactBeyondClamp)
     }
 }

@@ -286,6 +286,19 @@ final class ScriptedCloud {
             guard let self else { throw ShellError(.unavailable) }
             switch action {
             case .cloudAuthStartFromInstance:
+                // Mirror Core's pending-attempt recovery policy: resolve an
+                // existing pending attempt before starting a new one.
+                if self.authAttempt != nil {
+                    do {
+                        try await self.cloudAuthRecover()
+                        return true
+                    } catch {
+                        let code = error.coreErrorCode
+                        if code == .timeout || code == .unavailable || code == .hostOffline {
+                            throw error
+                        }
+                    }
+                }
                 self.authAttempt = try await self.cloudAuthStart()
                 return true
             case .cloudAuthComplete(let callbackUrl):
@@ -392,11 +405,19 @@ final class ScriptedCloud {
             }
         }
         if let authCompleteError {
-            // Core keeps the pending attempt for an uncertain exchange outcome
-            // and clears it on a definitive rejection.
+            // Core attempts immediate recovery for an uncertain exchange outcome
+            // and retains the pending attempt if recovery also fails.
             let code = authCompleteError.coreErrorCode
             let uncertain = code == .timeout || code == .unavailable || code == .hostOffline
-            if !uncertain { authAttempt = nil }
+            if uncertain {
+                do {
+                    try await cloudAuthRecover()
+                    return
+                } catch {
+                    throw authCompleteError
+                }
+            }
+            authAttempt = nil
             if coreWouldSignOut(authCompleteError) { signOutLocally() }
             throw authCompleteError
         }

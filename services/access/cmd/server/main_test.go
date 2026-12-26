@@ -254,7 +254,7 @@ func TestDrainCleanupTaskStopsOnAFailedStatement(t *testing.T) {
 		success:   "probe cleaned",
 		failure:   "probe cleanup failed",
 		cutoff:    func(now time.Time) time.Time { return now },
-		run: func(context.Context, time.Time) (int64, error) {
+		run: func(context.Context, time.Time, time.Time) (int64, error) {
 			return 0, errors.New("synthetic failure")
 		},
 	}

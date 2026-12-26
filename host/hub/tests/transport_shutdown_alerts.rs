@@ -139,19 +139,16 @@ async fn graceful_shutdown_counts_a_carried_alert_as_dropped() {
     // A one-slot control outbox accepts the alert; the next control send
     // overflows it and recycles the connection. The queued alert is carried by
     // the transport to the replacement connection.
-    assert_eq!(
+    assert!(
         router.fixture_queue_session_alert(2),
-        Ok(true),
         "the one-slot outbox accepts the alert"
     );
-    assert_eq!(
-        router.fixture_queue_event("device-1"),
-        Err(()),
+    assert!(
+        !router.fixture_queue_event("device-1"),
         "a full outbox refuses the event and requests a reconnect"
     );
-    assert_eq!(
-        router.fixture_queue_event("device-1"),
-        Err(()),
+    assert!(
+        !router.fixture_queue_event("device-1"),
         "a second failure signals the same pending overflow"
     );
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);

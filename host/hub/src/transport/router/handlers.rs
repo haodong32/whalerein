@@ -824,41 +824,41 @@ impl HostRouter {
     }
 
     /// Test seam: enqueue one session-alert signal on the serving connection's
-    /// outbox and return the bounded send result the monitor would observe.
+    /// outbox and report whether the bounded control queue accepted it.
     #[cfg(feature = "test-support")]
-    #[allow(clippy::result_unit_err)] // Mirrors the private outbox send result.
-    pub fn fixture_queue_session_alert(&self, phase: i32) -> Result<bool, ()> {
-        let Some(outbox) = self.outbox() else {
-            return Err(());
-        };
-        outbox.send(Outbound::SessionAlert {
-            signal: whalerein_proto::SessionAlertSignal {
-                host_id: self.host_id.clone(),
-                route_key: "a".repeat(32),
-                event_id: "b".repeat(32),
-                phase,
-                pending_count: 0,
-                timestamp_unix_ms: crate::util::now_unix_ms(),
-                relay_version: RELAY_VERSION,
-            },
+    pub fn fixture_queue_session_alert(&self, phase: i32) -> bool {
+        self.outbox().is_some_and(|outbox| {
+            outbox
+                .send(Outbound::SessionAlert {
+                    signal: whalerein_proto::SessionAlertSignal {
+                        host_id: self.host_id.clone(),
+                        route_key: "a".repeat(32),
+                        event_id: "b".repeat(32),
+                        phase,
+                        pending_count: 0,
+                        timestamp_unix_ms: crate::util::now_unix_ms(),
+                        relay_version: RELAY_VERSION,
+                    },
+                })
+                .is_ok()
         })
     }
 
     /// Test seam: enqueue one content-free device event on the serving
     /// connection's outbox so a test can fill the bounded control queue.
     #[cfg(feature = "test-support")]
-    #[allow(clippy::result_unit_err)] // Mirrors the private outbox send result.
-    pub fn fixture_queue_event(&self, device_id: &str) -> Result<bool, ()> {
-        let Some(outbox) = self.outbox() else {
-            return Err(());
-        };
-        outbox.send(Outbound::Event {
-            device_id: device_id.to_owned(),
-            envelope: whalerein_proto::EventEnvelope {
-                host_id: self.host_id.clone(),
-                device_id: device_id.to_owned(),
-                ..Default::default()
-            },
+    pub fn fixture_queue_event(&self, device_id: &str) -> bool {
+        self.outbox().is_some_and(|outbox| {
+            outbox
+                .send(Outbound::Event {
+                    device_id: device_id.to_owned(),
+                    envelope: whalerein_proto::EventEnvelope {
+                        host_id: self.host_id.clone(),
+                        device_id: device_id.to_owned(),
+                        ..Default::default()
+                    },
+                })
+                .is_ok()
         })
     }
 

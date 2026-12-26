@@ -41,9 +41,10 @@ func (b *syncBuffer) String() string {
 }
 
 type cleanupRecorder struct {
-	calls []string
-	times []time.Time
-	fail  bool
+	calls    []string
+	times    []time.Time
+	fenceNow time.Time
+	fail     bool
 }
 
 func (r *cleanupRecorder) record(name string, at time.Time) (int64, error) {
@@ -63,7 +64,8 @@ func (r *cleanupRecorder) DeleteExpiredPairingTokens(_ context.Context, at time.
 func (r *cleanupRecorder) DeleteExpiredQueries(_ context.Context, at time.Time) (int64, error) {
 	return r.record("queries", at)
 }
-func (r *cleanupRecorder) DeleteExpiredAttachmentFences(_ context.Context, at time.Time) (int64, error) {
+func (r *cleanupRecorder) DeleteExpiredAttachmentFences(_ context.Context, at, now time.Time) (int64, error) {
+	r.fenceNow = now
 	return r.record("fences", at)
 }
 func TestCleanupUsesIndependentRetentionCutoffsAndReportsFailures(t *testing.T) {
@@ -84,6 +86,9 @@ func TestCleanupUsesIndependentRetentionCutoffsAndReportsFailures(t *testing.T) 
 				if store.times[i].Before(before.Add(-offset)) || store.times[i].After(after.Add(-offset)) {
 					t.Fatalf("invalid cutoff for %s", store.calls[i])
 				}
+			}
+			if store.fenceNow.Before(before) || store.fenceNow.After(after) {
+				t.Fatalf("invalid fence now=%v, want within [%v, %v]", store.fenceNow, before, after)
 			}
 			if fail && !strings.Contains(output.String(), "cleanup failed") {
 				t.Fatal("failure diagnostics absent")
@@ -599,7 +604,7 @@ func (r *catchUpRecorder) DeleteExpiredPairingTokens(context.Context, time.Time)
 func (r *catchUpRecorder) DeleteExpiredQueries(context.Context, time.Time) (int64, error) {
 	return r.record("queries")
 }
-func (r *catchUpRecorder) DeleteExpiredAttachmentFences(context.Context, time.Time) (int64, error) {
+func (r *catchUpRecorder) DeleteExpiredAttachmentFences(context.Context, time.Time, time.Time) (int64, error) {
 	return r.record("fences")
 }
 

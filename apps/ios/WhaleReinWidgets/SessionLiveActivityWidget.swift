@@ -21,6 +21,7 @@ struct SessionLiveActivityWidget: Widget {
             return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
                     SessionActivityBrandMark(size: 20, tint: model.phase.tint, glow: true)
+                        .sessionLiveActivitySurface(.expandedLeading, model: model)
                         .padding(.leading, 6)
                 }
                 DynamicIslandExpandedRegion(.trailing) {
@@ -30,9 +31,10 @@ struct SessionLiveActivityWidget: Widget {
                         tint: model.phase.tint
                     )
                     // The expanded bottom content clamps itself; the decorative
-                    // leading/trailing regions must clamp too so the live island
-                    // matches the golden composite at accessibility text sizes.
-                    .dynamicTypeSize(.xSmall ... .accessibility1)
+                    // leading/trailing regions share the same surface policy so
+                    // the live island matches the golden composite at
+                    // accessibility text sizes.
+                    .sessionLiveActivitySurface(.expandedTrailing, model: model)
                     .padding(.trailing, 6)
                 }
                 DynamicIslandExpandedRegion(.bottom) {

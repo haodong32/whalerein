@@ -201,88 +201,58 @@ export function timestamp(value: unknown): number | null {
   return Math.trunc(number);
 }
 
+// Rust's shared endpoint grammar trims Unicode White_Space (`str::trim`) and
+// rejects Unicode Cc controls (`char::is_control`) and White_Space
+// (`char::is_whitespace`). JavaScript `\s` and `trim()` differ (matching U+FEFF
+// and missing U+0085/C1 controls), so use Unicode property classes explicitly.
+const RUST_EDGE_WHITESPACE = /^\p{White_Space}+|\p{White_Space}+$/gu;
+const RUST_FORBIDDEN_URL_CHAR = /[\p{Cc}\p{White_Space}]/u;
 const URL_AUTHORITY = /^[a-z][a-z0-9+.-]*:\/\/([^/?#]*)/i;
-
-// Rust's shared endpoint grammar rejects characters for which
-// `char::is_control()` (Unicode Cc: C0, DEL and C1) or `char::is_whitespace()`
-// (Unicode White_Space) is true, and trims the latter at the edges. JavaScript's
-// `\s` and `String.prototype.trim()` differ from that set in both directions
-// (they match U+FEFF but not U+0085/C1 controls), so the projections use the
-// Rust classes explicitly.
-const RUST_WHITESPACE = /\p{White_Space}/u;
-const RUST_CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
-
-/**
- * Trim only Unicode White_Space, matching Rust `str::trim`; JavaScript
- * `String.prototype.trim` also trims U+FEFF and misses U+0085/C1 whitespace.
- * The browser mock shares this helper so its enrollment parser trims alike.
- */
-export function trimRustWhitespace(value: string): string {
-  return value.replace(/^\p{White_Space}+/u, '').replace(/\p{White_Space}+$/u, '');
-}
-
-function hasRustControlOrWhitespace(value: string): boolean {
-  return RUST_CONTROL.test(value) || RUST_WHITESPACE.test(value);
-}
-
-// The desktop Host bounds opener and Standalone access-origin URLs to 2048
-// UTF-8 bytes (`MAX_ENDPOINT_URL_BYTES` in crates/endpoint). Both projections
-// count the same bytes, never JavaScript's UTF-16 code units, so a multi-byte
-// host cannot pass one side and fail the other.
+// `MAX_ENDPOINT_URL_BYTES` in crates/endpoint counts UTF-8 bytes, not UTF-16 code units.
 const MAX_URL_BYTES = 2048;
 const UTF8 = new TextEncoder();
 
-function exceedsUrlByteLimit(value: string): boolean {
-  return UTF8.encode(value).length > MAX_URL_BYTES;
-}
-
-function hasExplicitAuthority(value: string): boolean {
-  const authority = URL_AUTHORITY.exec(value)?.[1];
-  if (!authority || authority.startsWith(':')) return false;
-  return !authority.includes('\\') && !hasRustControlOrWhitespace(authority);
+/**
+ * Trim only Unicode White_Space, matching Rust `str::trim`.
+ * Shared with `bridge.mock.ts` so its browser enrollment parser trims alike.
+ */
+export function trimRustWhitespace(value: string): string {
+  return value.replace(RUST_EDGE_WHITESPACE, '');
 }
 
 /**
- * Whether the raw authority spells an empty port (`host:`).
- *
- * Rust's shared endpoint grammar rejects that spelling explicitly because
- * WHATWG `new URL` would silently drop the colon and treat it as the scheme's
- * default port, so the desktop projections must reject it before parsing too.
- * A bracketed IPv6 host without a port ends in `]`, not `:`.
+ * Shared pre-parse validation for endpoint URLs matching Rust's grammar:
+ * rejects empty/overlong values, control/whitespace characters, missing or
+ * empty-port authorities (`host:`), credentials, and invalid ports.
  */
-function hasEmptyPort(value: string): boolean {
+function parseEndpointUrl(value: string, maxBytes?: number): URL | null {
+  if (!value || (maxBytes !== undefined && UTF8.encode(value).length > maxBytes)) return null;
+  if (RUST_FORBIDDEN_URL_CHAR.test(value)) return null;
   const authority = URL_AUTHORITY.exec(value)?.[1];
-  return authority !== undefined && authority.endsWith(':');
+  if (
+    !authority ||
+    authority.startsWith(':') ||
+    authority.endsWith(':') ||
+    authority.includes('\\')
+  ) {
+    return null;
+  }
+  try {
+    const url = new URL(value);
+    if (url.username || url.password || (url.port !== '' && !isRelayPort(url.port))) return null;
+    return url;
+  } catch {
+    return null;
+  }
 }
 
 function safeHttpUrl(raw: unknown): string {
   if (typeof raw !== 'string') return '';
-  const value = trimRustWhitespace(raw);
-  // Rust's external-URL validator bounds the trimmed value in UTF-8 bytes, so
-  // a long non-ASCII path can exceed 2048 bytes while staying below 2048
-  // JavaScript UTF-16 code units.
-  if (!value || exceedsUrlByteLimit(value)) return '';
-  // Reject literal whitespace and control characters before WHATWG parsing
-  // can drop or percent-encode them, using the same Unicode categories as
-  // Rust's external-URL validator (`char::is_control`/`char::is_whitespace`).
-  if (hasRustControlOrWhitespace(value)) return '';
-  // `new URL('https:///path')` treats `path` as the host; require the raw
-  // authority to be present before parsing so both runtimes agree.
-  if (!hasExplicitAuthority(value)) return '';
-  if (hasEmptyPort(value)) return '';
-  try {
-    const url = new URL(value);
-    if (
-      (url.protocol === 'https:' || (url.protocol === 'http:' && url.hostname === '127.0.0.1')) &&
-      !url.username &&
-      !url.password &&
-      (url.port === '' || isRelayPort(url.port))
-    )
-      return url.toString();
-  } catch {
-    // An unusable sign-in URL is dropped instead of rendered.
-  }
-  return '';
+  const url = parseEndpointUrl(trimRustWhitespace(raw), MAX_URL_BYTES);
+  if (!url) return '';
+  return url.protocol === 'https:' || (url.protocol === 'http:' && url.hostname === '127.0.0.1')
+    ? url.toString()
+    : '';
 }
 
 /**
@@ -293,32 +263,13 @@ function safeHttpUrl(raw: unknown): string {
 export function safeOrigin(raw: unknown): string {
   if (typeof raw !== 'string') return '';
   const value = trimRustWhitespace(raw);
-  // `validate_access_origin` applies the same 2048 UTF-8-byte bound to the
-  // trimmed raw value; `value.length` would count UTF-16 code units and accept
-  // a multi-byte host that Rust refuses.
-  if (!value || exceedsUrlByteLimit(value)) return '';
-  if (hasRustControlOrWhitespace(value)) return '';
-  if (!hasExplicitAuthority(value)) return '';
-  if (hasEmptyPort(value)) return '';
-  // A present-but-empty query (`https://host?`) or fragment (`https://host#`)
-  // has `url.search === ''` / `url.hash === ''`, so the WHATWG fields below
-  // cannot distinguish it from an absent one. Rust's origin validator rejects
-  // any query or fragment, including the empty spelling, so check the raw
-  // spelling explicitly.
+  // WHATWG `new URL` erases a present-but-empty `?` or `#` from `search`/`hash`.
   if (value.includes('?') || value.includes('#')) return '';
-  try {
-    const url = new URL(value);
-    if (url.protocol !== 'http:' && url.protocol !== 'https:') return '';
-    if (url.username || url.password) return '';
-    if (url.pathname !== '' && url.pathname !== '/') return '';
-    // An explicit port 0 is a distinct value to `new URL` and is refused by
-    // Rust's origin validator; only a real service port (or the scheme
-    // default, which `new URL` strips) is displayable.
-    if (url.port !== '' && !isRelayPort(url.port)) return '';
-    return `${url.protocol}//${url.host}`;
-  } catch {
-    return '';
-  }
+  const url = parseEndpointUrl(value, MAX_URL_BYTES);
+  if (!url) return '';
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return '';
+  if (url.pathname !== '' && url.pathname !== '/') return '';
+  return `${url.protocol}//${url.host}`;
 }
 
 const RELAY_ADDRESS = /^(\[[^\]]+\]|[^:]+):(\d{1,5})$/;
@@ -351,31 +302,18 @@ function isPlaintextRelayHost(hostname: string): boolean {
 
 export function isRelayAddress(value: string): boolean {
   const text = trimRustWhitespace(value);
-  if (!text) return false;
-  // The desktop Host's WebSocket parser rejects controls/whitespace across the
-  // whole value (not only the authority); WHATWG `new URL` would otherwise
-  // silently strip tabs/newlines or percent-encode spaces in a relay path.
-  if (hasRustControlOrWhitespace(text)) return false;
+  if (!text || RUST_FORBIDDEN_URL_CHAR.test(text)) return false;
   if (text.includes('://')) {
-    if (!hasExplicitAuthority(text)) return false;
-    if (hasEmptyPort(text)) return false;
-    try {
-      const url = new URL(text);
-      return (
-        (url.protocol === 'ws:' || url.protocol === 'wss:') &&
-        (url.protocol === 'wss:' || isPlaintextRelayHost(url.hostname)) &&
-        url.hostname.length > 0 &&
-        url.username === '' &&
-        url.password === '' &&
-        (url.port === '' || isRelayPort(url.port))
-      );
-    } catch {
-      return false;
-    }
+    const url = parseEndpointUrl(text);
+    return (
+      url !== null &&
+      (url.protocol === 'ws:' || url.protocol === 'wss:') &&
+      (url.protocol === 'wss:' || isPlaintextRelayHost(url.hostname)) &&
+      url.hostname.length > 0
+    );
   }
   const match = RELAY_ADDRESS.exec(text);
-  if (!match) return false;
-  return isRelayHost(match[1]) && isRelayPort(match[2]);
+  return match !== null && isRelayHost(match[1]) && isRelayPort(match[2]);
 }
 
 export function projectServiceSettings(raw: unknown): ServiceSettings {

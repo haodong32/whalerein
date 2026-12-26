@@ -131,7 +131,7 @@ func TestDeleteExpiredAttachmentFencesPrunesOnlyOldRows(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	deleted, err := data.DeleteExpiredAttachmentFences(ctx, now.Add(-store.DefaultAttachmentFenceRetention))
+	deleted, err := data.DeleteExpiredAttachmentFences(ctx, now.Add(-store.DefaultAttachmentFenceRetention), now)
 	if err != nil || deleted != 2 {
 		t.Fatalf("prune = %d, %v, want 2", deleted, err)
 	}
@@ -145,7 +145,7 @@ func TestDeleteExpiredAttachmentFencesPrunesOnlyOldRows(t *testing.T) {
 		t.Fatalf("recent fence = %d, %v, want 1", generation, err)
 	}
 
-	if _, err := data.DeleteExpiredAttachmentFences(ctx, time.Time{}); err == nil {
+	if _, err := data.DeleteExpiredAttachmentFences(ctx, time.Time{}, now); err == nil {
 		t.Fatal("zero retention cutoff was accepted")
 	}
 }

@@ -41,7 +41,7 @@ func TestDeleteExpiredAttachmentFencesKeepsAFenceProtectingALiveObject(t *testin
 		t.Fatal(err)
 	}
 
-	deleted, err := data.DeleteExpiredAttachmentFences(ctx, now.Add(-store.DefaultAttachmentFenceRetention))
+	deleted, err := data.DeleteExpiredAttachmentFences(ctx, now.Add(-store.DefaultAttachmentFenceRetention), now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,5 +53,19 @@ func TestDeleteExpiredAttachmentFencesKeepsAFenceProtectingALiveObject(t *testin
 	}
 	if generation, err := data.AttachmentFenceGeneration(ctx, "host-2", "session-idle"); err != nil || generation != 0 {
 		t.Fatalf("unreferenced old fence = %d, %v; want pruned", generation, err)
+	}
+
+	// Advancing the injected clock past the object's expiry makes the fence
+	// eligible for pruning without waiting on wall-clock time.
+	afterExpiry := now.Add(9 * 24 * time.Hour)
+	deleted, err = data.DeleteExpiredAttachmentFences(ctx, afterExpiry.Add(-store.DefaultAttachmentFenceRetention), afterExpiry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if deleted != 1 {
+		t.Fatalf("deleted after expiry = %d, want 1", deleted)
+	}
+	if generation, err := data.AttachmentFenceGeneration(ctx, "host-1", "session-live"); err != nil || generation != 0 {
+		t.Fatalf("expired fence = %d, %v; want pruned", generation, err)
 	}
 }

@@ -283,33 +283,18 @@ final class CloudSignInModel {
         autoOpenedHostId = nil
         transientPhase = .starting
         do {
-            // An earlier attempt whose exchange outcome was unknown stays
-            // pending in Core. Resolve it before starting a new attempt, which
-            // would replace the only credential able to install or revoke the
-            // session Cloud may already have committed.
-            if projection.authAttempt != nil {
-                do {
-                    try await bridge.cloudAuthRecover()
-                    guard stillCurrent(), transientPhase == .starting else { return }
-                    transientPhase = nil
-                    if reconcileAccountReset() { return }
-                    if projection.phase == .signedIn {
-                        await directory.loadDirectory(allowAutoRoute: true)
-                    }
-                    return
-                } catch {
-                    guard stillCurrent(), transientPhase == .starting else { return }
-                    let code = Self.code(for: error)
-                    if CloudSignInRecovery.isUncertain(code) {
-                        transientPhase = nil
-                        if reconcileAccountReset() { return }
-                        errorCode = code
-                        return
-                    }
-                    // Nothing recoverable: replace the stale pending attempt.
+            // Core decides whether a pending attempt can be recovered or a
+            // fresh authorization attempt is required. A nil attempt means Core
+            // already recovered the signed-in session.
+            guard let attempt = try await bridge.cloudAuthStart() else {
+                guard stillCurrent(), transientPhase == .starting else { return }
+                transientPhase = nil
+                if reconcileAccountReset() { return }
+                if projection.phase == .signedIn {
+                    await directory.loadDirectory(allowAutoRoute: true)
                 }
+                return
             }
-            let attempt = try await bridge.cloudAuthStart()
             guard stillCurrent(), transientPhase == .starting else {
                 await bridge.cloudAuthCancel()
                 return
@@ -335,6 +320,7 @@ final class CloudSignInModel {
         } catch {
             guard stillCurrent() else { return }
             transientPhase = nil
+            if reconcileAccountReset() { return }
             errorCode = Self.code(for: error)
         }
     }
@@ -399,27 +385,16 @@ final class CloudSignInModel {
         guard stillCurrent(), transientPhase == .authorizing else { return }
         transientPhase = .completing
         do {
+            // Core owns lost-exchange recovery when the exchange outcome is
+            // uncertain and retains the pending attempt if recovery also fails.
             try await bridge.cloudAuthComplete(callbackURL: callbackURL)
             await finishCompletedSignIn()
         } catch {
             guard stillCurrent(), transientPhase == .completing else { return }
-            let code = Self.code(for: error)
-            // A lost exchange response may still have committed the session in
-            // Cloud. Core keeps the pending attempt on exactly these failures, so
-            // recover it with the attempt credential instead of starting over.
-            if CloudSignInRecovery.isUncertain(code) {
-                do {
-                    try await bridge.cloudAuthRecover()
-                    await finishCompletedSignIn()
-                    return
-                } catch {
-                    guard stillCurrent(), transientPhase == .completing else { return }
-                }
-            }
             transientPhase = nil
             if reconcileAccountReset() { return }
             guard projection.phase != .signedIn else { return }
-            errorCode = code
+            errorCode = Self.code(for: error)
         }
     }
 

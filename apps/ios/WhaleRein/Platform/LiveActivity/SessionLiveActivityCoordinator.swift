@@ -45,6 +45,38 @@ final class SessionLiveActivityCoordinator {
     /// no longer be trusted, so the UI asks the user to reopen the app.
     static let localStaleWindow: TimeInterval = 300
 
+    /// Push update capability for a tracked Live Activity activation.
+    ///
+    /// Transitions are one-way within an activation:
+    /// - `.localOnly`: started while remote push was not eligible; eligible for
+    ///   a one-time foreground upgrade to a `.token` activity once Cloud push
+    ///   registration is ready.
+    /// - `.remoteRequested`: started with `pushType: .token`, but the provider
+    ///   fell back to a tokenless local activity; stays local for the rest of
+    ///   this activation instead of restart-looping on every projection.
+    /// - `.remoteActive`: started with `pushType: .token` and accepted by the
+    ///   OS, so APNs updates keep the card fresh under the remote stale window.
+    private enum ActivityPushMode: Equatable {
+        case localOnly
+        case remoteRequested
+        case remoteActive
+
+        var usesRemoteStaleWindow: Bool {
+            self == .remoteActive
+        }
+
+        var canUpgradeToRemote: Bool {
+            self == .localOnly
+        }
+
+        var logValue: String {
+            switch self {
+            case .remoteActive: return "active"
+            case .localOnly, .remoteRequested: return "local"
+            }
+        }
+    }
+
     private struct Tracked {
         var activityId: String
         var hostId: String
@@ -54,13 +86,7 @@ final class SessionLiveActivityCoordinator {
         var activationKey: String
         var hidesTitle: Bool
         var contentState: SessionActivityContentState
-        /// True when the activity was requested with `pushType: .token` and the
-        /// OS accepted it, so APNs updates can keep the card fresh.
-        var remoteUpdatesActive: Bool
-        /// True when this activation was already requested with remote pushes
-        /// enabled. A tokenless fallback stays local for the rest of the
-        /// activation instead of restart-looping on every projection.
-        var remotePushRequested: Bool
+        var pushMode: ActivityPushMode
     }
 
     private let provider: any LiveActivityProviding
@@ -324,13 +350,12 @@ final class SessionLiveActivityCoordinator {
 
             // A tokenless activity cannot start receiving remote updates later:
             // replace it with a `.token` activity once the Cloud registration is
-            // confirmed and the scene can request one. Only a start that was
-            // never made eligible is upgraded, so a provider fallback cannot
+            // confirmed and the scene can request one. Only `.localOnly`
+            // activations upgrade, so a `.remoteRequested` fallback cannot
             // restart-loop for the same activation.
             if latest.remotePushEligible,
                isForeground,
-               !tracked.remoteUpdatesActive,
-               !tracked.remotePushRequested {
+               tracked.pushMode.canUpgradeToRemote {
                 provider.cancelPushTokenObservation(activityId: tracked.activityId)
                 await provider.end(
                     activityId: tracked.activityId,
@@ -408,6 +433,13 @@ final class SessionLiveActivityCoordinator {
                 )
                 return
             }
+            let pushMode: ActivityPushMode = if remoteUpdatesActive {
+                .remoteActive
+            } else if remotePushEligible {
+                .remoteRequested
+            } else {
+                .localOnly
+            }
             tracked = Tracked(
                 activityId: activityId,
                 hostId: projection.session.hostId,
@@ -417,8 +449,7 @@ final class SessionLiveActivityCoordinator {
                 activationKey: activation,
                 hidesTitle: hidesTitle,
                 contentState: state,
-                remoteUpdatesActive: remoteUpdatesActive,
-                remotePushRequested: remotePushEligible
+                pushMode: pushMode
             )
             endedActivationKey = nil
             dismissedActivationKey = nil
@@ -428,11 +459,11 @@ final class SessionLiveActivityCoordinator {
                 fields: [
                     "outcome": "started",
                     "count": "1",
-                    "remote": remoteUpdatesActive ? "active" : "local",
+                    "remote": pushMode.logValue,
                 ]
             )
             observePushToken(activityId: activityId)
-            if remotePushEligible, !remoteUpdatesActive {
+            if pushMode == .remoteRequested {
                 // The `.token` request fell back to a tokenless activity: rewrite
                 // the deadline to the local window so a card the Cloud cannot
                 // refresh never looks fresh for the remote hour.
@@ -529,7 +560,7 @@ final class SessionLiveActivityCoordinator {
     }
 
     private func staleDate(_ tracked: Tracked?) -> Date {
-        staleDate(remoteUpdatesActive: tracked?.remoteUpdatesActive ?? false)
+        staleDate(remoteUpdatesActive: tracked?.pushMode.usesRemoteStaleWindow ?? false)
     }
 
     // MARK: - Mapping

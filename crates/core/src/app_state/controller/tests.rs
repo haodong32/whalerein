@@ -4698,7 +4698,7 @@ async fn a_revoked_cloud_refresh_clears_the_local_account() {
 }
 
 #[tokio::test]
-async fn a_lost_cloud_completion_keeps_the_pending_attempt_for_recovery() {
+async fn a_lost_cloud_completion_recovers_automatically_in_core() {
     let controller = scenario_controller_with_behavior(
         "conversation.idle-ready",
         crate::app_state::scenario::ScenarioBehavior {
@@ -4712,30 +4712,135 @@ async fn a_lost_cloud_completion_keeps_the_pending_attempt_for_recovery() {
         })
         .await
         .expect("auth start");
-    let error = controller
+    controller
         .dispatch(AppAction::CloudAuthComplete {
             callback_url: "whalerein://auth/callback?code=x&state=y".to_owned(),
         })
         .await
-        .expect_err("lost response");
-    assert_eq!(error.code, ErrorCode::Timeout);
-    let cloud = shell(&controller).cloud;
-    assert_eq!(
-        cloud.error_scope,
-        Some(crate::app_state::stores::cloud::SCOPE_AUTH)
-    );
-    assert!(
-        cloud.auth_attempt.is_some(),
-        "Core kept the pending exchange after an uncertain response; the shell must expose its recovery path"
-    );
-
-    controller
-        .dispatch(AppAction::CloudAuthRecover)
-        .await
-        .expect("recover");
+        .expect("Core recovers an uncertain completion automatically");
     let cloud = shell(&controller).cloud;
     assert!(cloud.auth_attempt.is_none());
     assert!(cloud.account.is_some());
+}
+
+fn cloud_auth_recovery_backend() -> BarrierBackend {
+    let mut backend = BarrierBackend::new();
+    backend.service = crate::api::ClientService::WhaleReinCloud;
+    backend.cloud_environment = Some("production".to_owned());
+    backend.cloud_attempt = Some(crate::app_state::snapshot::CloudAuthAttemptInfo {
+        url: "https://login.example.test/authorize?state=state-1".to_owned(),
+        attempt_id: "attempt-1".to_owned(),
+    });
+    *backend.cloud_account.lock().expect("cloud account") =
+        Some(crate::app_state::scenario::scenario_cloud_account());
+    backend
+}
+
+#[tokio::test]
+async fn cloud_auth_recovery_policy_lives_in_core_for_complete_and_retry_start() {
+    use std::sync::atomic::Ordering;
+
+    // 1. Uncertain completion whose immediate recovery also fails keeps the
+    //    pending attempt; retrying CloudAuthStartFromInstance recovers it
+    //    instead of replacing the attempt credential.
+    let backend = Arc::new(cloud_auth_recovery_backend());
+    *backend.cloud_complete_error.lock().expect("complete") =
+        Some(|| crate::api::CoreError::Timeout);
+    *backend.cloud_recover_error.lock().expect("recover") = Some(|| crate::api::CoreError::Timeout);
+    let controller = AppController::new(backend.clone());
+
+    controller
+        .dispatch(AppAction::CloudAuthStartFromInstance)
+        .await
+        .expect("initial start");
+    assert_eq!(backend.cloud_start_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.cloud_recover_calls.load(Ordering::SeqCst), 0);
+
+    let err = controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=c&state=s".to_owned(),
+        })
+        .await
+        .expect_err("uncertain completion and recovery fail");
+    assert_eq!(err.code, ErrorCode::Timeout);
+    assert_eq!(backend.cloud_complete_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.cloud_recover_calls.load(Ordering::SeqCst), 1);
+    assert!(
+        shell(&controller).cloud.auth_attempt.is_some(),
+        "pending attempt must survive uncertain recovery failure"
+    );
+
+    // Retrying start while still offline must NOT replace the pending attempt.
+    let err = controller
+        .dispatch(AppAction::CloudAuthStartFromInstance)
+        .await
+        .expect_err("still uncertain");
+    assert_eq!(err.code, ErrorCode::Timeout);
+    assert_eq!(backend.cloud_start_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.cloud_recover_calls.load(Ordering::SeqCst), 2);
+    assert!(shell(&controller).cloud.auth_attempt.is_some());
+
+    // Connectivity returns: retrying start recovers the pending attempt
+    // without starting a new OAuth attempt.
+    *backend.cloud_recover_error.lock().expect("recover") = None;
+    controller
+        .dispatch(AppAction::CloudAuthStartFromInstance)
+        .await
+        .expect("retry start recovers pending attempt");
+    assert_eq!(backend.cloud_start_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.cloud_recover_calls.load(Ordering::SeqCst), 3);
+    let cloud = shell(&controller).cloud;
+    assert!(cloud.auth_attempt.is_none());
+    assert!(cloud.account.is_some());
+    assert_eq!(cloud.phase, crate::app_state::CloudPhase::SignedIn);
+
+    // 2. Definitive rejection during completion is not recovered and clears
+    //    the pending attempt.
+    let backend = Arc::new(cloud_auth_recovery_backend());
+    *backend.cloud_complete_error.lock().expect("complete") =
+        Some(|| crate::api::CoreError::Unauthorized);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::CloudAuthStartFromInstance)
+        .await
+        .expect("start");
+    let err = controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=c&state=s".to_owned(),
+        })
+        .await
+        .expect_err("definitive rejection");
+    assert_eq!(err.code, ErrorCode::Unauthorized);
+    assert_eq!(backend.cloud_recover_calls.load(Ordering::SeqCst), 0);
+    assert!(shell(&controller).cloud.auth_attempt.is_none());
+
+    // 3. An unrecoverable pending attempt (definitive recovery rejection)
+    //    falls through to a fresh start instead of blocking sign-in.
+    let backend = Arc::new(cloud_auth_recovery_backend());
+    *backend.cloud_complete_error.lock().expect("complete") =
+        Some(|| crate::api::CoreError::Timeout);
+    *backend.cloud_recover_error.lock().expect("recover") =
+        Some(|| crate::api::CoreError::Unauthorized);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::CloudAuthStartFromInstance)
+        .await
+        .expect("initial start");
+    let _ = controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=c&state=s".to_owned(),
+        })
+        .await
+        .expect_err("timeout");
+    assert!(shell(&controller).cloud.auth_attempt.is_some());
+
+    controller
+        .dispatch(AppAction::CloudAuthStartFromInstance)
+        .await
+        .expect("unrecoverable pending attempt falls through to fresh start");
+    assert_eq!(backend.cloud_recover_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(backend.cloud_start_calls.load(Ordering::SeqCst), 2);
+    assert!(shell(&controller).cloud.auth_attempt.is_some());
 }
 
 #[tokio::test]
@@ -5776,6 +5881,11 @@ struct BarrierBackend {
     cloud_revoke_calls: std::sync::atomic::AtomicUsize,
     cloud_auth_entered: Option<Arc<tokio::sync::Notify>>,
     cloud_auth_release: Option<Arc<tokio::sync::Notify>>,
+    cloud_start_calls: std::sync::atomic::AtomicUsize,
+    cloud_complete_calls: std::sync::atomic::AtomicUsize,
+    cloud_recover_calls: std::sync::atomic::AtomicUsize,
+    cloud_complete_error: std::sync::Mutex<Option<fn() -> crate::api::CoreError>>,
+    cloud_recover_error: std::sync::Mutex<Option<fn() -> crate::api::CoreError>>,
     cloud_signout_entered: Option<Arc<tokio::sync::Notify>>,
     cloud_signout_release: Option<Arc<tokio::sync::Notify>>,
     cloud_sign_out_confirmed: bool,
@@ -5963,6 +6073,11 @@ impl BarrierBackend {
             cloud_revoke_calls: std::sync::atomic::AtomicUsize::new(0),
             cloud_auth_entered: None,
             cloud_auth_release: None,
+            cloud_start_calls: std::sync::atomic::AtomicUsize::new(0),
+            cloud_complete_calls: std::sync::atomic::AtomicUsize::new(0),
+            cloud_recover_calls: std::sync::atomic::AtomicUsize::new(0),
+            cloud_complete_error: std::sync::Mutex::new(None),
+            cloud_recover_error: std::sync::Mutex::new(None),
             cloud_signout_entered: None,
             cloud_signout_release: None,
             cloud_sign_out_confirmed: true,
@@ -6384,13 +6499,36 @@ impl CoreBackend for BarrierBackend {
         '_,
         crate::api::CoreResult<crate::app_state::snapshot::CloudAccountProfile>,
     > {
+        self.cloud_complete_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let entered = self.cloud_auth_entered.clone();
         let release = self.cloud_auth_release.clone();
+        let error = *self.cloud_complete_error.lock().expect("complete error");
         let account = self.cloud_account.lock().expect("cloud account").clone();
         Box::pin(async move {
             if let (Some(entered), Some(release)) = (entered, release) {
                 entered.notify_one();
                 release.notified().await;
+            }
+            if let Some(make_err) = error {
+                return Err(make_err());
+            }
+            account.ok_or(crate::api::CoreError::Unsupported)
+        })
+    }
+    fn cloud_auth_recover(
+        &self,
+    ) -> crate::app_state::backend::BoxFuture<
+        '_,
+        crate::api::CoreResult<crate::app_state::snapshot::CloudAccountProfile>,
+    > {
+        self.cloud_recover_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let error = *self.cloud_recover_error.lock().expect("recover error");
+        let account = self.cloud_account.lock().expect("cloud account").clone();
+        Box::pin(async move {
+            if let Some(make_err) = error {
+                return Err(make_err());
             }
             account.ok_or(crate::api::CoreError::Unsupported)
         })
@@ -6404,6 +6542,8 @@ impl CoreBackend for BarrierBackend {
         '_,
         crate::api::CoreResult<crate::app_state::snapshot::CloudAuthAttemptInfo>,
     > {
+        self.cloud_start_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let attempt = self.cloud_attempt.clone();
         Box::pin(async move { attempt.ok_or(crate::api::CoreError::Unsupported) })
     }

@@ -20,7 +20,7 @@ type fullBatchRecorder struct {
 	calls int
 }
 
-func (r *fullBatchRecorder) record(context.Context, time.Time) (int64, error) {
+func (r *fullBatchRecorder) record(context.Context, time.Time, time.Time) (int64, error) {
 	r.calls++
 	return store.CleanupBatchSize, nil
 }

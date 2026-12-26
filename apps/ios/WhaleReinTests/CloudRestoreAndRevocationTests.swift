@@ -531,7 +531,7 @@ struct CloudInstanceSignInBridgeTests {
     func bridgeDispatchesTheInstanceSignIn() async throws {
         let bridge = try AppStateBridge.scenario("conversation.idle-ready")
 
-        let attempt = try await bridge.cloudAuthStart()
+        let attempt = try #require(try await bridge.cloudAuthStart())
 
         #expect(!attempt.attemptId.isEmpty)
         #expect(bridge.shell?.cloud.environment == "production")

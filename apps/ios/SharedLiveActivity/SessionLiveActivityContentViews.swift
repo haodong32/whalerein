@@ -54,10 +54,7 @@ struct SessionLiveActivityLockScreenView: View {
         .padding(.vertical, 14)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
         .background(SessionActivityAmbientWash(tint: model.phase.tint))
-        .dynamicTypeSize(.xSmall ... .accessibility1)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(model.accessibilityLabel)
-        .accessibilityAddTraits(.isButton)
+        .sessionLiveActivitySurface(.lockScreen, model: model)
         .widgetURL(destinationURL)
     }
 }
@@ -104,10 +101,7 @@ struct SessionLiveActivityExpandedBottomView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .dynamicTypeSize(.xSmall ... .accessibility1)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(model.accessibilityLabel)
-        .accessibilityAddTraits(.isButton)
+        .sessionLiveActivitySurface(.expandedBottom, model: model)
     }
 }
 
@@ -134,7 +128,7 @@ struct SessionLiveActivityExpandedView: View {
         .padding(.vertical, 14)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
         .background(SessionActivityAmbientWash(tint: model.phase.tint))
-        .dynamicTypeSize(.xSmall ... .accessibility1)
+        .sessionLiveActivitySurface(.expandedComposite, model: model)
         .widgetURL(destinationURL)
     }
 }
@@ -155,20 +149,23 @@ struct SessionLiveActivityCompactView: View {
     let model: SessionActivityDisplayModel
     var placement: SessionLiveActivityCompactPlacement = .leading
 
+    var surface: SessionLiveActivitySurface {
+        switch placement {
+        case .leading: return .compactLeading
+        case .trailing: return .compactTrailing
+        }
+    }
+
     var body: some View {
         Group {
             switch placement {
             case .leading:
                 SessionActivityBrandMark(size: 17, tint: model.phase.tint, glow: true)
-                    .accessibilityHidden(true)
             case .trailing:
                 trailingContent
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel(model.accessibilityLabel)
-                    .accessibilityAddTraits(.isButton)
             }
         }
-        .dynamicTypeSize(.xSmall ... .accessibility1)
+        .sessionLiveActivitySurface(surface, model: model)
     }
 
     @ViewBuilder
@@ -212,8 +209,6 @@ struct SessionLiveActivityMinimalView: View {
 
     var body: some View {
         SessionActivityBrandMark(size: 17, tint: model.phase.tint, glow: true)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(model.accessibilityLabel)
-            .accessibilityAddTraits(.isButton)
+            .sessionLiveActivitySurface(.minimal, model: model)
     }
 }

@@ -131,9 +131,12 @@ func (s *Store) TrimAttachmentFences(ctx context.Context, hostID string, maxPerH
 // reservation: reading it back as generation zero would resurrect ciphertext
 // the Host explicitly fenced. This mirrors TrimAttachmentFences and keeps the
 // invariant at the owning boundary even if a cutoff or configuration is wrong.
-func (s *Store) DeleteExpiredAttachmentFences(ctx context.Context, before time.Time) (int64, error) {
+func (s *Store) DeleteExpiredAttachmentFences(ctx context.Context, before, now time.Time) (int64, error) {
 	if before.IsZero() {
 		return 0, errors.New("attachment fence: a retention cutoff is required")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
 	}
 	cmd, err := s.poolExec(ctx, `
 		DELETE FROM attachment_fences
@@ -147,7 +150,7 @@ func (s *Store) DeleteExpiredAttachmentFences(ctx context.Context, before time.T
 				  AND o.state IN ('reserved', 'ready')
 				  AND o.expires_at > ?3)
 			ORDER BY f.updated_at, f.host_id, f.scope
-			LIMIT ?2)`, before.UTC(), CleanupBatchSize, time.Now().UTC())
+			LIMIT ?2)`, before.UTC(), CleanupBatchSize, now.UTC())
 	if err != nil {
 		return 0, fmt.Errorf("delete expired attachment fences: %w", err)
 	}

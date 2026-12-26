@@ -201,19 +201,16 @@ async fn overflow_reconnect_is_diagnosed_and_carries_the_queued_alert() {
     // follows overflows it. Both sends happen without yielding, so the alert is
     // still queued when the transport notices the overflow. A second producer
     // failure collapses into the same overflow reconnect and the same alert.
-    assert_eq!(
+    assert!(
         router.fixture_queue_session_alert(2),
-        Ok(true),
         "the one-slot control outbox accepts the first alert"
     );
-    assert_eq!(
-        router.fixture_queue_event("device-1"),
-        Err(()),
+    assert!(
+        !router.fixture_queue_event("device-1"),
         "a full control outbox refuses the event and requests a reconnect"
     );
-    assert_eq!(
-        router.fixture_queue_event("device-1"),
-        Err(()),
+    assert!(
+        !router.fixture_queue_event("device-1"),
         "a second failure signals the same pending overflow"
     );
 

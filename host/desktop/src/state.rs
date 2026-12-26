@@ -104,6 +104,8 @@ pub struct AppState {
     products: crate::products::ProductRegistry,
     /// Holds the OS idle-sleep assertion while the keep-awake contract is met.
     sleep_guard: Arc<SleepGuard>,
+    #[cfg(test)]
+    disconnect_persisted: tokio::sync::Notify,
 }
 
 #[derive(Default)]
@@ -153,7 +155,14 @@ impl AppState {
             sign_in: Mutex::new(SignInAttempt::default()),
             products: crate::products::ProductRegistry::new(),
             sleep_guard,
+            #[cfg(test)]
+            disconnect_persisted: tokio::sync::Notify::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_disconnect_persisted(&self) {
+        self.disconnect_persisted.notified().await;
     }
 
     /// The running runtime, or the startup failure that prevented one.
@@ -742,6 +751,8 @@ impl AppState {
         selection.config.standalone = None;
         selection.config.legacy_standalone_relay = None;
         service::save_config(&selection.data_dir, &selection.config)?;
+        #[cfg(test)]
+        self.disconnect_persisted.notify_one();
         let result = crate::runtime::standalone_journey::disconnect(&runtime).await;
         // Only ever remove a CA file this Hub wrote inside its own private state
         // directory: a hand-edited `service.json` must not turn a disconnect into

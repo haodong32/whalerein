@@ -193,3 +193,108 @@ struct SessionActivityStaleGlyph: View {
             .accessibilityHidden(true)
     }
 }
+
+/// Single source of truth for VoiceOver grouping, button affordance and
+/// Dynamic Type clamping across every Live Activity and Dynamic Island surface.
+enum SessionLiveActivitySurface: CaseIterable, Sendable {
+    case lockScreen
+    case expandedLeading
+    case expandedTrailing
+    case expandedBottom
+    case expandedComposite
+    case compactLeading
+    case compactTrailing
+    case minimal
+
+    /// Dynamic Type range clamped on every text-bearing surface so live widget
+    /// regions match the golden snapshots at accessibility text sizes.
+    static let dynamicTypeRange: ClosedRange<DynamicTypeSize> = .xSmall ... .accessibility1
+
+    enum AccessibilityRole: Equatable, Sendable {
+        /// Decorative surface hidden from VoiceOver.
+        case hidden
+        /// Interactive surface that owns the full state label and opens the
+        /// card's `widgetURL` deep link.
+        case announcedButton
+        /// Container that defers VoiceOver ownership to a child surface.
+        case passthrough
+    }
+
+    var accessibilityRole: AccessibilityRole {
+        switch self {
+        case .lockScreen, .expandedBottom, .compactTrailing, .minimal:
+            return .announcedButton
+        case .compactLeading, .expandedLeading, .expandedTrailing:
+            return .hidden
+        case .expandedComposite:
+            return .passthrough
+        }
+    }
+
+    var clampsDynamicType: Bool {
+        switch self {
+        case .lockScreen, .expandedTrailing, .expandedBottom, .expandedComposite,
+             .compactLeading, .compactTrailing:
+            return true
+        case .expandedLeading, .minimal:
+            return false
+        }
+    }
+
+    func accessibilityLabel(for model: SessionActivityDisplayModel) -> String? {
+        switch accessibilityRole {
+        case .announcedButton:
+            return model.accessibilityLabel
+        case .hidden, .passthrough:
+            return nil
+        }
+    }
+}
+
+private struct SessionLiveActivityDynamicTypeModifier: ViewModifier {
+    let clamped: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if clamped {
+            content.dynamicTypeSize(SessionLiveActivitySurface.dynamicTypeRange)
+        } else {
+            content
+        }
+    }
+}
+
+private struct SessionLiveActivityAccessibilityModifier: ViewModifier {
+    let role: SessionLiveActivitySurface.AccessibilityRole
+    let label: String
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        switch role {
+        case .hidden:
+            content.accessibilityHidden(true)
+        case .announcedButton:
+            content
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(label)
+                .accessibilityAddTraits(.isButton)
+        case .passthrough:
+            content
+        }
+    }
+}
+
+extension View {
+    func sessionLiveActivitySurface(
+        _ surface: SessionLiveActivitySurface,
+        model: SessionActivityDisplayModel
+    ) -> some View {
+        modifier(SessionLiveActivityDynamicTypeModifier(clamped: surface.clampsDynamicType))
+            .modifier(
+                SessionLiveActivityAccessibilityModifier(
+                    role: surface.accessibilityRole,
+                    label: model.accessibilityLabel
+                )
+            )
+    }
+}
