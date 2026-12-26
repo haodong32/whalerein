@@ -145,6 +145,32 @@ final class NotificationMetadataStore {
         }
     }
 
+    /// Merges a batch of session display entries in one atomic write, skipping
+    /// disk I/O when nothing in the stored document changed.
+    func syncBatch(_ batch: [String: NotificationMetadataEntry]) throws {
+        guard !batch.isEmpty else { return }
+        try withLock {
+            var document = try readDocument()
+            var entries = document.instances[instanceId] ?? [:]
+            var changed = document.activeInstanceId != instanceId
+            for (routeKey, incoming) in batch {
+                var merged = incoming
+                if let existing = entries[routeKey] {
+                    merged.updatedAt = max(existing.updatedAt, incoming.updatedAt)
+                    if existing == merged {
+                        continue
+                    }
+                }
+                entries[routeKey] = merged
+                changed = true
+            }
+            guard changed else { return }
+            document.instances[instanceId] = Self.trim(entries)
+            document.activeInstanceId = instanceId
+            try write(document)
+        }
+    }
+
     func remove(routeKey: String) throws {
         try mutateDocument { document in
             var entries = document.instances[instanceId] ?? [:]

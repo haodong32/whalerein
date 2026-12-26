@@ -129,4 +129,23 @@ struct InstanceSwitchTests {
         // `shellDirectory`; it is what attachment staging uses.
         #expect(runtime.bridge?.shellInstanceDirectory == standalone.shellDirectory)
     }
+
+    @Test("first switchToService to createLocal and createStaging succeeds cleanly")
+    func switchToServiceCreatesLocalAndStaging() async throws {
+        let directory = try makeDirectory("CreateLocalStaging")
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let runtime = try #require(await AppRuntime.bootstrap(arguments: [], dataDirectory: directory))
+        let localOption = try #require(
+            runtime.serviceSelectionContext.options.first(where: { $0.kind == .createLocal })
+        )
+        #expect(await runtime.switchToService(localOption) == nil)
+        #expect(runtime.activeInstance?.id == "cloud-local")
+
+        let stagingOption = try #require(
+            runtime.serviceSelectionContext.options.first(where: { $0.kind == .createStaging })
+        )
+        #expect(await runtime.switchToService(stagingOption) == nil)
+        #expect(runtime.activeInstance?.id == "cloud-staging")
+    }
 }

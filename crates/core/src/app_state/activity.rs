@@ -35,6 +35,18 @@ pub(crate) fn route_key(host_identity: &str, session_id: &str) -> String {
     truncated_sha256_hex(&material)
 }
 
+/// Public helper for shells indexing local display metadata by Core's opaque
+/// routing key: prefers `host_fingerprint` when non-empty and falls back to
+/// `host_id`, matching [`AppState::project_activity`].
+pub fn session_route_key(host_id: &str, host_fingerprint: &str, session_id: &str) -> String {
+    let host_identity = if host_fingerprint.is_empty() {
+        host_id
+    } else {
+        host_fingerprint
+    };
+    route_key(host_identity, session_id)
+}
+
 /// Deterministic identity of one alert transition.
 ///
 /// `sequence` disambiguates two transitions that happen at the same clock tick
@@ -143,21 +155,16 @@ impl AppState {
         inputs: ActivityInputs,
         now_unix_ms: i64,
     ) -> ActivityProjection {
-        let (host_label, host_identity) = match self.shell.host(&session.host_id) {
+        let (host_label, host_fingerprint) = match self.shell.host(&session.host_id) {
             Some(host) => {
                 let label = if host.display_name.trim().is_empty() {
                     host.host_id.clone()
                 } else {
                     host.display_name.clone()
                 };
-                let identity = if host.fingerprint.is_empty() {
-                    host.host_id.clone()
-                } else {
-                    host.fingerprint.clone()
-                };
-                (label, identity)
+                (label, host.fingerprint.clone())
             }
-            None => (session.host_id.clone(), session.host_id.clone()),
+            None => (session.host_id.clone(), String::new()),
         };
         let (title, workspace_label, agent_label) =
             match self.session_list.row(&session.host_id, &session.session_id) {
@@ -193,7 +200,7 @@ impl AppState {
         };
         ActivityProjection {
             session: session.clone(),
-            route_key: route_key(&host_identity, &session.session_id),
+            route_key: session_route_key(&session.host_id, &host_fingerprint, &session.session_id),
             phase: inputs.phase,
             started_at_unix_ms,
             updated_at_unix_ms,

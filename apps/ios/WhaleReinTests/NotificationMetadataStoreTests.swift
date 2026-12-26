@@ -238,6 +238,36 @@ final class NotificationMetadataStoreTests: XCTestCase {
         XCTAssertEqual(try nseReader.entry(forRouteKey: "shared-route")?.title, "From A")
     }
 
+    func testSyncBatchMergesPreservesNewerTimestampAndSkipsNoOpWrites() throws {
+        let store = NotificationTestSupport.makeMetadataStore(in: directory, instanceId: "cloud-local")
+        let nseReader = NotificationTestSupport.makeMetadataStore(
+            in: directory,
+            instanceId: "notification-service"
+        )
+        try store.upsert(entry(title: "Existing", updatedAt: 500), for: "route-a")
+
+        try store.syncBatch([
+            "route-a": entry(title: "Renamed", updatedAt: 100),
+            "route-b": entry(title: "Second", updatedAt: 200),
+        ])
+
+        let loadedA = try XCTUnwrap(try nseReader.entry(forRouteKey: "route-a"))
+        XCTAssertEqual(loadedA.title, "Renamed")
+        XCTAssertEqual(loadedA.updatedAt, 500)
+        XCTAssertEqual(try nseReader.entry(forRouteKey: "route-b")?.title, "Second")
+
+        // Repeating the same batch must be a no-op (no file rewrite).
+        let fileURL = try XCTUnwrap(store.fileURL)
+        let before = try FileManager.default.attributesOfItem(atPath: fileURL.path)[.modificationDate] as? Date
+        Thread.sleep(forTimeInterval: 0.05)
+        try store.syncBatch([
+            "route-a": entry(title: "Renamed", updatedAt: 100),
+            "route-b": entry(title: "Second", updatedAt: 200),
+        ])
+        let after = try FileManager.default.attributesOfItem(atPath: fileURL.path)[.modificationDate] as? Date
+        XCTAssertEqual(before, after)
+    }
+
     func testFileProtectionAttributeIsRequested() throws {
         // The simulator does not report file-protection attributes back, so the
         // assertion only runs on a real device.
