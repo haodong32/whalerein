@@ -604,6 +604,120 @@ mod tests {
         assert_eq!(invalid.access_origin, "");
     }
 
+    /// The native parser defines the enrollment-code contract the browser mock
+    /// must mirror: Rust `str::trim` removes Unicode White_Space (U+0085, NBSP)
+    /// but not U+FEFF; the URL grammar ignores a fragment, an extra path and
+    /// userinfo on the non-special `whalerein` scheme, keeps host case (so only
+    /// lowercase `enroll` matches), and takes the last duplicate query pair.
+    #[test]
+    fn the_enroll_uri_parser_follows_rust_trim_url_and_query_rules() {
+        let base = uri("https://access.example.test", &token());
+        assert_eq!(
+            parse_enrollment_uri(&format!("\u{0085}{base}\u{0085}"))
+                .unwrap()
+                .access_origin,
+            "https://access.example.test"
+        );
+        assert_eq!(
+            parse_enrollment_uri(&format!("  {base}  "))
+                .unwrap()
+                .access_origin,
+            "https://access.example.test"
+        );
+        // U+FEFF is not Rust whitespace: leading it breaks the scheme and a
+        // trailing one becomes part of the token.
+        assert_eq!(
+            parse_enrollment_uri(&format!("\u{FEFF}{base}")).unwrap_err(),
+            "The enrollment code is not valid."
+        );
+        assert_eq!(
+            parse_enrollment_uri(&format!("{base}\u{FEFF}")).unwrap_err(),
+            "The enrollment code token is not valid."
+        );
+        // Fragments, extra path and userinfo are ignored by the URI parser; the
+        // host comparison stays case-sensitive for a non-special scheme.
+        assert_eq!(
+            parse_enrollment_uri(&format!("{base}#ignored"))
+                .unwrap()
+                .access_origin,
+            "https://access.example.test"
+        );
+        assert!(parse_enrollment_uri(&format!(
+            "whalerein://enroll/extra?v=1&access={}&token={}",
+            urlencode("https://access.example.test"),
+            token()
+        ))
+        .is_ok());
+        assert!(parse_enrollment_uri(&format!(
+            "whalerein://user@enroll?v=1&access={}&token={}",
+            urlencode("https://access.example.test"),
+            token()
+        ))
+        .is_ok());
+        assert!(parse_enrollment_uri(&format!(
+            "WHALEREIN://enroll?v=1&access={}&token={}",
+            urlencode("https://access.example.test"),
+            token()
+        ))
+        .is_ok());
+        assert_eq!(
+            parse_enrollment_uri(&format!(
+                "WHALEREIN://ENROLL?v=1&access={}&token={}",
+                urlencode("https://access.example.test"),
+                token()
+            ))
+            .unwrap_err(),
+            "The enrollment code is not valid."
+        );
+        // Query pairs are last-wins, like `Url::query_pairs`.
+        assert_eq!(
+            parse_enrollment_uri(&format!("{base}&v=2")).unwrap_err(),
+            "The enrollment code version is not supported."
+        );
+        assert!(parse_enrollment_uri(&format!(
+            "whalerein://enroll?v=2&v=1&access={}&token={}",
+            urlencode("https://access.example.test"),
+            token()
+        ))
+        .is_ok());
+        assert_eq!(
+            parse_enrollment_uri(&format!(
+                "{base}&access={}",
+                urlencode("https://access.example.test?x=1")
+            ))
+            .unwrap_err(),
+            "The server address must not include a query or fragment."
+        );
+        // A non-canonical final Base64URL symbol (nonzero trailing bits) is
+        // refused by `URL_SAFE_NO_PAD`; the shape match alone would accept it.
+        let non_canonical = format!("{}B", "A".repeat(42));
+        assert_eq!(
+            parse_enrollment_uri(&uri("https://access.example.test", &non_canonical)).unwrap_err(),
+            "The enrollment code token is not valid."
+        );
+    }
+
+    /// The URL parser keeps an RFC 1034 absolute-name dot on a DNS host, so a
+    /// pasted `http://macbook.local.:8080` enrollment code reaches the timeout
+    /// classifier as `macbook.local.`. That names the same local host as the
+    /// dotless spelling and must get the local-network guidance rather than the
+    /// generic connect timeout.
+    #[test]
+    fn local_network_timeouts_treat_a_trailing_dot_dns_name_as_the_same_host() {
+        for access in ["http://macbook.local.:8080", "http://localhost.:8080"] {
+            let parsed = parse_enrollment_uri(&uri(access, &token())).unwrap();
+            assert_eq!(parsed.access_origin, access);
+            let host = origin_host(&parsed.access_origin);
+            assert!(
+                host.ends_with('.'),
+                "the URL parser dropped the dot: {host:?}"
+            );
+            let (code, message) = transport_failure(ProbeError::Timeout, &host);
+            assert_eq!(code, "lan_timeout", "{access} -> {message}");
+            assert!(message.contains(&host), "{message}");
+        }
+    }
+
     #[test]
     fn every_failure_maps_to_a_stable_code_and_display_safe_copy() {
         let transport_cases = [

@@ -20,7 +20,9 @@ use whalerein_proto::{
     HostResult, ListSessions, Ping, RequestKind, RequestPayload, ResponsePayload,
 };
 
-use super::{hub_error, HostRouter, APPLICATION_PROTOCOL, RELAY_VERSION, ROUTING_VERSION};
+use super::{
+    hub_error, HostRouter, OverflowSignal, APPLICATION_PROTOCOL, RELAY_VERSION, ROUTING_VERSION,
+};
 use crate::synthetic::SyntheticAdapter;
 use crate::transport::crypto::{
     channel_prologue, request_aad, ChannelKeys, HostIdentity, RequestAad,
@@ -432,7 +434,7 @@ async fn fixture_with_outbox_limits(
     device.grant_id.clone_from(&grant.grant_id);
     let router = HostRouter::new(hub.clone(), "host-1", HostIdentity::generate());
     let (outbox, receiver) = tokio::sync::mpsc::channel(512);
-    router.set_outbox(outbox, Arc::new(tokio::sync::Notify::new()));
+    router.set_outbox(outbox, Arc::new(OverflowSignal::new()));
     // Keep the temp dir alive for the duration of the test.
     std::mem::forget(dir);
     (hub, router, device, receiver)
@@ -2758,40 +2760,186 @@ async fn embedded_probe_tracks_relay_readiness_and_releases_its_router() {
 }
 
 #[tokio::test]
-async fn outbox_drops_only_preview_frames_under_pressure() {
-    let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
-    let overflow = Arc::new(tokio::sync::Notify::new());
+async fn preview_pressure_drops_the_oldest_preview_and_keeps_control_priority() {
+    let live = Arc::new(super::LiveLane::new(2));
+    let (sender, mut control) = tokio::sync::mpsc::channel(2);
+    let overflow = Arc::new(super::OverflowSignal::new());
     let outbox = super::Outbox {
         sender,
+        live: Arc::clone(&live),
         overflow: overflow.clone(),
         #[cfg(all(feature = "benchmark-trace", target_os = "linux"))]
         preview_trace: None,
     };
-    let control = || super::Outbound::Event {
-        device_id: "device".into(),
+    let preview = |device: &str| super::Outbound::Live {
+        device_id: device.into(),
+        envelope: Default::default(),
+        #[cfg(all(feature = "benchmark-trace", target_os = "linux"))]
+        preview: None,
+    };
+    let control_event = |device: &str| super::Outbound::Event {
+        device_id: device.into(),
         envelope: Default::default(),
     };
-    let live = super::Outbound::Live {
+    let alert = || super::Outbound::SessionAlert {
+        signal: whalerein_proto::SessionAlertSignal {
+            phase: 2,
+            ..Default::default()
+        },
+    };
+
+    assert_eq!(outbox.send(preview("device-1")), Ok(true));
+    assert_eq!(outbox.send(preview("device-2")), Ok(true));
+    // The lane is full: the incoming preview is kept and the oldest pending
+    // preview is evicted (WIRE: "drops the oldest pending preview"), never the
+    // newest one and never a control frame.
+    assert_eq!(outbox.send(preview("device-3")), Ok(false));
+    assert_eq!(live.len(), 2);
+    assert_eq!(live.dropped(), 1);
+    assert!(
+        control.try_recv().is_err(),
+        "previews never enter the control queue"
+    );
+    assert!(
+        !overflow.take(),
+        "a full live lane is not a control overflow"
+    );
+
+    // Control delivery is unaffected by the full live lane.
+    assert_eq!(outbox.send(control_event("event-1")), Ok(true));
+    assert_eq!(outbox.send(alert()), Ok(true));
+    assert!(
+        matches!(control.try_recv(), Ok(super::Outbound::Event { device_id, .. }) if device_id == "event-1")
+    );
+    assert!(
+        matches!(control.try_recv(), Ok(super::Outbound::SessionAlert { signal }) if signal.phase == 2)
+    );
+    assert!(control.try_recv().is_err());
+    assert!(!overflow.take(), "control delivery did not overflow");
+
+    // The live lane kept the two newest previews in order.
+    assert!(
+        matches!(live.pop(), Some(super::Outbound::Live { device_id, .. }) if device_id == "device-2")
+    );
+    assert!(
+        matches!(live.pop(), Some(super::Outbound::Live { device_id, .. }) if device_id == "device-3")
+    );
+    assert!(live.pop().is_none());
+
+    // Only the full control queue signals the overflow reconnect.
+    assert_eq!(outbox.send(control_event("event-2")), Ok(true));
+    assert_eq!(outbox.send(control_event("event-3")), Ok(true));
+    assert_eq!(outbox.send(control_event("event-4")), Err(()));
+    assert!(
+        overflow.take(),
+        "a full control queue requests the overflow reconnect"
+    );
+}
+
+#[tokio::test]
+async fn a_preview_burst_is_bounded_and_never_empties_the_control_queue() {
+    let live = Arc::new(super::LiveLane::new(super::LIVE_OUTBOUND_CAPACITY));
+    let (sender, mut control) = tokio::sync::mpsc::channel(1);
+    let outbox = super::Outbox {
+        sender,
+        live: Arc::clone(&live),
+        overflow: Arc::new(super::OverflowSignal::new()),
+        #[cfg(all(feature = "benchmark-trace", target_os = "linux"))]
+        preview_trace: None,
+    };
+    let total = (super::LIVE_OUTBOUND_CAPACITY * 100) as u64;
+    for index in 0..total {
+        let _ = outbox.send(super::Outbound::Live {
+            device_id: format!("device-{index}"),
+            envelope: Default::default(),
+            #[cfg(all(feature = "benchmark-trace", target_os = "linux"))]
+            preview: None,
+        });
+    }
+    assert_eq!(
+        live.len(),
+        super::LIVE_OUTBOUND_CAPACITY,
+        "the live lane stays bounded through an arbitrarily long preview burst"
+    );
+    assert_eq!(
+        live.dropped(),
+        total - super::LIVE_OUTBOUND_CAPACITY as u64,
+        "every preview beyond the bound evicts exactly one oldest preview"
+    );
+    // Control capacity is independent of the preview burst, even at one slot.
+    assert_eq!(
+        outbox.send(super::Outbound::Event {
+            device_id: "device".into(),
+            envelope: Default::default(),
+        }),
+        Ok(true)
+    );
+    assert!(matches!(
+        control.try_recv(),
+        Ok(super::Outbound::Event { .. })
+    ));
+}
+
+/// WIRE's live class is best effort and must never occupy the control queue,
+/// displace a control frame or force its overflow reconnect. A preview burst
+/// therefore cannot fill the control outbox, delay a session alert, or land in
+/// the control receiver.
+///
+/// Before the dedicated live lane this fails: previews shared the control FIFO,
+/// so a 600-frame preview burst filled the 512-slot queue and the next control
+/// event and alert were refused with an overflow reconnect.
+#[tokio::test]
+async fn a_preview_burst_does_not_displace_control_events_or_alerts() {
+    let (_hub, router, _device, mut published) = fixture_with_outbox().await;
+    let outbox = router.outbox().expect("fixture outbox");
+    let overflow = outbox.overflow.clone();
+    let live = || super::Outbound::Live {
         device_id: "device".into(),
         envelope: Default::default(),
         #[cfg(all(feature = "benchmark-trace", target_os = "linux"))]
         preview: None,
     };
-
-    assert_eq!(outbox.send(control()), Ok(true));
-    assert_eq!(outbox.send(live), Ok(false));
-    assert!(matches!(
-        receiver.try_recv(),
-        Ok(super::Outbound::Event { .. })
-    ));
-
-    assert_eq!(outbox.send(control()), Ok(true));
-    assert_eq!(outbox.send(control()), Err(()));
-    tokio::time::timeout(std::time::Duration::from_secs(1), overflow.notified())
-        .await
-        .expect("reliable overflow requests reconnect");
-    drop(receiver);
-    assert_eq!(outbox.send(control()), Err(()));
+    // Well past the 512-slot control bound: every preview must stay on the
+    // best-effort live lane.
+    for _ in 0..600 {
+        let _ = outbox.send(live());
+    }
+    assert_eq!(
+        outbox.send(super::Outbound::Event {
+            device_id: "device-1".into(),
+            envelope: Default::default(),
+        }),
+        Ok(true),
+        "a preview burst must not fill the control outbox"
+    );
+    assert_eq!(
+        outbox.send(super::Outbound::SessionAlert {
+            signal: whalerein_proto::SessionAlertSignal {
+                phase: 2,
+                ..Default::default()
+            },
+        }),
+        Ok(true),
+        "a preview burst must not refuse an alert or force its reconnect"
+    );
+    assert!(
+        matches!(published.try_recv(), Ok(super::Outbound::Event { device_id, .. }) if device_id == "device-1"),
+        "the control queue must hold the event, not previews"
+    );
+    assert!(
+        matches!(published.try_recv(), Ok(super::Outbound::SessionAlert { signal }) if signal.phase == 2),
+        "alerts keep their control-queue order behind the event"
+    );
+    assert!(
+        published.try_recv().is_err(),
+        "no preview may enter the control queue"
+    );
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), overflow.notified())
+            .await
+            .is_err(),
+        "preview pressure must not request the control overflow reconnect"
+    );
 }
 
 #[tokio::test]

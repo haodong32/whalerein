@@ -3754,6 +3754,15 @@
           "optional": true,
           "repeated": false,
           "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "session",
+          "name": "session",
+          "number": 13,
+          "optional": true,
+          "repeated": false,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.SessionSummary"
         }
       ]
     },
@@ -8171,6 +8180,20 @@
           "type": "TYPE_BOOL"
         },
         {
+          "json_name": "modelCatalog",
+          "name": "model_catalog",
+          "number": 201,
+          "repeated": false,
+          "type": "TYPE_BOOL"
+        },
+        {
+          "json_name": "modelRead",
+          "name": "model_read",
+          "number": 202,
+          "repeated": false,
+          "type": "TYPE_BOOL"
+        },
+        {
           "json_name": "questionsRead",
           "name": "questions_read",
           "number": 260,
@@ -8223,6 +8246,13 @@
           "json_name": "sessionFork",
           "name": "session_fork",
           "number": 300,
+          "repeated": false,
+          "type": "TYPE_BOOL"
+        },
+        {
+          "json_name": "sessionCreate",
+          "name": "session_create",
+          "number": 301,
           "repeated": false,
           "type": "TYPE_BOOL"
         }

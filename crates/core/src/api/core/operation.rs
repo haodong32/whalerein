@@ -489,14 +489,17 @@ pub enum SendReply {
     Uncertain,
 }
 
-fn input_kind(value: i32) -> Option<crate::api::types::InputKind> {
+/// Map one wire input kind. `Ok(None)` is the proto3 unspecified placeholder;
+/// `Err(())` is a value this build does not know, which means the peer speaks a
+/// newer contract.
+fn input_kind(value: i32) -> Result<Option<crate::api::types::InputKind>, ()> {
     use crate::api::types::InputKind;
     use whalerein_proto::InputKind as Wire;
-    match Wire::try_from(value).ok()? {
-        Wire::InputApproval => Some(InputKind::Approval),
-        Wire::InputQuestion => Some(InputKind::Question),
-        Wire::InputOther => Some(InputKind::Other),
-        Wire::Unspecified => None,
+    match Wire::try_from(value).map_err(|_| ())? {
+        Wire::InputApproval => Ok(Some(InputKind::Approval)),
+        Wire::InputQuestion => Ok(Some(InputKind::Question)),
+        Wire::InputOther => Ok(Some(InputKind::Other)),
+        Wire::Unspecified => Ok(None),
     }
 }
 
@@ -539,7 +542,7 @@ impl Core {
                 let Some(whalerein_proto::response_payload::Payload::MessageReply(reply)) =
                     response.payload
                 else {
-                    return Err(CoreError::Security("invalid message reply".into()));
+                    return Err(CoreError::ProtocolIncompatible);
                 };
                 if reply.session_id != target.session_id || reply.submitted_message_id != message_id
                 {
@@ -561,11 +564,18 @@ impl Core {
                         return Ok(SendReply::Committed { reference });
                     }
                     Ok(whalerein_proto::MessageReplyState::MessageReplyInputRequired) => {
-                        let kinds: Vec<_> = reply
-                            .pending_input
-                            .iter()
-                            .filter_map(|kind| input_kind(*kind))
-                            .collect();
+                        let mut kinds = Vec::new();
+                        for raw in &reply.pending_input {
+                            match input_kind(*raw) {
+                                Ok(Some(kind)) => kinds.push(kind),
+                                Ok(None) => {}
+                                // An unknown enum value means the peer is
+                                // newer. The wire compatibility policy requires
+                                // an explicit upgrade error instead of
+                                // degrading the evidenced input to "uncertain".
+                                Err(()) => return Err(CoreError::ProtocolIncompatible),
+                            }
+                        }
                         if kinds.is_empty() {
                             return Ok(SendReply::Uncertain);
                         }
@@ -584,7 +594,8 @@ impl Core {
                         });
                     }
                     Ok(whalerein_proto::MessageReplyState::MessageReplyPending) => {}
-                    _ => {
+                    Ok(whalerein_proto::MessageReplyState::MessageReplyUncertain)
+                    | Ok(whalerein_proto::MessageReplyState::Unspecified) => {
                         self.diagnostics.record_stage(
                             "core",
                             "send_reply_confirmed",
@@ -593,6 +604,10 @@ impl Core {
                         );
                         return Ok(SendReply::Uncertain);
                     }
+                    // An unknown enum value means the peer speaks a newer
+                    // contract. Report the required upgrade instead of
+                    // degrading the evidenced state to "uncertain".
+                    Err(_) => return Err(CoreError::ProtocolIncompatible),
                 }
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
@@ -1542,6 +1557,72 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_pending_input_kind_is_a_protocol_mismatch_for_send_follow() {
+        let (_directory, _path, core, access, _secrets) = paired_instance().await;
+        let target = core.operation_session_key(None, "session-1").await.unwrap();
+        let id = Core::new_command_id();
+        let sent = core
+            .submit_message_operation(&id, &target, "fixture-input", DeliveryMode::EnqueueAfterRun)
+            .await
+            .unwrap();
+        {
+            let mut host = access.host.lock().unwrap();
+            host.message_reply_state =
+                Some(whalerein_proto::MessageReplyState::MessageReplyInputRequired);
+            host.message_reply_input_raw = Some(vec![99]);
+        }
+        let error = core
+            .follow_send_operation(sent, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "protocol_version_incompatible");
+        assert_eq!(error.exit_code(), 9);
+        assert_eq!(error.action(), "upgrade");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_message_reply_state_is_a_protocol_version_error() {
+        let (_directory, _path, core, access, _secrets) = paired_instance().await;
+        let target = core.operation_session_key(None, "session-1").await.unwrap();
+        let id = Core::new_command_id();
+        let sent = core
+            .submit_message_operation(&id, &target, "fixture-input", DeliveryMode::EnqueueAfterRun)
+            .await
+            .unwrap();
+        {
+            let mut host = access.host.lock().unwrap();
+            // A newer Host adds a reply state this build does not know.
+            host.message_reply_state_raw = Some(99);
+        }
+        let error = core
+            .follow_send_operation(sent, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "protocol_version_incompatible");
+        assert_eq!(error.exit_code(), 9);
+        assert_eq!(error.action(), "upgrade");
+    }
+
+    #[tokio::test]
+    async fn an_unexpected_message_reply_payload_is_a_protocol_version_error() {
+        let (_directory, _path, core, access, _secrets) = paired_instance().await;
+        let target = core.operation_session_key(None, "session-1").await.unwrap();
+        let id = Core::new_command_id();
+        let sent = core
+            .submit_message_operation(&id, &target, "fixture-input", DeliveryMode::EnqueueAfterRun)
+            .await
+            .unwrap();
+        access.host.lock().unwrap().wrong_payload = true;
+        let error = core
+            .follow_send_operation(sent, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "protocol_version_incompatible");
+        assert_eq!(error.exit_code(), 9);
+        assert_eq!(error.action(), "upgrade");
     }
 
     #[tokio::test]

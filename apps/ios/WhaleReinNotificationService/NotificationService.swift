@@ -16,62 +16,51 @@ import Foundation
 import UserNotifications
 
 final class NotificationService: UNNotificationServiceExtension {
-    /// Resolved once per delivery: the App Group store and the channel.
-    private var contentHandler: ((UNNotificationContent) -> Void)?
-    private var bestAttempt: UNMutableNotificationContent?
-    private var delivered = false
+    /// Owns the exactly-once content-handler guarantee and the time-expiry
+    /// fallback; the decision logic lives in `SharedLiveActivity`.
+    private var gate = NotificationDeliveryGate<UNNotificationContent>()
 
     override func didReceive(
         _ request: UNNotificationRequest,
         withContentHandler contentHandler: @escaping (UNNotificationContent) -> Void
     ) {
-        self.contentHandler = contentHandler
+        gate.begin(handler: contentHandler)
         guard let mutable = request.content.mutableCopy() as? UNMutableNotificationContent else {
             // No mutable content: the system copy is authoritative.
-            deliver(request.content)
+            gate.deliver(request.content)
             return
         }
-        bestAttempt = mutable
+        gate.remember(mutable)
         guard let payload = WhalereinPushPayload.parse(userInfo: mutable.userInfo) else {
             // A foreign or malformed payload must not be rewritten.
-            deliver(request.content)
+            gate.deliver(request.content)
             return
         }
         let store = Self.makeMetadataStore()
         let metadata = (try? store.entry(forRouteKey: payload.routeKey)) ?? nil
-        let hidesTitle = store.hidesTitleOnLockScreen
-        mutable.title = NotificationPushEnrichment.enrichedTitle(
+        let plan = NotificationPushEnrichment.plan(
+            payload: payload,
             metadata: metadata,
-            hidesTitleOnLockScreen: hidesTitle
-        ) ?? Self.localized("PUSH_FALLBACK_TITLE")
-        mutable.body = Self.localized(payload.bodyLocalizationKey)
+            hidesTitleOnLockScreen: store.hidesTitleOnLockScreen
+        )
+        let content = plan.resolvedContent(
+            fallbackTitle: Self.localized("PUSH_FALLBACK_TITLE"),
+            localize: Self.localized
+        )
+        mutable.title = content.title
+        mutable.body = content.body
         // Add the local routing identity the app needs for a tap; the payload
         // itself never carries a Host or session id.
-        if let metadata {
-            var userInfo = mutable.userInfo
-            userInfo[Self.hostIdKey] = metadata.hostId
-            userInfo[Self.sessionIdKey] = metadata.sessionId
-            userInfo[Self.routeKeyKey] = payload.routeKey
-            mutable.userInfo = userInfo
+        if !content.routingUserInfo.isEmpty {
+            mutable.userInfo = content.applying(to: mutable.userInfo)
         }
-        deliver(mutable)
+        gate.deliver(mutable)
     }
 
     /// The system calls this just before the extension is terminated. Deliver
     /// whatever was enriched so far (or the untouched content) exactly once.
     override func serviceExtensionTimeWillExpire() {
-        if let bestAttempt {
-            deliver(bestAttempt)
-        }
-    }
-
-    // MARK: - Delivery
-
-    private func deliver(_ content: UNNotificationContent) {
-        guard !delivered, let handler = contentHandler else { return }
-        delivered = true
-        contentHandler = nil
-        handler(content)
+        gate.deliverBestAttempt()
     }
 
     // MARK: - Dependencies
@@ -97,7 +86,4 @@ final class NotificationService: UNNotificationServiceExtension {
     // MARK: - Contract keys
 
     static let channelKey = "WhaleReinBuildChannel"
-    static let routeKeyKey = "route_key"
-    static let hostIdKey = "host_id"
-    static let sessionIdKey = "session_id"
 }

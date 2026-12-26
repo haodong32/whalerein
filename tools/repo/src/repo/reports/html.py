@@ -9,6 +9,33 @@ from string import Template
 from .metrics import summarize, totals
 from .model import validate
 
+# Every observed case outcome belongs to exactly one top-line bucket. This
+# table drives the top-line stat cards, their "View tests" filters and the
+# status filter options (which carry the same status list as data), so counts
+# and filters cannot drift apart.
+STATUS_GROUPS = (
+    ("passed", "Passed", ("passed",), "Observed outcomes"),
+    ("failed", "Failed", ("failed",), "Observed outcomes"),
+    (
+        "interrupted-cancelled",
+        "Interrupted / Cancelled",
+        ("interrupted", "cancelled"),
+        "Run stopped before completion",
+    ),
+    (
+        "skipped-blocked",
+        "Skipped / Blocked",
+        ("skipped", "blocked"),
+        "Separate from passing",
+    ),
+    (
+        "not-run-todo",
+        "Not run / Todo",
+        ("not_run", "todo"),
+        "Unexecuted or planned",
+    ),
+)
+
 
 def duration_label(value):
     if not isinstance(value, (int, float)):
@@ -316,18 +343,17 @@ def render(data):
             "Test cases" if data.get("completeness") == "complete" else "Known test cases",
             summary["cases"],
             "Unique native cases and declared scenarios",
+            "all",
         ),
-        ("Passed", status.get("passed", 0), "Observed outcomes"),
-        ("Failed", status.get("failed", 0), "Observed outcomes"),
-        (
-            "Skipped / Blocked",
-            status.get("skipped", 0) + status.get("blocked", 0),
-            "Separate from passing",
+        *(
+            (label, sum(status.get(state, 0) for state in states), detail, filter_value)
+            for filter_value, label, states, detail in STATUS_GROUPS
         ),
         (
             "Integration cases",
             sum(len(s["tests"]) for s in data["scopes"] if s.get("kind") == "integration"),
             "Included in total",
+            None,
         ),
         (
             "Unit cases",
@@ -340,9 +366,25 @@ def render(data):
                 if case.get("node_role", "case") == "case"
             ),
             "Included in total",
+            None,
         ),
     ]
-    stat_filters = {"Passed": "passed", "Failed": "failed", "Skipped / Blocked": "attention"}
+    status_options = (
+        '<optgroup label="Outcome groups">'
+        + "".join(
+            f'<option value="{filter_value}" data-statuses="{esc(" ".join(states))}">'
+            f"{esc(label)}</option>"
+            for filter_value, label, states, _ in STATUS_GROUPS
+        )
+        + '</optgroup><optgroup label="Individual statuses">'
+        + "".join(
+            f'<option value="{state}" data-statuses="{state}">{esc(labels[state])}</option>'
+            for _, _, states, _ in STATUS_GROUPS
+            if len(states) > 1
+            for state in states
+        )
+        + "</optgroup>"
+    )
     verification = ""
     facts = data.get("verification")
     if isinstance(facts, dict):
@@ -422,11 +464,7 @@ def render(data):
         summary_rows="".join(summaries),
         sections="".join(sections),
         module_options="".join(options),
-        status_options="".join(
-            f'<option value="{key}">{value}</option>'
-            for key, value in labels.items()
-            if key not in ("complete", "incomplete", "unknown", "not_collected")
-        ),
+        status_options=status_options,
         stats="".join(
             fill(
                 "test-report-stat.html",
@@ -436,13 +474,13 @@ def render(data):
                 actions=(
                     '<div class="stat-actions"><button type="button" '
                     'class="btn btn-soft btn-xs" '
-                    f'data-filter="{stat_filters.get(t, "all")}" '
+                    f'data-filter="{filter_value}" '
                     f'aria-label="Filter {esc(t)}">View tests</button></div>'
-                    if t not in ("Unit cases", "Integration cases")
+                    if filter_value is not None
                     else ""
                 ),
             )
-            for t, v, d in metrics
+            for t, v, d, filter_value in metrics
         ),
         report_scope=esc(data.get("scope", "partial")),
         license=esc((assets / "daisyui.LICENSE").read_text()),

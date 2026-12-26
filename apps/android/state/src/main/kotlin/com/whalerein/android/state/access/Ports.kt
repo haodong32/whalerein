@@ -14,6 +14,13 @@ import com.whalerein.android.state.core.Outcome
  * deliberately small so a test can script one interaction at a time.
  */
 
+sealed interface CloudAuthStartResult {
+    data class Attempt(val attempt: CloudAttempt) : CloudAuthStartResult
+
+    /** Core recovered a pending sign-in attempt into an active session. */
+    data class Recovered(val session: CloudSession) : CloudAuthStartResult
+}
+
 sealed interface CloudAuthResult {
     data class Success(val session: CloudSession) : CloudAuthResult
 
@@ -39,8 +46,8 @@ interface CloudAuthPort {
     /** Returns the durable pending attempt for process recreation, if any. */
     suspend fun pendingAttempt(instance: InstanceId): Outcome<CloudAttempt?>
 
-    /** Creates and persists one native PKCE attempt before the browser opens. */
-    suspend fun start(instance: InstanceId, environment: String): Outcome<CloudAttempt>
+    /** Creates and persists one native PKCE attempt, or reports a recovered session. */
+    suspend fun start(instance: InstanceId, environment: String): Outcome<CloudAuthStartResult>
 
     /** Completes the callback exactly once for the supplied attempt. */
     suspend fun complete(

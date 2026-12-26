@@ -52,6 +52,8 @@ storage:
   max_object_bytes: 16777216     # ciphertext bytes; keep at or below the profile envelope
   max_host_bytes: 268435456
   max_node_bytes: 1073741824
+  fence_retention: 720h          # must exceed retention; 0 selects the 30d default
+  fence_max_per_host: 4096       # oldest scopes evicted past this cap
   s3:
     bucket: "${WHALEREIN_S3_BUCKET:-}"
     region: "${WHALEREIN_S3_REGION:-}"
@@ -85,6 +87,14 @@ Access enforces a one-minute clock-skew margin: `retention` must exceed
 by that margin. A short `retention` therefore fails `-check-config` before the
 listener opens; pick the smallest value that satisfies all three. Example for a
 fast lifecycle drill: `retention: 5m`, `upload_timeout: 5s`, `presign_ttl: 1m`.
+
+`fence_retention` must exceed `storage.retention`, because deleting a fence row
+while an object that references it can still be read would resurrect Host-fenced
+ciphertext as generation zero. `0` selects the 30-day default before that
+comparison, so `fence_retention: 0` with `retention` of 30 days or more fails
+`-check-config`. Cleanup and the per-Host cap also refuse to delete a row still
+referenced by a live (`reserved`/`ready`, unexpired) object, so a tightened
+cutoff cannot bypass the invariant.
 
 ## Host settings
 

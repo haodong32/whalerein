@@ -4,6 +4,7 @@ import com.whalerein.android.state.access.CaImportState
 import com.whalerein.android.state.access.CloudAttempt
 import com.whalerein.android.state.access.CloudAuthPort
 import com.whalerein.android.state.access.CloudAuthResult
+import com.whalerein.android.state.access.CloudAuthStartResult
 import com.whalerein.android.state.access.CloudSession
 import com.whalerein.android.state.access.DirectoryHostView
 import com.whalerein.android.state.access.DirectoryPort
@@ -97,7 +98,7 @@ class FakeCloudAuthPort : CloudAuthPort {
     }
 
     var pending: CloudAttempt? = null
-    var startResult: Outcome<CloudAttempt>? = null
+    var startResult: Outcome<CloudAuthStartResult>? = null
     var startException: Exception? = null
     var currentSessionResult: Outcome<CloudSession?> = Outcome.Success(null)
     var completeResults: ArrayDeque<CloudAuthResult> = ArrayDeque()
@@ -131,14 +132,17 @@ class FakeCloudAuthPort : CloudAuthPort {
     override suspend fun pendingAttempt(instance: InstanceId): Outcome<CloudAttempt?> =
         Outcome.Success(pending)
 
-    override suspend fun start(instance: InstanceId, environment: String): Outcome<CloudAttempt> {
+    override suspend fun start(
+        instance: InstanceId,
+        environment: String,
+    ): Outcome<CloudAuthStartResult> {
         startCalls += instance
         startException?.let { throw it }
         startResult?.let { return it }
         attemptsStarted += 1
         val attempt = nextAttempt(instance, environment)
         pending = attempt
-        return Outcome.Success(attempt)
+        return Outcome.Success(CloudAuthStartResult.Attempt(attempt))
     }
 
     override suspend fun complete(

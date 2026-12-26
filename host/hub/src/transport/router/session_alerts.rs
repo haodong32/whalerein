@@ -10,12 +10,41 @@
 //! actionable approvals > answerable questions > running > failed > completed,
 //! and an idle session emits nothing.
 //!
-//! `running` is coalesced to at most one signal per 15 seconds per session.
-//! Attention and terminal transitions are sent immediately, including the
-//! transition that withdraws an alert after a desktop user resolves the pending
-//! approval or question.
+//! `running` is transition-only (one signal per phase change; no periodic
+//! heartbeat): entering `running` again within 15 seconds of the last `running`
+//! emission is coalesced, except a withdrawal after an attention phase, which
+//! is always sent. Attention and terminal transitions are sent immediately,
+//! including the transition that withdraws an alert after a desktop user
+//! resolves the pending approval or question. Because approvals and questions
+//! also end by their own TTL without a native event, the detector keeps
+//! refreshing the pending inventory while attention is pending (and after a
+//! failed inventory read), so an expiry or a recovered read still advances the
+//! derived phase. The refresh runs on the monitor tick (`DEFAULT_TICK`, 1 s):
+//! each pending session issues its approval/question inventory reads once per
+//! tick, and a failed read is retried on the next tick without backoff. That
+//! promptness is deliberate
+//! (expiry and recovery are otherwise invisible), but the steady-state adapter
+//! cost is a product/ops trade-off; a slower pending cadence or bounded backoff
+//! can be layered on without changing the transition semantics.
+//!
+//! The watch-opening inventory is the phase baseline, so it is retried on the
+//! same tick until it succeeds: a failed baseline must not leave the tracker
+//! permanently believing an active session is idle. Once readable, the baseline
+//! is installed silently (state that existed at attach is not a transition)
+//! unless a transition was already observed while it was missing.
+//! A `Gap` re-baseline is retried the same way: a source that skips events and
+//! then fails the recovered inventory read must not leave the tracker on the
+//! pre-gap run phase.
+//!
+//! A transition observed while the transport is connected is never dropped just
+//! because the bounded outbox is full: the monitor retains the signal (bounded)
+//! and publishes it on the replacement connection the overflow requested. While
+//! a retained signal is waiting, later transitions for any session queue behind
+//! it so per-session order is preserved. A signal generated while no outbox is
+//! installed happened during a transport gap and is still not replayed; the
+//! replacement connection re-baselines silently.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -24,8 +53,13 @@ use tokio::task::JoinHandle;
 
 use whalerein_proto::SessionAlertSignal;
 
-use crate::adapter::AttachedInstance;
+use crate::adapter::{AdapterError, AttachedInstance};
+use crate::observe::logging::{self, LogFields};
+use crate::observe::metrics::HubMetrics;
+use crate::observe::Diagnostics;
 use crate::router::{AlertTarget, Hub};
+use crate::runtime::ErrorLayer;
+use crate::transport::alert_metrics::AlertMetrics;
 use crate::types::{Interests, LiveUpdate, NativeSessionId, SourceEvent};
 use crate::util::now_unix_ms;
 
@@ -40,10 +74,157 @@ pub(crate) const ALERT_EVENT_DOMAIN: &str = "whalerein/push-event/v1";
 pub(crate) const TRUNCATED_HEX_LEN: usize = 32;
 /// Coalescing window of the `running` phase, per session.
 pub(crate) const RUNNING_THROTTLE: Duration = Duration::from_secs(15);
-/// How often the monitor reconciles its watch set with the live session set.
+/// How often the monitor reconciles its watch set with the live session set and
+/// each watch refreshes time-bounded attention inventory.
 pub(crate) const DEFAULT_TICK: Duration = Duration::from_secs(1);
 /// Bound on one adapter inventory read inside the detector.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
+/// Bound on transitions retained while the connected outbox cannot accept them.
+///
+/// The buffer only holds signals refused by a full or closing outbox until the
+/// overflow reconnect installs a replacement connection, so it normally drains
+/// within one tick. The bound keeps memory fixed if the transport never
+/// recovers; when it is reached the oldest transition is dropped and a bounded
+/// warning is logged.
+const PENDING_ALERT_LIMIT: usize = 64;
+
+/// Transitions observed while connected that the transport outbox refused.
+///
+/// The router keeps a clone of the handle so graceful shutdown can close and
+/// drain the monitor-owned buffer even though it is owned by the monitor task.
+#[derive(Clone, Default)]
+pub(super) struct PendingAlerts {
+    queue: Arc<Mutex<PendingQueue>>,
+    metrics: Option<Arc<AlertMetrics>>,
+}
+
+/// Retained transitions plus the graceful-shutdown gate.
+///
+/// Both the queue and the closed flag share one mutex so taking the retained
+/// alerts for shutdown cannot race a watch task that is enqueueing one. The
+/// monitor's flush also holds this guard across "remove from queue → enqueue on
+/// outbox", which is what keeps per-session order: a newer transition can never
+/// observe an empty queue while the last retained signal is still in flight to
+/// the outbox. The guarded section only performs a non-blocking `try_send`, so
+/// it cannot deadlock shutdown, reconnect or unrelated sessions.
+#[derive(Default)]
+struct PendingQueue {
+    signals: VecDeque<SessionAlertSignal>,
+    closed: bool,
+}
+
+impl PendingAlerts {
+    fn with_metrics(metrics: Arc<AlertMetrics>) -> Self {
+        Self {
+            queue: Arc::new(Mutex::new(PendingQueue::default())),
+            metrics: Some(metrics),
+        }
+    }
+
+    fn lock_queue(&self) -> std::sync::MutexGuard<'_, PendingQueue> {
+        self.queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Append one retained transition, evicting the oldest at the bound.
+    fn push_locked(&self, queue: &mut PendingQueue, signal: SessionAlertSignal) {
+        if queue.signals.len() >= PENDING_ALERT_LIMIT {
+            queue.signals.pop_front();
+            logging::warn(
+                LogFields::new("session_alert", "pending_overflow")
+                    .with_error_code("session_alert_pending_overflow"),
+                "the undelivered session-alert buffer is full; dropped the oldest transition",
+            );
+            if let Some(metrics) = &self.metrics {
+                metrics.record_dropped();
+            }
+        }
+        queue.signals.push_back(signal);
+        if let Some(metrics) = &self.metrics {
+            metrics.record_retained();
+        }
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.lock_queue().signals.is_empty()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.lock_queue().signals.len()
+    }
+
+    #[cfg(test)]
+    fn push(&self, signal: SessionAlertSignal) {
+        let mut queue = self.lock_queue();
+        self.push_locked(&mut queue, signal);
+    }
+
+    #[cfg(test)]
+    fn pop_front(&self) -> Option<SessionAlertSignal> {
+        self.lock_queue().signals.pop_front()
+    }
+
+    fn record_dropped(&self) {
+        if let Some(metrics) = &self.metrics {
+            metrics.record_dropped();
+        }
+    }
+
+    fn record_replayed(&self) {
+        if let Some(metrics) = &self.metrics {
+            metrics.record_replayed();
+        }
+    }
+
+    #[cfg(test)]
+    fn push_front(&self, signal: SessionAlertSignal) {
+        self.lock_queue().signals.push_front(signal);
+    }
+
+    /// Hand one observed transition to the outbox behind any retained signals.
+    ///
+    /// While anything is retained, the new transition queues behind it so
+    /// per-session order holds. Otherwise it is enqueued directly; the queue
+    /// guard stays held across the emptiness check and the non-blocking send so
+    /// a concurrent flush cannot overtake it after removing the last retained
+    /// signal. The same guard makes a graceful-shutdown close authoritative: a
+    /// transition observed after the drain is counted as dropped instead of
+    /// entering an outbox that has no reader left.
+    fn deliver_or_retain(&self, outbox: &Outbox, signal: SessionAlertSignal) {
+        let mut queue = self.lock_queue();
+        if queue.closed {
+            drop(queue);
+            self.record_dropped();
+            return;
+        }
+        if !queue.signals.is_empty() {
+            self.push_locked(&mut queue, signal);
+            return;
+        }
+        let retry = signal.clone();
+        if outbox
+            .send(super::Outbound::SessionAlert { signal })
+            .is_err()
+        {
+            self.push_locked(&mut queue, retry);
+        }
+    }
+
+    /// Close the queue and drain every retained transition for graceful
+    /// shutdown. Returns how many alerts were discarded; the caller records the
+    /// single bounded shutdown disposition. Once closed, later observations are
+    /// counted as dropped rather than silently retained.
+    fn close_and_take_all(&self) -> usize {
+        let mut queue = self.lock_queue();
+        queue.closed = true;
+        let count = queue.signals.len();
+        queue.signals.clear();
+        count
+    }
+}
 
 /// Deterministic opaque routing key for one Host fingerprint and session.
 pub(crate) fn session_route_key(host_fingerprint: &str, session_id: &str) -> String {
@@ -173,7 +354,6 @@ impl SessionAlertTracker {
         &self.route_key
     }
 
-    #[cfg(test)]
     pub(crate) fn phase(&self) -> Option<AlertPhase> {
         self.phase
     }
@@ -192,6 +372,12 @@ impl SessionAlertTracker {
     pub(crate) fn set_counts(&mut self, approvals: u32, questions: u32) {
         self.approvals = approvals;
         self.questions = questions;
+    }
+
+    /// Whether a time-bounded pending item can still change the derived phase
+    /// without a source event (an approval or question reaching its TTL).
+    pub(crate) fn has_pending_attention(&self) -> bool {
+        self.approvals > 0 || self.questions > 0
     }
 
     /// Record an authoritative run-phase transition and return whether the
@@ -291,7 +477,8 @@ impl SessionAlertTracker {
 /// Configuration of the background monitor. Tests use shorter intervals.
 #[derive(Clone, Debug)]
 pub struct SessionAlertConfig {
-    /// Reconciliation tick between the live session set and the watch set.
+    /// Reconciliation tick between the live session set and the watch set, and
+    /// the cadence of pending-inventory refreshes while attention is pending.
     pub tick: Duration,
     /// Per-session `running` coalescing window.
     pub running_throttle: Duration,
@@ -305,6 +492,44 @@ impl Default for SessionAlertConfig {
             tick: DEFAULT_TICK,
             running_throttle: RUNNING_THROTTLE,
             query_timeout: QUERY_TIMEOUT,
+        }
+    }
+}
+
+/// Bounded observability endpoints for the background monitor.
+///
+/// The monitor runs as its own task, so it carries handles to the process
+/// diagnostics ring and metrics instead of the router: a failed eligible-session
+/// read becomes a bounded log, a diagnostic record and a counter rather than an
+/// empty target list with no trace.
+#[derive(Clone)]
+struct AlertReporting {
+    metrics: Arc<AlertMetrics>,
+    diagnostics: Option<Arc<Diagnostics>>,
+    hub_metrics: Option<Arc<HubMetrics>>,
+}
+
+impl AlertReporting {
+    fn target_refresh_failed(&self) {
+        const MESSAGE: &str = "the session-alert monitor could not read the eligible session list; releasing watches until the next tick";
+        self.metrics.record_target_refresh_failure();
+        logging::warn(
+            LogFields::new("session_alert", "targets_unavailable")
+                .with_error_code("session_alert_targets_unavailable"),
+            MESSAGE,
+        );
+        let Some(diagnostics) = &self.diagnostics else {
+            return;
+        };
+        diagnostics.record_error(
+            "session_alert_targets_unavailable",
+            ErrorLayer::Runtime,
+            None::<String>,
+            MESSAGE,
+        );
+        if let Some(metrics) = &self.hub_metrics {
+            metrics.record_error();
+            metrics.set_recent_errors(diagnostics.len() as u64);
         }
     }
 }
@@ -333,11 +558,85 @@ impl super::HostRouter {
         };
         let hub = Arc::downgrade(&self.hub);
         let outbox = Arc::clone(&self.outbox);
+        let metrics = self.alert_metrics();
+        let pending = PendingAlerts::with_metrics(Arc::clone(&metrics));
+        let reporting = AlertReporting {
+            metrics,
+            diagnostics: self.diagnostics(),
+            hub_metrics: self.hub_metrics(),
+        };
         let host_id = self.host_id.clone();
         let fingerprint = self.fingerprint();
+        // Publish the handle before the monitor starts so graceful shutdown can
+        // always close and count the retained buffer, even if the monitor task
+        // has already exited.
+        *self
+            .retained_session_alerts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(pending.clone());
         runtime.spawn(async move {
-            run_session_alert_monitor(hub, outbox, host_id, fingerprint, config).await;
+            run_session_alert_monitor(
+                hub,
+                outbox,
+                pending,
+                host_id,
+                fingerprint,
+                config,
+                reporting,
+            )
+            .await;
         });
+    }
+
+    /// Close the monitor-owned retained alert buffer and return how many
+    /// alerts graceful shutdown discarded.
+    ///
+    /// The monitor keeps observing until its task ends, so closing the queue
+    /// under its own lock is what makes the shutdown count authoritative: a
+    /// transition flushed or observed before the close is either already in the
+    /// outbox (counted there) or drained here, and one observed afterwards is
+    /// counted as dropped by [`PendingAlerts::deliver_or_retain`] instead of
+    /// being retained or sent to an outbox with no reader.
+    pub(crate) fn discard_retained_session_alerts(&self) -> usize {
+        let pending = self
+            .retained_session_alerts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        pending.map_or(0, |pending| pending.close_and_take_all())
+    }
+
+    /// Test seam: install `count` retained alerts in the monitor-owned buffer,
+    /// as the monitor would after the outbox refused them. Returns false when
+    /// detection was never enabled on this router.
+    #[cfg(test)]
+    pub(crate) fn fixture_retain_session_alerts(&self, count: usize) -> bool {
+        let pending = self
+            .retained_session_alerts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let Some(pending) = pending else {
+            return false;
+        };
+        for phase in 0..count {
+            pending.push(SessionAlertSignal {
+                phase: i32::try_from(phase).unwrap_or(i32::MAX),
+                ..Default::default()
+            });
+        }
+        true
+    }
+
+    /// Test seam: how many transitions are still retained in the monitor-owned
+    /// buffer.
+    #[cfg(test)]
+    pub(crate) fn retained_session_alert_count(&self) -> usize {
+        self.retained_session_alerts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .map_or(0, PendingAlerts::len)
     }
 }
 
@@ -345,9 +644,11 @@ impl super::HostRouter {
 async fn run_session_alert_monitor(
     hub: Weak<Hub>,
     outbox: Arc<Mutex<Option<Outbox>>>,
+    pending: PendingAlerts,
     host_id: String,
     fingerprint: String,
     config: SessionAlertConfig,
+    reporting: AlertReporting,
 ) {
     let mut tasks: BTreeMap<String, JoinHandle<()>> = BTreeMap::new();
     let mut ticker = tokio::time::interval(config.tick.max(Duration::from_millis(1)));
@@ -357,19 +658,35 @@ async fn run_session_alert_monitor(
         let Some(upgraded) = hub.upgrade() else {
             break;
         };
-        // Without a connected Access transport there is nowhere to forward a
-        // transition; keep the detector idle instead of watching every session.
-        let connected = outbox
+        let active_outbox = outbox
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .is_some();
+            .clone();
+        // Deliver transitions retained when the previous connection's outbox
+        // refused them (full or closing) before opening any fresh watch, so the
+        // reconnect does not lose an observed attention alert or withdrawal and
+        // the retained transitions keep their order ahead of new ones.
+        if let Some(active_outbox) = active_outbox.as_ref() {
+            flush_pending_session_alerts(&pending, active_outbox);
+        }
+        // Without a connected Access transport there is nowhere to forward a
+        // transition; keep the detector idle instead of watching every session.
+        let connected = active_outbox.is_some();
         if !connected {
             for (_, task) in std::mem::take(&mut tasks) {
                 task.abort();
             }
             continue;
         }
-        let targets = upgraded.alert_targets().unwrap_or_default();
+        let targets = match upgraded.alert_targets() {
+            Ok(targets) => targets,
+            Err(_) => {
+                // Keep the existing release-then-reopen policy, but make the
+                // read failure visible instead of aborting every watch silently.
+                reporting.target_refresh_failed();
+                Vec::new()
+            }
+        };
         let mut wanted = BTreeSet::new();
         for target in targets {
             let key = target.key();
@@ -381,6 +698,7 @@ async fn run_session_alert_monitor(
             }
             let task_hub = Arc::downgrade(&upgraded);
             let task_outbox = Arc::clone(&outbox);
+            let task_pending = pending.clone();
             let task_host_id = host_id.clone();
             let task_fingerprint = fingerprint.clone();
             let task_config = config.clone();
@@ -388,6 +706,7 @@ async fn run_session_alert_monitor(
                 run_session_alert_watch(
                     task_hub,
                     task_outbox,
+                    task_pending,
                     task_host_id,
                     task_fingerprint,
                     target,
@@ -418,6 +737,7 @@ async fn run_session_alert_monitor(
 async fn run_session_alert_watch(
     hub: Weak<Hub>,
     outbox: Arc<Mutex<Option<Outbox>>>,
+    pending: PendingAlerts,
     host_id: String,
     fingerprint: String,
     target: AlertTarget,
@@ -448,65 +768,202 @@ async fn run_session_alert_watch(
         session_route_key(&fingerprint, &target.session_public),
         config.running_throttle,
     );
+    // Whether the watch-opening inventory baseline has been installed. A failed
+    // initial read leaves the tracker at its fabricated idle phase until the
+    // tick retry succeeds.
+    let mut baseline_installed = false;
     if let Some(inputs) = read_alert_inputs(&attached, &native, config.query_timeout).await {
         tracker.baseline(inputs);
+        baseline_installed = true;
     }
     let mut events = stream.events;
+    let mut refresh = tokio::time::interval(config.tick.max(Duration::from_millis(1)));
+    refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Set when an event-triggered inventory read failed and the transition it
+    // carried is still unconfirmed. The next refresh retries the read.
+    let mut refresh_due = false;
+    // Set when a `Gap` re-baseline read failed. A source gap can hide
+    // transitions, so the recovery is silent, but it must still happen: the
+    // tracker otherwise keeps the pre-gap run phase until an unrelated event.
+    let mut gap_rebaseline_due = false;
+    // Set once any phase was derived from an event while the baseline was still
+    // missing, so a late baseline recovery reconciles instead of silently
+    // overwriting an already announced transition.
+    let mut observed = false;
     loop {
-        let Some(event) = events.recv().await else {
-            return;
-        };
-        let now = Instant::now();
-        let now_ms = now_unix_ms();
-        let signal = match event {
-            SourceEvent::RunPhaseChanged { running, .. } => {
-                let was_running = tracker.note_running(running);
-                if !running && was_running {
-                    tracker.note_turn_ended();
-                }
-                tracker.observe(now, now_ms)
-            }
-            SourceEvent::Live {
-                update: LiveUpdate::Ended { committed, .. },
-                ..
-            } => {
-                tracker.note_live_ended(committed);
-                None
-            }
-            SourceEvent::ApprovalRequested(_)
-            | SourceEvent::ApprovalResolved { .. }
-            | SourceEvent::QuestionRequested(_)
-            | SourceEvent::QuestionResolved { .. }
-            | SourceEvent::QuestionsChanged { .. } => {
-                match read_attention_counts(&attached, &native, config.query_timeout).await {
-                    Some((approvals, questions)) => {
-                        tracker.set_counts(approvals, questions);
+        let signal = tokio::select! {
+            event = events.recv() => {
+                let Some(event) = event else {
+                    return;
+                };
+                let now = Instant::now();
+                let now_ms = now_unix_ms();
+                match event {
+                    SourceEvent::RunPhaseChanged { running, .. } => {
+                        let was_running = tracker.note_running(running);
+                        if !running && was_running {
+                            tracker.note_turn_ended();
+                        }
                         tracker.observe(now, now_ms)
                     }
-                    None => None,
+                    SourceEvent::Live {
+                        update: LiveUpdate::Ended { committed, .. },
+                        ..
+                    } => {
+                        tracker.note_live_ended(committed);
+                        None
+                    }
+                    SourceEvent::ApprovalRequested(_)
+                    | SourceEvent::ApprovalResolved { .. }
+                    | SourceEvent::QuestionRequested(_)
+                    | SourceEvent::QuestionResolved { .. }
+                    | SourceEvent::QuestionsChanged { .. } => {
+                        match read_attention_counts(&attached, &native, config.query_timeout).await {
+                            Some((approvals, questions)) => {
+                                refresh_due = false;
+                                tracker.set_counts(approvals, questions);
+                                tracker.observe(now, now_ms)
+                            }
+                            None => {
+                                refresh_due = true;
+                                None
+                            }
+                        }
+                    }
+                    SourceEvent::SessionWithdrawn { .. } => return,
+                    SourceEvent::Gap { .. } => {
+                        // A source gap can hide transitions. Re-baseline silently
+                        // unless an attention alert is pending or an unconfirmed
+                        // event read is still outstanding, in which case the
+                        // recovered snapshot must advance through `observe()` so
+                        // withdrawals and turn ends are still published.
+                        match read_alert_inputs(&attached, &native, config.query_timeout).await {
+                            Some(inputs) => {
+                                let opening = !baseline_installed;
+                                baseline_installed = true;
+                                gap_rebaseline_due = false;
+                                apply_recovered_inputs(
+                                    &mut tracker,
+                                    inputs,
+                                    opening,
+                                    observed,
+                                    &mut refresh_due,
+                                    Instant::now(),
+                                    now_unix_ms(),
+                                )
+                            }
+                            None => {
+                                gap_rebaseline_due = true;
+                                None
+                            }
+                        }
+                    }
+                    _ => None,
                 }
             }
-            SourceEvent::SessionWithdrawn { .. } => return,
-            SourceEvent::Gap { .. } => {
-                // A source gap can hide transitions. Re-baseline silently
-                // instead of raising an alert for state the detector missed.
-                if let Some(inputs) =
-                    read_alert_inputs(&attached, &native, config.query_timeout).await
-                {
-                    tracker.baseline(inputs);
+            _ = refresh.tick() => {
+                if !baseline_installed || gap_rebaseline_due {
+                    // The opening read or a Gap re-baseline failed, so the
+                    // tracker has no authoritative run-phase/attention state
+                    // (it is not merely silent). Retry the full read using the
+                    // same reconciliation policy as an immediate Gap recovery.
+                    let now = Instant::now();
+                    let now_ms = now_unix_ms();
+                    let opening = !baseline_installed;
+                    match read_alert_inputs(&attached, &native, config.query_timeout).await {
+                        Some(inputs) => {
+                            baseline_installed = true;
+                            gap_rebaseline_due = false;
+                            apply_recovered_inputs(
+                                &mut tracker,
+                                inputs,
+                                opening,
+                                observed,
+                                &mut refresh_due,
+                                now,
+                                now_ms,
+                            )
+                        }
+                        None => None,
+                    }
+                } else if !refresh_due && !tracker.has_pending_attention() {
+                    continue;
+                } else {
+                    // A failed event read left the phase unconfirmed, and
+                    // pending attention can expire without any adapter event.
+                    // Re-read the authoritative inventory in either case so a
+                    // skipped or time-based transition is still observed and
+                    // published.
+                    let now = Instant::now();
+                    let now_ms = now_unix_ms();
+                    match read_attention_counts(&attached, &native, config.query_timeout).await {
+                        Some((approvals, questions)) => {
+                            refresh_due = false;
+                            tracker.set_counts(approvals, questions);
+                            tracker.observe(now, now_ms)
+                        }
+                        None => {
+                            refresh_due = true;
+                            None
+                        }
+                    }
                 }
-                None
             }
-            _ => None,
         };
+        if !baseline_installed && tracker.phase().is_some() {
+            observed = true;
+        }
         if let Some(mut signal) = signal {
             signal.host_id.clone_from(&host_id);
-            publish_session_alert(&outbox, signal);
+            publish_session_alert(&outbox, &pending, signal);
         }
     }
 }
 
+/// Apply a recovered full inventory snapshot after a missing opening baseline
+/// or a `SourceEvent::Gap` (both immediate and tick-retried).
+///
+/// Re-baselining is silent when no transition is awaiting confirmation or
+/// withdrawal. When an attention alert is pending, an event-triggered read was
+/// still unconfirmed, or an event was already observed before the opening
+/// baseline arrived, the recovered snapshot advances through `observe()` and
+/// records `note_turn_ended()` if a previously running turn ended.
+fn apply_recovered_inputs(
+    tracker: &mut SessionAlertTracker,
+    inputs: AlertInputs,
+    opening: bool,
+    observed: bool,
+    refresh_due: &mut bool,
+    now: Instant,
+    now_ms: i64,
+) -> Option<SessionAlertSignal> {
+    let should_observe = if opening {
+        *refresh_due || observed
+    } else {
+        *refresh_due || tracker.has_pending_attention()
+    };
+    if should_observe {
+        *refresh_due = false;
+        let was_running = tracker.note_running(inputs.running);
+        if was_running && !inputs.running {
+            tracker.note_turn_ended();
+        }
+        tracker.set_counts(inputs.approvals, inputs.questions);
+        tracker.observe(now, now_ms)
+    } else {
+        tracker.baseline(inputs);
+        None
+    }
+}
+
 /// Read pending approval and question counts independently of runtime state.
+///
+/// Only a source that reports the lane as unsupported contributes zero pending
+/// items. Any other failure leaves the inventory unknown: treating it as zero
+/// would fabricate a withdrawal (or a phase flip) that no user action caused,
+/// and a later healthy read would then silently disagree with the published
+/// phase. The caller skips the transition in that case, matching how
+/// [`read_running`] already reports an unreadable run phase as `None`.
 async fn read_attention_counts(
     attached: &Arc<AttachedInstance>,
     native: &NativeSessionId,
@@ -516,14 +973,16 @@ async fn read_attention_counts(
         tokio::time::timeout(timeout, attached.connection.approvals(Some(native))).await;
     let approvals = match approvals {
         Ok(Ok(items)) => count_unexpired(items.iter().map(|item| item.expires_at_unix_ms)),
-        Ok(Err(_)) => 0,
+        Ok(Err(AdapterError::Unsupported)) => 0,
+        Ok(Err(_)) => return None,
         Err(_) => return None,
     };
     let questions =
         tokio::time::timeout(timeout, attached.connection.questions(Some(native))).await;
     let questions = match questions {
         Ok(Ok(items)) => count_unexpired(items.iter().map(|item| item.expires_at_unix_ms)),
-        Ok(Err(_)) => 0,
+        Ok(Err(AdapterError::Unsupported)) => 0,
+        Ok(Err(_)) => return None,
         Err(_) => return None,
     };
     Some((approvals, questions))
@@ -533,7 +992,8 @@ async fn read_attention_counts(
 ///
 /// Approval and question inventory calls are independent and bounded; a source
 /// that does not implement them contributes zero pending items instead of
-/// failing the whole read.
+/// failing the whole read. A failed read (as opposed to an unsupported one)
+/// yields `None` so no baseline is installed from unknown counts.
 async fn read_alert_inputs(
     attached: &Arc<AttachedInstance>,
     native: &NativeSessionId,
@@ -576,22 +1036,82 @@ fn count_unexpired(expiries: impl Iterator<Item = i64>) -> u32 {
         .unwrap_or(u32::MAX)
 }
 
-/// Hand one signal to the transport outbox. A missing outbox (no connected
-/// Access transport) drops the signal; the control outbox never blocks the
-/// caller.
-fn publish_session_alert(outbox: &Arc<Mutex<Option<Outbox>>>, signal: SessionAlertSignal) {
+/// Hand one signal to the connected transport outbox.
+///
+/// A missing outbox means the Access transport is already disconnected: the
+/// transition happened during a transport gap and is deliberately not replayed,
+/// matching the silent re-baseline contract. When the outbox is present but
+/// refuses the signal (full or closing), the transport recycles the connection;
+/// the signal is retained so it is delivered on the replacement connection
+/// instead of being lost to queue pressure. While an earlier signal is
+/// retained, later transitions queue behind it so per-session order holds. The
+/// control outbox never blocks the caller.
+fn publish_session_alert(
+    outbox: &Arc<Mutex<Option<Outbox>>>,
+    pending: &PendingAlerts,
+    signal: SessionAlertSignal,
+) {
     let outbox = outbox
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
-    if let Some(outbox) = outbox {
-        let _ = outbox.send(super::Outbound::SessionAlert { signal });
+    let Some(outbox) = outbox else {
+        // A watch that observed a transition before the monitor noticed the
+        // disconnect has no connected transport to carry it; the gap policy
+        // still drops it, but the loss is counted instead of silent.
+        pending.record_dropped();
+        return;
+    };
+    pending.deliver_or_retain(&outbox, signal);
+}
+
+/// Deliver retained transitions to a replacement transport outbox in order.
+///
+/// A signal that still cannot be enqueued stays at the front of the buffer for
+/// the next tick; [`Outbox::send`] has already requested another reconnect.
+fn flush_pending_session_alerts(pending: &PendingAlerts, outbox: &Outbox) {
+    flush_pending_alerts(pending, |outbound| outbox.send(outbound));
+}
+
+/// Flush retained transitions through an injectable, non-blocking enqueue.
+///
+/// Production passes `Outbox::send`; tests pass a gated closure to hold the
+/// flush after one signal left the queue but before it was enqueued, so the
+/// concurrent-publisher interleaving is deterministic instead of relying on
+/// thread scheduling.
+///
+/// The pending queue stays locked from removing a signal until the enqueue
+/// attempt finishes. That serializes the flush with [`publish_session_alert`],
+/// so a newer transition cannot be sent directly while the last retained one is
+/// between removal and enqueue. The lock only spans the non-blocking
+/// `try_send`: control frames and unrelated sessions are never blocked on an
+/// await, and shutdown/recycle cannot deadlock behind it.
+fn flush_pending_alerts(
+    pending: &PendingAlerts,
+    mut send: impl FnMut(super::Outbound) -> Result<bool, ()>,
+) {
+    let mut queue = pending.lock_queue();
+    if queue.closed {
+        return;
+    }
+    while let Some(signal) = queue.signals.pop_front() {
+        if send(super::Outbound::SessionAlert {
+            signal: signal.clone(),
+        })
+        .is_err()
+        {
+            queue.signals.push_front(signal);
+            break;
+        }
+        pending.record_replayed();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::transport::router::{HostRouter, Outbound};
 
     fn inputs(approvals: u32, questions: u32, running: bool) -> AlertInputs {
         AlertInputs {
@@ -767,5 +1287,252 @@ mod tests {
     fn expiry_zero_counts_as_unexpired() {
         assert_eq!(count_unexpired([0, now_unix_ms() + 60_000].into_iter()), 2);
         assert_eq!(count_unexpired([now_unix_ms() - 60_000].into_iter()), 0);
+    }
+
+    #[test]
+    fn pending_alerts_keep_order_and_drop_the_oldest_when_full() {
+        let pending = PendingAlerts::default();
+        let probe = |phase: i32| SessionAlertSignal {
+            phase,
+            ..Default::default()
+        };
+        assert!(pending.is_empty());
+        for phase in 0..=(PENDING_ALERT_LIMIT as i32 + 1) {
+            pending.push(probe(phase));
+        }
+        assert!(!pending.is_empty());
+
+        let mut phases = Vec::new();
+        while let Some(signal) = pending.pop_front() {
+            phases.push(signal.phase);
+        }
+        // The two oldest transitions were evicted; the newest stay in order.
+        assert_eq!(phases.len(), PENDING_ALERT_LIMIT);
+        assert_eq!(phases[0], 2);
+        assert_eq!(phases[phases.len() - 1], PENDING_ALERT_LIMIT as i32 + 1);
+
+        // A failed flush restores the signal at the head so order is preserved.
+        pending.push(probe(7));
+        pending.push_front(probe(3));
+        assert_eq!(pending.pop_front().expect("restored head").phase, 3);
+        assert_eq!(pending.pop_front().expect("queued tail").phase, 7);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn pending_alert_metrics_count_each_retention_and_eviction() {
+        let metrics = Arc::new(AlertMetrics::default());
+        let pending = PendingAlerts::with_metrics(Arc::clone(&metrics));
+        for phase in 0..(PENDING_ALERT_LIMIT as i32 + 2) {
+            pending.push(SessionAlertSignal {
+                phase,
+                ..Default::default()
+            });
+        }
+        assert_eq!(
+            metrics.retained_total(),
+            PENDING_ALERT_LIMIT as u64 + 2,
+            "every refused transition admitted to the pending buffer is counted"
+        );
+        assert_eq!(
+            metrics.dropped_total(),
+            2,
+            "each eviction of the oldest pending transition is counted"
+        );
+        assert_eq!(metrics.carried_total(), 0);
+        assert_eq!(metrics.replayed_total(), 0);
+        assert_eq!(
+            metrics.retained_total() - metrics.dropped_total(),
+            PENDING_ALERT_LIMIT as u64,
+            "the remaining retained signals match the bounded buffer"
+        );
+    }
+
+    #[test]
+    fn a_transition_observed_without_an_outbox_is_counted_as_dropped() {
+        let metrics = Arc::new(AlertMetrics::default());
+        let pending = PendingAlerts::with_metrics(Arc::clone(&metrics));
+        let outbox = Arc::new(Mutex::new(None));
+        publish_session_alert(&outbox, &pending, SessionAlertSignal::default());
+        assert_eq!(
+            metrics.dropped_total(),
+            1,
+            "the gap policy still drops the transition, but it is no longer silent"
+        );
+        assert_eq!(metrics.retained_total(), 0);
+        assert!(pending.is_empty());
+    }
+
+    /// A router whose outbox slot is shared with the test, plus the control
+    /// receiver that observes the order the monitor and watch tasks produce.
+    fn alert_outbox_slot() -> (
+        HostRouter,
+        Arc<Mutex<Option<Outbox>>>,
+        tokio::sync::mpsc::Receiver<super::super::Outbound>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = crate::Hub::open(crate::HubConfig::new(dir.path().join("hub"))).unwrap();
+        let router = HostRouter::new(
+            hub,
+            "host-1",
+            crate::transport::crypto::HostIdentity::generate(),
+        );
+        let (sender, receiver) = tokio::sync::mpsc::channel(8);
+        let slot = Arc::clone(&router.outbox);
+        router.set_outbox(
+            sender,
+            Arc::new(crate::transport::router::OverflowSignal::new()),
+        );
+        (router, slot, receiver)
+    }
+
+    /// Per-session ordering: a newer transition must not overtake a retained
+    /// one while the monitor is flushing it to the outbox.
+    ///
+    /// A scheduler gate pauses the flush after the retained signal has left the
+    /// pending queue but before it is enqueued. A watch task observing the
+    /// withdrawal of the same alert must still arrive second; otherwise Access
+    /// sees the withdrawal before the attention signal and re-derives an
+    /// attention card for an approval the user already resolved.
+    #[test]
+    fn a_newer_transition_cannot_overtake_a_retained_one_during_flush() {
+        let metrics = Arc::new(AlertMetrics::default());
+        let pending = PendingAlerts::with_metrics(Arc::clone(&metrics));
+        let route_key = session_route_key("fingerprint-1", "session-1");
+        let awaiting = SessionAlertSignal {
+            host_id: "host-1".into(),
+            route_key: route_key.clone(),
+            event_id: alert_event_id(
+                &route_key,
+                AlertPhase::AwaitingApproval,
+                1_798_000_000_000,
+                1,
+            ),
+            phase: AlertPhase::AwaitingApproval.wire_value(),
+            pending_count: 1,
+            timestamp_unix_ms: 1_798_000_000_000,
+            relay_version: 6,
+        };
+        let withdrawal = SessionAlertSignal {
+            event_id: alert_event_id(&route_key, AlertPhase::Running, 1_798_000_000_050, 2),
+            phase: AlertPhase::Running.wire_value(),
+            pending_count: 0,
+            timestamp_unix_ms: 1_798_000_000_050,
+            ..awaiting.clone()
+        };
+        pending.push(awaiting.clone());
+        let (router, slot, mut receiver) = alert_outbox_slot();
+        let outbox = router.outbox().expect("test outbox");
+
+        // Pause the flush between removing the retained transition and handing
+        // it to the outbox.
+        let (popped_tx, popped_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let flush_outbox = outbox.clone();
+        let flush_pending = pending.clone();
+        let flush = std::thread::spawn(move || {
+            flush_pending_alerts(&flush_pending, |outbound| {
+                popped_tx
+                    .send(())
+                    .expect("signal the popped retained alert");
+                release_rx.recv().expect("release the paused flush");
+                flush_outbox.send(outbound)
+            });
+        });
+        popped_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the retained alert must leave the pending queue");
+
+        // A watch task observes the desktop resolving that approval while the
+        // flush is paused.
+        let (published_tx, published_rx) = std::sync::mpsc::channel::<()>();
+        let publish_slot = Arc::clone(&slot);
+        let publish_pending = pending.clone();
+        let publish_withdrawal = withdrawal.clone();
+        let publish = std::thread::spawn(move || {
+            publish_session_alert(&publish_slot, &publish_pending, publish_withdrawal);
+            let _ = published_tx.send(());
+        });
+        let published_early = published_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+        release_tx.send(()).expect("release the paused flush");
+        flush.join().expect("flush thread");
+        publish.join().expect("publish thread");
+
+        let mut phases = Vec::new();
+        while let Ok(outbound) = receiver.try_recv() {
+            if let Outbound::SessionAlert { signal } = outbound {
+                phases.push(signal.phase);
+            }
+        }
+        assert_eq!(
+            phases,
+            vec![
+                AlertPhase::AwaitingApproval.wire_value(),
+                AlertPhase::Running.wire_value()
+            ],
+            "the retained awaiting_approval alert must precede its newer running withdrawal \
+             (publisher completed before the flush resumed: {published_early})"
+        );
+        assert_eq!(metrics.retained_total(), 1);
+        assert_eq!(metrics.replayed_total(), 1);
+        assert_eq!(metrics.dropped_total(), 0);
+    }
+
+    /// Once graceful shutdown has closed the retained buffer, a transition
+    /// observed concurrently is counted as dropped instead of being retained or
+    /// handed to an outbox whose reader is gone.
+    #[test]
+    fn a_transition_after_the_shutdown_close_is_counted_as_dropped() {
+        let metrics = Arc::new(AlertMetrics::default());
+        let pending = PendingAlerts::with_metrics(Arc::clone(&metrics));
+        pending.push(SessionAlertSignal {
+            phase: 2,
+            ..Default::default()
+        });
+        let (router, slot, mut receiver) = alert_outbox_slot();
+        let outbox = router.outbox().expect("test outbox");
+
+        assert_eq!(
+            pending.close_and_take_all(),
+            1,
+            "the shutdown drain removes the retained transition"
+        );
+        assert_eq!(
+            metrics.dropped_total(),
+            0,
+            "the caller records the single aggregate shutdown disposition"
+        );
+
+        pending.deliver_or_retain(
+            &outbox,
+            SessionAlertSignal {
+                phase: 1,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            metrics.dropped_total(),
+            1,
+            "the closed gate counts a later observation as dropped"
+        );
+        assert_eq!(metrics.retained_total(), 1, "nothing new is retained");
+        assert!(pending.is_empty(), "the closed queue stays empty");
+        assert!(
+            receiver.try_recv().is_err(),
+            "the closed gate must not enqueue into the dying outbox"
+        );
+
+        // The watch-task path goes through the same closed gate.
+        publish_session_alert(
+            &slot,
+            &pending,
+            SessionAlertSignal {
+                phase: 4,
+                ..Default::default()
+            },
+        );
+        assert_eq!(metrics.dropped_total(), 2);
+        assert!(pending.is_empty());
+        assert!(receiver.try_recv().is_err());
     }
 }

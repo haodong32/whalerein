@@ -658,3 +658,21 @@ async fn a_safe_read_retries_on_the_generation_after_a_missed_reply_budget() {
     }
     assert_eq!(server.seen_queries(), 2);
 }
+
+#[test]
+fn command_probe_preserves_protocol_mismatches() {
+    let cache = Arc::new(Cache::open_in_memory([10; 32]).unwrap());
+    let access =
+        Arc::new(AccessClient::new(url::Url::parse("http://127.0.0.1:9").unwrap(), None).unwrap());
+    let service = CommandService::new(access, cache);
+
+    // A protocol mismatch from the result query is a terminal upgrade outcome
+    // for this command identity, not an unconfirmed unknown result.
+    let outcome = service
+        .command_probe_outcome("req", "cmd", Err(CoreError::ProtocolIncompatible))
+        .expect("a protocol mismatch is a terminal probe outcome");
+    assert!(
+        matches!(outcome, Err(CoreError::ProtocolIncompatible)),
+        "a protocol mismatch must not be downgraded to UnknownResult"
+    );
+}

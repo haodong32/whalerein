@@ -2,9 +2,13 @@
 //!
 //! The generated proto3 JSON decoders ignore unknown fields (see
 //! `proto/v1/bindings/rust/build.rs`), so a peer that adds a field stays
-//! readable. A value this build does not know is different: an unknown enum or
-//! a missing oneof must be reported as a version problem with an upgrade
-//! instruction, never as an `internal` failure.
+//! readable. A value this build does not know is different: an unknown enum
+//! value must be reported as a version problem with an upgrade instruction,
+//! never as an `internal` failure. A oneof that carries no variant at all is a
+//! malformed frame and maps to `invalid_argument` (WIRE reader policy #3); a
+//! response reader that requires one specific variant treats an absent or
+//! different variant as `protocol_version_incompatible`, because an additive
+//! variant from a newer peer can decode as an absent payload.
 
 use serde::de::DeserializeOwned;
 
@@ -91,6 +95,10 @@ pub fn wire_error(error: WireError) -> CoreError {
 }
 
 /// Require a known oneof variant and map a missing variant to `invalid_argument`.
+///
+/// This is the general WIRE policy #3 helper for requests and frames. Core's
+/// response readers that expect one specific payload variant classify an
+/// absent or different variant as `protocol_version_incompatible` instead.
 pub fn require_payload<T>(payload: Option<T>, type_name: &'static str) -> CoreResult<T> {
     whalerein_proto::required_oneof(payload, type_name).map_err(wire_error)
 }

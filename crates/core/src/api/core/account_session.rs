@@ -83,6 +83,14 @@ impl Core {
         id: &str,
     ) -> CoreResult<crate::api::AccountSessionState> {
         let current = self.cloud_session_id()?;
+        if current.as_deref() == Some(id) {
+            // Revoking the current session ends this installation's Cloud
+            // sign-in. Cloud keeps the device push registration on a session
+            // revocation and expects the app to clear it on sign-out, so send
+            // the DELETE while the App-session bearer is still valid and drop
+            // the durable journal before the session is gone.
+            self.cleanup_push_registration().await;
+        }
         let state = self.account_client(false).await?.revoke_session(id).await?;
         if current.as_deref() == Some(id) {
             self.runtime.disconnect_cloud_session_if(current.as_deref());
@@ -99,6 +107,12 @@ impl Core {
             .await?
             .revoke_all_sessions()
             .await;
+        if result.is_ok() {
+            // A successful bulk sign-out reclaims the workspace's whole push
+            // surface on Cloud. The local journal must not outlive it and
+            // report a registration that no longer exists.
+            self.clear_push_state_local();
+        }
         match self.cloud_session_id() {
             Ok(current) if current == expected => {}
             Ok(_) | Err(CoreError::AuthenticationRequired) => {

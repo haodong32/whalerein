@@ -502,6 +502,10 @@ impl Core {
         // Retire the replay record only after every local step succeeded so a
         // failure here can still be retried with the same idempotent operation.
         self.options.secrets.delete(&pending_key)?;
+        // Rotation revokes the installation generation, so Cloud reclaimed the
+        // old installation's push registration and Live Activity; the local
+        // journal must not keep projecting them as registered.
+        self.clear_push_state_local();
         Ok(())
     }
 

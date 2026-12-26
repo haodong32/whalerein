@@ -756,7 +756,14 @@ pub struct FakeHost {
     pub pending_queue_session_override: Option<String>,
     /// Test-only switch that answers a queue read with an unrelated payload.
     pub pending_queue_wrong_payload: bool,
+    /// Test-only switch that answers every non-Ping query with an unrelated
+    /// payload. Used to prove unexpected response variants are classified
+    /// consistently across the query surface.
+    pub wrong_payload: bool,
     pub query_error: Option<ErrorCode>,
+    /// Raw `OnlineStatus` value served on query results, including values
+    /// newer than this build's enum.
+    pub query_status_raw: Option<i32>,
     /// Exact canonical runtime snapshot document served for diagnostics.
     /// `None` serves the fixture in [`default_runtime_snapshot_json`].
     pub runtime_snapshot: Option<String>,
@@ -765,11 +772,24 @@ pub struct FakeHost {
     pub wait_queries: usize,
     pub wait_last_timeout_ms: u32,
     pub wait_bad_id: bool,
+    /// Pending input kinds served in `SessionWaitState` by wait queries.
+    pub wait_pending_input: Vec<i32>,
+    /// Overrides the `WaitReason` served by `WaitSession`.
+    pub wait_reason: Option<i32>,
+    /// Omit the `SessionWaitState` body from wait results, modelling an
+    /// incomplete response shape.
+    pub wait_omit_state: bool,
     pub message_reply_state: Option<whalerein_proto::MessageReplyState>,
+    /// Raw `MessageReplyState` value served by `ReadMessageReply`, including
+    /// values newer than this build's enum.
+    pub message_reply_state_raw: Option<i32>,
     /// Optional explicit committed reference override.
     pub message_reply_committed: Option<whalerein_proto::CommittedMessageRef>,
     /// Pending input kinds served for `INPUT_REQUIRED`.
     pub message_reply_input: Vec<whalerein_proto::InputKind>,
+    /// Raw pending-input values served for `INPUT_REQUIRED`, including values
+    /// newer than this build's enum.
+    pub message_reply_input_raw: Option<Vec<i32>>,
     pub wait_drop_channel_once: bool,
     pub wait_replaced_once: bool,
     pub wait_extra_replacements: usize,
@@ -786,12 +806,19 @@ pub struct FakeHost {
     pub wait_unavailable_at: usize,
     pub fail_handshake_polls_after_replacement: bool,
     pub fail_handshake_polls: bool,
+    /// Non-empty result body served on the Msg 3 handshake completion.
+    pub handshake_completion_body: Vec<u8>,
     /// Error returned for every read-only `CheckVersions` query. Used to prove
     /// that a version-check failure is classified instead of looping.
     pub version_check_error: Option<ErrorCode>,
+    /// Answer `CheckVersions` with an unrelated payload.
+    pub wrong_version_check_payload: bool,
     /// Error returned for `WatchSession` start, to exercise watch-start
     /// terminal versus retryable classification.
     pub watch_start_error: Option<ErrorCode>,
+    /// Raw `RunPhase` value served in `WatchReady.state`, including values
+    /// newer than this build's enum.
+    pub watch_run_phase: Option<i32>,
     /// Exact version-check rows returned when the query succeeds.
     pub version_checks: Option<Vec<whalerein_proto::VersionCheck>>,
     handshake_request_ids: HashSet<String>,
@@ -864,6 +891,10 @@ pub struct FakeHost {
     /// When non-empty, `ListSessions` serves these pages in order using
     /// `page-{index}` cursors. Used to exercise multi-page listings.
     pub session_pages: Vec<Vec<whalerein_proto::SessionSummary>>,
+    /// Rewrites the `instance_id` of rows served by `ListSessions` after the
+    /// request filter has run, modelling a Host that crosses the requested
+    /// Agent scope.
+    pub session_scope_override: Option<String>,
     /// Cursor received by each `ListSessions` query, in call order (`None`
     /// when the client requested page one). Tests use this to prove the exact
     /// traversal/restart sequence rather than only a page-call count.
@@ -915,6 +946,9 @@ pub struct FakeHost {
     pub session_fork_supported: bool,
     pub fork_reply: LifecycleReply,
     pub create_reply: LifecycleReply,
+    /// Raw `LifecycleDisposition` value served in lifecycle receipts,
+    /// including values newer than this build's enum.
+    pub lifecycle_disposition_override: Option<i32>,
     pub fork_calls: usize,
     pub create_calls: usize,
     pub last_fork_parent: Option<String>,
@@ -936,11 +970,25 @@ pub struct FakeHost {
     pub approval_filters: Vec<String>,
     /// `(host id, approval id, decision)` recorded for each resolve command.
     pub approval_resolutions: Vec<(String, String, i32)>,
+    /// Serve the stored approvals without applying `ListApprovals.session_id`.
+    pub approval_filter_ignored: bool,
+    /// Replace the served `Approval.approval_id`, for identity-mismatch tests.
+    pub approval_id_override: Option<String>,
+    /// Answer `ListApprovals` with an unrelated payload.
+    pub wrong_approvals_payload: bool,
     pub history_messages: Vec<whalerein_proto::ConversationMessage>,
+    /// Raw `HistorySource` value served in `HistoryPage`, including values
+    /// newer than this build's enum.
+    pub history_source: Option<i32>,
     /// Attachment occurrences served by this fake Host.
     pub attachment_objects: HashMap<(String, String), FakeAttachmentObject>,
     pub attachment_unsupported: bool,
     pub attachment_open_error: Option<ErrorCode>,
+    /// Answer `OpenAttachment` with an unrelated payload variant.
+    pub attachment_open_wrong_payload: bool,
+    /// Answer `OpenAttachment` with an `OpenAttachmentResult` carrying no
+    /// metadata body.
+    pub attachment_open_missing_attachment: bool,
     pub attachment_open_calls: usize,
     pub attachment_open_delay_ms: u64,
     /// Emit the segmented STREAM object (7-byte nonce) instead of the legacy
@@ -975,6 +1023,9 @@ pub struct FakeHost {
     pub history_empty_first_page: bool,
     pub history_watch_projection: Option<String>,
     pub history_forward_error: Option<ErrorCode>,
+    /// Answer the next forward repair read (`after_cursor`) with an unrelated
+    /// payload, modelling a newer/unknown response shape during repair.
+    pub history_forward_wrong_payload: bool,
     pub history_advance: Option<(Vec<whalerein_proto::ConversationMessage>, String)>,
     /// Authoritative question descriptor served in `WatchReady`/refresh/state.
     pub question_descriptor: whalerein_proto::QuestionDescriptor,
@@ -982,6 +1033,13 @@ pub struct FakeHost {
     pub question_pages: std::collections::VecDeque<whalerein_proto::QuestionPage>,
     pub question_error: Option<ErrorCode>,
     pub question_phase: whalerein_proto::QuestionPhase,
+    /// Raw `QuestionPhase` value served in an answer receipt, including values
+    /// newer than this build's enum.
+    pub question_receipt_phase_override: Option<i32>,
+    /// Replace the served `QuestionBatch.session_id`, for scope-mismatch tests.
+    pub question_session_override: Option<String>,
+    /// Replace the served `QuestionBatch.batch_id`, for identity-mismatch tests.
+    pub question_batch_override: Option<String>,
     pub question_cancellation_requested: bool,
     pub question_reads: usize,
     pub history_reads: usize,
@@ -991,6 +1049,15 @@ pub struct FakeHost {
     pub pending_result_polls: usize,
     pub settled_command_status: OnlineStatus,
     pub settled_error_code: Option<ErrorCode>,
+    /// Raw `CommandResult.status` value served by `GetCommandResult`,
+    /// including values newer than this build's enum.
+    pub settled_command_status_raw: Option<i32>,
+    /// Raw `CommandResult.error_code` value served by `GetCommandResult`,
+    /// including values newer than this build's enum.
+    pub settled_error_code_raw: Option<i32>,
+    /// Answer `GetCommandResult` with an unrelated payload variant, modelling
+    /// a newer/unknown durable-result shape.
+    pub get_command_result_wrong_payload: bool,
     pub request_traces: Vec<String>,
     pairing: Option<HandshakeSession>,
     /// One in-flight channel handshake per negotiation id. A Device retries an
@@ -1079,6 +1146,26 @@ impl FakeHost {
                 return Err(ErrorCode::NotFound);
             }
         };
+        if self.attachment_open_wrong_payload {
+            return Ok(ResponsePayload {
+                payload: Some(whalerein_proto::response_payload::Payload::Pong(
+                    whalerein_proto::Pong {
+                        host_time_unix_ms: 1,
+                    },
+                )),
+                ..Default::default()
+            });
+        }
+        if self.attachment_open_missing_attachment {
+            return Ok(ResponsePayload {
+                payload: Some(
+                    whalerein_proto::response_payload::Payload::OpenAttachmentResult(
+                        whalerein_proto::OpenAttachmentResult { attachment: None },
+                    ),
+                ),
+                ..Default::default()
+            });
+        }
         let plaintext_bytes = attachment
             .sealed
             .as_ref()
@@ -1243,16 +1330,23 @@ impl FakeHost {
             fail_pending_queue: false,
             pending_queue_session_override: None,
             pending_queue_wrong_payload: false,
+            wrong_payload: false,
             query_error: None,
+            query_status_raw: None,
             runtime_snapshot: None,
             legacy_capabilities_error: None,
             wait_timeouts: 0,
             wait_queries: 0,
             wait_last_timeout_ms: 0,
             wait_bad_id: false,
+            wait_pending_input: Vec::new(),
+            wait_reason: None,
+            wait_omit_state: false,
             message_reply_state: None,
+            message_reply_state_raw: None,
             message_reply_committed: None,
             message_reply_input: Vec::new(),
+            message_reply_input_raw: None,
             wait_drop_channel_once: false,
             wait_replaced_once: false,
             wait_extra_replacements: 0,
@@ -1269,8 +1363,11 @@ impl FakeHost {
             wait_unavailable_at: 0,
             fail_handshake_polls_after_replacement: false,
             fail_handshake_polls: false,
+            handshake_completion_body: Vec::new(),
             version_check_error: None,
+            wrong_version_check_payload: false,
             watch_start_error: None,
+            watch_run_phase: None,
             version_checks: None,
             handshake_request_ids: HashSet::new(),
             pending_source_error: None,
@@ -1306,6 +1403,7 @@ impl FakeHost {
             session_cursor_error_once: None,
             session_page_cursor_cycle: false,
             session_pages: Vec::new(),
+            session_scope_override: None,
             list_sessions_cursors: Vec::new(),
             last_list_models_instance: None,
             last_select_model_instance: None,
@@ -1347,6 +1445,7 @@ impl FakeHost {
             create_reply: LifecycleReply::Ready {
                 session_id: "created-1".into(),
             },
+            lifecycle_disposition_override: None,
             fork_calls: 0,
             create_calls: 0,
             last_fork_parent: None,
@@ -1361,10 +1460,16 @@ impl FakeHost {
             approval_queries: Vec::new(),
             approval_filters: Vec::new(),
             approval_resolutions: Vec::new(),
+            approval_filter_ignored: false,
+            approval_id_override: None,
+            wrong_approvals_payload: false,
             history_messages: vec![history_message("message-1", "x")],
+            history_source: None,
             attachment_objects: HashMap::new(),
             attachment_unsupported: false,
             attachment_open_error: None,
+            attachment_open_wrong_payload: false,
+            attachment_open_missing_attachment: false,
             attachment_open_calls: 0,
             attachment_open_delay_ms: 0,
             attachment_streaming: true,
@@ -1385,11 +1490,15 @@ impl FakeHost {
             history_empty_first_page: false,
             history_watch_projection: None,
             history_forward_error: None,
+            history_forward_wrong_payload: false,
             history_advance: None,
             question_descriptor: fake_question_descriptor(),
             question_pages: std::collections::VecDeque::new(),
             question_error: None,
             question_phase: whalerein_proto::QuestionPhase::QuestionContinued,
+            question_receipt_phase_override: None,
+            question_session_override: None,
+            question_batch_override: None,
             question_cancellation_requested: true,
             question_reads: 0,
             history_reads: 0,
@@ -1398,6 +1507,9 @@ impl FakeHost {
             pending_result_polls: 0,
             settled_command_status: OnlineStatus::Succeeded,
             settled_error_code: None,
+            settled_command_status_raw: None,
+            settled_error_code_raw: None,
+            get_command_result_wrong_payload: false,
             request_traces: Vec::new(),
             pairing: None,
             pending_noise: HashMap::new(),
@@ -1719,6 +1831,9 @@ impl FakeHost {
                 receipt.reconcile_key = reconcile_key.clone().unwrap_or_default();
                 receipt.phase = "NATIVE".into();
             }
+        }
+        if let Some(disposition) = self.lifecycle_disposition_override {
+            receipt.disposition = disposition;
         }
         receipt
     }
@@ -2052,11 +2167,16 @@ impl FakeHost {
             _ => return error_response(400, ErrorCode::InvalidArgument, "unsupported kind"),
         };
 
+        let state_status = if request.kind == RequestKind::Query as i32 {
+            self.query_status_raw.unwrap_or(status as i32)
+        } else {
+            status as i32
+        };
         let state = RequestState {
             request_id: request.request_id.clone(),
             host_id: host_id.into(),
             device_id: request.device_id.clone(),
-            status: status as i32,
+            status: state_status,
             command_id: request.command_id.clone(),
             payload_digest: request.payload_digest.clone(),
             result_body,
@@ -2202,7 +2322,10 @@ impl FakeHost {
             if let Some(channel) = self.channel.as_ref() {
                 channel.publish_state_for_test();
             }
-            let response = (OnlineStatus::Succeeded, Vec::new());
+            let response = (
+                OnlineStatus::Succeeded,
+                self.handshake_completion_body.clone(),
+            );
             self.handshake_responses
                 .insert(request.request_id.clone(), response.clone());
             return Ok(response);
@@ -2315,12 +2438,40 @@ impl FakeHost {
         Ok(sealed.encode_to_vec())
     }
 
+    /// Apply test-only scope/identity overrides to one served question batch.
+    fn with_question_overrides(
+        &self,
+        mut batch: whalerein_proto::QuestionBatch,
+    ) -> whalerein_proto::QuestionBatch {
+        if let Some(session) = &self.question_session_override {
+            batch.session_id = session.clone();
+        }
+        if let Some(batch_id) = &self.question_batch_override {
+            batch.batch_id = batch_id.clone();
+        }
+        batch
+    }
+
     fn respond(
         &mut self,
         payload: whalerein_proto::RequestPayload,
         host_id: &str,
     ) -> Result<ResponsePayload, ErrorCode> {
         use whalerein_proto::request_payload::Payload;
+        if self.wrong_payload {
+            if let Some(payload) = payload.payload.as_ref() {
+                if !matches!(payload, Payload::Ping(_)) {
+                    return Ok(ResponsePayload {
+                        payload: Some(whalerein_proto::response_payload::Payload::Pong(
+                            whalerein_proto::Pong {
+                                host_time_unix_ms: 1,
+                            },
+                        )),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
         let response = match payload.payload {
             Some(Payload::ListSessions(list)) => {
                 self.list_sessions_calls += 1;
@@ -2381,6 +2532,11 @@ impl FakeHost {
                         .map(|session| self.session_with_capabilities(session))
                         .collect();
                     sort_wire_sessions(&mut sessions);
+                    if let Some(agent_id) = self.session_scope_override.as_deref() {
+                        for session in &mut sessions {
+                            session.instance_id = agent_id.to_owned();
+                        }
+                    }
                     let next = (index + 1 < self.session_pages.len())
                         .then(|| format!("page-{}", index + 1));
                     return Ok(ResponsePayload {
@@ -2413,6 +2569,11 @@ impl FakeHost {
                 // Mimic the unified Host's deterministic order: active first,
                 // then most recent, then stable id.
                 sort_wire_sessions(&mut sessions);
+                if let Some(agent_id) = self.session_scope_override.as_deref() {
+                    for session in &mut sessions {
+                        session.instance_id = agent_id.to_owned();
+                    }
+                }
                 ResponsePayload {
                     payload: Some(whalerein_proto::response_payload::Payload::SessionList(
                         SessionList {
@@ -2542,7 +2703,10 @@ impl FakeHost {
                 }
                 let page = self.question_pages.pop_front().unwrap_or_else(|| {
                     whalerein_proto::QuestionPage {
-                        batches: vec![fake_question(&list.session_id, self.question_phase)],
+                        batches: vec![self.with_question_overrides(fake_question(
+                            &list.session_id,
+                            self.question_phase,
+                        ))],
                         next_cursor: String::new(),
                         stamp: self
                             .question_descriptor
@@ -2564,7 +2728,10 @@ impl FakeHost {
             }
             Some(Payload::GetQuestion(get)) => ResponsePayload {
                 payload: Some(whalerein_proto::response_payload::Payload::QuestionBatch(
-                    fake_question(&get.session_id, self.question_phase),
+                    self.with_question_overrides(fake_question(
+                        &get.session_id,
+                        self.question_phase,
+                    )),
                 )),
                 ..Default::default()
             },
@@ -2600,7 +2767,9 @@ impl FakeHost {
                     };
                 let pending_input =
                     if state == whalerein_proto::MessageReplyState::MessageReplyInputRequired {
-                        if self.message_reply_input.is_empty() {
+                        if let Some(raw) = &self.message_reply_input_raw {
+                            raw.clone()
+                        } else if self.message_reply_input.is_empty() {
                             vec![whalerein_proto::InputKind::InputApproval as i32]
                         } else {
                             self.message_reply_input
@@ -2611,12 +2780,13 @@ impl FakeHost {
                     } else {
                         Vec::new()
                     };
+                let raw_state = self.message_reply_state_raw.unwrap_or(state as i32);
                 ResponsePayload {
                     payload: Some(whalerein_proto::response_payload::Payload::MessageReply(
                         whalerein_proto::MessageReply {
                             session_id: read.session_id,
                             submitted_message_id: read.submitted_message_id,
-                            state: state as i32,
+                            state: raw_state,
                             committed,
                             pending_input,
                         },
@@ -2664,7 +2834,7 @@ impl FakeHost {
                                 snapshot: false,
                                 continuation: String::new(),
                                 projection_id: projection,
-                                source: HistorySource::Online as i32,
+                                source: self.history_source.unwrap_or(HistorySource::Online as i32),
                             })),
                             ..Default::default()
                         }),
@@ -2738,13 +2908,23 @@ impl FakeHost {
                             snapshot: false,
                             continuation: if complete { String::new() } else { next },
                             projection_id: projection,
-                            source: HistorySource::Online as i32,
+                            source: self.history_source.unwrap_or(HistorySource::Online as i32),
                         })),
                         ..Default::default()
                     });
                 }
                 if let Some(error) = self.history_forward_error {
                     return Err(error);
+                }
+                if self.history_forward_wrong_payload {
+                    return Ok(ResponsePayload {
+                        payload: Some(whalerein_proto::response_payload::Payload::Pong(
+                            whalerein_proto::Pong {
+                                host_time_unix_ms: 1,
+                            },
+                        )),
+                        ..Default::default()
+                    });
                 }
                 if !read.snapshot && !self.history_positions.is_empty() {
                     let cut = if read.cut_cursor.is_empty() {
@@ -2781,7 +2961,7 @@ impl FakeHost {
                             cut_cursor: cut.clone(),
                             complete: capped == end,
                             projection_id: projection.clone(),
-                            source: HistorySource::Online as i32,
+                            source: self.history_source.unwrap_or(HistorySource::Online as i32),
                             batch: Some(HistoryBatch {
                                 from_cursor: read.after_cursor.clone(),
                                 to_cursor: next.clone(),
@@ -2836,7 +3016,7 @@ impl FakeHost {
                         snapshot: read.snapshot,
                         continuation: String::new(),
                         projection_id: projection,
-                        source: HistorySource::Online as i32,
+                        source: self.history_source.unwrap_or(HistorySource::Online as i32),
                     })),
                     ..Default::default()
                 }
@@ -2845,16 +3025,22 @@ impl FakeHost {
                 if let Some(code) = self.watch_start_error {
                     return Err(code);
                 }
+                let mut ready = fake_watch(
+                    &watch.session_id,
+                    &self.history_cut,
+                    self.history_watch_projection
+                        .as_deref()
+                        .unwrap_or("projection-1"),
+                    self.question_descriptor.clone(),
+                );
+                if let Some(run_phase) = self.watch_run_phase {
+                    if let Some(state) = ready.state.as_mut() {
+                        state.run_phase = run_phase;
+                    }
+                }
                 ResponsePayload {
                     payload: Some(whalerein_proto::response_payload::Payload::WatchReady(
-                        fake_watch(
-                            &watch.session_id,
-                            &self.history_cut,
-                            self.history_watch_projection
-                                .as_deref()
-                                .unwrap_or("projection-1"),
-                            self.question_descriptor.clone(),
-                        ),
+                        ready,
                     )),
                     ..Default::default()
                 }
@@ -2863,6 +3049,16 @@ impl FakeHost {
                 if let Some(code) = self.version_check_error {
                     return Ok(ResponsePayload {
                         error_code: code as i32,
+                        ..Default::default()
+                    });
+                }
+                if self.wrong_version_check_payload {
+                    return Ok(ResponsePayload {
+                        payload: Some(whalerein_proto::response_payload::Payload::Pong(
+                            whalerein_proto::Pong {
+                                host_time_unix_ms: 1,
+                            },
+                        )),
                         ..Default::default()
                     });
                 }
@@ -2966,12 +3162,15 @@ impl FakeHost {
                     self.channel = None;
                     return Err(ErrorCode::Unauthorized);
                 }
-                let reason = if self.wait_timeouts > 0 {
-                    self.wait_timeouts -= 1;
-                    whalerein_proto::WaitReason::WaitTimeout
-                } else {
-                    whalerein_proto::WaitReason::WaitIdle
-                };
+                let reason = self.wait_reason.unwrap_or_else(|| {
+                    let default = if self.wait_timeouts > 0 {
+                        self.wait_timeouts -= 1;
+                        whalerein_proto::WaitReason::WaitTimeout
+                    } else {
+                        whalerein_proto::WaitReason::WaitIdle
+                    };
+                    default as i32
+                });
                 ResponsePayload {
                     payload: Some(
                         whalerein_proto::response_payload::Payload::SessionWaitResult(
@@ -2982,12 +3181,14 @@ impl FakeHost {
                                 } else {
                                     wait.wait_id
                                 },
-                                reason: reason as i32,
-                                state: Some(whalerein_proto::SessionWaitState {
-                                    active: false,
-                                    running: false,
-                                    queue_available: false,
-                                    pending_input: vec![],
+                                reason,
+                                state: (!self.wait_omit_state).then(|| {
+                                    whalerein_proto::SessionWaitState {
+                                        active: false,
+                                        running: false,
+                                        queue_available: false,
+                                        pending_input: self.wait_pending_input.clone(),
+                                    }
                                 }),
                             },
                         ),
@@ -3008,11 +3209,13 @@ impl FakeHost {
                             } else {
                                 read.session_id
                             },
-                            state: Some(whalerein_proto::SessionWaitState {
-                                active: false,
-                                running: false,
-                                queue_available: false,
-                                pending_input: vec![],
+                            state: (!self.wait_omit_state).then(|| {
+                                whalerein_proto::SessionWaitState {
+                                    active: false,
+                                    running: false,
+                                    queue_available: false,
+                                    pending_input: self.wait_pending_input.clone(),
+                                }
                             }),
                         },
                     ),
@@ -3020,6 +3223,16 @@ impl FakeHost {
                 ..Default::default()
             },
             Some(Payload::GetCommandResult(get)) => {
+                if self.get_command_result_wrong_payload {
+                    return Ok(ResponsePayload {
+                        payload: Some(whalerein_proto::response_payload::Payload::Pong(
+                            whalerein_proto::Pong {
+                                host_time_unix_ms: 1,
+                            },
+                        )),
+                        ..Default::default()
+                    });
+                }
                 if self.pending_result_polls > 0 {
                     self.pending_result_polls -= 1;
                     ResponsePayload {
@@ -3042,12 +3255,14 @@ impl FakeHost {
                         payload: Some(whalerein_proto::response_payload::Payload::CommandResult(
                             CommandResult {
                                 found: self.command_results.contains_key(&get.command_id),
-                                status: self.settled_command_status as i32,
+                                status: self
+                                    .settled_command_status_raw
+                                    .unwrap_or(self.settled_command_status as i32),
                                 result_payload: terminal.encode_to_vec(),
-                                error_code: self
-                                    .settled_error_code
-                                    .unwrap_or(ErrorCode::Unspecified)
-                                    as i32,
+                                error_code: self.settled_error_code_raw.unwrap_or(
+                                    self.settled_error_code.unwrap_or(ErrorCode::Unspecified)
+                                        as i32,
+                                ),
                             },
                         )),
                         ..Default::default()
@@ -3128,18 +3343,30 @@ impl FakeHost {
                         ..Default::default()
                     });
                 }
+                if self.wrong_approvals_payload {
+                    return Ok(ResponsePayload {
+                        payload: Some(whalerein_proto::response_payload::Payload::Pong(
+                            whalerein_proto::Pong {
+                                host_time_unix_ms: 1,
+                            },
+                        )),
+                        ..Default::default()
+                    });
+                }
                 let rows = if host_id == "host-2" {
                     self.extra_host_approvals.clone()
                 } else {
                     self.approvals.clone()
                 };
+                let ignored = self.approval_filter_ignored;
                 ResponsePayload {
                     payload: Some(whalerein_proto::response_payload::Payload::ApprovalList(
                         whalerein_proto::ApprovalList {
                             approvals: rows
                                 .into_iter()
                                 .filter(|approval| {
-                                    list.session_id.is_empty()
+                                    ignored
+                                        || list.session_id.is_empty()
                                         || approval.session_id == list.session_id
                                 })
                                 .collect(),
@@ -3162,12 +3389,18 @@ impl FakeHost {
                     .iter()
                     .find(|approval| approval.approval_id == get.approval_id)
                 {
-                    Some(approval) => ResponsePayload {
-                        payload: Some(whalerein_proto::response_payload::Payload::Approval(
-                            approval.clone(),
-                        )),
-                        ..Default::default()
-                    },
+                    Some(approval) => {
+                        let mut approval = approval.clone();
+                        if let Some(id) = &self.approval_id_override {
+                            approval.approval_id = id.clone();
+                        }
+                        ResponsePayload {
+                            payload: Some(whalerein_proto::response_payload::Payload::Approval(
+                                approval,
+                            )),
+                            ..Default::default()
+                        }
+                    }
                     None => return Err(ErrorCode::NotFound),
                 }
             }
@@ -3308,7 +3541,7 @@ impl FakeHost {
                     whalerein_proto::response_payload::Payload::QuestionReceipt(
                         whalerein_proto::QuestionReceipt {
                             batch_id: answer.batch_id,
-                            phase: phase as i32,
+                            phase: self.question_receipt_phase_override.unwrap_or(phase as i32),
                         },
                     )
                 }

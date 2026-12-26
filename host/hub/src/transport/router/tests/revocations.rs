@@ -1,5 +1,6 @@
 //! Device revocation and Access replay fences.
 
+use super::super::OverflowSignal;
 use super::*;
 
 #[tokio::test]
@@ -135,7 +136,7 @@ async fn a_revoked_standalone_device_can_pair_again_with_a_fresh_grant() {
     .unwrap();
     let router = HostRouter::new(hub.clone(), "host-1", HostIdentity::generate());
     let (outbox, _receiver) = tokio::sync::mpsc::channel(512);
-    router.set_outbox(outbox, Arc::new(tokio::sync::Notify::new()));
+    router.set_outbox(outbox, Arc::new(OverflowSignal::new()));
     let mut device = Device::new();
     attach_shared(&hub, "reg-a").await;
 
@@ -254,7 +255,7 @@ async fn a_stale_revocation_preserves_the_repaired_generation() {
     .unwrap();
     let router = HostRouter::new(hub.clone(), "host-1", HostIdentity::generate());
     let (outbox, _receiver) = tokio::sync::mpsc::channel(512);
-    router.set_outbox(outbox, Arc::new(tokio::sync::Notify::new()));
+    router.set_outbox(outbox, Arc::new(OverflowSignal::new()));
     let mut device = Device::new();
     attach_shared(&hub, "reg-a").await;
     let authority = hub

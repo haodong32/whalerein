@@ -89,8 +89,8 @@
         </div>
       </div>
     </div>
-    {#if settings.error}<Notice tone="danger" live>{settings.error}</Notice>{/if}
   {/if}
+  {#if settings.error}<Notice tone="danger" live>{settings.error}</Notice>{/if}
 </section>
 
 {#if owner && settings.standalone && !legacy}

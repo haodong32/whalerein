@@ -75,10 +75,14 @@ var (
 	ErrPendingVerification = errors.New("relay object verification pending")
 )
 
-// WrongOwnerError carries the requested owner node so the HTTP layer can name
-// it in the WhaleRein-Owner-Node response header without parsing the message.
+// WrongOwnerError carries both the requested owner node and the authoritative
+// owner of the path this node serves. The HTTP layer answers a wrong-owner
+// request with the authoritative owner in the WhaleRein-Owner-Node header
+// (WIRE: a wrong-owner answer names the authoritative owner), so a client can
+// correct its routing; the requested value is kept for diagnostics and tests.
 type WrongOwnerError struct {
-	Requested string
+	Requested     string
+	Authoritative string
 }
 
 func (e *WrongOwnerError) Error() string { return ErrWrongOwner.Error() }

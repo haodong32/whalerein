@@ -182,6 +182,60 @@ func TestNilMetricsAcceptObservationsSafely(t *testing.T) {
 	metrics.RouteError()
 	metrics.EventDropped()
 	metrics.ObserveRevocation(time.Second)
+	metrics.SessionAlertSent()
+	metrics.SessionAlertDropped("queue_full")
+	metrics.SessionAlertFailed("completed")
+}
+
+// TestSessionAlertMetricsUseBoundedOutcomeLabels pins the alert-forwarder
+// counters added for drop/failure observability: the three series are exported
+// with bounded enum labels only, and a zero-value client stays safe.
+func TestSessionAlertMetricsUseBoundedOutcomeLabels(t *testing.T) {
+	metrics := NewMetrics()
+	metrics.SessionAlertSent()
+	metrics.SessionAlertDropped("queue_full")
+	metrics.SessionAlertDropped("backlog_full")
+	metrics.SessionAlertDropped("invalid")
+	metrics.SessionAlertFailed("awaiting_approval")
+	if value := testutil.ToFloat64(metrics.SessionAlertSentTotal); value != 1 {
+		t.Fatalf("session_alert_sent_total = %v, want 1", value)
+	}
+	for _, reason := range []string{"queue_full", "backlog_full", "invalid"} {
+		if value := testutil.ToFloat64(metrics.SessionAlertDroppedTotal.WithLabelValues(reason)); value != 1 {
+			t.Fatalf("session_alert_dropped_total{reason=%s} = %v, want 1", reason, value)
+		}
+	}
+	if value := testutil.ToFloat64(metrics.SessionAlertFailedTotal.WithLabelValues("awaiting_approval")); value != 1 {
+		t.Fatalf("session_alert_failed_total{phase=awaiting_approval} = %v, want 1", value)
+	}
+	families, err := metrics.Registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]bool{
+		"session_alert_sent_total":    false,
+		"session_alert_dropped_total": false,
+		"session_alert_failed_total":  false,
+	}
+	for _, family := range families {
+		if _, tracked := want[family.GetName()]; !tracked {
+			continue
+		}
+		want[family.GetName()] = true
+		for _, metric := range family.GetMetric() {
+			for _, label := range metric.GetLabel() {
+				switch label.GetName() {
+				case "host_id", "route_key", "event_id", "device_id", "session_id":
+					t.Fatalf("forbidden alert label %q", label.GetName())
+				}
+			}
+		}
+	}
+	for name, found := range want {
+		if !found {
+			t.Fatalf("missing session alert metric %q", name)
+		}
+	}
 }
 
 func TestMetricsHistogramRecordsObservedRequestDurations(t *testing.T) {

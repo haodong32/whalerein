@@ -297,7 +297,7 @@ final class ActivationCoordinator {
     func switchToService(_ option: AppServiceOption) async -> BootstrapError? {
         guard let config = runtime.environment.configuration else { return .configuration }
         if option.kind == .createStaging || option.kind == .createLocal {
-            let environment: CloudEnvironment = option.kind == .createLocal ? .local : .staging
+            let environment: AppCloudEnvironment = option.kind == .createLocal ? .local : .staging
             do {
                 _ = try config.save(
                     AppInstanceInput(

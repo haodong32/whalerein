@@ -1099,11 +1099,10 @@ impl Core {
             Some(response_payload::Payload::OpenAttachmentResult(OpenAttachmentResult {
                 attachment: Some(metadata),
             })) => metadata,
-            _ => {
-                return Err(CoreError::Security(
-                    "unexpected attachment open response payload".into(),
-                ))
-            }
+            // The open query expects an `OpenAttachmentResult` carrying the
+            // metadata; a different variant or an omitted metadata body is a
+            // peer shape mismatch, not a security decision.
+            _ => return Err(CoreError::ProtocolIncompatible),
         };
         validate_metadata(&metadata, reference)?;
         let size = if metadata.size == 0 {
@@ -1238,8 +1237,7 @@ impl Core {
                 attachment: Some(metadata),
             })) => metadata,
             _ => {
-                let error =
-                    CoreError::Security("unexpected attachment open response payload".into());
+                let error = CoreError::ProtocolIncompatible;
                 self.attachment_diagnostic(
                     "download_open",
                     "failed",

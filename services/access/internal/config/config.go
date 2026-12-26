@@ -404,6 +404,11 @@ const (
 const (
 	RelayClockSkewMargin = time.Minute
 	RelaySignatureWindow = 3 * time.Minute
+	// DefaultFenceRetention is the fallback age at which an unused attachment
+	// fence row is pruned. Cleanup substitutes it when storage.fence_retention
+	// is zero, so validation compares this effective value with
+	// storage.retention instead of skipping the check for a zero setting.
+	DefaultFenceRetention = 30 * 24 * time.Hour
 )
 
 // loopbackHost reports whether a relay target is a local test endpoint.
@@ -483,7 +488,7 @@ func Default() Config {
 			CleanupBatch:          100,
 			UploadTimeout:         Duration(2 * time.Minute),
 			ReadTimeout:           Duration(60 * time.Second),
-			FenceRetention:        Duration(30 * 24 * time.Hour),
+			FenceRetention:        Duration(DefaultFenceRetention),
 			FenceMaxPerHost:       4096,
 			S3: S3Config{
 				Prefix:     "whalerein-relay",
@@ -965,8 +970,15 @@ func (c Config) validateVerifyLimit() []string {
 		problems = append(problems, "storage.fence_retention must not be negative")
 	}
 	// TTL must outlive every object the fence could still reject. Zero selects
-	// the 30 day default, which is longer than the default 24h retention.
-	if fence := c.Storage.FenceRetention.D(); fence > 0 && fence <= c.Storage.Retention.D() {
+	// DefaultFenceRetention, which cleanup substitutes as the real cutoff, so
+	// validate that effective value rather than skipping the zero setting: a
+	// zero fence_retention with a longer object retention would let cleanup
+	// delete a fence while a referenced object is still live.
+	fence := c.Storage.FenceRetention.D()
+	if fence == 0 {
+		fence = DefaultFenceRetention
+	}
+	if fence > 0 && fence <= c.Storage.Retention.D() {
 		problems = append(problems, "storage.fence_retention must exceed storage.retention")
 	}
 	return problems

@@ -1,7 +1,6 @@
 import {
   PAIRING_STATES,
   count,
-  isRelayAddress,
   projectDiagnosticsEndpoint,
   projectEnrollResult,
   projectEnrollUriInfo,
@@ -10,8 +9,10 @@ import {
   projectRuntimeSnapshot,
   projectSignInView,
   projectSourceControls,
+  safeOrigin,
   safeText,
-  timestamp
+  timestamp,
+  trimRustWhitespace
 } from './bridge.project';
 import { HUB_STATE_CHANGED, HUB_WINDOW_CLOSED_EVENT, HubBridgeError } from './bridge.types';
 import type {
@@ -128,43 +129,61 @@ interface BridgeHold {
 const MOCK_DIAGNOSTICS_ENDPOINT = '127.0.0.1:39471';
 const MOCK_PAIRING_URI =
   'whalerein://pair?v=1&access=https%3A%2F%2Faccess.example.test&host=host-test-1&token=0123456789abcdef0123456789abcdef&exp=4102444800';
-const ENROLL_URI_PATTERN = /^whalerein:\/\/enroll\?([^#]*)$/i;
+// A 32-byte Base64URL token without padding is exactly 43 characters, and its
+// final character must leave the two trailing bits zero (`URL_SAFE_NO_PAD`
+// rejects a non-canonical last symbol).
+const ENROLL_TOKEN_PATTERN = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
 
-/** Mirror the shared enrollment parser. The token is validated, never returned. */
+/**
+ * Mirror `parse_enrollment_uri` in
+ * `host/desktop/src/commands/standalone.rs`; the token is validated, never
+ * returned. The native parser trims with Rust `str::trim` and then parses the
+ * URI with the WHATWG URL grammar, so the mock does the same: the URL parser
+ * ignores a fragment, an extra path or userinfo on the non-special `whalerein`
+ * scheme, normalizes the scheme but keeps host case (only `enroll` matches),
+ * and takes the last value of a duplicated query key.
+ */
 function parseEnrollUri(raw: string): {
   accessOrigin: string;
   hasToken: boolean;
   isInsecureHttp: boolean;
   isValid: boolean;
 } {
-  const match = ENROLL_URI_PATTERN.exec(raw.trim());
-  if (!match) return { accessOrigin: '', hasToken: false, isInsecureHttp: false, isValid: false };
-  const params = new URLSearchParams(match[1]);
-  let accessOrigin = '';
-  const access = params.get('access') ?? '';
-  if (access && !/[\s\u0000-\u001f\u007f]/.test(access)) {
-    try {
-      const url = new URL(access);
-      if (
-        (url.protocol === 'http:' || url.protocol === 'https:') &&
-        !url.username &&
-        !url.password &&
-        (url.pathname === '' || url.pathname === '/') &&
-        !url.search &&
-        !url.hash
-      )
-        accessOrigin = `${url.protocol}//${url.host}`;
-    } catch {
-      // A malformed Access URL is rejected below like the Rust parser does.
-    }
+  const invalid = {
+    accessOrigin: '',
+    hasToken: false,
+    isInsecureHttp: false,
+    isValid: false
+  };
+  let url: URL;
+  try {
+    url = new URL(trimRustWhitespace(raw));
+  } catch {
+    return invalid;
   }
-  const token = params.get('token') ?? '';
-  const hasToken = /^[A-Za-z0-9_-]{43}$/.test(token);
+  if (url.protocol !== 'whalerein:' || url.hostname !== 'enroll') return invalid;
+  let version: string | null = null;
+  let access = '';
+  let token = '';
+  for (const [key, value] of url.searchParams) {
+    if (key === 'v') version = value;
+    else if (key === 'access') access = value;
+    else if (key === 'token') token = value;
+  }
+  // Reuse the same origin normalization the native projection applies, so the
+  // mock parser refuses the port spellings Rust's `validate_access_origin`
+  // refuses instead of silently normalizing them.
+  const accessOrigin = safeOrigin(access);
+  const hasToken = ENROLL_TOKEN_PATTERN.test(token);
+  // `parse_standalone_enroll_uri` returns the empty invalid shape for every
+  // failure, never a partial origin or token verdict, so the window cannot
+  // treat a rejected code as partially recognized.
+  if (version !== '1' || accessOrigin === '' || !hasToken) return invalid;
   return {
     accessOrigin,
-    hasToken,
+    hasToken: true,
     isInsecureHttp: accessOrigin.startsWith('http://'),
-    isValid: params.get('v') === '1' && accessOrigin !== '' && hasToken
+    isValid: true
   };
 }
 
@@ -641,13 +660,12 @@ export function createMockBridge(): HubBridge {
     },
     async setStandaloneRelay(address) {
       record('set_standalone_relay', { address });
-      ensureNetwork();
-      if (address && !isRelayAddress(address))
-        throw new HubBridgeError('Enter a valid relay address.');
-      service.standaloneRelay = address || null;
-      service.error = undefined;
-      cloud = initialCloud(address ? 'standalone' : 'standalone-unset');
-      notify();
+      // Mirror `commands::set_standalone_relay`: the retired relay form is
+      // refused without touching the selection; the enrollment code is the
+      // only way to connect a self-hosted server.
+      throw new HubBridgeError(
+        'Relay addresses are no longer supported. Re-enroll this Hub with a new enrollment code from your self-hosted server.'
+      );
     },
     async parseStandaloneEnrollUri(raw) {
       // The raw code carries a one-time token, so the recorded call keeps no

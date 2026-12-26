@@ -291,3 +291,59 @@ async fn cold_cache_full_uuid_skips_list_sessions_page() {
     assert_eq!(target_session(&expanded), uuid);
     assert_eq!(list_calls(&f), 1);
 }
+
+#[tokio::test]
+async fn app_open_session_positional_honors_the_environment_and_prefix() {
+    let f = Fixture::paired().await;
+    seed(&f, vec![session_row("session-alpha", "Alpha plan")]);
+    let environment = EnvironmentRestore::new();
+
+    // `app open <SESSION_ID>` is the headless mobile client's one
+    // `<SESSION_ID>` positional, so the same selector policy applies: `-`
+    // reads WHALEREIN_SESSION and a unique prefix expands against the recent
+    // page instead of opening a conversation named after the literal input.
+    environment.set("session-alpha");
+    let from_environment = f.run(&["app", "open", "-"]).await;
+    assert_eq!(from_environment.exit, 0, "{from_environment:?}");
+    assert_eq!(
+        from_environment.to_json()["data"]["snapshot"]["state"]["session"]["session_id"],
+        "session-alpha",
+        "{from_environment:?}"
+    );
+
+    environment.clear();
+    // A fresh client for the prefix case keeps the second read independent of
+    // the first journey's open conversation and watch state.
+    let f = Fixture::paired().await;
+    seed(&f, vec![session_row("session-alpha", "Alpha plan")]);
+    reset_list_calls(&f);
+    let from_prefix = f.run(&["app", "open", "SESSION-ALP"]).await;
+    assert_eq!(from_prefix.exit, 0, "{from_prefix:?}");
+    assert_eq!(
+        from_prefix.to_json()["data"]["snapshot"]["state"]["session"]["session_id"],
+        "session-alpha",
+        "{from_prefix:?}"
+    );
+    assert_eq!(
+        list_calls(&f),
+        1,
+        "a cold inventory expands one unique prefix with exactly one page read"
+    );
+}
+
+#[tokio::test]
+async fn app_open_with_host_preserves_resolved_host_id() {
+    let f = Fixture::paired().await;
+    // Make host-2 the default host so an unpreserved host_id would fall back
+    // to host-2 via resolve_operation_host(None) instead of opening host-1.
+    f.enable_second_host("session-default", "host-2").await;
+    seed(&f, vec![session_row("session-beta", "Beta on host-1")]);
+
+    let opened = f
+        .run(&["app", "open", "SESSION-BET", "--host", "host-1"])
+        .await;
+    assert_eq!(opened.exit, 0, "{opened:?}");
+    let session = &opened.to_json()["data"]["snapshot"]["state"]["session"];
+    assert_eq!(session["host_id"], "host-1", "{opened:?}");
+    assert_eq!(session["session_id"], "session-beta", "{opened:?}");
+}

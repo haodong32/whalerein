@@ -111,6 +111,14 @@ impl ShellStore {
         self.identity.cloud.has_seen_account()
     }
 
+    pub(crate) fn cloud_has_auth_attempt(&self) -> bool {
+        self.identity.cloud.has_auth_attempt()
+    }
+
+    pub(crate) fn cloud_auth_result_applies(&self, generation: u64) -> bool {
+        self.identity.cloud.auth_result_applies(generation)
+    }
+
     /// Start the held device-quota connect retry, returning its computer.
     ///
     /// The Cloud store owns the generation fence; this is the shell-level entry

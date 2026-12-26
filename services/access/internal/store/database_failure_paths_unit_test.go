@@ -98,6 +98,9 @@ func TestDatabaseFailuresArePropagated(t *testing.T) {
 	if _, _, err := data.RevocationCursor(ctx); err == nil {
 		t.Fatal("revocation cursor hid a database failure")
 	}
+	if _, err := data.RevocationEverSynced(ctx); err == nil {
+		t.Fatal("revocation sync latch hid a database failure")
+	}
 	if err := data.FenceRevocations(ctx, []RevocationEntry{{Seq: 1, Kind: "device_revoked"}}); err == nil {
 		t.Fatal("revocation fence hid a database failure")
 	}

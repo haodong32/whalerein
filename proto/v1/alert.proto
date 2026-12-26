@@ -41,8 +41,10 @@ message SessionAlertSignal {
   // transition and unique per transition.
   string event_id = 3;
   SessionAlertPhase phase = 4;
-  // Number of pending approvals or questions for the attention phases and
-  // zero otherwise.
+  // Number of pending, unexpired approval items or question items for the
+  // attention phases (a multi-question native request contributes one item per
+  // question), and zero otherwise. A client projection that counts answerable
+  // question batches may therefore differ for a multi-question batch.
   uint32 pending_count = 5;
   int64 timestamp_unix_ms = 6;
   // Required relay epoch; must equal RELAY_EPOCH_V6 (6). Access rejects a

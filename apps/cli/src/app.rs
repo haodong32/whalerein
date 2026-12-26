@@ -43,15 +43,19 @@ pub async fn run_scenario(
 /// Entry point for a real profile. The controller drives this Core instance.
 pub async fn run_live(
     core: &Core,
+    host: Option<&str>,
     action: &AppCommand,
     command: &Command,
     json: bool,
     output: &mut (impl Write + Send),
 ) -> CliOutcome {
-    let host = core
-        .resolve_operation_host(None)
-        .await
-        .unwrap_or_else(|_| String::new());
+    let host = match host {
+        Some(host) => host.to_owned(),
+        None => core
+            .resolve_operation_host(None)
+            .await
+            .unwrap_or_else(|_| String::new()),
+    };
     let controller = AppController::new(live_backend(Arc::new(core.clone())));
     execute(&controller, &host, action, command, json, output).await
 }
@@ -1341,6 +1345,7 @@ mod tests {
         let mut output = Vec::new();
         let outcome = run_live(
             &core,
+            None,
             &AppCommand::Snapshot {
                 store: AppStore::Shell,
             },
@@ -1354,19 +1359,44 @@ mod tests {
             outcome.data.expect("data")["snapshot"]["state"]["auth"],
             "unknown"
         );
-        let refresh = run_live(&core, &AppCommand::Refresh, &command(), false, &mut output).await;
+        let refresh = run_live(
+            &core,
+            None,
+            &AppCommand::Refresh,
+            &command(),
+            false,
+            &mut output,
+        )
+        .await;
         assert_eq!(refresh.exit, 0);
         assert!(refresh.human.contains("auth:"));
         assert_eq!(
             refresh.data.expect("data")["snapshot"]["state"]["auth"],
             "signed_out"
         );
-        let sessions = run_live(&core, &AppCommand::Sessions, &command(), false, &mut output).await;
+        let sessions = run_live(
+            &core,
+            None,
+            &AppCommand::Sessions,
+            &command(),
+            false,
+            &mut output,
+        )
+        .await;
         assert_ne!(sessions.exit, 0);
-        let models = run_live(&core, &AppCommand::Models, &command(), false, &mut output).await;
+        let models = run_live(
+            &core,
+            None,
+            &AppCommand::Models,
+            &command(),
+            false,
+            &mut output,
+        )
+        .await;
         assert_ne!(models.exit, 0);
         let open = run_live(
             &core,
+            None,
             &AppCommand::Open {
                 session: "missing".to_owned(),
             },

@@ -12,7 +12,9 @@ development.
 Clients and Hosts accept a plaintext `ws://` endpoint only for the loopback
 hosts of the shared endpoint policy (`127.0.0.0/8`, `localhost` and `[::1]`);
 every other endpoint must use `wss://`, exactly as plain HTTP is limited to
-loopback. A plaintext WebSocket carries the transport credential and message
+loopback. The plaintext set stays literal: the absolute spelling `localhost.`
+and IPv4-mapped IPv6 spellings are classified as local for diagnostics but are
+still refused for plaintext. A plaintext WebSocket carries the transport credential and message
 frames in the clear, so the grammar, pairing invitations, persisted profile
 WebSocket endpoints and Cloud enrollment routes all apply this rule.
 Access verifies the signed App-session permit or the per-enrollment Host
@@ -44,7 +46,11 @@ to a valid REAUTH from a principal the quota block refuses; 4400 is reserved for
 non-quota policy violations where the socket cannot continue. A request the
 principal is not allowed to make is otherwise refused with an ACK `forbidden`
 without closing the socket; a transient authority-store failure closes with 1011
-and is retryable. 4403 is reserved for a durable revocation.
+and is retryable. A connection whose handshake was authenticated just before a
+revocation or enforcement action advanced the revocation epoch is refused at
+registration with 1013 (`Try Again Later`) before any subscription exists; that
+close is retryable and does not mean the permit is invalid. 4403 is reserved for
+a durable revocation.
 
 Admission is bounded twice: `ws.max_connections_per_ip` counts the
 trusted-proxy-resolved client address (never the raw peer behind an ingress)
@@ -57,8 +63,10 @@ single cleanup path, including for a peer that stops reading.
 Frames are length-framed binary protobuf envelopes carrying a type, channel,
 optional correlation id, monotonic `message_id`, deadline and the existing
 payload message. Canonical channels are `host/{h}/request`,
-`/result`, `/event`, `/live`, `host/{h}/device/{d}/...`, `presence/{h}` and
-`presence/device/{d}`.
+`/result`, `/event`, `host/{h}/device/{d}/...`, `presence/{h}` and
+`presence/device/{d}`. The retired `host/{h}/live` spelling is still parsed for
+rejection compatibility but is refused at channel authorization and never
+delivered; live previews use `host/{h}/device/{d}/live`.
 
 `presence/{h}` is server-published only: a client publish is refused and a
 presence body is exactly one byte (0 offline, 1 online). The `whalerein.v1.WsFrame`

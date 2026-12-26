@@ -750,13 +750,14 @@ async fn handle_update(
                 // riding the event. A transiently failed read keeps the last
                 // emitted approvals and marks them stale so the next lease
                 // tick retries instead of visibly erasing a pending approval.
-                let mut next: crate::conversation::SessionState = state.into();
+                let mut next = crate::conversation::SessionState::try_from(state)?;
                 match fetch_approvals(core, key).await {
-                    Some(fresh) => {
+                    ApprovalsRead::Ready(fresh) => {
                         approvals.items = fresh;
                         approvals.stale = false;
                     }
-                    None => approvals.stale = true,
+                    ApprovalsRead::Retry => approvals.stale = true,
+                    ApprovalsRead::Failed(error) => return Err(error),
                 }
                 next.approvals = approvals.items.clone();
                 if !send_event(

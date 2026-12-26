@@ -1762,3 +1762,85 @@ async fn metadata_and_download_preserve_benign_unicode_and_maximum_length_names(
         assert_eq!(std::fs::read(&outcome.path).unwrap().len(), index + 1);
     }
 }
+
+#[tokio::test]
+async fn an_unexpected_attachment_open_payload_is_a_protocol_version_error() {
+    // An unrelated payload variant is a peer shape mismatch, never a security
+    // decision.
+    let (directory, core, access) = paired().await;
+    let destination = directory.path().join("downloads");
+    std::fs::create_dir(&destination).unwrap();
+    access.host.lock().unwrap().put_attachment(attachment(
+        "session-1",
+        "attachment-1",
+        "report.pdf",
+        b"payload".to_vec(),
+    ));
+    access.host.lock().unwrap().attachment_open_wrong_payload = true;
+    let metadata = core.attachment_metadata(&reference()).await.unwrap_err();
+    assert_eq!(
+        metadata.code(),
+        "protocol_version_incompatible",
+        "metadata: {metadata}"
+    );
+    assert_eq!(metadata.exit_code(), 9);
+    assert_eq!(metadata.action(), "upgrade");
+
+    let download = core
+        .download_attachment(request(&destination), &Cancellation::new(), |_| {})
+        .await
+        .unwrap_err();
+    assert_eq!(
+        download.code(),
+        "protocol_version_incompatible",
+        "download: {download}"
+    );
+    assert_eq!(download.exit_code(), 9);
+    assert_eq!(download.action(), "upgrade");
+    assert_eq!(access.host.lock().unwrap().relay_object_reads, 0);
+    assert!(files(&destination).is_empty());
+    no_staging(&destination);
+}
+
+#[tokio::test]
+async fn an_open_attachment_result_without_metadata_is_a_protocol_version_error() {
+    // An `OpenAttachmentResult` that carries no metadata body cannot be
+    // interpreted and is an incomplete response shape, not a security failure.
+    let (directory, core, access) = paired().await;
+    let destination = directory.path().join("downloads");
+    std::fs::create_dir(&destination).unwrap();
+    access.host.lock().unwrap().put_attachment(attachment(
+        "session-1",
+        "attachment-1",
+        "report.pdf",
+        b"payload".to_vec(),
+    ));
+    access
+        .host
+        .lock()
+        .unwrap()
+        .attachment_open_missing_attachment = true;
+    let metadata = core.attachment_metadata(&reference()).await.unwrap_err();
+    assert_eq!(
+        metadata.code(),
+        "protocol_version_incompatible",
+        "metadata: {metadata}"
+    );
+    assert_eq!(metadata.exit_code(), 9);
+    assert_eq!(metadata.action(), "upgrade");
+
+    let download = core
+        .download_attachment(request(&destination), &Cancellation::new(), |_| {})
+        .await
+        .unwrap_err();
+    assert_eq!(
+        download.code(),
+        "protocol_version_incompatible",
+        "download: {download}"
+    );
+    assert_eq!(download.exit_code(), 9);
+    assert_eq!(download.action(), "upgrade");
+    assert_eq!(access.host.lock().unwrap().relay_object_reads, 0);
+    assert!(files(&destination).is_empty());
+    no_staging(&destination);
+}

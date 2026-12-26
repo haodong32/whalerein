@@ -93,14 +93,17 @@ impl Core {
             Ok(response) => {
                 let list = match response.payload {
                     Some(whalerein_proto::response_payload::Payload::SessionList(list)) => list,
-                    _ => return Err(CoreError::Internal("unexpected query response".into())),
+                    _ => return Err(CoreError::ProtocolIncompatible),
                 };
                 if instance_id.is_some_and(|agent_id| {
                     list.sessions
                         .iter()
                         .any(|session| session.instance_id != agent_id)
                 }) {
-                    return Err(CoreError::Internal(
+                    // The request named one Agent; rows owned by another
+                    // contradict the requested scope and must not flow into
+                    // the filtered inventory or its cache writes.
+                    return Err(CoreError::Security(
                         "session inventory crossed Agent scope".into(),
                     ));
                 }
@@ -431,11 +434,7 @@ impl Core {
             Some(whalerein_proto::response_payload::Payload::SourceCatalog(catalog)) => {
                 SourceCatalog::from(catalog)
             }
-            _ => {
-                return Err(CoreError::Internal(
-                    "unexpected source catalog response".into(),
-                ))
-            }
+            _ => return Err(CoreError::ProtocolIncompatible),
         };
         // The catalog must name the contract this channel negotiated. A
         // mismatch is rejected before any instance is used.
@@ -466,16 +465,7 @@ impl Core {
             .await?;
         let view = match response.payload {
             Some(whalerein_proto::response_payload::Payload::RuntimeSnapshot(view)) => view,
-            None => {
-                return Err(CoreError::Internal(
-                    "Host returned no runtime snapshot".into(),
-                ))
-            }
-            _ => {
-                return Err(CoreError::Internal(
-                    "unexpected Host runtime snapshot response".into(),
-                ))
-            }
+            _ => return Err(CoreError::ProtocolIncompatible),
         };
         RuntimeSnapshot::from_wire_json(&view.snapshot)
             // A Host that serves a document this Core cannot decode is speaking
@@ -583,7 +573,7 @@ impl Core {
             Some(whalerein_proto::response_payload::Payload::SessionInfo(summary)) => {
                 SessionSummary::from(summary)
             }
-            _ => return Err(CoreError::Internal("unexpected session response".into())),
+            _ => return Err(CoreError::ProtocolIncompatible),
         };
         let sync = self.sync_service()?;
         sync.store_sessions(host, std::slice::from_ref(&summary), "remote", true)?;
@@ -618,10 +608,7 @@ impl Core {
             })?;
         match response.payload {
             Some(whalerein_proto::response_payload::Payload::HostCapabilities(caps)) => Ok(caps),
-            None => Ok(whalerein_proto::HostCapabilities::default()),
-            _ => Err(CoreError::Internal(
-                "unexpected Agent capabilities response".into(),
-            )),
+            _ => Err(CoreError::ProtocolIncompatible),
         }
     }
 

@@ -1555,7 +1555,11 @@ impl Hub {
         )?;
         let now = crate::util::now_unix_ms();
         rows.into_iter()
-            .filter(|row| row.expires_at_unix_ms > now)
+            // The alias row outlives a native resolution or a Hub answer.
+            // Only a question that is still pending, unexpired and unanswered
+            // is a pending fact for this view; a resolved alias must not read
+            // back as open and answerable.
+            .filter(|row| !row.answered && row.outcome.is_none() && row.expires_at_unix_ms > now)
             .map(|row| {
                 let instance = instances
                     .iter()
@@ -1585,7 +1589,11 @@ impl Hub {
             .store
             .question_by_public(binding.authority.as_str(), question_id.as_str())?
             .filter(|row| {
-                row.active && !row.retired && row.expires_at_unix_ms > crate::util::now_unix_ms()
+                row.active
+                    && !row.retired
+                    && !row.answered
+                    && row.outcome.is_none()
+                    && row.expires_at_unix_ms > crate::util::now_unix_ms()
             })
             .ok_or(HubError::QuestionNotFound)?;
         let instance = self

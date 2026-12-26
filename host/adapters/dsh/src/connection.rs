@@ -4,7 +4,7 @@ mod history;
 mod message_reply;
 mod question_content;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -31,7 +31,8 @@ use whalerein_hub::question::{
 
 use crate::discovery::Instance;
 use crate::events::{
-    live_from_native_baseline, live_from_native_frame, queue_content_blocks, Projection,
+    assistant_message_interrupted, attempt_end, live_from_native_baseline, live_from_native_frame,
+    queue_content_blocks, turn_end_committed, AttemptEnd, Projection,
 };
 use crate::protocol::{
     ApprovalItem, Initialize, Notification, QuestionItem, WireModelCatalog, WireModelSelection,
@@ -744,6 +745,7 @@ impl AgentConnection for DshConnection {
             projection: Projection::default(),
             history_head: None,
             live_revisions: HashMap::new(),
+            turn: TurnTracking::default(),
             interests,
         };
         let mut pending = Vec::new();
@@ -1479,6 +1481,86 @@ impl DshConnection {
     }
 }
 
+/// Turn-scoped attempt identity and interrupted-settlement tracking for one
+/// watch.
+///
+/// DSH reports the assistant attempt that settled a step (`assistant-stream`
+/// `end` and the durable `assistant/message` `attempt_id`) separately from the
+/// authoritative turn boundary (`turn/end`). The Host consumes
+/// `LiveUpdate::Ended` as the *turn* outcome, so the attempt identity reported
+/// at `turn/end` must be the last attempt that could still own Core's preview,
+/// and an attempt whose message was interrupted must not claim success.
+#[derive(Default)]
+struct TurnTracking {
+    /// A `turn/start` was observed and its boundary has not ended.
+    open: bool,
+    /// Latest native assistant attempt observed in the current turn.
+    last_attempt: Option<String>,
+    /// Attempts whose durable `assistant/message` was interrupted.
+    interrupted_attempts: VecDeque<String>,
+    /// Sequences of interrupted assistant messages, correlating the stream
+    /// `end` when the durable watch event did not carry `attempt_id`.
+    interrupted_seqs: VecDeque<i64>,
+}
+
+impl TurnTracking {
+    const TRACKED_LIMIT: usize = 64;
+
+    fn begin(&mut self) {
+        self.open = true;
+        self.last_attempt = None;
+    }
+
+    fn note_attempt(&mut self, attempt: &str) {
+        self.last_attempt = Some(attempt.to_owned());
+    }
+
+    fn note_interrupted(&mut self, attempt: Option<&str>, seq: i64) {
+        if let Some(attempt) = attempt {
+            if !self
+                .interrupted_attempts
+                .iter()
+                .any(|known| known == attempt)
+            {
+                self.interrupted_attempts.push_back(attempt.to_owned());
+                while self.interrupted_attempts.len() > Self::TRACKED_LIMIT {
+                    self.interrupted_attempts.pop_front();
+                }
+            }
+        }
+        if !self.interrupted_seqs.contains(&seq) {
+            self.interrupted_seqs.push_back(seq);
+            while self.interrupted_seqs.len() > Self::TRACKED_LIMIT {
+                self.interrupted_seqs.pop_front();
+            }
+        }
+    }
+
+    fn settlement_was_interrupted(&self, attempt: &str, seq: Option<i64>) -> bool {
+        self.interrupted_attempts
+            .iter()
+            .any(|known| known == attempt)
+            || seq.is_some_and(|seq| self.interrupted_seqs.contains(&seq))
+    }
+
+    /// Close the observed turn and return the attempt that owns its outcome.
+    fn end(&mut self) -> Option<String> {
+        self.open = false;
+        self.last_attempt.take()
+    }
+
+    /// A source gap drops the observed turn context; the owning attempt is no
+    /// longer known, so a later `turn/end` uses a turn-scoped identity.
+    fn lose_context(&mut self) {
+        self.open = false;
+        self.last_attempt = None;
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 struct Watch {
     id: String,
     session: NativeSessionId,
@@ -1488,10 +1570,21 @@ struct Watch {
     history_head: Option<HistoryCursor>,
     live_revisions: HashMap<String, i64>,
     interests: Interests,
+    turn: TurnTracking,
 }
 
 fn history_cursor(sequence: i64) -> HistoryCursor {
     HistoryCursor(format!("seq:{sequence}"))
+}
+
+/// Synthetic attempt identity for a turn whose assistant attempt was never
+/// observed (for example a turn failing before its first request or a legacy
+/// `session/interrupted`). It stays non-empty and unique per turn.
+fn turn_end_attempt(event: &WireSessionEvent) -> String {
+    match event.data.get("turn").and_then(Value::as_u64) {
+        Some(turn) => format!("turn:{turn}"),
+        None => format!("turn-end:{}", event.seq),
+    }
 }
 
 impl Watch {
@@ -1524,6 +1617,7 @@ impl Watch {
                     self.projection = Projection::default();
                     self.history_head = None;
                     self.live_revisions.clear();
+                    self.turn.lose_context();
                     vec![self.gap("app-server-watch-overflow")]
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
@@ -1575,6 +1669,7 @@ impl Watch {
                 self.projection = Projection::default();
                 self.history_head = None;
                 self.live_revisions.clear();
+                self.turn.lose_context();
                 vec![self.gap("app-server-watch-gap")]
             }
             "session.event" if self.matches(&params) && self.interests.conversation => {
@@ -1594,6 +1689,9 @@ impl Watch {
                 let Some(cursor) = frame["cursor"].as_i64() else {
                     return vec![self.gap("invalid-native-watch-snapshot")];
                 };
+                // A baseline starts a fresh observation; any turn context from
+                // before it is no longer owned by this watch.
+                self.turn.reset();
                 let mut messages = Vec::new();
                 if let Some(records) = frame["records"].as_array() {
                     for record in records {
@@ -1618,6 +1716,7 @@ impl Watch {
                     if let Some((attempt, revision, updates)) = live_from_native_baseline(baseline)
                     {
                         self.live_revisions.insert(attempt.clone(), revision);
+                        self.turn.note_attempt(&attempt);
                         out.extend(updates.into_iter().map(|update| SourceEvent::Live {
                             session: self.session.clone(),
                             attempt: attempt.clone(),
@@ -1632,10 +1731,40 @@ impl Watch {
                 else {
                     return vec![self.gap("invalid-native-watch-event")];
                 };
+                let attempt_id = frame["attempt_id"]
+                    .as_str()
+                    .filter(|attempt| !attempt.is_empty());
+                let interrupted =
+                    event.kind == "assistant/message" && assistant_message_interrupted(&event.data);
                 let mut messages = self.projection.messages(&event);
+                let mut out = Vec::new();
                 if event.kind == "assistant/message" {
-                    if let Some(attempt) = frame["attempt_id"].as_str().filter(|id| !id.is_empty())
-                    {
+                    if let Some(attempt) = attempt_id {
+                        self.turn.note_attempt(attempt);
+                    }
+                    if interrupted {
+                        // An interrupted durable message is an explicit failed
+                        // attempt settlement. Report it before the partial
+                        // message so clients settle the attempt (blocking late
+                        // preview chunks) and cannot read the committed message
+                        // as a completed turn. The message stays unassociated:
+                        // the authoritative turn/end failure must still apply if
+                        // this best-effort frame is lost.
+                        self.turn.note_interrupted(attempt_id, event.seq);
+                        if self.turn.open {
+                            if let Some(attempt) = attempt_id.or(self.turn.last_attempt.as_deref())
+                            {
+                                out.push(SourceEvent::Live {
+                                    session: self.session.clone(),
+                                    attempt: attempt.to_owned(),
+                                    update: whalerein_hub::LiveUpdate::Ended {
+                                        committed: false,
+                                        committed_seq: None,
+                                    },
+                                });
+                            }
+                        }
+                    } else if let Some(attempt) = attempt_id {
                         for message in &mut messages {
                             if message.role == "assistant" {
                                 message.origin_attempt = Some(attempt.into());
@@ -1643,7 +1772,6 @@ impl Watch {
                         }
                     }
                 }
-                let mut out = Vec::new();
                 if !messages.is_empty() {
                     let cursor = history_cursor(event.seq);
                     let from = self.history_head.replace(cursor.clone());
@@ -1655,21 +1783,44 @@ impl Watch {
                     });
                 }
                 match event.kind.as_str() {
-                    "turn/start" => out.push(SourceEvent::RunPhaseChanged {
-                        session: self.session.clone(),
-                        running: true,
-                    }),
-                    "turn/end" | "session/interrupted" => out.push(SourceEvent::RunPhaseChanged {
-                        session: self.session.clone(),
-                        running: false,
-                    }),
+                    "turn/start" => {
+                        self.turn.begin();
+                        out.push(SourceEvent::RunPhaseChanged {
+                            session: self.session.clone(),
+                            running: true,
+                        });
+                    }
+                    "turn/end" | "session/interrupted" => {
+                        // The durable turn boundary is the authoritative turn
+                        // outcome. A settled attempt, an interrupted message or a
+                        // missing attempt frame cannot override its reason.
+                        let committed = turn_end_committed(&event.data);
+                        let attempt = self.turn.end().unwrap_or_else(|| turn_end_attempt(&event));
+                        out.push(SourceEvent::Live {
+                            session: self.session.clone(),
+                            attempt,
+                            update: whalerein_hub::LiveUpdate::Ended {
+                                committed,
+                                committed_seq: None,
+                            },
+                        });
+                        out.push(SourceEvent::RunPhaseChanged {
+                            session: self.session.clone(),
+                            running: false,
+                        });
+                    }
                     _ => {}
                 }
                 out
             }
             Some("assistant-stream") => {
                 let frame = &frame["frame"];
-                let Some((attempt, update)) = live_from_native_frame(frame) else {
+                let Some(attempt) = frame
+                    .get("attemptId")
+                    .and_then(Value::as_str)
+                    .filter(|attempt| !attempt.is_empty())
+                    .map(str::to_owned)
+                else {
                     return Vec::new();
                 };
                 let revision = frame["revision"].as_i64().unwrap_or_default();
@@ -1680,10 +1831,16 @@ impl Watch {
                 {
                     return Vec::new();
                 }
-                if self.live_revisions.len() >= 64 && !self.live_revisions.contains_key(&attempt) {
-                    self.live_revisions.clear();
+                if frame.get("type").and_then(Value::as_str) == Some("end") {
+                    self.remember_live_revision(&attempt, revision);
+                    self.turn.note_attempt(&attempt);
+                    return self.project_attempt_end(&attempt, frame);
                 }
-                self.live_revisions.insert(attempt.clone(), revision);
+                let Some((_, update)) = live_from_native_frame(frame) else {
+                    return Vec::new();
+                };
+                self.remember_live_revision(&attempt, revision);
+                self.turn.note_attempt(&attempt);
                 vec![SourceEvent::Live {
                     session: self.session.clone(),
                     attempt,
@@ -1692,6 +1849,51 @@ impl Watch {
             }
             _ => Vec::new(),
         }
+    }
+
+    fn remember_live_revision(&mut self, attempt: &str, revision: i64) {
+        if self.live_revisions.len() >= 64 && !self.live_revisions.contains_key(attempt) {
+            self.live_revisions.clear();
+        }
+        self.live_revisions.insert(attempt.to_owned(), revision);
+    }
+
+    /// Project one settled attempt end. Only an uninterrupted committed
+    /// `assistant/message` is an attempt success; `assistant/attempt` can be
+    /// retried inside the same turn and the turn boundary stays authoritative
+    /// for failed, interrupted and unrecognized settlements.
+    fn project_attempt_end(&mut self, attempt: &str, frame: &Value) -> Vec<SourceEvent> {
+        let Some(end) = attempt_end(frame) else {
+            return Vec::new();
+        };
+        if !self.turn.open {
+            // The turn boundary owns the outcome. An end frame outside an
+            // observed open turn (watch joined mid-turn, source gap, or a
+            // delayed frame after the boundary) must not end or contradict it.
+            return Vec::new();
+        }
+        let update = match end {
+            AttemptEnd::Message { seq } => {
+                if self.turn.settlement_was_interrupted(attempt, seq) {
+                    return Vec::new();
+                }
+                whalerein_hub::LiveUpdate::Ended {
+                    committed: true,
+                    committed_seq: seq,
+                }
+            }
+            // The durable settlement could not be committed; the turn fails.
+            AttemptEnd::Abandoned => whalerein_hub::LiveUpdate::Ended {
+                committed: false,
+                committed_seq: None,
+            },
+            AttemptEnd::Attempt | AttemptEnd::Unknown => return Vec::new(),
+        };
+        vec![SourceEvent::Live {
+            session: self.session.clone(),
+            attempt: attempt.to_owned(),
+            update,
+        }]
     }
 
     fn gap(&self, reason: &str) -> SourceEvent {
@@ -1975,6 +2177,7 @@ mod tests {
             projection: Projection::default(),
             history_head: None,
             live_revisions: HashMap::new(),
+            turn: TurnTracking::default(),
             interests: Interests {
                 conversation: true,
                 questions: false,
@@ -2021,6 +2224,7 @@ mod tests {
             projection: Projection::default(),
             history_head: None,
             live_revisions: HashMap::new(),
+            turn: TurnTracking::default(),
             interests: Interests {
                 conversation: true,
                 questions: false,
@@ -2107,6 +2311,7 @@ mod tests {
             projection: Projection::default(),
             history_head: None,
             live_revisions: HashMap::new(),
+            turn: TurnTracking::default(),
             interests: Interests {
                 conversation: true,
                 questions: false,
@@ -2210,6 +2415,7 @@ mod tests {
             projection: Projection::default(),
             history_head: None,
             live_revisions: HashMap::new(),
+            turn: TurnTracking::default(),
             interests: Interests {
                 conversation: true,
                 questions: false,
@@ -2325,5 +2531,770 @@ mod tests {
         rpc.close();
         let _ = watch_task.await;
         let _ = server_task.await;
+    }
+
+    fn streaming_watch() -> Watch {
+        Watch {
+            id: "watch".into(),
+            session: NativeSessionId("session".into()),
+            scope: "scope".into(),
+            approval_id: None,
+            projection: Projection::default(),
+            history_head: None,
+            live_revisions: HashMap::new(),
+            turn: TurnTracking::default(),
+            interests: Interests {
+                conversation: true,
+                questions: false,
+                approvals: false,
+            },
+        }
+    }
+
+    fn snapshot_frame(cursor: i64) -> Value {
+        json!({"type": "snapshot", "cursor": cursor, "records": []})
+    }
+
+    fn native_event(kind: &str, seq: i64, data: Value) -> Value {
+        json!({"type": "event", "event": {"type": kind, "seq": seq, "data": data}})
+    }
+
+    fn assistant_start(attempt: &str, revision: i64) -> Value {
+        json!({"type": "assistant-stream", "frame": {
+            "type": "start", "attemptId": attempt, "revision": revision, "turn": 1, "step": 1
+        }})
+    }
+
+    fn assistant_chunk(attempt: &str, revision: i64, index: i64, text: &str) -> Value {
+        json!({"type": "assistant-stream", "frame": {
+            "type": "chunk", "attemptId": attempt, "revision": revision, "index": index,
+            "chunk": {"type": "text-delta", "index": index, "text": text}
+        }})
+    }
+
+    fn assistant_end(attempt: &str, revision: i64, outcome: Value) -> Value {
+        json!({"type": "assistant-stream", "frame": {
+            "type": "end", "attemptId": attempt, "revision": revision, "index": 1,
+            "outcome": outcome
+        }})
+    }
+
+    fn committed_message(
+        seq: i64,
+        attempt_id: &str,
+        message_id: &str,
+        text: &str,
+        interrupted: bool,
+    ) -> Value {
+        let mut data = json!({
+            "turn": 1,
+            "step": 1,
+            "message": {
+                "id": message_id,
+                "content": [{"type": "text", "text": text}],
+            },
+        });
+        if interrupted {
+            data["interrupted"] = json!(true);
+        }
+        json!({
+            "type": "event",
+            "attempt_id": attempt_id,
+            "event": {"type": "assistant/message", "seq": seq, "data": data},
+        })
+    }
+
+    fn follow_all(watch: &mut Watch, frames: &[Value]) -> Vec<SourceEvent> {
+        let mut events = Vec::new();
+        for frame in frames {
+            events.extend(watch.follow(frame));
+        }
+        events
+    }
+
+    fn ended_outcomes(events: &[SourceEvent]) -> Vec<(String, bool)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                SourceEvent::Live {
+                    attempt,
+                    update: whalerein_hub::LiveUpdate::Ended { committed, .. },
+                    ..
+                } => Some((attempt.clone(), *committed)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn run_phases(events: &[SourceEvent]) -> Vec<bool> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                SourceEvent::RunPhaseChanged { running, .. } => Some(*running),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Whether the final two events are the authoritative turn outcome and the
+    /// run-phase transition that follows it.
+    fn ends_with_turn_outcome(events: &[SourceEvent], committed: bool) -> bool {
+        let mut tail = events.iter().rev();
+        let Some(SourceEvent::RunPhaseChanged { running: false, .. }) = tail.next() else {
+            return false;
+        };
+        matches!(
+            tail.next(),
+            Some(SourceEvent::Live {
+                update: whalerein_hub::LiveUpdate::Ended { committed: seen, .. },
+                ..
+            }) if *seen == committed
+        )
+    }
+
+    fn message_origin(events: &[SourceEvent], message_id: &str) -> Option<Option<String>> {
+        events.iter().find_map(|event| match event {
+            SourceEvent::HistoryBatch { messages, .. } => messages
+                .iter()
+                .find(|message| message.message_id == message_id)
+                .map(|message| message.origin_attempt.clone()),
+            _ => None,
+        })
+    }
+
+    /// A failed DSH turn settles `assistant/attempt` and ends with a `turn/end`
+    /// error. The durable attempt settlement only proves the attempt failed;
+    /// `turn/end` is the authoritative turn outcome and must not be reported as
+    /// completed.
+    #[test]
+    fn failed_turn_reports_a_failed_outcome_before_the_run_phase_ends() {
+        let mut watch = streaming_watch();
+        let events = follow_all(
+            &mut watch,
+            &[
+                snapshot_frame(1),
+                native_event("turn/start", 2, json!({"turn": 1})),
+                assistant_start("attempt-1", 1),
+                assistant_chunk("attempt-1", 2, 0, "partial"),
+                native_event("assistant/attempt", 3, json!({"turn": 1, "step": 1})),
+                assistant_end(
+                    "attempt-1",
+                    3,
+                    json!({"kind": "committed", "eventType": "assistant/attempt", "seq": 3}),
+                ),
+                native_event(
+                    "turn/end",
+                    4,
+                    json!({"turn": 1, "reason": {"kind": "error", "error": {"message": "provider unavailable", "code": "UNKNOWN"}}}),
+                ),
+            ],
+        );
+        assert_eq!(
+            ended_outcomes(&events),
+            vec![("attempt-1".to_string(), false)],
+            "an assistant/attempt settlement is not a committed turn; only turn/end reports the failure: {events:?}"
+        );
+        assert!(
+            ends_with_turn_outcome(&events, false),
+            "the failed turn outcome must immediately precede RunPhaseChanged(false): {events:?}"
+        );
+        assert_eq!(run_phases(&events), vec![true, false]);
+    }
+
+    /// A cancelled DSH turn commits the partial assistant message with
+    /// `interrupted: true` and then ends with `turn/end` reason `aborted`.
+    /// Neither the interrupted message settlement nor its stream `end` frame is
+    /// a completed turn. The attempt must stay unassociated so Core's
+    /// authoritative turn/end failure is not dropped as stale, and the
+    /// interrupted settlement reports itself before the partial message.
+    #[test]
+    fn interrupted_partial_message_is_not_reported_as_a_completed_turn() {
+        let mut watch = streaming_watch();
+        let events = follow_all(
+            &mut watch,
+            &[
+                snapshot_frame(1),
+                native_event("turn/start", 2, json!({"turn": 1})),
+                assistant_start("attempt-1", 1),
+                assistant_chunk("attempt-1", 2, 0, "partial "),
+                committed_message(3, "attempt-1", "a-interrupted", "partial ", true),
+                assistant_end(
+                    "attempt-1",
+                    3,
+                    json!({"kind": "committed", "eventType": "assistant/message", "seq": 3}),
+                ),
+                native_event(
+                    "turn/end",
+                    4,
+                    json!({"turn": 1, "reason": {"kind": "aborted", "reason": {"kind": "user"}}}),
+                ),
+            ],
+        );
+        assert_eq!(
+            message_origin(&events, "a-interrupted"),
+            Some(None),
+            "an interrupted message must not claim the attempt as a completed settlement: {events:?}"
+        );
+        assert_eq!(
+            ended_outcomes(&events),
+            vec![
+                ("attempt-1".to_string(), false),
+                ("attempt-1".to_string(), false)
+            ],
+            "the interrupted settlement and the turn end are both non-committed: {events:?}"
+        );
+        let interrupted_settlement = events
+            .iter()
+            .position(|event| {
+                matches!(
+                    event,
+                    SourceEvent::Live {
+                        update: whalerein_hub::LiveUpdate::Ended {
+                            committed: false,
+                            ..
+                        },
+                        ..
+                    }
+                )
+            })
+            .expect("interrupted settlement");
+        let partial_message = events
+            .iter()
+            .position(|event| {
+                matches!(event, SourceEvent::HistoryBatch { messages, .. } if messages
+                .iter()
+                .any(|message| message.message_id == "a-interrupted"))
+            })
+            .expect("partial message batch");
+        assert!(
+            interrupted_settlement < partial_message,
+            "the interrupted settlement must clear the attempt before the partial message commits: {events:?}"
+        );
+        assert!(ends_with_turn_outcome(&events, false), "{events:?}");
+        assert_eq!(run_phases(&events), vec![true, false]);
+    }
+
+    /// A turn can fail before its first LLM request starts, so no
+    /// assistant-stream `end` frame exists. `turn/end` still has to produce a
+    /// non-committed turn outcome before the run phase ends.
+    #[test]
+    fn an_error_before_the_first_attempt_still_ends_as_failed() {
+        let mut watch = streaming_watch();
+        let events = follow_all(
+            &mut watch,
+            &[
+                snapshot_frame(1),
+                native_event("turn/start", 2, json!({"turn": 1})),
+                native_event(
+                    "turn/end",
+                    3,
+                    json!({"turn": 1, "reason": {"kind": "error", "error": {"message": "model unavailable", "code": "UNKNOWN"}}}),
+                ),
+            ],
+        );
+        assert_eq!(
+            ended_outcomes(&events),
+            vec![("turn:1".to_string(), false)],
+            "a turn that fails before any assistant attempt still needs a non-committed turn outcome: {events:?}"
+        );
+        assert!(ends_with_turn_outcome(&events, false), "{events:?}");
+        assert_eq!(run_phases(&events), vec![true, false]);
+    }
+
+    /// A turn that completes without an assistant attempt (for example an
+    /// admitted turn with no model request) still reports its completed
+    /// outcome at the turn boundary.
+    #[test]
+    fn a_completed_turn_reports_its_outcome_at_the_turn_boundary() {
+        let mut watch = streaming_watch();
+        let events = follow_all(
+            &mut watch,
+            &[
+                snapshot_frame(1),
+                native_event("turn/start", 2, json!({"turn": 1})),
+                native_event(
+                    "turn/end",
+                    3,
+                    json!({"turn": 1, "reason": {"kind": "completed"}}),
+                ),
+            ],
+        );
+        assert_eq!(ended_outcomes(&events), vec![("turn:1".to_string(), true)]);
+        assert!(ends_with_turn_outcome(&events, true), "{events:?}");
+        assert_eq!(run_phases(&events), vec![true, false]);
+    }
+
+    /// A normal completed message keeps its attempt association and must not
+    /// regress to a failed outcome.
+    #[test]
+    fn a_completed_message_keeps_its_attempt_association_and_ends_committed() {
+        let mut watch = streaming_watch();
+        let events = follow_all(
+            &mut watch,
+            &[
+                snapshot_frame(1),
+                native_event("turn/start", 2, json!({"turn": 1})),
+                assistant_start("attempt-1", 1),
+                assistant_chunk("attempt-1", 2, 0, "answer"),
+                committed_message(3, "attempt-1", "a-done", "answer", false),
+                assistant_end(
+                    "attempt-1",
+                    3,
+                    json!({"kind": "committed", "eventType": "assistant/message", "seq": 3}),
+                ),
+                native_event(
+                    "turn/end",
+                    4,
+                    json!({"turn": 1, "reason": {"kind": "completed"}}),
+                ),
+            ],
+        );
+        assert_eq!(
+            message_origin(&events, "a-done"),
+            Some(Some("attempt-1".to_string())),
+            "a completed message still associates its attempt: {events:?}"
+        );
+        assert!(
+            ended_outcomes(&events)
+                .iter()
+                .all(|(_, committed)| *committed),
+            "no non-committed attempt outcome may be emitted: {events:?}"
+        );
+        assert!(ends_with_turn_outcome(&events, true), "{events:?}");
+        assert_eq!(run_phases(&events), vec![true, false]);
+    }
+
+    /// The stream `end` frame can precede the durable `assistant/message` when
+    /// the plugin cannot join them. Even then the turn boundary must be the
+    /// final outcome, immediately before the run phase ends.
+    #[test]
+    fn a_late_assistant_message_still_gets_a_turn_end_outcome_after_it() {
+        let mut watch = streaming_watch();
+        let events = follow_all(
+            &mut watch,
+            &[
+                snapshot_frame(1),
+                native_event("turn/start", 2, json!({"turn": 1})),
+                assistant_start("attempt-1", 1),
+                assistant_chunk("attempt-1", 2, 0, "answer"),
+                assistant_end(
+                    "attempt-1",
+                    3,
+                    json!({"kind": "committed", "eventType": "assistant/message", "seq": 3}),
+                ),
+                committed_message(3, "attempt-1", "a-done", "answer", false),
+                native_event(
+                    "turn/end",
+                    4,
+                    json!({"turn": 1, "reason": {"kind": "completed"}}),
+                ),
+            ],
+        );
+        assert_eq!(
+            message_origin(&events, "a-done"),
+            Some(Some("attempt-1".to_string())),
+            "{events:?}"
+        );
+        assert!(ends_with_turn_outcome(&events, true), "{events:?}");
+        assert_eq!(run_phases(&events), vec![true, false]);
+    }
+
+    /// A delayed settlement frame for an interrupted attempt arrives after the
+    /// authoritative turn boundary. It must not emit a completed attempt after
+    /// RunPhaseChanged(false), which would contradict the failed turn.
+    #[test]
+    fn a_delayed_interrupted_stream_end_cannot_override_the_turn_failure() {
+        let mut watch = streaming_watch();
+        let events = follow_all(
+            &mut watch,
+            &[
+                snapshot_frame(1),
+                native_event("turn/start", 2, json!({"turn": 1})),
+                assistant_start("attempt-1", 1),
+                assistant_chunk("attempt-1", 2, 0, "partial "),
+                committed_message(3, "attempt-1", "a-interrupted", "partial ", true),
+                native_event(
+                    "turn/end",
+                    4,
+                    json!({"turn": 1, "reason": {"kind": "aborted", "reason": {"kind": "user"}}}),
+                ),
+                assistant_end(
+                    "attempt-1",
+                    3,
+                    json!({"kind": "committed", "eventType": "assistant/message", "seq": 3}),
+                ),
+            ],
+        );
+        assert_eq!(
+            ended_outcomes(&events),
+            vec![
+                ("attempt-1".to_string(), false),
+                ("attempt-1".to_string(), false)
+            ],
+            "a delayed stream end must not emit a completed attempt after the turn ended: {events:?}"
+        );
+        let run_phase = events
+            .iter()
+            .position(|event| matches!(event, SourceEvent::RunPhaseChanged { running: false, .. }))
+            .expect("run phase end");
+        assert_eq!(
+            run_phase,
+            events.len() - 1,
+            "nothing may follow the authoritative turn boundary: {events:?}"
+        );
+    }
+
+    /// The plugin flushes an interrupted message without `attempt_id` when its
+    /// settlement hold expires. The durable message sequence still correlates
+    /// the stream `end`, so the partial settlement must not claim success.
+    #[test]
+    fn an_interrupted_message_without_attempt_id_still_suppresses_its_stream_end() {
+        let mut watch = streaming_watch();
+        let events = follow_all(
+            &mut watch,
+            &[
+                snapshot_frame(1),
+                native_event("turn/start", 2, json!({"turn": 1})),
+                assistant_start("attempt-1", 1),
+                assistant_chunk("attempt-1", 2, 0, "partial "),
+                json!({"type": "event", "event": {
+                    "type": "assistant/message", "seq": 3,
+                    "data": {
+                        "turn": 1, "step": 1, "interrupted": true,
+                        "message": {"id": "a-interrupted", "content": [{"type": "text", "text": "partial "}]}
+                    }
+                }}),
+                assistant_end(
+                    "attempt-1",
+                    3,
+                    json!({"kind": "committed", "eventType": "assistant/message", "seq": 3}),
+                ),
+                native_event(
+                    "turn/end",
+                    4,
+                    json!({"turn": 1, "reason": {"kind": "aborted", "reason": {"kind": "user"}}}),
+                ),
+            ],
+        );
+        assert_eq!(
+            message_origin(&events, "a-interrupted"),
+            Some(None),
+            "the unjoined interrupted message must stay unassociated: {events:?}"
+        );
+        assert_eq!(
+            ended_outcomes(&events),
+            vec![
+                ("attempt-1".to_string(), false),
+                ("attempt-1".to_string(), false)
+            ],
+            "the stream end correlated only by sequence must not emit committed: {events:?}"
+        );
+        assert!(ends_with_turn_outcome(&events, false), "{events:?}");
+    }
+
+    /// A failed first attempt that DSH retries inside the same turn is not a
+    /// failed turn. Its `assistant/attempt` settlement must not be emitted as
+    /// an attempt outcome, and the retried turn ends with one committed
+    /// outcome at the turn boundary.
+    #[test]
+    fn a_retried_failed_attempt_does_not_emit_a_failed_turn_outcome() {
+        let mut watch = streaming_watch();
+        let events = follow_all(
+            &mut watch,
+            &[
+                snapshot_frame(1),
+                native_event("turn/start", 2, json!({"turn": 1})),
+                assistant_start("attempt-1", 1),
+                assistant_chunk("attempt-1", 2, 0, "first try"),
+                native_event("assistant/attempt", 3, json!({"turn": 1, "step": 1})),
+                assistant_end(
+                    "attempt-1",
+                    3,
+                    json!({"kind": "committed", "eventType": "assistant/attempt", "seq": 3}),
+                ),
+                native_event(
+                    "llm/retry",
+                    4,
+                    json!({"retryId": "retry-1", "turn": 1, "step": 1}),
+                ),
+                assistant_start("attempt-2", 1),
+                assistant_chunk("attempt-2", 2, 0, "second try"),
+                committed_message(5, "attempt-2", "a-retry", "second try", false),
+                assistant_end(
+                    "attempt-2",
+                    3,
+                    json!({"kind": "committed", "eventType": "assistant/message", "seq": 5}),
+                ),
+                native_event(
+                    "turn/end",
+                    6,
+                    json!({"turn": 1, "reason": {"kind": "completed"}}),
+                ),
+            ],
+        );
+        let ended = ended_outcomes(&events);
+        assert!(
+            ended
+                .iter()
+                .all(|(attempt, committed)| attempt != "attempt-1" && *committed),
+            "the failed attempt that was retried must not emit an attempt outcome: {ended:?}"
+        );
+        assert!(ends_with_turn_outcome(&events, true), "{events:?}");
+        assert_eq!(run_phases(&events), vec![true, false]);
+    }
+
+    /// `abandoned` means the attempt could not commit its durable settlement;
+    /// it is a failure, and the following authoritative `turn/end` error keeps
+    /// the turn failed.
+    #[test]
+    fn an_abandoned_attempt_settlement_is_failed_and_turn_end_stays_authoritative() {
+        let mut watch = streaming_watch();
+        let events = follow_all(
+            &mut watch,
+            &[
+                snapshot_frame(1),
+                native_event("turn/start", 2, json!({"turn": 1})),
+                assistant_start("attempt-1", 1),
+                assistant_chunk("attempt-1", 2, 0, "partial"),
+                assistant_end("attempt-1", 3, json!({"kind": "abandoned"})),
+                native_event(
+                    "turn/end",
+                    4,
+                    json!({"turn": 1, "reason": {"kind": "error", "error": {"message": "durable append failed", "code": "UNKNOWN"}}}),
+                ),
+            ],
+        );
+        assert_eq!(
+            ended_outcomes(&events),
+            vec![
+                ("attempt-1".to_string(), false),
+                ("attempt-1".to_string(), false)
+            ],
+            "the abandoned settlement and the authoritative turn end are both non-committed: {events:?}"
+        );
+        assert!(ends_with_turn_outcome(&events, false), "{events:?}");
+    }
+
+    /// A reason kind this adapter does not recognize is not proof of
+    /// completion. `turn/end` is merge-extensible, so unknown reasons must fail
+    /// closed instead of surfacing as completed.
+    #[test]
+    fn an_unknown_turn_end_reason_does_not_claim_completion() {
+        let mut watch = streaming_watch();
+        let events = follow_all(
+            &mut watch,
+            &[
+                snapshot_frame(1),
+                native_event("turn/start", 2, json!({"turn": 1})),
+                native_event(
+                    "turn/end",
+                    3,
+                    json!({"turn": 1, "reason": {"kind": "plugin-extended"}}),
+                ),
+            ],
+        );
+        assert_eq!(ended_outcomes(&events), vec![("turn:1".to_string(), false)]);
+        assert!(ends_with_turn_outcome(&events, false), "{events:?}");
+    }
+
+    /// An `end` frame whose durable settlement type is not understood proves
+    /// neither attempt success nor failure. It must not emit an outcome; the
+    /// turn boundary decides.
+    #[test]
+    fn an_unrecognized_settlement_type_waits_for_the_turn_boundary() {
+        let mut watch = streaming_watch();
+        let events = follow_all(
+            &mut watch,
+            &[
+                snapshot_frame(1),
+                native_event("turn/start", 2, json!({"turn": 1})),
+                assistant_start("attempt-1", 1),
+                assistant_chunk("attempt-1", 2, 0, "answer"),
+                assistant_end(
+                    "attempt-1",
+                    3,
+                    json!({"kind": "committed", "eventType": "assistant/future", "seq": 3}),
+                ),
+                native_event(
+                    "turn/end",
+                    4,
+                    json!({"turn": 1, "reason": {"kind": "error", "error": {"message": "future failure", "code": "UNKNOWN"}}}),
+                ),
+            ],
+        );
+        assert_eq!(
+            ended_outcomes(&events),
+            vec![("attempt-1".to_string(), false)],
+            "an unrecognized settlement must defer to the authoritative turn end: {events:?}"
+        );
+        assert!(ends_with_turn_outcome(&events, false), "{events:?}");
+    }
+
+    /// A watch can join a turn after `turn/start`. The attempt end must not be
+    /// emitted without an observed open turn, but the turn end still uses the
+    /// observed attempt identity and reports the failure.
+    #[test]
+    fn a_failed_turn_observed_mid_turn_still_uses_the_last_attempt_identity() {
+        let mut watch = streaming_watch();
+        let events = follow_all(
+            &mut watch,
+            &[
+                snapshot_frame(1),
+                assistant_start("attempt-1", 1),
+                assistant_chunk("attempt-1", 2, 0, "partial"),
+                assistant_end(
+                    "attempt-1",
+                    3,
+                    json!({"kind": "committed", "eventType": "assistant/attempt", "seq": 3}),
+                ),
+                native_event(
+                    "turn/end",
+                    4,
+                    json!({"turn": 1, "reason": {"kind": "error", "error": {"message": "provider unavailable", "code": "UNKNOWN"}}}),
+                ),
+            ],
+        );
+        assert_eq!(
+            ended_outcomes(&events),
+            vec![("attempt-1".to_string(), false)],
+            "the turn outcome belongs to the attempt that owned the preview: {events:?}"
+        );
+        assert!(ends_with_turn_outcome(&events, false), "{events:?}");
+    }
+
+    /// A source gap may have hidden the turn's attempts. The stale attempt
+    /// identity must not be reused; the turn boundary still reports its
+    /// outcome under a turn-scoped identity.
+    #[test]
+    fn a_source_gap_drops_the_abandoned_turn_context() {
+        let mut watch = streaming_watch();
+        let mut events = follow_all(
+            &mut watch,
+            &[
+                snapshot_frame(1),
+                native_event("turn/start", 2, json!({"turn": 1})),
+                assistant_start("attempt-1", 1),
+            ],
+        );
+        events.extend(watch.project(Notification {
+            method: "session.gap".into(),
+            params: json!({
+                "watch_id": "watch", "session_id": "session", "latest_seq": 2, "reason": "overflow"
+            }),
+        }));
+        events.extend(watch.follow(&native_event(
+            "turn/end",
+            4,
+            json!({"turn": 1, "reason": {"kind": "error", "error": {"message": "provider unavailable", "code": "UNKNOWN"}}}),
+        )));
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                SourceEvent::Gap { ref reason, .. } if reason == "app-server-watch-gap"
+            )),
+            "the gap must be reported: {events:?}"
+        );
+        assert_eq!(
+            ended_outcomes(&events),
+            vec![("turn:1".to_string(), false)],
+            "a stale pre-gap attempt identity must not be reported for the turn end: {events:?}"
+        );
+        assert!(ends_with_turn_outcome(&events, false), "{events:?}");
+    }
+
+    /// The legacy `session/interrupted` event also ends the run phase and has
+    /// no completion proof. It must not become a completed turn.
+    #[test]
+    fn a_legacy_session_interruption_is_not_a_completed_turn() {
+        let mut watch = streaming_watch();
+        let events = follow_all(
+            &mut watch,
+            &[
+                snapshot_frame(1),
+                native_event("turn/start", 2, json!({"turn": 1})),
+                native_event("session/interrupted", 3, json!({})),
+            ],
+        );
+        assert_eq!(
+            ended_outcomes(&events),
+            vec![("turn-end:3".to_string(), false)]
+        );
+        assert!(ends_with_turn_outcome(&events, false), "{events:?}");
+    }
+
+    /// A turn whose last step failed after an earlier committed step must still
+    /// end failed: the turn boundary outcome is emitted after the committed
+    /// step's outcome and overrides it.
+    #[test]
+    fn a_failure_after_a_committed_step_still_ends_the_turn_failed() {
+        let mut watch = streaming_watch();
+        let events = follow_all(
+            &mut watch,
+            &[
+                snapshot_frame(1),
+                native_event("turn/start", 2, json!({"turn": 1})),
+                assistant_start("attempt-1", 1),
+                assistant_chunk("attempt-1", 2, 0, "checking"),
+                committed_message(3, "attempt-1", "a-step", "checking", false),
+                assistant_end(
+                    "attempt-1",
+                    3,
+                    json!({"kind": "committed", "eventType": "assistant/message", "seq": 3}),
+                ),
+                native_event(
+                    "turn/end",
+                    4,
+                    json!({"turn": 1, "reason": {"kind": "error", "error": {"message": "tool step failed", "code": "UNKNOWN"}}}),
+                ),
+            ],
+        );
+        assert!(
+            ends_with_turn_outcome(&events, false),
+            "the failed turn boundary overrides the earlier committed step: {events:?}"
+        );
+    }
+
+    /// `max-tokens` is a committed answer at the output ceiling: the existing
+    /// MaxOutput notice still projects, and the turn boundary reports the
+    /// completed outcome after that notice.
+    #[test]
+    fn a_max_tokens_turn_ends_committed_after_its_notice() {
+        let mut watch = streaming_watch();
+        let events = follow_all(
+            &mut watch,
+            &[
+                snapshot_frame(1),
+                native_event("turn/start", 2, json!({"turn": 1})),
+                assistant_start("attempt-1", 1),
+                assistant_chunk("attempt-1", 2, 0, "truncated answer"),
+                committed_message(3, "attempt-1", "a-max", "truncated answer", false),
+                assistant_end(
+                    "attempt-1",
+                    3,
+                    json!({"kind": "committed", "eventType": "assistant/message", "seq": 3}),
+                ),
+                native_event(
+                    "turn/end",
+                    4,
+                    json!({"turn": 1, "reason": {"kind": "max-tokens"}}),
+                ),
+            ],
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                SourceEvent::HistoryBatch { messages, .. } if messages.iter().any(|message| message
+                    .blocks
+                    .iter()
+                    .any(|block| matches!(
+                        block,
+                        whalerein_hub::HistoryBlock::Notice(notice)
+                            if notice.category == whalerein_hub::NoticeCategory::MaxOutput
+                    )))
+            )),
+            "the max output notice must still project: {events:?}"
+        );
+        assert!(ends_with_turn_outcome(&events, true), "{events:?}");
+        assert_eq!(run_phases(&events), vec![true, false]);
     }
 }

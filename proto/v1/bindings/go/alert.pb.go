@@ -98,8 +98,10 @@ type SessionAlertSignal struct {
 	// transition and unique per transition.
 	EventId string            `protobuf:"bytes,3,opt,name=event_id,json=eventId,proto3" json:"event_id,omitempty"`
 	Phase   SessionAlertPhase `protobuf:"varint,4,opt,name=phase,proto3,enum=whalerein.v1.SessionAlertPhase" json:"phase,omitempty"`
-	// Number of pending approvals or questions for the attention phases and
-	// zero otherwise.
+	// Number of pending, unexpired approval items or question items for the
+	// attention phases (a multi-question native request contributes one item per
+	// question), and zero otherwise. A client projection that counts answerable
+	// question batches may therefore differ for a multi-question batch.
 	PendingCount    uint32 `protobuf:"varint,5,opt,name=pending_count,json=pendingCount,proto3" json:"pending_count,omitempty"`
 	TimestampUnixMs int64  `protobuf:"varint,6,opt,name=timestamp_unix_ms,json=timestampUnixMs,proto3" json:"timestamp_unix_ms,omitempty"`
 	// Required relay epoch; must equal RELAY_EPOCH_V6 (6). Access rejects a

@@ -67,12 +67,15 @@ func waitHostConnections(t *testing.T, server *ws.Server, want int) []store.Scop
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
 	for {
-		connections := server.Registry().HostConnections("h1")
-		if len(connections) == want {
-			return connections
+		hosts, _ := server.Registry().Counts()
+		if hosts == want {
+			connections := server.Registry().HostConnections("h1")
+			if len(connections) == want {
+				return connections
+			}
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("host connections = %d, want %d", len(connections), want)
+			t.Fatalf("host connections = %d, want %d", hosts, want)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}

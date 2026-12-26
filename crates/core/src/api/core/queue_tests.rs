@@ -33,9 +33,10 @@ async fn pending_queue_rejects_a_scope_mismatch_and_an_unexpected_payload() {
         .pending_queue(&key("host-1", "session-1"))
         .await
         .unwrap_err();
-    assert!(
-        matches!(error, CoreError::Internal(ref message) if message.contains("invalid pending queue response")),
-        "unexpected scope error: {error:?}"
+    assert_eq!(
+        error.code(),
+        "security_error",
+        "a queue naming another session is a scope error: {error}"
     );
 
     access.host.lock().unwrap().pending_queue_session_override = None;
@@ -44,10 +45,13 @@ async fn pending_queue_rejects_a_scope_mismatch_and_an_unexpected_payload() {
         .pending_queue(&key("host-1", "session-1"))
         .await
         .unwrap_err();
-    assert!(
-        matches!(error, CoreError::Internal(ref message) if message.contains("invalid pending queue response")),
-        "unexpected payload error: {error:?}"
+    assert_eq!(
+        error.code(),
+        "protocol_version_incompatible",
+        "an unrelated payload is a protocol mismatch: {error}"
     );
+    assert_eq!(error.exit_code(), 9);
+    assert_eq!(error.action(), "upgrade");
 }
 
 #[tokio::test]

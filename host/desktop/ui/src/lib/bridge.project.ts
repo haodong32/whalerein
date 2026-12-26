@@ -201,38 +201,58 @@ export function timestamp(value: unknown): number | null {
   return Math.trunc(number);
 }
 
+// Rust's shared endpoint grammar trims Unicode White_Space (`str::trim`) and
+// rejects Unicode Cc controls (`char::is_control`) and White_Space
+// (`char::is_whitespace`). JavaScript `\s` and `trim()` differ (matching U+FEFF
+// and missing U+0085/C1 controls), so use Unicode property classes explicitly.
+const RUST_EDGE_WHITESPACE = /^\p{White_Space}+|\p{White_Space}+$/gu;
+const RUST_FORBIDDEN_URL_CHAR = /[\p{Cc}\p{White_Space}]/u;
 const URL_AUTHORITY = /^[a-z][a-z0-9+.-]*:\/\/([^/?#]*)/i;
+// `MAX_ENDPOINT_URL_BYTES` in crates/endpoint counts UTF-8 bytes, not UTF-16 code units.
+const MAX_URL_BYTES = 2048;
+const UTF8 = new TextEncoder();
 
-function hasExplicitAuthority(value: string): boolean {
+/**
+ * Trim only Unicode White_Space, matching Rust `str::trim`.
+ * Shared with `bridge.mock.ts` so its browser enrollment parser trims alike.
+ */
+export function trimRustWhitespace(value: string): string {
+  return value.replace(RUST_EDGE_WHITESPACE, '');
+}
+
+/**
+ * Shared pre-parse validation for endpoint URLs matching Rust's grammar:
+ * rejects empty/overlong values, control/whitespace characters, missing or
+ * empty-port authorities (`host:`), credentials, and invalid ports.
+ */
+function parseEndpointUrl(value: string, maxBytes?: number): URL | null {
+  if (!value || (maxBytes !== undefined && UTF8.encode(value).length > maxBytes)) return null;
+  if (RUST_FORBIDDEN_URL_CHAR.test(value)) return null;
   const authority = URL_AUTHORITY.exec(value)?.[1];
-  if (!authority || authority.startsWith(':')) return false;
-  return !/[\\\s\u0000-\u001f\u007f]/.test(authority);
+  if (
+    !authority ||
+    authority.startsWith(':') ||
+    authority.endsWith(':') ||
+    authority.includes('\\')
+  ) {
+    return null;
+  }
+  try {
+    const url = new URL(value);
+    if (url.username || url.password || (url.port !== '' && !isRelayPort(url.port))) return null;
+    return url;
+  } catch {
+    return null;
+  }
 }
 
 function safeHttpUrl(raw: unknown): string {
   if (typeof raw !== 'string') return '';
-  const value = raw.trim();
-  if (!value || value.length > 2048) return '';
-  // Reject literal whitespace and control characters before WHATWG parsing
-  // can drop or percent-encode them. Rust's external-URL validator does the
-  // same, so both sides accept the same endpoint strings.
-  if (/[\s\u0000-\u001f\u007f]/.test(value)) return '';
-  // `new URL('https:///path')` treats `path` as the host; require the raw
-  // authority to be present before parsing so both runtimes agree.
-  if (!hasExplicitAuthority(value)) return '';
-  try {
-    const url = new URL(value);
-    if (
-      (url.protocol === 'https:' || (url.protocol === 'http:' && url.hostname === '127.0.0.1')) &&
-      !url.username &&
-      !url.password &&
-      (url.port === '' || isRelayPort(url.port))
-    )
-      return url.toString();
-  } catch {
-    // An unusable sign-in URL is dropped instead of rendered.
-  }
-  return '';
+  const url = parseEndpointUrl(trimRustWhitespace(raw), MAX_URL_BYTES);
+  if (!url) return '';
+  return url.protocol === 'https:' || (url.protocol === 'http:' && url.hostname === '127.0.0.1')
+    ? url.toString()
+    : '';
 }
 
 /**
@@ -240,22 +260,16 @@ function safeHttpUrl(raw: unknown): string {
  * fragment. The self-hosted server is named by this value in copy, so it must
  * round-trip through the same normalization the Rust validator applies.
  */
-function safeOrigin(raw: unknown): string {
+export function safeOrigin(raw: unknown): string {
   if (typeof raw !== 'string') return '';
-  const value = raw.trim();
-  if (!value || value.length > 2048) return '';
-  if (/[\s\u0000-\u001f\u007f]/.test(value)) return '';
-  if (!hasExplicitAuthority(value)) return '';
-  try {
-    const url = new URL(value);
-    if (url.protocol !== 'http:' && url.protocol !== 'https:') return '';
-    if (url.username || url.password) return '';
-    if (url.pathname !== '' && url.pathname !== '/') return '';
-    if (url.search || url.hash) return '';
-    return `${url.protocol}//${url.host}`;
-  } catch {
-    return '';
-  }
+  const value = trimRustWhitespace(raw);
+  // WHATWG `new URL` erases a present-but-empty `?` or `#` from `search`/`hash`.
+  if (value.includes('?') || value.includes('#')) return '';
+  const url = parseEndpointUrl(value, MAX_URL_BYTES);
+  if (!url) return '';
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return '';
+  if (url.pathname !== '' && url.pathname !== '/') return '';
+  return `${url.protocol}//${url.host}`;
 }
 
 const RELAY_ADDRESS = /^(\[[^\]]+\]|[^:]+):(\d{1,5})$/;
@@ -287,27 +301,19 @@ function isPlaintextRelayHost(hostname: string): boolean {
 }
 
 export function isRelayAddress(value: string): boolean {
-  const text = value.trim();
-  if (!text) return false;
+  const text = trimRustWhitespace(value);
+  if (!text || RUST_FORBIDDEN_URL_CHAR.test(text)) return false;
   if (text.includes('://')) {
-    if (!hasExplicitAuthority(text)) return false;
-    try {
-      const url = new URL(text);
-      return (
-        (url.protocol === 'ws:' || url.protocol === 'wss:') &&
-        (url.protocol === 'wss:' || isPlaintextRelayHost(url.hostname)) &&
-        url.hostname.length > 0 &&
-        url.username === '' &&
-        url.password === '' &&
-        (url.port === '' || isRelayPort(url.port))
-      );
-    } catch {
-      return false;
-    }
+    const url = parseEndpointUrl(text);
+    return (
+      url !== null &&
+      (url.protocol === 'ws:' || url.protocol === 'wss:') &&
+      (url.protocol === 'wss:' || isPlaintextRelayHost(url.hostname)) &&
+      url.hostname.length > 0
+    );
   }
   const match = RELAY_ADDRESS.exec(text);
-  if (!match) return false;
-  return isRelayHost(match[1]) && isRelayPort(match[2]);
+  return match !== null && isRelayHost(match[1]) && isRelayPort(match[2]);
 }
 
 export function projectServiceSettings(raw: unknown): ServiceSettings {
@@ -323,7 +329,8 @@ export function projectServiceSettings(raw: unknown): ServiceSettings {
         : 'production',
     allowEnvironmentSelection,
     accountEmail: safeText(value.accountEmail, 254) || null,
-    standaloneRelay: typeof relay === 'string' && isRelayAddress(relay) ? relay.trim() : null,
+    standaloneRelay:
+      typeof relay === 'string' && isRelayAddress(relay) ? trimRustWhitespace(relay) : null,
     legacyStandaloneRelay: value.legacyStandaloneRelay === true,
     standalone: projectStandaloneServer(value.standalone),
     hostName: safeText(value.hostName, 255) || null,

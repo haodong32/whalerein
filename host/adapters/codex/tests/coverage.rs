@@ -1723,6 +1723,119 @@ async fn native_server_request_resolved_emits_real_approval_and_question_native_
     );
 }
 
+/// `Interests` selects which session-scoped event classes a direct embedder
+/// receives. `watch` used to ignore the parameter and forward every event to
+/// every watcher, so a conversation-only watcher received native approvals and
+/// questions and an approvals-only watcher received conversation history.
+#[tokio::test]
+async fn watch_honors_requested_interests() {
+    let directory = tempfile::tempdir().unwrap();
+    let (store, server, _adapter, connection) = external_harness(directory.path()).await;
+    let thread = store.seed_thread("/tmp/project", "seed").await;
+
+    // Conversation-only watcher: approvals and questions for the same thread
+    // are published by the connection but must not reach this watcher.
+    let mut conversation = connection
+        .watch(
+            &session(&thread),
+            Interests {
+                conversation: true,
+                questions: false,
+                approvals: false,
+            },
+        )
+        .await
+        .unwrap();
+    let _approval = server
+        .request_approval(&thread, "turn-1", "item-1", None)
+        .await;
+    let _question = server
+        .request_user_input(&thread, "turn-1", "item-2", "q1", true)
+        .await;
+    // Wait until the connection has processed and published both, so any
+    // mis-forwarded events are already queued on this watch receiver.
+    wait_for_approvals(&connection, Some(&session(&thread)), 1).await;
+    wait_for_questions(&connection, Some(&session(&thread)), 1).await;
+    server
+        .notify(serde_json::json!({
+            "method": "item/completed",
+            "params": {
+                "threadId": thread,
+                "turnId": "turn-1",
+                "item": {"type": "agentMessage", "id": "a-interest-1", "text": "hello"},
+            },
+        }))
+        .await;
+    let mut saw_answer = false;
+    while !saw_answer {
+        match next_event(&mut conversation).await {
+            SourceEvent::HistoryBatch { messages, .. }
+                if messages.iter().any(|message| message.text == "hello") =>
+            {
+                saw_answer = true;
+            }
+            SourceEvent::ApprovalRequested(_) => {
+                panic!("a conversation-only watcher must not receive ApprovalRequested")
+            }
+            SourceEvent::QuestionRequested(_) => {
+                panic!("a conversation-only watcher must not receive QuestionRequested")
+            }
+            _ => {}
+        }
+    }
+    // Drain anything after the answer too: queued approval/question events may
+    // trail the conversation batch.
+    while let Ok(Some(event)) =
+        tokio::time::timeout(Duration::from_millis(250), conversation.events.recv()).await
+    {
+        assert!(
+            !matches!(
+                event,
+                SourceEvent::ApprovalRequested(_) | SourceEvent::QuestionRequested(_)
+            ),
+            "a conversation-only watcher must not receive {event:?}"
+        );
+    }
+    drop(conversation);
+
+    // Approvals-only watcher: approval events are delivered, conversation is
+    // not even though the same connection commits a new agent message.
+    let mut approvals = connection
+        .watch(
+            &session(&thread),
+            Interests {
+                conversation: false,
+                questions: false,
+                approvals: true,
+            },
+        )
+        .await
+        .unwrap();
+    let _second_approval = server
+        .request_approval(&thread, "turn-1", "item-3", None)
+        .await;
+    match next_event(&mut approvals).await {
+        SourceEvent::ApprovalRequested(_) => {}
+        other => panic!("an approvals watcher must receive ApprovalRequested, got {other:?}"),
+    }
+    server
+        .notify(serde_json::json!({
+            "method": "item/completed",
+            "params": {
+                "threadId": thread,
+                "turnId": "turn-1",
+                "item": {"type": "agentMessage", "id": "a-interest-2", "text": "unwanted"},
+            },
+        }))
+        .await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), approvals.events.recv())
+            .await
+            .is_err(),
+        "an approvals-only watcher must not receive conversation history"
+    );
+}
+
 #[tokio::test]
 async fn fork_in_shared_store_marks_forked_session_verified_target() {
     let directory = tempfile::tempdir().unwrap();

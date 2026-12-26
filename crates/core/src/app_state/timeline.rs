@@ -444,6 +444,12 @@ pub(crate) fn insert_committed(items: &mut Vec<TimelineItem>, item: TimelineItem
             client_id: existing.client_id.clone().filter(|id| item.item_id != *id),
             ..item
         };
+        // A refreshed authoritative occurrence may carry a later (or earlier)
+        // timestamp than the row it replaces (for example an optimistic row
+        // promoted with the local send clock that now receives its Source
+        // timestamp). Restore the timeline order so an in-place replacement can
+        // never leave a committed row out of chronological position.
+        resort(items);
         coalesce_tool_calls(items);
         return false;
     }
@@ -763,6 +769,11 @@ pub(crate) fn apply_preview(preview: &mut LivePreview, update: &ViewUpdate) -> b
                 preview.tools.clear();
                 preview.incomplete = false;
                 preview.active_tool_label = None;
+                // The committed message owns the streamed content now. Clear
+                // the finished attempt identity too, so a later turn-end
+                // outcome for another attempt is not mistaken for a stale end
+                // of a still-previewing attempt.
+                preview.attempt_id = None;
                 true
             } else {
                 let committed_call_ids: std::collections::HashSet<&str> = message
@@ -900,6 +911,22 @@ mod tests {
         assert_eq!(items[0].item_id, "a");
         assert_eq!(items[1].item_id, "local-1");
         assert_eq!(items[1].state, ItemState::Pending);
+    }
+
+    #[test]
+    fn a_refreshed_committed_item_moves_to_its_authoritative_position() {
+        let mut items = vec![committed("a", "first", 10), committed("b", "second", 20)];
+        // The optimistic bubble was promoted with the local send clock; its
+        // authoritative Source timestamp lands after `b`.
+        assert!(!insert_committed(&mut items, committed("a", "first", 30)));
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item.item_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["b", "a"],
+            "a refreshed timestamp must restore the timeline's chronological order"
+        );
     }
 
     #[test]
@@ -1276,6 +1303,10 @@ mod tests {
             },
         );
         assert!(preview.blocks.is_empty());
+        assert_eq!(
+            preview.attempt_id, None,
+            "a committed message clears the finished attempt identity"
+        );
 
         let mut preview = LivePreview::default();
         apply_preview(&mut preview, &preview_frame("a1", "b1", "partial", false));

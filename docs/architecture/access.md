@@ -27,6 +27,7 @@ validation. See [the deployment and identity design](access-evolution.md).
 | `internal/admission/` | Grant admission and connection-admission gating shared by the WebSocket registry. |
 | `internal/external/`, `internal/route/`, `internal/control/`, `internal/enforce/` | Managed enrollment, regional routing, stateless control-plane heartbeat and eviction (`internal/control`), local App-session permit verification and revocation enforcement. |
 | `internal/revocations/` | The monotonic revocation cursor, local fence ordering and fail-closed freshness gate. |
+| `internal/alerts/` | Bounded in-memory forwarder for desensitized Host session-alert signals to Central (`POST /api/v1/nodes/session-alerts`), per-pair coalescing that retains pending terminal transitions, bounded retry and drop/failure observability. |
 | `internal/observation/` | Redacted protocol and latency observations. |
 | `internal/payload/` | Node-local temporary ciphertext admission, staged write, hard expiry, reader leases, reconciliation and cleanup. |
 | `internal/relay/`, `internal/s3payload/` | Deployment-fixed object-backend seam: authorization, part manifest, signed S3 upload/download plans, Complete/Abort and bounded cleanup. |
@@ -54,9 +55,32 @@ every channel from the verified principal and live grants.
 In external mode, Access -> Cloud control traffic uses the stateless heartbeat
 client in `internal/control` (`POST /api/v1/nodes/heartbeat`), alongside the
 monotonic revocation cursor pull (`GET /api/v1/nodes/revocations`) and periodic
-per-workspace usage reports (`POST /api/v1/nodes/usage`). Authority is
-client-delivered (signed App-session permits and enrollment authorizations) and
-never pushed from Cloud.
+per-workspace usage reports (`POST /api/v1/nodes/usage`), and desensitized Host
+session-alert forwarding (`POST /api/v1/nodes/session-alerts`, see WIRE).
+Authority is client-delivered (signed App-session permits and enrollment
+authorizations) and never pushed from Cloud.
+
+Session alert forwarding is isolated from the data plane: the relay handler
+validates the verified Host principal, relay epoch and body shape, then only
+enqueues; one worker posts each signal with the node bearer. Signals coalesce
+per `(host_id, route_key)` pair. `running` and attention phases are latest-state
+signals (a `running` after an `awaiting_*` phase is the documented
+desktop-resolved withdrawal, so a pending stale attention is not sent), while a
+pending `completed`/`failed` terminal transition is never coalesced away: it is
+delivered in order ahead of any newer state, and a newer terminal appends
+behind it. The queue bounds distinct pairs (256) and pending signals per pair
+(8); overflow drops the incoming pair or evicts that pair's oldest pending
+signal. A retained pair rotates behind other pending pairs between deliveries,
+so per-pair order holds without starving another session's alert. `running` is
+attempted once; attention and terminal signals retry at most once on a 5xx or
+timeout, and a 4xx is definitive. A timeout retry may arrive after Central
+accepted the signal; Central answers it as an idempotent 2xx without a second
+fan-out (see WIRE). `session_alert_sent_total`,
+`session_alert_dropped_total{reason}` and `session_alert_failed_total{phase}`
+carry bounded outcome labels, and drop/failure logs never carry Host, route or
+event identifiers. The queue is in-memory: on shutdown the worker stops after
+the in-flight request, counts still-pending signals as dropped (`shutdown`) and
+logs one bounded warning; pending signals are not attempted after cancellation.
 
 Each heartbeat reports node draining state (`WHALEREIN_ACCESS_DRAIN`), live load
 telemetry (`wsConnections`, `cpuPercent`, `memPercent`), enrolled Host IDs and
@@ -355,8 +379,12 @@ their dedupe/recovery metadata remains even after body cleanup. This deliberatel
 retains small control tombstones rather than weakening uncertain-outcome safety.
 
 Final statuses cannot be overwritten; `unknown` may become succeeded/failed.
-Expiry cleanup removes bodies but retains identity, digest, and status. Late
-results cannot restore expired bodies. Access never generates DSH success.
+A later authoritative result that is retained replaces the stored representation
+pair together: a new inline `result_body` clears any earlier `result_reference`,
+and a result carrying neither representation clears both, so `RequestState`
+never carries two representations. A non-retained late result cannot restore
+content. Expiry cleanup removes bodies but retains identity, digest, and status.
+Late results cannot restore expired bodies. Access never generates DSH success.
 
 ## Query admission
 
@@ -520,6 +548,17 @@ older object with `403` (access-http upload preparation is refused too), while
 same-scope delete remains allowed for cleanup and returns no contents. Objects
 reserved after the fence record the new generation and remain readable.
 
+Fence rows are bounded and age-pruned: one Host keeps at most 4,096 scopes
+(oldest `updated_at` evicted first, except rows still referenced by a live
+object), and cleanup deletes rows older than `storage.fence_retention` (30 days
+by default). Deleting a fence row is safe only once every object that could
+reference it has expired, so configuration requires the effective
+`fence_retention` to exceed `storage.retention` (a zero value selects the
+30-day default before comparison), and both eviction paths refuse to delete a
+row still referenced by a live (`reserved`/`ready`, unexpired) temporary
+ciphertext object. Reading a missing row back as generation zero would
+otherwise make Host-fenced ciphertext readable again.
+
 ### s3
 
 Access returns per-part signed upload grants, validates the ordered part
@@ -630,6 +669,18 @@ never be re-read. A crash between a command's mutation and its ledger write
 replays the command rather than skipping it; same-state command replay stays
 idempotent. A compaction gap below the durable cursor still fails closed and
 advances neither the cursor nor the ledger floor.
+
+Cursor `0` is ambiguous: it is both the initial state of a brand-new database
+and the proven-current state of a node whose last sync saw an empty log before
+it admitted grants or sessions. `revocation_cursor.ever_synced` records whether
+this node ever completed a sync (backfilled for existing nodes that had a
+non-zero cursor or a freshness timestamp). A node that never synced treats the
+compaction watermark as its baseline so a fresh deployment is not wedged, while
+a previously synced zero cursor that missed purged entries fails closed like
+any other compacted cursor. Clearing freshness on a gap never clears the latch,
+so a restarted node cannot bootstrap past the gap; recovery needs a rebuilt node
+database. A retained entry below the watermark is still applied during the
+fresh-node baseline sync.
 
 A `host_removed` entry for a Host not enrolled on this node persists a foreign
 removal tombstone in `external_foreign_host_removals`, keyed by removal
@@ -767,6 +818,14 @@ current WebSocket session. A device-only network loss changes that Device's
 local connection state, not the Host directory status. There is no last-will
 presence fallback.
 
+A Host holding an active Device grant may subscribe to
+`presence/device/{device_id}`. It observes its own per-(Host, Device)
+online/offline edge even while the Device stays globally online through another
+Host: a subscribed Host receives the per-Host edge whenever the global feed did
+not deliver the same transition to its connection. The subscription is
+grant-gated, and a Device connection ending on the bound Host can therefore
+release that Host's channels without waiting for global offline.
+
 ## Standalone enrollment and Host whitelist
 
 Standalone Access has no account plane, so an operator mints a registration URI
@@ -846,6 +905,12 @@ App-session proof in Msg 3 (`ChannelFinish.session_proof`), and an established
 channel renews through the authority relay route. See
 [WebSocket transport](transport.md).
 
+A connection registers only while the revocation epoch captured before its
+handshake authentication is unchanged. A revocation or enforcement action that
+lands in that interval makes registration fail closed with a retryable 1013
+close before any subscription exists, so a handshake authorized against the
+pre-revocation state cannot join the fenced scope.
+
 Standalone connection-test clients use username `probe:<host_id>` and a random client ID
 `whalerein-probe-<32 lowercase hex digits>`. Access validates the same provisioning
 token as host authentication, but returns a distinct `probe` principal, calls no
@@ -872,7 +937,9 @@ the same epoch at its Host publisher. A hop sends a frame inline when it fits
 the minimum of the local profile, the configured `ws.max_frame` ceiling and the
 receiver advertisement. An oversized durable body is staged as exact ciphertext
 and sent only as an exact reference after staging completes; a reference that
-cannot itself fit fails explicitly with no send.
+cannot itself fit fails explicitly with no send. (The current Access publish
+path does not yet retain peer budgets or invoke the stager; see
+[Known gaps](#known-gaps-and-open-decisions).)
 
 Reliable channels (`/request`, `/result`, `/event`, `/query`, `/reply`, `/ack`,
 `/notice` and `svc/self-status/*`) carry a `message_id` and require an
@@ -986,17 +1053,24 @@ newly re-paired grant stays active.
   rows are still never deleted; the operation endpoint returns pending/ready/
   terminal for known operations and 404 for unknown ones, so deleting them needs
   either reconstruction from `pairing_outcomes`/grants (additive schema) or an
-  explicit aging-to-404 decision. A malformed/unparseable timely ACK for a live
-  grant/session still retains evidence (SQL cannot express validation; needs
-  ingress validation or schema).
+  explicit aging-to-404 decision. `pairing_outcomes` rows are retained
+  independently and never deleted either (one small row per pairing); their
+  growth belongs to the same retention decision. A malformed/unparseable timely
+  ACK for a live grant/session still retains evidence (SQL cannot express
+  validation; needs ingress validation or schema).
 - **`ErrClaimBusy` is retryable in Access but terminal in Core (open question).**
   `internal/pairing` documents the caller may retry and no durable state
   changed, but `internal/httpapi/errors.go` maps it to `409 conflict`; Core's
   pairing poll treats only transport/unavailable and
   `pairing_committed_unconfirmed` as retryable, so a non-polling HELLO or FINISH
   that collides with the in-process claim serialization fails terminally.
-  Decide whether Access should expose a retryable code/`Retry-After` or Core
-  should retry `conflict` during pairing.
+  WIRE (`pairing_recovery` section) explicitly requires `409 conflict` for a
+  claim that cannot take the invitation serialization, so Access is following
+  the protocol; Core's `await_standalone_approval`
+  (`crates/core/src/api/core/pairing_recovery.rs`) and its `409 => Conflict`
+  mapping (`crates/core/src/access/http.rs`) should retry `conflict` for pairing
+  claims with bounded backoff, or WIRE needs a retryable code. Decide the
+  ownership and cutover; Access should not diverge from WIRE alone.
 - **Duplicate grant-current predicates.** `grant_authority` owns the current-
   grant rule, but several raw `grants` queries in `cloud_pairing.go`,
   `device_sessions.go`, `operations.go` and `writePairedDevice` re-derive it.
@@ -1004,3 +1078,46 @@ newly re-paired grant stays active.
   and `PairingOperation.Active`; a shared SQL fragment/view would prevent the
   same drift from recurring. The generation fence must remain the authority for
   every grant read.
+- **Peer receive budgets are advertised but not consumed on the Access-to-Host
+  hop (follow-up).** Access validates `HostReady.receive` and emits its own
+  `ReceiveAdvertisement` (now with a named profile, transfer timeout and the
+  shared transport relations), but it does not retain the Host's advertised
+  budget, and `internal/ws/publish.go` does not rewrite an oversized inline body
+  into a reference: `relay.Stager.Stage` has no publish caller. The stock Host
+  similarly ignores `REQUEST_KIND_ACCESS_READY` and derives its result inline
+  threshold from the packaged default profile. The default profiles agree
+  today, so no live failure is known; before relying on non-default profiles or
+  oversized inline bodies, wire the staged rewrite and the advertised minimum
+  on both hops.
+- **`requests.max_ttl` can exceed `storage.retention` (owner decision).**
+  Configuration accepts a request TTL longer than the object retention, while
+  `relay.validateReserve` rejects an object expiry beyond `now + storage.retention`.
+  A long-TTL request is fine while its bodies and results stay inline, but a
+  staged object for it (`upload_reference` uses `request.expires_at_unix_ms`)
+  would be refused. Current Core uses a 30 s request TTL, so the default path is
+  unaffected; the owner must validate `max_ttl <= retention`, clamp the staged
+  expiry, or document that long-TTL requests must stay inline.
+- **A presigned S3 URL can outlive its reported expiry (accepted residual).**
+  The reported `part_expires_at_unix_ms` never exceeds the object reservation,
+  but a provider signs with its own clock at call time, so an issued URL can
+  outlive the reported expiry and reservation by at most the presign call
+  duration (bounded by the provider read timeout). Access refuses to serve an
+  expired object and cleanup aborts the upload, so this is a metadata residual
+  rather than a data-access window; no safety margin is added (see the
+  [Access README](../../services/access/README.md#stable-identity-and-complete-packet-relay)).
+- **Admin listener vocabulary, audit and path residuals (report-only).** The
+  Standalone admin listener verifies its admin bearer before routing and its
+  admin routes follow a fixed method matrix, but it uses the `{error,message}`
+  body with `400 invalid_request` for a malformed or >64 KiB POST body and
+  accepts a missing `Content-Type`, rather than the public `415`/`413`
+  `ErrorResponse` vocabulary. Successful admin mutations other than device
+  revocation (enrollment-token mint, Host disable) are not access-logged or
+  metered because the admin listener bypasses the public `observe` middleware;
+  errors are logged through `h.logError`. The admin mux can also issue a `307`
+  HTML redirect for `//`, `/.` or `..`; the public router rejects `//` and
+  trailing slashes with JSON `404` but likewise `307`s on dot segments. Whether
+  the admin plane should inherit the public body/path contract and
+  observability is an owner decision; no authentication, scoping, CSRF or
+  method-matrix defect was found. The exhaustive admin and operator method
+  matrices are pinned by tests (`internal/standalone/admin_method_test.go`,
+  `internal/httpapi/operator_methods_test.go`).

@@ -969,6 +969,53 @@ impl AppController {
         })
     }
 
+    fn begin_cloud_auth_checking_pending(&self) -> (u64, bool) {
+        self.shared.mutate_mut(|state| {
+            let has_pending = state.shell.cloud_has_auth_attempt();
+            let mut generation = 0;
+            state.mutate_cloud(|cloud| {
+                generation = cloud.begin_auth(crate::app_state::stores::cloud::SCOPE_AUTH);
+            });
+            (generation, has_pending)
+        })
+    }
+
+    fn cloud_auth_generation_current(&self, generation: u64) -> bool {
+        self.shared
+            .state
+            .lock()
+            .expect("app state")
+            .shell
+            .cloud_auth_result_applies(generation)
+    }
+
+    async fn finish_cloud_auth_account(
+        &self,
+        generation: u64,
+        account: crate::app_state::snapshot::CloudAccountProfile,
+    ) -> AppResult<()> {
+        let mut applied = false;
+        self.shared.update(|state| {
+            state.mutate_cloud(|cloud| {
+                if cloud.auth_result_applies(generation) {
+                    cloud.attempt_cleared();
+                    cloud.account(account);
+                    applied = true;
+                }
+            });
+            if applied {
+                state.shell.clear_non_local_connections();
+            }
+        });
+        if !applied {
+            return Ok(());
+        }
+        // A fresh account binding re-stamps (or drops) the push journal;
+        // publish the resulting projection.
+        self.refresh_push_projection().await;
+        Ok(())
+    }
+
     fn fail_cloud_auth(
         &self,
         generation: u64,
@@ -1068,7 +1115,37 @@ impl AppController {
             return Err(AppError::new(ErrorCode::InvalidInput));
         }
         let platform = if android { "android" } else { "ios" };
-        let generation = self.begin_cloud_auth();
+        let (generation, has_pending_attempt) = self.begin_cloud_auth_checking_pending();
+        // An earlier attempt whose exchange outcome was unknown stays pending
+        // in Core. Resolve it before starting a new attempt, which would
+        // replace the only credential able to install or revoke the session
+        // Cloud may already have committed.
+        if has_pending_attempt {
+            match self.shared.backend.cloud_auth_recover().await {
+                Ok(account) => {
+                    return self.finish_cloud_auth_account(generation, account).await;
+                }
+                Err(error) => {
+                    let error = AppError::from(error);
+                    if is_uncertain_cloud_auth_error(error.code) {
+                        if !self.fail_cloud_auth(
+                            generation,
+                            crate::app_state::stores::cloud::SCOPE_AUTH,
+                            error.clone(),
+                            false,
+                        ) {
+                            return Ok(());
+                        }
+                        return Err(error);
+                    }
+                    // Nothing recoverable: fall through to replace the stale
+                    // pending attempt with a fresh one.
+                }
+            }
+            if !self.cloud_auth_generation_current(generation) {
+                return Ok(());
+            }
+        }
         let result = if android {
             self.shared
                 .backend
@@ -1100,7 +1177,7 @@ impl AppController {
                     generation,
                     crate::app_state::stores::cloud::SCOPE_AUTH,
                     error.clone(),
-                    false,
+                    has_pending_attempt,
                 ) {
                     return Ok(());
                 }
@@ -1112,28 +1189,7 @@ impl AppController {
     pub(super) async fn cloud_auth_recover(&self) -> AppResult<()> {
         let generation = self.begin_cloud_auth();
         match self.shared.backend.cloud_auth_recover().await {
-            Ok(account) => {
-                let mut applied = false;
-                self.shared.update(|state| {
-                    state.mutate_cloud(|cloud| {
-                        if cloud.auth_result_applies(generation) {
-                            cloud.attempt_cleared();
-                            cloud.account(account);
-                            applied = true;
-                        }
-                    });
-                    if applied {
-                        state.shell.clear_non_local_connections();
-                    }
-                });
-                if !applied {
-                    return Ok(());
-                }
-                // A fresh account binding re-stamps (or drops) the push
-                // journal; publish the resulting projection.
-                self.refresh_push_projection().await;
-                Ok(())
-            }
+            Ok(account) => self.finish_cloud_auth_account(generation, account).await,
             Err(error) => {
                 let error = AppError::from(error);
                 if !self.fail_cloud_auth(
@@ -1155,34 +1211,19 @@ impl AppController {
         }
         let generation = self.begin_cloud_auth();
         match self.shared.backend.cloud_auth_complete(callback_url).await {
-            Ok(account) => {
-                let mut applied = false;
-                self.shared.update(|state| {
-                    state.mutate_cloud(|cloud| {
-                        if cloud.auth_result_applies(generation) {
-                            cloud.attempt_cleared();
-                            cloud.account(account);
-                            applied = true;
-                        }
-                    });
-                    if applied {
-                        state.shell.clear_non_local_connections();
-                    }
-                });
-                if !applied {
-                    return Ok(());
-                }
-                // A fresh account binding re-stamps (or drops) the push
-                // journal; publish the resulting projection.
-                self.refresh_push_projection().await;
-                Ok(())
-            }
+            Ok(account) => self.finish_cloud_auth_account(generation, account).await,
             Err(error) => {
                 let error = AppError::from(error);
-                let exchange_uncertain = matches!(
-                    error.code,
-                    ErrorCode::Timeout | ErrorCode::Unavailable | ErrorCode::HostOffline
-                );
+                let exchange_uncertain = is_uncertain_cloud_auth_error(error.code);
+                if exchange_uncertain && self.cloud_auth_generation_current(generation) {
+                    // A lost exchange response may still have committed the
+                    // session in Cloud. Core keeps the pending attempt on
+                    // exactly these failures, so recover it with the attempt
+                    // credential before failing.
+                    if let Ok(account) = self.shared.backend.cloud_auth_recover().await {
+                        return self.finish_cloud_auth_account(generation, account).await;
+                    }
+                }
                 if !self.fail_cloud_auth(
                     generation,
                     crate::app_state::stores::cloud::SCOPE_AUTH,
@@ -1382,6 +1423,12 @@ impl AppController {
                         cloud.revoked(&state_name, session_id.as_deref());
                     });
                 });
+                // A revocation can end this installation's session and reclaim
+                // its Cloud push rows (Cloud keeps the registration on a
+                // single-session revoke but purges the workspace surface on a
+                // bulk sign-out). Republish Core's push projection so the shell
+                // never keeps offering a registration that was dropped.
+                self.refresh_push_projection().await;
                 Ok(())
             }
             Err(error) => {
@@ -1505,19 +1552,45 @@ impl AppController {
         }
         // Connecting grants directory visibility; refresh it so the caller sees
         // the confirmed enrollment without a second user action.
+        self.refresh_directory_after_mutation(&token).await;
+        Ok(())
+    }
+
+    /// Refresh the Cloud directory after a confirmed mutation (a connect or a
+    /// removal) whose grant the retained rows no longer describe.
+    ///
+    /// The read is fenced like the explicit [`Self::cloud_directory`] read so a
+    /// newer read wins, and its failure follows the same rule: the retained
+    /// rows stay visible for context, but they are no longer fresh because they
+    /// predate the confirmed mutation. The mutation itself stays confirmed.
+    async fn refresh_directory_after_mutation(&self, token: &ScopeToken) {
         let read_token = self
             .shared
             .mutate_mut(|state| state.mutate_cloud(|cloud| cloud.fence_directory_read()));
-        if let Ok(hosts) = self.shared.backend.cloud_directory().await {
-            self.shared.commit(&token, |state| {
-                state.mutate_cloud(|cloud| {
-                    if cloud.directory_read_applies(read_token) {
-                        cloud.directory(hosts);
-                    }
+        match self.shared.backend.cloud_directory().await {
+            Ok(hosts) => {
+                self.shared.commit(token, |state| {
+                    state.mutate_cloud(|cloud| {
+                        if cloud.directory_read_applies(read_token) {
+                            cloud.directory(hosts);
+                        }
+                    });
                 });
-            });
+            }
+            Err(error) => {
+                let error = AppError::from(error);
+                self.shared.commit(token, |state| {
+                    state.mutate_cloud(|cloud| {
+                        if cloud.directory_read_applies(read_token) {
+                            cloud.fail_signed_in(
+                                crate::app_state::stores::cloud::SCOPE_DIRECTORY,
+                                error.clone(),
+                            );
+                        }
+                    });
+                });
+            }
         }
-        Ok(())
     }
 
     pub(super) async fn cloud_devices(&self) -> AppResult<()> {
@@ -1686,18 +1759,7 @@ impl AppController {
             );
             return Err(error);
         }
-        let read_token = self
-            .shared
-            .mutate_mut(|state| state.mutate_cloud(|cloud| cloud.fence_directory_read()));
-        if let Ok(hosts) = self.shared.backend.cloud_directory().await {
-            self.shared.commit(&token, |state| {
-                state.mutate_cloud(|cloud| {
-                    if cloud.directory_read_applies(read_token) {
-                        cloud.directory(hosts);
-                    }
-                });
-            });
-        }
+        self.refresh_directory_after_mutation(&token).await;
         // Removal also retires the Host's local pairing (and any default or
         // last-session pointer). Reload the shell projection now so the
         // removed Host disappears even when it was locally paired; a failed
@@ -1756,9 +1818,31 @@ fn bootstrap_target(status: &crate::app_state::backend::ShellStatus) -> Option<S
         .or_else(|| status.hosts.first().map(|host| host.host_id.clone()))
 }
 
+/// Errors where Cloud may have already committed the App Session even though
+/// the client did not receive a definitive response. Core retains the pending
+/// attempt credential on these errors so recovery can resolve the session
+/// without re-exchanging the one-use authorization code.
+fn is_uncertain_cloud_auth_error(code: ErrorCode) -> bool {
+    matches!(
+        code,
+        ErrorCode::Timeout | ErrorCode::Unavailable | ErrorCode::HostOffline
+    )
+}
+
 #[cfg(test)]
 mod tests {
-    use super::note_catalog_version;
+    use super::{is_uncertain_cloud_auth_error, note_catalog_version};
+    use crate::app_state::error::ErrorCode;
+
+    #[test]
+    fn uncertain_cloud_auth_errors_match_policy() {
+        assert!(is_uncertain_cloud_auth_error(ErrorCode::Timeout));
+        assert!(is_uncertain_cloud_auth_error(ErrorCode::Unavailable));
+        assert!(is_uncertain_cloud_auth_error(ErrorCode::HostOffline));
+        assert!(!is_uncertain_cloud_auth_error(ErrorCode::Unauthorized));
+        assert!(!is_uncertain_cloud_auth_error(ErrorCode::Revoked));
+        assert!(!is_uncertain_cloud_auth_error(ErrorCode::InvalidInput));
+    }
 
     #[test]
     fn catalog_versions_only_advance() {

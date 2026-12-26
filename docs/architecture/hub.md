@@ -190,13 +190,39 @@ survive the transition. Standalone uses the explicit server profile saved by
 enrollment; no relay address and no process environment is involved.
 Sign-out stops Cloud transport before requesting Host disable. When
 disable cannot be confirmed, Hub clears its local credentials and shows
-a native warning.
+a native warning. The stored Cloud credential is deleted first: if the OS
+credential store refuses deletion, sign-out returns that error before any
+in-memory, transport or remote state changes, so the owner stays signed in and
+can retry after unlocking the store.
 
 ## Tray lifetime
 
 Closing a window destroys its WebView. Quitting Hub stops remote admission,
 detaches watches and releases the Host state lock. Independently owned agent
 processes keep running; Hub never stops or restarts them on exit.
+
+The tray exposes **Keep awake while sharing**. While it is enabled, the selected
+service is ready (Cloud account signed in or Standalone server enrolled) and at
+least one Agent is checked and shared, Hub holds an idle-system sleep assertion
+(macOS `PreventUserIdleSystemSleep`; Windows process-scoped
+`PowerRequestSystemRequired`) and marks the tray tooltip. Display sleep and
+manual sleep are unaffected. Toggling the preference off, signing out, unsharing
+or unenrolling, quitting, or dropping the last shared Agent releases the
+assertion. The preference is saved before it is applied; a failed save leaves
+memory and OS state unchanged.
+
+Hub also posts native owner notifications for pairing claims (immediate, once
+per claim, pruned when the claim is no longer waiting) and shared-Agent faults
+(`conflict` or `identityUnstable` after a 2.5 s debounce, once per episode,
+re-armed after recovery or unshare). A reopen while a pairing claim waits routes
+to the Pairing window. Notification permission denial is cached for the run.
+See the [Hub application README](../../host/desktop/README.md#tray-behavior).
+
+Damaged identity or state files are preserved rather than silently regenerated;
+startup failures that can be represented without aborting setup surface through
+the Settings error state (an interactive launch opens Settings while autostart
+stays in the tray). Recovery choices are documented in the
+[Hub application README](../../host/desktop/README.md#damaged-state-and-startup-errors).
 
 Hub discovers and connects to existing Agent endpoints. Enabling sharing
 does not launch Agent instances. The selected DSH profile owns its lifecycle,
@@ -260,6 +286,23 @@ with the native clients.
   (`access-http` or `s3` with signed Host fetches);
 - post-`FINISH` standalone pairing approval and generation-fenced revocation.
 
+Outbound delivery uses two bounded per-connection lanes: a reliable 512-frame
+control FIFO (`Event` watch/catalog events and `SessionAlert` signals) and a
+dedicated best-effort live lane for previews (64 pending frames; a full lane
+drops the oldest pending preview; text deltas are coalesced in the watch layer
+before enqueue). The connection writer drains control first, so a preview never
+queues a control frame behind it and a preview burst cannot fill the control
+queue; previews are held until `HostReady` and any carried alerts are queued, so
+a reconnect still writes `HostReady` first. Control-queue overflow is recorded
+once as a bounded
+`transport_outbox_overflow` transport diagnostic (log component `transport`,
+event `outbox_overflow`, with no Host, device, route, session or payload field)
+and recycles the connection; the `svc/alerts` lane keeps its own retention and
+carry rules below. Other Host recycle causes (publish retry exhaustion, the
+unacknowledged byte budget, ping/writer/publish-enqueue failures and keepalive
+timeout) likewise record their own bounded `transport_*` diagnostics before
+reconnecting (see [Current limits](#current-limits)).
+
 The transport is composed from one persisted service profile:
 
 - **Cloud** - the enrolled `RelayCredential` supplies the `wss://` endpoint, the
@@ -281,6 +324,98 @@ an older release (a `host:port` `standalone_relay`, optional env fallback) is
 read back as a re-enrollment hint (`legacyStandaloneRelay`); the owner pastes a
 new enrollment code, and the legacy field is dropped when the profile is saved.
 
+## Session activity alerts
+
+The Hub derives one desensitized session phase independently of any Device
+watch and publishes a `SessionAlertSignal` to Access on every phase change (see
+WIRE). Detection is enabled only when the Cloud relay is composed; a Standalone
+Host opens no background adapter watches. While Access is disconnected the
+monitor releases its adapter watches, and on reconnect it opens a fresh silent
+baseline rather than replaying transitions that happened during the outage.
+
+For each active session of a checked, live Agent (online or stale), the monitor
+opens its own adapter watch and installs an opening inventory baseline. If that
+baseline read fails (or the run-phase read times out), the monitor retries it on
+the 1 s tick until it succeeds; the recovered baseline is installed silently
+unless a transition was already observed. A `Gap` re-baseline that fails is
+retried on the same tick: while a previously announced attention alert is
+pending the recovered inputs still pass through `observe` so an expiry or
+resolution withdraws it, and otherwise the recovered baseline is installed
+silently. The same tick reconciles the watch set with the session list and
+refreshes pending approval/question inventory while attention is pending or
+after a failed inventory read, because approvals and questions can expire by
+TTL without a native event. A failed read is unknown, not zero, so it never
+fabricates a withdrawal; the next tick retries it. Phase derivation follows the
+client Core order: actionable approvals, then answerable questions, then a
+running turn, then the last terminal outcome. The Codex and DSH adapters emit
+one turn-level `Ended` (committed or not) immediately before
+`RunPhaseChanged(false)`; `completed`/`failed` is derived from that last `Ended`
+(a run phase that ends without any `Ended` is treated as `completed`), and
+per-attempt settlements are not turn outcomes. See [DSH adapter turn
+outcomes](dsh-plugin.md#turn-outcomes) and [Codex App
+Server](../codex-app-server.md).
+
+`running` is transition-only (one signal per phase change; no periodic
+heartbeat) and a fresh transition into `running` within 15 seconds of the last
+one is coalesced; a `running` signal after an attention phase is the
+desktop-resolved withdrawal and bypasses that window. Attention and terminal
+transitions are published immediately. `pending_count` counts unexpired
+approval/question items as the adapter lists them, while Core counts answerable
+question batches; the two can differ for a multi-question batch (see Current
+limits).
+
+Signals enter the reliable 512-slot control outbox; live previews travel on a
+separate bounded best-effort lane and cannot occupy control slots (see Relay
+transport). When the transport is connected but its control outbox refuses a
+signal because the queue is full (or closing), the transport recycles the
+connection and the monitor retains the refused transition (bounded at 64) and
+delivers it on the replacement connection, in order; an alert already accepted
+by a recycled connection's outbox is likewise carried to the replacement
+connection (bounded at 512) instead of being discarded with the old queue. An
+alert handed to the connection writer but still queued behind a failed socket
+write is returned to the carry buffer in order; the alert whose own write
+failed stays at-most-once. An alert dequeued while an overflow is already
+pending is carried rather than written to the connection being recycled. A
+transition observed while no outbox is installed (the transport is already
+disconnected) is not replayed; on reconnect the retained and carried
+transitions are delivered first, then fresh watches install a silent baseline.
+While a retained transition waits, later transitions queue behind it so
+per-session order is preserved. The retained-alert flush and a watch task's
+direct enqueue share one queue lock across the remove→non-blocking-enqueue
+step, so a newer transition cannot overtake the last retained signal while it
+is being flushed. Access then forwards through its bounded per-pair queue,
+which retains pending terminal
+transitions ahead of newer state and retries attention/terminal deliveries once
+(see WIRE and [Access](access.md#control-plane-heartbeat)). Central accepts a
+signal at its durable `(workspace, event_id)` claim, so a timeout retry after
+acceptance is an idempotent duplicate without a second fan-out; the fan-out
+itself is at-most-once and not ordered per binding (see WIRE).
+
+The overflow reconnect is recorded once as a bounded `transport_outbox_overflow`
+transport diagnostic. `/metrics` exposes Host-side alert-lane counters with a
+closed `disposition` label and no identifier:
+`whalerein_hub_session_alerts_total{disposition="retained"|"carried"|"replayed"|"dropped"}`
+(retained in the monitor buffer, carried in the transport recycle buffer,
+handed to a replacement connection, lost to buffer eviction or a transport
+gap, or writer-unattempted alerts discarded unsent by graceful shutdown —
+the last plus transport carry, queued control outbox and monitor-retained
+alerts, counted per alert and reported once with a bounded
+`transport_shutdown_alerts_dropped` warning; the alert whose own write
+failed remains at-most-once and is not counted as dropped) and
+`whalerein_hub_session_alert_target_refresh_failures_total`. A failed
+eligible-session read is logged and recorded as
+`session_alert_targets_unavailable` (component `session_alert`, event
+`targets_unavailable`); the existing release-then-reopen watch policy is
+unchanged.
+
+The wire has no idle or withdrawn phase, so a resolved or expired attention
+alert on an idle session that never observed a terminal emits no withdrawal;
+removing or unsharing a session also emits no withdrawal; and a transition
+observed while the transport is disconnected or hidden by a source gap is not
+replayed after reconnect (a transition observed while connected is retried
+across the overflow reconnect, as above). See Current limits for these contract
+gaps.
+
 ## Self-hosted Standalone enrollment
 
 `whalerein-access enroll-host` mints a one-line
@@ -293,6 +428,9 @@ Hub enrolls in three measured steps so a failure names its cause:
    enrollment, pairing invitations and the relay handshake. Certificate
    rejection is `tls_untrusted`, a timeout on a local-network address is
    `lan_timeout` and any other timeout is `connect_timeout`.
+   The server address must be a bare `http(s)` origin (no credentials, path,
+   query or fragment); see the
+   [Hub application README](../../host/desktop/README.md#url-and-origin-validation).
 2. **token** - one real `POST /v1/standalone/hosts/enroll` with the hybrid
    signature over `whalerein/v1/standalone-host-enroll-v1`, the 1984-byte hybrid
    public key and the fingerprint of that key. Access maps the failure to
@@ -415,16 +553,18 @@ the private Host state directory.
 - An uncertain approval/question outcome keeps the alias decided: an adapter
   timeout or unknown result records `outcome='unknown'` but leaves
   `decision`/`answered_at` set. If the native request is still pending,
-  `Hub::approvals` skips the alias and `sessions_needing_confirmation` ignores
-  it until expiry or a later native event that resolves it; startup
-  reconciliation clears only `admitted` reservations, not uncertain outcomes.
-  The native guard makes a retry safe; whether an uncertain decision should
-  reopen the card is a retry-policy decision.
+  `Hub::approvals`, `Hub::questions` and `Hub::question` skip the alias and
+  `sessions_needing_confirmation` ignores it until expiry or a later native
+  event that resolves it; startup reconciliation clears only `admitted`
+  reservations, not uncertain outcomes. The native guard makes a retry safe;
+  whether an uncertain decision should reopen the card is a retry-policy
+  decision.
 - Legacy question fallback (adapters with `question.list` but no native
   question batches) emits a `question_stamp` with `revision: 0`, which WIRE
-  treats as invalid for an available descriptor, and `Hub::questions` filters
-  only expiry, not outcome, so a natively resolved alias can still list as
-  open/answerable. Current Codex and DSH adapters use the native batch path; a
+  treats as invalid for an available descriptor. `Hub::questions` and
+  `Hub::question` expose only unexpired, unanswered, unresolved aliases, so a
+  natively resolved or Hub-answered alias no longer reads back as open and
+  answerable. Current Codex and DSH adapters use the native batch path; a
   monotonic legacy revision needs a durable or reservation counter.
 - If the previous process applied an approval or question decision natively but
   stopped before recording the journal outcome, startup release reopens the
@@ -432,3 +572,130 @@ the private Host state directory.
   only native pending requests, but `sessions_needing_confirmation` counts the
   alias until expiry or an unrelated native event; a native reconciliation
   pass would close this phantom-alias window.
+- **Session-alert withdrawal has no idle phase.** An idle session that never
+  observed a terminal has no derived phase, so resolving or expiring its
+  attention alert emits no `SessionAlertSignal`. When a prior terminal was
+  observed, resolution instead re-emits that stored terminal phase, which Cloud
+  treats as a fresh completion/failure event and can notify again. A
+  `SessionWithdrawn` event, target removal or unshare also emits no withdrawal
+  (target removal aborts the watch; no shipped adapter currently emits
+  `SessionWithdrawn`, so removal/unshare is the reachable path). A remote card
+  or alert then stays until another transition or the Cloud binding expiry (the
+  iOS stale hint is one hour; the binding expires after eight). There is no
+  clean Hub-only fix inside the current wire: emitting `running` for
+  attention-to-idle leaves an active-turn card, and emitting a terminal for
+  removal fabricates a completion/failure notification (Cloud alerts on every
+  non-running phase and ends the Live Activity only for a terminal phase). The
+  fix is a proto + WIRE + Access + Cloud + Hub decision: add an explicit
+  idle/withdrawn (activity-ended) signal or an `end`/`withdraw` flag that clears
+  the attention state and ends the Live Activity without an APNs alert, and have
+  Hub emit it when a previously announced attention phase derives idle, on
+  `SessionWithdrawn`, and on target removal/unshare.
+- **Transitions observed while disconnected or hidden by a source gap are not
+  replayed.** The monitor detaches watches when Access disconnects and starts
+  fresh watches from a silent baseline on reconnect; transitions retained or
+  carried from an overflow reconnect are delivered before that baseline (see
+  Session activity alerts), but a transition that happened while disconnected or
+  missed in a gap is not announced. A failed `Gap` re-baseline is now retried on
+  the monitor tick, and a previously announced attention alert still withdraws
+  from the recovered state. An approval raised during the outage gets no alert,
+  and a withdrawal during it is not sent, so the card can remain until another
+  transition or binding expiry. Reconnect reconciliation (persist the last
+  delivered phase and emit a reconciling signal, or re-raise current attention)
+  is an owner decision.
+- **Terminal outcome rides the best-effort live lane.** `LiveUpdate::Ended`
+  reaches the Host as a live frame. If a failed turn's `Ended` is lost while
+  `RunPhaseChanged(false)` still arrives, the tracker sees no non-committed
+  outcome and derives `completed`; a reliable turn-terminal outcome (or a
+  safe Host-side terminal marker) is a cross-slice design follow-up. The DSH
+  and Codex adapters emit the authoritative turn-level `Ended`, but delivery
+  of that frame is best effort, so this remains a known loss mode.
+- **`running` has no heartbeat.** Because `running` is emitted only on a phase
+  change, a continuous turn longer than the one-hour Live Activity stale window
+  gets no heartbeat; Cloud's 15 s update throttle and stale deadline assume
+  repeated running updates (`Phase.Alerts()` excludes `running` and the sender
+  calls it the Live Activity heartbeat). A 15 s Hub heartbeat would be safe on
+  the Cloud side (Cloud throttles at 15 s and never alerts for `running`; Access
+  coalesces `running` per pair), but WIRE currently specifies transition-only,
+  so adding it is a WIRE + Hub owner decision. Otherwise document and accept the
+  stale hint.
+- **`pending_count` derivation differs from Core.** Hub counts flattened
+  unexpired approval/question items while Core counts answerable question
+  batches. The value reaches the Live Activity `pendingCount`, so remote and
+  local counts can disagree for a multi-question batch; an unanswerable or
+  recycled batch can also derive `awaiting_question` in Hub where Core derives
+  `running`. Aligning the derivation is an owner decision
+  (`crates/core/src/app_state/stores/conversation.rs` vs
+  `host/hub/src/transport/router/session_alerts.rs`).
+- **Session-alert transport residual.** A signal refused by a full or closing
+  control outbox is retained by the monitor (bounded at 64) and a signal already
+  queued in a recycled outbox is carried by the transport (bounded at 512), both
+  delivered on the replacement connection; the oldest is dropped with a bounded
+  warning and counted as `dropped` if a bound is reached. An alert whose socket
+  write was attempted but unacknowledged when the connection drops is not
+  retransmitted (WIRE at-most-once; Access keeps no payload copy and the alert
+  lane has no durable application identity); an alert still queued behind that
+  failing write is recovered from the writer queue and carried (bounded at
+  512), and a transition observed while no outbox is installed is not replayed
+  (counted as `dropped` when a watch still observes one before the monitor
+  releases it). The overflow reconnect is recorded as a bounded
+  `transport_outbox_overflow` diagnostic and the alert
+  lane now exposes retained/carried/replayed/dropped counters on `/metrics` (see
+  Session activity alerts); Access's `session_alert_dropped_total` remains the
+  only counter for signals that reached Access. Graceful shutdown closes the
+  monitor-owned 64-entry retained buffer and drains carried alerts, alerts still
+  queued in the control outbox and alerts the writer never attempted, counts
+  each as `dropped`, and logs one bounded
+  `transport_shutdown_alerts_dropped` warning; the alert whose own write failed
+  and alerts already written to the socket remain at-most-once and are not
+  counted, and process shutdown has no replacement connection. Only graceful
+  shutdown drains and counts the monitor-owned retained buffer; non-graceful
+  exits (fatal credential rejection, abort or crash) report no shutdown
+  disposition. Resolving the failed-write alert's ambiguity needs a durable
+  Access ledger or receiver-side acknowledgement (design follow-up), and a
+  router whose retained queue was closed by graceful shutdown must not be
+  reused for a new alert-enabled transport (desktop relay restarts construct a
+  fresh router). A failed eligible-session read still releases and reopens
+  watches instead of keeping them; retaining the current watch set on a failed
+  read would risk announcing transitions for unchecked or removed sessions, so
+  keep-then-revalidate is an owner decision (follow-up).
+- **Live preview delivery is best effort.** Previews travel on a dedicated
+  bounded lane (64 pending frames, oldest dropped) and the writer drains control
+  first, so preview pressure can no longer fill the control outbox, queue
+  previews ahead of control or cap the size of the watch queue. The lane is
+  bounded by frame count only (64 frames, each up to the profile frame budget);
+  there is no separate byte cap. Previews are dropped
+  oldest-first with no warning (WIRE's live class), text coalescing happens in
+  the watch layer (40 ms window) rather than in the transport lane, and
+  previews still queued when a connection is recycled or shut down are
+  discarded. A slow socket can still delay a queued control frame by at most the
+  one preview already being written (the writer is bounded by `WRITE_TIMEOUT`),
+  and [WIRE](../../proto/v1/WIRE.md#live-delivery-class) now documents the
+  dedicated lane, the oldest-preview bound and control-first writer; the
+  best-effort and frame-count limits above remain.
+- **Transport recycles are diagnosed.** Each reconnect cause that recycles a
+  connection emits one bounded warn log and one Transport diagnostic (no
+  identifiers, no new metric labels): `transport_outbox_overflow`
+  (control queue, once per overflow reconnect), `transport_publish_retry_exhausted`
+  (ACK retry exhaustion), `transport_pending_budget_exhausted` (HostReady,
+  carried alerts, outbound, result, presence and revocation budget refusals),
+  `transport_publish_write_failed` (carry/outbound/result/presence writer
+  enqueue), `transport_ping_write_failed`, `transport_writer_failed` and
+  `transport_keepalive_timeout`. `transport_ready_publish_failed` and
+  `transport_connection_failed` remain separate diagnostics, and credential
+  rejection remains terminal. No recycle cause is silent.
+- **The pending-inventory refresh runs every second per pending session.** Each
+  session waiting on an approval or question issues adapter inventory reads on
+  every 1 s monitor tick, with no backoff, so a TTL expiry or recovered read is
+  visible promptly. That steady-state adapter cost is a deliberate product/ops
+  trade-off; a slower pending cadence or bounded backoff can be layered on
+  without changing transition semantics.
+- **Codex advertises `tool_activity` for a subset.** The adapter sets
+  `SourceFeatures.tool_activity = true` while mapping only
+  `commandExecution`; `fileChange`, `mcpToolCall`, `webSearch` and other
+  documented Codex item types are dropped from history and live updates. See
+  [Codex App Server adapter](../codex-app-server.md#item-mapping-supported-subset)
+  for the pinned item shapes and the follow-up.
+- **Remote alerts are Cloud-only.** Standalone Hosts have no official push
+  channel; session-alert detection and owner push registration run only against
+  a Cloud account.

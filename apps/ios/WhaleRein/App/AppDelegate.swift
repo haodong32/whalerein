@@ -15,28 +15,45 @@ import Foundation
 import UIKit
 import UserNotifications
 
-/// The identity carried by one delivered local notification.
+/// The identity carried by one delivered notification.
+///
+/// A local notification (and a remote copy the Notification Service Extension
+/// could enrich from the App Group metadata) carries the route key plus the
+/// Host/session ids. A valid remote copy whose metadata was absent on this
+/// device carries only the route key: it may still present a banner, but it
+/// cannot deep-link to a session.
 struct NotificationRoute: Equatable, Sendable {
-    static let routeKeyKey = "route_key"
-    static let hostIdKey = "host_id"
-    static let sessionIdKey = "session_id"
+    /// Shared with the Notification Service Extension's writer seam.
+    static let routeKeyKey = NotificationPushUserInfo.routeKey
+    static let hostIdKey = NotificationPushUserInfo.hostId
+    static let sessionIdKey = NotificationPushUserInfo.sessionId
+
+    /// Route key of a delivered notification: the top-level key the app or the
+    /// Notification Service Extension wrote, or the nested `whalerein` payload
+    /// for a remote copy the extension could not enrich from metadata.
+    static func routeKey(from userInfo: [AnyHashable: Any]) -> String? {
+        if let routeKey = userInfo[routeKeyKey] as? String, !routeKey.isEmpty {
+            return routeKey
+        }
+        return WhalereinPushPayload.parse(userInfo: userInfo)?.routeKey
+    }
 
     let routeKey: String
-    let hostId: String
-    let sessionId: String
+    let hostId: String?
+    let sessionId: String?
 
-    /// Safe parse: a notification that does not carry all three non-empty
-    /// identifiers is not routable and is never logged with its contents.
+    /// Safe parse: a notification that does not carry a route key is not
+    /// routable and is never logged with its contents.
     init?(userInfo: [AnyHashable: Any]) {
-        guard let routeKey = userInfo[Self.routeKeyKey] as? String, !routeKey.isEmpty,
-              let hostId = userInfo[Self.hostIdKey] as? String, !hostId.isEmpty,
-              let sessionId = userInfo[Self.sessionIdKey] as? String, !sessionId.isEmpty
-        else {
-            return nil
-        }
+        guard let routeKey = Self.routeKey(from: userInfo) else { return nil }
         self.routeKey = routeKey
-        self.hostId = hostId
-        self.sessionId = sessionId
+        self.hostId = Self.nonEmptyString(userInfo[Self.hostIdKey])
+        self.sessionId = Self.nonEmptyString(userInfo[Self.sessionIdKey])
+    }
+
+    private static func nonEmptyString(_ value: Any?) -> String? {
+        guard let value = value as? String, !value.isEmpty else { return nil }
+        return value
     }
 }
 

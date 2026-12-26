@@ -119,12 +119,20 @@ builds still run there, while only the listed platforms run tests and coverage.
     Golden simulator (`4B73584A-4700-43A6-A18B-FEEB5564FAA4`). `assertSnapshotAlert`
     does not capture the alert's Liquid-Glass card and `assertSnapshotSheet` does
     not model full sheet chrome; see [ios.md](ios.md#golden-snapshot-tests) for
-    the known pre-existing baseline failures.
+    the known pre-existing baseline failures. On the 2026-12-26 Golden baseline
+    the full verify reports **307 cases / 306 comparisons / 298 passed / 9 known
+    failures**; recent additions include the expanded-island content,
+    permission-prompt AX5 and notification-settings largefont goldens. The AX5
+    prompt render is pinned by a fixture-level `dynamicTypeSize` override and an
+    `-ax5` state suffix because the shared `largefont` variant pins AX3.
   - **Hub**: `./repo test hub-snapshot [--record] [--only TEXT]` runs Playwright +
     `pngjs` against Vite `hub-fixtures` with frozen clock/locale/animations across
     `hub-01-settings` … `hub-04-enroll-modal` (`desktop_light`, `desktop_dark`,
     `narrow_light`). Baselines live under `host/desktop/ui/test/__Snapshots__/`
-    (Git LFS).
+    (Git LFS). The harness freezes the page clock and suppresses `setInterval`
+    callbacks scheduled at ≥1 s (`host/desktop/ui/test/snapshots/harness.mjs`),
+    so timer-driven states (polling refresh, delayed retry, ≥1 s debounce) are
+    not exercised by Hub goldens; cover them in unit or browser tests.
   - **Unified gallery & flows**: every snapshot run refreshes the lightweight
     multi-platform gallery at `.local-docs/snapshots/index.html` (combining all
     platforms in `All / Hub / iOS` and `Catalog / Flows` views). Preview locally
@@ -138,10 +146,17 @@ builds still run there, while only the listed platforms run tests and coverage.
   SDK/device exits with prerequisite status `3`. See
   [apps/android/README.md](../apps/android/README.md).
 - **Contract checks** (offline, when `proto` is affected): `./repo check proto`,
-  `python3 proto/v1/bindings/swift/check_swift_surface.py`, and
+  `python3 proto/v1/bindings/swift/check_swift_surface.py` (every wire
+  `ErrorCode` has an explicit Core `from_wire` arm and maps to the recorded
+  `L10nKey` case returned by `apps/ios/WhaleRein/Presentation/L10nKeys.swift`'s
+  exhaustive `ErrorCode.errorKey(surface:)` switch; `ios-surface.json` v2
+  records those cases and prints recorded follow-ups), and
   `python3 tests/integration/drivers/protobuf/proto_compat.py --check`.
 - **Client environment contract**: [contracts/client-environment/](../contracts/client-environment/README.md)
-  is the single schema source; parity tests must match `cases.json`.
+  documents the built-in environment catalog. `catalog.json` is the single
+  consumed source (embedded by Core and included in the iOS binding
+  fingerprint); `cases.json` and the fixtures are a historical record of the
+  retired version-1 environment document and no current test reads them.
 
 ## Deployment acceptance
 

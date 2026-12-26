@@ -350,7 +350,7 @@ class CloudSignInViewModelTest : AccessTest() {
     }
 
     @Test
-    @DisplayName("AC-03.accepted-lost recovers the original session without exchanging again")
+    @DisplayName("AC-03.accepted-lost does not double-recover and recovers on explicit retry")
     fun ac03AcceptedLostRecoversTheOriginalSessionWithoutExchangingAgain() =
         runTest(dispatcher) {
             val auth = FakeCloudAuthPort()
@@ -366,12 +366,46 @@ class CloudSignInViewModelTest : AccessTest() {
             viewModel.handleCallback(callback(attempt))
             advanceUntilIdle()
 
+            // Core already attempted immediate recovery inside `complete`; the
+            // view model must not fire a second back-to-back recovery call.
+            assertEquals(CloudSignInPhase.Unconfirmed, viewModel.state.value.phase)
+            assertEquals(1, auth.completedCallbacks.size)
+            assertTrue(auth.recoveredAttempts.isEmpty())
+
+            viewModel.recover()
+            advanceUntilIdle()
+
             assertEquals(CloudSignInPhase.Succeeded, viewModel.state.value.phase)
             assertEquals(recovered, viewModel.state.value.session)
             assertEquals(Route.Directory, viewModel.state.value.destination)
             assertEquals(1, auth.completedCallbacks.size)
             assertEquals(listOf(attempt.attemptId), auth.recoveredAttempts)
         }
+
+    @Test
+    @DisplayName("AC-03.start-recovered transitions cleanly to signed-in state without browser attempt")
+    fun ac03StartRecoveredTransitionsCleanlyToSignedInState() = runTest(dispatcher) {
+        val auth = FakeCloudAuthPort()
+        val recovered = cloudSession(instance, account = "account-recovered", workspace = "workspace-recovered")
+        auth.startResult = com.whalerein.android.state.core.Outcome.Success(
+            CloudAuthStartResult.Recovered(recovered),
+        )
+        val viewModel = newViewModel(auth)
+        advanceUntilIdle()
+
+        viewModel.start()
+        advanceUntilIdle()
+
+        assertEquals(CloudSignInPhase.Succeeded, viewModel.state.value.phase)
+        assertNull(viewModel.state.value.attempt)
+        assertEquals(recovered, viewModel.state.value.session)
+        assertEquals(recovered, viewModel.state.value.previousSession)
+        assertEquals(Route.Directory, viewModel.state.value.destination)
+        assertNull(viewModel.state.value.error)
+        assertFalse(viewModel.state.value.canRestart)
+        assertEquals(1, auth.startCalls.size)
+        assertTrue(auth.completedCallbacks.isEmpty())
+    }
 
     @Test
     @DisplayName("AC-03.unconfirmed inconclusive lookup retains the pending outcome")
@@ -385,7 +419,6 @@ class CloudSignInViewModelTest : AccessTest() {
         advanceUntilIdle()
         val attempt = requireNotNull(viewModel.state.value.attempt)
         auth.enqueueComplete(CloudAuthResult.Unconfirmed(CoreFailure("exchange_lost", "lost", true)))
-        auth.enqueueRecover(CloudAuthResult.Unconfirmed(CoreFailure("lookup_unavailable", "pending", true)))
 
         viewModel.handleCallback(callback(attempt))
         advanceUntilIdle()
@@ -395,6 +428,7 @@ class CloudSignInViewModelTest : AccessTest() {
         assertFalse(viewModel.state.value.canRestart)
         assertEquals(previous, viewModel.state.value.previousSession)
         assertNull(viewModel.state.value.destination)
+        assertTrue(auth.recoveredAttempts.isEmpty())
 
         viewModel.start()
         advanceUntilIdle()
@@ -422,10 +456,10 @@ class CloudSignInViewModelTest : AccessTest() {
         advanceUntilIdle()
         val attempt = requireNotNull(viewModel.state.value.attempt)
         auth.enqueueComplete(CloudAuthResult.Unconfirmed(CoreFailure("exchange_lost", "lost", true)))
-        auth.enqueueRecover(CloudAuthResult.Unconfirmed(CoreFailure("lookup_unavailable", "pending", true)))
         viewModel.handleCallback(callback(attempt))
         advanceUntilIdle()
         assertEquals(CloudSignInPhase.Unconfirmed, viewModel.state.value.phase)
+        assertTrue(auth.recoveredAttempts.isEmpty())
 
         clock.nowMillis += 500
         viewModel.recover()

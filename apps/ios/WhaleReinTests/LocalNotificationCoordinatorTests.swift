@@ -274,6 +274,88 @@ final class LocalNotificationCoordinatorTests: XCTestCase {
         XCTAssertEqual(center.addedRequests.count, 1)
     }
 
+    // MARK: - Clearing remote-delivered notifications
+
+    func testIdentityResetClearsRemoteDeliveredNotifications() async {
+        // The NSE enriched a remote copy with the routing ids.
+        center.simulateRemoteDelivery(
+            identifier: "remote-approval",
+            userInfo: [
+                NotificationRoute.routeKeyKey: "11111111111111111111111111111111",
+                NotificationRoute.hostIdKey: "host-1",
+                NotificationRoute.sessionIdKey: "session-1",
+            ]
+        )
+        // A remote copy the NSE could not enrich still carries the nested
+        // `whalerein` payload; it is still this app's notification.
+        center.simulateRemoteDelivery(
+            identifier: "remote-unenriched",
+            userInfo: [
+                WhalereinPushPayload.dictionaryKey: [
+                    "v": 1,
+                    "route_key": "22222222222222222222222222222222",
+                    "event_id": "fedcba9876543210fedcba9876543210",
+                    "phase": "awaiting_approval",
+                ],
+            ]
+        )
+
+        await coordinator.acknowledgeAll()
+
+        XCTAssertTrue(
+            center.deliveredRequests.isEmpty,
+            "identity reset must remove remote APNs notifications too"
+        )
+    }
+
+    func testMasterSwitchOffClearsRemoteDeliveredNotifications() async {
+        center.simulateRemoteDelivery(
+            identifier: "remote-approval",
+            userInfo: [
+                NotificationRoute.routeKeyKey: "11111111111111111111111111111111",
+                NotificationRoute.hostIdKey: "host-1",
+                NotificationRoute.sessionIdKey: "session-1",
+            ]
+        )
+        preferences.alertsEnabled = false
+
+        await coordinator.consume(alerts: [], openRouteKey: nil, appIsActive: false)
+
+        XCTAssertTrue(
+            center.deliveredRequests.isEmpty,
+            "turning alerts off must clear the remote copies already in Notification Center"
+        )
+    }
+
+    func testSessionOpenClearsOnlyItsRemoteDeliveredNotification() async {
+        let routeA = "33333333333333333333333333333333"
+        let routeB = "44444444444444444444444444444444"
+        center.simulateRemoteDelivery(
+            identifier: "remote-a",
+            userInfo: [
+                NotificationRoute.routeKeyKey: routeA,
+                NotificationRoute.hostIdKey: "host-1",
+                NotificationRoute.sessionIdKey: "session-a",
+            ]
+        )
+        center.simulateRemoteDelivery(
+            identifier: "remote-b",
+            userInfo: [
+                NotificationRoute.routeKeyKey: routeB,
+                NotificationRoute.hostIdKey: "host-1",
+                NotificationRoute.sessionIdKey: "session-b",
+            ]
+        )
+
+        await coordinator.removeDelivered(routeKey: routeA)
+
+        XCTAssertEqual(
+            center.deliveredRequests.map(\.identifier),
+            ["remote-b"],
+            "opening one session clears its remote copy without touching other sessions"
+        )
+    }
+
     // MARK: - Redaction
 
     func testCapturedLogsNeverContainTitlesOrTokenLikeValues() async throws {

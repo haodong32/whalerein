@@ -12,7 +12,7 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use whalerein_endpoint::TransportSecurityPolicy;
+use whalerein_endpoint::{TransportSecurityPolicy, MAX_ENDPOINT_URL_BYTES};
 use whalerein_hub::cloud::{CloudEnrollment, CloudEnrollmentConfig, RelayCredential};
 use whalerein_hub::http_url::{validate_http_endpoint, HttpUrlError, LoopbackHttp};
 use whalerein_hub::transport::crypto::HostIdentity;
@@ -365,11 +365,20 @@ pub fn os_family() -> &'static str {
 ///
 /// Standalone accepts plain HTTP on any host, but the value must be one
 /// absolute `http(s)` origin with no credentials, path, query or fragment: the
-/// enrollment response is matched against exactly this string.
+/// enrollment response is matched against exactly this string. The trimmed raw
+/// value is bounded to [`MAX_ENDPOINT_URL_BYTES`] UTF-8 bytes; the desktop UI's
+/// `safeOrigin` projection enforces the same byte bound.
 pub fn validate_access_origin(value: &str) -> Result<String, String> {
     let value = value.trim();
     if value.is_empty() {
         return Err("The server address is empty.".to_string());
+    }
+    // The bound is UTF-8 bytes of the trimmed raw value, so it agrees with the
+    // desktop UI's `safeOrigin` byte bound rather than JavaScript's UTF-16
+    // code-unit count. No valid origin approaches it (a DNS host is at most
+    // 253 bytes); it only refuses a pasted value that is unusably large.
+    if value.len() > MAX_ENDPOINT_URL_BYTES {
+        return Err("The server address is too long.".to_string());
     }
     let url = whalerein_endpoint::parse_http_endpoint_with_policy(
         value,
@@ -379,6 +388,7 @@ pub fn validate_access_origin(value: &str) -> Result<String, String> {
     if url.path() != "/" {
         return Err("The server address must not include a path.".to_string());
     }
+    whalerein_endpoint::require_no_query_or_fragment(&url).map_err(access_origin_error)?;
     Ok(url.origin().ascii_serialization())
 }
 
@@ -396,6 +406,9 @@ fn access_origin_error(error: whalerein_endpoint::EndpointError) -> String {
         }
         EndpointError::UnsupportedScheme | EndpointError::Insecure => {
             "The server address must start with http:// or https://.".to_string()
+        }
+        EndpointError::NotAnOrigin => {
+            "The server address must not include a query or fragment.".to_string()
         }
         _ => "The server address is not a valid URL.".to_string(),
     }
@@ -563,10 +576,11 @@ impl ServiceRuntime {
 ///
 /// Only HTTPS is accepted, plus plain HTTP to `127.0.0.1` for a local Cloud
 /// deployment. The caller passes the result as one process argument, never
-/// through a shell.
+/// through a shell. The trimmed value is bounded to [`MAX_ENDPOINT_URL_BYTES`]
+/// UTF-8 bytes, matching the desktop UI's `safeHttpUrl` projection.
 pub fn validate_external_url(value: &str) -> Result<String, String> {
     let value = value.trim();
-    if value.is_empty() || value.len() > 2048 {
+    if value.is_empty() || value.len() > MAX_ENDPOINT_URL_BYTES {
         return Err("the URL is empty or too long".to_string());
     }
     if value
@@ -1119,6 +1133,27 @@ OVHgG+hy6do2uQOy09l48IkmNlv6q9DNXDCkwYx9pPJmuAI3P9Mh7I5c0z4=
             validate_access_origin("https://access.example.test/").unwrap(),
             "https://access.example.test"
         );
+        // Rust's `str::trim` removes Unicode White_Space (including U+0085)
+        // at the edges; U+FEFF is not whitespace to Rust, so at the edge of a
+        // host it is ignored by IDNA normalization rather than trimmed.
+        assert_eq!(
+            validate_access_origin("\u{0085}http://192.168.1.20:8080\u{0085}").unwrap(),
+            "http://192.168.1.20:8080"
+        );
+        assert_eq!(
+            validate_access_origin("https://access.example.test\u{0085}").unwrap(),
+            "https://access.example.test"
+        );
+        assert_eq!(
+            validate_access_origin("https://access.example.test/\u{0085}").unwrap(),
+            "https://access.example.test"
+        );
+        assert_eq!(
+            validate_access_origin("https://access.example.test\u{FEFF}").unwrap(),
+            "https://access.example.test"
+        );
+        let long_ascii = format!("https://{}", "a".repeat(2041));
+        let long_idn = format!("https://{}", vec!["自"; 600].join("."));
         for (value, expected) in [
             ("", "The server address is empty."),
             (
@@ -1139,11 +1174,109 @@ OVHgG+hy6do2uQOy09l48IkmNlv6q9DNXDCkwYx9pPJmuAI3P9Mh7I5c0z4=
             ),
             ("not a url", "The server address is not a valid URL."),
             ("https:///path", "The server address has no host."),
+            (
+                "https://access.example.test?x=1",
+                "The server address must not include a query or fragment.",
+            ),
+            (
+                "https://access.example.test/#frag",
+                "The server address must not include a query or fragment.",
+            ),
+            (
+                "https://access.example.test?x=1#frag",
+                "The server address must not include a query or fragment.",
+            ),
+            (
+                "https://access.example.test?",
+                "The server address must not include a query or fragment.",
+            ),
+            (
+                "https://access.example.test#",
+                "The server address must not include a query or fragment.",
+            ),
+            (
+                "https://access.example.test/?#",
+                "The server address must not include a query or fragment.",
+            ),
+            (
+                "\u{FEFF}https://access.example.test",
+                "The server address is not a valid URL.",
+            ),
+            (
+                "https://access.example.test/\u{FEFF}",
+                "The server address must not include a path.",
+            ),
+            (
+                "https://access\u{0085}.example.test",
+                "The server address has no host.",
+            ),
+            (
+                "https://access\u{0080}.example.test",
+                "The server address has no host.",
+            ),
+            (long_ascii.as_str(), "The server address is too long."),
+            (long_idn.as_str(), "The server address is too long."),
         ] {
             assert_eq!(
                 validate_access_origin(value).unwrap_err(),
                 expected,
                 "input {value:?}"
+            );
+        }
+        // The canonical bound is 2048 UTF-8 bytes of the trimmed value, not
+        // UTF-16 code units: a 2407-byte IDN host can be only 1207 JavaScript
+        // code units while still exceeding the limit.
+        let longest = format!("https://{}", "a".repeat(2040));
+        assert_eq!(longest.len(), 2048);
+        assert_eq!(validate_access_origin(&longest).unwrap(), longest);
+        let idn = format!("https://{}", vec!["自"; 600].join("."));
+        assert!(idn.len() > 2048 && idn.encode_utf16().count() < 2048);
+    }
+
+    /// The shared `access_origin` vectors drive the real validator, so the
+    /// desktop Host and the UI projection cannot drift on the Standalone origin
+    /// grammar or on its 2048 UTF-8-byte bound.
+    #[test]
+    fn access_origins_follow_the_shared_vector_table() {
+        #[derive(Deserialize)]
+        struct Vectors {
+            access_origin: Section,
+        }
+
+        #[derive(Deserialize)]
+        struct Section {
+            accepted: Vec<String>,
+            normalized: std::collections::BTreeMap<String, String>,
+            rejected: Vec<String>,
+        }
+
+        let vectors: Vectors =
+            serde_json::from_str(include_str!("../../../proto/v1/endpoint_url_vectors.json"))
+                .unwrap();
+        assert!(!vectors.access_origin.accepted.is_empty());
+        for value in &vectors.access_origin.accepted {
+            let expected = vectors
+                .access_origin
+                .normalized
+                .get(value)
+                .map(String::as_str)
+                .unwrap_or(value);
+            assert_eq!(
+                validate_access_origin(value).unwrap(),
+                expected,
+                "shared access-origin vector did not normalize as expected: {value:?}"
+            );
+        }
+        for value in vectors.access_origin.normalized.keys() {
+            assert!(
+                vectors.access_origin.accepted.contains(value),
+                "normalized entry is not an accepted vector: {value:?}"
+            );
+        }
+        for value in &vectors.access_origin.rejected {
+            assert!(
+                validate_access_origin(value).is_err(),
+                "shared rejected access-origin vector was accepted: {value:?}"
             );
         }
     }
@@ -1522,6 +1655,21 @@ OVHgG+hy6do2uQOy09l48IkmNlv6q9DNXDCkwYx9pPJmuAI3P9Mh7I5c0z4=
         assert!(validate_external_url("file:///etc/passwd").is_err());
         assert!(validate_external_url("https://").is_err());
         assert!(validate_external_url("https://example.com/a b").is_err());
+        // Unicode White_Space (U+0085) is trimmed at the edges and rejected
+        // inside; U+FEFF is not Rust whitespace, so it is rejected when it
+        // precedes the scheme but percent-encoded when it appears in a path.
+        assert!(validate_external_url("\u{0085}https://example.test/path").is_ok());
+        assert!(validate_external_url("https://example.test/path\u{0085}").is_ok());
+        assert!(validate_external_url("https://example.test/a\u{0085}b").is_err());
+        assert!(validate_external_url("https://example.test/a\u{0080}b").is_err());
+        assert!(validate_external_url("https://example.test/a\u{FEFF}b").is_ok());
+        assert!(validate_external_url("\u{FEFF}https://example.test/path").is_err());
+        // The 2048 bound is UTF-8 bytes, not characters: 1100 two-byte
+        // characters exceed it even though the string is shorter than 2048
+        // JavaScript/UTF-16 code units.
+        assert!(
+            validate_external_url(&format!("https://example.test/{}", "é".repeat(1100))).is_err()
+        );
     }
 
     #[test]

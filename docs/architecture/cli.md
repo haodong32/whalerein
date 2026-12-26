@@ -178,6 +178,13 @@ retried with `operation recover <id>` after inspecting `operation list`.
 Mutating headless `app` actions report possible pending work (exit 7); read-only
 `app` actions and scenarios cancel with exit 2.
 
+The Host and Session target resolution reads that precede dispatch (the Host
+directory listing and the single bounded recent-session page) are raced against
+the same interrupt. They only read state, so a signal delivered while one is
+waiting on Access or the Host drops the read and reports the same exit 2
+`cancelled`, instead of buffering Ctrl-C until the read returns. The
+after-submission `unknown` outcome starts only once dispatch begins.
+
 `host connect` after a committed pairing is a special case of the same rule:
 the pairing (and its Cloud receipt) may already be durable when the bounded
 connection wait is interrupted, so the interrupt reports exit 7 `unknown` with

@@ -14,7 +14,9 @@ if [[ ! -d "${DEVELOPER_DIR}" ]]; then
   exit 1
 fi
 
-DESTINATION="${DESTINATION:-platform=iOS Simulator,name=iPhone 17,OS=26.4.1}"
+# Omit the OS version so the default matches whichever iPhone 17 runtime is
+# installed; pass DESTINATION to pin a specific OS.
+DESTINATION="${DESTINATION:-platform=iOS Simulator,name=iPhone 17}"
 CONFIGURATION="${CONFIGURATION:-Debug}"
 
 case "${CONFIGURATION}" in

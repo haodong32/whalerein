@@ -510,9 +510,13 @@ pub struct AppSessionInspection {
 ///
 /// Core resolves every field the details sheet used to join from the session
 /// list, the shell Hosts and the Agent catalog. The precedence matches what the
-/// sheet rendered before: the visible switcher row wins, then the authoritative
-/// detail read, then the checked Agent catalog. Empty strings mean "Core has
-/// none", so the shell only substitutes its localized copy.
+/// sheet rendered before: the visible switcher row wins; title, cwd, origin and
+/// timestamps fall back to the authoritative detail read; and the Agent name
+/// falls back to the checked Agent catalog through the visible row's instance.
+/// `status` and `instance_id` are row-only, so a session hidden by the current
+/// filter renders `Idle` with no Agent name instead of re-deriving them from the
+/// detail read. Empty strings mean "Core has none", so the shell only
+/// substitutes its localized copy.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 pub struct AppSessionDisplay {

@@ -161,9 +161,9 @@ reloading it.
 
 | Store | Owns | Snapshot highlights |
 | --- | --- | --- |
-| `ShellStore` | Auth/pairing, Hosts, active Host, landing state, recovery signals, retained operations, Cloud account | `AuthState`, `ShellLandingState` (including Core's active Host and the Policy A landing session), `HostRow[]`, `RecoverySignal[]`, retained/pending operations, `CloudSnapshot`, `PairingSnapshot` |
+| `ShellStore` | Auth/pairing, Hosts, active Host, landing state, recovery signals, retained operations, Cloud account, remote push journal projection, pending activity reminders | `AuthState`, `ShellLandingState` (including Core's active Host and the Policy A landing session), `HostRow[]`, `RecoverySignal[]`, retained/pending operations, `CloudSnapshot`, `PairingSnapshot`, `PushSnapshot`, `SessionAlertEvent[]` |
 | `SessionListStore` | Host-scoped inventory, sort, filter, workspace grouping | sorted `SessionRow[]`, `WorkspaceGroupView[]`, cached/archived flags |
-| `ConversationStore` | History + live merge, optimistic sends, queue, approvals, questions, the instance-level running-delivery preference, the page's cross-store display fields | `generation` for the open lifecycle, `TimelineItem[]`, `LivePreview`, composer/delivery (including the effective running/idle modes), resolved `title`/`workspace_name`/`is_multi_agent`/`can_fork`, `QueueView`, `ApprovalItem[]`, `QuestionsView` |
+| `ConversationStore` | History + live merge, optimistic sends, queue, approvals, questions, the instance-level running-delivery preference, the page's cross-store display fields, the open session's activity phase | `generation` for the open lifecycle, `TimelineItem[]`, `LivePreview`, composer/delivery (including the effective running/idle modes), resolved `title`/`workspace_name`/`is_multi_agent`/`can_fork`, `QueueView`, `ApprovalItem[]`, `QuestionsView`, `activity: ActivityProjection?` |
 | `SessionManagementStore` | Active catalog/model, session-keyed inspection (display/details/model), Agents, create/fork/select, retained mutation outcome | `ModelCatalogView`, `ModelPickerView`, `EffectiveModelView`, `inspection` display/details/model projection, session detail/Agents, mutation states, `retained_mutation` |
 | `AttachmentStore` | Verified downloads, export outcome and described metadata | `AttachmentTransfer[]` with progress and verified result, attachment descriptors |
 | `DiagnosticsStore` | Redacted capture and export | exact document text/bytes, the structured summary projected from the same captured facts, Host report, capture id, sizes, export path |
@@ -194,6 +194,26 @@ bumps the session-list revision only when the projected badge changes.
 `SessionManagementStore` recomputes the model picker from the catalog and the
 passive session model, so the "default effort is really `high`" class of bug is
 decided once.
+
+Remote push and session alerts are projections of Core-owned state, not shell
+state. The durable push journal lives in the Cloud account secret document
+(see [Core](core.md#device-push-and-session-activity)); the `ShellStore` watches
+its content-free projection. `registration_ready` is true only while the
+alert-registration leg is confirmed, and shells use it to suppress the local
+fallback notification, so one alert is delivered once. The `ConversationStore`
+derives the open session's `ActivityProjection` (phase, route key, start/update
+times, pending count and labels), and `activity` reconciliation turns each
+phase transition into one durable `SessionAlertEvent` on `ShellSnapshot` until
+the shell acknowledges it. The event id and route key are deterministic
+truncated SHA-256 values; pending events are bounded and trimmed oldest-first.
+Shells render these values and never re-derive a phase or hash a route key.
+
+Two cross-slice limits remain visible here. Core derives the route key from the
+Host fingerprint with a Host-id fallback while Hub always hashes the fingerprint,
+so a cached Host row without a fingerprint can produce a different key on each
+side. Core counts answerable question batches in `pending_count` while the Hub
+alert path counts flattened question items, so the remote Live Activity count
+can differ for a multi-question batch.
 
 A confirmed create/fork result is retained in `retained_mutation` independently
 of the inspected management scope. A result that arrives after the user moved on
@@ -271,12 +291,12 @@ version bump.
 | Delivery | Queue first when advertised; start-if-idle only while idle; steer only when advertised; a legacy peer gets queue + idle send, never steer. The effective running mode is the instance's configured running preference when the source advertises it, else the source's projected default, else queue; the effective idle mode is start-if-idle when advertised, else the projected default, else queue. Both rules live in `policy` and are read by the projection and `ResendMessage`. |
 | Effective effort | An explicit choice wins; otherwise the model's catalog `default_effort`. |
 | Catalog fingerprint | Stable structural identity; a selection is rejected as `stale_catalog` when the loaded catalog no longer contains it. |
-| Timeline merge | Committed items ordered by authored time; optimistic items stay last; reconciliation prefers the committed `delivery_id`, then identical user text. |
+| Timeline merge | Committed items ordered by authored time; optimistic items stay last; reconciliation prefers the committed `delivery_id`, then identical user text. A send-receipt promotion clamps to the newest committed timestamp and re-sorts; an authoritative committed echo re-sorts a replaced row to its authored position. |
 | History | `Replacement` swaps the committed range but keeps optimistic items plus committed items that are absent from the page and authored at or after the page's newest timestamp (equal timestamps included); the empty-page authority rule is below. `Continuous` prepends older pages and dedupes by message id. |
 | History authority | Only an online, complete empty replacement clears the committed window; cache, partial and suppressed-only empty pages preserve it. |
 | Attachment commit | The staging commit is the linearization point. A cancel observed before it aborts without a file; a cancel that arrives after it is ignored and the transfer finishes `Completed`. A cancelled transfer keeps its generation fence so a restart fences the old task. |
 | Command lifecycle | Submitted → accepted → settled / uncertain / rejected, with optimistic bubble state kept in sync. |
-| Deferred stop | A stop requested while a turn-starting send is queued, or while its command receipt is still outstanding, is deferred to that send's proof (accepted or recovered receipt, live commit, or an RPC failure whose send already committed). The proof claims the armed stop in the same transition (`claim_deferred_interrupt`: set `interrupting` and clear every deferred flag) and dispatches one interrupt RPC to the captured session and generation, so a second proof path cannot dispatch a duplicate stop and a conversation switch cannot retarget it. A tap with no in-flight turn-starting send dispatches immediately; a tap while an interrupt is in flight is ignored. |
+| Deferred stop | A stop requested while a turn-starting send is queued, or while its command receipt is still outstanding, is deferred to that send's proof (accepted or recovered receipt, live commit, or an RPC failure whose send already committed). The proof claims the armed stop in the same transition (`claim_deferred_interrupt`: set `interrupting` and clear every deferred flag) and dispatches one interrupt RPC to the captured session and generation, so a second proof path cannot dispatch a duplicate stop. If the user switches conversations while the send is in flight, the arming is carried (bounded at 8, keyed by the submitting session and client/operation identity) and the later accepted or recovered proof dispatches the stop to the submitting session, not the newly open one; a non-accepted, failed or non-converged send discards the carried arming, and closing the conversation drops carried stops. A tap with no in-flight turn-starting send dispatches immediately; a tap while an interrupt is in flight is ignored. |
 | Recovery | Pending commands, cache rebuild, authorization and revocation flags become shell signals. |
 
 The effective-effort and effective-choice primitives are exposed by
@@ -291,9 +311,10 @@ rows, the create-support probe, the passive session model, and child details for
 confirmed fork. `AttachmentsSnapshot` carries descriptors, transfer progress and
 the verified commit result, so an attachment reference outside the loaded
 history window is described without a second cache. `ShellSnapshot` carries the
-local send and pending control/pairing journals, the cold-launch cache evidence
-and the last exact-message read; the shared controller lists and recovers them
-under their original identity without resubmitting.
+local send and pending control/pairing journals, the cold-launch cache evidence,
+the last exact-message read, the remote push projection and pending session
+alerts; the shared controller lists and recovers them under their original
+identity without resubmitting.
 
 `crates/core/src/ffi` (compiled only with the `ffi` feature) is the sole
 UniFFI export shell (`WhaleReinMobile`). It owns `MobileAppController` (one
@@ -316,9 +337,13 @@ above:
   conversation) and `ReadHistoryMessage` (one exact scoped reference);
 - `SetDefaultRunningDelivery` (the shell forwards the preference it read from
   its own configuration; unscoped, so it applies with no open conversation) and
-  `ResendMessage` (Core picks the delivery mode, replaces the failed row only
-  after a queued send is accepted, and restores a lost draft);
+  `ResendMessage` (Core picks the delivery mode, submits the failed row's exact
+  text including leading/trailing whitespace so the row match stays exact, and
+  replaces the failed row only after a queued send is accepted, restoring a lost
+  draft);
 - `LoadCachedMessageCount` for cold-launch routing evidence;
+- `SetPushRegistration`, `ClearPushRegistration`, `SetLiveActivityRegistration`
+  and `AckSessionAlert` for the device push journal and activity reminders;
 - `LoadRetainedOperations`, `RecoverPendingCommand`, `DescribeAttachment` and
   every session-management read.
 

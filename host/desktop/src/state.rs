@@ -104,6 +104,8 @@ pub struct AppState {
     products: crate::products::ProductRegistry,
     /// Holds the OS idle-sleep assertion while the keep-awake contract is met.
     sleep_guard: Arc<SleepGuard>,
+    #[cfg(test)]
+    disconnect_persisted: tokio::sync::Notify,
 }
 
 #[derive(Default)]
@@ -153,7 +155,14 @@ impl AppState {
             sign_in: Mutex::new(SignInAttempt::default()),
             products: crate::products::ProductRegistry::new(),
             sleep_guard,
+            #[cfg(test)]
+            disconnect_persisted: tokio::sync::Notify::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_disconnect_persisted(&self) {
+        self.disconnect_persisted.notified().await;
     }
 
     /// The running runtime, or the startup failure that prevented one.
@@ -246,7 +255,14 @@ impl AppState {
     ///
     /// The toggle is explicit opt-in. A failed save leaves both memory and the
     /// OS state untouched, and the returned value is the effective setting.
-    pub fn set_prevent_sleep(&self, enabled: bool) -> Result<bool, String> {
+    ///
+    /// Serialized with every other selection mutation (mode switch, enrollment,
+    /// disconnect, sign-out): the persisted profile is a read-modify-write, and
+    /// those operations save their change before awaiting transport shutdown.
+    /// Saving this preference outside the same guard could overwrite the newer
+    /// profile with the stale pre-await snapshot.
+    pub async fn set_prevent_sleep(&self, enabled: bool) -> Result<bool, String> {
+        let _guard = self.service_ops.lock().await;
         let mut selection = self.selection()?;
         selection.config.prevent_sleep = enabled;
         service::save_config(&selection.data_dir, &selection.config)?;
@@ -511,12 +527,38 @@ impl AppState {
 
     async fn sign_out_cloud_with(&self, notify: &(impl Fn() + Sync)) -> Result<bool, String> {
         let _guard = self.service_ops.lock().await;
-        self.cancel_cloud_sign_in();
-        let runtime = self.runtime()?;
+        self.runtime()?;
         let selection = self.selection()?;
+        let client = selection.client();
+        self.sign_out_cloud_with_client(notify, &selection, &client)
+            .await
+    }
+
+    /// Commit a sign-out with an injectable account credential client.
+    ///
+    /// Callers hold `service_ops`. The durable Keychain deletion runs before
+    /// any in-memory, transport or remote state changes: if the OS refuses the
+    /// deletion, the owner is still signed in and can retry. The previous order
+    /// cleared memory and disabled the Host first and then reported the
+    /// Keychain error, so the Hub showed a signed-out owner while the still
+    /// valid session remained in the Keychain; the next launch restored it and
+    /// silently signed the owner back in.
+    async fn sign_out_cloud_with_client(
+        &self,
+        notify: &(impl Fn() + Sync),
+        selection: &Selection,
+        client: &AccountClient,
+    ) -> Result<bool, String> {
+        let runtime = self.runtime()?;
         if selection.config.mode != Mode::Cloud {
             return Err("The Hub is not using Cloud.".to_string());
         }
+        // Protect the durable credential first. A failure here leaves the
+        // account, transport and remote enrollment exactly as they were.
+        client
+            .clear()
+            .map_err(|error| error.message().to_string())?;
+        self.cancel_cloud_sign_in();
         self.clear_pending_pairing();
         // Fence remote traffic before any potentially slow Account Service request.
         let stopped = runtime
@@ -532,7 +574,6 @@ impl AppState {
         self.sign_in().view = SignInView::default();
         notify();
 
-        let client = selection.client();
         let has_stored_credential = account.as_ref().is_some_and(|account| {
             service::read_credential(
                 &selection.data_dir,
@@ -544,7 +585,6 @@ impl AppState {
         // Erase local credentials even if the Account Service cannot be reached.
         let local_relay =
             service::remove_credential(&selection.data_dir, selection.config.environment);
-        let local_account = client.clear().map_err(|error| error.message().to_string());
         let remote = match account {
             Some(account) => {
                 // Only ask Cloud to disable this Host when it actually holds an
@@ -569,7 +609,6 @@ impl AppState {
         };
         stopped?;
         local_relay?;
-        local_account?;
         Ok(remote)
     }
 
@@ -712,6 +751,8 @@ impl AppState {
         selection.config.standalone = None;
         selection.config.legacy_standalone_relay = None;
         service::save_config(&selection.data_dir, &selection.config)?;
+        #[cfg(test)]
+        self.disconnect_persisted.notify_one();
         let result = crate::runtime::standalone_journey::disconnect(&runtime).await;
         // Only ever remove a CA file this Hub wrote inside its own private state
         // directory: a hand-edited `service.json` must not turn a disconnect into
@@ -1083,23 +1124,89 @@ fn load_account(selection: &Selection) -> (Option<Account>, SignInView) {
 }
 
 /// Open the Hub in its own state namespace, without blocking startup on Cloud.
+///
+/// Every failure after this point (a damaged identity file, an unusable state
+/// directory, a lost selection, an authority that cannot be bound) is
+/// published through [`AppState::set_startup_error`] and leaves the tray and
+/// its Settings window running. Returning `Err` from Tauri's setup hook instead
+/// aborted the whole application, so an owner with a damaged `installation-id`
+/// or Host identity seed never saw which file was damaged or how to recover it.
 pub fn initialize<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<(), Box<dyn std::error::Error>> {
+    let state = app.state::<AppState>();
     let data_dir = match std::env::var_os("WHALEREIN_HUB_STATE_DIR") {
         Some(path) => std::path::PathBuf::from(path),
-        None => app.path().app_data_dir()?,
+        None => match app.path().app_data_dir() {
+            Ok(path) => path,
+            Err(error) => {
+                state.set_startup_error(format!("the Hub state directory is unavailable: {error}"));
+                return Ok(());
+            }
+        },
     };
-    create_private_directory(&data_dir)?;
-    let state = app.state::<AppState>();
+    if let Err(error) = create_private_directory(&data_dir) {
+        state.set_startup_error(format!(
+            "the Hub state directory could not be prepared: {error}"
+        ));
+        return Ok(());
+    }
     let hub = match Hub::open(HubConfig::new(data_dir.join("host"))) {
         Ok(hub) => hub,
         Err(error) => {
-            state.set_startup_error(format!("the Hub service could not start: {error}"));
+            report_startup_error(
+                state.inner(),
+                &data_dir,
+                format!("the Hub service could not start: {error}"),
+            );
             return Ok(());
         }
     };
-    let installation_id = installation_id(&data_dir)?;
-    let placeholder_authority = AuthorityId::standalone(&installation_id)?;
-    let (config, initial, error, preserved_authority) = match service::load_config(&data_dir) {
+    let close = Arc::clone(&hub);
+    if let Err(error) = initialize_service(app, state.inner(), &data_dir, hub) {
+        // The service was never published: release the single-writer lock and
+        // keep the tray alive on the error surface.
+        close.close();
+        report_startup_error(
+            state.inner(),
+            &data_dir,
+            format!("the Hub could not start: {error}"),
+        );
+    }
+    Ok(())
+}
+
+/// Publish one startup failure through `ServiceSettings.error` and the runtime
+/// accessors, keeping the persisted selection visible where it is readable.
+fn report_startup_error(state: &AppState, data_dir: &std::path::Path, error: String) {
+    // A damaged identity file must not turn an enrolled Standalone Hub into
+    // the Cloud sign-in screen: show the mode the owner actually persisted.
+    if let Ok(Some(config)) = service::load_config(data_dir) {
+        state.service().configured = config;
+    }
+    state.set_startup_error(error);
+}
+
+/// Startup body once the Hub store is open. Any error is returned to
+/// [`initialize`] instead of escaping Tauri's setup hook.
+fn initialize_service<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    data_dir: &std::path::Path,
+    hub: Arc<Hub>,
+) -> Result<(), String> {
+    let installation_id = installation_id(data_dir).map_err(|error| {
+        format!(
+            "{error}. The damaged file is installation-id in the Hub state directory; \
+             restore it from a backup, or remove it to start with a new Host identity \
+             (existing Cloud sign-in and pairings will not carry over)."
+        )
+    })?;
+    let placeholder_authority = AuthorityId::standalone(&installation_id).map_err(|error| {
+        format!(
+            "the stored installation id cannot be used as a Host id: {error}. Fix or \
+             restore the installation-id file in the Hub state directory before retrying."
+        )
+    })?;
+    let (config, initial, error, preserved_authority) = match service::load_config(data_dir) {
         Ok(Some(config)) => (config, false, None, None),
         Ok(None) => {
             // An existing Standalone installation can predate service.json.
@@ -1153,7 +1260,7 @@ pub fn initialize<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<(), Box<dyn s
         }
     };
     let selected = Selection {
-        data_dir,
+        data_dir: data_dir.to_path_buf(),
         installation_id,
         config,
     };
@@ -1180,12 +1287,18 @@ pub fn initialize<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<(), Box<dyn s
             .map(|server| server.authority_id.as_str())
             .filter(|id| !id.trim().is_empty())
             .unwrap_or(&selected.installation_id);
-        hub.set_authority(
-            AuthorityId::standalone(standalone_authority_key)?,
-            ServiceMode::Standalone,
-        )?;
+        let authority = AuthorityId::standalone(standalone_authority_key).map_err(|error| {
+            format!("the configured self-hosted authority is unusable: {error}")
+        })?;
+        hub.set_authority(authority, ServiceMode::Standalone)
+            .map_err(|error| error.to_string())?;
     }
-    let identity = Arc::new(load_host_identity(&selected.data_dir)?);
+    let identity = Arc::new(load_host_identity(&selected.data_dir).map_err(|error| {
+        format!(
+            "{error}. The damaged file is host-identity-seed-v1 in the Hub state directory; \
+             restore it from a backup before retrying."
+        )
+    })?);
     state
         .products()
         .set_dsh(register_builtin_adapters(&hub, app));
@@ -1275,21 +1388,42 @@ fn register_builtin_adapters<R: tauri::Runtime>(
     None
 }
 
+/// Read or create the durable installation id.
+///
+/// The id is the Host id peers pair with and it scopes the OS credential-store
+/// account key. An existing file is therefore authoritative: a file that
+/// cannot be read, is not UTF-8 text, or holds only whitespace is damage (a
+/// crash during an in-place write could leave it empty), never a fresh
+/// install. Reporting the damage instead of silently replacing it keeps the
+/// Host identity and the owner's sign-in and pairings from being stranded. A
+/// new id is written atomically so a crash cannot leave the empty or partial
+/// file that the old in-place write could produce.
 fn installation_id(dir: &std::path::Path) -> Result<String, Box<dyn std::error::Error>> {
     let path = dir.join("installation-id");
-    if let Ok(value) = std::fs::read_to_string(&path) {
-        let value = value.trim();
-        if !value.is_empty() {
-            return Ok(value.to_string());
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            use rand::RngCore;
+            let mut bytes = [0u8; 16];
+            rand::rng().fill_bytes(&mut bytes);
+            let value = hex::encode(bytes);
+            service::write_private_atomic(&path, format!("{value}\n").as_bytes())
+                .map_err(|error| format!("stored installation id could not be stored: {error}"))?;
+            return Ok(value);
         }
+        Err(error) => {
+            return Err(format!("stored installation id could not be read: {error}").into());
+        }
+    };
+    let value =
+        std::str::from_utf8(&bytes).map_err(|_| "stored installation id is not valid UTF-8")?;
+    let value = value.trim();
+    if value.is_empty() {
+        return Err("stored installation id is empty".into());
     }
-    use rand::RngCore;
-    let mut bytes = [0u8; 16];
-    rand::rng().fill_bytes(&mut bytes);
-    let value = hex::encode(bytes);
-    std::fs::write(&path, format!("{value}\n"))?;
-    Ok(value)
+    Ok(value.to_string())
 }
+
 /// Resolve the packaged DSH App Server, an explicit override, or the
 /// development checkout.
 fn dsh_bundle_dir<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<std::path::PathBuf> {
@@ -1354,11 +1488,13 @@ fn create_private_directory(dir: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Write a private file with its final mode already in place.
+/// Write a private file in place with its final mode already in place.
 ///
-/// The file is opened with `create_new` when absent so the mode applies before
-/// any secret byte is written; an existing file is truncated only after the
-/// mode is tightened. A failed `chmod` is an error, never ignored.
+/// Test-only helper: production state writes use
+/// [`service::write_private_atomic`] so a crash cannot leave a partial file.
+/// The file is truncated only after the mode is tightened; a failed `chmod` is
+/// an error, never ignored.
+#[cfg(test)]
 fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
     #[cfg(unix)]
     {
@@ -1411,7 +1547,10 @@ fn load_host_identity(data_dir: &std::path::Path) -> Result<HostIdentity, String
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let identity = HostIdentity::generate();
-            write_private_file(&path, identity.private_key())?;
+            // The seed is the long-lived Host identity: replace it atomically so
+            // a crash during first-run creation cannot leave a partial seed
+            // that the next start reports as unreadable.
+            service::write_private_atomic(&path, identity.private_key())?;
             Ok(identity)
         }
         Err(_) => Err("Host identity seed could not be read".into()),
@@ -1854,20 +1993,158 @@ mod harness_tests {
     }
 
     #[test]
-    fn installation_ids_are_reused_and_regenerated() {
+    fn installation_ids_are_reused_and_created_atomically() {
         let dir = tempfile::tempdir().unwrap();
         let first = installation_id(dir.path()).unwrap();
         assert_eq!(first.len(), 32);
         assert!(first.bytes().all(|byte| byte.is_ascii_hexdigit()));
         assert_eq!(installation_id(dir.path()).unwrap(), first);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("installation-id")).unwrap(),
+            format!("{first}\n")
+        );
+        // The atomic replacement leaves no temporary file behind.
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temporary files: {leftovers:?}");
 
         std::fs::write(dir.path().join("installation-id"), b"  fixed-id  \n").unwrap();
         assert_eq!(installation_id(dir.path()).unwrap(), "fixed-id");
-        // An empty file is treated as missing.
-        std::fs::write(dir.path().join("installation-id"), b"   \n").unwrap();
-        let regenerated = installation_id(dir.path()).unwrap();
-        assert_ne!(regenerated, "fixed-id");
-        assert_eq!(regenerated.len(), 32);
+    }
+
+    #[test]
+    fn a_corrupt_installation_id_is_reported_and_preserved() {
+        // The installation id scopes the OS Keychain account key and is the
+        // Host id peers pair with. A file that exists but holds no usable id
+        // (a crash during an in-place write could leave it empty, or the bytes
+        // may be unreadable) is damage, not a fresh install: replacing it would
+        // silently change the Host identity and strand the sign-in and pairings.
+        for corrupt in [
+            b"   \n".as_slice(),
+            &[0xff, 0xfe, 0x00][..],
+            b"\n".as_slice(),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("installation-id");
+            std::fs::write(&path, corrupt).unwrap();
+            let error = installation_id(dir.path())
+                .expect_err("a damaged installation id must not regenerate silently")
+                .to_string();
+            assert!(error.contains("installation id"), "{error}");
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                corrupt,
+                "the damaged file must be preserved so the owner can recover it"
+            );
+        }
+    }
+
+    #[test]
+    fn initialize_reports_a_corrupt_installation_id_without_replacing_it() {
+        let _guard = env_lock();
+        let app = MockApp::new();
+        let dir = app.state_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        // A persisted Standalone selection must stay visible behind the error:
+        // the damaged identity must not render the Cloud sign-in screen.
+        service::save_config(
+            &dir,
+            &ServiceConfig {
+                mode: Mode::Standalone,
+                ..ServiceConfig::default()
+            },
+        )
+        .unwrap();
+        std::fs::write(dir.join("installation-id"), b"   \n").unwrap();
+        std::env::set_var("WHALEREIN_HUB_STATE_DIR", &dir);
+        initialize(&app.handle()).expect("startup stays alive to explain the damage");
+        std::env::remove_var("WHALEREIN_HUB_STATE_DIR");
+
+        let state = app.app.state::<AppState>();
+        assert!(
+            state.runtime().is_err(),
+            "a damaged identity must not publish a Hub runtime"
+        );
+        let settings = state.service_settings();
+        let error = settings
+            .error
+            .as_deref()
+            .expect("startup error must reach ServiceSettings.error");
+        assert!(error.contains("installation id"), "{error}");
+        assert!(
+            error.contains("installation-id") && error.contains("backup"),
+            "the error must name the damaged file and explain recovery: {error}"
+        );
+        assert_eq!(
+            settings.mode, "standalone",
+            "the persisted mode must stay visible behind the startup error"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("installation-id")).unwrap(),
+            b"   \n",
+            "startup must not overwrite the damaged identity"
+        );
+        tauri::async_runtime::block_on(state.shutdown_gracefully());
+    }
+
+    #[test]
+    fn initialize_surfaces_a_corrupt_host_identity_seed_instead_of_aborting_startup() {
+        let _guard = env_lock();
+        let app = MockApp::new();
+        let dir = app.state_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("installation-id"), b"seed-error-installation\n").unwrap();
+        std::fs::write(dir.join("host-identity-seed-v1"), b"short").unwrap();
+        std::env::set_var("WHALEREIN_HUB_STATE_DIR", &dir);
+        initialize(&app.handle()).expect("startup stays alive to explain the damage");
+        std::env::remove_var("WHALEREIN_HUB_STATE_DIR");
+
+        let state = app.app.state::<AppState>();
+        assert!(
+            state.runtime().is_err(),
+            "a damaged Host identity seed must not publish a Hub runtime"
+        );
+        let error = state
+            .service_settings()
+            .error
+            .expect("startup error must reach ServiceSettings.error");
+        assert!(
+            error.contains("host-identity-seed-v1") && error.contains("backup"),
+            "the error must name the damaged seed and explain recovery: {error}"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("host-identity-seed-v1")).unwrap(),
+            b"short",
+            "startup must not overwrite the damaged seed"
+        );
+        tauri::async_runtime::block_on(state.shutdown_gracefully());
+    }
+
+    #[test]
+    fn initialize_surfaces_an_unusable_state_directory_without_aborting_startup() {
+        let _guard = env_lock();
+        let app = MockApp::new();
+        let dir = app.state_dir();
+        std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+        std::fs::write(&dir, b"occupied").unwrap();
+        std::env::set_var("WHALEREIN_HUB_STATE_DIR", &dir);
+        initialize(&app.handle()).expect("startup stays alive to explain the failure");
+        std::env::remove_var("WHALEREIN_HUB_STATE_DIR");
+
+        let state = app.app.state::<AppState>();
+        assert!(state.runtime().is_err());
+        let error = state
+            .service_settings()
+            .error
+            .expect("startup error must reach ServiceSettings.error");
+        assert!(
+            error.contains("state directory could not be prepared"),
+            "{error}"
+        );
+        tauri::async_runtime::block_on(state.shutdown_gracefully());
     }
 
     #[test]
@@ -2285,6 +2562,123 @@ mod harness_tests {
         );
         assert!(state.service().account.is_none());
         assert!(state.service_settings().error.is_none());
+    }
+
+    /// Process-local credential store whose deletion can be refused, to drive
+    /// the OS Keychain refusal path of sign-out without touching the real one.
+    struct KeychainRefusalStore {
+        inner: whalerein_cloud_account::secrets::MemorySecretStore,
+        refuse_delete: std::sync::atomic::AtomicBool,
+    }
+
+    impl KeychainRefusalStore {
+        fn new() -> Self {
+            Self {
+                inner: whalerein_cloud_account::secrets::MemorySecretStore::new(),
+                refuse_delete: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+
+        fn refuse_delete(&self, refuse: bool) {
+            self.refuse_delete
+                .store(refuse, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    impl whalerein_cloud_account::secrets::SecretStore for KeychainRefusalStore {
+        fn load(
+            &self,
+            key: &str,
+        ) -> Result<Option<Vec<u8>>, whalerein_cloud_account::secrets::SecretError> {
+            self.inner.load(key)
+        }
+
+        fn save(
+            &self,
+            key: &str,
+            value: &[u8],
+        ) -> Result<(), whalerein_cloud_account::secrets::SecretError> {
+            self.inner.save(key, value)
+        }
+
+        fn delete(&self, key: &str) -> Result<(), whalerein_cloud_account::secrets::SecretError> {
+            if self
+                .refuse_delete
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Err(whalerein_cloud_account::secrets::SecretError::Unavailable);
+            }
+            self.inner.delete(key)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_keychain_deletion_keeps_the_cloud_account_signed_in() {
+        let app = MockApp::new();
+        app.configure(Mode::Cloud, None);
+        let _runtime = crate::test_support::start_runtime(&app).await;
+        let state = app.state();
+        state.set_service_runtime(ServiceRuntime {
+            data_dir: app.state_dir(),
+            installation_id: crate::test_support::INSTALLATION.to_string(),
+            configured: ServiceConfig {
+                mode: Mode::Cloud,
+                ..ServiceConfig::default()
+            },
+            account: Some(crate::auth::test_account("owner@example.test")),
+            enrolled: false,
+            ..ServiceRuntime::default()
+        });
+        state.set_sign_in_view(SignInView::new(SignInState::SignedIn), 1);
+        let store = Arc::new(KeychainRefusalStore::new());
+        let client = AccountClient::new(
+            CloudEnvironment::Production,
+            crate::test_support::INSTALLATION,
+        )
+        // A closed loopback port keeps the best-effort session revoke
+        // off the real Account Service.
+        .with_api_origin("http://127.0.0.1:1".to_string())
+        .with_secret_store(store.clone());
+        client
+            .save(&crate::auth::test_account("owner@example.test"))
+            .expect("seed stored session");
+        let selection = state.selection().expect("service selection");
+
+        store.refuse_delete(true);
+        let failed = state
+            .sign_out_cloud_with_client(&|| {}, &selection, &client)
+            .await;
+        assert!(
+            failed
+                .as_ref()
+                .is_err_and(|error| error.contains("Keychain")),
+            "sign-out must report the refused deletion: {failed:?}"
+        );
+        // The owner was not signed out: the account stays visible and the
+        // session stays in the credential store, so the next launch restores
+        // the same signed-in state instead of contradicting the screen.
+        assert_eq!(
+            state.service_settings().account_email.as_deref(),
+            Some("owner@example.test"),
+            "a failed credential deletion must not clear the in-memory account"
+        );
+        assert_eq!(state.sign_in_status().state, SignInState::SignedIn);
+        assert!(
+            client.load().expect("stored session").is_some(),
+            "the still-valid session remains in the credential store"
+        );
+
+        // Unlocking the Keychain and retrying completes the sign-out.
+        store.refuse_delete(false);
+        assert_eq!(
+            state
+                .sign_out_cloud_with_client(&|| {}, &selection, &client)
+                .await,
+            Ok(true)
+        );
+        assert!(state.service_settings().account_email.is_none());
+        assert_eq!(state.sign_in_status().state, SignInState::Idle);
+        assert!(client.load().expect("stored session").is_none());
     }
 
     #[tokio::test]
@@ -3027,7 +3421,7 @@ mod harness_tests {
         // A signed-out Cloud Hub cannot even share an Agent, so the toggle must
         // stay inert.
         let (signed_out, backend, _dir) = sleep_harness(SleepService::CloudSignedOut).await;
-        signed_out.set_prevent_sleep(true).unwrap();
+        signed_out.set_prevent_sleep(true).await.unwrap();
         signed_out.sync_sleep_guard();
         assert!(!signed_out.sleep_guard_active());
         assert_eq!(backend.acquire_count(), 0);
@@ -3051,7 +3445,7 @@ mod harness_tests {
         let source = hub.discover().await.unwrap().remove(0);
         let registered = hub.attach(&source).await.unwrap();
         hub.set_checked(&registered.public_id, true).unwrap();
-        unenrolled.set_prevent_sleep(true).unwrap();
+        unenrolled.set_prevent_sleep(true).await.unwrap();
         unenrolled.sync_sleep_guard();
         assert!(
             !unenrolled.sleep_guard_active(),
@@ -3066,7 +3460,7 @@ mod harness_tests {
         let (state, backend, dir) = sleep_harness(SleepService::StandaloneEnrolled).await;
         share_one_agent(&state).await;
 
-        assert!(state.set_prevent_sleep(true).unwrap());
+        assert!(state.set_prevent_sleep(true).await.unwrap());
         assert!(state.sleep_guard_active());
         assert_eq!(backend.acquire_count(), 1);
         // The preference is durable.
@@ -3077,7 +3471,7 @@ mod harness_tests {
         state.sync_sleep_guard();
         assert_eq!(backend.acquire_count(), 1);
 
-        assert!(!state.set_prevent_sleep(false).unwrap());
+        assert!(!state.set_prevent_sleep(false).await.unwrap());
         assert!(!state.sleep_guard_active());
         assert_eq!(backend.release_count(), 1);
     }
@@ -3086,7 +3480,7 @@ mod harness_tests {
     async fn unsharing_or_unenrolling_releases_the_assertion() {
         let (state, backend, _dir) = sleep_harness(SleepService::CloudSignedIn).await;
         share_one_agent(&state).await;
-        state.set_prevent_sleep(true).unwrap();
+        state.set_prevent_sleep(true).await.unwrap();
         assert!(state.sleep_guard_active());
 
         state
@@ -3117,7 +3511,7 @@ mod harness_tests {
     async fn standalone_unenroll_releases_the_assertion() {
         let (state, backend, _dir) = sleep_harness(SleepService::StandaloneEnrolled).await;
         share_one_agent(&state).await;
-        state.set_prevent_sleep(true).unwrap();
+        state.set_prevent_sleep(true).await.unwrap();
         assert!(state.sleep_guard_active());
 
         state.service().configured.standalone = None;
@@ -3130,7 +3524,7 @@ mod harness_tests {
     async fn shutdown_releases_a_held_assertion() {
         let (state, backend, _dir) = sleep_harness(SleepService::StandaloneEnrolled).await;
         share_one_agent(&state).await;
-        state.set_prevent_sleep(true).unwrap();
+        state.set_prevent_sleep(true).await.unwrap();
         assert!(state.sleep_guard_active());
 
         state.shutdown();

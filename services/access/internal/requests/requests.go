@@ -88,10 +88,11 @@ type PayloadChecker interface {
 
 // Presence is WebSocket-derived host connectivity.
 //
-// Available distinguishes "the WebSocket layer has not reported the current state yet"
-// from "the host is known to be offline". During an Access restart or relay
-// reconnect the first answer is unavailable, not offline; treating it as
-// offline would terminally fail every in-flight request.
+// Available reports whether a WebSocket presence source is wired at all. The
+// in-process registry is available once the server is constructed, so in
+// production a Host with no live connection is known to be offline (and WIRE
+// makes a command lane `host_offline` terminal); Available is false only for a
+// presence source that cannot report state, such as an unwired test double.
 type proofSessionReader interface {
 	DeviceSessionHasProof(context.Context, string) (bool, error)
 }
@@ -311,9 +312,10 @@ func (s *Service) Submit(ctx context.Context, input SubmitInput) (result store.R
 	}
 	switch {
 	case !s.presence.Available():
-		// Presence has not established WebSocket state yet. Queue the request as
-		// non-terminal; the forward loop will publish it once presence is
-		// known, or close it as host_offline if the host is genuinely offline.
+		// The presence source cannot report state (for example a custom or test
+		// transport). Queue the request as non-terminal; the forward loop will
+		// publish it once presence is available, or close it as host_offline if
+		// the Host is then genuinely offline.
 		req.Status = whalereinv1.OnlineStatus_received
 		req.ForwardState = store.ForwardPending
 		req.ForwardAfter = s.now()

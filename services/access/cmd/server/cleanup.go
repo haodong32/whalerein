@@ -13,7 +13,7 @@ type cleanupStore interface {
 	ClearExpiredBodies(context.Context, time.Time) (int64, error)
 	DeleteExpiredPairingTokens(context.Context, time.Time) (int64, error)
 	DeleteExpiredQueries(context.Context, time.Time) (int64, error)
-	DeleteExpiredAttachmentFences(context.Context, time.Time) (int64, error)
+	DeleteExpiredAttachmentFences(context.Context, time.Time, time.Time) (int64, error)
 }
 
 // maxCleanupRounds bounds one operation's catch-up work in a single tick, so a
@@ -28,7 +28,7 @@ type cleanupTask struct {
 	failure   string
 	// cutoff computes the retention boundary from the pass start time.
 	cutoff func(time.Time) time.Time
-	run    func(context.Context, time.Time) (int64, error)
+	run    func(context.Context, time.Time, time.Time) (int64, error)
 }
 
 // runCleanup applies one pass immediately so a restart can resume retention work
@@ -48,15 +48,21 @@ func runCleanup(ctx context.Context, db cleanupStore, interval, retention, fence
 	tasks := []cleanupTask{
 		{operation: "bodies", success: "expired request bodies cleared", failure: "expired request body cleanup failed",
 			cutoff: func(now time.Time) time.Time { return now },
-			run:    db.ClearExpiredBodies},
+			run: func(ctx context.Context, cutoff, _ time.Time) (int64, error) {
+				return db.ClearExpiredBodies(ctx, cutoff)
+			}},
 		{operation: "tokens", success: "expired pairing tokens deleted", failure: "pairing token cleanup failed",
 			cutoff: func(now time.Time) time.Time { return now.Add(-retention) },
-			run:    db.DeleteExpiredPairingTokens},
+			run: func(ctx context.Context, cutoff, _ time.Time) (int64, error) {
+				return db.DeleteExpiredPairingTokens(ctx, cutoff)
+			}},
 		// Read-only request identities have a finite window. Control identities
 		// are never part of this sweep, even when their payloads have expired.
 		{operation: "queries", success: "expired query records deleted", failure: "query record cleanup failed",
 			cutoff: func(now time.Time) time.Time { return now.Add(-24 * time.Hour) },
-			run:    db.DeleteExpiredQueries},
+			run: func(ctx context.Context, cutoff, _ time.Time) (int64, error) {
+				return db.DeleteExpiredQueries(ctx, cutoff)
+			}},
 		// Fence rows are safe to prune only after every object they could
 		// reject has expired. The configuration enforces fence_retention >
 		// storage.retention; this is the same bounded drain as payloads.
@@ -91,7 +97,7 @@ func runCleanup(ctx context.Context, db cleanupStore, interval, retention, fence
 func drainCleanupTask(ctx context.Context, task cleanupTask, now time.Time, logger *slog.Logger, metrics *diagnostics.Metrics) {
 	cutoff := task.cutoff(now)
 	for round := 0; round < maxCleanupRounds; round++ {
-		count, err := task.run(ctx, cutoff)
+		count, err := task.run(ctx, cutoff, now)
 		if err != nil {
 			logger.Warn(task.failure, "error", err.Error())
 			return

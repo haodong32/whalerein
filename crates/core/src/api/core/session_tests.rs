@@ -1392,3 +1392,32 @@ async fn a_persistently_stale_page_cursor_is_surfaced_after_bounded_attempts() {
         "each retry must start again at page one and request the stale cursor"
     );
 }
+
+#[tokio::test]
+async fn a_listing_that_crosses_the_requested_agent_scope_is_a_security_error() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let client = paired(&access, &dir).await;
+    // The Host answers the filter for `test-agent` with a row owned by a
+    // different Agent. A scope contradiction is an authoritative refusal, not
+    // a transient internal failure, and must not reach the cache.
+    access.host.lock().unwrap().session_scope_override = Some("other-agent".into());
+    let error = client
+        .sessions_for("host-1", Some("test-agent"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, CoreError::Security(ref message) if message.contains("Agent scope")),
+        "{error:?}"
+    );
+    assert_eq!(error.code(), "security_error");
+    assert!(
+        client
+            .cache()
+            .unwrap()
+            .load_sessions("host-1")
+            .unwrap()
+            .is_empty(),
+        "rows outside the requested Agent scope must not be cached"
+    );
+}

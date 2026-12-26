@@ -1,9 +1,10 @@
 # iOS client
 
 The iOS client is a native SwiftUI application for iOS 18 and later. It talks
-to the same Rust Core as the CLI through a dedicated UniFFI binding. Access and
-the Host remain unchanged: the app pairs through a Standalone invitation and
-operates existing sessions over the existing encrypted transport.
+to the same Rust Core as the CLI through a dedicated UniFFI binding. A Cloud
+instance signs in through the hosted account flow and connects to computers in
+the account directory; a Standalone instance pairs through a self-hosted
+invitation. Both operate existing sessions over the encrypted transport.
 
 | To do | Read |
 | --- | --- |
@@ -26,13 +27,12 @@ snapshot/watch handoff, order, delivery semantics, approval version binding and
 local encrypted state. See [Core architecture](architecture/core.md) and the
 [harness contract](architecture/harness-contract.md).
 
-The presentation layer is being rewritten into per-screen MVI slices: one
-business state value per screen, a pure reducer, and explicit dependencies from
-`AppEnvironment`. The target structure, ownership rules and the "where does this
-belong" table live in [iOS client architecture](architecture/ios.md); the rules
-agents must follow live in [`apps/ios/AGENTS.md`](../apps/ios/AGENTS.md). During
-the rewrite `AppRuntime` owns activation and the legacy `AppModel` is a temporary
-bridge that is deleted once every screen has moved.
+Core owns cross-platform business state and policy. `AppStateBridge` applies its
+snapshots and deltas, `AppEnvironment` injects the OS seams, and Swift keeps
+only view/platform-local state. The layer map, ownership rules, the "where does
+this belong" table and the review checklist live in
+[iOS client architecture](architecture/ios.md); day-to-day rules live in
+[`apps/ios/AGENTS.md`](../apps/ios/AGENTS.md).
 
 ## Build
 
@@ -131,8 +131,8 @@ Operational commands, scheme behavior and build metadata are documented in the
 
 | Plan | Command | Covers |
 | --- | --- | --- |
-| `Unit` | `./repo test ios-unit` | Swift Testing units for conversation state, presentation, delivery, drafts, diagnostics, and localization. |
-| `UI` | `./repo test ios-ui` | XCUITest journeys over deterministic fixtures, including navigation, layouts, and accessibility. |
+| `Unit` | `./repo test ios-unit` | XCTest and Swift Testing units for conversation state, presentation, delivery, drafts, diagnostics, localization and notifications. |
+| `UI` | `./repo test ios-ui` | Five deterministic fixture smoke tests (conversation launch, running tools, session switcher, model picker, composer focus); the plan has no automated accessibility audit. |
 | `Integration` | `./repo test ios-integration` | Stack-backed XCTest journeys over Swift, UniFFI, Rust Core, Access, and a disposable host fixture. |
 | `Snapshot` | `./repo test ios-snapshot` | Golden-image record/verify for screens, sheets, and components (separate `WhaleReinSnapshot` scheme). |
 
@@ -144,14 +144,14 @@ under `.data/runs/`. It builds before starting the integration fixture and
 removes the private XCTest configuration during cleanup. Debug builds choose a
 fixture with `-ui-scenario <id>` from `Debug/Scenario/ScenarioCatalog.swift`.
 
-Focused entry points while the rewrite is in progress:
+Focused entry points:
 
 ```bash
-./repo test ios-unit --only ConversationBridgeModelTests
+./repo test ios-unit --only AppStateBridgeTests
 ./repo test ios-unit --only AppLogStoreTests
 ./repo test ios-unit --only CoreDiagnosticBridgeTests
-./repo test ios-ui --only StateGalleryUITests
-python3 apps/ios/scripts/architecture_gate.py
+./repo test ios-ui --only ScenarioSmokeUITests
+python3 apps/ios/scripts/architecture_gate.py --thin-shell
 apps/ios/scripts/release-surface-scan.sh
 ```
 
@@ -168,17 +168,18 @@ app restores it. It never renders in Release.
 
 ### VoiceOver verification
 
-The UI plan runs an automated accessibility audit for Developer Tools and
-State Gallery on Simulator. That audit checks descriptions, hit regions and
-text clipping; it does not establish how VoiceOver speaks or navigates them.
+The current `UI` plan contains the five `ScenarioSmokeUITests` fixture smoke
+tests and no automated accessibility audit or VoiceOver UI test; the earlier
+`StateGalleryUITests` class is not present in any current target. VoiceOver
+behavior therefore needs a manual pass on a signed physical device: enable
+VoiceOver and check the Developer Tools entry, the current scenario and
+selectable Gallery rows, plus the notification settings, permission prompt and
+Live Activity surfaces. Unit and snapshot tests cover localized accessibility
+labels and layout, and `LiveActivityAccessibilityWiringTests` guards the
+source-level Live Activity grouping, button traits and Dynamic Type clamp;
+none of these show how VoiceOver speaks or navigates them, so the
+physical-device pass remains required.
 
-For spoken navigation, connect an iPhone or iPad and use Xcode's `UI` test
-plan with development signing configured. On iOS 27 or later, run
-`StateGalleryUITests/testVoiceOverReadsCurrentScenarioAndGalleryItems` on the
-device. The test uses an isolated fixture and restores the device's previous
-VoiceOver enabled state. It skips on Simulator and on older iOS versions.
-On earlier supported iOS versions, enable VoiceOver on the device and manually
-check the Developer Tools entry, current scenario, and selectable Gallery rows.
 Apple's [accessibility testing guide](https://developer.apple.com/documentation/accessibility/performing-accessibility-testing-for-your-app)
 describes testing with VoiceOver on a physical device.
 
@@ -273,13 +274,29 @@ overlap the rows behind it while production renders the alert normally;
 `assertSnapshotSheet` does not model full sheet chrome, and an autofocused
 medium-detent sheet can expand during capture.
 
-On the Golden baseline, the full verify run during the 2026-12-25 patrol reports
-248 total / 232 passed / 16 failed, all pre-existing or harness-related:
-`07-settings` `diagnostics/idle-loading` embeds the live Core revision,
-`05-composer-controls` `pending-queue-edit` hits the medium-sheet capture limit,
-and 14 composer-area goldens predate `#187`. Do not re-record these during a
-regression-freeze run; they need a separate golden-refresh pass after a pinned
-Core-revision seam and a stable sheet capture exist.
+On the Golden baseline, the full verify run during the 2026-12-26 patrol reports
+**307 cases / 306 comparisons, 298 passed / 9 known failures**:
+`07-settings/sheet/diagnostics/idle-loading__iphone_light` embeds the live Core
+revision, `05-composer-controls/sheet/pending-queue-edit/editing__iphone_light`
+hits the medium-sheet capture limit, and 7 pre-`#187` composer-area goldens
+remain (`composer-options` active-models-efforts dark and largefont, four
+conversation screens, `session-create/agent-selection`). Do not re-record these
+during a regression-freeze run; they need a separate golden-refresh pass after
+a pinned Core-revision seam and a stable sheet capture exist. Earlier in the
+same patrol the run reported 303 cases / 302 comparisons with 20 failures (the
+same 9 known plus 11 legitimate `#191` drift); the patrol reviewed and
+re-recorded those 11 stale baselines (the 8 `07-settings` screens that gained
+the Notifications & Live Activity row, the `sign-out-cloud` confirmation
+background and the two `state-gallery` frames that lacked device chrome), added
+the `notification-permission-prompt`
+`default__iphone_light_largefont` baseline, and later added three more goldens:
+`live-activity-island-expanded-content/awaiting-approval__iphone_light_largefont`,
+`notification-permission-prompt/default-ax5__iphone_light_largefont` (AX5 is
+pinned by a fixture-level `dynamicTypeSize` override with an `-ax5` state
+suffix because the harness `largefont` variant is AX3) and
+`notification-settings/system-permission-denied__iphone_light_largefont`; the
+compact `largefont` baselines were re-recorded at the AX1 clamp. The 11
+re-recorded baselines and all added goldens now pass.
 
 ## Local integration stack
 
@@ -351,6 +368,20 @@ header row under the title bar.
 The app supports English and Simplified Chinese through a String Catalog,
 VoiceOver labels and values, Dynamic Type including accessibility sizes, and
 system light and dark appearance. Status is never conveyed by color alone.
+Notification surfaces follow the same rules: the first-run permission prompt
+uses a large, scrollable sheet at accessibility Dynamic Type sizes so its
+title, body and primary action are not truncated (standard sizes keep the
+medium sheet), and the Live Activity lock-screen, expanded-island, compact and
+minimal content assembles its VoiceOver label in `SessionActivityDisplayModel`,
+labels only content-bearing regions (the compact leading brand mark is
+decorative and the
+compact trailing status carries the label; the expanded bottom content owns
+the expanded-island label and clamp), adds the button trait to tappable
+surfaces, replaces the title with the phase label when lock-screen title
+privacy is on and announces the phase once; empty title, host, pending and
+stale parts are skipped. All text-bearing form factors clamp Dynamic Type at
+`.accessibility1`, and `LiveActivityAccessibilityWiringTests` guards the
+source-level grouping, trait and clamp wiring.
 
 ### Color conventions
 
@@ -377,5 +408,17 @@ primary/standalone actions (Send, Reload).
   headings, paragraphs, ordered and unordered lists, block quotes, rules and
   fenced code with copy; the package and performance evaluation remains a
   feasibility item.
-- Hosted Passkey sign-in, automatic pairing and lock-screen approval alerts are
-  outside this client milestone.
+- Hosted Passkey sign-in and automatic pairing are outside this client milestone.
+- Push alerts, Live Activities and the Notification Service Extension are
+  implemented, but APNs delivery and extension execution require a signed
+  physical device, the Time Sensitive Notifications entitlement is not yet
+  configured (see [apps/ios/README.md](../apps/ios/README.md#device-signing)),
+  and the extension's own sources are not compiled into a test target.
+  Routing/content resolution, the shared `route_key`/`host_id`/`session_id`
+  `userInfo` keys and the app-router round-trip, and the exactly-once delivery
+  gate are covered through `SharedLiveActivity/NotificationPushPlan.swift`
+  (`NotificationPushUserInfo`, `NotificationPushContent`, `resolvedContent`)
+  and `NotificationPushPlanTests`; the remaining extension shell glue
+  (mutable-copy fallback, `UNMutableNotificationContent` property assignment,
+  `Bundle.main` App Group store/localization lookups and system callbacks)
+  remains untested.

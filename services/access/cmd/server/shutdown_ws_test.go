@@ -92,13 +92,15 @@ func TestRunErrPathCancelsWSReadinessWork(t *testing.T) {
 		IdentityEd25519PublicKey: make([]byte, 32),
 		IdentityPqPublicKey:      make([]byte, identity.PublicKeySize-32),
 		Receive: &whalereinv1.ReceiveAdvertisement{
+			Profile:              advertisement.WireProfile,
 			RelayVersion:         ws.RelayEpoch,
 			ConnectionGeneration: 2,
 			Budget: &whalereinv1.TransportBudget{
-				PacketBytes:     advertisement.PacketBytes,
-				EnvelopeBytes:   advertisement.EnvelopeBytes,
-				BulkConcurrency: advertisement.BulkConcurrency,
-				ReservedBytes:   advertisement.ReservedBytes,
+				PacketBytes:       advertisement.PacketBytes,
+				EnvelopeBytes:     advertisement.EnvelopeBytes,
+				BulkConcurrency:   advertisement.BulkConcurrency,
+				ReservedBytes:     advertisement.ReservedBytes,
+				TransferTimeoutMs: uint32(advertisement.TransferTimeout / time.Millisecond),
 			},
 		},
 	})

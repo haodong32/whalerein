@@ -4,6 +4,7 @@ import com.whalerein.android.state.access.CaImportState
 import com.whalerein.android.state.access.CloudAttempt
 import com.whalerein.android.state.access.CloudAuthPort
 import com.whalerein.android.state.access.CloudAuthResult
+import com.whalerein.android.state.access.CloudAuthStartResult
 import com.whalerein.android.state.access.CloudSession
 import com.whalerein.android.state.access.DirectoryHostView
 import com.whalerein.android.state.access.DirectoryPort
@@ -566,7 +567,10 @@ class FakeCloudAuthPort : CloudAuthPort {
     override suspend fun pendingAttempt(instance: InstanceId): Outcome<CloudAttempt?> =
         Outcome.Success(null)
 
-    override suspend fun start(instance: InstanceId, environment: String): Outcome<CloudAttempt> =
+    override suspend fun start(
+        instance: InstanceId,
+        environment: String,
+    ): Outcome<CloudAuthStartResult> =
         Outcome.Failure(CoreFailure("unsupported", "unsupported"))
 
     override suspend fun complete(

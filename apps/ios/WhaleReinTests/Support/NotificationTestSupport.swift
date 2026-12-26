@@ -20,6 +20,11 @@ final class SpyNotificationCenter: NotificationCenterProviding {
     private(set) var addedRequests: [UNNotificationRequest] = []
     private(set) var removedPendingIdentifiers: [[String]] = []
     private(set) var removedDeliveredIdentifiers: [[String]] = []
+    /// What the system would currently show in Notification Center / Lock
+    /// Screen. Local posts are delivered immediately (trigger == nil); remote
+    /// APNs copies are injected with `simulateRemoteDelivery`.
+    private(set) var deliveredRequests: [UNNotificationRequest] = []
+    private(set) var removeAllDeliveredCallCount = 0
     private(set) var badges: [Int] = []
     private(set) var delegateSetCount = 0
     private(set) weak var installedDelegate: UNUserNotificationCenterDelegate?
@@ -36,6 +41,20 @@ final class SpyNotificationCenter: NotificationCenterProviding {
     func add(_ request: UNNotificationRequest) async throws {
         if let addError { throw addError }
         addedRequests.append(request)
+        deliveredRequests.append(request)
+    }
+
+    /// Models a remote APNs notification the extension enriched and the system
+    /// delivered without going through `add(_:)`.
+    func simulateRemoteDelivery(
+        identifier: String,
+        userInfo: [AnyHashable: Any]
+    ) {
+        let content = UNMutableNotificationContent()
+        content.userInfo = userInfo
+        deliveredRequests.append(
+            UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
+        )
     }
 
     func removePending(identifiers: [String]) {
@@ -44,6 +63,27 @@ final class SpyNotificationCenter: NotificationCenterProviding {
 
     func removeDelivered(identifiers: [String]) {
         removedDeliveredIdentifiers.append(identifiers)
+        let ids = Set(identifiers)
+        deliveredRequests.removeAll { ids.contains($0.identifier) }
+    }
+
+    func removeAllDelivered() {
+        removeAllDeliveredCallCount += 1
+        deliveredRequests.removeAll()
+    }
+
+    func deliveredNotifications() async -> [DeliveredNotification] {
+        deliveredRequests.compactMap { request in
+            guard let routeKey = NotificationRoute.routeKey(
+                from: request.content.userInfo
+            ) else {
+                return nil
+            }
+            return DeliveredNotification(
+                identifier: request.identifier,
+                routeKey: routeKey
+            )
+        }
     }
 
     func setBadge(_ count: Int) async {

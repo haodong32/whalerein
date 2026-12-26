@@ -386,6 +386,10 @@ impl CloudStore {
         self.auth_generation == generation
     }
 
+    pub(crate) fn has_auth_attempt(&self) -> bool {
+        self.auth_attempt.is_some()
+    }
+
     pub(crate) fn account_generation(&self) -> u64 {
         self.account_generation
     }

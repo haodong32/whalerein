@@ -1,9 +1,11 @@
 // Shared client-service selector for the welcome surface and Settings.
 //
 // Production builds offer official Cloud production and Standalone. A Debug or
-// test build may also offer Staging and Local. Local still needs the desktop
-// mkcert root to be trusted by iOS at runtime, so a connection may fail when it
-// is not installed. Switching always requires an explicit confirmation.
+// test build may also offer Staging and Local. Local uses the publicly trusted
+// `*.local.whalerein.com` certificate by default; a stack that falls back to an
+// mkcert certificate still needs that root imported (Developer tools → Import
+// Local CA) or the connection fails TLS trust. Switching always requires an
+// explicit confirmation.
 
 import SwiftUI
 import UniformTypeIdentifiers

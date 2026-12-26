@@ -103,6 +103,34 @@ func (e *Enforcer) enforce(frozen store.RevocationScope, deviceWide, hostWide bo
 		return grants[i].DeviceID < grants[j].DeviceID
 	})
 	closed := map[ws.Ref]struct{}{}
+	if deviceWide {
+		// A Device-wide revocation closes every connection of that Device even
+		// when no active grant row remained to enumerate. The durable deny and
+		// the transport close both run before the loop so an empty frozen grant
+		// list cannot skip enforcement.
+		devices := map[string]struct{}{}
+		if scope.DeviceID != "" {
+			devices[scope.DeviceID] = struct{}{}
+		}
+		for _, grant := range grants {
+			if grant.DeviceID != "" {
+				devices[grant.DeviceID] = struct{}{}
+			}
+		}
+		ids := make([]string, 0, len(devices))
+		for deviceID := range devices {
+			ids = append(ids, deviceID)
+		}
+		sort.Strings(ids)
+		for _, deviceID := range ids {
+			e.admission.DenyDevice(deviceID)
+			for _, ref := range e.registry.KickRefs(func(p ws.Principal) bool {
+				return p.DeviceID == deviceID
+			}, ws.CloseRevoked, "device revoked") {
+				closed[ref] = struct{}{}
+			}
+		}
+	}
 	for _, grant := range grants {
 		deviceID := grant.DeviceID
 		if deviceID == "" {
@@ -112,12 +140,6 @@ func (e *Enforcer) enforce(frozen store.RevocationScope, deviceWide, hostWide bo
 			continue
 		}
 		if deviceWide {
-			e.admission.DenyDevice(deviceID)
-			for _, ref := range e.registry.KickRefs(func(p ws.Principal) bool {
-				return p.DeviceID == deviceID
-			}, ws.CloseRevoked, "device revoked") {
-				closed[ref] = struct{}{}
-			}
 			continue
 		}
 		e.admission.Deny(grant.HostID, deviceID)

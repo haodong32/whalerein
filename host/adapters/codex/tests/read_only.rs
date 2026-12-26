@@ -6,9 +6,10 @@
 mod support;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use support::*;
-use whalerein_hub::types::{Interests, NativeSessionId};
+use whalerein_hub::types::{Interests, NativeSessionId, SourceEvent};
 use whalerein_hub_codex::AgentAdapter;
 
 /// The local profile resolves `CODEX_HOME`/`WHALEREIN_CODEX_SOCKET` from the
@@ -136,7 +137,7 @@ async fn read_only_history_and_watch_agree_for_an_empty_thread() {
         )
         .await
         .unwrap();
-    let ro_watch = read_only
+    let mut ro_watch = read_only
         .watch(
             &id,
             Interests {
@@ -176,4 +177,67 @@ async fn read_only_history_and_watch_agree_for_an_empty_thread() {
         .messages
         .iter()
         .any(|message| message.text == "first answer"));
+
+    // The read-only observer must also deliver the committed turn as a live
+    // batch. The pinned 0.130.0 server has no working per-item history verb,
+    // so an observer that asks for one never observes a populated thread.
+    let batch = tokio::time::timeout(Duration::from_secs(9), ro_watch.events.recv())
+        .await
+        .expect("read-only watch must deliver the committed turn")
+        .expect("read-only watch stream stays open");
+    let SourceEvent::HistoryBatch { messages, .. } = batch else {
+        panic!("expected a committed history batch, got {batch:?}");
+    };
+    let texts: Vec<&str> = messages
+        .iter()
+        .map(|message| message.text.as_str())
+        .collect();
+    assert!(
+        texts.contains(&"first prompt") && texts.contains(&"first answer"),
+        "read-only watch batch must carry the committed turn: {texts:?}"
+    );
+}
+
+/// A server without the experimental turns list must still serve read-only
+/// history through the `thread/read` fallback; asking only for the unsupported
+/// experimental verb would fail the read instead of falling back.
+#[tokio::test]
+async fn read_only_history_falls_back_to_thread_read_without_experimental_list() {
+    let _serial = ENV_LOCK.lock().await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = FakeStore::new(directory.path().join("codex-home"));
+    std::fs::create_dir_all(&store.home).unwrap();
+    let server = FakeServer::start(Arc::clone(&store)).await;
+    let binary = fake_binary(directory.path());
+
+    let external = external_adapter(&store, &server.socket, &binary);
+    let read_write = attach_connection(&external, &server.socket).await;
+    let read_only = local_read_only(&store, &server, &binary).await;
+    let thread = store.seed_thread("/tmp/project", "seed").await;
+    store
+        .override_method(
+            "thread/turns/list",
+            Override::Error(
+                -32600,
+                "thread/turns/list requires experimentalApi capability".into(),
+            ),
+        )
+        .await;
+
+    let id = NativeSessionId(thread);
+    let rw = read_write.read_history(&id, None, 50).await.unwrap();
+    let ro = read_only.read_history(&id, None, 50).await.unwrap();
+    let rw_ids: Vec<_> = rw
+        .messages
+        .iter()
+        .map(|message| message.message_id.clone())
+        .collect();
+    let ro_ids: Vec<_> = ro
+        .messages
+        .iter()
+        .map(|message| message.message_id.clone())
+        .collect();
+    assert_eq!(rw_ids, ro_ids);
+    assert!(ro.messages.iter().any(|message| message.text == "seed"));
+    assert_eq!(rw.head_cursor, ro.head_cursor);
 }

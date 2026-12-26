@@ -54,15 +54,19 @@ struct SessionLiveActivityLockScreenView: View {
         .padding(.vertical, 14)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
         .background(SessionActivityAmbientWash(tint: model.phase.tint))
-        .dynamicTypeSize(.xSmall ... .accessibility1)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(model.accessibilityLabel)
+        .sessionLiveActivitySurface(.lockScreen, model: model)
         .widgetURL(destinationURL)
     }
 }
 
 /// Dynamic Island expanded bottom content, shared by the live widget's
 /// `.bottom` region and the golden-snapshot composite below.
+///
+/// This view owns the expanded island's VoiceOver element: the widget's
+/// leading brand mark and trailing timer are decorative and hidden, so the
+/// bottom content is the one place that announces the state. It also clamps
+/// Dynamic Type itself, so the live widget (which does not wrap its regions in
+/// the composite's environment) renders the same typography as the golden.
 struct SessionLiveActivityExpandedBottomView: View {
     let model: SessionActivityDisplayModel
 
@@ -97,7 +101,7 @@ struct SessionLiveActivityExpandedBottomView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityHidden(true)
+        .sessionLiveActivitySurface(.expandedBottom, model: model)
     }
 }
 
@@ -124,9 +128,7 @@ struct SessionLiveActivityExpandedView: View {
         .padding(.vertical, 14)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
         .background(SessionActivityAmbientWash(tint: model.phase.tint))
-        .dynamicTypeSize(.xSmall ... .accessibility1)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(model.accessibilityLabel)
+        .sessionLiveActivitySurface(.expandedComposite, model: model)
         .widgetURL(destinationURL)
     }
 }
@@ -138,21 +140,32 @@ enum SessionLiveActivityCompactPlacement: Sendable {
 
 /// Dynamic Island compact presentation: single glowing brand mark on leading;
 /// rounded timer, compact attention badge, or terminal symbol on trailing.
+///
+/// The two regions are separate Dynamic Island elements. The leading brand
+/// mark is decorative, so only the trailing status announces the full state;
+/// labelling both would read the session twice. The trailing status opens the
+/// same deep link as the card, hence the button trait.
 struct SessionLiveActivityCompactView: View {
     let model: SessionActivityDisplayModel
     var placement: SessionLiveActivityCompactPlacement = .leading
 
-    var body: some View {
+    var surface: SessionLiveActivitySurface {
         switch placement {
-        case .leading:
-            SessionActivityBrandMark(size: 17, tint: model.phase.tint, glow: true)
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel(model.accessibilityLabel)
-        case .trailing:
-            trailingContent
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel(model.accessibilityLabel)
+        case .leading: return .compactLeading
+        case .trailing: return .compactTrailing
         }
+    }
+
+    var body: some View {
+        Group {
+            switch placement {
+            case .leading:
+                SessionActivityBrandMark(size: 17, tint: model.phase.tint, glow: true)
+            case .trailing:
+                trailingContent
+            }
+        }
+        .sessionLiveActivitySurface(surface, model: model)
     }
 
     @ViewBuilder
@@ -196,7 +209,6 @@ struct SessionLiveActivityMinimalView: View {
 
     var body: some View {
         SessionActivityBrandMark(size: 17, tint: model.phase.tint, glow: true)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(model.accessibilityLabel)
+            .sessionLiveActivitySurface(.minimal, model: model)
     }
 }

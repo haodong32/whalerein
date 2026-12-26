@@ -13,7 +13,9 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
+use whalerein_hub::observe::Diagnostics;
 use whalerein_hub::runtime::CloudState;
+use whalerein_hub::runtime::ErrorLayer;
 use whalerein_hub::transport::crypto::HostIdentity;
 use whalerein_hub::transport::router::HostRouter;
 use whalerein_hub::transport::ws::{self, Frame, WsConfig};
@@ -43,6 +45,8 @@ async fn exhausted_publish_recycles_the_connection() {
         "host-1",
         HostIdentity::generate(),
     ));
+    let diagnostics = Arc::new(Diagnostics::new());
+    router.set_diagnostics(Arc::clone(&diagnostics));
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -134,6 +138,14 @@ async fn exhausted_publish_recycles_the_connection() {
         router.cloud_status().state,
         CloudState::Degraded,
         "an exhausted reliable publish must degrade the link"
+    );
+    let recent = diagnostics.recent();
+    assert!(
+        recent
+            .iter()
+            .any(|error| error.code == "transport_publish_retry_exhausted"
+                && error.layer == ErrorLayer::Transport),
+        "retry exhaustion must remain a bounded transport diagnostic: {recent:?}"
     );
 
     let _ = shutdown.send(true);

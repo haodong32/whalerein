@@ -35,9 +35,10 @@ use crate::util::{now_unix_ms, random_id, sha256};
 mod response;
 
 use response::{
-    check_result_bound, decrypt_response, decrypt_response_raw, delivery_id_of, error_code_of,
-    lifecycle_receipt_matches, lifecycle_receipt_of, message_id_of, model_selection_of,
-    question_receipt_of, response_error, source_response_error, state_is_proven, status_error,
+    check_result_bound, command_status, decrypt_response, decrypt_response_raw, delivery_id_of,
+    error_code_of, lifecycle_receipt_matches, lifecycle_receipt_of, message_id_of,
+    model_selection_of, question_receipt_of, response_error, source_response_error,
+    state_is_proven, status_error,
 };
 
 pub const REQUEST_TTL_MS: i64 = 30_000;
@@ -440,7 +441,7 @@ impl CommandService {
         let policy = query_policy(wait_deadline);
         let state = self.run_query(&request, safe_to_retry, policy).await?;
         check_result_bound(&state, self.transport.envelope_bytes)?;
-        let status = DomainStatus::from_proto(state.status).unwrap_or(DomainStatus::Unknown);
+        let status = command_status(state.status)?;
         let result = decrypt_response_raw(channel, &aad, &state).map_err(|error| {
             if source_sensitive
                 && !state.result_body.is_empty()
@@ -471,7 +472,7 @@ impl CommandService {
                     // Any non-empty encrypted error body claims authentication;
                     // never mask corruption with its cleartext status copy.
                     Err(error) if !state.result_body.is_empty() => Err(error),
-                    Err(_) => Err(status_error(status, error_code_of(&state))),
+                    Err(_) => Err(status_error(status, error_code_of(&state)?)),
                 }
             }
             DomainStatus::Unknown => Err(CoreError::UnknownResult),
@@ -777,8 +778,7 @@ impl CommandService {
                     .await;
             }
         };
-        let receipt_status =
-            DomainStatus::from_proto(receipt.status).unwrap_or(DomainStatus::Unknown);
+        let receipt_status = command_status(receipt.status)?;
         // The original R is registered now; renew exactly it while the Host
         // acceptance receipt and the terminal result are awaited.
         let _heartbeat = CommandHeartbeat::start(
@@ -813,12 +813,12 @@ impl CommandService {
             .await?;
         let bound = self.admitted_result_bound(&request);
         let state = self.resolve_state(state, bound).await?;
-        let status = DomainStatus::from_proto(state.status).unwrap_or(DomainStatus::Unknown);
+        let status = command_status(state.status)?;
         if matches!(
             status,
             DomainStatus::Received | DomainStatus::HostAccepted | DomainStatus::Unknown
         ) {
-            self.project(&request_id, &command_id, status, error_code_of(&state))?;
+            self.project(&request_id, &command_id, status, error_code_of(&state)?)?;
         }
 
         let decrypted = check_result_bound(&state, self.transport.envelope_bytes)
@@ -832,7 +832,7 @@ impl CommandService {
                             delivery_id_of(&payload),
                             model_selection_of(&payload),
                             lifecycle_receipt_of(&payload)?,
-                            question_receipt_of(&payload),
+                            question_receipt_of(&payload)?,
                         ),
                         Err(CoreError::ChannelMismatch) => {
                             return Err(CoreError::StaleCommand {
@@ -859,7 +859,7 @@ impl CommandService {
                     return Err(CoreError::UnknownResult);
                 }
                 if status == DomainStatus::Succeeded {
-                    self.project(&request_id, &command_id, status, error_code_of(&state))?;
+                    self.project(&request_id, &command_id, status, error_code_of(&state)?)?;
                 }
                 Ok(CommandHandle {
                     request_id,
@@ -881,7 +881,7 @@ impl CommandService {
                         command_id: command_id.clone(),
                     }),
                     Err(error @ CoreError::Host { .. }) => {
-                        self.project(&request_id, &command_id, status, error_code_of(&state))?;
+                        self.project(&request_id, &command_id, status, error_code_of(&state)?)?;
                         Err(error)
                     }
                     // A bodyless negative status is not source proof. Ask the
@@ -1071,6 +1071,7 @@ impl CommandService {
                     CoreError::ChannelMismatch
                         | CoreError::FingerprintMismatch { .. }
                         | CoreError::Security(_)
+                        | CoreError::ProtocolIncompatible
                         | CoreError::Revoked
                         | CoreError::RevokedRetentionUnverified
                         | CoreError::AuthenticationRequired
@@ -1219,8 +1220,7 @@ impl CommandService {
                 .await
             {
                 Ok(Some(result)) => {
-                    let status =
-                        DomainStatus::from_proto(result.status).unwrap_or(DomainStatus::Unknown);
+                    let status = command_status(result.status)?;
                     if !matches!(status, DomainStatus::Received | DomainStatus::HostAccepted) {
                         match self.handle_from_command_result(request_id, command_id, &result) {
                             Ok(handle) => {
@@ -1252,6 +1252,7 @@ impl CommandService {
                                 | CoreError::AuthorityClosed(_)
                                 | CoreError::FingerprintMismatch { .. }
                                 | CoreError::Security(_)
+                                | CoreError::ProtocolIncompatible
                         ) =>
                 {
                     return Err(error);
@@ -1307,7 +1308,7 @@ impl CommandService {
                     Ok(None)
                 }
             }
-            _ => Err(CoreError::UnknownResult),
+            _ => Err(CoreError::ProtocolIncompatible),
         }
     }
 
@@ -1361,10 +1362,15 @@ impl CommandService {
         command_id: &str,
         result: &CommandResult,
     ) -> CoreResult<CommandHandle> {
-        let status = DomainStatus::from_proto(result.status).unwrap_or(DomainStatus::Unknown);
-        let code = ErrorCode::try_from(result.error_code)
-            .ok()
-            .filter(|code| *code != ErrorCode::Unspecified);
+        let status = command_status(result.status)?;
+        let code = match ErrorCode::try_from(result.error_code) {
+            Ok(ErrorCode::Unspecified) => None,
+            Ok(code) => Some(code),
+            // A non-zero error code this build does not know can only come
+            // from a newer peer; surface the upgrade contract instead of
+            // degrading to `internal`.
+            Err(_) => return Err(CoreError::ProtocolIncompatible),
+        };
         // A definitive failure settles even if its payload returns a domain error.
         // Successful outcomes stay recoverable until their result validates.
         if matches!(
@@ -1382,7 +1388,11 @@ impl CommandService {
             .map(lifecycle_receipt_of)
             .transpose()?
             .flatten();
-        let question_receipt = payload.as_ref().and_then(question_receipt_of);
+        let question_receipt = payload
+            .as_ref()
+            .map(question_receipt_of)
+            .transpose()?
+            .flatten();
         let (expected_kind, expected_parent) =
             self.cache.command_identity(request_id)?.unwrap_or_default();
         if status == DomainStatus::Succeeded
@@ -1627,7 +1637,7 @@ impl CommandService {
         match self.read_authoritative(request, deadline).await {
             Ok(state) => {
                 self.access.validate_request_state(request, &state)?;
-                if state_is_proven(&state, allow_host_accepted) {
+                if state_is_proven(&state, allow_host_accepted)? {
                     return Ok(state);
                 }
             }
@@ -1707,7 +1717,7 @@ impl CommandService {
             match self.read_authoritative(request, deadline).await {
                 Ok(next) => {
                     self.access.validate_request_state(request, &next)?;
-                    if state_is_proven(&next, allow_host_accepted) {
+                    if state_is_proven(&next, allow_host_accepted)? {
                         return Ok(next);
                     }
                 }
@@ -1733,7 +1743,7 @@ impl CommandService {
         match self.read_authoritative(request, final_deadline).await {
             Ok(next) => {
                 self.access.validate_request_state(request, &next)?;
-                if state_is_proven(&next, allow_host_accepted) {
+                if state_is_proven(&next, allow_host_accepted)? {
                     Ok(next)
                 } else {
                     Err(CoreError::Timeout)

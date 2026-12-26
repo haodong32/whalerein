@@ -62,11 +62,22 @@ impl HistorySource {
             Self::Cache => whalerein_proto::HistorySource::Cache as i32,
         }
     }
-    fn from_wire(value: i32) -> Option<Self> {
-        match whalerein_proto::HistorySource::try_from(value).ok()? {
-            whalerein_proto::HistorySource::Online => Some(Self::Online),
-            whalerein_proto::HistorySource::Cache => Some(Self::Cache),
-            whalerein_proto::HistorySource::Unspecified => None,
+
+    /// Resolve the source attested by one online history response.
+    ///
+    /// An unknown enum value means the peer speaks a newer contract and is a
+    /// terminal upgrade error. A known value other than `ONLINE` cannot attest
+    /// an online read and remains an invalid or mismatched payload.
+    pub(crate) fn online_from_wire(value: i32) -> CoreResult<Self> {
+        match whalerein_proto::HistorySource::try_from(value) {
+            Ok(whalerein_proto::HistorySource::Online) => Ok(Self::Online),
+            Ok(whalerein_proto::HistorySource::Cache) => {
+                Err(CoreError::Security("history source mismatch".into()))
+            }
+            Ok(whalerein_proto::HistorySource::Unspecified) => {
+                Err(CoreError::Security("invalid history source".into()))
+            }
+            Err(_) => Err(CoreError::ProtocolIncompatible),
         }
     }
 }
@@ -623,9 +634,7 @@ impl Core {
             )
             .await?;
         let Some(response_payload::Payload::HistoryPage(page)) = response.payload else {
-            return Err(CoreError::Security(
-                "unexpected history response payload".into(),
-            ));
+            return Err(CoreError::ProtocolIncompatible);
         };
         if let Some((projection, cut)) = watch_cut {
             Self::validate_watch_cut(&page, projection, cut)?;
@@ -707,11 +716,7 @@ impl Core {
         if page.session.as_ref() != Some(&whalerein_proto::SessionKey::from(session)) {
             return Err(CoreError::Security("history scope mismatch".into()));
         }
-        let source = HistorySource::from_wire(page.source)
-            .ok_or_else(|| CoreError::Security("invalid history source".into()))?;
-        if source != HistorySource::Online {
-            return Err(CoreError::Security("history source mismatch".into()));
-        }
+        HistorySource::online_from_wire(page.source)?;
         if page.projection_id.is_empty() || page.projection_id.len() > 128 {
             return Err(self.projection_reset());
         }
@@ -954,17 +959,13 @@ impl Core {
                 )
                 .await?;
             let Some(response_payload::Payload::HistoryPage(page)) = response.payload else {
-                return Err(CoreError::Security(
-                    "unexpected history response payload".into(),
-                ));
+                return Err(CoreError::ProtocolIncompatible);
             };
             if page.session.as_ref() != Some(&whalerein_proto::SessionKey::from(&reference.session))
             {
                 return Err(CoreError::Security("history scope mismatch".into()));
             }
-            if HistorySource::from_wire(page.source) != Some(HistorySource::Online) {
-                return Err(CoreError::Security("history source mismatch".into()));
-            }
+            HistorySource::online_from_wire(page.source)?;
             if page.projection_id != reference.projection_id {
                 return Err(self.projection_reset());
             }

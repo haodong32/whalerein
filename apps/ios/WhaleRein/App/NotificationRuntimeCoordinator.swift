@@ -432,12 +432,21 @@ extension AppRuntime {
 
     /// A notification tap carries the same identity contract as a deep link, so
     /// it reuses the existing `pendingDeepLink` machinery (including cold-start
-    /// buffering). Unknown or mismatched routes fall back to the session list
-    /// instead of opening a foreign session.
+    /// buffering). Unknown or mismatched routes close any open conversation to
+    /// show the session list instead of opening a foreign session (a cold-start
+    /// route-key-only tap then continues with the normal landing).
     func handleNotificationOpen(_ route: NotificationRoute) {
         guard !isRevoked else { return }
+        // A remote alert whose metadata was missing on this device carries only
+        // a route key, so it cannot name a session. Fall back to the session
+        // list rather than leaving an unrelated conversation open.
+        guard let routeHostId = route.hostId, let routeSessionId = route.sessionId else {
+            logNotificationOpen(route, outcome: "route_key_only")
+            closeConversation()
+            return
+        }
         let codec = DeepLinkRoute(
-            target: .session(hostId: route.hostId, sessionId: route.sessionId)
+            target: .session(hostId: routeHostId, sessionId: routeSessionId)
         )
         guard let parsed = DeepLinkRoute(url: codec.url),
               case let .session(hostId, sessionId) = parsed.target
@@ -448,6 +457,7 @@ extension AppRuntime {
         if let bridge, !bridge.hosts.isEmpty,
            !bridge.hosts.contains(where: { $0.hostId == hostId }) {
             logNotificationOpen(route, outcome: "mismatched_instance")
+            closeConversation()
             return
         }
         handleDeepLink(.openSession(hostId: hostId, sessionId: sessionId, focus: nil))

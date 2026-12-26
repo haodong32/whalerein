@@ -296,42 +296,42 @@ mod tests {
         assert_eq!(ErrorCode::from_wire("never-seen"), ErrorCode::Other);
     }
 
-    /// Swift surface case that `apps/ios/WhaleRein/Bridge/AppStateBridge.swift`
-    /// returns for a mapped `AppError` classification. The Python surface
+    /// Swift `L10nKey` case returned by the base `switch self` arm of
+    /// `ErrorCode.errorKey(surface:)` in
+    /// `apps/ios/WhaleRein/Presentation/L10nKeys.swift`. The Python surface
     /// checker parses that switch so the two tables cannot drift.
     fn surface_case(code: ErrorCode) -> &'static str {
         match code {
-            ErrorCode::InvalidInput => "invalidInput",
-            ErrorCode::NotFound => "unavailable",
-            ErrorCode::Unauthorized | ErrorCode::AuthenticationRequired => "security",
-            ErrorCode::AuthorizationExpired => "authorizationExpired",
-            ErrorCode::Revoked => "revoked",
-            ErrorCode::QuotaExhausted => "quotaExhausted",
-            ErrorCode::DeviceQuotaExceeded => "deviceQuotaExceeded",
-            ErrorCode::RemovalReviewRequired => "removalReviewRequired",
-            ErrorCode::HostOffline => "hostOffline",
-            ErrorCode::HostRejected | ErrorCode::Internal | ErrorCode::Other => "internalError",
-            ErrorCode::Timeout | ErrorCode::UnknownResult => "timeout",
-            ErrorCode::Conflict | ErrorCode::StaleCatalog => "conflict",
-            ErrorCode::Unsupported => "unsupportedCapability",
-            ErrorCode::ProtocolIncompatible => "protocolVersionIncompatible",
-            ErrorCode::SelectionRequired => "invalidInput",
-            ErrorCode::InstanceUnavailable | ErrorCode::Unavailable => "unavailable",
-            ErrorCode::ApprovalDigestMismatch => "staleApproval",
-            ErrorCode::Cancelled => "cancelled",
-            ErrorCode::NotPaired => "notPaired",
-            ErrorCode::ChannelMismatch => "hostOffline",
-            ErrorCode::PayloadTooLarge => "invalidInput",
-            ErrorCode::RateLimited => "quotaExhausted",
-            ErrorCode::NotOpen | ErrorCode::UnknownScenario => "invalidInput",
-            // A TLS trust failure is surfaced as a security failure so the shell
-            // offers the guided CA path instead of a generic retry.
-            ErrorCode::TlsUntrusted => "security",
-            ErrorCode::LocalNetworkDenied => "unavailable",
-            ErrorCode::ServerMismatch => "conflict",
-            ErrorCode::InvitationExpired => "invitationExpired",
-            ErrorCode::InvitationInvalid => "invalidInvitation",
-            ErrorCode::InsecureDowngrade => "invalidInput",
+            ErrorCode::InvalidInput
+            | ErrorCode::SelectionRequired
+            | ErrorCode::PayloadTooLarge
+            | ErrorCode::UnknownScenario => "errorInvalidInput",
+            ErrorCode::NotFound | ErrorCode::InstanceUnavailable | ErrorCode::Unavailable => {
+                "errorUnavailable"
+            }
+            ErrorCode::Unauthorized | ErrorCode::AuthenticationRequired => "errorSecurity",
+            ErrorCode::AuthorizationExpired => "errorAuthorizationExpired",
+            ErrorCode::Revoked => "errorRevoked",
+            ErrorCode::QuotaExhausted | ErrorCode::RateLimited => "errorQuotaExhausted",
+            ErrorCode::DeviceQuotaExceeded => "errorDeviceQuotaExceeded",
+            ErrorCode::RemovalReviewRequired => "cloudHostRemoveReview",
+            ErrorCode::HostOffline | ErrorCode::ChannelMismatch => "errorHostOffline",
+            ErrorCode::HostRejected | ErrorCode::Internal | ErrorCode::Other => "errorInternal",
+            ErrorCode::Timeout | ErrorCode::UnknownResult => "errorTimeout",
+            ErrorCode::Conflict | ErrorCode::StaleCatalog | ErrorCode::ApprovalDigestMismatch => {
+                "errorConflict"
+            }
+            ErrorCode::Unsupported => "errorUnsupportedCapability",
+            ErrorCode::ProtocolIncompatible => "errorProtocolIncompatible",
+            ErrorCode::Cancelled => "errorCancelled",
+            ErrorCode::NotPaired => "errorNotPaired",
+            ErrorCode::NotOpen => "errorNotOpen",
+            ErrorCode::TlsUntrusted => "errorTlsUntrusted",
+            ErrorCode::LocalNetworkDenied => "errorLocalNetworkDenied",
+            ErrorCode::ServerMismatch => "errorServerMismatch",
+            ErrorCode::InvitationExpired => "pairingExpired",
+            ErrorCode::InvitationInvalid => "pairingFailed",
+            ErrorCode::InsecureDowngrade => "errorInsecureDowngrade",
         }
     }
 
@@ -342,15 +342,27 @@ mod tests {
             "/../../proto/v1/bindings/swift/ios-surface.json"
         )))
         .expect("ios surface JSON");
+        assert_eq!(
+            surface["schema"].as_str(),
+            Some("whalerein/ios-surface/v2"),
+            "ios-surface records the generated L10nKey vocabulary"
+        );
         let entries = surface["errorCodes"]
             .as_object()
             .expect("ios surface errorCodes");
+        let names: Vec<&str> = whalerein_proto::ALL_ERROR_CODES
+            .iter()
+            .map(|code| whalerein_proto::error_code_name(*code))
+            .collect();
         assert_eq!(
             entries.len(),
-            31,
+            names.len(),
             "ios-surface must classify every wire code"
         );
-        for (name, entry) in entries {
+        for name in names {
+            let entry = entries
+                .get(name)
+                .unwrap_or_else(|| panic!("wire code {name} has no recorded Swift classification"));
             let expected = entry["swiftCase"]
                 .as_str()
                 .unwrap_or_else(|| panic!("{name} has no recorded swiftCase"));

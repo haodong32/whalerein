@@ -2347,6 +2347,57 @@ async fn paged_watch_recovers_only_the_tail_after_an_overlapping_reconnect_snaps
     observation.close().await;
 }
 
+#[tokio::test]
+async fn an_unexpected_history_repair_payload_ends_the_observation_as_a_protocol_error() {
+    let (_dir, core, access, key) = setup_paged_observation().await;
+    set_source_history(&access, 2);
+    let mut observation = core
+        .observe_session(
+            &key,
+            ObservationInterests::paged_conversation(4, 256 * 1024),
+            Cancellation::new(),
+        )
+        .await
+        .unwrap();
+    let first = next_history_snapshot(&mut observation).await;
+    assert_eq!(snapshot_ids(&first), ["row-1", "row-2"]);
+
+    // Reconnect with a new head so the observation issues a forward repair
+    // read; the Host answers that read with an unrelated payload variant. The
+    // failure must surface as a protocol mismatch, not fall back to a
+    // replacement snapshot as a transient security failure would.
+    set_source_history(&access, 3);
+    access.host.lock().unwrap().history_forward_wrong_payload = true;
+    core.disconnect_host(&key.host_id);
+    let outcome = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            match observation.next_event().await {
+                Some(event) => match event.payload {
+                    SessionEventPayload::HistorySnapshot(snapshot) => {
+                        return Err(format!(
+                            "repair fallback delivered {:?} instead of a protocol mismatch",
+                            snapshot_ids(&snapshot)
+                        ));
+                    }
+                    SessionEventPayload::HistoryUnavailable { code } => {
+                        return Ok(code);
+                    }
+                    _ => {}
+                },
+                None => return Err("observation ended without a history disposition".into()),
+            }
+        }
+    })
+    .await
+    .expect("observation did not settle");
+    assert_eq!(
+        outcome,
+        Ok("protocol_version_incompatible".to_owned()),
+        "an unexpected repair payload must surface as an upgrade problem"
+    );
+    observation.close().await;
+}
+
 async fn pump_until_attach_state(
     observation: &mut SessionObservation,
     store: &mut crate::app_state::TestConversationStore,
@@ -3440,4 +3491,346 @@ async fn an_oversized_live_commit_does_not_wipe_the_persisted_recent_window() {
         ["row-4"]
     );
     observation.close().await;
+}
+
+// ---------------------------------------------------------------------------
+// Wire-enum and response-payload compatibility classification (up-core-5)
+// ---------------------------------------------------------------------------
+
+async fn paired_access_only() -> (tempfile::TempDir, Core, FakeAccess) {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::new(CoreOptions {
+        data_dir: dir.path().to_path_buf(),
+        secrets: Arc::new(MemorySecretStore::new()),
+    })
+    .unwrap();
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    (dir, core, access)
+}
+
+async fn drain_terminal_error_within(
+    observation: &mut SessionObservation,
+    seconds: u64,
+) -> CoreError {
+    let ended = tokio::time::timeout(Duration::from_secs(seconds), async {
+        while observation.next_event().await.is_some() {}
+    })
+    .await
+    .is_ok();
+    assert!(ended, "a protocol violation must end the observation");
+    observation
+        .take_terminal_error()
+        .expect("terminal protocol/security error is available")
+}
+
+fn raw_approval(approval_id: &str, session_id: &str, state: i32) -> whalerein_proto::Approval {
+    whalerein_proto::Approval {
+        approval_id: approval_id.into(),
+        session_id: session_id.into(),
+        tool_name: "shell".into(),
+        call_id: "call-1".into(),
+        reason: "run a command".into(),
+        digest: vec![7u8; 32],
+        version: 1,
+        expires_at_unix_ms: 9_000_000_000_000,
+        state,
+        decision: whalerein_proto::ApprovalDecision::Unspecified as i32,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_live_block_kind_is_a_protocol_version_error() {
+    let (_dir, core, _access, listener) = setup(true).await;
+    let key = core.session_key("session-1").await.unwrap();
+    let peer_core = core.clone();
+    let peer = tokio::spawn(async move {
+        let mut stream = subscribe(&listener).await;
+        publish(
+            &mut stream,
+            live_frame_event(
+                &peer_core,
+                "session-1",
+                "watch-1",
+                1,
+                whalerein_proto::live_frame::Payload::Delta(whalerein_proto::LiveBlockDelta {
+                    // A newer Host adds a block kind this build does not know.
+                    kind: 99,
+                    text: "newer".into(),
+                }),
+            ),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    });
+    let mut observation = core
+        .observe_session(
+            &key,
+            ObservationInterests::conversation(),
+            Cancellation::new(),
+        )
+        .await
+        .unwrap();
+    let error = drain_terminal_error_within(&mut observation, 3).await;
+    assert_eq!(error.code(), "protocol_version_incompatible", "{error}");
+    assert_eq!(error.exit_code(), 9);
+    assert_eq!(error.action(), "upgrade");
+    peer.abort();
+}
+
+#[tokio::test]
+async fn an_unknown_live_attempt_outcome_is_a_protocol_version_error() {
+    let (_dir, core, _access, listener) = setup(true).await;
+    let key = core.session_key("session-1").await.unwrap();
+    let peer_core = core.clone();
+    let peer = tokio::spawn(async move {
+        let mut stream = subscribe(&listener).await;
+        publish(
+            &mut stream,
+            live_frame_event(
+                &peer_core,
+                "session-1",
+                "watch-1",
+                1,
+                whalerein_proto::live_frame::Payload::Ended(whalerein_proto::AttemptEnded {
+                    // A newer Host adds an outcome this build does not know.
+                    outcome: 99,
+                }),
+            ),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    });
+    let mut observation = core
+        .observe_session(
+            &key,
+            ObservationInterests::conversation(),
+            Cancellation::new(),
+        )
+        .await
+        .unwrap();
+    let error = drain_terminal_error_within(&mut observation, 3).await;
+    assert_eq!(error.code(), "protocol_version_incompatible", "{error}");
+    assert_eq!(error.exit_code(), 9);
+    assert_eq!(error.action(), "upgrade");
+    peer.abort();
+}
+
+#[tokio::test]
+async fn an_unknown_watch_run_phase_is_a_protocol_version_error() {
+    let (_dir, core, access, listener) = setup(false).await;
+    access.host.lock().unwrap().watch_run_phase = Some(99);
+    let key = core.session_key("session-1").await.unwrap();
+    let peer = tokio::spawn(async move {
+        let _stream = subscribe(&listener).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+    let mut observation = core
+        .observe_session(
+            &key,
+            ObservationInterests::conversation(),
+            Cancellation::new(),
+        )
+        .await
+        .unwrap();
+    let error = drain_terminal_error_within(&mut observation, 3).await;
+    assert_eq!(error.code(), "protocol_version_incompatible", "{error}");
+    assert_eq!(error.exit_code(), 9);
+    assert_eq!(error.action(), "upgrade");
+    peer.abort();
+}
+
+#[tokio::test]
+async fn an_unknown_state_event_run_phase_is_a_protocol_version_error() {
+    let (_dir, core, _access, listener) = setup(true).await;
+    let key = core.session_key("session-1").await.unwrap();
+    let peer_core = core.clone();
+    let peer = tokio::spawn(async move {
+        let mut stream = subscribe(&listener).await;
+        publish_control(
+            &mut stream,
+            seal(
+                &peer_core,
+                SessionUpdate {
+                    watch_id: "watch-1".into(),
+                    session: Some(WireSessionKey {
+                        host_id: "host-1".into(),
+                        session_id: "session-1".into(),
+                    }),
+                    payload: Some(session_update::Payload::State(
+                        whalerein_proto::SessionState {
+                            session: Some(WireSessionKey {
+                                host_id: "host-1".into(),
+                                session_id: "session-1".into(),
+                            }),
+                            live_epoch: "epoch".into(),
+                            revision: 2,
+                            history_head: "bookmark:committed".into(),
+                            run_phase: 99,
+                            questions: None,
+                            projection_id: "projection-1".into(),
+                        },
+                    )),
+                },
+            ),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    });
+    let mut observation = core
+        .observe_session(
+            &key,
+            ObservationInterests::conversation(),
+            Cancellation::new(),
+        )
+        .await
+        .unwrap();
+    let error = drain_terminal_error_within(&mut observation, 3).await;
+    assert_eq!(error.code(), "protocol_version_incompatible", "{error}");
+    peer.abort();
+}
+
+#[tokio::test]
+async fn an_unknown_version_check_run_phase_is_a_protocol_version_error() {
+    let (_dir, core, access) = paired_access_only().await;
+    access.host.lock().unwrap().version_checks = Some(vec![whalerein_proto::VersionCheck {
+        watch_id: "watch-1".into(),
+        revision: 1,
+        run_phase: 99,
+        live_epoch: "epoch".into(),
+        history_head: "bookmark:committed".into(),
+        projection_id: "projection-1".into(),
+        questions: None,
+    }]);
+    let key = core.session_key("session-1").await.unwrap();
+    match check_versions(&core, &key, "watch-1").await {
+        LeaseRenewal::Terminal(error) => {
+            assert_eq!(error.code(), "protocol_version_incompatible", "{error}");
+            assert_eq!(error.exit_code(), 9);
+            assert_eq!(error.action(), "upgrade");
+        }
+        LeaseRenewal::Extended(_) => {
+            panic!("an unknown run phase must not extend the observation lease")
+        }
+        _ => panic!("an unknown run phase must end the lease with an upgrade error"),
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_approval_state_is_a_protocol_version_error() {
+    let (_dir, core, access, listener) = setup(false).await;
+    access.host.lock().unwrap().approvals = vec![raw_approval("approval-1", "session-1", 99)];
+    let key = core.session_key("session-1").await.unwrap();
+    let peer = tokio::spawn(async move {
+        let _stream = subscribe(&listener).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+    let mut observation = core
+        .observe_session(
+            &key,
+            ObservationInterests::conversation(),
+            Cancellation::new(),
+        )
+        .await
+        .unwrap();
+    let error = drain_terminal_error_within(&mut observation, 3).await;
+    assert_eq!(error.code(), "protocol_version_incompatible", "{error}");
+    assert_eq!(error.exit_code(), 9);
+    assert_eq!(error.action(), "upgrade");
+    peer.abort();
+}
+
+#[tokio::test]
+async fn an_unexpected_watch_payload_is_a_protocol_version_error() {
+    let (_dir, core, access, listener) = setup(false).await;
+    access.host.lock().unwrap().wrong_payload = true;
+    let key = core.session_key("session-1").await.unwrap();
+    let peer = tokio::spawn(async move {
+        let _stream = subscribe(&listener).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+    let mut observation = core
+        .observe_session(
+            &key,
+            ObservationInterests::conversation(),
+            Cancellation::new(),
+        )
+        .await
+        .unwrap();
+    let error = drain_terminal_error_within(&mut observation, 3).await;
+    assert_eq!(error.code(), "protocol_version_incompatible", "{error}");
+    assert_eq!(error.exit_code(), 9);
+    assert_eq!(error.action(), "upgrade");
+    peer.abort();
+}
+
+#[tokio::test]
+async fn an_unexpected_version_check_payload_is_a_protocol_version_error() {
+    let (_dir, core, access) = paired_access_only().await;
+    access.host.lock().unwrap().wrong_version_check_payload = true;
+    let key = core.session_key("session-1").await.unwrap();
+    match check_versions(&core, &key, "watch-1").await {
+        LeaseRenewal::Terminal(error) => {
+            assert_eq!(error.code(), "protocol_version_incompatible", "{error}");
+            assert_eq!(error.exit_code(), 9);
+            assert_eq!(error.action(), "upgrade");
+        }
+        _ => panic!("an unrelated version-check payload must end the lease with an upgrade error"),
+    }
+}
+
+#[tokio::test]
+async fn an_unexpected_approvals_payload_is_a_protocol_version_error() {
+    let (_dir, core, access, listener) = setup(false).await;
+    access.host.lock().unwrap().wrong_approvals_payload = true;
+    let key = core.session_key("session-1").await.unwrap();
+    let peer = tokio::spawn(async move {
+        let _stream = subscribe(&listener).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+    let mut observation = core
+        .observe_session(
+            &key,
+            ObservationInterests::conversation(),
+            Cancellation::new(),
+        )
+        .await
+        .unwrap();
+    let error = drain_terminal_error_within(&mut observation, 3).await;
+    assert_eq!(error.code(), "protocol_version_incompatible", "{error}");
+    peer.abort();
+}
+
+#[tokio::test]
+async fn a_cross_session_approval_in_the_observation_is_a_security_error() {
+    let (_dir, core, access, listener) = setup(false).await;
+    {
+        let mut host = access.host.lock().unwrap();
+        host.approvals = vec![raw_approval(
+            "approval-foreign",
+            "session-2",
+            whalerein_proto::ApprovalState::Pending as i32,
+        )];
+        // A buggy or mixed-version Host ignores the requested session filter.
+        host.approval_filter_ignored = true;
+    }
+    let key = core.session_key("session-1").await.unwrap();
+    let peer = tokio::spawn(async move {
+        let _stream = subscribe(&listener).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+    let mut observation = core
+        .observe_session(
+            &key,
+            ObservationInterests::conversation(),
+            Cancellation::new(),
+        )
+        .await
+        .unwrap();
+    let error = drain_terminal_error_within(&mut observation, 3).await;
+    assert_eq!(error.code(), "security_error", "{error}");
+    peer.abort();
 }

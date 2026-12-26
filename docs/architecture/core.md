@@ -26,6 +26,51 @@ authorized before any I/O, so a stale or substituted key fails closed rather
 than routing a request to another Host. Delivery choices and question phases are
 Core enums; the versioned wire enums are converted at the protocol boundary.
 
+Wire decoding follows WIRE's reader policy. A wire enum value this build does
+not know, or a response payload variant that is absent or not the requested
+type, is a terminal `protocol_version_incompatible` error (exit 9, action
+`upgrade`); it never falls back to the zero value or degrades to `internal`,
+`uncertain` or `security_error`. Core applies this across wait and send-follow,
+durable command submission/recovery/result reads (status, error codes,
+lifecycle dispositions and question-receipt phases), session
+inventory/routing/runtime details, paged and exact history and observation
+history sync, watch/version/approval reads, queue/approval/question reads,
+attachment open, the handshake completion body, and message-reply following. A
+response of the expected type whose scope or identity contradicts the request
+(a cross-session approval, question batch or pending queue, a session row
+outside the explicitly requested Agent scope, an approval identity mismatch, a
+history source or scope mismatch) is a `security_error`, not `internal`. A
+known non-online `HistorySource` (`UNSPECIFIED`/`CACHE`) on an online read
+remains a security error; an unknown source value is
+`protocol_version_incompatible`. Presentation projections (for example
+`get_approval`/`list_approvals` states and decisions)
+keep the stable `UNKNOWN_ENUM_<n>` label for unknown values instead of failing
+the read; this presentation policy is deliberate and pinned, distinct from the
+reader rejection above. The observation's actionable approval state rejects
+those unknown values with `protocol_version_incompatible`.
+
+Known residual exceptions to this sweep: session-listing page-bound (1,000
+pages) and repeated-cursor checks remain `internal` (owner decision; a repeated
+cursor cycle is pinned as internal); a paged history, watch, sync or
+observation-repair response missing its required `HistoryBatch` or
+`HistoryMessage` still maps to `security_error` (existing behavior, pinned for
+paged history; unifying it with the response-shape rule would change that pin
+and watch fallback semantics); an unknown `OnlineStatus` on a handshake
+receipt/result still folds to `internal("handshake did not complete")`;
+malformed decrypted response payload bytes remain `internal` (no contract
+assigns a different code to corruption that is not a shape or enum mismatch);
+and `decode_command_result`'s empty or unknown oneof remains `invalid_argument`
+per WIRE reader policy #3, distinct from the response-specific readers above.
+Attachment metadata scope, key-material and policy checks remain deliberately
+`security_error`; only the outer open response shape follows the response rule.
+Presentation-only projections still fold unknown values to a non-claiming
+display label or omit them (tool stage/outcome/state, notice category/state,
+message role, approval review availability as `unavailable`, and
+`conversation::Approval` state/decision); only the swept actionable and
+response paths fail closed. The public `SendReply::Pending` variant is never
+returned: a wire pending reply is polled until a terminal reply or the caller's
+deadline.
+
 | Module | Responsibility |
 | --- | --- |
 | `api` | Pairing, commands and the typed session-observation interface; one overall deadline. |
@@ -76,8 +121,10 @@ profile = "default" # default | compact | roomy
 
 The Cloud service defaults to official production. Developers can select
 `cloud_environment = "local"` or `"staging"`. Cloud API and issuer
-origins use the baked-in service catalog. The local environment requires the
-platform's mkcert root. Standalone uses `service = "standalone"` and learns
+origins use the baked-in service catalog. The local environment targets
+`*.local.whalerein.com` and uses the platform trust store by default; a
+developer with a local mkcert CA can opt into it with
+`ca_provider = "mkcert"`. Standalone uses `service = "standalone"` and learns
 the regional endpoint and Host identity during invitation pairing. A
 Standalone configuration can select a PEM CA through
 `standalone_ca_certificate`. Core resolves relative data and CA paths against
@@ -153,6 +200,69 @@ through callback completion or lost-response recovery. Cloud binds the public
 key at session creation. A legacy session without a proof key needs fresh
 sign-in and keeps its existing device identity and Host grants.
 
+## Device push and session activity
+
+Cloud push registration and the focused Live Activity binding live in the same
+`cloud-app-session` secret document as pending remote sign-outs, under the
+profile lock. Core persists the desired state before any Cloud request and
+reconciles it through a durable outbox: each mutation re-reads and saves the
+whole account state under `account.lock`, the Cloud round trip runs outside the
+lock, and a result applies only when the journal revision it was computed from
+is still current. A timeout, unavailable/5xx or 401/expiry keeps the leg pending
+for retry; a definitive 404 or invalid-input rejection drops the desired state;
+a protocol error records `last_error_code` and stops retrying until a new
+intent. Retries run on foreground resume, connectivity recovery and after
+sign-in or revocation reconciliation, never as a network wait inside the
+platform callback. Invalid input (a missing or non-hex device token, malformed
+bundle id, route key or activity token) is rejected before anything is stored.
+
+`ShellSnapshot.push` is the content-free projection: platform, bundle id, APNs
+environment, token presence booleans, a truncated token fingerprint, per-event
+preferences, `sync_pending`, `last_error_code`, `registration_ready` and the
+focused Live Activity binding. Tokens never leave the secret document through a
+projection. `registration_ready` is decided only by the alert-registration leg:
+a pending or failed Live Activity leg keeps it true so shells keep suppressing
+the local fallback, while a pending or failed alert leg clears it.
+`SetLiveActivityRegistration` binds or unbinds the focused activity; Host
+removal and identity cleanup clear a binding that belonged to that Host.
+
+A 401-detected session loss (expiry or external sign-out) retains the durable
+journal instead of dropping it. Sign-in reconciles the journal: a foreign-scope
+journal is dropped, and a retained same-scope journal has its legs marked
+pending and re-synced, so readiness is re-confirmed rather than inherited from
+the previous session. Sign-out, device revocation, forget, Host removal and
+account switch attempt the matching Cloud DELETE while a usable bearer remains
+and then drop the local journal; a transport failure never blocks the identity
+transition.
+
+Session activity is derived by Core's activity tracker from the conversation
+store: actionable approvals, then answerable question batches, then a running
+turn, then the last terminal outcome. It projects `ConversationSnapshot.activity`
+(phase, `started_at`, `updated_at`, `pending_count`, route key, labels) and
+emits one discrete `ShellSnapshot.session_alerts` event per phase transition,
+kept until the shell acknowledges it through `AppAction::AckSessionAlert`
+(bounded to 32 entries, oldest trimmed). The route key is
+`hex(SHA-256("whalerein/push-route/v1\n" + host_identity + "\n" + session_id))[0..32]`,
+where `host_identity` is the Host row's `fingerprint` when non-empty and the
+Host id otherwise. `pending_count` counts pending approvals or answerable
+question batches and is zero outside attention phases.
+
+Known limits: Hub requires a non-empty Host fingerprint and has no host-id
+fallback, so a cached Host row without a fingerprint can derive a different
+route key on the two sides (real paired Hosts carry a fingerprint). A failed
+update or clear of an already-confirmed registration clears
+`registration_ready` while Cloud can still hold the old row, so a shell posts
+the local fallback and a remote alert can duplicate until an explicit
+last-confirmed marker is designed (product decision). Push-to-start tokens are
+validated, stored and forwarded with the device registration; Cloud currently
+stores them without a consumer. A sign-out whose best-effort push-token DELETE
+fails leaves the installation's registration in Cloud; Core drops the local
+journal and sends no retry, so later alerts can still reach the signed-out
+installation until the token is rejected or the installation is revoked. A
+durable sign-out cleanup or registration retention bound is an owner decision
+(Cloud has no complete session-to-installation link to purge from a failed
+DELETE).
+
 ## Standalone transport policy and invitation preflight
 
 Cloud and Standalone do not share one URL grammar. `endpoint::TransportSecurityPolicy`
@@ -192,6 +302,27 @@ call it before starting a pairing attempt so the confirmation page can show the
 server identity and the plaintext warning, and so a second self-hosted server is
 refused before any connection is dialed. It is exported over UniFFI as
 `MobileAppController::pairing_preflight`.
+
+Local-network classification is a diagnostic fact, not a transport policy:
+`endpoint::is_local_network_host` accepts loopback, RFC 1918 private IPv4,
+link-local IPv4, the `100.64.0.0/10` shared/CGNAT range, IPv6 unique-local and
+link-local, the `.local` mDNS suffix and the `localhost`/`[::1]` aliases,
+including one trailing dot as the RFC 1034 absolute spelling. It never widens
+the plaintext-transport `is_loopback_host` alias set, which stays literal:
+`localhost.` and IPv4-mapped IPv6 spellings are classified local for timeout
+guidance but are still refused for plaintext.
+`proto/v1/endpoint_url_vectors.json` carries an `access_origin` corpus driven by
+both the desktop Host validator and the UI projection; `origin`/`hub_origin`
+vectors remain Rust-only, and the shared corpus remains parse-only (accepted,
+normalized and rejected spellings; no equality vectors).
+
+Known gap: invitation links currently have two grammars. The shell-facing
+pre-gate (`app_state::policy::parse_invitation`) is more permissive (accepts
+`http`/`https` web links, an unversioned `whalerein://pair` and shorter tokens)
+than the strict wire parser (`pairing::parse_pairing_uri`). Traced divergent
+inputs start an attempt and then fail with the same typed `Malformed` result
+and no extra side effects, so no user-visible difference was proven; keeping
+one parser would remove the recurrence risk.
 
 `AppAction::RemoveStandaloneHost { host_id }` removes exactly one paired Host: its
 pin and grant, its live observation, and the host-scoped cache rows for sessions,
@@ -300,8 +431,15 @@ failures request a new snapshot without deleting pairing or the previous cache.
 
 Session listings have one order for remote and cache-only views: most recently
 updated first, then session identity, so an offline list does not jump when the
-Host reconnects. A complete remote listing replaces the cached rows for that
-Host, and deleted sessions disappear from the offline view. Archived sessions
+Host reconnects. Cached membership is replaced only by a single complete,
+unfiltered remote page that covers the whole inventory: all cached rows for the
+Host disappear when that page omits them, or only the scoped Agent's rows when
+the page is Agent-scoped. The final page of a multi-page listing, and any
+filtered or search page (`query`/`cwd`), merges into the cache because it
+cannot prove that rows outside its scope were deleted, so a deleted session in
+a multi-page inventory can linger offline until a later single-page complete
+listing. An archive-hidden complete page replaces live membership while
+preserving cached archived rows for the offline archived view. Archived sessions
 keep their row and the source's `archived` flag, so an archived view stays
 available offline; clients hide those rows by default. An
 explicit `sessions --host` accepts only a locally authorized Host identity; an
@@ -386,14 +524,18 @@ share authorization, identity checks and canonical decoding.
 ## Confirmed send follow-up
 
 `follow_send_operation` keeps the durable operation association, deadline and
-polling while returning only proof-backed state: `Pending`, `Committed` with a
-canonical `MessageReference`, `InputRequired` with evidenced `InputKind` values,
-or `Uncertain`. Message bodies remain in history. The DSH adapter proves that a
-settled reply belongs to the original submission and derives the reference from
-the same committed projection used for live and paged history; ambiguous,
-missing or late unrelated evidence stays pending or uncertain. Pending input is
-reported only for the owning active operation and reuses wait-state
-classification.
+polling while returning only proof-backed state: `Committed` with a canonical
+`MessageReference`, `InputRequired` with evidenced `InputKind` values, or
+`Uncertain`; the public `Pending` variant is currently never returned because a
+wire pending state is polled until the next reply or the caller's deadline.
+Message bodies remain in history. The DSH adapter proves that a settled reply
+belongs to the original submission and derives the reference from the same
+committed projection used for live and paged history; ambiguous, missing or late
+unrelated evidence stays pending or uncertain. Pending input is reported only
+for the owning active operation and reuses wait-state classification. An unknown
+reply state or pending-input value, or a missing/unexpected reply payload, is
+`protocol_version_incompatible` (exit 9, `upgrade`); a reply whose session or
+submitted-message identity differs from the request is a security error.
 
 `follow_send_operation_with_content` additionally reads the confirmed reference
 through `history_message` inside the remaining deadline. A failed read keeps the
@@ -408,7 +550,8 @@ terminal failure as an error; neither claims that the Agent stopped. An
 interrupted Attempt end is visible to a one-shot session watcher. A stop
 requested while a turn-starting send is still in flight waits for that send to
 be proven; the app-state controller claims the deferred stop once and sends the
-interrupt to the conversation that requested it (see
+interrupt to the conversation that requested it, carrying the arming across a
+conversation switch so it cannot retarget the newly open session (see
 [app-state](app-state.md#policies)). Fork reports
 the confirmed child working directory from the inline
 `LifecycleReceipt.session` summary (caching that summary locally), or falls back
@@ -423,7 +566,28 @@ owns sequence filtering, bounded completed-Attempt tracking, final precedence,
 checked block kinds and separate answer/reasoning preview prefixes. Clients do
 not implement protocol sequencing again. `ViewUpdate::ToolActivity` carries the
 single reducer activity per call, and committed tool occurrences absorb through
-the same reducer for pages and live views.
+the same reducer for pages and live views. Terminal Attempt outcomes settle
+preview admission before any preview is opened: an unknown `AttemptOutcome` or
+live-frame `BlockKind` is `protocol_version_incompatible` (exit 9, `upgrade`);
+a committed end blocks late frames while briefly retaining its preview for a
+commit that arrives after its end; an unspecified end settles the preview
+without writing a terminal phase; and a later authoritative non-committed end,
+even for the attempt id that already committed a step, overrides the earlier
+success once so the turn reports `failed` (duplicate and repeated failure ends
+stay stale). See [Conversation streaming](../streaming.md#live-versus-committed-data).
+Known residual (CORE6-4, formerly CORE5-3; design-only, not fixed): the store
+ignores a non-committed `AttemptEnded` whose attempt id differs from the attempt
+currently holding the preview (for example preview chunks under `a1`, then an
+`a2` start lost on the best-effort live lane and an authoritative
+turn-end `Ended{a2, Abandoned}` dropped because the preview still names `a1`);
+such a failure can still be derived as `completed` from `State(Idle)`. The
+additive cross-slice direction is for the turn-end boundary to carry
+`AttemptRef.turn`/`step` plus `AttemptEnded.turn_end` and an optional
+`superseded_attempt_id`, with the DSH/Hub adapters emitting them and Core
+settling a turn-end End for all active attempts of that turn while keeping the
+attempt-id guard for per-step Ends; a Core-only guess across attempt identities
+is not safe. The related Hub best-effort `Ended` loss is under
+[Hub current limits](hub.md#current-limits).
 
 Core also owns verified, cancellable attachment download from a scoped
 occurrence reference once the Source provides it. The CLI download command

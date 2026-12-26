@@ -5,7 +5,20 @@
 // signal to `POST /api/v1/nodes/session-alerts` with the node bearer, and a
 // slow or failing Cloud drops or coalesces work instead of blocking Host
 // frames. Signals carry no plaintext content, only an opaque route key, an
-// event id, the phase enum, a count and a timestamp.
+// event id, the phase enum, a count and a timestamp. Drop and exhausted-retry
+// outcomes are counted, reported through the optional Metrics sink and logged
+// as bounded `access.session_alert.dropped` / `access.session_alert.failed`
+// records without host, route or event identifiers.
+//
+// Coalescing is per `(host_id, route_key)` pair. `running` and attention
+// phases are latest-state signals: a newer one replaces a pending state signal
+// (a `running` after an attention phase is the Host's desktop-resolved
+// withdrawal, so its stale attention alert is not sent). `completed` and
+// `failed` are alert-producing terminal transitions and are never coalesced
+// away: a pending terminal stays ahead of any newer state signal and a newer
+// terminal appends behind it, so every undelivered transition is delivered in
+// order. The per-pair backlog is bounded; overflow drops the oldest pending
+// signal.
 package alerts
 
 import (
@@ -30,6 +43,12 @@ const (
 	// DefaultQueueLimit bounds the number of distinct pending
 	// `(host_id, route_key)` pairs. A new pair beyond the limit is dropped.
 	DefaultQueueLimit = 256
+	// maxSignalsPerKey bounds the pending signals retained for one
+	// `(host_id, route_key)` pair: an undelivered terminal transition is
+	// retained ahead of the latest state signal, so a pair can hold more than
+	// one signal. Above the bound the oldest pending signal for that pair is
+	// evicted and counted as dropped.
+	maxSignalsPerKey = 8
 	// DefaultTimeout bounds one Cloud request. The Cloud route is a short
 	// metadata write, so a stalled request must never hold the worker for long.
 	DefaultTimeout = 2 * time.Second
@@ -40,6 +59,16 @@ const (
 
 	// RelayVersion is the coordinated relay epoch this Access speaks.
 	RelayVersion = 6
+)
+
+// Bounded drop reasons reported to logs and metrics. The values are fixed
+// enums; never include a host, route, event or phase string that failed
+// validation.
+const (
+	dropReasonInvalid     = "invalid"
+	dropReasonQueueFull   = "queue_full"
+	dropReasonBacklogFull = "backlog_full"
+	dropReasonShutdown    = "shutdown"
 )
 
 // Signal is one validated, desensitized session transition.
@@ -94,6 +123,15 @@ func retryablePhase(phase string) bool {
 // already validated the frame; this is a defensive boundary check.
 var ErrInvalidSignal = errors.New("alerts: invalid session alert signal")
 
+// Metrics receives bounded session-alert delivery counters. Arguments are
+// fixed enums; no host, route, event, phase-from-invalid-input or token value
+// is passed.
+type Metrics interface {
+	SessionAlertSent()
+	SessionAlertDropped(reason string)
+	SessionAlertFailed(phase string)
+}
+
 func validTruncatedHex(value string) bool {
 	if len(value) != 32 {
 		return false
@@ -135,6 +173,9 @@ type Config struct {
 	RetryDelay time.Duration
 	HTTP       *http.Client
 	Logger     *slog.Logger
+	// Metrics receives the bounded Sent/Dropped/Failed counters; nil disables
+	// metric reporting.
+	Metrics Metrics
 	// Sleep is a test seam for the bounded retry pause. The default waits on
 	// the context so shutdown is not delayed.
 	Sleep func(context.Context, time.Duration)
@@ -148,7 +189,8 @@ type Client struct {
 	sleep  func(context.Context, time.Duration)
 
 	mu      sync.Mutex
-	pending map[string]Signal
+	closed  bool
+	pending map[string]*pendingPair
 	order   []string
 	notify  chan struct{}
 
@@ -189,7 +231,7 @@ func New(cfg Config) (*Client, error) {
 		http:    cfg.HTTP,
 		logger:  cfg.Logger,
 		sleep:   cfg.Sleep,
-		pending: make(map[string]Signal),
+		pending: make(map[string]*pendingPair),
 		notify:  make(chan struct{}, 1),
 	}, nil
 }
@@ -203,36 +245,78 @@ func sleepContext(ctx context.Context, delay time.Duration) {
 	}
 }
 
+// pendingPair holds the pending signals for one `(host_id, route_key)` pair in
+// delivery order: zero or more undelivered terminal transitions followed by at
+// most one coalesced state signal (`running` or an attention phase).
+type pendingPair struct {
+	signals []Signal
+}
+
+// push records one signal for this pair with bounded, priority-preserving
+// coalescing:
+//   - when the tail is a state signal (`running`/attention), the newest signal
+//     replaces it, so a withdrawal or a newer attention state supersedes a
+//     stale state and same-phase heartbeats stay coalesced;
+//   - when the tail is a terminal transition, the signal appends behind it:
+//     an undelivered terminal alert is never withdrawn by a newer state, and
+//     each terminal transition is kept in order;
+//   - when the pair is at maxSignalsPerKey, the oldest pending signal for the
+//     pair is evicted. It reports the evicted signal's phase (empty when
+//     nothing was evicted) and how many signals were evicted.
+func (p *pendingPair) push(signal Signal) (string, int) {
+	if last := len(p.signals) - 1; last >= 0 && !IsTerminal(p.signals[last].Phase) {
+		p.signals[last] = signal
+		return "", 0
+	}
+	if len(p.signals) >= maxSignalsPerKey {
+		evicted := p.signals[0].Phase
+		copy(p.signals, p.signals[1:])
+		p.signals[len(p.signals)-1] = signal
+		return evicted, 1
+	}
+	p.signals = append(p.signals, signal)
+	return "", 0
+}
+
 // Enqueue offers one signal to the bounded queue without blocking.
 //
-// A signal for an already-pending `(host_id, route_key)` replaces the pending
-// value in place, so the newest phase always wins and an old alert is never
-// delivered after its withdrawal. A brand-new pair beyond the queue limit is
-// dropped. It returns whether the signal was accepted.
+// Signals for one `(host_id, route_key)` pair coalesce as described on
+// pendingPair.push: a pending terminal alert is preserved ahead of newer state
+// signals, while latest-state signals (including an attention withdrawal)
+// replace a pending state signal. A brand-new pair beyond the queue limit is
+// dropped; a pair beyond the per-pair bound evicts its oldest pending signal.
+// It returns whether the signal was accepted.
 func (c *Client) Enqueue(signal Signal) bool {
 	if c == nil {
 		return false
 	}
 	if err := signal.Validate(); err != nil {
-		c.dropped.Add(1)
+		c.noteDropped(dropReasonInvalid, "")
 		return false
 	}
 	key := signal.HostID + "\n" + signal.RouteKey
 	c.mu.Lock()
-	if _, exists := c.pending[key]; exists {
-		c.pending[key] = signal
+	if c.closed {
 		c.mu.Unlock()
-		c.wake()
-		return true
-	}
-	if len(c.pending) >= c.cfg.QueueLimit {
-		c.mu.Unlock()
-		c.dropped.Add(1)
+		c.noteDropped(dropReasonShutdown, signal.Phase)
 		return false
 	}
-	c.order = append(c.order, key)
-	c.pending[key] = signal
+	pair, exists := c.pending[key]
+	if !exists && len(c.pending) >= c.cfg.QueueLimit {
+		c.mu.Unlock()
+		c.noteDropped(dropReasonQueueFull, signal.Phase)
+		return false
+	}
+	if !exists {
+		pair = &pendingPair{}
+		c.pending[key] = pair
+		c.order = append(c.order, key)
+	}
+	evictedPhase, evicted := pair.push(signal)
 	c.mu.Unlock()
+	if evicted > 0 {
+		c.noteDropped(dropReasonBacklogFull, evictedPhase)
+	}
 	c.wake()
 	return true
 }
@@ -245,39 +329,63 @@ func (c *Client) wake() {
 }
 
 // next removes and returns the oldest pending signal, skipping queue-order
-// entries that were already delivered or coalesced away.
+// entries that were already delivered or coalesced away. A pair with more
+// signals (an undelivered terminal followed by its newer state) rotates to the
+// back of the order after one delivery, so its own signals leave in transition
+// order while other pairs are not starved behind one session's backlog.
 func (c *Client) next() (Signal, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for len(c.order) > 0 {
 		key := c.order[0]
-		c.order[0] = ""
-		c.order = c.order[1:]
-		if len(c.order) == 0 {
-			c.order = nil
-		}
-		signal, ok := c.pending[key]
-		if !ok {
+		pair, ok := c.pending[key]
+		if !ok || len(pair.signals) == 0 {
+			delete(c.pending, key)
+			c.order[0] = ""
+			c.order = c.order[1:]
+			if len(c.order) == 0 {
+				c.order = nil
+			}
 			continue
 		}
-		delete(c.pending, key)
+		signal := pair.signals[0]
+		pair.signals[0] = Signal{}
+		pair.signals = pair.signals[1:]
+		if len(pair.signals) == 0 {
+			delete(c.pending, key)
+			c.order[0] = ""
+			c.order = c.order[1:]
+			if len(c.order) == 0 {
+				c.order = nil
+			}
+		} else {
+			// Rotate the pair to the back: the remaining signal(s) keep their
+			// order, but other pending pairs get their next delivery first.
+			copy(c.order, c.order[1:])
+			c.order[len(c.order)-1] = key
+		}
 		return signal, true
 	}
 	return Signal{}, false
 }
 
-// Pending reports the number of queued distinct signals, for diagnostics and
-// tests.
+// Pending reports the number of queued signals (including undelivered terminal
+// transitions retained ahead of a newer state), for diagnostics and tests.
 func (c *Client) Pending() int {
 	if c == nil {
 		return 0
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return len(c.pending)
+	total := 0
+	for _, pair := range c.pending {
+		total += len(pair.signals)
+	}
+	return total
 }
 
-// Dropped reports how many signals were rejected by overflow or validation.
+// Dropped reports how many signals were dropped by validation, queue overflow,
+// per-pair backlog eviction or shutdown.
 func (c *Client) Dropped() uint64 { return c.dropped.Load() }
 
 // Sent reports how many signals Central accepted with a 2xx.
@@ -295,19 +403,91 @@ func (c *Client) Handle(_ context.Context, hostID string, signal *whalereinv1.Se
 	}
 	converted, ok := SignalFromProto(hostID, signal)
 	if !ok {
-		c.dropped.Add(1)
+		c.noteDropped(dropReasonInvalid, "")
 		return
 	}
 	c.Enqueue(converted)
 }
 
-// Run drains the queue until ctx is cancelled. Every request is bounded by the
-// configured timeout, so shutdown is bounded by one in-flight request.
+// noteDropped records one dropped signal in the counters, the optional metrics
+// sink, and the operator log. Queue overflow and per-pair eviction can be high
+// rate, so they log at debug and surface through metrics; a rejected signal is
+// unexpected on the validated relay path and logs at warn.
+func (c *Client) noteDropped(reason, phase string) {
+	c.dropped.Add(1)
+	if c.cfg.Metrics != nil {
+		c.cfg.Metrics.SessionAlertDropped(reason)
+	}
+	if c.logger == nil {
+		return
+	}
+	level := slog.LevelDebug
+	if reason == dropReasonInvalid {
+		level = slog.LevelWarn
+	}
+	attributes := []any{"event", "access.session_alert.dropped", "reason", reason}
+	if phase != "" {
+		attributes = append(attributes, "phase", phase)
+	}
+	c.logger.Log(context.Background(), level, "session alert dropped", attributes...)
+}
+
+// noteSent records one signal accepted by Central.
+func (c *Client) noteSent() {
+	c.sent.Add(1)
+	if c.cfg.Metrics != nil {
+		c.cfg.Metrics.SessionAlertSent()
+	}
+}
+
+// noteFailed records one signal whose bounded attempts were exhausted. A
+// shutdown cancellation logs at debug (the queue is in-memory by design); an
+// attention or terminal signal that Cloud refused or could not reach logs at
+// warn with only bounded fields and no identifier.
+func (c *Client) noteFailed(phase string, attempts int, err error, cancelled bool) {
+	c.failed.Add(1)
+	if c.cfg.Metrics != nil {
+		c.cfg.Metrics.SessionAlertFailed(phase)
+	}
+	if c.logger == nil {
+		return
+	}
+	status := 0
+	reason := "transport"
+	var statusErr *statusError
+	if errors.As(err, &statusErr) {
+		status = statusErr.code
+		reason = "cloud_status"
+	}
+	level := slog.LevelWarn
+	if cancelled || !retryablePhase(phase) {
+		// A cancelled worker is an in-memory shutdown drop, and a running
+		// heartbeat is best effort; both log at debug so an outage does not
+		// flood the operator log. Exhausted attention/terminal delivery is an
+		// alert-consuming failure and logs at warn.
+		level = slog.LevelDebug
+	}
+	c.logger.Log(context.Background(), level, "session alert delivery failed",
+		"event", "access.session_alert.failed",
+		"phase", phase,
+		"reason", reason,
+		"status", status,
+		"attempts", attempts)
+}
+
+// Run delivers queued signals until ctx is cancelled. Every request is bounded
+// by the configured timeout, so shutdown is bounded by one in-flight request;
+// signals still pending when ctx is cancelled are never attempted, are counted
+// as dropped with reason `shutdown`, and are reported in one bounded warning.
 func (c *Client) Run(ctx context.Context) {
 	if c == nil {
 		return
 	}
 	for {
+		if ctx.Err() != nil {
+			c.dropPendingOnShutdown()
+			return
+		}
 		signal, ok := c.next()
 		if ok {
 			c.deliver(ctx, signal)
@@ -315,9 +495,41 @@ func (c *Client) Run(ctx context.Context) {
 		}
 		select {
 		case <-ctx.Done():
+			c.dropPendingOnShutdown()
 			return
 		case <-c.notify:
 		}
+	}
+}
+
+// dropPendingOnShutdown clears signals that were still queued when Run's
+// context was cancelled. They were never attempted against Cloud, so they count
+// as dropped (`shutdown`), not as exhausted delivery attempts, and produce one
+// bounded warning carrying only the count.
+func (c *Client) dropPendingOnShutdown() {
+	c.mu.Lock()
+	c.closed = true
+	remaining := 0
+	for _, pair := range c.pending {
+		remaining += len(pair.signals)
+	}
+	c.pending = make(map[string]*pendingPair)
+	c.order = nil
+	c.mu.Unlock()
+	if remaining == 0 {
+		return
+	}
+	c.dropped.Add(uint64(remaining))
+	if c.cfg.Metrics != nil {
+		for index := 0; index < remaining; index++ {
+			c.cfg.Metrics.SessionAlertDropped(dropReasonShutdown)
+		}
+	}
+	if c.logger != nil {
+		c.logger.Warn("session alerts dropped on shutdown",
+			"event", "access.session_alert.dropped",
+			"reason", dropReasonShutdown,
+			"count", remaining)
 	}
 }
 
@@ -340,21 +552,25 @@ func (c *Client) deliver(ctx context.Context, signal Signal) {
 	if retryablePhase(signal.Phase) {
 		attempts = 2
 	}
+	performed := 0
+	var lastErr error
 	for attempt := 0; attempt < attempts; attempt++ {
 		if attempt > 0 {
 			c.sleep(ctx, c.cfg.RetryDelay)
 			if ctx.Err() != nil {
-				c.failed.Add(1)
+				c.noteFailed(signal.Phase, performed, lastErr, true)
 				return
 			}
 		}
+		performed++
 		err := c.post(ctx, signal)
 		if err == nil {
-			c.sent.Add(1)
+			c.noteSent()
 			return
 		}
+		lastErr = err
 		if ctx.Err() != nil {
-			c.failed.Add(1)
+			c.noteFailed(signal.Phase, performed, err, true)
 			return
 		}
 		if !retryablePhase(signal.Phase) || attempt+1 >= attempts {
@@ -366,7 +582,7 @@ func (c *Client) deliver(ctx context.Context, signal Signal) {
 			break
 		}
 	}
-	c.failed.Add(1)
+	c.noteFailed(signal.Phase, performed, lastErr, false)
 }
 
 type payload struct {

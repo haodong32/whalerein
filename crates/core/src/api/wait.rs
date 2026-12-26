@@ -19,7 +19,10 @@ fn wait_state(source: SessionWaitState) -> CoreResult<WaitState> {
                 Ok(InputKind::InputApproval) => Ok(WaitInput::Approval),
                 Ok(InputKind::InputQuestion) => Ok(WaitInput::Question),
                 Ok(InputKind::InputOther) => Ok(WaitInput::Other),
-                _ => Err(CoreError::Internal("invalid input kind".into())),
+                // An unknown enum value (or the unspecified placeholder) is a
+                // peer-contract mismatch, not a local failure: the wire
+                // compatibility policy requires an explicit upgrade error.
+                _ => Err(CoreError::ProtocolIncompatible),
             })
             .collect::<CoreResult<Vec<_>>>()?,
     })
@@ -115,7 +118,9 @@ impl Core {
         wait_state(
             result
                 .state
-                .ok_or_else(|| CoreError::Internal("missing wait state".into()))?,
+                // A wait result without its state cannot be interpreted; the
+                // response shape is a peer mismatch, never an internal retry.
+                .ok_or(CoreError::ProtocolIncompatible)?,
         )
     }
 
@@ -278,9 +283,7 @@ impl Core {
             if result.session_id != session_id || result.wait_id != wait_id {
                 return Err(CoreError::ChannelMismatch);
             }
-            let source = result
-                .state
-                .ok_or_else(|| CoreError::Internal("missing wait state".into()))?;
+            let source = result.state.ok_or(CoreError::ProtocolIncompatible)?;
             let state = wait_state(source)?;
             let reason = match WireReason::try_from(result.reason) {
                 Ok(WireReason::WaitIdle) => WaitReason::Idle,
@@ -299,7 +302,9 @@ impl Core {
                     tokio::time::sleep_until(deadline).await;
                     return Ok(observation);
                 }
-                _ => return Err(CoreError::Internal("invalid wait reason".into())),
+                // Unspecified or a value added by a newer peer is a protocol
+                // mismatch, never an internal failure.
+                _ => return Err(CoreError::ProtocolIncompatible),
             };
             return Ok(WaitObservation {
                 session_id: result.session_id,
@@ -353,6 +358,8 @@ mod tests {
             ..Default::default()
         })
         .unwrap_err();
-        assert!(matches!(invalid, CoreError::Internal(_)));
+        assert_eq!(invalid.code(), "protocol_version_incompatible");
+        assert_eq!(invalid.exit_code(), 9);
+        assert_eq!(invalid.action(), "upgrade");
     }
 }

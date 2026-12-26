@@ -27,6 +27,7 @@ services/access/
 │  ├─ standalone              Standalone Host enrollment, admin plane and IP limiter
 │  ├─ ws                      in-process WebSocket transport, presence and channel routing
 │  ├─ control                 stateless Cloud heartbeat and host-eviction client
+│  ├─ alerts                  bounded Host session-alert forwarding queue to Cloud
 │  ├─ store                   node-local SQLite state and migrations
 │  └─ diagnostics             logs, /healthz, /readyz, /metrics
 └─ pkg/                       Go packages shared with Cloud and tools
@@ -45,10 +46,11 @@ shares its store.
 
 Access applies one squashed, checksummed, apply-once schema
 (`internal/store/migrations_sqlite/001_schema.sql`) plus append-only additive
-migrations `002`-`008`. Migration `007_standalone_host_enrollment.sql` adds the
+migrations `002`-`009`. Migration `007_standalone_host_enrollment.sql` adds the
 Standalone Host enrollment token table and the two `hosts` columns
-(`disabled_at`, `relay_credential_hash`); because `001`-`005` keep their pinned
-checksums, an existing node upgrades in place. This is a hard cutover for
+(`disabled_at`, `relay_credential_hash`); migration `009_revocation_sync_latch.sql`
+adds the durable `revocation_cursor.ever_synced` latch; because `001`-`005` keep
+their pinned checksums, an existing node upgrades in place. This is a hard cutover for
 databases created before the WebSocket cutover: such a database has a different
 checksum and is refused at startup with an explicit rebuild instruction. Stop the node,
 delete the SQLite file, let Access create the new schema, then let every paired
@@ -214,10 +216,11 @@ Configuration summary:
 | `admission.max_background_loads` | Bounded asynchronous cold loads |
 | `pairing.*` | invitation TTL, claim timeout/TTL, failure budget |
 | `requests.*` | max TTL, forward interval, lease, retry, attempts, batch |
+| `transport.*` | packaged profile (`default`, `compact`, `roomy`) and optional `packet_bytes` / `envelope_bytes` / `bulk_concurrency` / `reserved_bytes` / `transfer_timeout` / `packet_overhead_bytes` overrides; `result_limit_bytes` derives the retained result bound and the HTTP result-body budget |
 | `revocation.ack_timeout` | host acknowledgement wait |
 | `cleanup.*` | cleanup interval and token retention |
 | `storage.backend` | required, exactly `access-http` or `s3`; one fixed object transport per deployment, changed only after drain and verified cleanup |
-| `storage.*` | `access-http` quota directory: enabled/root, node/owner id, per-object/host/node bytes, object and active-upload counts, free-space reserve, retention cap, cleanup and I/O timeouts |
+| `storage.*` | `access-http` quota directory: enabled/root, node/owner id, per-object/host/node bytes, object and active-upload counts, free-space reserve, retention cap, cleanup and I/O timeouts, verify and attachment-fence rate limits, and attachment-fence retention/cap (`fence_retention`, `fence_max_per_host`) |
 | `storage.s3.*` | `s3` provider: bucket, region, optional endpoint and path style, safe prefix, presign TTL and credentials; the client owns the part split and Access enforces the part-count and object limits, so there is no part-size setting; no credentials are logged |
 | `protocol.version` | supported wire version; only version 1 is accepted, and any other value fails startup with the supported range |
 | `http.client_address.trusted_proxies` | CIDRs allowed to set `X-Whalerein-Client-IP`; empty means direct deployment |
@@ -226,6 +229,11 @@ Configuration summary:
 
 Tokens, passwords, API keys and database URLs are never logged. `Redacted()`
 is the only startup summary.
+
+`storage.fence_retention` (30 days when zero) must exceed the effective
+`storage.retention`, and `storage.fence_max_per_host` caps one Host at 4,096
+fence scopes; both eviction paths keep a fence row still referenced by a live
+temporary ciphertext object. See [attachment operations](../../docs/operations/attachments.md#access-settings).
 
 ### Client address and pseudonyms
 
@@ -300,7 +308,9 @@ response counts by method, route and status, and latency in seconds.
 The Access metrics endpoint exports bounded operational signals, including
 `access_control_last_success_unix_seconds` for Central control freshness and
 `access_route_attach_total{outcome}` / `access_route_close_total{outcome}` for
-Host route changes. Labels are bounded enums and never include Host/Device IDs,
+Host route changes. Session alert forwarding exports `session_alert_sent_total`,
+`session_alert_dropped_total{reason}` and `session_alert_failed_total{phase}`.
+Labels are bounded enums and never include Host/Device IDs, route or event IDs,
 tokens or payload content.
 
 ### Managed node control
@@ -314,6 +324,40 @@ logged and retried; it never grants local authority. A managed Host receives
 this `node_id`/`incarnation` in its enrollment credential, signs the route
 tuple in `HostReady`, and Access verifies the enrolled Host keys before
 forwarding `HostRouteAttach` to Central.
+
+### Session alert forwarding
+
+When a Cloud control URL is configured, a managed Host's reliable
+`host/{host_id}/svc/alerts` publishes are validated and enqueued for
+`POST /api/v1/nodes/session-alerts` with the node bearer. The relay handler only
+enqueues, so Cloud latency or failure never blocks the WebSocket data plane.
+
+Coalescing is per `(host_id, route_key)` pair. `running` and attention phases
+are latest-state signals: a newer one replaces a pending state signal, and a
+`running` after an `awaiting_*` phase is the documented desktop-resolved
+withdrawal, so its stale attention alert is not sent. `completed` and `failed`
+are alert-producing terminal transitions and are never coalesced away: a
+pending terminal stays ahead of any newer state signal, and a newer terminal
+appends behind it, so every undelivered transition leaves in order. The queue
+holds at most 256 distinct pairs and at most 8 pending signals per pair; a new
+pair beyond the limit is dropped and an overflowing pair evicts its oldest
+pending signal. A pair with retained signals takes turns with other pairs
+between deliveries, so one session's backlog does not starve another's alert.
+`running` is attempted once and never retried; attention and terminal signals
+are retried at most once on a 5xx or timeout, and a 4xx is a definitive drop.
+A timeout retry may arrive after Central accepted the signal; Central answers
+it as an idempotent 2xx without a second fan-out (see WIRE).
+The queue is in-memory: on shutdown the worker stops after the in-flight
+request, counts any still-pending signals as dropped with reason `shutdown`,
+logs one bounded warning with the count, and does not attempt them.
+
+Alert drops increment `session_alert_dropped_total{reason}` (`invalid`,
+`queue_full`, `backlog_full`, `shutdown`). Queue overflow and per-pair eviction
+log `access.session_alert.dropped` at debug; a rejected signal logs it at warn;
+one shutdown warning carries the pending count; an exhausted attention/terminal
+delivery logs `access.session_alert.failed` at warn with bounded `phase`,
+`reason`, `status` and `attempts`. Logs never carry Host, route or event
+identifiers.
 
 ## Local run
 
@@ -519,6 +563,10 @@ unanswered keepalive with 4409. A workspace quota block closes an affected
 connection, including a valid REAUTH from a blocked principal, with the
 retryable quota code 4410 and refuses a new handshake with HTTP 429; pairing and
 grants stay valid so the client reconnects after the reset.
+A handshake that authenticated before a revocation or enforcement action but
+reached registration after it is refused with the retryable 1013 close before
+any subscription exists, so a pre-revocation authorization cannot join the
+revoked scope.
 
 In-process routing replaces the WebSocket plugin: the authenticated handshake
 replaces deferred CONNECT validation, channel authorization replaces the plugin
@@ -611,7 +659,13 @@ unknown       -> succeeded, failed
 ```
 
 `host_offline`, `rejected`, `succeeded` and `failed` are final. `result_body`
-is stored verbatim while the row has not expired. A late result may still advance the status copy, but expiry cleanup never repopulates the bodies.
+is stored verbatim while the row has not expired. When a later authoritative
+result is retained, it replaces the stored representation pair together: a new
+inline `result_body` clears any earlier `result_reference`, and a result with
+neither representation clears both, so `RequestState` never carries two
+representations; a non-retained late result cannot restore content. A late
+result may still advance the status copy, but expiry cleanup never repopulates
+the bodies.
 
 ## Diagnostics
 
@@ -699,7 +753,10 @@ advertisements. Epoch 5 and earlier are retired and rejected with
 `protocol_version_incompatible`. A hop selects inline or reference from the exact encoded
 packet and the minimum of the local profile, `ws.max_frame` and receiver packet limits;
 an oversized durable body is staged as exact ciphertext and published only as a
-packet-sized reference after staging completes. Each connection uses ordered
+packet-sized reference after staging completes (the Access publish path does not
+yet wire the staging rewrite or consume peer budgets; see
+[Known gaps](../../docs/architecture/access.md#known-gaps-and-open-decisions)).
+Each connection uses ordered
 per-channel queues with bounded depth, waiting bytes and in-flight work. There are
 no fragments, reassembly buffers, transfer receipts or separate ACK channels.
 
@@ -726,7 +783,13 @@ for `access-http`. A wrong backend, expired plan or part-manifest mismatch is a
 typed transport error; there is no automatic retry through the other backend.
 Revocation fences new authorization and future plan issuance, but an S3 URL
 already issued can read ciphertext until its presign TTL expires; supported
-receivers reject late revoked results.
+receivers reject late revoked results. Part grants report an expiry anchored to
+the clock sample taken before signing, so the reported `part_expires_at_unix_ms`
+never exceeds the object reservation. A real provider signs with its own clock
+at call time, so the issued URL can outlive the reported expiry (and the object
+reservation) by at most the presign call duration, bounded by the provider read
+timeout; Access refuses to serve an expired object and cleanup aborts its
+upload, so this is a metadata residual rather than a data-access window.
 
 Pairing consumes the invitation and writes device/grant/activation-outbox state
 in one SQLite transaction. The existing requests queue retries idempotent
@@ -809,6 +872,17 @@ last is emitted by client-key rotation and removes the listed Host-scoped
 Device tombstone so the rotated installation can re-pair. Older Access nodes
 skip unknown kinds and retain the tombstone, so upgrade Access nodes before
 relying on rotation re-pair.
+
+Cursor `0` is both the initial state of a brand-new database and the
+proven-current state of a node that synced an empty log before it admitted
+grants or sessions. `revocation_cursor.ever_synced` records whether the node
+ever completed a sync. A node that never synced baselines its cursor at
+Central's compaction watermark instead of wedging a fresh deployment; a
+previously synced zero cursor that missed purged entries fails closed with
+`ErrRevocationGap` like any other compacted cursor, clears freshness, and stays
+closed across restarts. Recovery is a rebuilt node database; re-enrolling a
+node that keeps its database does not reset the latch. The latch is documented
+in [Access architecture](../../docs/architecture/access.md).
 
 Advancing the configured serving authority gates old credentials on HTTP and
 the WebSocket data plane and prevents prior-authority queued work from forwarding. The operator

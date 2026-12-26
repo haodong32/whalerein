@@ -45,6 +45,49 @@ impl FakeTurn {
             "durationMs": null,
         })
     }
+
+    /// `thread/turns/list` returns the requested `itemsView`: `notLoaded`
+    /// clears items, `summary` (the server default when omitted) keeps the
+    /// first user message and final agent message, and `full` returns every
+    /// persisted item.
+    fn to_view(&self, view: &str) -> Value {
+        let items = match view {
+            "notLoaded" => Vec::new(),
+            "summary" => {
+                let first_user = self
+                    .items
+                    .iter()
+                    .find(|item| item["type"].as_str() == Some("userMessage"));
+                let final_agent = self
+                    .items
+                    .iter()
+                    .rev()
+                    .find(|item| item["type"].as_str() == Some("agentMessage"));
+                match (first_user, final_agent) {
+                    (Some(user), Some(agent)) if user["id"] != agent["id"] => {
+                        vec![user.clone(), agent.clone()]
+                    }
+                    (Some(user), _) => vec![user.clone()],
+                    (None, Some(agent)) => vec![agent.clone()],
+                    (None, None) => Vec::new(),
+                }
+            }
+            _ => self.items.clone(),
+        };
+        json!({
+            "id": self.id,
+            "items": items,
+            "itemsView": match view {
+                "notLoaded" | "summary" => view,
+                _ => "full",
+            },
+            "status": self.status,
+            "error": null,
+            "startedAt": self.started_at,
+            "completedAt": self.completed_at,
+            "durationMs": null,
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -981,50 +1024,18 @@ impl FakeHandler {
                 };
                 let total = ordered.len();
                 let end = (cursor + limit).min(total);
+                let items_view = params
+                    .get("itemsView")
+                    .and_then(Value::as_str)
+                    .unwrap_or("summary");
                 let data: Vec<Value> = ordered
                     .get(cursor..end)
                     .unwrap_or_default()
                     .iter()
-                    .map(|turn| turn.to_value(true))
+                    .map(|turn| turn.to_view(items_view))
                     .collect();
                 let next = (end < total).then(|| end.to_string());
                 Ok(json!({"data": data, "nextCursor": next, "backwardsCursor": null}))
-            }
-            "thread/items/list" => {
-                let thread_id = required_str(&params, "threadId")?;
-                let turn_id = required_str(&params, "turnId")?;
-                let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
-                let cursor = params
-                    .get("cursor")
-                    .and_then(Value::as_str)
-                    .and_then(|cursor| cursor.parse::<usize>().ok())
-                    .unwrap_or(0);
-                let threads = self.store.threads.lock().await;
-                let Some(thread) = threads.iter().find(|thread| thread.id == thread_id) else {
-                    return Err((-32600, format!("invalid thread id: {thread_id}")));
-                };
-                let Some(turn) = thread.turns.iter().find(|turn| turn.id == turn_id) else {
-                    return Err((-32600, format!("invalid turn id: {turn_id}")));
-                };
-                let desc = params
-                    .get("sortDirection")
-                    .and_then(Value::as_str)
-                    .is_some_and(|dir| dir == "desc");
-                let ordered: Vec<&Value> = if desc {
-                    turn.items.iter().rev().collect()
-                } else {
-                    turn.items.iter().collect()
-                };
-                let total = ordered.len();
-                let end = (cursor + limit).min(total);
-                let data: Vec<Value> = ordered
-                    .get(cursor..end)
-                    .unwrap_or_default()
-                    .iter()
-                    .map(|item| json!({"item": item}))
-                    .collect();
-                let next = (end < total).then(|| end.to_string());
-                Ok(json!({"data": data, "nextCursor": next}))
             }
             "thread/resume" => {
                 let thread_id = required_str(&params, "threadId")?;

@@ -2,11 +2,10 @@
 
 use super::{
     failure_to_error, history_reject_to_error, item_to_message, method, AdapterError, Duration,
-    HistoryCursor, HistoryMessage, HistoryPage, NativeItem, NativeSessionId, RpcClient,
-    SourceEvent, TurnsListResult, WatchStream,
+    HistoryCursor, HistoryMessage, HistoryPage, Interests, NativeSessionId, RpcClient, SourceEvent,
+    ThreadReadResult, TurnsListResult, WatchStream,
 };
-use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::json;
 use std::{collections::VecDeque, sync::Arc};
 use tokio::sync::mpsc;
 
@@ -16,33 +15,14 @@ const BEFORE: &str = "codex-before:";
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
 const UPDATE_MESSAGES: usize = 20;
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ItemsPage {
-    data: Vec<ItemEntry>,
-    next_cursor: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct ItemEntry {
-    item: NativeItem,
-}
-
-async fn query<T: serde::de::DeserializeOwned>(
-    rpc: &RpcClient,
-    method: &str,
-    params: Value,
-) -> Result<T, AdapterError> {
-    let value = rpc
-        .request(method, params)
-        .await
-        .map_err(failure_to_error)?
-        .map_err(history_reject_to_error)?;
-    serde_json::from_value(value).map_err(|error| AdapterError::Protocol(error.to_string()))
-}
-
 /// Walk committed items newest first, retaining only the caller's window.
-/// One full item per request bounds even a turn with many tool outputs.
+///
+/// The pinned 0.130.0 protocol has no working per-item read verb:
+/// `thread/turns/items/list` is reserved but answers `-32601`, and
+/// `thread/items/list` is not in the client request union at all. The
+/// read-only observer therefore reads full turns from the same
+/// `thread/turns/list` verb the read-write scan uses (without resuming the
+/// thread) and falls back to `thread/read` when the list verb is unavailable.
 async fn scan(
     rpc: &RpcClient,
     session: &NativeSessionId,
@@ -50,61 +30,94 @@ async fn scan(
 ) -> Result<(), AdapterError> {
     let mut turn_cursor: Option<String> = None;
     loop {
-        let turns: TurnsListResult = match query(
-            rpc,
-            method::THREAD_TURNS_LIST,
-            json!({
-                "threadId": session.0, "cursor": turn_cursor, "limit": 8,
-                "sortDirection": "desc", "itemsView": "notLoaded",
-            }),
-        )
-        .await
-        {
-            Ok(turns) => turns,
-            // A thread created before its first turn has no rollout yet; the
-            // read-write path projects it as empty history, so the shared
-            // observer must agree instead of failing the read.
-            Err(AdapterError::Protocol(detail)) if detail.contains("not materialized") => {
-                return Ok(())
-            }
-            Err(error) => return Err(error),
-        };
-        for turn in turns.data.iter().filter(|turn| turn.status != "inProgress") {
-            let mut item_cursor: Option<String> = None;
-            loop {
-                let items: ItemsPage = query(
-                    rpc,
-                    "thread/items/list",
-                    json!({
-                        "threadId": session.0, "turnId": turn.id, "cursor": item_cursor,
-                        "limit": 1, "sortDirection": "desc",
-                    }),
-                )
-                .await?;
-                for message in items
-                    .data
-                    .iter()
-                    .filter_map(|entry| item_to_message(&entry.item))
-                {
-                    if !visit(message) {
-                        return Ok(());
+        let mut params = json!({
+            "threadId": session.0,
+            "limit": 8,
+            "itemsView": "full",
+            "sortDirection": "desc",
+        });
+        if let Some(cursor) = &turn_cursor {
+            params["cursor"] = json!(cursor);
+        }
+        let result = rpc
+            .request(method::THREAD_TURNS_LIST, params)
+            .await
+            .map_err(failure_to_error)?;
+        match result {
+            Ok(value) => {
+                let turns: TurnsListResult = serde_json::from_value(value)
+                    .map_err(|error| AdapterError::Protocol(error.to_string()))?;
+                for turn in turns.data.iter().filter(|turn| turn.status != "inProgress") {
+                    for item in turn.items.iter().rev() {
+                        if let Some(message) = item_to_message(item) {
+                            if !visit(message) {
+                                return Ok(());
+                            }
+                        }
                     }
                 }
-                let Some(next) = items.next_cursor else { break };
-                if item_cursor.as_deref() == Some(next.as_str()) {
-                    return Err(AdapterError::Protocol("Codex item cursor stalled".into()));
+                let Some(next) = turns.next_cursor else {
+                    return Ok(());
+                };
+                if turn_cursor.as_deref() == Some(next.as_str()) {
+                    return Err(AdapterError::Protocol("Codex turn cursor stalled".into()));
                 }
-                item_cursor = Some(next);
+                turn_cursor = Some(next);
+            }
+            Err(error) => {
+                // A thread created before its first turn has no rollout yet;
+                // the read-write path projects it as empty history, so the
+                // shared observer must agree instead of failing the read.
+                if error.message.contains("not materialized") {
+                    return Ok(());
+                }
+                if turn_cursor.is_none() && error.message.contains("requires experimentalApi") {
+                    return scan_thread_read(rpc, session, visit).await;
+                }
+                return Err(history_reject_to_error(error));
             }
         }
-        let Some(next) = turns.next_cursor else {
-            return Ok(());
-        };
-        if turn_cursor.as_deref() == Some(next.as_str()) {
-            return Err(AdapterError::Protocol("Codex turn cursor stalled".into()));
-        }
-        turn_cursor = Some(next);
     }
+}
+
+/// Fallback for a server that does not expose the experimental turns list:
+/// `thread/read` returns the stored turns with their full items without
+/// resuming or taking over the thread.
+async fn scan_thread_read(
+    rpc: &RpcClient,
+    session: &NativeSessionId,
+    mut visit: impl FnMut(HistoryMessage) -> bool,
+) -> Result<(), AdapterError> {
+    let result = rpc
+        .request(
+            method::THREAD_READ,
+            json!({"threadId": session.0, "includeTurns": true}),
+        )
+        .await
+        .map_err(failure_to_error)?;
+    let value = match result {
+        Ok(value) => value,
+        Err(error) if error.message.contains("not materialized") => return Ok(()),
+        Err(error) => return Err(history_reject_to_error(error)),
+    };
+    let read: ThreadReadResult =
+        serde_json::from_value(value).map_err(|error| AdapterError::Protocol(error.to_string()))?;
+    for turn in read
+        .thread
+        .turns
+        .iter()
+        .rev()
+        .filter(|turn| turn.status != "inProgress")
+    {
+        for item in turn.items.iter().rev() {
+            if let Some(message) = item_to_message(item) {
+                if !visit(message) {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn empty_cursor() -> HistoryCursor {
@@ -270,6 +283,7 @@ fn is_terminal_history_error(error: &AdapterError) -> bool {
 pub(super) async fn watch(
     rpc: Arc<RpcClient>,
     session: NativeSessionId,
+    interests: Interests,
 ) -> Result<WatchStream, AdapterError> {
     let baseline = history(&rpc, &session, None, None, 1)
         .await?
@@ -295,24 +309,28 @@ pub(super) async fn watch(
             };
             if let Some(last) = page.messages.last() {
                 let next = item_cursor(last);
-                let event = SourceEvent::HistoryBatch {
-                    session: session.clone(),
-                    from: Some(cursor),
-                    messages: page.messages,
-                    cursor: next.clone(),
-                };
-                if sender.send(event).await.is_err() {
-                    return;
+                if interests.conversation {
+                    let event = SourceEvent::HistoryBatch {
+                        session: session.clone(),
+                        from: Some(cursor),
+                        messages: page.messages,
+                        cursor: next.clone(),
+                    };
+                    if sender.send(event).await.is_err() {
+                        return;
+                    }
                 }
                 cursor = next;
             }
         };
-        let _ = sender
-            .send(SourceEvent::HistoryReset {
-                session,
-                reason: reset_reason.into(),
-            })
-            .await;
+        if interests.conversation {
+            let _ = sender
+                .send(SourceEvent::HistoryReset {
+                    session,
+                    reason: reset_reason.into(),
+                })
+                .await;
+        }
         sender.closed().await;
     });
     Ok(WatchStream {
@@ -346,7 +364,7 @@ mod tests {
         ) -> Result<(), crate::transport::TransportError> {
             let result = match request["method"].as_str() {
                 Some("thread/turns/list") => {
-                    assert_eq!(request["params"]["itemsView"], "notLoaded");
+                    assert_eq!(request["params"]["itemsView"], "full");
                     self.1 += 1;
                     if self.1 == 3 {
                         self.0.send(json!({
@@ -360,16 +378,23 @@ mod tests {
                     } else {
                         "completed"
                     };
-                    json!({"data": [{"id": "later", "status": active}, {"id": "earlier", "status": "completed"}]})
+                    // Full items ride the turn page; the pinned 0.130.0 server
+                    // has no per-item list verb (`thread/turns/items/list`
+                    // returns -32601), so a separate items call is wrong.
+                    json!({"data": [
+                        {"id": "later", "status": active, "items": [{"type": "userMessage", "id": "two"}]},
+                        {"id": "earlier", "status": "completed", "items": [{"type": "userMessage", "id": "one"}]},
+                    ]})
                 }
                 Some("thread/items/list") => {
-                    assert_eq!(request["params"]["limit"], 1);
-                    let id = if request["params"]["turnId"] == "earlier" {
-                        "one"
-                    } else {
-                        "two"
-                    };
-                    json!({"data": [{"item": {"type": "userMessage", "id": id}}]})
+                    // Not part of the pinned 0.130.0 client request union.
+                    self.0
+                        .send(json!({
+                            "id": request["id"],
+                            "error": {"code": -32601, "message": "unsupported method thread/items/list"}
+                        }))
+                        .unwrap();
+                    return Ok(());
                 }
                 _ => panic!("expected a bounded native history request"),
             };
@@ -391,7 +416,17 @@ mod tests {
             Duration::from_secs(1),
         );
         let session = NativeSessionId("thread".into());
-        let mut observation = watch(Arc::clone(&rpc), session.clone()).await.unwrap();
+        let mut observation = watch(
+            Arc::clone(&rpc),
+            session.clone(),
+            Interests {
+                conversation: true,
+                questions: false,
+                approvals: false,
+            },
+        )
+        .await
+        .unwrap();
         let baseline = observation.baseline.take().unwrap();
         let first = history(&rpc, &session, None, Some(baseline.clone()), 20)
             .await

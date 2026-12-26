@@ -126,6 +126,9 @@ final class CloudSignInModel {
     /// Cloud environment Core resolved from the opened instance.
     var environment: String { projection.environment }
     var isAuthPresented: Bool { authPresented }
+    /// Cancelling is meaningful only while the provider sheet is being prepared
+    /// or shown; once the exchange is handed to Core it is not cancellable.
+    var canCancelSignIn: Bool { phase.isCancellable }
 
     func stillCurrent() -> Bool {
         fenceIsCurrent()
@@ -280,7 +283,18 @@ final class CloudSignInModel {
         autoOpenedHostId = nil
         transientPhase = .starting
         do {
-            let attempt = try await bridge.cloudAuthStart()
+            // Core decides whether a pending attempt can be recovered or a
+            // fresh authorization attempt is required. A nil attempt means Core
+            // already recovered the signed-in session.
+            guard let attempt = try await bridge.cloudAuthStart() else {
+                guard stillCurrent(), transientPhase == .starting else { return }
+                transientPhase = nil
+                if reconcileAccountReset() { return }
+                if projection.phase == .signedIn {
+                    await directory.loadDirectory(allowAutoRoute: true)
+                }
+                return
+            }
             guard stillCurrent(), transientPhase == .starting else {
                 await bridge.cloudAuthCancel()
                 return
@@ -304,15 +318,16 @@ final class CloudSignInModel {
                 }
             }
         } catch {
-            guard stillCurrent() else { return }
+            guard stillCurrent(), transientPhase == .starting else { return }
             transientPhase = nil
+            if reconcileAccountReset() { return }
             errorCode = Self.code(for: error)
         }
     }
 
     /// Cancels an in-flight system sheet and the Core attempt.
     func cancelSignIn() async {
-        guard projection.phase != .signedIn else { return }
+        guard canCancelSignIn, projection.phase != .signedIn else { return }
         isAuthenticationActive = false
         authPresented = false
         authenticator.cancel()
@@ -325,10 +340,10 @@ final class CloudSignInModel {
 
     /// App-level deep-link entry. `ASWebAuthenticationSession` normally invokes
     /// the completion handler directly; this path exists for a callback that
-    /// arrives through the app URL handler.
+    /// arrives through the app URL handler while the attempt is authorizing.
     ///
-    /// Every Cloud callback is forwarded: Core owns the OAuth `state` check and
-    /// rejects a callback that does not match the pending attempt.
+    /// Every such Cloud callback is forwarded: Core owns the OAuth `state`
+    /// check and rejects a callback that does not match the pending attempt.
     func receiveCallback(_ url: URL) async {
         guard Self.isCloudCallback(url) else { return }
         guard stillCurrent(), transientPhase == .authorizing else { return }
@@ -370,12 +385,10 @@ final class CloudSignInModel {
         guard stillCurrent(), transientPhase == .authorizing else { return }
         transientPhase = .completing
         do {
+            // Core owns lost-exchange recovery when the exchange outcome is
+            // uncertain and retains the pending attempt if recovery also fails.
             try await bridge.cloudAuthComplete(callbackURL: callbackURL)
-            guard stillCurrent(), transientPhase == .completing else { return }
-            transientPhase = nil
-            if reconcileAccountReset() { return }
-            guard projection.phase == .signedIn else { return }
-            await directory.loadDirectory(allowAutoRoute: true)
+            await finishCompletedSignIn()
         } catch {
             guard stillCurrent(), transientPhase == .completing else { return }
             transientPhase = nil
@@ -383,6 +396,15 @@ final class CloudSignInModel {
             guard projection.phase != .signedIn else { return }
             errorCode = Self.code(for: error)
         }
+    }
+
+    /// Apply the projection after Core completed or recovered the exchange.
+    private func finishCompletedSignIn() async {
+        guard stillCurrent(), transientPhase == .completing else { return }
+        transientPhase = nil
+        if reconcileAccountReset() { return }
+        guard projection.phase == .signedIn else { return }
+        await directory.loadDirectory(allowAutoRoute: true)
     }
 
     // MARK: - Sign-out

@@ -330,10 +330,9 @@ mod tests {
             .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
         assert_ne!(first, route_key("fingerprint-2", "session-1"));
         assert_ne!(first, route_key("fingerprint-1", "session-2"));
-        // The digest is the SHA-256 of the documented domain-separated material.
-        let expected =
-            crate::util::sha256_hex(b"whalerein/push-route/v1\nfingerprint-1\nsession-1");
-        assert_eq!(first, expected[..32]);
+        // Pin the cross-service wire value independently of the production
+        // hash helper so a domain or encoding change cannot move both sides.
+        assert_eq!(first, "103b8f7a2dc1b6c43884f9ae59161c78");
     }
 
     #[test]

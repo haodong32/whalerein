@@ -176,6 +176,10 @@ final class ScriptedCloud {
     var authCompleteResult: CloudAccountProfile?
     var authCompleteError: Error?
     private(set) var authCompleteRequestCount = 0
+    var authCompleteGateEnabled = false
+    var authRecoverResult: CloudAccountProfile?
+    var authRecoverError: Error?
+    private(set) var authRecoverRequestCount = 0
     private(set) var authCancelCount = 0
 
     var connectError: Error?
@@ -218,6 +222,9 @@ final class ScriptedCloud {
     private var authStartContinuation: CheckedContinuation<CloudAuthAttemptInfo, Error>?
     private var authStartStartedContinuation: CheckedContinuation<Void, Never>?
     private var pendingAuthStart: Result<CloudAuthAttemptInfo, Error>?
+    private var authCompleteContinuation: CheckedContinuation<Void, Error>?
+    private var authCompleteStartedContinuation: CheckedContinuation<Void, Never>?
+    private var pendingAuthCompleteRelease: Result<Void, Error>?
     private var hostsContinuations: [CheckedContinuation<Void, Error>] = []
     private var hostsStartedWaiters: [(Int, CheckedContinuation<Void, Never>)] = []
     private var signOutContinuation: CheckedContinuation<Void, Error>?
@@ -279,6 +286,19 @@ final class ScriptedCloud {
             guard let self else { throw ShellError(.unavailable) }
             switch action {
             case .cloudAuthStartFromInstance:
+                // Mirror Core's pending-attempt recovery policy: resolve an
+                // existing pending attempt before starting a new one.
+                if self.authAttempt != nil {
+                    do {
+                        try await self.cloudAuthRecover()
+                        return true
+                    } catch {
+                        let code = error.coreErrorCode
+                        if code == .timeout || code == .unavailable || code == .hostOffline {
+                            throw error
+                        }
+                    }
+                }
                 self.authAttempt = try await self.cloudAuthStart()
                 return true
             case .cloudAuthComplete(let callbackUrl):
@@ -286,7 +306,9 @@ final class ScriptedCloud {
                     throw ShellError(.invalidInput)
                 }
                 try await self.cloudAuthComplete(callbackURL: url)
-                self.authAttempt = nil
+                return true
+            case .cloudAuthRecover:
+                try await self.cloudAuthRecover()
                 return true
             case .cloudAuthCancel:
                 self.authAttempt = nil
@@ -368,16 +390,55 @@ final class ScriptedCloud {
     func cloudAuthComplete(callbackURL: URL) async throws {
         authCompleteRequestCount += 1
         authInProgress = false
+        if authCompleteGateEnabled {
+            if let waiter = authCompleteStartedContinuation {
+                authCompleteStartedContinuation = nil
+                waiter.resume()
+            }
+            if let pending = pendingAuthCompleteRelease {
+                pendingAuthCompleteRelease = nil
+                try pending.get()
+            } else {
+                try await withCheckedThrowingContinuation { continuation in
+                    authCompleteContinuation = continuation
+                }
+            }
+        }
         if let authCompleteError {
+            // Core attempts immediate recovery for an uncertain exchange outcome
+            // and retains the pending attempt if recovery also fails.
+            let code = authCompleteError.coreErrorCode
+            let uncertain = code == .timeout || code == .unavailable || code == .hostOffline
+            if uncertain {
+                do {
+                    try await cloudAuthRecover()
+                    return
+                } catch {
+                    throw authCompleteError
+                }
+            }
+            authAttempt = nil
             if coreWouldSignOut(authCompleteError) { signOutLocally() }
             throw authCompleteError
         }
         if let authCompleteResult {
             // A completed exchange binds the account, exactly like Core.
+            authAttempt = nil
             account = authCompleteResult
             return
         }
+        authAttempt = nil
         throw ShellError(.unavailable)
+    }
+
+    /// Mirrors Core's lost-response recovery: the pending attempt credential
+    /// resolves the account without re-exchanging the authorization code.
+    func cloudAuthRecover() async throws {
+        authRecoverRequestCount += 1
+        if let authRecoverError { throw authRecoverError }
+        guard let authRecoverResult else { throw ShellError(.unauthorized) }
+        authAttempt = nil
+        account = authRecoverResult
     }
 
     func cloudAuthCancel() async {
@@ -410,6 +471,26 @@ final class ScriptedCloud {
             continuation.resume(with: value)
         } else {
             pendingAuthStart = value
+        }
+    }
+
+    func waitForAuthCompleteStart() async {
+        if authCompleteRequestCount > 0 { return }
+        await withCheckedContinuation { continuation in
+            if authCompleteRequestCount > 0 {
+                continuation.resume()
+            } else {
+                authCompleteStartedContinuation = continuation
+            }
+        }
+    }
+
+    func releaseAuthComplete(result: Result<Void, Error> = .success(())) {
+        if let continuation = authCompleteContinuation {
+            authCompleteContinuation = nil
+            continuation.resume(with: result)
+        } else {
+            pendingAuthCompleteRelease = result
         }
     }
 

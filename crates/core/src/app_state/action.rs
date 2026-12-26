@@ -261,7 +261,10 @@ pub enum AppAction {
     /// gateway through one durable outbox; a transport failure is retried on
     /// foreground re-entry, connectivity recovery and the next authoritative
     /// shell read. Without a Cloud App session this is a safe no-op.
-    /// `device_token: None` clears the registration.
+    ///
+    /// `device_token` must carry the APNs token: `None` is rejected as invalid
+    /// input before anything is stored or sent. Use [`AppAction::ClearPushRegistration`]
+    /// to drop the registration.
     SetPushRegistration {
         platform: PushPlatform,
         bundle_id: String,

@@ -1044,3 +1044,66 @@ async fn exact_message_read_honors_the_hosts_inline_byte_budget_consistently_wit
         "exact read must honor the host's smaller inline byte budget"
     );
 }
+
+#[tokio::test]
+async fn an_unknown_history_source_is_a_protocol_version_error() {
+    let (_directory, core, access) = paired().await;
+    {
+        let mut host = access.host.lock().unwrap();
+        host.history_messages = vec![history_message("m1", "one")];
+        // A newer Host adds a source value this build does not know.
+        host.history_source = Some(99);
+    }
+    let session = key(&core);
+    let paged = core
+        .history_page(&HistoryPageRequest::new(session.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(paged.code(), "protocol_version_incompatible", "{paged}");
+    assert_eq!(paged.exit_code(), 9);
+    assert_eq!(paged.action(), "upgrade");
+
+    let reference =
+        MessageReference::new(session.clone(), "m1", "locator:m1", "projection-1").unwrap();
+    let exact = core.history_message(&reference).await.unwrap_err();
+    assert_eq!(exact.code(), "protocol_version_incompatible", "{exact}");
+    assert_eq!(exact.exit_code(), 9);
+    assert_eq!(exact.action(), "upgrade");
+
+    // A known non-online source on an online read is an invalid payload, not a
+    // version mismatch, and keeps its scope/config error classification.
+    for source in [
+        whalerein_proto::HistorySource::Unspecified as i32,
+        whalerein_proto::HistorySource::Cache as i32,
+    ] {
+        access.host.lock().unwrap().history_source = Some(source);
+        let error = core
+            .history_page(&HistoryPageRequest::new(session.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "security_error", "source {source}: {error}");
+        let error = core.history_message(&reference).await.unwrap_err();
+        assert_eq!(error.code(), "security_error", "source {source}: {error}");
+    }
+}
+
+#[tokio::test]
+async fn an_unexpected_history_response_payload_is_a_protocol_version_error() {
+    let (_directory, core, access) = paired().await;
+    access.host.lock().unwrap().wrong_payload = true;
+    let session = key(&core);
+    let paged = core
+        .history_page(&HistoryPageRequest::new(session.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(paged.code(), "protocol_version_incompatible", "{paged}");
+    assert_eq!(paged.exit_code(), 9);
+    assert_eq!(paged.action(), "upgrade");
+
+    let reference =
+        MessageReference::new(session, "message-1", "locator:message-1", "projection-1").unwrap();
+    let exact = core.history_message(&reference).await.unwrap_err();
+    assert_eq!(exact.code(), "protocol_version_incompatible", "{exact}");
+    assert_eq!(exact.exit_code(), 9);
+    assert_eq!(exact.action(), "upgrade");
+}

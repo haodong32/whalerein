@@ -23,6 +23,18 @@ use url::Url;
 /// Path every Access node serves its authenticated WebSocket endpoint on.
 pub const WS_PATH: &str = "/v1/ws";
 
+/// Largest raw endpoint value (UTF-8 bytes after the caller's surrounding
+/// whitespace trim) the bounded callers accept.
+///
+/// The desktop Host bounds the opener URL (`validate_external_url`) and the
+/// Standalone access origin (`validate_access_origin`) with this same limit,
+/// and the desktop UI mirrors it in `safeHttpUrl`/`safeOrigin`. It is a byte
+/// bound, not a JavaScript UTF-16 code-unit count, so a short-looking
+/// multi-byte host cannot slip past one side only. Valid origins sit far below
+/// it (a DNS host is at most 253 bytes); the bound is a defensive size cap for
+/// pasted values, not a grammar rule.
+pub const MAX_ENDPOINT_URL_BYTES: usize = 2048;
+
 /// How much plaintext transport one caller accepts.
 ///
 /// The shared grammar never rewrites a scheme. Callers choose the policy once
@@ -127,7 +139,9 @@ pub enum EndpointError {
 /// policy must not widen without a contract change. The mapped address does
 /// loop back, so this is a fail-closed choice, not a security boundary;
 /// [`is_local_network_host`] still classifies it as a local network for
-/// diagnostics.
+/// diagnostics. Likewise the set stays the literal spellings: the RFC 1034
+/// absolute-name form `localhost.` is classified as local by
+/// [`is_local_network_host`] but is not added here for plaintext transport.
 pub fn is_loopback_host(host: &str) -> bool {
     matches!(host, "localhost" | "::1" | "[::1]")
         || host
@@ -144,12 +158,27 @@ pub fn is_loopback_host(host: &str) -> bool {
 /// - loopback (see [`is_loopback_host`]),
 /// - RFC 1918 private IPv4 (`10/8`, `172.16/12`, `192.168/16`),
 /// - IPv4 link-local (`169.254/16`),
+/// - IPv4 shared address space (`100.64.0.0/10`, CGNAT and overlay networks
+///   such as Tailscale),
 /// - IPv6 unique-local (`fc00::/7`) and link-local (`fe80::/10`),
 /// - the `.local` mDNS suffix and the `localhost`/`[::1]` aliases.
 ///
 /// A dotted name that merely looks numeric (`192.168.1.1.evil.example`) is a
-/// domain and is not local; only a parsed address qualifies.
+/// domain and is not local; only a parsed address qualifies. The classification
+/// is a diagnostic/UX fact (for example explaining a local-network permission
+/// timeout); it does not widen the plaintext transport policy, which stays the
+/// narrower [`is_loopback_host`] alias set.
+///
+/// A single trailing dot (RFC 1034 absolute DNS spelling) classifies like the
+/// dotless name, so `localhost.` and `macbook.local.` are local, matching the
+/// DNS-equivalence rule in [`same_origin`] and [`downgrade_conflict`]. The URL
+/// parser preserves that dot on a DNS host (unlike a numeric IPv4 spelling),
+/// so callers that classify a parsed host see `localhost.` rather than
+/// `localhost`.
 pub fn is_local_network_host(host: &str) -> bool {
+    // Only one dot is the absolute-name marker; `host..` stays a different
+    // name and is not local.
+    let host = host.strip_suffix('.').unwrap_or(host);
     if is_loopback_host(host) {
         return true;
     }
@@ -1510,6 +1539,8 @@ mod tests {
             "172.31.255.255",
             "192.168.1.20",
             "169.254.10.1",
+            "100.64.0.1",
+            "100.127.255.255",
             "fd00::1",
             "fc00::1",
             "fe80::1",
@@ -1529,6 +1560,7 @@ mod tests {
             "172.32.0.1",
             "192.169.1.1",
             "128.0.0.1",
+            "100.128.0.1",
             "2001:db8::1",
             "192.168.1.1.evil.example",
             "not-local.example",
@@ -1538,5 +1570,109 @@ mod tests {
                 "accepted public host {host:?}"
             );
         }
+    }
+
+    /// A single trailing dot marks an RFC 1034 absolute DNS name, so
+    /// `localhost.` and `macbook.local.` name the same local hosts as their
+    /// dotless spellings. The URL parser keeps that dot on a DNS host (unlike
+    /// a numeric IPv4 spelling, which it canonicalizes), so the diagnostic
+    /// classifier must strip one dot exactly like `same_authority_host` does.
+    /// `is_loopback_host` deliberately stays the literal plaintext-transport
+    /// alias set: a trailing-dot loopback name is local for guidance but is
+    /// still refused for plaintext transport (fail-closed).
+    #[test]
+    fn trailing_dot_dns_names_classify_like_their_dotless_spelling() {
+        for host in [
+            "localhost.",
+            "LOCALHOST.",
+            "macbook.local.",
+            "MacBook.Local.",
+        ] {
+            assert!(
+                is_local_network_host(host),
+                "rejected trailing-dot local host {host:?}"
+            );
+        }
+        for host in [
+            "macbook.local..",
+            "localhost..",
+            "macbook.local.evil",
+            "127.0.0.1.evil.",
+        ] {
+            assert!(
+                !is_local_network_host(host),
+                "accepted public host with a trailing-dot spelling {host:?}"
+            );
+        }
+        // The URL parser keeps the absolute-name dot on a DNS host, so this is
+        // the spelling the enrollment diagnostics and pairing preflight see.
+        let dotted = Url::parse("http://macbook.local.:8080").unwrap();
+        assert_eq!(dotted.host_str(), Some("macbook.local."));
+        assert!(
+            is_local_network_host(dotted.host_str().unwrap()),
+            "the URL-preserved trailing dot must still classify as local"
+        );
+        // Same-authority identity already treats one trailing dot as equivalent.
+        assert!(same_origin(
+            "http://localhost:8080",
+            "http://localhost.:8080"
+        ));
+        // Plaintext transport keeps the narrow literal alias set.
+        assert!(!is_loopback_host("localhost."));
+        assert!(!LoopbackHttp::Aliases.allows("localhost."));
+        assert_eq!(
+            parse_http_endpoint("http://localhost.:8080", LoopbackHttp::Aliases),
+            Err(EndpointError::Insecure)
+        );
+    }
+
+    /// The shared grammar's raw-input reject set is Rust's Unicode classes:
+    /// `char::is_control()` (C0, DEL, C1) and `char::is_whitespace()` (Unicode
+    /// White_Space). Format characters such as U+FEFF and U+200B are neither,
+    /// so the URL parser percent-encodes them in paths instead. The desktop
+    /// projections mirror this exact predicate; the shared vectors pin the
+    /// observable acceptance cases across both sides.
+    #[test]
+    fn control_and_whitespace_follow_rust_unicode_classes() {
+        for rejected in [
+            "a\u{0000}b",
+            "a\u{001f}b",
+            "a\u{007f}b",
+            "a\u{0080}b",
+            "a\u{0085}b",
+            "a\u{009f}b",
+            "a\u{000b}b",
+            "a\u{00a0}b",
+            "a\u{1680}b",
+            "a\u{2000}b",
+            "a\u{2028}b",
+            "a\u{3000}b",
+        ] {
+            assert!(
+                contains_control_or_whitespace(rejected),
+                "must reject control/whitespace character: {rejected:?}"
+            );
+        }
+        for accepted in [
+            "a\u{feff}b",
+            "a\u{200b}b",
+            "a\u{2060}b",
+            "a\u{00ad}b",
+            "a\u{180e}b",
+        ] {
+            assert!(
+                !contains_control_or_whitespace(accepted),
+                "must not classify a format character as control/whitespace: {accepted:?}"
+            );
+        }
+        assert!(parse_raw("https://example.test/a\u{feff}b").is_ok());
+        assert_eq!(
+            parse_raw("https://example.test/a\u{0085}b"),
+            Err(EndpointError::Control)
+        );
+        assert_eq!(
+            parse_raw("https://example.test/a\u{0080}b"),
+            Err(EndpointError::Control)
+        );
     }
 }

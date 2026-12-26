@@ -58,6 +58,7 @@ impl HostRouter {
             channel_authority: Mutex::new(channel_authority),
             diagnostics: Mutex::new(None),
             hub_metrics: Mutex::new(None),
+            alert_metrics: Arc::new(crate::transport::alert_metrics::AlertMetrics::default()),
             authority_public_key: Mutex::new(None),
             session_authorities: Arc::new(Mutex::new(HashMap::new())),
             cloud_route: Mutex::new(None),
@@ -96,6 +97,7 @@ impl HostRouter {
             metrics,
             maintenance_started: AtomicBool::new(false),
             session_alerts_started: AtomicBool::new(false),
+            retained_session_alerts: Mutex::new(None),
             revocations_pending: AtomicBool::new(false),
             revocation_gate: RevocationGate::default(),
             relay_link: AtomicU8::new(LINK_CONNECTING),
@@ -170,12 +172,20 @@ impl HostRouter {
     /// Install the process metrics owned by the app runtime.
     ///
     /// The router reads cloud reconnects and the last ready timestamp from this
-    /// handle instead of synthesising them at snapshot time.
+    /// handle instead of synthesising them at snapshot time. The alert-lane
+    /// counters owned by the router are registered here so `/metrics` renders
+    /// one surface without an extra composition step.
     pub fn set_hub_metrics(&self, metrics: Arc<HubMetrics>) {
+        metrics.set_alert_metrics(Arc::clone(&self.alert_metrics));
         *self
             .hub_metrics
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(metrics);
+    }
+
+    /// Host session-alert lane counters recorded by the monitor and transport.
+    pub(crate) fn alert_metrics(&self) -> Arc<crate::transport::alert_metrics::AlertMetrics> {
+        Arc::clone(&self.alert_metrics)
     }
 
     pub(crate) fn diagnostics(&self) -> Option<Arc<Diagnostics>> {
@@ -230,6 +240,12 @@ impl HostRouter {
     pub(crate) fn note_cloud_lost(&self) {
         const WINDOW: std::time::Duration = std::time::Duration::from_secs(600);
         const URGENT_THRESHOLD: usize = 3;
+        // The serving connection is gone, so its event queue can no longer
+        // deliver anything. Detach it before the reconnect wait so background
+        // publishers (the session alert monitor) see that there is no
+        // connected transport and release their adapter watches instead of
+        // consuming transitions that cannot be forwarded.
+        self.detach_outbox();
         *self
             .ready_since
             .lock()
@@ -310,6 +326,7 @@ impl HostRouter {
     /// stale `ready` or an invented `connecting`.
     pub fn note_transport_stopped(&self) {
         self.fence_connection();
+        self.detach_outbox();
         self.relay_link.store(LINK_STOPPED, Ordering::SeqCst);
         if let Some(metrics) = self.hub_metrics() {
             metrics.set_cloud_state(CloudState::Stopped);
@@ -767,14 +784,17 @@ impl HostRouter {
         ready.route_pq_signature = signature.ml_dsa65().to_vec();
     }
 
-    /// Attach this WebSocket connection's bounded event queue.
+    /// Attach this WebSocket connection's control outbox and dedicated live
+    /// lane, returning the live lane for the connection writer.
     pub(crate) fn set_outbox(
         &self,
         sender: mpsc::Sender<Outbound>,
-        overflow: Arc<tokio::sync::Notify>,
-    ) {
+        overflow: Arc<OverflowSignal>,
+    ) -> Arc<LiveLane> {
+        let live = Arc::new(LiveLane::new(LIVE_OUTBOUND_CAPACITY));
         let outbox = Outbox {
             sender,
+            live: Arc::clone(&live),
             overflow,
             #[cfg(all(feature = "benchmark-trace", target_os = "linux"))]
             preview_trace: self
@@ -786,6 +806,60 @@ impl HostRouter {
             .outbox
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(outbox);
+        live
+    }
+
+    /// Detach the serving connection's event queue on loss or stop.
+    ///
+    /// Background publishers check this slot before doing work; leaving the
+    /// previous connection's queue in place made the session alert monitor's
+    /// connected gate permanently true after the first connection. Dropping
+    /// the sender also closes the old queue so buffered signals cannot be
+    /// mistaken for a live transport.
+    fn detach_outbox(&self) {
+        *self
+            .outbox
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+
+    /// Test seam: enqueue one session-alert signal on the serving connection's
+    /// outbox and report whether the bounded control queue accepted it.
+    #[cfg(feature = "test-support")]
+    pub fn fixture_queue_session_alert(&self, phase: i32) -> bool {
+        self.outbox().is_some_and(|outbox| {
+            outbox
+                .send(Outbound::SessionAlert {
+                    signal: whalerein_proto::SessionAlertSignal {
+                        host_id: self.host_id.clone(),
+                        route_key: "a".repeat(32),
+                        event_id: "b".repeat(32),
+                        phase,
+                        pending_count: 0,
+                        timestamp_unix_ms: crate::util::now_unix_ms(),
+                        relay_version: RELAY_VERSION,
+                    },
+                })
+                .is_ok()
+        })
+    }
+
+    /// Test seam: enqueue one content-free device event on the serving
+    /// connection's outbox so a test can fill the bounded control queue.
+    #[cfg(feature = "test-support")]
+    pub fn fixture_queue_event(&self, device_id: &str) -> bool {
+        self.outbox().is_some_and(|outbox| {
+            outbox
+                .send(Outbound::Event {
+                    device_id: device_id.to_owned(),
+                    envelope: whalerein_proto::EventEnvelope {
+                        host_id: self.host_id.clone(),
+                        device_id: device_id.to_owned(),
+                        ..Default::default()
+                    },
+                })
+                .is_ok()
+        })
     }
 
     #[cfg(all(feature = "benchmark-trace", target_os = "linux"))]

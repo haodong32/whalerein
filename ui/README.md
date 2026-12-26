@@ -167,15 +167,17 @@ Browser checks need Chromium once per machine:
 ```sh
 pnpm --filter @whalerein/ui exec playwright install chromium
 pnpm --filter @whalerein/ui test
+pnpm --filter @whalerein/ui test:visual   # opt-in button design baselines
 ```
 
 `test` builds the gallery with Vite, serves the build on a loopback preview
 server, then verifies the package export contract, light/dark/system themes,
 keyboard focus, Dialog and Select keyboard interaction, the 360 px layout, an
-axe scan and the distributable file and licence inventory. It also compares the
-button specimens against the committed Penpot design baselines under
-`test/visual/goldens/button/`. No network service, account or private fixture is
-used; every page is synthesized locally.
+axe scan and the distributable file and licence inventory. The button specimen
+comparison against the committed Penpot design baselines under
+`test/visual/goldens/button/` is opt-in: `test` skips those cases, and
+`test:visual` sets `WR_UI_VISUAL=1` to run only them. No network service,
+account or private fixture is used; every page is synthesized locally.
 
 ## Licences
 

@@ -126,9 +126,9 @@ local inventory does not know therefore costs one extra session-list request
 before the Host lookup; an exact known id costs none. If that page cannot be
 read within the command's own budget, the literal argument is forwarded
 unchanged so the command itself reports the authoritative error instead of a
-resolution failure. Commands whose `--timeout` leaves under one second skip the
-page read and forward the literal id, so a short observation window keeps its
-full duration. Prefix expansion applies to `<SESSION_ID>` positionals only,
+resolution failure. Commands whose `--timeout` leaves one second or less skip
+the page read and forward the literal id, so a short observation window keeps
+its full duration. Prefix expansion applies to `<SESSION_ID>` positionals only,
 never to `session create --session-id`.
 
 ## Commands
@@ -272,6 +272,12 @@ while pending `account revoke-*` and `logout` remain exit 0 with pending
 notices. Prompt lines are capped at 1 MiB, `--stdin` messages at 16 MiB and
 pairing invitations at 16 KiB. A signal delivered before a prompt installs its
 temporary handler may require input or a second signal.
+
+A signal during the Host or Session target resolution reads that precede
+dispatch (a slow Host directory listing or recent-session page lookup) cancels
+the read and exits 2 with `cancelled`; nothing was sent to the Host. Do not
+confuse that local cancellation with the exit 7 uncertain outcomes that begin
+once dispatch submits work.
 
 `session history` JSON data contains `target`, `source` (`online` or `cache`),
 `projection`, `complete`, chronological `messages`, folded `activities`,

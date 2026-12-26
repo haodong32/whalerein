@@ -57,14 +57,23 @@ var ErrUnavailable = errors.New("revocations: client is not configured")
 
 // ErrRevocationGap reports that Central compacted the revocation log past this
 // node's durable cursor, so at least one permanent revocation was deleted
-// before the node observed it. The page is refused without advancing the cursor
-// or the freshness timestamp; the node fails closed until it is rebuilt or
-// re-enrolled and can no longer admit the removed Host or revoked Device.
+// before the node observed it. This includes a cursor that is still 0 after an
+// earlier sync proved an empty log current: the node may already hold grants
+// and sessions, so only a database that never completed a sync is treated as a
+// fresh baseline. The page is refused without advancing the cursor or the
+// freshness timestamp; the node fails closed until its database is rebuilt and
+// can no longer admit the removed Host or revoked Device.
 var ErrRevocationGap = errors.New("revocations: log was compacted past the local cursor")
 
 // Fence is the durable local state the client owns.
 type Fence interface {
 	RevocationCursor(ctx context.Context) (int64, time.Time, error)
+	// RevocationEverSynced reports whether this node ever completed a sync and
+	// proved its cursor current. It separates a database that has never synced
+	// (cursor 0 is its initial state) from a node that proved an empty cursor 0
+	// current and later missed revocations Central purged. The latch is durable
+	// and must survive freshness invalidation; only a rebuilt database clears it.
+	RevocationEverSynced(ctx context.Context) (bool, error)
 	FenceRevocations(ctx context.Context, entries []store.RevocationEntry) error
 	// AdvanceRevocationCursor commits a proven-current cursor after a complete
 	// drain: it moves the cursor forward and marks it fresh at the supplied time.
@@ -215,6 +224,16 @@ func (c *Client) Sync(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// Cursor 0 is ambiguous: it is both the initial state of a brand-new
+	// database and the proven-current state of a node that synced an empty log
+	// before it admitted any grant or session. Only a node that never completed
+	// a sync may treat a compaction watermark as its baseline; a previously
+	// synced zero cursor that missed purged entries must fail closed like any
+	// other compacted cursor.
+	everSynced, err := c.fence.RevocationEverSynced(ctx)
+	if err != nil {
+		return fmt.Errorf("revocations: read sync latch: %w", err)
+	}
 	// Cloud assigns the sequence at INSERT time, so a slow transaction can
 	// commit a lower sequence after a later one was already observed. Re-read a
 	// bounded overlap and rely on the idempotent fence so such an entry is not
@@ -248,18 +267,29 @@ func (c *Client) Sync(ctx context.Context) error {
 		// cursor or syncedAt here would report a fresh, complete fence while the
 		// removed Host or revoked Device stays admitted.
 		//
+		// The one exception is a database that has never completed a sync: no
+		// managed Host, grant or session can be admitted before a fresh cursor,
+		// so entries purged before its first sync predate anything it could
+		// protect. Baseline the cursor at the watermark so later compactions are
+		// still detected; retained entries (including any below the watermark)
+		// are still applied by the loop below.
+		//
 		// Do not infer gaps from seq continuity: PostgreSQL bigserial rollbacks
 		// and environment-filtered pages legitimately leave unused sequence IDs.
-		if since > 0 && page.CompactedThrough > since {
-			// The local cursor cannot prove completeness: clear freshness now
-			// (in memory and durably) without advancing the cursor, so Host
-			// reconnects and session permit admission fail closed immediately.
-			c.syncedAt.Store(0)
-			if invalidateErr := c.fence.InvalidateRevocationFreshness(ctx); invalidateErr != nil {
-				c.logger.Warn("revocations: clear freshness after compaction gap failed", "error", invalidateErr.Error())
+		if page.CompactedThrough > since {
+			if since == 0 && !everSynced {
+				since = page.CompactedThrough
+			} else {
+				// The local cursor cannot prove completeness: clear freshness now
+				// (in memory and durably) without advancing the cursor, so Host
+				// reconnects and session permit admission fail closed immediately.
+				c.syncedAt.Store(0)
+				if invalidateErr := c.fence.InvalidateRevocationFreshness(ctx); invalidateErr != nil {
+					c.logger.Warn("revocations: clear freshness after compaction gap failed", "error", invalidateErr.Error())
+				}
+				return fmt.Errorf("%w: cursor=%d compactedThrough=%d",
+					ErrRevocationGap, since, page.CompactedThrough)
 			}
-			return fmt.Errorf("%w: cursor=%d compactedThrough=%d",
-				ErrRevocationGap, since, page.CompactedThrough)
 		}
 		rawEntries := page.Entries
 		next := page.Next

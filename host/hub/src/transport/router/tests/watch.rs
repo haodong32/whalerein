@@ -2,6 +2,17 @@
 
 use super::*;
 
+/// Pop the next preview from the dedicated live lane, waiting for the watch
+/// task to enqueue it.
+async fn next_live_outbound(live: &super::super::LiveLane) -> super::super::Outbound {
+    loop {
+        if let Some(outbound) = live.pop() {
+            return outbound;
+        }
+        live.wait_for_item().await;
+    }
+}
+
 /// A source's definite watch-start rejection must reach the device with its
 /// wire class instead of collapsing into an internal/uncertain failure. Core
 /// ends a watch on not_found/unsupported/unauthorized/forbidden/
@@ -618,6 +629,9 @@ async fn watch_events_are_sealed_for_the_device_channel() {
         )
         .unwrap();
     let (sender, mut published) = tokio::sync::mpsc::channel(512);
+    let live_lane = Arc::new(super::super::LiveLane::new(
+        super::super::LIVE_OUTBOUND_CAPACITY,
+    ));
     let (events, receiver) = tokio::sync::mpsc::channel(4);
     tokio::spawn(super::super::run_watch(
         receiver,
@@ -630,7 +644,8 @@ async fn watch_events_are_sealed_for_the_device_channel() {
             registry,
             outbox: super::super::Outbox {
                 sender,
-                overflow: Arc::new(tokio::sync::Notify::new()),
+                live: Arc::clone(&live_lane),
+                overflow: Arc::new(super::super::OverflowSignal::new()),
             },
             channel: Arc::clone(&channel),
             host_id: "host-1".into(),
@@ -751,7 +766,9 @@ async fn watch_events_are_sealed_for_the_device_channel() {
             })
             .await
             .unwrap();
-        let envelope = take_envelope(published.recv().await.unwrap());
+        // Previews travel on the dedicated best-effort lane, never the control
+        // outbox this test reads for committed updates.
+        let envelope = take_envelope(next_live_outbound(&live_lane).await);
         let payload = decrypt(&envelope);
         let whalerein_proto::session_update::Payload::Live(frame) =
             payload.update.unwrap().payload.unwrap()

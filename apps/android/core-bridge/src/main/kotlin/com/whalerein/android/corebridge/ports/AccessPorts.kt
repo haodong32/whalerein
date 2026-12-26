@@ -6,6 +6,7 @@ import com.whalerein.android.state.access.CaImportState
 import com.whalerein.android.state.access.CloudAttempt
 import com.whalerein.android.state.access.CloudAuthPort
 import com.whalerein.android.state.access.CloudAuthResult
+import com.whalerein.android.state.access.CloudAuthStartResult
 import com.whalerein.android.state.access.CloudSession
 import com.whalerein.android.state.access.CredentialState
 import com.whalerein.android.state.access.DirectoryHostView
@@ -51,6 +52,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import com.whalerein.android.corebridge.AppAction
 import com.whalerein.android.corebridge.CloudHostAccess
+import com.whalerein.android.corebridge.CloudPhase
 import com.whalerein.android.corebridge.HostConnectionState
 import com.whalerein.android.corebridge.PairingSnapshot
 import com.whalerein.android.corebridge.SessionRef as AppSessionRef
@@ -102,7 +104,7 @@ internal class CloudAuthAdapter(
     override suspend fun start(
         instance: InstanceId,
         environment: String,
-    ): Outcome<CloudAttempt> {
+    ): Outcome<CloudAuthStartResult> {
         // The active profile owns the environment. A route that asks for a
         // different one is a wiring bug, and silently starting would bind the
         // attempt to the wrong scope.
@@ -117,17 +119,24 @@ internal class CloudAuthAdapter(
         }
         return suspendOutcome {
             owner.appController().dispatch(AppAction.CloudAuthStartAndroid(active))
-            val attempt = owner.appController().cloudSnapshot()?.authAttempt
-                ?: throw IllegalStateException("missing cloud auth attempt")
-            val view = cloudAttemptFrom(
-                attemptId = attempt.attemptId,
-                authorizationUrl = attempt.url,
-                redirectUri = androidRedirectUri(active),
-                environment = active,
-                startedAtEpochMillis = nowMillis(),
-            )
-            store.writePending(instance, view)
-            view
+            val cloud = owner.appController().cloudSnapshot()
+            val attempt = cloud?.authAttempt
+            if (attempt != null) {
+                val view = cloudAttemptFrom(
+                    attemptId = attempt.attemptId,
+                    authorizationUrl = attempt.url,
+                    redirectUri = androidRedirectUri(active),
+                    environment = active,
+                    startedAtEpochMillis = nowMillis(),
+                )
+                store.writePending(instance, view)
+                CloudAuthStartResult.Attempt(view)
+            } else {
+                val account = cloud?.account?.takeIf { cloud.phase == CloudPhase.SIGNED_IN }
+                    ?: throw IllegalStateException("missing cloud auth attempt")
+                store.clearPending(instance)
+                CloudAuthStartResult.Recovered(account.toSession(instance, active))
+            }
         }
     }
 

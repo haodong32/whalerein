@@ -20,6 +20,7 @@ type fakeFence struct {
 	mu          sync.Mutex
 	seq         int64
 	syncedAt    time.Time
+	everSynced  bool
 	fenced      [][]store.RevocationEntry
 	advances    []int64
 	progress    []int64
@@ -33,6 +34,17 @@ func (f *fakeFence) RevocationCursor(context.Context) (int64, time.Time, error) 
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.seq, f.syncedAt, nil
+}
+
+// RevocationEverSynced mirrors the durable store latch: a fixture with a
+// proven-current timestamp has synced, and the latch survives invalidation.
+func (f *fakeFence) RevocationEverSynced(context.Context) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failWith != nil {
+		return false, f.failWith
+	}
+	return f.everSynced || !f.syncedAt.IsZero(), nil
 }
 
 func (f *fakeFence) FenceRevocations(_ context.Context, entries []store.RevocationEntry) error {
@@ -52,6 +64,7 @@ func (f *fakeFence) AdvanceRevocationCursor(_ context.Context, seq int64, at tim
 		return f.failWith
 	}
 	f.seq, f.syncedAt = seq, at
+	f.everSynced = true
 	f.advances = append(f.advances, seq)
 	return nil
 }
@@ -75,6 +88,9 @@ func (f *fakeFence) InvalidateRevocationFreshness(context.Context) error {
 	defer f.mu.Unlock()
 	if f.failWith != nil {
 		return f.failWith
+	}
+	if !f.syncedAt.IsZero() {
+		f.everSynced = true
 	}
 	f.syncedAt = time.Time{}
 	f.invalidated++
@@ -558,6 +574,111 @@ func TestSyncRefusesAPageCompactedPastTheCursor(t *testing.T) {
 	}
 	if client.Fresh(now.Add(DefaultFreshWindow + time.Second)) {
 		t.Fatal("a refused compaction gap still reported a fresh fence")
+	}
+}
+
+// TestSyncRefusesCompactionAfterAnEmptyCursorWasProven covers the cursor-zero
+// gap: a node that previously proved cursor 0 current (the log was empty) can
+// still hold live grants and sessions. If Central later purges revocations and
+// reports compactedThrough above that still-zero cursor, the node lost those
+// entries even though the durable cursor is 0. The zero cursor must not waive
+// the gap, and the durable "ever synced" latch must keep the node closed on
+// later syncs too.
+func TestSyncRefusesCompactionAfterAnEmptyCursorWasProven(t *testing.T) {
+	now := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
+	server := gapPageHandler(t, map[string]any{
+		"entries": []map[string]any{}, "next": 0, "compactedThrough": 12,
+	})
+	fence := &fakeFence{seq: 0, syncedAt: now}
+	client, err := New(context.Background(), Config{
+		BaseURL: server.URL, Token: "node-token", NodeID: "node-a",
+		Now: func() time.Time { return now }, HTTP: server.Client(),
+	}, fence, &fakeApplier{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Sync(context.Background()); !errors.Is(err, ErrRevocationGap) {
+		t.Fatalf("compacted page with a previously synced zero cursor: err = %v, want %v", err, ErrRevocationGap)
+	}
+	fence.mu.Lock()
+	seq, syncedAt, advances, invalidated := fence.seq, fence.syncedAt, len(fence.advances), fence.invalidated
+	fence.mu.Unlock()
+	if seq != 0 || syncedAt.UnixMilli() > 0 || advances != 0 || invalidated != 1 {
+		t.Fatalf("refused zero-cursor page changed state: seq=%d syncedAt=%s advances=%d invalidated=%d",
+			seq, syncedAt, advances, invalidated)
+	}
+	if client.Fresh(now.Add(time.Second)) {
+		t.Fatal("a zero-cursor compaction gap left the fence fresh")
+	}
+	// A later poll must keep failing closed rather than reclassifying the
+	// zero cursor as a brand-new node and bootstrapping past the gap.
+	if err := client.Sync(context.Background()); !errors.Is(err, ErrRevocationGap) {
+		t.Fatalf("second compacted poll error = %v, want %v", err, ErrRevocationGap)
+	}
+	if client.Fresh(now.Add(time.Second)) {
+		t.Fatal("a later poll re-freshened a gapped zero cursor")
+	}
+}
+
+// TestSyncBootstrapsAFreshNodePastCompaction is the positive control for the
+// crash-repair path: a database that never proved a cursor (no durable state
+// can be admitted before a fresh sync) baselines itself at the compaction
+// watermark instead of wedging forever, while still applying retained entries.
+func TestSyncBootstrapsAFreshNodePastCompaction(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		entries    []map[string]any
+		wantSeq    int64
+		wantFenced int
+	}{
+		{
+			name:    "empty retained tail anchors at the watermark",
+			entries: []map[string]any{},
+			wantSeq: 12,
+		},
+		{
+			name: "retained entries past the watermark are still applied",
+			entries: []map[string]any{
+				{"seq": 13, "kind": "session_revoked", "targetId": "session-a", "minRevision": 1},
+			},
+			wantSeq:    13,
+			wantFenced: 1,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			now := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
+			next := int64(0)
+			if len(test.entries) > 0 {
+				next = 13
+			}
+			server := gapPageHandler(t, map[string]any{
+				"entries": test.entries, "next": next, "compactedThrough": 12,
+			})
+			fence := &fakeFence{}
+			client, err := New(context.Background(), Config{
+				BaseURL: server.URL, Token: "node-token", NodeID: "node-a",
+				Now: func() time.Time { return now }, HTTP: server.Client(),
+			}, fence, &fakeApplier{}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := client.Sync(context.Background()); err != nil {
+				t.Fatalf("fresh node bootstrap error = %v, want nil", err)
+			}
+			fence.mu.Lock()
+			seq, advances, fenced := fence.seq, len(fence.advances), 0
+			for _, batch := range fence.fenced {
+				fenced += len(batch)
+			}
+			fence.mu.Unlock()
+			if seq != test.wantSeq || advances != 1 || fenced != test.wantFenced {
+				t.Fatalf("fresh bootstrap: seq=%d advances=%d fenced=%d, want seq=%d advances=1 fenced=%d",
+					seq, advances, fenced, test.wantSeq, test.wantFenced)
+			}
+			if !client.Fresh(now.Add(time.Second)) {
+				t.Fatal("fresh node bootstrap did not become fresh")
+			}
+		})
 	}
 }
 

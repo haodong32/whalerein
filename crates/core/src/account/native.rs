@@ -1296,19 +1296,12 @@ impl AccountClient {
             return Err(error);
         }
         state.attempt = None;
-        // A registration stamped for another account must never be flushed with
-        // the new account's credential, so an account switch drops the local
-        // journal. The old workspace row is cleared by the sign-out DELETE (the
-        // app signs out before switching accounts) or by Cloud device revocation.
-        let previous_scope = state.active.as_ref().map(push::scope_key);
+        // A fresh sign-in revalidates any retained push journal: a workspace
+        // sign-out, account disable or session revocation may have purged the
+        // Cloud rows while this installation was signed out, and a journal
+        // stamped for another account must never be replayed with this one.
         let next_scope = push::account_scope(&active.account);
-        if previous_scope
-            .as_deref()
-            .is_some_and(|previous| previous != next_scope)
-        {
-            state.push.clear();
-        }
-        state.push.set_account_scope(next_scope);
+        state.push.reconcile_after_sign_in(&next_scope);
         // A fresh sign-in replaces any earlier session, including a legacy
         // proof-less session that status() can no longer use. Keep the old
         // session's revocation credential so the superseded remote session is

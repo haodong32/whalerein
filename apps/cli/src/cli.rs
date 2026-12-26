@@ -206,13 +206,10 @@ impl AccountArgs {
             Self::Session { action } => action.into_command(),
             Self::Device { action } => action.into_command(),
             Self::Operation { action } => action.into_command(),
-            Self::App { scenario, action } => (
-                Command::App {
-                    scenario,
-                    action: action.into_command(),
-                },
-                None,
-            ),
+            Self::App { scenario, action } => {
+                let (action, host) = action.into_command();
+                (Command::App { scenario, action }, host)
+            }
         }
     }
 }
@@ -933,6 +930,8 @@ enum AppArgs {
     Open {
         #[arg(value_name = "SESSION_ID")]
         session: String,
+        #[arg(long, value_name = "HOST_ID")]
+        host: Option<String>,
     },
     /// Load the model catalog for the open conversation.
     Models,
@@ -1008,44 +1007,50 @@ enum AppArgs {
 }
 
 impl AppArgs {
-    fn into_command(self) -> AppCommand {
+    fn into_command(self) -> (AppCommand, Option<String>) {
         match self {
-            Self::Scenarios => AppCommand::Scenarios,
-            Self::Snapshot { store } => AppCommand::Snapshot { store },
-            Self::Sessions => AppCommand::Sessions,
-            Self::Open { session } => AppCommand::Open { session },
-            Self::Models => AppCommand::Models,
+            Self::Scenarios => (AppCommand::Scenarios, None),
+            Self::Snapshot { store } => (AppCommand::Snapshot { store }, None),
+            Self::Sessions => (AppCommand::Sessions, None),
+            Self::Open { session, host } => (AppCommand::Open { session }, host),
+            Self::Models => (AppCommand::Models, None),
             Self::SelectModel {
                 provider,
                 model,
                 effort,
                 session,
-            } => AppCommand::SelectModel {
-                provider,
-                model,
-                effort,
-                session,
-            },
+            } => (
+                AppCommand::SelectModel {
+                    provider,
+                    model,
+                    effort,
+                    session,
+                },
+                None,
+            ),
             Self::Create {
                 cwd,
                 agent_preset,
                 instance_id,
-            } => AppCommand::Create {
-                cwd,
-                agent_preset,
-                instance_id,
-            },
-            Self::Fork => AppCommand::Fork,
-            Self::OlderHistory => AppCommand::OlderHistory,
-            Self::Queue => AppCommand::Queue,
-            Self::Interrupt => AppCommand::Interrupt,
-            Self::Send { text, delivery } => AppCommand::Send { text, delivery },
-            Self::Watch { seconds } => AppCommand::Watch { seconds },
-            Self::Approve { approval_id } => AppCommand::Approve { approval_id },
-            Self::Reject { approval_id } => AppCommand::Reject { approval_id },
-            Self::Answer { batch_id, answers } => AppCommand::Answer { batch_id, answers },
-            Self::AckAlert { event_id } => AppCommand::AckAlert { event_id },
-            Self::Refresh => AppCommand::Refresh,
+            } => (
+                AppCommand::Create {
+                    cwd,
+                    agent_preset,
+                    instance_id,
+                },
+                None,
+            ),
+            Self::Fork => (AppCommand::Fork, None),
+            Self::OlderHistory => (AppCommand::OlderHistory, None),
+            Self::Queue => (AppCommand::Queue, None),
+            Self::Interrupt => (AppCommand::Interrupt, None),
+            Self::Send { text, delivery } => (AppCommand::Send { text, delivery }, None),
+            Self::Watch { seconds } => (AppCommand::Watch { seconds }, None),
+            Self::Approve { approval_id } => (AppCommand::Approve { approval_id }, None),
+            Self::Reject { approval_id } => (AppCommand::Reject { approval_id }, None),
+            Self::Answer { batch_id, answers } => (AppCommand::Answer { batch_id, answers }, None),
+            Self::AckAlert { event_id } => (AppCommand::AckAlert { event_id }, None),
+            Self::Refresh => (AppCommand::Refresh, None),
         }
     }
 }

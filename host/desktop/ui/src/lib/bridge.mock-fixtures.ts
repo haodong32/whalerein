@@ -35,6 +35,7 @@ export type Scenario =
   | 'session-expired'
   | 'sign-in-error'
   | 'standalone-unset'
+  | 'standalone-unset-error'
   | 'standalone'
   | 'standalone-error'
   | 'standalone-legacy'
@@ -74,6 +75,7 @@ export const SCENARIOS = new Set<Scenario>([
   'session-expired',
   'sign-in-error',
   'standalone-unset',
+  'standalone-unset-error',
   'standalone',
   'standalone-error',
   'standalone-legacy',
@@ -543,8 +545,13 @@ export function initialServiceSettings(scenario: Scenario, debug: boolean): Serv
   const standalone =
     scenario === 'standalone' ||
     scenario === 'standalone-unset' ||
+    scenario === 'standalone-unset-error' ||
     scenario === 'standalone-error' ||
     scenario === 'standalone-legacy';
+  // A lost service.json on an enrolled Standalone Hub leaves the selection
+  // unbound and reports the loss: the window must explain it instead of
+  // looking like a fresh, deliberately un-enrolled Hub.
+  const lostSelection = scenario === 'standalone-unset-error';
   // Only the explicit sign-in/expiry/error scenarios are signed out; agent
   // and diagnostic scenarios represent an owner with an active Cloud session.
   const signedOut = [
@@ -580,11 +587,12 @@ export function initialServiceSettings(scenario: Scenario, debug: boolean): Serv
             caConfigured: scenario === 'standalone-error'
           }
         : null,
-    hostName: 'Studio Mac',
-    hostId: 'host-test-1',
-    fingerprint: 'A4F29C0188E37B1D',
-    error:
-      scenario === 'standalone-error'
+    hostName: lostSelection ? null : 'Studio Mac',
+    hostId: lostSelection ? null : 'host-test-1',
+    fingerprint: lostSelection ? null : 'A4F29C0188E37B1D',
+    error: lostSelection
+      ? 'service settings are missing although this Hub has existing state.'
+      : scenario === 'standalone-error'
         ? 'The self-hosted server configuration could not be read.'
         : scenario === 'startup-error'
           ? STARTUP_FAILURE_DETAIL

@@ -3325,3 +3325,44 @@ async fn retryable_probe_failures_never_prove_command_absence() {
         "an explicit empty journal answer is authoritative absence: {outcome:?}"
     );
 }
+
+#[tokio::test]
+async fn an_unexpected_command_result_payload_during_recovery_is_a_protocol_version_error() {
+    let access = FakeAccess::start().await;
+    let access_client =
+        Arc::new(AccessClient::new(access.url(), Some("device-token".into())).unwrap());
+    let runtime = crate::runtime::Runtime::new();
+    let identity = crate::security::StaticIdentity::generate();
+    let channel = crate::runtime::channel::ensure_channel(
+        &runtime,
+        &access_client,
+        &identity,
+        "host-1",
+        "d-1",
+        false,
+        Some(&access.fingerprint()),
+        Some("grant-1"),
+    )
+    .await
+    .unwrap();
+    let cache = Arc::new(Cache::open_in_memory([11u8; 32]).unwrap());
+    let service = CommandService::new(access_client, cache);
+    access.host.lock().unwrap().get_command_result_wrong_payload = true;
+    let error = service
+        .recover_command_by_id_with_budget(
+            Duration::from_millis(120),
+            &crate::commands::RecoveryProbe {
+                host_id: "host-1",
+                device_id: "d-1",
+                channel: &channel,
+                request_id: "request-1",
+                command_id: "command-1",
+                wait_for_absent: false,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "protocol_version_incompatible", "{error}");
+    assert_eq!(error.exit_code(), 9);
+    assert_eq!(error.action(), "upgrade");
+}

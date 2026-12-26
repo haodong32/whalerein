@@ -1,7 +1,8 @@
 {
-  "schema": "whalerein/ios-surface/v1",
+  "schema": "whalerein/ios-surface/v2",
   "swiftModule": "WhaleReinMobile",
-  "swiftErrorFile": "apps/ios/WhaleRein/Domain/ClientTypes.swift",
+  "swiftMappingFile": "apps/ios/WhaleRein/Presentation/L10nKeys.swift",
+  "swiftKeyFile": "apps/ios/WhaleRein/Presentation/L10n.swift",
   "generatedSwiftFile": "apps/ios/Vendor/WhaleReinMobile/WhaleReinMobile.swift",
   "requiredGeneratedSymbols": [
     "FfiError",
@@ -10,160 +11,160 @@
   ],
   "errorCodes": {
     "error_code_unspecified": {
-      "swiftCase": "internalError",
+      "swiftCase": "errorInternal",
       "wireAction": "none",
       "status": "mapped"
     },
     "invalid_argument": {
-      "swiftCase": "invalidInput",
+      "swiftCase": "errorInvalidInput",
       "wireAction": "fix_input",
       "status": "mapped"
     },
     "unauthorized": {
-      "swiftCase": "security",
+      "swiftCase": "errorSecurity",
       "wireAction": "reauth",
       "status": "mapped"
     },
     "forbidden": {
-      "swiftCase": "security",
+      "swiftCase": "errorSecurity",
       "wireAction": "reauth",
       "status": "mapped"
     },
     "not_found": {
-      "swiftCase": "unavailable",
+      "swiftCase": "errorUnavailable",
       "wireAction": "refresh",
       "status": "mapped"
     },
     "conflict": {
-      "swiftCase": "conflict",
+      "swiftCase": "errorConflict",
       "wireAction": "refresh",
       "status": "mapped"
     },
     "expired": {
-      "swiftCase": "unavailable",
+      "swiftCase": "errorUnavailable",
       "wireAction": "retry",
       "status": "mapped"
     },
     "unsupported_capability": {
-      "swiftCase": "unsupportedCapability",
+      "swiftCase": "errorUnsupportedCapability",
       "wireAction": "upgrade",
       "status": "mapped"
     },
     "protocol_version_incompatible": {
-      "swiftCase": "protocolVersionIncompatible",
+      "swiftCase": "errorProtocolIncompatible",
       "wireAction": "upgrade",
       "status": "mapped"
     },
     "payload_digest_mismatch": {
-      "swiftCase": "staleApproval",
+      "swiftCase": "errorConflict",
       "wireAction": "refresh",
       "status": "mapped"
     },
     "approval_expired": {
-      "swiftCase": "conflict",
+      "swiftCase": "errorConflict",
       "wireAction": "refresh",
       "status": "mapped"
     },
     "approval_version_mismatch": {
-      "swiftCase": "conflict",
+      "swiftCase": "errorConflict",
       "wireAction": "refresh",
       "status": "mapped"
     },
     "approval_already_resolved": {
-      "swiftCase": "conflict",
+      "swiftCase": "errorConflict",
       "wireAction": "refresh",
       "status": "mapped"
     },
     "approval_unavailable": {
-      "swiftCase": "conflict",
+      "swiftCase": "errorConflict",
       "wireAction": "retry",
       "status": "mapped"
     },
     "snapshot_required": {
-      "swiftCase": "unavailable",
+      "swiftCase": "errorUnavailable",
       "wireAction": "resync",
       "status": "mapped"
     },
     "revocations_pending": {
-      "swiftCase": "unavailable",
+      "swiftCase": "errorUnavailable",
       "wireAction": "retry",
       "status": "mapped"
     },
     "rate_limited": {
-      "swiftCase": "quotaExhausted",
+      "swiftCase": "errorQuotaExhausted",
       "wireAction": "retry",
       "status": "mapped"
     },
     "internal": {
-      "swiftCase": "internalError",
+      "swiftCase": "errorInternal",
       "wireAction": "retry",
       "status": "mapped"
     },
     "unavailable": {
-      "swiftCase": "unavailable",
+      "swiftCase": "errorUnavailable",
       "wireAction": "retry",
       "status": "mapped"
     },
     "payload_too_large": {
-      "swiftCase": "invalidInput",
+      "swiftCase": "errorInvalidInput",
       "wireAction": "fix_input",
       "status": "mapped"
     },
     "pairing_fenced": {
-      "swiftCase": "cancelled",
+      "swiftCase": "errorCancelled",
       "wireAction": "restart_pairing",
       "status": "follow-up"
     },
     "pairing_committed_unavailable": {
-      "swiftCase": "unavailable",
+      "swiftCase": "errorUnavailable",
       "wireAction": "restart_pairing",
       "status": "follow-up"
     },
     "pairing_committed_unconfirmed": {
-      "swiftCase": "unavailable",
+      "swiftCase": "errorUnavailable",
       "wireAction": "review_pairing",
       "status": "follow-up"
     },
     "channel_replaced": {
-      "swiftCase": "unavailable",
+      "swiftCase": "errorUnavailable",
       "wireAction": "retry",
       "status": "mapped"
     },
     "route_stale": {
-      "swiftCase": "unavailable",
+      "swiftCase": "errorUnavailable",
       "wireAction": "refresh",
       "status": "follow-up"
     },
     "policy_denied": {
-      "swiftCase": "security",
+      "swiftCase": "errorSecurity",
       "wireAction": "reauth",
       "status": "follow-up"
     },
     "node_unavailable": {
-      "swiftCase": "unavailable",
+      "swiftCase": "errorUnavailable",
       "wireAction": "retry",
       "status": "mapped"
     },
     "selection_required": {
-      "swiftCase": "invalidInput",
+      "swiftCase": "errorInvalidInput",
       "wireAction": "fix_input",
       "status": "mapped"
     },
     "instance_unavailable": {
-      "swiftCase": "unavailable",
+      "swiftCase": "errorUnavailable",
       "wireAction": "resync",
       "status": "mapped"
     },
     "approval_rejected": {
-      "swiftCase": "cancelled",
+      "swiftCase": "errorCancelled",
       "wireAction": "restart_pairing",
       "status": "follow-up"
     },
     "quota_exhausted": {
-      "swiftCase": "quotaExhausted",
+      "swiftCase": "errorQuotaExhausted",
       "wireAction": "retry",
       "status": "mapped"
     }
   },
-  "comment": "Current Swift-visible surface. A status of follow-up means the wire action cannot be represented yet; the check fails when a new wire code is unclassified, not when a recorded follow-up exists."
+  "comment": "Schema v2 records the L10nKey case returned by the base ErrorCode.errorKey(surface: .host) switch in L10nKeys.swift for every wire ErrorCode. The checker maps each wire code through Core's from_wire variant to that exhaustive Swift switch (no default arm) and verifies the recorded case is a defined L10nKey. status=follow-up records a wire action or recovery wording that still presents through a generic L10nKey (for example restart_pairing showing errorCancelled); it is printed, not silently ignored, and a new wire code cannot join it without an explicit entry edit."
 }

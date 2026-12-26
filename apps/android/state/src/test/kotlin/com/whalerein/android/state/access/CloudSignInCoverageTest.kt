@@ -187,6 +187,12 @@ class CloudSignInCoverageTest : AccessTest() {
         val exceptionAttempt = requireNotNull(exceptionModel.state.value.attempt)
         exceptionModel.handleCallback(callback(exceptionAttempt))
         advanceUntilIdle()
+        assertEquals(CloudSignInPhase.Unconfirmed, exceptionModel.state.value.phase)
+        assertEquals("exchange_unconfirmed", exceptionModel.state.value.error?.code)
+        assertTrue(exceptionAuth.recoveredAttempts.isEmpty())
+
+        exceptionModel.recover()
+        advanceUntilIdle()
         assertEquals(CloudSignInPhase.Succeeded, exceptionModel.state.value.phase)
         assertEquals(session, exceptionModel.state.value.session)
         assertEquals(1, exceptionAuth.recoveredAttempts.size)
@@ -223,11 +229,11 @@ class CloudSignInCoverageTest : AccessTest() {
     fun ac03UnconfirmedManualRecoveryAfterAnInconclusiveLookupCanSucceed() = runTest(dispatcher) {
         val auth = FakeCloudAuthPort()
         auth.enqueueComplete(CloudAuthResult.Unconfirmed(CoreFailure("exchange_lost", "lost", true)))
-        auth.enqueueRecover(CloudAuthResult.Unconfirmed(CoreFailure("lookup_unavailable", "pending", true)))
         val viewModel = startedModel(auth)
         viewModel.handleCallback(callback(requireNotNull(viewModel.state.value.attempt)))
         advanceUntilIdle()
         assertEquals(CloudSignInPhase.Unconfirmed, viewModel.state.value.phase)
+        assertTrue(auth.recoveredAttempts.isEmpty())
 
         val session = cloudSession(instance, account = "account-recovered")
         auth.enqueueRecover(CloudAuthResult.Success(session))
@@ -235,7 +241,7 @@ class CloudSignInCoverageTest : AccessTest() {
         advanceUntilIdle()
         assertEquals(CloudSignInPhase.Succeeded, viewModel.state.value.phase)
         assertEquals(session, viewModel.state.value.session)
-        assertEquals(2, auth.recoveredAttempts.size)
+        assertEquals(1, auth.recoveredAttempts.size)
         assertEquals(1, auth.completedCallbacks.size)
     }
 
@@ -249,6 +255,12 @@ class CloudSignInCoverageTest : AccessTest() {
         exceptionModel.handleCallback(callback(requireNotNull(exceptionModel.state.value.attempt)))
         advanceUntilIdle()
         assertEquals(CloudSignInPhase.Unconfirmed, exceptionModel.state.value.phase)
+        assertTrue(exceptionAuth.recoveredAttempts.isEmpty())
+
+        exceptionModel.recover()
+        advanceUntilIdle()
+        assertEquals(CloudSignInPhase.Unconfirmed, exceptionModel.state.value.phase)
+        assertEquals("recovery_unavailable", exceptionModel.state.value.error?.code)
         assertEquals(1, exceptionAuth.recoveredAttempts.size)
 
         val activeAuth = FakeCloudAuthPort()
@@ -263,6 +275,24 @@ class CloudSignInCoverageTest : AccessTest() {
         idleModel.recover()
         advanceUntilIdle()
         assertEquals(CloudSignInPhase.Idle, idleModel.state.value.phase)
+    }
+
+    @Test
+    @DisplayName("AC-03.start-recovered scope mismatch is rejected without installing")
+    fun ac03StartRecoveredScopeMismatchIsRejectedWithoutInstalling() = runTest(dispatcher) {
+        val auth = FakeCloudAuthPort()
+        auth.startResult = Outcome.Success(
+            CloudAuthStartResult.Recovered(
+                cloudSession(instance, environment = "production"),
+            ),
+        )
+        val viewModel = newViewModel(auth)
+        advanceUntilIdle()
+        viewModel.start()
+        advanceUntilIdle()
+        assertEquals(CloudSignInPhase.Failed, viewModel.state.value.phase)
+        assertEquals("callback_scope", viewModel.state.value.error?.code)
+        assertNull(viewModel.state.value.session)
     }
 
     @Test

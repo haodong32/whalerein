@@ -104,11 +104,14 @@ HTTPS and WebSocket; an imported CA replaces that trust for the instance.
 
 The Cloud welcome screen offers hosted sign-in and a self-hosted action that
 switches to Standalone; Settings offers Cloud production and Standalone service
-selection. Debug Developer Tools also offers Staging and Local. Local requires
-the desktop mkcert root and iOS trust for that root.
-Switching requires explicit confirmation, prepares the destination, rebuilds
-`AppModel` and the service for the new instance, and fences callbacks and
-events from the previous activation with a generation counter. Each instance
+selection. Developer Tools (Debug and Preview) also offers Staging and Local.
+Local requires no imported CA: it targets `*.local.whalerein.com` with the iOS
+platform verifier, and importing a custom CA remains optional. Importing the
+mkcert rootCA is only the fallback for a local stack that still signs
+`local.whalerein.com` with mkcert. Switching requires explicit confirmation,
+prepares the destination, rebuilds
+the `AppStateBridge` and activation models for the new instance, and fences
+callbacks and events from the previous activation with a generation counter. Each instance
 has its own data directory, draft/cache state and Keychain service
 `com.whalerein.ios.secrets.<instanceId>` (staging
 `com.whalerein.ios.staging.secrets.<instanceId>`). A failed switch returns an
@@ -177,7 +180,14 @@ handled by the hosted page. Core owns the attempt ID, PKCE S256 verifier,
 Cloud-issued state, local credential/revocation material and exchange, all
 outside the Swift boundary. Cancellation, expiry, replay, a mismatched state,
 a wrong account/workspace scope and a callback for a replaced activation or
-instance never establish a session. After sign-in the app shows the account
+instance never establish a session. An exchange whose response is lost after
+Cloud may have committed the App Session (timeout, unavailable or offline) is
+not reported as a definitive failure: the app asks Core to recover the pending
+attempt with its stored credential (`CloudAuthRecover`) before a retry starts a
+new attempt; a definitive rejection or expiry still never establishes a
+session. Cancel is offered only while the attempt is starting or waiting for
+the hosted callback; launch restore and the in-flight callback exchange have no
+Cancel action. After sign-in the app shows the account
 computer directory with empty, authorized-online, authorized-offline, eligible
 connect and unavailable states; a session opens only after Core confirms the
 computer grant. The account is restored on launch, Settings shows local
@@ -192,6 +202,51 @@ come from one controller snapshot. Swift deduplicates committed message ids
 against live updates, maps Source `deliveryModes`
 (`start_if_idle`/`steer`/`enqueue_after_run`) and `interrupt` without inventing
 support, and treats the conversation store's ready state as the online signal.
+
+## Notifications and Live Activity
+
+The in-app notification settings page selects which events alert the user; the
+system permission prompt is shown only from an explicit user action, never on
+cold launch. At standard text sizes the prompt is a medium sheet; at
+accessibility Dynamic Type sizes it becomes a large, scrollable sheet so its
+title, body and "Enable notifications" action remain readable instead of being
+compressed. The page re-reads OS authorization and the Live Activities
+capability on appear/foreground, so "not asked yet", "denied" and "unsupported
+on this device" are distinct states.
+
+Cloud remote alerts arrive through the Notification Service Extension. The
+extension enriches a locally known alert with the session title stored in the
+App Group index unless "Hide session title on lock screen" is on, in which case
+the lock screen and VoiceOver use the localized phase label; routing ids are attached
+only when local metadata exists, so a tap deep-links to the session and a
+privacy-hidden card can still be tapped. Payloads carry only the phase enum and
+the opaque route key; titles, prompts and tokens never leave the device. A
+malformed or foreign payload is shown untouched. The content handler is called
+exactly once, and the time-expiry callback delivers the best attempt so the
+system never drops the notification.
+
+The Live Activity lock-screen, expanded-island, compact and minimal views draw
+the resolved phase, host, pending count, optional stale hint and privacy flag.
+When title privacy is on, the visible title becomes the phase label and the
+assembled VoiceOver label announces the phase once, never leaking the hidden
+title; the spoken label is owned by `SessionActivityDisplayModel` and shared by
+the widget and snapshot fixtures. The compact island labels only its trailing
+status (the leading brand mark is decorative), the widget's expanded bottom
+content owns the expanded-island label and clamp, and tappable surfaces carry
+the button trait. All text-bearing form factors clamp Dynamic Type at
+`.accessibility1`; that is an intentional limit to fit the system geometry. A
+terminal phase ends the card after the system dismissal window, and the card
+shows a refresh hint once ActivityKit marks it stale.
+
+The routing/content decisions, shared routing keys and exactly-once gate are
+covered by `NotificationPushPlanTests` (13 tests); the Live Activity VoiceOver
+label, source-level accessibility wiring and prompt sheet policy are covered by
+`SessionActivityDisplayModelTests`, `LiveActivityAccessibilityWiringTests` and
+`NotificationPermissionPromptTests`. The extension's own sources are not
+compiled into a test target, so its remaining OS glue, APNs delivery and
+ActivityKit rendering still need a signed device. Snapshot coverage and the
+current known baseline failures are recorded in
+[docs/ios.md](ios.md#golden-snapshot-tests).
 
 ## Composer submissions
 
