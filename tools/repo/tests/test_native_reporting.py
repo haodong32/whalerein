@@ -8,7 +8,6 @@ from conftest import FakeRunner, collect, render
 @pytest.mark.behavior(
     "repo.report.escape-content",
     "Report content is escaped before HTML rendering.",
-    description_zh="验证报告对测试名称和项目名称进行转义，防止内容注入脚本。",
 )
 def test_offline_report_escapes_untrusted_test_data():
     """Escape test names and project labels so report data cannot inject HTML scripts."""

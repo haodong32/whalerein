@@ -62,6 +62,8 @@ impl SessionRow {
         Self {
             host_id: host_id.to_owned(),
             session_id: summary.session_id.clone(),
+            route_key: crate::app_state::session_route_key(host_id, "", &summary.session_id),
+            host_label: host_id.to_owned(),
             title: summary.title.clone(),
             cwd: summary.cwd.clone(),
             created_at_unix_ms: summary.created_at_unix_ms,

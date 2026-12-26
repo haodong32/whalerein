@@ -188,12 +188,12 @@ pub fn valid_session_id(value: &str) -> bool {
 }
 
 /// Validate a Cloud client (device) identifier before it reaches a URL path.
+///
+/// Shares the single `proto/v1/WIRE.md` routing-identifier grammar with Core,
+/// Access, and Cloud (`whalerein_proto::validate_id`), so a wire-valid Device
+/// ID is never rejected locally for length or alphabet reasons.
 pub fn valid_device_id(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 128
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    whalerein_proto::validate_id(whalerein_proto::IdKind::Device, value).is_ok()
 }
 
 /// Reject a session that already expired or has an unusable id.

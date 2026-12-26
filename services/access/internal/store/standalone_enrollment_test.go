@@ -552,3 +552,78 @@ func TestRedeemAndEnrollIsAtomicUnderConcurrency(t *testing.T) {
 		t.Fatalf("hosts = %+v err=%v", hosts, err)
 	}
 }
+
+func TestStandaloneHostDisableAndKeyRotationFenceDeviceGrantsAndTokenCleanup(t *testing.T) {
+	s, db := storetest.NewSQLite(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	key := testHybridKey(5)
+	enrollment := store.StandaloneHostEnrollment{
+		HostID:              "host-fence",
+		Fingerprint:         identity.Fingerprint(key),
+		DisplayName:         "Fence Mac",
+		OSFamily:            "macos",
+		HybridPublicKey:     key,
+		RelayCredentialHash: digestOf("relay-fence-1"),
+		At:                  now,
+	}
+	enrollStandaloneHostFixture(t, s, enrollment)
+	raw, err := sql.Open("sqlite", "file:"+db.SQLitePath+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = raw.Close() }()
+	if _, err := raw.Exec(
+		`INSERT INTO devices (device_id) VALUES ('device-1');
+		 INSERT INTO grants (host_id, device_id, enrollment_generation) VALUES ('host-fence', 'device-1', 0)`); err != nil {
+		t.Fatal(err)
+	}
+
+	grant, err := s.AdmissionGrantFor(ctx, "host-fence", "device-1")
+	if err != nil || !grant.Active {
+		t.Fatalf("active standalone grant = %+v err=%v", grant, err)
+	}
+
+	// Disabling the Standalone Host must immediately mark its generation-0
+	// Device grants inactive in grant_authority.
+	if _, err := s.DisableStandaloneHost(ctx, "host-fence", now); err != nil {
+		t.Fatal(err)
+	}
+	grant, err = s.AdmissionGrantFor(ctx, "host-fence", "device-1")
+	if err != nil || grant.Active {
+		t.Fatalf("grant remained active after Standalone Host disable: %+v err=%v", grant, err)
+	}
+
+	// Same-key re-enrollment restores the Host and preserves existing grants.
+	enrollment.RelayCredentialHash = digestOf("relay-fence-2")
+	enrollStandaloneHostFixture(t, s, enrollment)
+	grant, err = s.AdmissionGrantFor(ctx, "host-fence", "device-1")
+	if err != nil || !grant.Active {
+		t.Fatalf("same-key re-enrollment did not restore grant: %+v err=%v", grant, err)
+	}
+
+	// Key-rotating re-enrollment revokes prior Device grants paired to the old key.
+	rotatedKey := testHybridKey(21)
+	enrollment.HybridPublicKey = rotatedKey
+	enrollment.Fingerprint = identity.Fingerprint(rotatedKey)
+	enrollment.RelayCredentialHash = digestOf("relay-fence-3")
+	enrollStandaloneHostFixture(t, s, enrollment)
+	grant, err = s.AdmissionGrantFor(ctx, "host-fence", "device-1")
+	if err != nil || grant.Active {
+		t.Fatalf("key-rotating re-enrollment left old Device grant active: %+v err=%v", grant, err)
+	}
+
+	// Expired enrollment tokens are purged by DeleteExpiredStandaloneEnrollmentTokens.
+	if _, err := s.CreateStandaloneEnrollmentToken(ctx, "expired-tok", digestOf("expired-tok"), 1,
+		now.Add(-2*time.Hour), now.Add(-3*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateStandaloneEnrollmentToken(ctx, "fresh-tok", digestOf("fresh-tok"), 1,
+		now.Add(time.Hour), now); err != nil {
+		t.Fatal(err)
+	}
+	deleted, err := s.DeleteExpiredStandaloneEnrollmentTokens(ctx, now.Add(-time.Hour))
+	if err != nil || deleted < 1 {
+		t.Fatalf("deleted=%d err=%v", deleted, err)
+	}
+}

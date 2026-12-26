@@ -346,7 +346,11 @@ fn menu_plan(view: &TrayState) -> Vec<MenuNode> {
         MenuNode::Separator,
     ];
     if view.standalone {
-        rows.push(item_node("pairing", "Pair a device…", true));
+        rows.push(item_node(
+            "pairing",
+            "Pair a device…",
+            view.standalone_bound,
+        ));
         for (id, name) in &view.requests {
             rows.push(MenuNode::Submenu {
                 label: format!("Pair {name}"),
@@ -372,11 +376,14 @@ fn menu_plan(view: &TrayState) -> Vec<MenuNode> {
             false,
         ));
         rows.push(item_node("sign-out", "Sign out…", true));
-        if matches!(
-            view.cloud_status.as_str(),
-            "connecting" | "degraded" | "disabled" | "stopped"
-        ) {
-            rows.push(item_node("connection", "Reconnecting…", false));
+        let connection_label = match view.cloud_status.as_str() {
+            "connecting" => Some("Connecting…"),
+            "degraded" => Some("Reconnecting…"),
+            "disabled" | "stopped" => Some("Relay offline"),
+            _ => None,
+        };
+        if let Some(label) = connection_label {
+            rows.push(item_node("connection", label, false));
             rows.push(item_node("retry", "Retry now", true));
         }
     } else {
@@ -1396,6 +1403,7 @@ mod menu_plan_tests {
     fn standalone_plan_has_pairing_devices_debug_and_autostart() {
         let mut state = view();
         state.standalone = true;
+        state.standalone_bound = true;
         state.requests = vec![("claim-1".to_string(), "Laptop".to_string())];
         state.devices = vec![
             Device {
@@ -1496,10 +1504,18 @@ mod menu_plan_tests {
             [
                 "item account | owner@example.test | false",
                 "item sign-out | Sign out… | true",
-                "item connection | Reconnecting… | false",
+                "item connection | Connecting… | false",
                 "item retry | Retry now | true",
             ]
         );
+
+        signed_in.cloud_status = "degraded".to_string();
+        let lines = plan_lines(&menu_plan(&signed_in), 0);
+        assert_eq!(lines[5], "item connection | Reconnecting… | false");
+
+        signed_in.cloud_status = "stopped".to_string();
+        let lines = plan_lines(&menu_plan(&signed_in), 0);
+        assert_eq!(lines[5], "item connection | Relay offline | false");
 
         signed_in.cloud_status = "ready".to_string();
         let lines = plan_lines(&menu_plan(&signed_in), 0);
@@ -1579,6 +1595,12 @@ mod menu_plan_tests {
             source("off", "dsh", "off", false),
         ];
         let lines = plan_lines(&menu_plan(&state), 0);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "item pairing | Pair a device… | false"),
+            "an un-enrolled Standalone Hub cannot mint pairing invitations: {lines:?}"
+        );
         assert!(
             lines
                 .iter()

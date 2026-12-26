@@ -53,9 +53,9 @@ type ReserveRequest struct {
 }
 
 // FenceRequest is one Host attachment-fence call. The Host signs
-// `whalerein/v1/relay|fence|{host_id}|{scope}|{signed_at_unix_ms}`; the
-// endpoint body carries no epoch, but the route still requires the standard
-// relay epoch header.
+// `whalerein/v1/host-auth|relay|fence|{relay_version}|{host_id}|{scope}|{signed_at_unix_ms}`;
+// the endpoint body carries the relay version and no session epoch, while the
+// route still requires the standard relay epoch header.
 type FenceRequest struct {
 	RelayVersion   uint32
 	HostID         string

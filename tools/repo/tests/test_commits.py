@@ -82,6 +82,14 @@ def test_commit_check_rejects_private_key_material_in_message():
     assert any("private key" in item for item in commitmsg.message_errors(text))
     merge = 'Merge branch "main"\n-----BEGIN OPENSSH PRIVATE KEY-----\n'
     assert any("private key" in item for item in commitmsg.message_errors(merge))
+    pem_header = "-----BEGIN " + "PRIVATE KEY-----"
+    verbose_scissors = (
+        "fix(repo): strip git commit verbose diff below scissors\n\n"
+        "# ------------------------ >8 ------------------------\n"
+        "diff --git a/test.py b/test.py\n"
+        f"+{pem_header}\n"
+    )
+    assert commitmsg.message_errors(verbose_scissors) == []
 
 
 def test_commit_check_rejects_sensitive_staged_paths_and_added_key_blocks():

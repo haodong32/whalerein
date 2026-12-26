@@ -109,10 +109,12 @@ impl AppState {
         id: &str,
         enabled: bool,
     ) -> Result<Vec<SourceView>, CommandError> {
-        if enabled {
+        let result = if enabled {
             enable_source(self, id).await
         } else {
             disable_source(self, id).await
-        }
+        };
+        self.sync_sleep_guard();
+        result
     }
 }

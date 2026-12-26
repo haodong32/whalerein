@@ -25,9 +25,9 @@ _SECRET_NAMES = frozenset({"id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"})
 def message_errors(text: str) -> list[str]:
     """Return format and private-key problems in a commit message."""
     errors: list[str] = []
-    if _PEM.search(text):
-        errors.append("commit message contains a private key")
     lines = _normalize(text)
+    if _PEM.search("\n".join(lines)):
+        errors.append("commit message contains a private key")
     if not lines:
         errors.append("commit message is empty")
         return errors
@@ -125,6 +125,8 @@ def _git(root: Path, args: list[str]) -> str:
             check=False,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
     except FileNotFoundError as exc:
         raise CommandFailedError("git is not on PATH") from exc

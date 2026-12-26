@@ -642,6 +642,11 @@ pub struct SessionState {
     pub projection_id: String,
     pub run_phase: RunPhase,
     pub approvals: Vec<Approval>,
+    /// True once the observation's bounded `ApprovalList` read has succeeded
+    /// for the emitted state, distinguishing "authoritatively zero pending
+    /// approvals" from an initial attach state whose approval read is still in
+    /// flight or pending retry.
+    pub approvals_loaded: bool,
 }
 
 impl From<whalerein_proto::AttemptRef> for AttemptRef {
@@ -847,6 +852,7 @@ impl TryFrom<whalerein_proto::SessionState> for SessionState {
             // ApprovalList query and are merged by the observation that emits
             // this state.
             approvals: Vec::new(),
+            approvals_loaded: false,
         })
     }
 }

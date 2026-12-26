@@ -179,34 +179,21 @@ struct ServiceSelectionView: View {
 
     private func importLocalCA(_ result: Result<[URL], Error>) {
         errorKey = nil
-        guard let pem = readPEM(result) else {
-            if case .failure(let error) = result,
-               (error as NSError).code == NSUserCancelledError {
-                return
-            }
-            errorKey = .errorConfiguration
+        switch CertificatePEMFile.read(result) {
+        case .cancelled:
             return
-        }
-        isSwitching = true
-        Task {
-            let code = await actions.enableLocal(pem)
-            if let code {
-                errorKey = code.errorKey
+        case .invalid:
+            errorKey = .errorConfiguration
+        case .pem(let pem):
+            isSwitching = true
+            Task {
+                let code = await actions.enableLocal(pem)
+                if let code {
+                    errorKey = code.errorKey
+                }
+                isSwitching = false
             }
-            isSwitching = false
         }
-    }
-
-    /// Reads one user-selected PEM with security-scoped access.
-    private func readPEM(_ result: Result<[URL], Error>) -> String? {
-        guard case .success(let urls) = result, let url = urls.first else { return nil }
-        let access = url.startAccessingSecurityScopedResource()
-        defer {
-            if access { url.stopAccessingSecurityScopedResource() }
-        }
-        guard let data = try? Data(contentsOf: url),
-              let pem = String(data: data, encoding: .utf8) else { return nil }
-        return pem
     }
 
     private func removeLocalCA() async {

@@ -83,11 +83,11 @@ func (d *sqliteDatabase) Query(ctx context.Context, query string, args ...any) (
 	if err != nil {
 		return nil, fmt.Errorf("%w [%s]", d.normalize(err), query)
 	}
-	return &sqliteRows{rows: rows}, nil
+	return &sqliteRows{rows: rows, normalize: d.normalize}, nil
 }
 
 func (d *sqliteDatabase) QueryRow(ctx context.Context, query string, args ...any) pgx.Row {
-	return &sqliteRow{row: d.db.QueryRowContext(ctx, query, normalizeArgs(args)...)}
+	return &sqliteRow{row: d.db.QueryRowContext(ctx, query, normalizeArgs(args)...), normalize: d.normalize}
 }
 
 func (d *sqliteDatabase) Exec(ctx context.Context, query string, args ...any) (pgconn.CommandTag, error) {
@@ -108,7 +108,7 @@ func (d *sqliteDatabase) Begin(ctx context.Context) (pgx.Tx, error) {
 	if err != nil {
 		return nil, d.normalize(err)
 	}
-	return &sqliteTx{tx: tx, db: d.db}, nil
+	return &sqliteTx{tx: tx, db: d.db, normalize: d.normalize}, nil
 }
 
 // BeginRead starts a read-only transaction without the write-path
@@ -126,26 +126,37 @@ func (d *sqliteDatabase) BeginRead(ctx context.Context) (pgx.Tx, error) {
 		_, _ = d.db.ExecContext(context.Background(), `PRAGMA query_only = OFF`)
 		return nil, d.normalize(err)
 	}
-	return &sqliteTx{tx: tx, db: d.db, readOnly: true}, nil
+	return &sqliteTx{tx: tx, db: d.db, readOnly: true, normalize: d.normalize}, nil
 }
 
 type sqliteTx struct {
 	pgx.Tx
-	tx       *sql.Tx
-	db       *sql.DB
-	readOnly bool
+	tx        *sql.Tx
+	db        *sql.DB
+	readOnly  bool
+	normalize func(error) error
+}
+
+func (t *sqliteTx) norm(err error) error {
+	if err == nil {
+		return nil
+	}
+	if t.normalize != nil {
+		return t.normalize(err)
+	}
+	return normalizeSQLiteError(err)
 }
 
 func (t *sqliteTx) Query(ctx context.Context, query string, args ...any) (pgx.Rows, error) {
 	rows, err := t.tx.QueryContext(ctx, query, normalizeArgs(args)...)
 	if err != nil {
-		return nil, fmt.Errorf("%w [%s]", normalizeSQLiteError(err), query)
+		return nil, fmt.Errorf("%w [%s]", t.norm(err), query)
 	}
-	return &sqliteRows{rows: rows}, nil
+	return &sqliteRows{rows: rows, normalize: t.normalize}, nil
 }
 
 func (t *sqliteTx) QueryRow(ctx context.Context, query string, args ...any) pgx.Row {
-	return &sqliteRow{row: t.tx.QueryRowContext(ctx, query, normalizeArgs(args)...)}
+	return &sqliteRow{row: t.tx.QueryRowContext(ctx, query, normalizeArgs(args)...), normalize: t.normalize}
 }
 
 func (t *sqliteTx) Exec(ctx context.Context, query string, args ...any) (pgconn.CommandTag, error) {
@@ -154,7 +165,7 @@ func (t *sqliteTx) Exec(ctx context.Context, query string, args ...any) (pgconn.
 	}
 	result, err := t.tx.ExecContext(ctx, query, normalizeArgs(args)...)
 	if err != nil {
-		return pgconn.CommandTag{}, fmt.Errorf("%w [%s]", normalizeSQLiteError(err), query)
+		return pgconn.CommandTag{}, fmt.Errorf("%w [%s]", t.norm(err), query)
 	}
 	affected, _ := result.RowsAffected()
 	return pgconn.NewCommandTag(fmt.Sprintf("UPDATE %d", affected)), nil
@@ -166,11 +177,11 @@ func (t *sqliteTx) Commit(ctx context.Context) error {
 		// a writer waiting for the connection must not inherit query_only=ON.
 		if err := t.resetQueryOnly(); err != nil {
 			_ = t.tx.Rollback()
-			return err
+			return t.norm(err)
 		}
-		return t.tx.Commit()
+		return t.norm(t.tx.Commit())
 	}
-	err := t.tx.Commit()
+	err := t.norm(t.tx.Commit())
 	t.clearAuthority()
 	return err
 }
@@ -178,13 +189,13 @@ func (t *sqliteTx) Commit(ctx context.Context) error {
 func (t *sqliteTx) Rollback(ctx context.Context) error {
 	if t.readOnly {
 		resetErr := t.resetQueryOnly()
-		rollbackErr := t.tx.Rollback()
+		rollbackErr := t.norm(t.tx.Rollback())
 		if resetErr != nil {
-			return errors.Join(resetErr, rollbackErr)
+			return errors.Join(t.norm(resetErr), rollbackErr)
 		}
 		return rollbackErr
 	}
-	err := t.tx.Rollback()
+	err := t.norm(t.tx.Rollback())
 	t.clearAuthority()
 	return err
 }
@@ -221,7 +232,8 @@ func (t *sqliteTx) clearAuthority() {
 }
 
 type sqliteRow struct {
-	row *sql.Row
+	row       *sql.Row
+	normalize func(error) error
 }
 
 func (r *sqliteRow) Scan(dest ...any) error {
@@ -234,6 +246,9 @@ func (r *sqliteRow) Scan(dest ...any) error {
 		if errors.Is(err, sql.ErrNoRows) {
 			return pgx.ErrNoRows
 		}
+		if r.normalize != nil {
+			return r.normalize(err)
+		}
 		return normalizeSQLiteError(err)
 	}
 	return assignValues(dest, values)
@@ -245,9 +260,20 @@ func (r errorRow) Scan(...any) error { return r.err }
 
 type sqliteRows struct {
 	pgx.Rows
-	rows   *sql.Rows
-	values []any
-	err    error
+	rows      *sql.Rows
+	normalize func(error) error
+	values    []any
+	err       error
+}
+
+func (r *sqliteRows) norm(err error) error {
+	if err == nil {
+		return nil
+	}
+	if r.normalize != nil {
+		return r.normalize(err)
+	}
+	return normalizeSQLiteError(err)
 }
 
 func (r *sqliteRows) Next() bool {
@@ -255,12 +281,12 @@ func (r *sqliteRows) Next() bool {
 		return false
 	}
 	if !r.rows.Next() {
-		r.err = r.rows.Err()
+		r.err = r.norm(r.rows.Err())
 		return false
 	}
 	columns, err := r.rows.Columns()
 	if err != nil {
-		r.err = err
+		r.err = r.norm(err)
 		return false
 	}
 	values := make([]any, len(columns))
@@ -269,7 +295,7 @@ func (r *sqliteRows) Next() bool {
 		pointers[i] = &values[i]
 	}
 	if err := r.rows.Scan(pointers...); err != nil {
-		r.err = err
+		r.err = r.norm(err)
 		return false
 	}
 	r.values = values
@@ -287,7 +313,7 @@ func (r *sqliteRows) Err() error {
 	if r.err != nil {
 		return r.err
 	}
-	return r.rows.Err()
+	return r.norm(r.rows.Err())
 }
 func (r *sqliteRows) Close() { _ = r.rows.Close() }
 

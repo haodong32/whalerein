@@ -720,7 +720,7 @@ impl Core {
     /// cache-first shell load can render the last directory while the
     /// authoritative probe is still in flight.
     pub async fn cached_hosts(&self) -> CoreResult<Vec<HostInfo>> {
-        self.sync_service()?.load_hosts()
+        Ok(self.hydrate_cached_hosts(self.sync_service()?.load_hosts()?))
     }
 
     /// Persist Cloud directory display names onto cached Host rows (best-effort).

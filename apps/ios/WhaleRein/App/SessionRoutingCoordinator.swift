@@ -44,6 +44,7 @@ final class SessionRoutingCoordinator {
         runtime.applySelectedHost(hostId)
         runtime.isOfflineCached = (runtime.bridge?.sessionList?.showingCached ?? false)
             && runtime.bridge?.sessionHostId == hostId
+        runtime.dismissOwnedSheets()
         runtime.dismissSheet()
         runtime.rootState = .ready
         runtime.bridge?.setPendingSessionFocus(hostId: hostId, sessionId: sessionId, focus: focus)

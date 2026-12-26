@@ -30,6 +30,15 @@ pub enum SessionStatus {
 pub struct SessionRow {
     pub host_id: String,
     pub session_id: String,
+    /// Deterministic opaque routing key (`whalerein/push-route/v1`) projected by
+    /// Core from the owning Host's fingerprint (falling back to `host_id`) and
+    /// `session_id`, so shells never recompute or join Host fingerprints.
+    #[serde(default)]
+    pub route_key: String,
+    /// Resolved display label of the owning Host (`display_name` when non-empty,
+    /// otherwise `host_id`).
+    #[serde(default)]
+    pub host_label: String,
     pub title: String,
     pub cwd: String,
     pub created_at_unix_ms: i64,

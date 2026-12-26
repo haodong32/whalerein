@@ -143,6 +143,10 @@ func TestS3BackendRequiresPositiveIOTimeouts(t *testing.T) {
 		{"zero upload timeout", func(c *Config) { c.Storage.UploadTimeout = 0 }, "storage.upload_timeout"},
 		{"zero read timeout", func(c *Config) { c.Storage.ReadTimeout = 0 }, "storage.read_timeout"},
 		{"presign reaches retention", func(c *Config) { c.Storage.S3.PresignTTL = c.Storage.Retention }, "presign_ttl must leave"},
+		{"missing node_id", func(c *Config) { c.Storage.NodeID = "" }, "storage.node_id is required"},
+		{"invalid owner_id", func(c *Config) { c.Storage.OwnerID = "bad|owner" }, "storage.owner_id"},
+		{"inverted host byte limit", func(c *Config) { c.Storage.MaxHostBytes = c.Storage.MaxObjectBytes - 1 }, "storage.max_host_bytes"},
+		{"zero cleanup batch", func(c *Config) { c.Storage.CleanupBatch = 0 }, "storage.cleanup_batch"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

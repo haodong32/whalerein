@@ -344,8 +344,21 @@ pub(super) fn account_scope(account: &SignedInAccount) -> String {
 
 impl AccountClient {
     /// Read the persisted registration projection without any network call.
+    ///
+    /// `registration_ready` requires an active, non-expired Cloud App session
+    /// matching the journal's account scope so shells never suppress local
+    /// fallback notifications after a session expires or is invalidated.
     pub(crate) fn push_status(&self) -> CoreResult<PushRegistrationStatus> {
-        Ok(projection(&load_state(&self.secrets)?.push))
+        let state = load_state(&self.secrets)?;
+        let mut status = projection(&state.push);
+        let session_matches = match self.push_credential()? {
+            Some((_, scope)) => state.push.account_scope.as_deref() == Some(scope.as_str()),
+            None => false,
+        };
+        if !session_matches {
+            status.registration_ready = false;
+        }
+        Ok(status)
     }
 
     /// The retained App-session credential plus the account scope it belongs
@@ -364,15 +377,32 @@ impl AccountClient {
 
     /// Persist one desired registration (or its removal) and try to sync it.
     ///
-    /// Without a usable Cloud App session this is a safe no-op: a token cannot
-    /// be attributed to an account, so nothing is stored and no request is made.
+    /// Without a usable Cloud App session, storing a token is a safe no-op
+    /// (nothing is attributed or sent), while an explicit removal (`None`)
+    /// clears any retained local token so a subsequent sign-in cannot re-upload
+    /// a token after OS permission denial or user opt-out.
     pub(crate) async fn set_push_registration(
         &self,
         device_id: &str,
         input: Option<PushRegistrationInput>,
     ) -> CoreResult<PushRegistrationStatus> {
         let Some((_, scope)) = self.push_credential()? else {
-            return Ok(PushRegistrationStatus::default());
+            if input.is_none() {
+                self.mutate_push(|push| {
+                    if push.registration.is_some()
+                        || push.live_activity.is_some()
+                        || push.registration_pending
+                        || push.live_activity_pending
+                    {
+                        let previous_revision = push.revision;
+                        push.clear();
+                        push.revision = previous_revision;
+                        push.bump();
+                    }
+                })
+                .await?;
+            }
+            return self.push_status();
         };
         let desired = input.map(DesiredRegistration::from_input).transpose()?;
         self.mutate_push(|push| {
@@ -399,8 +429,9 @@ impl AccountClient {
 
     /// Persist a Live Activity binding or unbind it, then try to sync.
     ///
-    /// `binding: None` unbinds the device's focused activity. Safe no-op without
-    /// a usable Cloud App session, matching the push-registration contract.
+    /// `binding: None` unbinds the device's focused activity. Without a usable
+    /// Cloud App session, setting a binding is a safe no-op while `None` clears
+    /// any retained local Live Activity binding.
     pub(crate) async fn set_live_activity_registration(
         &self,
         device_id: &str,
@@ -409,7 +440,18 @@ impl AccountClient {
     ) -> CoreResult<PushRegistrationStatus> {
         let _ = session_scope;
         let Some((_, scope)) = self.push_credential()? else {
-            return Ok(PushRegistrationStatus::default());
+            if input.is_none() {
+                self.mutate_push(|push| {
+                    if push.live_activity.is_some() || push.live_activity_pending {
+                        push.live_activity = None;
+                        push.live_activity_pending = false;
+                        push.live_activity_error = None;
+                        push.bump();
+                    }
+                })
+                .await?;
+            }
+            return self.push_status();
         };
         let desired = input.map(DesiredLiveActivity::from_input).transpose()?;
         self.mutate_push(|push| {
@@ -1420,5 +1462,43 @@ mod tests {
         assert!(!projection.registration_ready);
         retained.reconcile_after_sign_in("issuer\nsubject\nworkspace");
         assert_eq!(retained.revision, 5);
+    }
+
+    #[tokio::test]
+    async fn expired_session_reports_push_not_ready_and_opt_out_clears_retained_journal() {
+        let server = MockServer::start(Arc::new(|_| MockResponse::empty(204))).await;
+        let root = tempfile::tempdir().unwrap();
+        let (client, secrets) = client_with_state(root.path(), &server).await;
+
+        let status = client
+            .set_push_registration("device-1", Some(push_input(&token("ab"))))
+            .await
+            .unwrap();
+        assert!(status.registration_ready);
+
+        // Expire the active Cloud session while retaining the push journal (simulating
+        // wall-clock expiry or a 401 session invalidation).
+        let mut stored = load_state(&secrets).unwrap();
+        stored.active.as_mut().unwrap().expires = 1;
+        let bytes = Zeroizing::new(serde_json::to_vec(&stored).unwrap());
+        secrets.save(ACCOUNT_SESSION, &bytes).unwrap();
+
+        let expired_status = client.push_status().unwrap();
+        assert!(
+            !expired_status.registration_ready,
+            "an expired Cloud session cannot receive remote APNs alerts and must not suppress local fallback notifications"
+        );
+
+        // Explicit opt-out / OS permission denial while expired must erase the
+        // retained token locally so a future sign-in cannot re-upload it.
+        let cleared = client
+            .set_push_registration("device-1", None)
+            .await
+            .unwrap();
+        assert!(cleared.registration.is_none());
+        assert!(
+            load_state(&secrets).unwrap().push.registration.is_none(),
+            "clearing push registration while expired/signed-out must erase retained device token"
+        );
     }
 }

@@ -827,6 +827,29 @@ async fn an_unshared_routed_approval_is_unavailable_before_dispatch() {
     assert!(access.host.lock().unwrap().approval_resolutions.is_empty());
 }
 
+#[tokio::test]
+async fn resolve_approval_awaits_terminal_settlement_and_leaves_zero_pending_commands() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let client = routed(&access, &dir, 1, vec![online("inst-a")]).await;
+    let (approval, digest) = routed_approval("approval-1", "session-1", "inst-a", 3, 10);
+    {
+        let mut host = access.host.lock().unwrap();
+        host.approvals = vec![approval];
+        host.pending_result_polls = 1;
+    }
+    let handle = client
+        .approve("host-1", "approval-1", &digest, 3)
+        .await
+        .expect("approval should await terminal settlement");
+    assert_eq!(handle.status, OnlineStatus::Succeeded);
+    let report = client.doctor().unwrap();
+    assert_eq!(
+        report.commands.non_terminal, 0,
+        "resolved approval must not leave a stuck host_accepted row in local SQLite"
+    );
+}
+
 // AC-12.origin metadata survives serialization for CLI/mobile JSON.
 #[test]
 fn source_catalog_and_session_origin_serialize_without_native_ids() {

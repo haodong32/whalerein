@@ -56,9 +56,6 @@ def pytest_collection_finish(session):
         if marker:
             if len(marker.args) == 2 and all(isinstance(v, str) and v for v in marker.args):
                 case["behavior"] = {"id": marker.args[0], "ensures": marker.args[1]}
-                chinese = getattr(marker, "kwargs", {}).get("description_zh")
-                if isinstance(chinese, str) and chinese.strip():
-                    case["description_zh"] = chinese.strip()
             else:
                 global _errors
                 _errors += 1

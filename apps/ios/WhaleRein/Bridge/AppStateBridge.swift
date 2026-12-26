@@ -218,22 +218,54 @@ final class AppStateBridge {
         pendingSessionFocus = nil
     }
 
-    func clearStalePendingFocusIfSettled(hostId: String, sessionId: String) {
+    func isPendingFocusSettled(
+        hostId: String,
+        sessionId: String,
+        target: PendingSessionFocus.Target
+    ) -> Bool {
         guard let conversation,
-              let focus = pendingSessionFocus,
+              conversation.session?.hostId == hostId,
+              conversation.session?.sessionId == sessionId
+        else { return false }
+        if conversation.status == .failed {
+            return true
+        }
+        guard conversation.status == .ready else { return false }
+        switch conversation.availability {
+        case .hostOffline, .agentOffline, .unavailable, .sessionDeleted:
+            return true
+        case .reconnecting:
+            return false
+        case .live:
+            guard !conversation.history.cached else { return false }
+            switch target {
+            case .approval:
+                return conversation.approvalsLoaded
+            case .question:
+                return conversation.questions.freshness != .loading
+            }
+        }
+    }
+
+    func clearStalePendingFocusIfSettled(hostId: String, sessionId: String) {
+        guard let focus = pendingSessionFocus,
               focus.hostId == hostId,
-              focus.sessionId == sessionId
+              focus.sessionId == sessionId,
+              let conversation,
+              isPendingFocusSettled(hostId: hostId, sessionId: sessionId, target: focus.target)
         else { return }
-        let settled = conversation.status == .failed
-            || (conversation.status == .ready && conversation.availability == .live)
-        guard settled else { return }
         switch focus.target {
-        case .approval where !conversation.approvals.contains(where: \.actionable):
-            pendingSessionFocus = nil
-        case .question where !conversation.questions.batches.contains(where: { $0.answerable && !$0.contentUnavailable }):
-            pendingSessionFocus = nil
-        default:
-            break
+        case let .approval(requestedID):
+            let hasMatch = conversation.approvals.contains { approval in
+                approval.actionable && (requestedID == nil || approval.approvalId == requestedID)
+            }
+            if !hasMatch { pendingSessionFocus = nil }
+        case let .question(requestedID):
+            let hasMatch = conversation.questions.batches.contains { batch in
+                batch.answerable && !batch.contentUnavailable
+                    && (requestedID == nil || batch.batchId == requestedID)
+            }
+            if !hasMatch { pendingSessionFocus = nil }
         }
     }
 

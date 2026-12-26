@@ -96,21 +96,11 @@ private enum SessionLiveActivityPresentation {
         for attributes: SessionActivityAttributes,
         phase: SessionActivityPhaseValue
     ) -> URL {
-        let focus: DeepLinkRoute.Focus? = switch phase {
-        case .awaitingApproval:
-            .approval
-        case .awaitingQuestion:
-            .question
-        case .running, .completed, .failed:
-            nil
-        }
-        return DeepLinkRoute(
-            target: .session(
-                hostId: attributes.hostId,
-                sessionId: attributes.sessionId,
-                focus: focus
-            )
-        ).url
+        DeepLinkRoute.liveActivityURL(
+            hostId: attributes.hostId,
+            sessionId: attributes.sessionId,
+            phase: phase
+        )
     }
 
     private static func phaseLabel(for phase: SessionActivityPhaseValue) -> String {

@@ -837,7 +837,8 @@ def dispatch(args, root, runner):
                 runner.out.error("hub snapshot run produced no test result summary")
                 return data, 1
             tested = counts.get("tests", 0)
-            if tested == 0:
+            executed = counts.get("passed", 0) + counts.get("failed", 0)
+            if tested == 0 or executed == 0:
                 if args.only:
                     runner.out.error(f"No test cases match --only {args.only!r}")
                     return data, 2

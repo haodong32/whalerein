@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/whalerein/whalerein/services/access/internal/admission"
 	"github.com/whalerein/whalerein/services/access/internal/ws"
 )
 
@@ -33,7 +34,10 @@ func openAdminListener(address string, handler http.Handler) (*http.Server, net.
 // standalonePresence adapts the in-process WebSocket registry to the admin
 // plane's presence seam. It reads live connections only; the database remains
 // the authority for whether a Host is enrolled or disabled.
-type standalonePresence struct{ server *ws.Server }
+type standalonePresence struct {
+	server    *ws.Server
+	admission *admission.Service
+}
 
 func (p standalonePresence) IsHostOnline(ctx context.Context, hostID string) bool {
 	return p.server.IsHostOnline(ctx, hostID)
@@ -44,5 +48,10 @@ func (p standalonePresence) DeviceOnline(deviceID string) bool {
 }
 
 func (p standalonePresence) KickHost(hostID string) int {
-	return p.server.KickHost(hostID)
+	if p.admission != nil {
+		_ = p.admission.Reconcile(context.Background())
+	}
+	kicked := p.server.KickHost(hostID)
+	p.server.DropHostScope(func(pr ws.Principal) bool { return pr.Kind == ws.KindDevice }, hostID)
+	return kicked
 }

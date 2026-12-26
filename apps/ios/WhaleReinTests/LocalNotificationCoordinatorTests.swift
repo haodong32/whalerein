@@ -243,6 +243,32 @@ final class LocalNotificationCoordinatorTests: XCTestCase {
         XCTAssertEqual(PendingInputSlotView.matchingIndex(for: .question(nil), in: items), 2)
         XCTAssertEqual(PendingInputSlotView.matchingIndex(for: .question("batch-1"), in: items), 2)
         XCTAssertNil(PendingInputSlotView.matchingIndex(for: .question("missing"), in: items))
+
+        let unavailableQuestion = AppQuestionBatchView(
+            batchId: "batch-unavailable",
+            phase: "QUESTION_OPEN",
+            answerable: true,
+            canCancel: false,
+            contentUnavailable: true,
+            questions: [],
+            guardToken: "guard-unavailable"
+        )
+        let mixedQuestions: [PendingInputSlotView.Item] = [
+            .question(unavailableQuestion),
+            .question(question),
+        ]
+        // Unavailable question batches stay rendered in the slot, while
+        // wildcard `.question(nil)` skips them to focus the first openable batch.
+        XCTAssertEqual(PendingInputSlotView.matchingIndex(for: .question(nil), in: mixedQuestions), 1)
+        XCTAssertNil(PendingInputSlotView.matchingIndex(for: .question("batch-unavailable"), in: mixedQuestions))
+        XCTAssertEqual(
+            DeepLinkRoute.liveActivityURL(hostId: "h1", sessionId: "s1", phase: .awaitingApproval),
+            DeepLinkRoute(target: .session(hostId: "h1", sessionId: "s1", focus: .approval)).url
+        )
+        XCTAssertEqual(
+            DeepLinkRoute.liveActivityURL(hostId: "h1", sessionId: "s1", phase: .completed),
+            DeepLinkRoute(target: .session(hostId: "h1", sessionId: "s1", focus: nil)).url
+        )
     }
 
     func testHidesTitleUsesGenericTitle() async throws {

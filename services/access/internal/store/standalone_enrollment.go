@@ -235,6 +235,27 @@ func enrollStandaloneHost(ctx context.Context, tx pgx.Tx, enrollment StandaloneH
 		at = time.Now().UTC()
 	}
 	classicalKey := enrollment.HybridPublicKey[:ed25519.PublicKeySize]
+	atMillis := at.UnixMilli()
+	// Re-enrolling a Standalone Host with a rotated hybrid identity invalidates
+	// Device grants paired to the previous Host cryptographic key. Same-key
+	// re-enrollment (credential refresh or re-enable) preserves existing grants.
+	if _, err := tx.Exec(ctx, `
+		UPDATE grants
+		SET revoked_at = ?2,
+			updated_at = ?2,
+			revocation_generation = revocation_generation + 1
+		WHERE host_id = ?1
+			AND enrollment_generation = 0
+			AND revoked_at IS NULL
+			AND EXISTS (
+				SELECT 1 FROM hosts h
+				WHERE h.host_id = ?1
+					AND length(h.hybrid_authorization_public_key) > 0
+					AND h.hybrid_authorization_public_key != ?3
+			)`,
+		enrollment.HostID, atMillis, enrollment.HybridPublicKey); err != nil {
+		return fmt.Errorf("enroll host revoke rotated grants: %w", err)
+	}
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO hosts (
 			host_id, fingerprint, protocol_version, created_at, updated_at,
@@ -250,7 +271,7 @@ func enrollStandaloneHost(ctx context.Context, tx pgx.Tx, enrollment StandaloneH
 			hybrid_authorization_public_key = excluded.hybrid_authorization_public_key,
 			relay_credential_hash = excluded.relay_credential_hash,
 			disabled_at = NULL`,
-		enrollment.HostID, enrollment.Fingerprint, at.UnixMilli(),
+		enrollment.HostID, enrollment.Fingerprint, atMillis,
 		classicalKey, enrollment.DisplayName, enrollment.OSFamily,
 		enrollment.HybridPublicKey, enrollment.RelayCredentialHash); err != nil {
 		return fmt.Errorf("enroll host: %w", err)
@@ -382,4 +403,21 @@ func (s *Store) ListStandaloneDevices(ctx context.Context, hostID string) ([]Sta
 		return nil, fmt.Errorf("list standalone devices: %w", err)
 	}
 	return devices, nil
+}
+
+// DeleteExpiredStandaloneEnrollmentTokens removes Standalone Host enrollment
+// tokens that expired at or before the retention cutoff in bounded batches.
+func (s *Store) DeleteExpiredStandaloneEnrollmentTokens(ctx context.Context, before time.Time) (int64, error) {
+	cmd, err := s.db.Exec(ctx, `
+		DELETE FROM standalone_host_enrollment_tokens
+		WHERE token_id IN (
+			SELECT token_id FROM standalone_host_enrollment_tokens
+			WHERE expires_at <= ?1
+			ORDER BY expires_at
+			LIMIT ?2
+		)`, before.UnixMilli(), CleanupBatchSize)
+	if err != nil {
+		return 0, fmt.Errorf("delete expired standalone enrollment tokens: %w", err)
+	}
+	return cmd.RowsAffected(), nil
 }

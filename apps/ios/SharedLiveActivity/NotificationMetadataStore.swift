@@ -139,7 +139,11 @@ final class NotificationMetadataStore {
     func upsert(_ entry: NotificationMetadataEntry, for routeKey: String) throws {
         try mutateDocument { document in
             var entries = document.instances[instanceId] ?? [:]
-            entries[routeKey] = entry
+            var merged = entry
+            if merged.workspaceLabel == nil, let existing = entries[routeKey] {
+                merged.workspaceLabel = existing.workspaceLabel
+            }
+            entries[routeKey] = merged
             document.instances[instanceId] = Self.trim(entries)
             document.activeInstanceId = instanceId
         }
@@ -147,16 +151,41 @@ final class NotificationMetadataStore {
 
     /// Merges a batch of session display entries in one atomic write, skipping
     /// disk I/O when nothing in the stored document changed.
-    func syncBatch(_ batch: [String: NotificationMetadataEntry]) throws {
-        guard !batch.isEmpty else { return }
+    func syncBatch(
+        _ batch: [String: NotificationMetadataEntry],
+        evictingRouteKeys: Set<String> = [],
+        activeHostIds: Set<String>? = nil
+    ) throws {
+        if batch.isEmpty
+            && evictingRouteKeys.isEmpty
+            && (activeHostIds == nil || activeHostIds?.isEmpty == true) {
+            return
+        }
         try withLock {
             var document = try readDocument()
             var entries = document.instances[instanceId] ?? [:]
             var changed = document.activeInstanceId != instanceId
+            if let activeHostIds, !activeHostIds.isEmpty {
+                let staleHostKeys = entries.compactMap { key, value in
+                    activeHostIds.contains(value.hostId) ? nil : key
+                }
+                for key in staleHostKeys {
+                    entries.removeValue(forKey: key)
+                    changed = true
+                }
+            }
+            for staleKey in evictingRouteKeys where batch[staleKey] == nil {
+                if entries.removeValue(forKey: staleKey) != nil {
+                    changed = true
+                }
+            }
             for (routeKey, incoming) in batch {
                 var merged = incoming
                 if let existing = entries[routeKey] {
                     merged.updatedAt = max(existing.updatedAt, incoming.updatedAt)
+                    if merged.workspaceLabel == nil {
+                        merged.workspaceLabel = existing.workspaceLabel
+                    }
                     if existing == merged {
                         continue
                     }

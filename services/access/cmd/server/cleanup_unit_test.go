@@ -61,6 +61,9 @@ func (r *cleanupRecorder) ClearExpiredBodies(_ context.Context, at time.Time) (i
 func (r *cleanupRecorder) DeleteExpiredPairingTokens(_ context.Context, at time.Time) (int64, error) {
 	return r.record("tokens", at)
 }
+func (r *cleanupRecorder) DeleteExpiredStandaloneEnrollmentTokens(_ context.Context, at time.Time) (int64, error) {
+	return r.record("enrollment_tokens", at)
+}
 func (r *cleanupRecorder) DeleteExpiredQueries(_ context.Context, at time.Time) (int64, error) {
 	return r.record("queries", at)
 }
@@ -79,10 +82,10 @@ func TestCleanupUsesIndependentRetentionCutoffsAndReportsFailures(t *testing.T) 
 			before := time.Now().UTC()
 			runCleanup(ctx, store, 0, 2*time.Hour, 30*24*time.Hour, logger, nil)
 			after := time.Now().UTC()
-			if strings.Join(store.calls, ",") != "bodies,tokens,queries,fences" {
+			if strings.Join(store.calls, ",") != "bodies,tokens,enrollment_tokens,queries,fences" {
 				t.Fatalf("calls=%v", store.calls)
 			}
-			for i, offset := range []time.Duration{0, 2 * time.Hour, 24 * time.Hour, 30 * 24 * time.Hour} {
+			for i, offset := range []time.Duration{0, 2 * time.Hour, 2 * time.Hour, 24 * time.Hour, 30 * 24 * time.Hour} {
 				if store.times[i].Before(before.Add(-offset)) || store.times[i].After(after.Add(-offset)) {
 					t.Fatalf("invalid cutoff for %s", store.calls[i])
 				}
@@ -322,15 +325,15 @@ func TestCleanupUsesDefaultRetentionWhenUnset(t *testing.T) {
 	before := time.Now().UTC()
 	runCleanup(ctx, recorder, time.Second, 0, 0, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)), nil)
 	after := time.Now().UTC()
-	if len(recorder.times) != 4 {
+	if len(recorder.times) != 5 {
 		t.Fatal("expected one cleanup pass")
 	}
-	for _, i := range []int{1, 2} {
+	for _, i := range []int{1, 2, 3} {
 		if recorder.times[i].Before(before.Add(-24*time.Hour)) || recorder.times[i].After(after.Add(-24*time.Hour)) {
 			t.Fatal("default retention cutoff differs")
 		}
 	}
-	if recorder.times[3].Before(before.Add(-30*24*time.Hour)) || recorder.times[3].After(after.Add(-30*24*time.Hour)) {
+	if recorder.times[4].Before(before.Add(-30*24*time.Hour)) || recorder.times[4].After(after.Add(-30*24*time.Hour)) {
 		t.Fatal("default fence retention cutoff differs")
 	}
 }
@@ -601,6 +604,9 @@ func (r *catchUpRecorder) ClearExpiredBodies(context.Context, time.Time) (int64,
 func (r *catchUpRecorder) DeleteExpiredPairingTokens(context.Context, time.Time) (int64, error) {
 	return r.record("tokens")
 }
+func (r *catchUpRecorder) DeleteExpiredStandaloneEnrollmentTokens(context.Context, time.Time) (int64, error) {
+	return r.record("enrollment_tokens")
+}
 func (r *catchUpRecorder) DeleteExpiredQueries(context.Context, time.Time) (int64, error) {
 	return r.record("queries")
 }
@@ -625,7 +631,7 @@ func TestCleanupDrainsABacklogImmediatelyWithAlertEvidence(t *testing.T) {
 	}()
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if recorder.count("bodies") >= 2 && recorder.count("tokens") >= 2 && recorder.count("queries") >= 2 && recorder.count("fences") >= 2 {
+		if recorder.count("bodies") >= 2 && recorder.count("tokens") >= 2 && recorder.count("enrollment_tokens") >= 2 && recorder.count("queries") >= 2 && recorder.count("fences") >= 2 {
 			break
 		}
 		time.Sleep(time.Millisecond)
@@ -637,18 +643,18 @@ func TestCleanupDrainsABacklogImmediatelyWithAlertEvidence(t *testing.T) {
 		t.Fatal("cleanup did not stop")
 	}
 
-	for _, operation := range []string{"bodies", "tokens", "queries", "fences"} {
+	for _, operation := range []string{"bodies", "tokens", "enrollment_tokens", "queries", "fences"} {
 		if recorder.calls[operation] != 2 {
 			t.Fatalf("%s batches = %d, want 2", operation, recorder.calls[operation])
 		}
 	}
-	if got := testutil.ToFloat64(metrics.CleanupBacklogTotal); got != 4 {
-		t.Fatalf("backlog evidence = %v, want 4", got)
+	if got := testutil.ToFloat64(metrics.CleanupBacklogTotal); got != 5 {
+		t.Fatalf("backlog evidence = %v, want 5", got)
 	}
 	if got := testutil.ToFloat64(metrics.CleanupBatches.WithLabelValues("bodies")); got != 2 {
 		t.Fatalf("body batches metric = %v", got)
 	}
-	for _, operation := range []string{"bodies", "tokens", "queries", "fences"} {
+	for _, operation := range []string{"bodies", "tokens", "enrollment_tokens", "queries", "fences"} {
 		if got := testutil.ToFloat64(metrics.CleanupLastRun.WithLabelValues(operation)); got <= 0 {
 			t.Fatalf("%s completion timestamp metric = %v", operation, got)
 		}

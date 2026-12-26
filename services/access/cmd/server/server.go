@@ -350,13 +350,23 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	var adminHandler http.Handler
 	if enrollmentService != nil {
 		enrollmentService.SetOnHostEnrolled(func(hostID string) {
+			if admissionService != nil {
+				_ = admissionService.Reconcile(context.Background())
+			}
 			wsServer.KickHost(hostID)
+			wsServer.DropHostScope(func(pr ws.Principal) bool {
+				if pr.Kind != ws.KindDevice || admissionService == nil {
+					return false
+				}
+				allowed, known := admissionService.Check(hostID, pr.DeviceID)
+				return !known || !allowed
+			}, hostID)
 		})
 		admin, adminErr := standalone.NewAdminHandler(standalone.AdminDeps{
 			Auth:       authService,
 			Store:      db,
 			Enrollment: enrollmentService,
-			Presence:   standalonePresence{server: wsServer},
+			Presence:   standalonePresence{server: wsServer, admission: admissionService},
 			Devices:    authService,
 			Logger:     logger,
 		})

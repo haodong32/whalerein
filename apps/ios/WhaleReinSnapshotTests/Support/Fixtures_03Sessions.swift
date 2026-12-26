@@ -204,6 +204,8 @@ enum SessionBucketFixtures {
         return SessionRow(
             hostId: hostId,
             sessionId: sessionId,
+            routeKey: sessionRouteKey(hostId: hostId, hostFingerprint: "", sessionId: sessionId),
+            hostLabel: hostId,
             title: title,
             cwd: cwd,
             createdAtUnixMs: updated - 60_000,

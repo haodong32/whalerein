@@ -657,7 +657,7 @@ func (m *Metrics) CleanupBatch(operation string, rows int) {
 		return
 	}
 	switch operation {
-	case "bodies", "tokens", "queries", "fences":
+	case "bodies", "tokens", "enrollment_tokens", "queries", "fences":
 	default:
 		operation = "unknown"
 	}
@@ -703,7 +703,7 @@ func (m *Metrics) CleanupCompleted(operation string) {
 		return
 	}
 	switch operation {
-	case "bodies", "tokens", "queries", "fences":
+	case "bodies", "tokens", "enrollment_tokens", "queries", "fences":
 	default:
 		operation = "unknown"
 	}

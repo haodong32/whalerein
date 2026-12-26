@@ -39,6 +39,7 @@ type s3Service interface {
 type S3Backend struct {
 	service        s3Service
 	limits         store.PayloadLimits
+	retention      time.Duration
 	nodeID         string
 	ownerID        string
 	now            func() time.Time
@@ -158,7 +159,22 @@ func (b *S3Backend) Ready(ctx context.Context) error { return b.service.Ready(ct
 
 func (b *S3Backend) Mode() BackendMode { return BackendS3 }
 
+// SetMaxRetention bounds every reservation's expiry to at most now + retention,
+// matching the access-http payload retention cap.
+func (b *S3Backend) SetMaxRetention(retention time.Duration) {
+	if b != nil && retention > 0 {
+		b.retention = retention
+	}
+}
+
 func (b *S3Backend) Reserve(ctx context.Context, in payload.ReserveInput, parts []PartIntent) (payload.Object, []PartGrant, error) {
+	expiresAt := in.ParentDeadline
+	if b.retention > 0 {
+		maxExpiry := b.now().UTC().Add(b.retention)
+		if expiresAt.IsZero() || expiresAt.After(maxExpiry) {
+			expiresAt = maxExpiry
+		}
+	}
 	input := s3payload.ReserveInput{
 		ObjectID:                   in.ObjectID,
 		NodeID:                     b.nodeID,
@@ -175,7 +191,7 @@ func (b *S3Backend) Reserve(ctx context.Context, in payload.ReserveInput, parts 
 		Length:                     in.Length,
 		ReservedBytes:              in.ReservedBytes,
 		Digest:                     append([]byte(nil), in.Digest...),
-		ExpiresAt:                  in.ParentDeadline,
+		ExpiresAt:                  expiresAt,
 		GrantGeneration:            in.GrantGeneration,
 		RevocationGeneration:       in.RevocationGeneration,
 		DeviceRevocationGeneration: in.DeviceRevocationGeneration,

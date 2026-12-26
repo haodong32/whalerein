@@ -1431,7 +1431,10 @@ impl Core {
                 },
             )
             .await?;
-        if handle.status != OnlineStatus::HostAccepted {
+        if !matches!(
+            handle.status,
+            OnlineStatus::HostAccepted | OnlineStatus::Received
+        ) {
             return Ok(handle);
         }
         self.await_command_terminal(host, handle).await
@@ -2042,7 +2045,10 @@ impl Core {
                 command_id,
             )
             .await?;
-        let handle = if handle.status == OnlineStatus::HostAccepted {
+        let handle = if matches!(
+            handle.status,
+            OnlineStatus::HostAccepted | OnlineStatus::Received
+        ) {
             self.await_command_terminal(host, handle).await?
         } else {
             handle
@@ -2103,7 +2109,10 @@ impl Core {
                 None,
             )
             .await?;
-        if handle.status == OnlineStatus::HostAccepted {
+        if matches!(
+            handle.status,
+            OnlineStatus::HostAccepted | OnlineStatus::Received
+        ) {
             self.await_command_terminal(host, handle).await
         } else {
             Ok(handle)
@@ -2195,27 +2204,36 @@ impl Core {
         self.ensure_routing_version(host_id).await?;
         // Submit the decision directly in one round trip; Host Hub enforces
         // approval existence, Agent eligibility, version, and digest.
-        self.control(
-            host_id,
-            RequestPayload {
-                payload: Some(whalerein_proto::request_payload::Payload::ResolveApproval(
-                    ResolveApproval {
-                        approval_id: approval_id.to_owned(),
-                        decision: decision as i32,
-                        expected_digest: expected_digest.to_vec(),
-                        expected_version,
-                    },
-                )),
-            },
-        )
-        .await
-        .map_err(|error| {
-            if error.code() == "payload_digest_mismatch" {
-                CoreError::ApprovalDigestMismatch
-            } else {
-                error
-            }
-        })
+        let handle = self
+            .control(
+                host_id,
+                RequestPayload {
+                    payload: Some(whalerein_proto::request_payload::Payload::ResolveApproval(
+                        ResolveApproval {
+                            approval_id: approval_id.to_owned(),
+                            decision: decision as i32,
+                            expected_digest: expected_digest.to_vec(),
+                            expected_version,
+                        },
+                    )),
+                },
+            )
+            .await
+            .map_err(|error| {
+                if error.code() == "payload_digest_mismatch" {
+                    CoreError::ApprovalDigestMismatch
+                } else {
+                    error
+                }
+            })?;
+        if matches!(
+            handle.status,
+            OnlineStatus::HostAccepted | OnlineStatus::Received
+        ) {
+            self.await_command_terminal(host_id, handle).await
+        } else {
+            Ok(handle)
+        }
     }
 
     pub async fn interrupt(&self, key: &SessionKey) -> CoreResult<CommandHandle> {

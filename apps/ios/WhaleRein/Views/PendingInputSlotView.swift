@@ -75,6 +75,7 @@ struct PendingInputSlotView: View {
         case let .question(requestedID):
             return items.firstIndex { item in
                 guard case let .question(batch) = item else { return false }
+                guard !batch.contentUnavailable else { return false }
                 return requestedID == nil || batch.batchId == requestedID
             }
         }
@@ -85,7 +86,7 @@ struct PendingInputSlotView: View {
             .filter(\.actionable)
             .map(Item.approval)
         let questions = (bridge.conversation?.questions.batches ?? [])
-            .filter { $0.answerable && !$0.contentUnavailable }
+            .filter(\.answerable)
             .map(Item.question)
         return approvals + questions
     }
@@ -118,10 +119,7 @@ struct PendingInputSlotView: View {
                     if index >= items.count { index = max(0, items.count - 1) }
                     reconcilePendingFocus()
                 }
-                .onChange(of: bridge.conversation?.status) { _, _ in
-                    reconcilePendingFocus()
-                }
-                .onChange(of: bridge.conversation?.availability) { _, _ in
+                .onChange(of: bridge.conversation?.revision) { _, _ in
                     reconcilePendingFocus()
                 }
                 .onChange(of: sessionKey) { _, _ in
@@ -144,11 +142,10 @@ struct PendingInputSlotView: View {
             autoPresentItemID = items[matchedIndex].id
             bridge.clearPendingSessionFocus()
         } else {
-            let settled = bridge.conversation?.status == .failed
-                || (bridge.conversation?.status == .ready && bridge.conversation?.availability == .live)
-            if settled {
-                bridge.clearPendingSessionFocus()
-            }
+            bridge.clearStalePendingFocusIfSettled(
+                hostId: bridge.openHostId,
+                sessionId: bridge.openSessionId
+            )
         }
     }
 

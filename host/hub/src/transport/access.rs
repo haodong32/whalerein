@@ -79,6 +79,26 @@ impl std::fmt::Debug for Invitation {
     }
 }
 
+/// Discovered relay object-reservation dialect for an [`AccessClient`] origin.
+const RESERVE_MODE_UNKNOWN: u8 = 0;
+const RESERVE_MODE_S3: u8 = 1;
+const RESERVE_MODE_HTTP: u8 = 2;
+
+struct RelayObjectUpload<'a> {
+    bytes: &'a [u8],
+    sha256: Vec<u8>,
+    host_id: &'a str,
+    device_id: &'a str,
+    session_id: &'a str,
+    channel_id: &'a str,
+    purpose_wire: &'a str,
+    purpose_proto: whalerein_proto::PayloadPurpose,
+    part_id: Option<&'a str>,
+    attachment_scope: Option<&'a str>,
+    result_scope: Option<(&'a str, u64, &'a str)>,
+    expires_at: i64,
+}
+
 #[derive(Clone)]
 pub struct AccessClient {
     base_url: String,
@@ -87,6 +107,7 @@ pub struct AccessClient {
     request_timeout: std::time::Duration,
     transfer_timeout: std::time::Duration,
     plan_fetch_timeout: std::time::Duration,
+    reserve_mode: std::sync::Arc<std::sync::atomic::AtomicU8>,
 }
 
 fn json_u64(value: &serde_json::Value) -> Option<u64> {
@@ -127,6 +148,9 @@ impl AccessClient {
             request_timeout: ACCESS_REQUEST_TIMEOUT,
             transfer_timeout: ACCESS_TRANSFER_TIMEOUT,
             plan_fetch_timeout: PLAN_FETCH_TIMEOUT,
+            reserve_mode: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(
+                RESERVE_MODE_UNKNOWN,
+            )),
         }
     }
 
@@ -693,128 +717,24 @@ impl AccessClient {
         // Access owns the retention check. Keeping the requested expiry lets its
         // typed rejection surface instead of storing an object that expires
         // before the metadata and cache row that name it.
-        let expires_at = expires_at_unix_ms;
-        let signature_message = |signed_at: i64| {
-            format!(
-                "whalerein/v1/host-auth|relay|reserve|6|{host_id}|{device_id}|{session_id}|{channel_id}|{ATTACHMENT_OBJECT_PURPOSE}|{attachment_object_key}|{}|{}|{expires_at}|{signed_at}",
-                bytes.len(),
-                hex::encode(&sha256)
-            )
-        };
-        let intents = Self::part_intents(bytes);
-        let reserve = |signed_at: i64, intents: &[serde_json::Value]| {
-            serde_json::json!({
-                "relayVersion": 6,
-                "hostId": host_id,
-                "deviceId": device_id,
-                "sessionId": session_id,
-                "channelId": channel_id,
-                "purpose": ATTACHMENT_OBJECT_PURPOSE,
-                // `partId` is the legacy wire field name for the object key.
-                "partId": attachment_object_key,
-                "attachmentScope": session_id,
-                "ciphertextBytes": bytes.len(),
-                "sha256": STANDARD.encode(&sha256),
-                "expiresAtUnixMs": expires_at,
-                "signedAtUnixMs": signed_at,
-                "signature": URL_SAFE_NO_PAD.encode(
-                    identity.sign_authorization(signature_message(signed_at).as_bytes())
-                ),
-                "partIntents": intents,
-            })
-        };
-        let reserve_at = crate::util::now_unix_ms();
-        let mut response = self
-            .http
-            .post(format!("{}/v1/relay/objects", self.base_url))
-            .header("content-type", "application/json")
-            .header("WhaleRein-Attachment-Scope", session_id)
-            .timeout(self.request_timeout)
-            .json(&reserve(reserve_at, &intents))
-            .send()
-            .await
-            .map_err(|error| AccessError::Transport(error.to_string()))?;
-        if !intents.is_empty()
-            && matches!(
-                response.status(),
-                reqwest::StatusCode::CONFLICT | reqwest::StatusCode::BAD_REQUEST
-            )
-        {
-            // access-http rejects the S3-only manifest; retry once without it.
-            // Other refusals stay authoritative instead of becoming a second,
-            // always-invalid manifest-less reservation on an S3 deployment.
-            response = self
-                .http
-                .post(format!("{}/v1/relay/objects", self.base_url))
-                .header("content-type", "application/json")
-                .header("WhaleRein-Attachment-Scope", session_id)
-                .timeout(self.request_timeout)
-                .json(&reserve(reserve_at, &[]))
-                .send()
-                .await
-                .map_err(|error| AccessError::Transport(error.to_string()))?;
-        }
-        if !response.status().is_success() {
-            return Err(AccessError::Rejected {
-                status: response.status().as_u16(),
-            });
-        }
-        let reservation: serde_json::Value = response
-            .json()
-            .await
-            .map_err(|error| AccessError::Transport(error.to_string()))?;
-        let object_id = reservation
-            .get("objectId")
-            .and_then(serde_json::Value::as_str)
-            .ok_or(AccessError::InvalidBody)?;
-        let owner_node_id = reservation
-            .get("ownerNodeId")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let completed = self
-            .upload_reserved_bytes(&reservation, object_id, bytes, &sha256, identity)
-            .await?;
-        let finish_signed_at = crate::util::now_unix_ms();
-        let finish_message = format!(
-            "whalerein/v1/host-auth|relay|finish|6|{object_id}|{}|{}|{finish_signed_at}",
-            bytes.len(),
-            hex::encode(&sha256)
-        );
-        let finish_signature =
-            URL_SAFE_NO_PAD.encode(identity.sign_authorization(finish_message.as_bytes()));
-        let response = self
-            .http
-            .post(format!(
-                "{}/v1/relay/objects/{object_id}/finish",
-                self.base_url
-            ))
-            .header("content-type", "application/json")
-            .timeout(self.request_timeout)
-            .json(&serde_json::json!({
-                "relayVersion": 6,
-                "ciphertextBytes": bytes.len(),
-                "sha256": STANDARD.encode(&sha256),
-                "completedParts": completed,
-                "signedAtUnixMs": finish_signed_at,
-                "signature": finish_signature,
-            }))
-            .send()
-            .await
-            .map_err(|error| AccessError::Transport(error.to_string()))?;
-        if !response.status().is_success() {
-            return Err(AccessError::Rejected {
-                status: response.status().as_u16(),
-            });
-        }
-        Ok(whalerein_proto::PayloadReference {
-            object_id: object_id.to_string(),
-            owner_node_id,
-            ciphertext_bytes: bytes.len() as u64,
-            sha256,
-            expires_at_unix_ms: expires_at,
-            purpose: whalerein_proto::PayloadPurpose::AttachmentPart as i32,
-        })
+        self.upload_relay_object(
+            RelayObjectUpload {
+                bytes,
+                sha256,
+                host_id,
+                device_id,
+                session_id,
+                channel_id,
+                purpose_wire: ATTACHMENT_OBJECT_PURPOSE,
+                purpose_proto: whalerein_proto::PayloadPurpose::AttachmentPart,
+                part_id: Some(attachment_object_key),
+                attachment_scope: Some(session_id),
+                result_scope: None,
+                expires_at: expires_at_unix_ms,
+            },
+            identity,
+        )
+        .await
     }
 
     /// Upload one result body and return its payload reference. Access chooses
@@ -839,39 +759,118 @@ impl AccessClient {
         let sha256 = hasher.finalize().to_vec();
         let reserve_at = crate::util::now_unix_ms();
         let expires_at = expires_at_unix_ms.min(reserve_at + 300_000);
-        let intents = Self::part_intents(bytes);
-        let reserve = |signed_at: i64, intents: &[serde_json::Value]| {
-            let message = format!(
-                "whalerein/v1/host-auth|relay|reserve|6|{host_id}|{device_id}|{session_id}|{channel_id}|PAYLOAD_PURPOSE_RESULT||{}|{}|{expires_at}|{signed_at}",
+        self.upload_relay_object(
+            RelayObjectUpload {
+                bytes,
+                sha256,
+                host_id,
+                device_id,
+                session_id,
+                channel_id,
+                purpose_wire: "PAYLOAD_PURPOSE_RESULT",
+                purpose_proto: whalerein_proto::PayloadPurpose::Result,
+                part_id: None,
+                attachment_scope: None,
+                result_scope: Some((request_id, enrollment_generation, connection_ref)),
+                expires_at,
+            },
+            identity,
+        )
+        .await
+    }
+
+    async fn upload_relay_object(
+        &self,
+        params: RelayObjectUpload<'_>,
+        identity: &HostIdentity,
+    ) -> Result<whalerein_proto::PayloadReference, AccessError> {
+        use std::sync::atomic::Ordering;
+
+        let RelayObjectUpload {
+            bytes,
+            sha256,
+            host_id,
+            device_id,
+            session_id,
+            channel_id,
+            purpose_wire,
+            purpose_proto,
+            part_id,
+            attachment_scope,
+            result_scope,
+            expires_at,
+        } = params;
+        let part_id_transcript = part_id.unwrap_or("");
+        let signature_message = |signed_at: i64| {
+            format!(
+                "whalerein/v1/host-auth|relay|reserve|6|{host_id}|{device_id}|{session_id}|{channel_id}|{purpose_wire}|{part_id_transcript}|{}|{}|{expires_at}|{signed_at}",
                 bytes.len(),
                 hex::encode(&sha256)
-            );
-            let signature = URL_SAFE_NO_PAD.encode(identity.sign_authorization(message.as_bytes()));
-            serde_json::json!({
+            )
+        };
+        let reserve = |signed_at: i64, intents: &[serde_json::Value]| {
+            let mut body = serde_json::json!({
                 "relayVersion": 6,
                 "hostId": host_id,
                 "deviceId": device_id,
                 "sessionId": session_id,
                 "channelId": channel_id,
-                "purpose": "PAYLOAD_PURPOSE_RESULT",
+                "purpose": purpose_wire,
                 "ciphertextBytes": bytes.len(),
                 "sha256": STANDARD.encode(&sha256),
                 "expiresAtUnixMs": expires_at,
                 "signedAtUnixMs": signed_at,
-                "signature": signature,
-                "requestId": request_id,
-                "enrollmentGeneration": enrollment_generation,
-                "connectionRef": connection_ref,
+                "signature": URL_SAFE_NO_PAD.encode(
+                    identity.sign_authorization(signature_message(signed_at).as_bytes())
+                ),
                 "partIntents": intents,
-            })
+            });
+            let map = body.as_object_mut().expect("json object");
+            if let Some(part_id) = part_id {
+                map.insert("partId".into(), serde_json::Value::String(part_id.into()));
+            }
+            if let Some(scope) = attachment_scope {
+                map.insert(
+                    "attachmentScope".into(),
+                    serde_json::Value::String(scope.into()),
+                );
+            }
+            if let Some((request_id, enrollment_generation, connection_ref)) = result_scope {
+                map.insert(
+                    "requestId".into(),
+                    serde_json::Value::String(request_id.into()),
+                );
+                map.insert(
+                    "enrollmentGeneration".into(),
+                    serde_json::Value::from(enrollment_generation),
+                );
+                map.insert(
+                    "connectionRef".into(),
+                    serde_json::Value::String(connection_ref.into()),
+                );
+            }
+            body
         };
-        let mut response = self
-            .http
-            .post(format!("{}/v1/relay/objects", self.base_url))
-            .header("content-type", "application/json")
-            .timeout(self.request_timeout)
-            .json(&reserve(reserve_at, &intents))
-            .send()
+        let send_reserve = |payload: serde_json::Value| {
+            let mut req = self
+                .http
+                .post(format!("{}/v1/relay/objects", self.base_url))
+                .header("content-type", "application/json")
+                .timeout(self.request_timeout);
+            if let Some(scope) = attachment_scope {
+                req = req.header("WhaleRein-Attachment-Scope", scope);
+            }
+            req.json(&payload).send()
+        };
+
+        let cached_mode = self.reserve_mode.load(Ordering::Relaxed);
+        let intents = if cached_mode == RESERVE_MODE_HTTP {
+            Vec::new()
+        } else {
+            Self::part_intents(bytes)
+        };
+        let reserve_at = crate::util::now_unix_ms();
+        let mut response = send_reserve(reserve(reserve_at, &intents))
             .await
             .map_err(|error| AccessError::Transport(error.to_string()))?;
         if !intents.is_empty()
@@ -880,16 +879,18 @@ impl AccessClient {
                 reqwest::StatusCode::CONFLICT | reqwest::StatusCode::BAD_REQUEST
             )
         {
-            // access-http rejects the S3-only manifest; retry once without it.
-            response = self
-                .http
-                .post(format!("{}/v1/relay/objects", self.base_url))
-                .header("content-type", "application/json")
-                .timeout(self.request_timeout)
-                .json(&reserve(reserve_at, &[]))
-                .send()
+            // access-http rejects the S3-only manifest; retry once without it
+            // and cache the backend dialect on success so later uploads avoid a
+            // guaranteed 409 round-trip and duplicate PQ signature.
+            response = send_reserve(reserve(reserve_at, &[]))
                 .await
                 .map_err(|error| AccessError::Transport(error.to_string()))?;
+            if response.status().is_success() {
+                self.reserve_mode
+                    .store(RESERVE_MODE_HTTP, Ordering::Relaxed);
+            }
+        } else if !intents.is_empty() && response.status().is_success() {
+            self.reserve_mode.store(RESERVE_MODE_S3, Ordering::Relaxed);
         }
         if !response.status().is_success() {
             return Err(AccessError::Rejected {
@@ -909,6 +910,10 @@ impl AccessClient {
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default()
             .to_string();
+        let settled_expires_at = reservation
+            .get("expiresAtUnixMs")
+            .and_then(json_i64)
+            .unwrap_or(expires_at);
         let completed = self
             .upload_reserved_bytes(&reservation, object_id, bytes, &sha256, identity)
             .await?;
@@ -949,8 +954,8 @@ impl AccessClient {
             owner_node_id,
             ciphertext_bytes: bytes.len() as u64,
             sha256,
-            expires_at_unix_ms: expires_at,
-            purpose: whalerein_proto::PayloadPurpose::Result as i32,
+            expires_at_unix_ms: settled_expires_at,
+            purpose: purpose_proto as i32,
         })
     }
 
