@@ -1083,7 +1083,12 @@ func (r *Registry) HostConnection(hostID string) (Ref, bool) {
 // revocation freezes this full set: a reconnect overlap can leave several
 // admitted sockets for one enrollment, and every one of them belongs to the
 // removed Host.
+//
+// Bumping the revocation epoch before snapshotting fences any in-flight Host
+// handshake that authenticated before the removal committed, so it cannot
+// sneak into tryAdd between freezeHostConnection and DropHostScope.
 func (r *Registry) HostConnections(hostID string) []store.ScopeConnection {
+	r.bumpRevocationEpoch()
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	live := r.liveConnsOfKindLocked(KindHost)

@@ -330,3 +330,20 @@ async fn app_open_session_positional_honors_the_environment_and_prefix() {
         "a cold inventory expands one unique prefix with exactly one page read"
     );
 }
+
+#[tokio::test]
+async fn app_open_with_host_preserves_resolved_host_id() {
+    let f = Fixture::paired().await;
+    // Make host-2 the default host so an unpreserved host_id would fall back
+    // to host-2 via resolve_operation_host(None) instead of opening host-1.
+    f.enable_second_host("session-default", "host-2").await;
+    seed(&f, vec![session_row("session-beta", "Beta on host-1")]);
+
+    let opened = f
+        .run(&["app", "open", "SESSION-BET", "--host", "host-1"])
+        .await;
+    assert_eq!(opened.exit, 0, "{opened:?}");
+    let session = &opened.to_json()["data"]["snapshot"]["state"]["session"];
+    assert_eq!(session["host_id"], "host-1", "{opened:?}");
+    assert_eq!(session["session_id"], "session-beta", "{opened:?}");
+}

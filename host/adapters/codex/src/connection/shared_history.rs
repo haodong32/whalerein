@@ -71,7 +71,7 @@ async fn scan(
                 if error.message.contains("not materialized") {
                     return Ok(());
                 }
-                if error.message.contains("requires experimentalApi") {
+                if turn_cursor.is_none() && error.message.contains("requires experimentalApi") {
                     return scan_thread_read(rpc, session, visit).await;
                 }
                 return Err(history_reject_to_error(error));

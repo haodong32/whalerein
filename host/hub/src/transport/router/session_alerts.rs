@@ -833,28 +833,24 @@ async fn run_session_alert_watch(
                     SourceEvent::SessionWithdrawn { .. } => return,
                     SourceEvent::Gap { .. } => {
                         // A source gap can hide transitions. Re-baseline silently
-                        // instead of raising an alert for state the detector missed.
-                        // A failed recovery read is retried on the tick so the
-                        // tracker does not keep the pre-gap state indefinitely.
+                        // unless an attention alert is pending or an unconfirmed
+                        // event read is still outstanding, in which case the
+                        // recovered snapshot must advance through `observe()` so
+                        // withdrawals and turn ends are still published.
                         match read_alert_inputs(&attached, &native, config.query_timeout).await {
                             Some(inputs) => {
                                 let opening = !baseline_installed;
                                 baseline_installed = true;
                                 gap_rebaseline_due = false;
-                                if opening && (refresh_due || observed) {
-                                    let now = Instant::now();
-                                    let now_ms = now_unix_ms();
-                                    refresh_due = false;
-                                    let was_running = tracker.note_running(inputs.running);
-                                    if !inputs.running && was_running {
-                                        tracker.note_turn_ended();
-                                    }
-                                    tracker.set_counts(inputs.approvals, inputs.questions);
-                                    tracker.observe(now, now_ms)
-                                } else {
-                                    tracker.baseline(inputs);
-                                    None
-                                }
+                                apply_recovered_inputs(
+                                    &mut tracker,
+                                    inputs,
+                                    opening,
+                                    observed,
+                                    &mut refresh_due,
+                                    Instant::now(),
+                                    now_unix_ms(),
+                                )
                             }
                             None => {
                                 gap_rebaseline_due = true;
@@ -869,11 +865,8 @@ async fn run_session_alert_watch(
                 if !baseline_installed || gap_rebaseline_due {
                     // The opening read or a Gap re-baseline failed, so the
                     // tracker has no authoritative run-phase/attention state
-                    // (it is not merely silent). Retry the full read; installing
-                    // it late is silent for state that was already present, but
-                    // an event-observed transition (or an unconfirmed event
-                    // read) still has to surface through the normal transition
-                    // derivation.
+                    // (it is not merely silent). Retry the full read using the
+                    // same reconciliation policy as an immediate Gap recovery.
                     let now = Instant::now();
                     let now_ms = now_unix_ms();
                     let opening = !baseline_installed;
@@ -881,30 +874,15 @@ async fn run_session_alert_watch(
                         Some(inputs) => {
                             baseline_installed = true;
                             gap_rebaseline_due = false;
-                            if opening && (refresh_due || observed) {
-                                refresh_due = false;
-                                let was_running = tracker.note_running(inputs.running);
-                                if !inputs.running && was_running {
-                                    tracker.note_turn_ended();
-                                }
-                                tracker.set_counts(inputs.approvals, inputs.questions);
-                                tracker.observe(now, now_ms)
-                            } else if !opening
-                                && (refresh_due || tracker.has_pending_attention())
-                            {
-                                // A previously announced attention alert (or an
-                                // unconfirmed event read) must still advance
-                                // through observe, so an expiry or resolution is
-                                // published as the withdrawal rather than
-                                // silently overwritten by the recovered state.
-                                refresh_due = false;
-                                tracker.note_running(inputs.running);
-                                tracker.set_counts(inputs.approvals, inputs.questions);
-                                tracker.observe(now, now_ms)
-                            } else {
-                                tracker.baseline(inputs);
-                                None
-                            }
+                            apply_recovered_inputs(
+                                &mut tracker,
+                                inputs,
+                                opening,
+                                observed,
+                                &mut refresh_due,
+                                now,
+                                now_ms,
+                            )
                         }
                         None => None,
                     }
@@ -939,6 +917,42 @@ async fn run_session_alert_watch(
             signal.host_id.clone_from(&host_id);
             publish_session_alert(&outbox, &pending, signal);
         }
+    }
+}
+
+/// Apply a recovered full inventory snapshot after a missing opening baseline
+/// or a `SourceEvent::Gap` (both immediate and tick-retried).
+///
+/// Re-baselining is silent when no transition is awaiting confirmation or
+/// withdrawal. When an attention alert is pending, an event-triggered read was
+/// still unconfirmed, or an event was already observed before the opening
+/// baseline arrived, the recovered snapshot advances through `observe()` and
+/// records `note_turn_ended()` if a previously running turn ended.
+fn apply_recovered_inputs(
+    tracker: &mut SessionAlertTracker,
+    inputs: AlertInputs,
+    opening: bool,
+    observed: bool,
+    refresh_due: &mut bool,
+    now: Instant,
+    now_ms: i64,
+) -> Option<SessionAlertSignal> {
+    let should_observe = if opening {
+        *refresh_due || observed
+    } else {
+        *refresh_due || tracker.has_pending_attention()
+    };
+    if should_observe {
+        *refresh_due = false;
+        let was_running = tracker.note_running(inputs.running);
+        if was_running && !inputs.running {
+            tracker.note_turn_ended();
+        }
+        tracker.set_counts(inputs.approvals, inputs.questions);
+        tracker.observe(now, now_ms)
+    } else {
+        tracker.baseline(inputs);
+        None
     }
 }
 

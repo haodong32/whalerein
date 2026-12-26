@@ -62,10 +62,10 @@ pub(super) fn response_error(payload: &ResponsePayload) -> CoreError {
 }
 
 pub(super) fn source_response_error(payload: &ResponsePayload) -> CoreError {
-    let CoreError::Host { code, message } = response_error(payload) else {
-        unreachable!()
-    };
-    CoreError::Source { code, message }
+    match response_error(payload) {
+        CoreError::Host { code, message } => CoreError::Source { code, message },
+        other => other,
+    }
 }
 
 pub(super) fn delivery_id_of(payload: &ResponsePayload) -> Option<String> {

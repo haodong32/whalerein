@@ -100,8 +100,7 @@ func (h *hostScopeHarness) waitConnections(t *testing.T, hosts, devices int) {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
 	for {
-		gotHosts := len(h.ws.Registry().HostConnections("h1"))
-		gotDevices := len(h.ws.Registry().DeviceConnections("d"))
+		gotHosts, gotDevices := h.ws.Registry().Counts()
 		if gotHosts == hosts && gotDevices == devices {
 			return
 		}

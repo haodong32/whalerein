@@ -1329,15 +1329,30 @@ class _QuietHandler(SimpleHTTPRequestHandler):
         self.send_error(403, "Forbidden host")
         return True
 
-    def _allowed_path(self):
-        candidate = Path(super().translate_path(self.path))
+    def _is_allowed_target(self, target):
         try:
-            resolved = candidate.resolve(strict=False)
+            resolved = target.resolve(strict=False)
         except (OSError, RuntimeError):
             return False
         if resolved in self.ALLOWED_FILES:
             return True
         return any(resolved == root or root in resolved.parents for root in self.ALLOWED_ROOTS)
+
+    def _allowed_path(self):
+        candidate = Path(super().translate_path(self.path))
+        if not self._is_allowed_target(candidate):
+            return False
+        try:
+            resolved = candidate.resolve(strict=False)
+            if resolved.is_dir():
+                for index_name in getattr(self, "index_pages", ("index.html", "index.htm")):
+                    index_path = resolved / index_name
+                    if index_path.exists() or index_path.is_symlink():
+                        if not self._is_allowed_target(index_path):
+                            return False
+        except (OSError, RuntimeError):
+            return False
+        return True
 
     def _reject_forbidden_path(self):
         if self._allowed_path():

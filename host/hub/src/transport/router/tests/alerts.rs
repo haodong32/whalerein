@@ -1407,3 +1407,57 @@ async fn failed_gap_rebaseline_still_withdraws_an_announced_attention_alert() {
     assert_eq!(withdrawn.phase, 1, "running after resolution");
     assert_eq!(withdrawn.pending_count, 0);
 }
+
+/// An immediate `SourceEvent::Gap` recovery while attention is pending must
+/// follow the same withdrawal policy as a delayed tick recovery: if the
+/// approval was resolved during the gap it publishes the withdrawal (`running`
+/// if still running, or `completed` if the turn also ended).
+#[tokio::test]
+async fn immediate_gap_rebaseline_withdraws_pending_attention_and_handles_turn_end() {
+    let (hub, router, _device, mut outbox) = fixture_with_outbox().await;
+    let adapter = attach_spec(
+        &hub,
+        shared_spec("reg-gap-immediate").with_runtime_phase("running"),
+    )
+    .await;
+
+    // Long tick so the withdrawal must come from the immediate Gap read, not a
+    // periodic pending-attention refresh.
+    router.enable_session_alerts_with(SessionAlertConfig {
+        tick: Duration::from_secs(60),
+        running_throttle: Duration::from_millis(50),
+        query_timeout: Duration::from_secs(1),
+    });
+    wait_for_background_watch(&adapter, "reg-gap-immediate").await;
+    assert!(
+        wait_for_state_reads(&adapter, "reg-gap-immediate", 1).await,
+        "the watch-opening baseline must sample the running phase"
+    );
+
+    let approval = approval_named("approval-gap-immediate", 60_000);
+    assert!(adapter.set_approvals("reg-gap-immediate", vec![approval.clone()]));
+    adapter.emit(
+        "reg-gap-immediate",
+        crate::SourceEvent::ApprovalRequested(approval),
+    );
+    let awaiting = next_alert(&mut outbox).await;
+    assert_eq!(awaiting.phase, 2, "awaiting_approval");
+    assert_eq!(awaiting.pending_count, 1);
+
+    // During the gap, the approval resolves and the running turn finishes.
+    assert!(adapter.set_approvals("reg-gap-immediate", Vec::new()));
+    assert!(adapter.set_runtime_phase("reg-gap-immediate", "idle"));
+    adapter.emit(
+        "reg-gap-immediate",
+        crate::SourceEvent::Gap {
+            scope: "reg-gap-immediate".into(),
+            reason: "watch skipped 2 events".into(),
+        },
+    );
+
+    let terminal = tokio::time::timeout(Duration::from_secs(2), next_alert(&mut outbox))
+        .await
+        .expect("an immediate gap recovery must withdraw pending attention and publish completed");
+    assert_eq!(terminal.phase, 4, "completed after resolution and turn end");
+    assert_eq!(terminal.pending_count, 0);
+}

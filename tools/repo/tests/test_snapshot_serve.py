@@ -273,6 +273,24 @@ def test_serve_refuses_symlink_escape_from_an_allowed_snapshot_root(tmp_path):
         _stop(server, thread)
 
 
+def test_serve_refuses_directory_index_symlink_escape(tmp_path):
+    root = _snapshot_repo(tmp_path)
+    sub = root / ".local-docs/snapshots/sub"
+    sub.mkdir()
+    (sub / "index.html").symlink_to(root / ".git/config")
+    server, url = snapshot_html.create_server(root, root / ".local-docs/snapshots/index.html")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = url.rsplit("/.local-docs/", 1)[0]
+        for path in ("/.local-docs/snapshots/sub/", "/.local-docs/snapshots/sub"):
+            response = _raw_request(base + path, "127.0.0.1")
+            assert _status(response) == 403, (path, response[:200])
+            assert b"private.git" not in response
+    finally:
+        _stop(server, thread)
+
+
 def test_serve_still_serves_gallery_artifacts_references_and_bundled_images(tmp_path):
     root = _snapshot_repo(tmp_path)
     server, url = snapshot_html.create_server(root, root / ".local-docs/snapshots/index.html")

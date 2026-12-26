@@ -14,7 +14,6 @@ use crate::protocol::WireSessionEvent;
 struct RetryRecord {
     turn: Option<u64>,
     step: Option<u64>,
-    started: bool,
 }
 
 /// Stateful projection for retries, which need a cancellation notice when a
@@ -63,7 +62,6 @@ impl Projection {
                         RetryRecord {
                             turn: event.data.get("turn").and_then(Value::as_u64),
                             step: event.data.get("step").and_then(Value::as_u64),
-                            started: false,
                         },
                     );
                 }
@@ -71,9 +69,7 @@ impl Projection {
             }
             "llm/retry-started" => {
                 if let Some(id) = event.data.get("retryId").and_then(Value::as_str) {
-                    if let Some(retry) = self.retries.get_mut(id) {
-                        retry.started = true;
-                    }
+                    self.retries.remove(id);
                 }
                 Vec::new()
             }
@@ -83,7 +79,7 @@ impl Projection {
                 let mut cancelled: Vec<String> = self
                     .retries
                     .iter()
-                    .filter(|(_, retry)| !retry.started && retry.turn == turn)
+                    .filter(|(_, retry)| retry.turn == turn)
                     .filter(|(_, retry)| event.kind == "turn/end" || retry.step == step)
                     .map(|(id, _)| id.clone())
                     .collect();
@@ -2140,6 +2136,10 @@ mod projection_tests {
             "llm/retry-started",
             serde_json::json!({"retryId": "r1", "turn": 2, "step": 3}),
         ));
+        assert!(
+            projection.retries.is_empty(),
+            "started retries must be removed from the pending retry map"
+        );
         let ended = projection.messages(&event(
             "step/end",
             serde_json::json!({"turn": 2, "step": 3}),

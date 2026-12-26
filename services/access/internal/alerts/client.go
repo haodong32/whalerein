@@ -189,6 +189,7 @@ type Client struct {
 	sleep  func(context.Context, time.Duration)
 
 	mu      sync.Mutex
+	closed  bool
 	pending map[string]*pendingPair
 	order   []string
 	notify  chan struct{}
@@ -295,6 +296,11 @@ func (c *Client) Enqueue(signal Signal) bool {
 	}
 	key := signal.HostID + "\n" + signal.RouteKey
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		c.noteDropped(dropReasonShutdown, signal.Phase)
+		return false
+	}
 	pair, exists := c.pending[key]
 	if !exists && len(c.pending) >= c.cfg.QueueLimit {
 		c.mu.Unlock()
@@ -502,6 +508,7 @@ func (c *Client) Run(ctx context.Context) {
 // bounded warning carrying only the count.
 func (c *Client) dropPendingOnShutdown() {
 	c.mu.Lock()
+	c.closed = true
 	remaining := 0
 	for _, pair := range c.pending {
 		remaining += len(pair.signals)

@@ -716,6 +716,7 @@ impl AppController {
             Some(FollowProofOutcome::Carried {
                 generation: current_generation,
             }) => {
+                self.shared.publish(snapshots, Vec::new());
                 let _ = self
                     .dispatch_deferred_interrupt(session, current_generation)
                     .await;
@@ -955,6 +956,7 @@ impl AppController {
                     Some(SendProofOutcome::Carried {
                         generation: current_generation,
                     }) => {
+                        self.shared.publish(snapshots, Vec::new());
                         let _ = self
                             .dispatch_deferred_interrupt(session, current_generation)
                             .await;

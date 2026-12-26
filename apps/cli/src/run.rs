@@ -685,6 +685,7 @@ where
         // runs; forwarding the literal input would open a conversation named
         // `-` or a truncated id instead of the selected session.
         let mut action = action.clone();
+        let mut resolved_host: Option<String> = None;
         if let AppCommand::Open { session } = &mut action {
             let resolved = match resolution_or_interrupt(
                 &mut signal,
@@ -706,11 +707,21 @@ where
                 resolved.as_ref().err().map(SessionResolveError::code),
             );
             match resolved {
-                Ok(key) => session.clone_from(&key.session_id),
+                Ok(key) => {
+                    session.clone_from(&key.session_id);
+                    resolved_host = Some(key.host_id);
+                }
                 Err(error) => return error.into_outcome(&command),
             }
         }
-        let mut work = Box::pin(crate::app::run_live(&core, &action, &command, json, output));
+        let mut work = Box::pin(crate::app::run_live(
+            &core,
+            resolved_host.as_deref(),
+            &action,
+            &command,
+            json,
+            output,
+        ));
         let outcome = tokio::select! {
             biased;
             _ = signal.as_mut() => {

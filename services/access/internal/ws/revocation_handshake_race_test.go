@@ -179,3 +179,77 @@ func TestHostRevocationRacingAnInFlightHandshakeDoesNotAdmitTheConnection(t *tes
 		time.Sleep(5 * time.Millisecond)
 	}
 }
+
+// Freezing Host connections for a concurrent Host removal must fence an
+// in-flight Host handshake before DropHostScope or Kick runs, so a removed
+// Host whose handshake authenticated before removal commits cannot sneak into
+// tryAdd after freezeHostConnection observed zero live connections.
+func TestHostRemovalFreezeRacingAnInFlightHostHandshakeDoesNotAdmitTheConnection(t *testing.T) {
+	fixture := newAuthFixture()
+	server := newTestServer(t, fixture)
+	httpServer := httptest.NewServer(server.Handler())
+	t.Cleanup(httpServer.Close)
+	url := "ws" + strings.TrimPrefix(httpServer.URL, "http") + "/v1/ws"
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	server.SetBlocker(func(kind, id string) bool {
+		if kind == "host" && id == "h2" {
+			once.Do(func() {
+				close(entered)
+				<-release
+			})
+		}
+		return false
+	})
+
+	type dialResult struct {
+		socket *websocket.Conn
+		err    error
+	}
+	dialed := make(chan dialResult, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		socket, _, err := websocket.Dial(ctx, url, &websocket.DialOptions{
+			Subprotocols: []string{Subprotocol},
+			HTTPHeader:   http.Header{"Authorization": []string{"Bearer host:h2:host-credential"}},
+		})
+		dialed <- dialResult{socket: socket, err: err}
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Host handshake did not reach the post-authentication gate")
+	}
+
+	// Host removal freezes the Host's live connection set before dropping
+	// scopes or kicking refs. Even with no live connection yet, this snapshot
+	// must advance the revocation epoch so the racing handshake is rejected
+	// when it reaches tryAdd.
+	if frozen := server.HostConnections("h2"); len(frozen) != 0 {
+		t.Fatalf("frozen Host connections = %+v, want none", frozen)
+	}
+	close(release)
+
+	var result dialResult
+	select {
+	case result = <-dialed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Host handshake did not finish after HostConnections freeze")
+	}
+	if result.err != nil {
+		return
+	}
+	t.Cleanup(func() { _ = result.socket.CloseNow() })
+
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if server.HostOnline("h2") {
+			t.Fatal("Host connection racing HostConnections freeze was admitted")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}

@@ -10699,6 +10699,212 @@ async fn a_deferred_stop_survives_a_switch_back_before_the_send_receipt() {
 }
 
 #[tokio::test]
+async fn manual_stop_in_reopened_session_prevents_duplicate_carried_interrupt() {
+    let backend = Arc::new(BarrierBackend::new());
+    let controller = Arc::new(AppController::new(backend.clone()));
+    let session_a = SessionRef::new("host", "session-a");
+    let session_b = SessionRef::new("host", "session-b");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session_a.clone(),
+        })
+        .await
+        .expect("open a");
+
+    let send_controller = Arc::clone(&controller);
+    let send_task = tokio::spawn(async move {
+        send_controller
+            .dispatch(AppAction::SendMessage {
+                text: "in flight".into(),
+                delivery: AppDeliveryChoice::Send,
+            })
+            .await
+    });
+    backend.send_entered.notified().await;
+    controller
+        .dispatch(AppAction::Interrupt)
+        .await
+        .expect("defer interrupt");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session_b.clone(),
+        })
+        .await
+        .expect("open b");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session_a.clone(),
+        })
+        .await
+        .expect("reopen a");
+    // Manual Stop in the reopened session dispatches immediately and must
+    // consume session A's carried stop so the old send receipt does not fire a
+    // second interrupt.
+    controller
+        .dispatch(AppAction::Interrupt)
+        .await
+        .expect("manual interrupt");
+    backend.send_release.notify_one();
+    send_task.await.expect("join send").expect("send ok");
+
+    assert_eq!(
+        backend
+            .interrupt_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "old send receipt must not fire a duplicate interrupt after manual Stop in reopened session"
+    );
+}
+
+#[tokio::test]
+async fn carried_stop_on_reopened_session_shows_submitted_and_interrupting_while_inflight() {
+    let mut backend = BarrierBackend::new();
+    let interrupt_entered = Arc::new(tokio::sync::Notify::new());
+    let interrupt_release = Arc::new(tokio::sync::Notify::new());
+    backend.interrupt_entered = Some(Arc::clone(&interrupt_entered));
+    backend.interrupt_release = Some(Arc::clone(&interrupt_release));
+    let backend = Arc::new(backend);
+    let controller = Arc::new(AppController::new(backend.clone()));
+    let session_a = SessionRef::new("host", "session-a");
+    let session_b = SessionRef::new("host", "session-b");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session_a.clone(),
+        })
+        .await
+        .expect("open a");
+
+    let send_controller = Arc::clone(&controller);
+    let send_task = tokio::spawn(async move {
+        send_controller
+            .dispatch(AppAction::SendMessage {
+                text: "in flight".into(),
+                delivery: AppDeliveryChoice::Send,
+            })
+            .await
+    });
+    backend.send_entered.notified().await;
+    controller
+        .dispatch(AppAction::Interrupt)
+        .await
+        .expect("defer interrupt");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session_b.clone(),
+        })
+        .await
+        .expect("open b");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session_a.clone(),
+        })
+        .await
+        .expect("reopen a");
+
+    backend.send_release.notify_one();
+    interrupt_entered.notified().await;
+
+    let inflight = conversation(&controller);
+    assert_eq!(
+        inflight.command.status,
+        AppCommandStatus::Submitted,
+        "carried stop claimed on reopened session must show Submitted"
+    );
+    assert!(
+        inflight.composer.interrupting,
+        "carried stop claimed on reopened session must set interrupting"
+    );
+
+    // Tapping Stop while the carried interrupt is already in flight must be a
+    // no-op instead of dispatching a second interrupt.
+    controller
+        .dispatch(AppAction::Interrupt)
+        .await
+        .expect("duplicate interrupt ignored");
+
+    interrupt_release.notify_one();
+    send_task.await.expect("join send").expect("send ok");
+    assert_eq!(
+        backend
+            .interrupt_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    let settled = conversation(&controller);
+    assert_eq!(settled.command.status, AppCommandStatus::Settled);
+    assert!(!settled.composer.interrupting);
+}
+
+#[tokio::test]
+async fn reopened_session_live_commit_converges_and_dispatches_carried_stop_on_send_timeout() {
+    let mut backend = BarrierBackend::new();
+    backend.send_failure = SendFailure::Timeout;
+    let backend = Arc::new(backend);
+    let controller = Arc::new(AppController::new(backend.clone()));
+    let session_a = SessionRef::new("host", "session-a");
+    let session_b = SessionRef::new("host", "session-b");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session_a.clone(),
+        })
+        .await
+        .expect("open a");
+
+    let send_controller = Arc::clone(&controller);
+    let send_task = tokio::spawn(async move {
+        send_controller
+            .dispatch(AppAction::SendMessage {
+                text: "in flight".into(),
+                delivery: AppDeliveryChoice::Send,
+            })
+            .await
+    });
+    backend.send_entered.notified().await;
+    controller
+        .dispatch(AppAction::Interrupt)
+        .await
+        .expect("defer interrupt");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session_b.clone(),
+        })
+        .await
+        .expect("open b");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session_a.clone(),
+        })
+        .await
+        .expect("reopen a");
+    let reopened_generation = controller
+        .shared
+        .state
+        .lock()
+        .expect("state")
+        .conversation
+        .generation();
+
+    // The live commit arrives on the reopened session while the send RPC is
+    // still in flight, then the send RPC times out.
+    commit_user_message(&controller, &session_a, reopened_generation, "in flight");
+    backend.send_release.notify_one();
+    send_task
+        .await
+        .expect("join send")
+        .expect("live commit converges timed-out send on reopened session");
+
+    assert_eq!(
+        backend
+            .interrupt_sessions
+            .lock()
+            .expect("interrupt sessions")
+            .clone(),
+        vec!["session-a"],
+        "reopened live-commit convergence must claim and dispatch the carried stop"
+    );
+}
+
+#[tokio::test]
 async fn a_deferred_stop_is_dropped_when_the_send_fails_after_a_switch() {
     let mut backend = BarrierBackend::new();
     backend.send_failure = SendFailure::Error;

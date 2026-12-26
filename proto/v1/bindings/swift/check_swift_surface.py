@@ -114,14 +114,15 @@ def _matching_brace(text: str, open_index: int) -> int:
 
 
 def _block_body(text: str, marker: str, description: str) -> str:
-    start = text.find(marker)
+    stripped = _strip_comments(text)
+    start = stripped.find(marker)
     if start == -1:
         raise ValueError(f"{description} not found")
-    open_index = text.find("{", start + len(marker))
+    open_index = stripped.find("{", start + len(marker))
     if open_index == -1:
         raise ValueError(f"{description} has no body")
-    close_index = _matching_brace(text, open_index)
-    return text[open_index + 1 : close_index]
+    close_index = _matching_brace(stripped, open_index)
+    return stripped[open_index + 1 : close_index]
 
 
 def _strip_comments(text: str) -> str:

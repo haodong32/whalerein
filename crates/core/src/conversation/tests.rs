@@ -959,6 +959,53 @@ fn a_first_live_frame_adopts_a_missing_epoch() {
 }
 
 #[test]
+fn settled_preview_does_not_drop_subsequent_turn_end_failure_with_lower_seq() {
+    let mut conversation = Conversation::default();
+    let (_, d1) = conversation
+        .live_decided(&delta(5, WireBlockKind::Text, "partial"))
+        .unwrap();
+    assert_eq!(d1, LiveDisposition::Applied);
+
+    // Step commits at seq 6, retaining its settled preview in `active`.
+    let (view, d2) = conversation
+        .live_decided(&frame(
+            6,
+            Payload::Ended(AttemptEnded {
+                outcome: WireAttemptOutcome::Committed as i32,
+            }),
+        ))
+        .unwrap();
+    assert_eq!(d2, LiveDisposition::Applied);
+    assert!(matches!(
+        view,
+        Some(ViewUpdate::AttemptEnded {
+            outcome: AttemptOutcome::Committed,
+            ..
+        })
+    ));
+
+    // A subsequent authoritative turn-end failure for the same attempt id with
+    // `last_seq <= attempt.last` must still be delivered (not dropped as
+    // Duplicate).
+    let (view, d3) = conversation
+        .live_decided(&frame(
+            1,
+            Payload::Ended(AttemptEnded {
+                outcome: WireAttemptOutcome::Abandoned as i32,
+            }),
+        ))
+        .unwrap();
+    assert_eq!(d3, LiveDisposition::Applied);
+    assert!(matches!(
+        view,
+        Some(ViewUpdate::AttemptEnded {
+            outcome: AttemptOutcome::Abandoned,
+            ..
+        })
+    ));
+}
+
+#[test]
 fn tool_state_labels_and_derivation_cover_every_path() {
     for (state, label) in [
         (ToolState::Unknown, "unknown"),

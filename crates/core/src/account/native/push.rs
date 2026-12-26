@@ -377,7 +377,9 @@ impl AccountClient {
         let desired = input.map(DesiredRegistration::from_input).transpose()?;
         self.mutate_push(|push| {
             if push.account_scope.as_deref() != Some(scope.as_str()) {
+                let previous_revision = push.revision;
                 push.clear();
+                push.revision = previous_revision;
             }
             push.account_scope = Some(scope);
             let clearing = desired.is_none();
@@ -412,7 +414,9 @@ impl AccountClient {
         let desired = input.map(DesiredLiveActivity::from_input).transpose()?;
         self.mutate_push(|push| {
             if push.account_scope.as_deref() != Some(scope.as_str()) {
+                let previous_revision = push.revision;
                 push.clear();
+                push.revision = previous_revision;
             }
             push.account_scope = Some(scope);
             push.live_activity = desired;

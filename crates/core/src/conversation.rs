@@ -1187,11 +1187,12 @@ impl Conversation {
             let outcome = AttemptOutcome::try_from(end.outcome).unwrap_or_default();
             let attempt_id = reference.attempt_id.as_str();
             // A duplicate or out-of-order end for the attempt its preview still
-            // tracks is stale.
+            // tracks is stale. A settled preview retained for late durable
+            // reconciliation must not drop a subsequent turn-end failure.
             if self
                 .active
                 .get(attempt_id)
-                .is_some_and(|attempt| frame.last_seq <= attempt.last)
+                .is_some_and(|attempt| !attempt.settled && frame.last_seq <= attempt.last)
             {
                 return Ok((None, LiveDisposition::Duplicate));
             }

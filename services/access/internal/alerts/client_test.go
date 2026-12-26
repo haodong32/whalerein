@@ -1273,3 +1273,30 @@ func TestShutdownCancelsInFlightDeliveryAndDropsOnlyPendingSignals(t *testing.T)
 		t.Fatalf("metrics sent=%d failed=%v dropped=%v", metrics.sent, metrics.failed, metrics.dropped)
 	}
 }
+
+// TestEnqueueAfterShutdownDropsWithShutdownReason proves that once Run has
+// drained pending signals on shutdown, any subsequent Enqueue is rejected and
+// recorded as a shutdown drop instead of being silently stranded in memory.
+func TestEnqueueAfterShutdownDropsWithShutdownReason(t *testing.T) {
+	metrics := &recordingAlertMetrics{dropped: map[string]int{}, failed: map[string]int{}}
+	client := testClient(t, Config{BaseURL: "https://cloud", Token: "t", Metrics: metrics})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	client.Run(ctx)
+
+	if client.Enqueue(phaseSignal("h", strings.Repeat("a", 32), PhaseAwaitingApproval, 1)) {
+		t.Fatal("post-shutdown Enqueue accepted")
+	}
+	if client.Pending() != 0 {
+		t.Fatalf("pending = %d, want 0", client.Pending())
+	}
+	if client.Dropped() != 1 {
+		t.Fatalf("dropped = %d, want 1", client.Dropped())
+	}
+	metrics.mu.Lock()
+	defer metrics.mu.Unlock()
+	if metrics.dropped["shutdown"] != 1 || len(metrics.dropped) != 1 {
+		t.Fatalf("metrics dropped = %v, want shutdown=1", metrics.dropped)
+	}
+}

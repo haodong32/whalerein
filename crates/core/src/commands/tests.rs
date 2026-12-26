@@ -1051,6 +1051,32 @@ fn unicode_host_error_details_are_bounded_without_panicking() {
 }
 
 #[test]
+fn source_response_error_reports_protocol_incompatible_for_unknown_wire_error_code() {
+    let unknown = source_response_error(&ResponsePayload {
+        error_code: 99_999,
+        error_detail: "future error".into(),
+        ..Default::default()
+    });
+    assert!(
+        matches!(unknown, CoreError::ProtocolIncompatible),
+        "unknown wire error code must not panic and must map to ProtocolIncompatible, got {unknown:?}"
+    );
+
+    let known = source_response_error(&ResponsePayload {
+        error_code: ErrorCode::Conflict as i32,
+        error_detail: "source conflict".into(),
+        ..Default::default()
+    });
+    assert!(matches!(
+        known,
+        CoreError::Source {
+            code: Some(ErrorCode::Conflict),
+            ref message,
+        } if message == "source conflict"
+    ));
+}
+
+#[test]
 fn message_id_is_extracted() {
     let payload = response(whalerein_proto::response_payload::Payload::CommandAccepted(
         CommandAccepted {

@@ -12,6 +12,7 @@
 //! payload.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -279,6 +280,8 @@ struct WriterQueue {
     tx: Option<mpsc::Sender<Message>>,
     /// Number of writer items successfully enqueued so far (their indexes).
     sent: u64,
+    /// Shared count of control items fully written by `run_writer`.
+    written: Arc<AtomicU64>,
     /// Alerts handed to the writer and not yet known written, in FIFO order.
     alerts: VecDeque<HandedAlert>,
 }
@@ -288,7 +291,26 @@ impl WriterQueue {
         Self {
             tx: Some(tx),
             sent: 0,
+            written: Arc::new(AtomicU64::new(0)),
             alerts: VecDeque::new(),
+        }
+    }
+
+    /// Share the written-item counter with `run_writer` so already-written
+    /// alerts are pruned on enqueue instead of accumulating for the lifetime
+    /// of a healthy connection.
+    fn written_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.written)
+    }
+
+    fn prune_written(&mut self) {
+        let written = self.written.load(Ordering::Acquire);
+        while self
+            .alerts
+            .front()
+            .is_some_and(|alert| alert.index < written)
+        {
+            self.alerts.pop_front();
         }
     }
 
@@ -298,6 +320,7 @@ impl WriterQueue {
     }
 
     async fn send_message(&mut self, message: Message) -> Result<(), ()> {
+        self.prune_written();
         let tx = self.tx.as_ref().ok_or(())?;
         tx.send(message).await.map_err(|_| ())?;
         self.sent += 1;
@@ -323,6 +346,7 @@ impl WriterQueue {
         frame: Frame,
         alert: Option<(whalerein_proto::SessionAlertSignal, bool)>,
     ) -> Result<(), WsError> {
+        self.prune_written();
         let raw = frame.encode()?;
         let tx = self
             .tx
@@ -341,6 +365,11 @@ impl WriterQueue {
             });
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn pending_alerts_len(&self) -> usize {
+        self.alerts.len()
     }
 
     /// Drop alerts the writer already wrote and return the unattempted suffix
@@ -827,6 +856,7 @@ pub async fn run(
             router.host_id().to_string(),
             writer_signal,
             live_ready_rx,
+            writer_queue.written_counter(),
         ));
         let connection_generation = super::router::next_receive_generation();
         let mut presence = tokio::time::interval(Duration::from_millis(1500));
@@ -862,6 +892,18 @@ pub async fn run(
                 // No alert was handed to this connection's writer yet; only
                 // HostReady was pending, so nothing is recovered here.
                 let _ = writer_queue.recover(exit);
+                undelivered_alerts.absorb(&mut outbound_rx);
+                if wait_before_reconnect(
+                    &router,
+                    &mut shutdown,
+                    &mut undelivered_alerts,
+                    connected_at,
+                    &mut reconnect_delay,
+                )
+                .await
+                {
+                    return Ok(());
+                }
                 continue;
             }
             if writer_queue
@@ -937,6 +979,17 @@ pub async fn run(
                 .collect();
             undelivered_alerts.prepend_already_carried(recovered);
             undelivered_alerts.absorb(&mut outbound_rx);
+            if wait_before_reconnect(
+                &router,
+                &mut shutdown,
+                &mut undelivered_alerts,
+                connected_at,
+                &mut reconnect_delay,
+            )
+            .await
+            {
+                return Ok(());
+            }
             continue;
         }
         // HostReady and every carried alert are now queued ahead of any
@@ -1287,18 +1340,42 @@ pub async fn run(
         undelivered_alerts.absorb(&mut outbound_rx);
         // A long-lived connection resets backoff; a flapping or slow-consumer
         // peer keeps doubling the wait up to the cap.
-        let healthy = connected_at.elapsed() >= STABLE_CONNECTION;
-        let wait = if healthy {
-            RECONNECT_DELAY
-        } else {
-            reconnect_delay
-        };
-        reconnect_delay = next_reconnect_delay(reconnect_delay, healthy);
-        if wait_for_shutdown(&mut shutdown, wait).await {
-            discard_unsent_alerts_on_shutdown(&router, None, &mut undelivered_alerts);
+        if wait_before_reconnect(
+            &router,
+            &mut shutdown,
+            &mut undelivered_alerts,
+            connected_at,
+            &mut reconnect_delay,
+        )
+        .await
+        {
             return Ok(());
         }
     }
+}
+
+/// Wait out the reconnect backoff while remaining responsive to graceful
+/// shutdown. Returns `true` when shutdown was requested and unsent alerts have
+/// been discarded.
+async fn wait_before_reconnect(
+    router: &HostRouter,
+    shutdown: &mut watch::Receiver<bool>,
+    undelivered_alerts: &mut UndeliveredAlerts,
+    connected_at: std::time::Instant,
+    reconnect_delay: &mut Duration,
+) -> bool {
+    let healthy = connected_at.elapsed() >= STABLE_CONNECTION;
+    let wait = if healthy {
+        RECONNECT_DELAY
+    } else {
+        *reconnect_delay
+    };
+    *reconnect_delay = next_reconnect_delay(*reconnect_delay, healthy);
+    if wait_for_shutdown(shutdown, wait).await {
+        discard_unsent_alerts_on_shutdown(router, None, undelivered_alerts);
+        return true;
+    }
+    false
 }
 
 struct PendingAck {
@@ -1352,6 +1429,7 @@ async fn run_writer<S>(
     host_id: String,
     failure: Arc<tokio::sync::Notify>,
     mut live_open: tokio::sync::watch::Receiver<bool>,
+    written_progress: Arc<AtomicU64>,
 ) -> WriterExit
 where
     S: futures_util::Sink<Message> + Unpin,
@@ -1370,6 +1448,7 @@ where
                     break;
                 }
                 written += 1;
+                written_progress.store(written, Ordering::Release);
                 continue;
             }
             Err(mpsc::error::TryRecvError::Disconnected) => break,
@@ -1393,6 +1472,7 @@ where
                             break;
                         }
                         written += 1;
+                        written_progress.store(written, Ordering::Release);
                     }
                     None => break,
                 },
@@ -1408,6 +1488,7 @@ where
                             break;
                         }
                         written += 1;
+                        written_progress.store(written, Ordering::Release);
                     }
                     None => break,
                 },
@@ -2116,6 +2197,7 @@ mod tests {
             "host-1".into(),
             Arc::clone(&failure),
             gate_rx,
+            Arc::new(AtomicU64::new(0)),
         ));
         drop(gate_tx);
 
@@ -2180,6 +2262,7 @@ mod tests {
             "host-1".into(),
             Arc::clone(&failure),
             gate_rx,
+            Arc::new(AtomicU64::new(0)),
         ));
         // Even with a preview queued, nothing is written before HostReady is
         // queued and the gate opens.
@@ -2537,6 +2620,7 @@ mod tests {
             "host-1".into(),
             failure,
             gate_rx,
+            writer_queue.written_counter(),
         ));
         let exit = writer.await.expect("writer task");
         assert_eq!(
@@ -2590,6 +2674,58 @@ mod tests {
             2
         );
         assert_eq!(WriterExit::at_most_once().first_recoverable(), u64::MAX);
+    }
+
+    /// A healthy long-lived connection must prune already-written alerts from
+    /// `WriterQueue.alerts` on enqueue so memory stays bounded across thousands
+    /// of alert sends instead of growing without limit.
+    #[tokio::test]
+    async fn writer_queue_prunes_written_alerts_on_healthy_connection() {
+        let queue_capacity = 8;
+        let (control_tx, control_rx) = mpsc::channel::<Message>(queue_capacity);
+        let mut writer_queue = WriterQueue::new(control_tx);
+        let frames = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let failure = Arc::new(tokio::sync::Notify::new());
+        let live = Arc::new(LiveLane::new(8));
+        let (_gate_tx, gate_rx) = tokio::sync::watch::channel(true);
+        let writer = tokio::spawn(run_writer(
+            RecordingSink {
+                frames: Arc::clone(&frames),
+            },
+            control_rx,
+            live,
+            "host-1".into(),
+            failure,
+            gate_rx,
+            writer_queue.written_counter(),
+        ));
+
+        let total = (OUTBOUND_CAPACITY as u64) * 3;
+        let mut max_retained = 0usize;
+        for index in 1..=total {
+            writer_queue
+                .send_alert_frame(alert_frame(2, index), probe_alert(2), false)
+                .await
+                .expect("queue alert on healthy connection");
+            max_retained = max_retained.max(writer_queue.pending_alerts_len());
+            if index % 16 == 0 {
+                tokio::task::yield_now().await;
+            }
+        }
+        assert!(
+            max_retained <= queue_capacity + 2,
+            "WriterQueue.alerts grew to {max_retained}, exceeding channel-bounded retention"
+        );
+
+        writer_queue.close();
+        let exit = writer.await.expect("writer task");
+        assert_eq!(exit.written, total);
+        assert!(!exit.control_failed);
+        assert!(
+            writer_queue.recover(exit).is_empty(),
+            "all healthy alerts were written so none need recovery"
+        );
+        assert_eq!(frames.lock().unwrap().len(), total as usize);
     }
 
     /// Recovered alerts are older than the remaining carry contents and the
@@ -2738,6 +2874,7 @@ mod tests {
             "host-1".into(),
             Arc::clone(&failure),
             gate_rx,
+            Arc::new(AtomicU64::new(0)),
         ));
 
         tokio::time::timeout(Duration::from_secs(2), gate.entered.notified())

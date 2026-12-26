@@ -42,6 +42,22 @@ impl Fixture {
         }
     }
 
+    pub(super) async fn enable_second_host(&self, extra_session: &str, default_host: &str) {
+        {
+            let mut host = self.access.host.lock().unwrap();
+            host.extra_host = true;
+            host.extra_host_session = extra_session.to_owned();
+            host.host_id = "host-2".into();
+        }
+        let uri = self.access.pairing_uri();
+        let core = Core::open(&self.config, self.secrets.clone()).unwrap();
+        core.connect_standalone(&uri, |_| PairingDecision::approve())
+            .await
+            .unwrap();
+        self.access.host.lock().unwrap().host_id = "host-1".into();
+        core.select_default_host(default_host).await.unwrap();
+    }
+
     pub(super) async fn run(&self, args: &[&str]) -> CliOutcome {
         self.run_with_interrupt(args, std::future::pending()).await
     }
