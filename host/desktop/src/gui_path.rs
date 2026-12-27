@@ -178,6 +178,8 @@ mod macos {
                 ".npm-global/bin",
                 "Library/pnpm",
                 ".volta/bin",
+                "Library/Application Support/fnm/aliases/default/bin",
+                ".local/share/fnm/aliases/default/bin",
                 ".fnm/current/bin",
                 ".local/share/mise/shims",
                 ".asdf/shims",
@@ -240,7 +242,7 @@ mod macos {
             if let Some(bin) = match_nvm_version(target, versions) {
                 return Some(bin);
             }
-            if target == current || target.contains("..") {
+            if target == current || target.contains("..") || Path::new(target).is_absolute() {
                 return None;
             }
             current = target.to_string();
@@ -288,8 +290,11 @@ mod macos {
     ) -> Option<OsString> {
         let mut seen = HashSet::new();
         let mut merged = Vec::new();
-        for source in [current, shell].into_iter().flatten() {
-            for entry in std::env::split_paths(source) {
+        // `hydrate()` only runs for minimal macOS system PATHs (`/usr/bin:...`),
+        // so user shell entries and toolchain fallbacks must precede inherited
+        // system directories instead of letting `/usr/bin` shadow them.
+        if let Some(shell) = shell {
+            for entry in std::env::split_paths(shell) {
                 if !entry.as_os_str().is_empty() && seen.insert(entry.clone()) {
                     merged.push(entry);
                 }
@@ -298,6 +303,13 @@ mod macos {
         for entry in fallbacks {
             if !entry.as_os_str().is_empty() && seen.insert(entry.clone()) {
                 merged.push(entry.clone());
+            }
+        }
+        if let Some(current) = current {
+            for entry in std::env::split_paths(current) {
+                if !entry.as_os_str().is_empty() && seen.insert(entry.clone()) {
+                    merged.push(entry);
+                }
             }
         }
         (!merged.is_empty())
@@ -468,8 +480,10 @@ mod macos {
             std::fs::write(nvm.join("alias/default"), "22\n").unwrap();
             assert_eq!(resolve_nvm_bin(&nvm), Some(v22.clone()));
 
-            // Cyclic or empty aliases fall back cleanly to the highest version.
+            // Cyclic, absolute, or empty aliases fall back cleanly to the highest version.
             std::fs::write(nvm.join("alias/default"), "default\n").unwrap();
+            assert_eq!(resolve_nvm_bin(&nvm), Some(v22.clone()));
+            std::fs::write(nvm.join("alias/default"), "/etc/passwd\n").unwrap();
             assert_eq!(resolve_nvm_bin(&nvm), Some(v22.clone()));
             std::fs::write(nvm.join("alias/default"), "\n").unwrap();
             assert_eq!(resolve_nvm_bin(&nvm), Some(v22.clone()));
@@ -478,8 +492,8 @@ mod macos {
         #[test]
         fn merges_paths_in_priority_order_without_duplicates() {
             let merged = merge_paths(
-                Some(OsStr::new("/usr/bin:/bin")),
-                Some(OsStr::new("/custom/nvm/bin:/usr/bin:/opt/homebrew/bin")),
+                Some(OsStr::new("/usr/bin:/bin:/sbin")),
+                Some(OsStr::new("/custom/nvm/bin:/opt/homebrew/bin:/usr/bin")),
                 &[
                     PathBuf::from("/opt/homebrew/bin"),
                     PathBuf::from("/fallback/pnpm"),
@@ -490,11 +504,28 @@ mod macos {
             assert_eq!(
                 parts,
                 vec![
-                    PathBuf::from("/usr/bin"),
-                    PathBuf::from("/bin"),
                     PathBuf::from("/custom/nvm/bin"),
                     PathBuf::from("/opt/homebrew/bin"),
+                    PathBuf::from("/usr/bin"),
                     PathBuf::from("/fallback/pnpm"),
+                    PathBuf::from("/bin"),
+                    PathBuf::from("/sbin"),
+                ]
+            );
+            // When shell capture fails, fallbacks still precede minimal system dirs.
+            let fallback_only = merge_paths(
+                Some(OsStr::new("/usr/bin:/bin")),
+                None,
+                &[PathBuf::from("/opt/homebrew/bin")],
+            )
+            .unwrap();
+            let fallback_parts: Vec<PathBuf> = std::env::split_paths(&fallback_only).collect();
+            assert_eq!(
+                fallback_parts,
+                vec![
+                    PathBuf::from("/opt/homebrew/bin"),
+                    PathBuf::from("/usr/bin"),
+                    PathBuf::from("/bin"),
                 ]
             );
             assert_eq!(merge_paths(None, None, &[]), None);
@@ -532,8 +563,8 @@ mod macos {
 
                 let hydrated: Vec<PathBuf> =
                     std::env::split_paths(&std::env::var_os("PATH").unwrap()).collect();
-                assert_eq!(hydrated[0], PathBuf::from("/usr/bin"));
-                assert!(hydrated.contains(&shell_bin));
+                assert_eq!(hydrated[0], shell_bin);
+                assert!(hydrated.contains(&PathBuf::from("/usr/bin")));
                 assert!(hydrated.contains(&pnpm_dir));
                 assert!(hydrated.contains(&nvm_bin));
             }
