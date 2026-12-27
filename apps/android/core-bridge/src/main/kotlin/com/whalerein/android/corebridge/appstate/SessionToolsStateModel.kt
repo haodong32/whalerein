@@ -18,13 +18,13 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.launch
 import com.whalerein.android.corebridge.AppAction
 import com.whalerein.android.corebridge.ConversationSnapshot
 import com.whalerein.android.corebridge.LoadStatus
 import com.whalerein.android.corebridge.QueueItemAction
 import com.whalerein.android.corebridge.SessionManagementSnapshot
-import com.whalerein.android.corebridge.StoreSnapshot
 import com.whalerein.android.corebridge.ports.toAppSessionRef
 import com.whalerein.android.corebridge.ports.toCoreFailure
 import com.whalerein.android.corebridge.ports.toGuard
@@ -38,7 +38,9 @@ class SessionToolsStateModel(
     override val state: StateFlow<SessionToolsUiState> = _state.asStateFlow()
 
     private var scoped: SessionRef? = null
+    @Volatile
     private var management: SessionManagementSnapshot? = null
+    @Volatile
     private var conversation: ConversationSnapshot? = null
     @Volatile
     private var operation: ToolsOperationState = ToolsOperationState.Idle
@@ -47,16 +49,14 @@ class SessionToolsStateModel(
 
     init {
         scope.launch {
-            controller.snapshot.collect { snapshot ->
-                when (snapshot) {
-                    is StoreSnapshot.All -> {
-                        management = snapshot.v1.sessionManagement
-                        conversation = snapshot.v1.conversation
-                    }
-                    is StoreSnapshot.SessionManagement -> management = snapshot.v1
-                    is StoreSnapshot.Conversation -> conversation = snapshot.v1
-                    else -> Unit
-                }
+            controller.sessionManagement.filterNotNull().collect { snapshot ->
+                management = snapshot
+                render()
+            }
+        }
+        scope.launch {
+            controller.conversation.filterNotNull().collect { snapshot ->
+                conversation = snapshot
                 render()
             }
         }
@@ -190,6 +190,7 @@ class SessionToolsStateModel(
         }
     }
 
+    @Synchronized
     private fun render() {
         val session = scoped ?: return
         val snapshot = management ?: return

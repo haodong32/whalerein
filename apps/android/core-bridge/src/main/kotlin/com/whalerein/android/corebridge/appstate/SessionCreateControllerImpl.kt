@@ -15,6 +15,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.launch
 import com.whalerein.android.corebridge.AppAction
 import com.whalerein.android.corebridge.SessionCreateRequest
@@ -33,12 +34,10 @@ class SessionCreateControllerImpl(
 
     init {
         scope.launch {
-            controller.snapshot.collect { snapshot ->
-                val management = ManagementMutationProjection.managementFor(
-                    snapshot,
-                    minRevision,
-                ) ?: return@collect
-                applyManagement(management)
+            controller.sessionManagement.filterNotNull().collect { management ->
+                if (management.revision > minRevision) {
+                    applyManagement(management)
+                }
             }
         }
     }
@@ -75,8 +74,9 @@ class SessionCreateControllerImpl(
     }
 
     override fun create(host: HostRef, input: CreateSessionInput) {
-        this.minRevision = controller.sessionManagementSnapshot()?.revision
-            ?: ManagementMutationProjection.currentRevision(controller.snapshot.value)
+        this.minRevision = controller.sessionManagement.value?.revision
+            ?: controller.sessionManagementSnapshot()?.revision
+            ?: 0uL
         this.host = host
         _state.value = CreateSessionUiState.InFlight
         scope.launch {
@@ -92,17 +92,15 @@ class SessionCreateControllerImpl(
                     ),
                 ),
             )
-            // CreateSession publishes both SessionManagement and SessionList;
-            // MutableStateFlow conflation can drop the SessionManagement
-            // emission before the collector runs, so read the settled snapshot.
             controller.sessionManagementSnapshot()?.let(::applyManagement)
         }
     }
 
     override fun reset() {
         host = null
-        minRevision = controller.sessionManagementSnapshot()?.revision
-            ?: ManagementMutationProjection.currentRevision(controller.snapshot.value)
+        minRevision = controller.sessionManagement.value?.revision
+            ?: controller.sessionManagementSnapshot()?.revision
+            ?: 0uL
         _state.value = CreateSessionUiState.Idle
     }
 

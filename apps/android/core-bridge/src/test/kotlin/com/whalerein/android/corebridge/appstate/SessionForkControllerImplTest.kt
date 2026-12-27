@@ -12,7 +12,6 @@ import com.whalerein.android.state.core.InstanceId
 import com.whalerein.android.state.core.SessionId
 import com.whalerein.android.state.core.SessionRef
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -84,10 +83,7 @@ class SessionForkControllerImplTest {
                 ),
                 retainedMutation = retained,
             )
-            val field = bridge.javaClass.getDeclaredField("_snapshot").apply { isAccessible = true }
-            @Suppress("UNCHECKED_CAST")
-            (field.get(bridge) as MutableStateFlow<StoreSnapshot?>).value =
-                StoreSnapshot.SessionManagement(snapshot)
+            bridge.publishSnapshot(StoreSnapshot.SessionManagement(snapshot))
             val forked = withTimeout(5_000) {
                 controller.state.first { it is ForkSessionUiState.Forked }
             } as ForkSessionUiState.Forked

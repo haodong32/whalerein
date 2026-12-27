@@ -90,6 +90,46 @@ class ConversationStateModelTest {
         }
     }
 
+    @Test
+    fun `submit waits for in-flight open conversation before sending`() = runBlocking {
+        val bridge = AppControllerBridge.scenario("conversation.idle-ready")
+        val openEntered = CompletableDeferred<Unit>()
+        val releaseOpen = CompletableDeferred<Unit>()
+        val sendEntered = CompletableDeferred<Unit>()
+        bridge.dispatchBefore = { action ->
+            when (action) {
+                is AppAction.OpenConversation -> {
+                    openEntered.complete(Unit)
+                    releaseOpen.await()
+                }
+                is AppAction.SendMessage -> sendEntered.complete(Unit)
+                else -> Unit
+            }
+        }
+        val model = ConversationStateModel(bridge)
+        try {
+            model.open(session())
+            withTimeout(5_000) { openEntered.await() }
+            withTimeout(5_000) { model.state.first { it.status == ConversationStatus.Ready } }
+            model.updateDraft("queued behind open")
+            model.submit()
+            delay(100)
+            assertFalse(sendEntered.isCompleted, "submit must wait until OpenConversation completes")
+            releaseOpen.complete(Unit)
+            val settled = withTimeout(5_000) {
+                model.state.first { it.send is SendUiState.ReceiptOnly && it.items.size == 3 }
+            }
+            assertTrue(sendEntered.isCompleted)
+            assertEquals(3, settled.items.size)
+            assertEquals("", settled.composer.text)
+            assertTrue(settled.items.last() is CommittedMessageItem)
+        } finally {
+            releaseOpen.complete(Unit)
+            model.close()
+            bridge.close()
+        }
+    }
+
 
     @Test
     fun `draft survives leaving and reopening the screen`() = runBlocking {

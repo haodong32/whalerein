@@ -11,7 +11,6 @@ import com.whalerein.android.state.core.HostId
 import com.whalerein.android.state.core.HostRef
 import com.whalerein.android.state.core.InstanceId
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -81,10 +80,7 @@ class SessionCreateControllerImplTest {
                 create = base.create.copy(status = MutationStatus.IDLE, sessionId = null, error = null),
                 retainedMutation = retained,
             )
-            val field = bridge.javaClass.getDeclaredField("_snapshot").apply { isAccessible = true }
-            @Suppress("UNCHECKED_CAST")
-            (field.get(bridge) as MutableStateFlow<StoreSnapshot?>).value =
-                StoreSnapshot.SessionManagement(snapshot)
+            bridge.publishSnapshot(StoreSnapshot.SessionManagement(snapshot))
             val created = withTimeout(5_000) {
                 controller.state.first { it is CreateSessionUiState.Created }
             } as CreateSessionUiState.Created

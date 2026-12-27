@@ -7,6 +7,7 @@
 
 package com.whalerein.android.corebridge.appstate
 
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.CoroutineScope
@@ -37,22 +38,49 @@ import com.whalerein.android.corebridge.StoreSnapshot
 /**
  * One cross-platform application controller for the Android client.
  *
- * `snapshot` holds the latest store document (last writer wins, which is what
- * the revision ordering in Rust guarantees). `live` carries high-frequency
- * deltas; consumers that only render structure can ignore it.
+ * Each store scope is published on its own monotonic [StateFlow] so multi-scope
+ * mutations from Core (for example `Conversation` + `SessionManagement`) cannot
+ * conflate and drop another scope's update. [snapshot] remains for callers that
+ * observe the raw last emission, and [live] carries high-frequency deltas.
  */
 class AppControllerBridge private constructor(
     private val controller: MobileAppController,
 ) : AutoCloseable {
+    private data class OpenBarrier(
+        val session: AppSessionRef?,
+        val settled: CompletableDeferred<Unit> = CompletableDeferred(),
+    )
+
     private val _snapshot = MutableStateFlow<StoreSnapshot?>(null)
     val snapshot: StateFlow<StoreSnapshot?> = _snapshot.asStateFlow()
+
+    private val _shell = MutableStateFlow<ShellSnapshot?>(null)
+    val shell: StateFlow<ShellSnapshot?> = _shell.asStateFlow()
+
+    private val _sessionList = MutableStateFlow<SessionListSnapshot?>(null)
+    val sessionList: StateFlow<SessionListSnapshot?> = _sessionList.asStateFlow()
+
+    private val _conversation = MutableStateFlow<ConversationSnapshot?>(null)
+    val conversation: StateFlow<ConversationSnapshot?> = _conversation.asStateFlow()
+
+    private val _sessionManagement = MutableStateFlow<SessionManagementSnapshot?>(null)
+    val sessionManagement: StateFlow<SessionManagementSnapshot?> = _sessionManagement.asStateFlow()
+
+    private val _attachments = MutableStateFlow<AttachmentsSnapshot?>(null)
+    val attachments: StateFlow<AttachmentsSnapshot?> = _attachments.asStateFlow()
+
+    private val _diagnostics = MutableStateFlow<DiagnosticsSnapshot?>(null)
+    val diagnostics: StateFlow<DiagnosticsSnapshot?> = _diagnostics.asStateFlow()
 
     private val _live = MutableSharedFlow<LiveDelta>(extraBufferCapacity = 128)
     val live: SharedFlow<LiveDelta> = _live.asSharedFlow()
 
+    private val openBarrierLock = Any()
+    private var activeOpenBarrier: OpenBarrier? = null
+
     private val observer = object : AppStateObserver {
         override fun onSnapshot(snapshot: StoreSnapshot) {
-            _snapshot.value = snapshot
+            publishSnapshot(snapshot)
         }
 
         override fun onDelta(delta: LiveDelta) {
@@ -67,12 +95,86 @@ class AppControllerBridge private constructor(
         refresh()
     }
 
+    @Synchronized
+    internal fun publishSnapshot(snapshot: StoreSnapshot) {
+        _snapshot.value = snapshot
+        when (snapshot) {
+            is StoreSnapshot.All -> {
+                updateIfNotOlder(_shell, snapshot.v1.shell) { it.revision }
+                updateIfNotOlder(_sessionList, snapshot.v1.sessionList) { it.revision }
+                updateIfNotOlder(_conversation, snapshot.v1.conversation) { it.revision }
+                updateIfNotOlder(_sessionManagement, snapshot.v1.sessionManagement) { it.revision }
+                updateIfNotOlder(_attachments, snapshot.v1.attachments) { it.revision }
+                updateIfNotOlder(_diagnostics, snapshot.v1.diagnostics) { it.revision }
+            }
+            is StoreSnapshot.Shell ->
+                updateIfNotOlder(_shell, snapshot.v1) { it.revision }
+            is StoreSnapshot.SessionList ->
+                updateIfNotOlder(_sessionList, snapshot.v1) { it.revision }
+            is StoreSnapshot.Conversation ->
+                updateIfNotOlder(_conversation, snapshot.v1) { it.revision }
+            is StoreSnapshot.SessionManagement ->
+                updateIfNotOlder(_sessionManagement, snapshot.v1) { it.revision }
+            is StoreSnapshot.Attachments ->
+                updateIfNotOlder(_attachments, snapshot.v1) { it.revision }
+            is StoreSnapshot.Diagnostics ->
+                updateIfNotOlder(_diagnostics, snapshot.v1) { it.revision }
+        }
+    }
+
+    private inline fun <T> updateIfNotOlder(
+        flow: MutableStateFlow<T?>,
+        incoming: T,
+        revisionOf: (T) -> ULong,
+    ) {
+        val current = flow.value
+        if (current == null || revisionOf(incoming) >= revisionOf(current)) {
+            flow.value = incoming
+        }
+    }
+
+    /**
+     * Marks a conversation lifecycle transition (open/reconnect/pause) as in
+     * flight before its coroutine starts so scoped actions targeting [session]
+     * wait for the new Core generation instead of racing with it.
+     */
+    internal fun beginConversationLifecycle(session: AppSessionRef?): CompletableDeferred<Unit> {
+        val gate = CompletableDeferred<Unit>()
+        synchronized(openBarrierLock) {
+            activeOpenBarrier = OpenBarrier(session, gate)
+        }
+        return gate
+    }
+
+    internal fun completeConversationLifecycle(gate: CompletableDeferred<Unit>) {
+        synchronized(openBarrierLock) {
+            if (activeOpenBarrier?.settled === gate) {
+                activeOpenBarrier = null
+            }
+        }
+        gate.complete(Unit)
+    }
+
+    private suspend fun awaitConversationLifecycle(session: AppSessionRef) {
+        while (true) {
+            val gate = synchronized(openBarrierLock) {
+                val current = activeOpenBarrier
+                if (current != null && (current.session == null || current.session == session)) {
+                    current.settled
+                } else {
+                    null
+                }
+            } ?: return
+            gate.await()
+        }
+    }
+
     val scenarioId: String?
         get() = controller.scenarioId()
 
     /** Re-read one scope synchronously. */
     fun refresh(scope: StoreScope = StoreScope.ALL) {
-        _snapshot.value = controller.snapshot(scope)
+        publishSnapshot(controller.snapshot(scope))
     }
 
     /**
@@ -118,18 +220,39 @@ class AppControllerBridge private constructor(
     internal var dispatchBefore: (suspend (AppAction) -> Unit)? = null
 
     suspend fun dispatch(action: AppAction) {
-        withContext(Dispatchers.IO) {
-            dispatchBefore?.invoke(action)
-            controller.dispatch(action)
+        val directGate = if (action is AppAction.OpenConversation) {
+            synchronized(openBarrierLock) {
+                val current = activeOpenBarrier
+                if (current != null && current.session == action.session) {
+                    null
+                } else {
+                    val gate = CompletableDeferred<Unit>()
+                    activeOpenBarrier = OpenBarrier(action.session, gate)
+                    gate
+                }
+            }
+        } else {
+            null
+        }
+        try {
+            withContext(Dispatchers.IO) {
+                dispatchBefore?.invoke(action)
+                controller.dispatch(action)
+            }
+        } finally {
+            if (directGate != null) {
+                completeConversationLifecycle(directGate)
+            }
         }
     }
 
     /**
      * Dispatch one intent only while `session` is still the open conversation.
-     * Core also checks the conversation's open generation, so reopening the
-     * same session invalidates earlier scoped actions.
+     * Waits for any in-flight open/reconnect transition targeting `session` so
+     * the read generation matches the newly opened lifecycle.
      */
     suspend fun dispatchScoped(session: AppSessionRef, action: AppAction) {
+        awaitConversationLifecycle(session)
         withContext(Dispatchers.IO) {
             dispatchBefore?.invoke(action)
             val conversation = conversationSnapshot()
@@ -158,6 +281,10 @@ class AppControllerBridge private constructor(
     }
 
     override fun close() {
+        synchronized(openBarrierLock) {
+            activeOpenBarrier?.settled?.complete(Unit)
+            activeOpenBarrier = null
+        }
         scope.cancel()
         controller.unsubscribe(subscription)
         controller.close()
