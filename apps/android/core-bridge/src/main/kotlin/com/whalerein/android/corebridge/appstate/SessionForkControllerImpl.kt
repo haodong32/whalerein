@@ -13,6 +13,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.launch
 import com.whalerein.android.corebridge.AppAction
 import com.whalerein.android.corebridge.SessionManagementSnapshot
@@ -31,12 +32,10 @@ class SessionForkControllerImpl(
 
     init {
         scope.launch {
-            controller.snapshot.collect { snapshot ->
-                val management = ManagementMutationProjection.managementFor(
-                    snapshot,
-                    minRevision,
-                ) ?: return@collect
-                applyManagement(management)
+            controller.sessionManagement.filterNotNull().collect { management ->
+                if (management.revision > minRevision) {
+                    applyManagement(management)
+                }
             }
         }
     }
@@ -79,8 +78,9 @@ class SessionForkControllerImpl(
     }
 
     override fun fork(session: SessionRef) {
-        minRevision = controller.sessionManagementSnapshot()?.revision
-            ?: ManagementMutationProjection.currentRevision(controller.snapshot.value)
+        minRevision = controller.sessionManagement.value?.revision
+            ?: controller.sessionManagementSnapshot()?.revision
+            ?: 0uL
         target = session
         _state.value = ForkSessionUiState.InFlight
         scope.launch {
@@ -89,17 +89,15 @@ class SessionForkControllerImpl(
                     AppSessionRef(session.host.hostId.value, session.sessionId.value),
                 ),
             )
-            // ForkSessionAt publishes both SessionManagement and SessionList;
-            // MutableStateFlow conflation can drop the SessionManagement
-            // emission before the collector runs, so read the settled snapshot.
             controller.sessionManagementSnapshot()?.let(::applyManagement)
         }
     }
 
     override fun reset() {
         target = null
-        minRevision = controller.sessionManagementSnapshot()?.revision
-            ?: ManagementMutationProjection.currentRevision(controller.snapshot.value)
+        minRevision = controller.sessionManagement.value?.revision
+            ?: controller.sessionManagementSnapshot()?.revision
+            ?: 0uL
         _state.value = ForkSessionUiState.Idle
     }
 

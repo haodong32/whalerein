@@ -65,6 +65,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.launch
 import com.whalerein.android.corebridge.AppAction
 import com.whalerein.android.corebridge.AppCommandStatus
@@ -80,7 +81,6 @@ import com.whalerein.android.corebridge.LiveDelta
 import com.whalerein.android.corebridge.PreviewKind
 import com.whalerein.android.corebridge.QueueItemAction
 import com.whalerein.android.corebridge.QueueItemView
-import com.whalerein.android.corebridge.StoreSnapshot
 import com.whalerein.android.corebridge.TimelineItem
 import com.whalerein.android.corebridge.ToolRunState
 import com.whalerein.android.corebridge.WaitPhase
@@ -115,6 +115,7 @@ class ConversationStateModel(
     private var draftLease: DraftStore.Lease? = null
     /** Serializes watch open/close so a background close cannot overtake a reopen. */
     private val lifecycle = Mutex()
+    private var watchJob: Job? = null
     private var draftSave: Job? = null
     /** Text handed to the current send, cleared once the command settles. */
     private var submittedDraft: String? = null
@@ -124,12 +125,8 @@ class ConversationStateModel(
 
     init {
         collection = scope.launch {
-            controller.snapshot.collect { snapshot ->
-                when (snapshot) {
-                    is StoreSnapshot.All -> render(snapshot.v1.conversation)
-                    is StoreSnapshot.Conversation -> render(snapshot.v1)
-                    else -> Unit
-                }
+            controller.conversation.filterNotNull().collect { snapshot ->
+                render(snapshot)
             }
         }
         scope.launch {
@@ -171,7 +168,12 @@ class ConversationStateModel(
      * instead of letting a stale close clear the transcript.
      */
     private fun syncWatch(session: SessionRef) {
-        scope.launch {
+        val gate = controller.beginConversationLifecycle(
+            if (attached) session.toAppSessionRef() else null,
+        )
+        val previous = watchJob
+        val job = scope.launch {
+            previous?.join()
             lifecycle.withLock {
                 if (scoped != session) return@withLock
                 try {
@@ -210,6 +212,8 @@ class ConversationStateModel(
                 renderCurrent()
             }
         }
+        job.invokeOnCompletion { controller.completeConversationLifecycle(gate) }
+        watchJob = job
     }
 
     private fun claimDraft(session: SessionRef) {
@@ -518,11 +522,7 @@ class ConversationStateModel(
     override fun loadExact(messageId: String) = Unit
 
     private fun renderCurrent() {
-        when (val snapshot = controller.snapshot.value) {
-            is StoreSnapshot.All -> render(snapshot.v1.conversation)
-            is StoreSnapshot.Conversation -> render(snapshot.v1)
-            else -> Unit
-        }
+        controller.conversationSnapshot()?.let(::render)
     }
 
     @Synchronized
