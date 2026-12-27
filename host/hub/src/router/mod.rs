@@ -230,6 +230,11 @@ pub struct RoutedApproval {
     pub instance: String,
     /// Recorded decision token (`approve`/`reject`) while the outcome settles.
     pub decision: Option<String>,
+    /// Terminal alias outcome (`resolved`, `confirmed`, `unknown`, ...). A
+    /// native resolution records an outcome without a device decision, so the
+    /// wire projection reports it as terminal instead of pending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
 }
 
 /// Public question facts, never the native guard.
@@ -1164,6 +1169,7 @@ fn routed_approval(row: crate::store::ApprovalRow, instance: String) -> HubResul
         digest_hex,
         instance,
         decision: row.decision,
+        outcome: row.outcome,
     })
 }
 

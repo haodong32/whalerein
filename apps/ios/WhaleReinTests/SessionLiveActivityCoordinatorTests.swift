@@ -199,6 +199,47 @@ final class SessionLiveActivityCoordinatorTests: XCTestCase {
         XCTAssertEqual(provider.startRequests.last?.hidesTitleOnLockScreen, true)
     }
 
+    func testPrivacyChangeOnTerminalProjectionEndsImmediatelyWithoutRestart() async throws {
+        await coordinator.apply(projection: running(), hidesTitleOnLockScreen: false)
+        // The turn completes in the same coalesced update that enables the
+        // privacy switch. The immutable attributes still hold the old title, so
+        // the card must be removed immediately instead of lingering under the
+        // previous title for the terminal dismissal window.
+        await coordinator.apply(
+            projection: NotificationTestSupport.projection(phase: .completed),
+            hidesTitleOnLockScreen: true
+        )
+
+        XCTAssertEqual(provider.ends.count, 1)
+        XCTAssertEqual(
+            provider.ends.first?.dismissal,
+            .immediate,
+            "a title must never stay visible after the user turns privacy on"
+        )
+        XCTAssertEqual(
+            provider.startRequests.count,
+            1,
+            "a terminal projection has nothing to re-request under the new attributes"
+        )
+        XCTAssertNil(coordinator.currentSessionKey)
+    }
+
+    func testPrivacyChangeWithClearedProjectionEndsImmediately() async throws {
+        await coordinator.apply(projection: running(), hidesTitleOnLockScreen: false)
+        // Closing the conversation and enabling the privacy switch coalesce
+        // into one update: the card must not keep showing the old title for
+        // the graceful-dismissal window.
+        await coordinator.apply(projection: nil, hidesTitleOnLockScreen: true)
+
+        XCTAssertEqual(provider.ends.count, 1)
+        XCTAssertEqual(
+            provider.ends.first?.dismissal,
+            .immediate,
+            "a title must never stay visible after the user turns privacy on"
+        )
+        XCTAssertNil(coordinator.currentSessionKey)
+    }
+
     func testNewTurnAfterTerminalStartsNewActivity() async {
         await coordinator.apply(projection: running(), hidesTitleOnLockScreen: false)
         await coordinator.apply(
@@ -213,6 +254,35 @@ final class SessionLiveActivityCoordinatorTests: XCTestCase {
         XCTAssertEqual(provider.startRequests.count, 2)
         let activeIds = await provider.activeActivityIds()
         XCTAssertEqual(activeIds.count, 1)
+    }
+
+    func testSwitchingToAlreadyTerminalSessionDoesNotStartTerminalActivity() async {
+        // Session A is tracked while it runs.
+        await coordinator.apply(projection: running(), hidesTitleOnLockScreen: false)
+        XCTAssertEqual(provider.startRequests.count, 1)
+
+        // The user opens session B, whose turn already completed before it was
+        // focused. A terminal projection has nothing to render, so only the
+        // previous focus ends.
+        let completedB = NotificationTestSupport.projection(
+            phase: .completed,
+            routeKey: "22222222222222222222222222222222",
+            sessionId: "session-2",
+            startedAtUnixMs: 1_700_000_001_000
+        )
+        await coordinator.apply(projection: completedB, hidesTitleOnLockScreen: false)
+        await coordinator.apply(projection: completedB, hidesTitleOnLockScreen: false)
+
+        XCTAssertEqual(provider.ends.map(\.id), ["activity-1"])
+        XCTAssertEqual(provider.ends.first?.dismissal, .immediate)
+        XCTAssertEqual(
+            provider.startRequests.count,
+            1,
+            "opening an already-completed session must not create a Live Activity"
+        )
+        XCTAssertNil(coordinator.currentSessionKey)
+        let activeIds = await provider.activeActivityIds()
+        XCTAssertTrue(activeIds.isEmpty)
     }
 
     // MARK: - Disable / reconcile / identity
@@ -250,6 +320,36 @@ final class SessionLiveActivityCoordinatorTests: XCTestCase {
         // The same activation must not be resurrected after the user dismissed it.
         await coordinator.apply(projection: running(), hidesTitleOnLockScreen: false)
         XCTAssertEqual(provider.startRequests.count, 1)
+    }
+
+    func testDismissedActivationStaysDismissedAfterFocusingAnotherSession() async {
+        await coordinator.apply(projection: running(), hidesTitleOnLockScreen: false)
+        provider.simulateSystemDismissAll()
+        await coordinator.reconcileSystemState()
+        XCTAssertNil(coordinator.currentSessionKey)
+
+        // Focus a different running session; its card starts normally.
+        let other = running(
+            routeKey: "22222222222222222222222222222222",
+            sessionId: "session-2",
+            startedAtUnixMs: 1_700_000_001_000
+        )
+        await coordinator.apply(projection: other, hidesTitleOnLockScreen: false)
+        XCTAssertEqual(provider.startRequests.count, 2)
+
+        // Returning to the activation the user swiped away must not resurrect
+        // its card: the dismissal belongs to that activation, not to the
+        // most recently started activity.
+        await coordinator.apply(projection: running(), hidesTitleOnLockScreen: false)
+        XCTAssertEqual(
+            provider.startRequests.count,
+            2,
+            "a user-dismissed activation must stay dismissed"
+        )
+        XCTAssertNil(
+            coordinator.currentSessionKey,
+            "focusing the dismissed session still ends the previous focus"
+        )
     }
 
     func testIdentityResetEndsAllActivitiesAndClearsState() async {
@@ -642,6 +742,132 @@ final class SessionLiveActivityCoordinatorTests: XCTestCase {
         XCTAssertEqual(secondRequest.startedAt, Date(timeIntervalSince1970: 1_700_000_000))
     }
 
+    // MARK: - Overlapping entry points
+
+    func testForegroundReplayDuringStartDoesNotRequestSecondActivity() async throws {
+        provider.startGateEnabled = true
+        let first = Task {
+            await coordinator.apply(projection: running(), hidesTitleOnLockScreen: false)
+        }
+        await provider.waitForStart()
+
+        // The scene becomes active again while Activity.request is suspended.
+        // A second request for the same focus would leave two cards behind and
+        // orphan the first one outside `tracked`.
+        let replay = Task { await coordinator.sceneDidBecomeActive() }
+        await waitUntil { provider.startRequests.count >= 2 }
+        provider.startGateEnabled = false
+        provider.releaseStart()
+        await first.value
+        await replay.value
+
+        XCTAssertEqual(
+            provider.startRequests.count,
+            1,
+            "an overlapping foreground replay must not request a second activity"
+        )
+        let activeIds = await provider.activeActivityIds()
+        XCTAssertEqual(activeIds, ["activity-1"])
+        XCTAssertEqual(coordinator.currentSessionKey, running().routeKey)
+    }
+
+    func testIdentityResetDuringInFlightStartLeavesNoActivityOrFocus() async throws {
+        provider.startGateEnabled = true
+        let apply = Task {
+            await coordinator.apply(projection: running(), hidesTitleOnLockScreen: false)
+        }
+        await provider.waitForStart()
+
+        // Sign-out / instance switch lands while Activity.request is in flight.
+        // The requested activity belongs to the previous identity and must not
+        // become tracked after the reset already ended everything.
+        let reset = Task { await coordinator.clearForIdentityReset() }
+        await waitUntil { provider.endAllCalls.count >= 1 }
+        provider.startGateEnabled = false
+        provider.releaseStart()
+        await apply.value
+        await reset.value
+
+        XCTAssertNil(coordinator.currentSessionKey)
+        let activeIds = await provider.activeActivityIds()
+        XCTAssertTrue(
+            activeIds.isEmpty,
+            "an activity requested before the identity reset must not survive it"
+        )
+        XCTAssertEqual(provider.endAllCalls, [true])
+    }
+
+    func testDisableDuringInFlightStartLeavesNoActivityOrFocus() async throws {
+        provider.startGateEnabled = true
+        let apply = Task {
+            await coordinator.apply(projection: running(), hidesTitleOnLockScreen: false)
+        }
+        await provider.waitForStart()
+
+        let disable = Task { await coordinator.disable() }
+        await waitUntil { provider.endAllCalls.count >= 1 }
+        provider.startGateEnabled = false
+        provider.releaseStart()
+        await apply.value
+        await disable.value
+
+        XCTAssertNil(coordinator.currentSessionKey)
+        let activeIds = await provider.activeActivityIds()
+        XCTAssertTrue(
+            activeIds.isEmpty,
+            "an activity requested while the user was disabling Live Activities must end too"
+        )
+        XCTAssertEqual(provider.endAllCalls, [true])
+        XCTAssertTrue(provider.ends.isEmpty)
+    }
+
+    func testReconcileDoesNotForgetFocusStartedDuringStaleDismissalCheck() async throws {
+        await coordinator.apply(projection: running(), hidesTitleOnLockScreen: false)
+        let second = running(
+            routeKey: "22222222222222222222222222222222",
+            sessionId: "session-2",
+            startedAtUnixMs: 1_700_000_001_000
+        )
+
+        // A was already dismissed in the system UI; the pending inventory check
+        // still reports the pre-dismissal state at call time.
+        provider.simulateSystemDismissAll()
+        provider.activeIdsGateEnabled = true
+        let reconcile = Task { await coordinator.reconcileSystemState() }
+        await provider.waitForActiveIdsQuery()
+
+        // Focus switches to session B while A's stale inventory check is pending.
+        // When it answers, A is missing from the old snapshot; the check must not
+        // clear the newly tracked B along with it.
+        let switchToB = Task {
+            await coordinator.apply(projection: second, hidesTitleOnLockScreen: false)
+        }
+        await waitUntil { provider.startRequests.count >= 2 }
+        provider.activeIdsGateEnabled = false
+        provider.releaseActiveIds()
+        await reconcile.value
+        await switchToB.value
+
+        XCTAssertEqual(
+            coordinator.currentSessionKey,
+            second.routeKey,
+            "a stale system-dismissal check must not clear the focus that started while it was pending"
+        )
+        let activeIds = await provider.activeActivityIds()
+        XCTAssertEqual(activeIds, ["activity-2"])
+
+        // Replaying B's projection must not start a duplicate card for a focus
+        // the reconciliation wrongly forgot.
+        await coordinator.apply(projection: second, hidesTitleOnLockScreen: false)
+        XCTAssertEqual(
+            provider.startRequests.count,
+            2,
+            "the surviving focus must not be requested a second time"
+        )
+        let activeAfterReplay = await provider.activeActivityIds()
+        XCTAssertEqual(activeAfterReplay, ["activity-2"])
+    }
+
     // MARK: - Metadata
 
     func testProjectionMetadataIsMirrored() async throws {
@@ -684,5 +910,16 @@ final class SessionLiveActivityCoordinatorTests: XCTestCase {
         XCTAssertFalse(text.contains(token))
         XCTAssertFalse(text.contains("feedface"))
         XCTAssertFalse(text.contains("0123456789abcdef0123456789abcdef"))
+    }
+
+    private func waitUntil(
+        attempts: Int = 100,
+        _ condition: @MainActor () -> Bool
+    ) async {
+        for _ in 0..<attempts {
+            if condition() { return }
+            await Task.yield()
+            try? await Task.sleep(for: .milliseconds(10))
+        }
     }
 }

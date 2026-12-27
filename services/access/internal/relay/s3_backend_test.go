@@ -502,4 +502,16 @@ func TestS3BackendReserveClampsParentDeadlineToMaxRetention(t *testing.T) {
 	if !fake.reserveIn.ExpiresAt.Equal(shortDeadline) {
 		t.Fatalf("short expiry = %v, want %v", fake.reserveIn.ExpiresAt, shortDeadline)
 	}
+
+	// A zero ParentDeadline is bounded to now + retention instead of being
+	// left unbounded.
+	_, _, err = backend.Reserve(context.Background(), payload.ReserveInput{
+		ObjectID: "0123456789abcdef0123456789abcdef",
+	}, nil)
+	if err != nil {
+		t.Fatalf("reserve zero deadline: %v", err)
+	}
+	if !fake.reserveIn.ExpiresAt.Equal(now.Add(retention)) {
+		t.Fatalf("zero-deadline expiry = %v, want %v", fake.reserveIn.ExpiresAt, now.Add(retention))
+	}
 }

@@ -208,13 +208,16 @@ profile lock. Core persists the desired state before any Cloud request and
 reconciles it through a durable outbox: each mutation re-reads and saves the
 whole account state under `account.lock`, the Cloud round trip runs outside the
 lock, and a result applies only when the journal revision it was computed from
-is still current. A timeout, unavailable/5xx or 401/expiry keeps the leg pending
-for retry; a definitive 404 or invalid-input rejection drops the desired state;
-a protocol error records `last_error_code` and stops retrying until a new
-intent. Retries run on foreground resume, connectivity recovery and after
-sign-in or revocation reconciliation, never as a network wait inside the
-platform callback. Invalid input (a missing or non-hex device token, malformed
-bundle id, route key or activity token) is rejected before anything is stored.
+is still current. A superseded round trip never settles the newer intent, but
+it may have landed on Cloud after the newer request; settling it re-arms the
+current alert or Live Activity leg and re-sends the newest desired state before
+returning. A timeout, unavailable/5xx or 401/expiry keeps the leg pending for
+retry; a definitive 404 or invalid-input rejection drops the desired state; a
+protocol error records `last_error_code` and stops retrying until a new intent.
+Retries run on foreground resume, connectivity recovery and after sign-in or
+revocation reconciliation, never as a network wait inside the platform
+callback. Invalid input (a missing or non-hex device token, malformed bundle id,
+route key or activity token) is rejected before anything is stored.
 
 `ShellSnapshot.push` is the content-free projection: platform, bundle id, APNs
 environment, token presence booleans, a truncated token fingerprint, per-event
@@ -520,6 +523,13 @@ selection and validates its session, projection and canonical message identity.
 A stale reference, changed projection or unavailable message is an explicit
 failure. The same module owns both paths so live commits, pages and exact reads
 share authorization, identity checks and canonical decoding.
+Opaque reference and continuation tokens round-trip every value accepted at the
+WIRE field bounds (a 4096-byte source locator or two 4096-byte cursors, plus
+JSON escaping; the shared decoder allows a 24 KiB decoded payload / 32 KiB
+encoded token) while per-field and scope checks remain at the WIRE limits.
+Forward history synchronization requests at most 100 messages and rejects an
+over-bound Host page with `payload_too_large` before any projection reset,
+staging or cache/cursor write, matching the paged read path.
 
 ## Confirmed send follow-up
 
@@ -551,7 +561,12 @@ interrupted Attempt end is visible to a one-shot session watcher. A stop
 requested while a turn-starting send is still in flight waits for that send to
 be proven; the app-state controller claims the deferred stop once and sends the
 interrupt to the conversation that requested it, carrying the arming across a
-conversation switch so it cannot retarget the newly open session (see
+conversation switch so it cannot retarget the newly open session. Reopening the
+submitting conversation reconciles the committed history/cached baseline and
+any session-scoped live-commit proof observed while another conversation was
+current (or when the live event was lost), so the carried stop dispatches as
+soon as its conversation is current and later recovery or command-lane failure
+converges with that proof instead of discarding it (see
 [app-state](app-state.md#policies)). Fork reports
 the confirmed child working directory from the inline
 `LifecycleReceipt.session` summary (caching that summary locally), or falls back
@@ -695,6 +710,16 @@ Resetting without rotation creates a new client id and keypair. The account
 service registers the installation on first pairing and can revoke every Host
 grant it owns without changing any Host
 identity.
+A per-Host Cloud Device removal (`revoke_cloud`) is idempotent within one
+installation key generation: its operation id and local revocation status are
+scoped by the device id, Host id and the current installation public key. A
+true retry before rotation reuses the same id; rotation or re-pair starts a
+fresh generation with a fresh id and clean local state. If a persisted id
+receives `intent_conflict` (for example another profile rotated the shared
+installation, or an identity reset superseded the id), Core retires that stale
+id and retries exactly once with a fresh id; a fresh-id conflict still
+surfaces. A successful 200/202 still adopts Cloud's recorded durable id (for
+example an operator-created row) so later retries send the same key.
 
 Queries may retry after channel loss. Controls keep their original command IDs
 and use result recovery instead of blind execution retries. Confirmed revocation

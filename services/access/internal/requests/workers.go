@@ -315,6 +315,12 @@ func (s *Service) readableResultReference(ctx context.Context, row store.Request
 	if err != nil || reference == nil {
 		return nil
 	}
+	// The admitted result bound applies to a reference exactly like an inline
+	// body. Legacy rows written before the ingest bound checked references can
+	// still carry an over-bound pointer; never advertise it.
+	if limit := s.resultIngestLimit(row); limit <= 0 || reference.GetCiphertextBytes() > uint64(limit) {
+		return nil
+	}
 	scope := store.PayloadCheckScope{
 		HostID:     row.HostID,
 		DeviceID:   row.DeviceID,

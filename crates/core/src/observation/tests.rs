@@ -3344,6 +3344,41 @@ fn delivered_bytes_counts_rendered_text_and_reasoning_only() {
     );
 }
 
+/// A forward history traversal requests a bounded page count. A Host page
+/// containing more changes than requested violates that bound and must fail
+/// with `payload_too_large` before any cache commit or cursor advance.
+#[tokio::test]
+async fn sync_rejects_an_over_bound_history_page_before_advancing_the_cache() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::new(CoreOptions {
+        data_dir: dir.path().to_path_buf(),
+        secrets: Arc::new(MemorySecretStore::new()),
+    })
+    .unwrap();
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    core.sessions("host-1").await.unwrap();
+    let key = SessionKey::new("host-1", "session-1").unwrap();
+    {
+        let mut host = access.host.lock().unwrap();
+        host.history_messages = history_rows(120);
+        host.history_cut = history_position(120);
+    }
+    let error = core
+        .sync_session(&key)
+        .await
+        .expect_err("an over-bound page must not be accepted as a complete sync");
+    assert_eq!(error.code(), "payload_too_large", "{error}");
+    let cache = core.cache().unwrap();
+    assert!(
+        cache.history_view(&key).unwrap().is_none(),
+        "an over-bound page must not install or advance a cached view"
+    );
+    assert!(cache.history_messages(&key).unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn version_check_failures_are_classified_before_a_lease_tick() {
     let (_dir, core, access, _listener) = setup(false).await;

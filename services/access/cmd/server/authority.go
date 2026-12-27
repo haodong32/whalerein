@@ -118,6 +118,39 @@ func processHostReady(ctx context.Context, hostID string, ready *whalereinv1.Hos
 	return errors.Join(revocationErr, enrollmentErr, routeErr)
 }
 
+// hostReadyAdvancer marks a pending external enrollment ready.
+type hostReadyAdvancer interface {
+	HandleHostReady(ctx context.Context, hostID string) error
+}
+
+// hostAdmissionReconciler refreshes the cached admission decisions for one
+// Host from the durable authority view.
+type hostAdmissionReconciler interface {
+	ReconcileHost(ctx context.Context, hostID string) error
+}
+
+// advanceHostReadyAndAdmission marks an external enrollment ready and then
+// refreshes that Host's local admission decisions. A Host that returns under
+// the same enrollment generation after eviction revives its preserved grants
+// in grant_authority, so the eviction denial must be cleared once readiness is
+// re-established (mirroring Standalone re-enrollment). A superseded generation
+// stays inactive and denied.
+func advanceHostReadyAndAdmission(ctx context.Context, hostID string, advance hostReadyAdvancer, admission hostAdmissionReconciler) error {
+	if advance == nil {
+		return nil
+	}
+	if err := advance.HandleHostReady(ctx, hostID); err != nil {
+		return err
+	}
+	if admission == nil {
+		return nil
+	}
+	if err := admission.ReconcileHost(ctx, hostID); err != nil {
+		return fmt.Errorf("host readiness: reconcile admission: %w", err)
+	}
+	return nil
+}
+
 // blockSetReadiness reports readiness until the block enforcement worker has
 // completed its first reconcile.
 func blockSetReadiness(ready func() bool) func(context.Context) error {

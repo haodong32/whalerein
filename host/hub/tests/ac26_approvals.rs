@@ -721,3 +721,218 @@ async fn ac26_natively_resolved_legacy_question_is_no_longer_pending() {
         "a natively resolved question must not resolve by public id"
     );
 }
+
+/// Read events until the native resolution arrives; the watch may also report
+/// the pending alias it materialized on attach, which is not the subject here.
+async fn wait_for_approval_resolved(
+    events: &mut tokio::sync::mpsc::Receiver<whalerein_hub::RoutedEvent>,
+) -> whalerein_hub::PublicApprovalId {
+    loop {
+        match next_event(events, Duration::from_secs(2)).await {
+            Some(whalerein_hub::RoutedEvent::ApprovalResolved { approval }) => return approval,
+            Some(_) => continue,
+            None => panic!("resolved approval event did not arrive"),
+        }
+    }
+}
+
+async fn wait_for_question_resolved(
+    events: &mut tokio::sync::mpsc::Receiver<whalerein_hub::RoutedEvent>,
+) -> whalerein_hub::PublicQuestionId {
+    loop {
+        match next_event(events, Duration::from_secs(2)).await {
+            Some(whalerein_hub::RoutedEvent::QuestionResolved { question }) => return question,
+            Some(_) => continue,
+            None => panic!("resolved question event did not arrive"),
+        }
+    }
+}
+
+/// A native resolution records a terminal alias outcome without a device
+/// answer. A stale answer submitted from a card the device had cached before
+/// resolution must be refused at the Hub boundary instead of being admitted,
+/// dispatched to the adapter, and reported as confirmed.
+#[tokio::test]
+async fn ac26_natively_resolved_question_rejects_a_stale_answer() {
+    let request = question_fixture("question-1", "native-shared", "q-guard");
+    let spec = SyntheticInstanceSpec::new("reg-a", "Instance A", "fp-a", isolated_store())
+        .with_send()
+        .with_session(session("native-shared", "Session", true, true, None))
+        .with_question(request.clone());
+    let fixture = fixture(vec![spec]).await;
+    let instance = attach_shared(&fixture, "reg-a").await;
+    let session = session_id(
+        &fixture
+            .hub
+            .sessions(&device(PHONE), &instance.public_id)
+            .expect("sessions"),
+    );
+    let mut events = watch_session(&fixture.hub, &device(PHONE), &session).await;
+    fixture
+        .adapter
+        .emit("reg-a", SourceEvent::QuestionRequested(request));
+    let question = next_question(&mut events).await;
+    assert_eq!(
+        fixture
+            .hub
+            .questions(&device(PHONE), Some(&session))
+            .expect("pending questions")
+            .len(),
+        1,
+        "the unresolved question is pending before the native resolution"
+    );
+
+    // The desktop resolves the native question; no device answered it.
+    fixture.adapter.emit(
+        "reg-a",
+        SourceEvent::QuestionResolved {
+            native_id: "question-1".into(),
+        },
+    );
+    assert_eq!(
+        wait_for_question_resolved(&mut events).await,
+        question.question_id
+    );
+
+    let stale = fixture
+        .hub
+        .dispatch(
+            &device(PHONE),
+            question_op(
+                &question.question_id,
+                &session,
+                QuestionAnswer {
+                    selected: vec!["a".into()],
+                    free_text: None,
+                },
+                "op-stale-answer",
+            ),
+        )
+        .await
+        .expect("dispatch");
+    assert_eq!(
+        stale.state,
+        ReceiptState::Denied,
+        "a natively resolved question must deny a stale answer: {stale:?}"
+    );
+    assert_eq!(
+        fixture.adapter.answer_count("reg-a"),
+        0,
+        "a stale answer must not reach the adapter after a native resolution"
+    );
+}
+
+/// A native approval resolution records only the alias outcome; it must drop
+/// the alias from the pending list (the same pending-view invariant as
+/// questions). The wire projection reports the still-readable card as terminal
+/// state; `transport::router` tests pin `UNAVAILABLE`/`EXPIRED`.
+#[tokio::test]
+async fn ac26_natively_resolved_approval_is_not_listed_as_pending() {
+    let request = approval_fixture("approval-1", "native-shared", "guard-1");
+    let spec = SyntheticInstanceSpec::new("reg-a", "reg-a", "fp-a", isolated_store())
+        .with_send()
+        .with_session(session("native-shared", "Session", true, true, None))
+        .with_approval(request.clone());
+    let fixture = fixture(vec![spec]).await;
+    let instance = attach_shared(&fixture, "reg-a").await;
+    let session = session_id(
+        &fixture
+            .hub
+            .sessions(&device(PHONE), &instance.public_id)
+            .expect("sessions"),
+    );
+    let mut events = watch_session(&fixture.hub, &device(PHONE), &session).await;
+    fixture
+        .adapter
+        .emit("reg-a", SourceEvent::ApprovalRequested(request));
+    let approval = next_approval(&mut events).await;
+    assert_eq!(
+        fixture
+            .hub
+            .approvals(&device(PHONE), Some(&session))
+            .await
+            .expect("pending approvals")
+            .len(),
+        1,
+        "the unresolved approval is pending before the native resolution"
+    );
+
+    // The desktop resolves the native approval; no device decided it.
+    fixture.adapter.emit(
+        "reg-a",
+        SourceEvent::ApprovalResolved {
+            native_id: "approval-1".into(),
+        },
+    );
+    assert_eq!(
+        wait_for_approval_resolved(&mut events).await,
+        approval.approval_id
+    );
+
+    let pending = fixture
+        .hub
+        .approvals(&device(PHONE), Some(&session))
+        .await
+        .expect("pending approvals");
+    assert!(
+        pending.is_empty(),
+        "a natively resolved approval must not list as pending: {pending:?}"
+    );
+}
+
+/// A stale decision for a natively resolved approval must be refused at the
+/// Hub boundary instead of being admitted, dispatched to the adapter and
+/// reported as confirmed.
+#[tokio::test]
+async fn ac26_natively_resolved_approval_rejects_a_stale_decision() {
+    let request = approval_fixture("approval-1", "native-shared", "guard-1");
+    let spec = SyntheticInstanceSpec::new("reg-a", "reg-a", "fp-a", isolated_store())
+        .with_send()
+        .with_session(session("native-shared", "Session", true, true, None))
+        .with_approval(request.clone());
+    let fixture = fixture(vec![spec]).await;
+    let instance = attach_shared(&fixture, "reg-a").await;
+    let session = session_id(
+        &fixture
+            .hub
+            .sessions(&device(PHONE), &instance.public_id)
+            .expect("sessions"),
+    );
+    let mut events = watch_session(&fixture.hub, &device(PHONE), &session).await;
+    fixture
+        .adapter
+        .emit("reg-a", SourceEvent::ApprovalRequested(request));
+    let approval = next_approval(&mut events).await;
+
+    // The desktop resolves the native approval; no device decided it.
+    fixture.adapter.emit(
+        "reg-a",
+        SourceEvent::ApprovalResolved {
+            native_id: "approval-1".into(),
+        },
+    );
+    assert_eq!(
+        wait_for_approval_resolved(&mut events).await,
+        approval.approval_id
+    );
+
+    let digest = approval_digest(&approval);
+    let stale = fixture
+        .hub
+        .dispatch(
+            &device(PHONE),
+            approval_op(&approval, Decision::Approve, &digest, 1, "op-stale-approve"),
+        )
+        .await
+        .expect("dispatch");
+    assert_eq!(
+        stale.state,
+        ReceiptState::Denied,
+        "a natively resolved approval must deny a stale decision: {stale:?}"
+    );
+    assert_eq!(
+        fixture.adapter.resolve_count("reg-a"),
+        0,
+        "a stale decision must not reach the adapter after a native resolution"
+    );
+}

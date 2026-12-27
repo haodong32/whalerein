@@ -623,7 +623,15 @@ view.
   Cloud sign-in lost-exchange recovery and cancellable-phase boundaries,
   recoverable locked/unavailable Keychain launches,
   notification push-plan routing/content, the shared resolved-content seam and
-  exactly-once decisions, the Live Activity VoiceOver label and source-level
+  exactly-once decisions, notification routing and tap-to-focus wiring
+  (`NotificationRuntimeWiringTests`: an enriched approval tap opens the session
+  and queues approval focus; a snapshot mirrors session rows into the App Group
+  metadata index), the Live Activity lifecycle (terminal focus, per-route
+  dismissal, privacy-priority end and FIFO serialization of overlapping
+  start/disable/identity-reset/foreground-replay/system-dismissal checks in
+  `SessionLiveActivityCoordinatorTests`), the Cloud sign-in attempt fence
+  including a cancelled sheet's late completion and ignoring a foreign-state
+  app callback (`CloudSignInRecoveryTests`), the Live Activity VoiceOver label and source-level
   accessibility wiring guardrail (`LiveActivityAccessibilityWiringTests`), the
   adaptive permission-prompt sheet policy,
   scroll anchor/jump logic, the 720 pt adaptive breakpoint (below/at/above and
@@ -789,13 +797,23 @@ pointer files. The Snapshot plan is not a required CI gate yet.
   layered rather than end-to-end. Unit tests cover the local-notification
   coordinator, remote registration and token mapping, the shared push-payload
   parser and enrichment helpers, the App Group metadata index (including
-  corrupt/foreign-schema recovery), notification routing, the NSE
-  content/routing seam (`NotificationPushUserInfo`, `NotificationPushContent`,
-  `resolvedContent`), including routing-key/content resolution and the
-  app-router round-trip, the exactly-once delivery gate
-  (`NotificationPushPlanTests`), the Live Activity VoiceOver label and
-  source-level accessibility wiring (`LiveActivityAccessibilityWiringTests`),
-  the adaptive permission-prompt sheet policy, and the settings model;
+  corrupt/foreign-schema recovery), notification routing, the runtime wiring
+  (enriched approval tap → session open + queued approval focus; snapshot →
+  metadata-index mirror; `NotificationRuntimeWiringTests`), the Live Activity
+  lifecycle (terminal focus, per-route dismissal, privacy-priority end;
+  `SessionLiveActivityCoordinatorTests`, including FIFO serialization of
+  overlapping start/disable/reset/replay/dismissal checks), the Cloud sign-in
+  attempt fence (`CloudSignInRecoveryTests`, including foreign-state app
+  callback demux), the NSE content/routing seam
+  (`NotificationPushUserInfo`, `NotificationPushContent`, `resolvedContent`),
+  including routing-key/content resolution and the app-router round-trip, the
+  exactly-once delivery gate (`NotificationPushPlanTests`), the Live Activity
+  VoiceOver label and source-level accessibility wiring
+  (`LiveActivityAccessibilityWiringTests`), the adaptive permission-prompt sheet
+  policy, and the settings model; the tap-to-focus selection
+  (`PendingInputSlotView.matchingIndex`) and the runtime focus queue are
+  unit-tested, while the SwiftUI sheet that auto-presents for the focused item
+  is not UI-automated;
   snapshot tests cover the notification settings page (including its largefont
   golden), the permission prompt (including the AX3 largefont and AX5 override
   goldens) and the Live Activity content views (including the expanded-content

@@ -356,6 +356,60 @@ func TestListStandaloneDevicesReportsGrantState(t *testing.T) {
 	}
 }
 
+// The admin host view reports "active" grants. Migration 010 made a
+// generation-0 grant inactive while its Host is disabled (the grant row stays
+// unrevoked so a same-key re-enrollment can restore it), so the raw
+// "revoked_at IS NULL" count no longer matches the canonical grant_authority
+// rule and reports devices as active on a revoked Host.
+func TestListStandaloneHostsCountsActiveGrantsOnly(t *testing.T) {
+	s, db := storetest.NewSQLite(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	key := testHybridKey(11)
+	for _, hostID := range []string{"host-disabled", "host-active"} {
+		enrollStandaloneHostFixture(t, s, store.StandaloneHostEnrollment{
+			HostID: hostID, Fingerprint: identity.Fingerprint(key), DisplayName: hostID,
+			OSFamily: "macos", HybridPublicKey: key, RelayCredentialHash: digestOf("relay-" + hostID), At: now,
+		})
+	}
+	raw, err := sql.Open("sqlite", "file:"+db.SQLitePath+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = raw.Close() }()
+	if _, err := raw.Exec(`INSERT INTO devices (device_id) VALUES ('device-1'), ('device-2');
+		INSERT INTO grants(host_id, device_id, created_at, updated_at, revoked_at)
+		VALUES ('host-disabled','device-1',?1,?1,NULL), ('host-active','device-2',?1,?1,NULL)`, now.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	counts := func() map[string]int {
+		t.Helper()
+		hosts, err := s.ListStandaloneHosts(ctx)
+		if err != nil {
+			t.Fatalf("list standalone hosts: %v", err)
+		}
+		out := make(map[string]int, len(hosts))
+		for _, host := range hosts {
+			out[host.HostID] = host.DeviceCount
+		}
+		return out
+	}
+	if _, err := s.DisableStandaloneHost(ctx, "host-disabled", now); err != nil {
+		t.Fatalf("disable host: %v", err)
+	}
+	if got := counts(); got["host-disabled"] != 0 || got["host-active"] != 1 {
+		t.Fatalf("device counts after host disable = %v, want host-disabled=0 host-active=1", got)
+	}
+	// Same-key re-enrollment restores the Host and its preserved grant.
+	enrollStandaloneHostFixture(t, s, store.StandaloneHostEnrollment{
+		HostID: "host-disabled", Fingerprint: identity.Fingerprint(key), DisplayName: "host-disabled",
+		OSFamily: "macos", HybridPublicKey: key, RelayCredentialHash: digestOf("relay-restored"), At: now.Add(time.Minute),
+	})
+	if got := counts(); got["host-disabled"] != 1 || got["host-active"] != 1 {
+		t.Fatalf("device counts after same-key re-enrollment = %v, want both 1", got)
+	}
+}
+
 // TestStandaloneEnrollmentTokenIsStoredOnlyAsAHash is the AC-14 at-rest proof:
 // the raw enrollment token never appears in the SQLite database or its WAL.
 func TestStandaloneEnrollmentTokenIsStoredOnlyAsAHash(t *testing.T) {

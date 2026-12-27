@@ -740,6 +740,19 @@ duplicate cases, so Access treats their in-progress duplicate as terminal
 `unknown` (pre-fix behavior); a newer Host paired with an older Access node
 records `host_accepted` as an intermediate state. Upgrade Access and Host
 together for the in-progress duplicate behavior.
+`GetCommandResult` returns the journal state inside a successful outer
+`HostResult`: an `Admitted` row's inner `CommandResult` carries
+`status=host_accepted` and error code `unspecified`, while an `Unknown` row
+carries `status=unknown` and `unspecified`. The `conflict`/`unavailable` codes
+and the "still in progress"/"outcome is uncertain" details belong to the
+duplicate-submission reply path, not to this lookup. A post-invocation failure
+to persist the terminal outcome is reported as `unknown`/`unavailable` (never
+`failed`), because the source may have applied the operation; a Fork in that
+state uses the `UNKNOWN` lifecycle receipt with its parent reconcile key, and
+the admitted journal row remains the duplicate fence. That row stays `admitted`
+after the failed write, so a later duplicate submission or `GetCommandResult`
+reports `host_accepted` until a restart or explicit recovery promotes it, while
+only the immediate reply carries the uncertain outcome.
 
 A retry that finds the Host offline does not finalize a row that was already
 published, or whose earlier attempt may have written the frame, as

@@ -355,6 +355,9 @@ func (s *Service) validateReserve(req ReserveRequest) error {
 	case req.ExpiresAtUnixMs <= 0:
 		return fmt.Errorf("%w: expiry is required", ErrInvalid)
 	}
+	if s.config.EnvelopeBytes > 0 && req.CiphertextBytes > s.config.EnvelopeBytes {
+		return fmt.Errorf("%w: ciphertext exceeds the transport envelope", ErrTooLarge)
+	}
 	if err := validUTF8Component("session id", req.SessionID, 512); err != nil {
 		return err
 	}

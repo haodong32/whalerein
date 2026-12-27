@@ -1473,7 +1473,9 @@ impl Hub {
                     &row.public_id,
                     &request,
                 )?;
-                if alias.decision.is_none() {
+                // A native resolution records only `outcome`; the alias is no
+                // longer pending even if the adapter inventory still lists it.
+                if alias.decision.is_none() && alias.outcome.is_none() {
                     if newly_pending {
                         self.notify_catalog_changed();
                     }
@@ -1487,7 +1489,11 @@ impl Hub {
         Ok(rows)
     }
 
-    /// One pending approval by public id.
+    /// One known approval by public id.
+    ///
+    /// A stale card stays readable so the client can learn its terminal state;
+    /// the wire projection maps an expired or natively resolved alias to
+    /// `EXPIRED`/`UNAVAILABLE` instead of `PENDING`.
     pub fn approval(
         &self,
         device: &DeviceId,

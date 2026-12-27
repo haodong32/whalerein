@@ -180,7 +180,11 @@ handled by the hosted page. Core owns the attempt ID, PKCE S256 verifier,
 Cloud-issued state, local credential/revocation material and exchange, all
 outside the Swift boundary. Cancellation, expiry, replay, a mismatched state,
 a wrong account/workspace scope and a callback for a replaced activation or
-instance never establish a session. An exchange whose response is lost after
+instance never establish a session. Before cancelling the live system sheet or
+forwarding an app-level callback, the app ignores any callback whose
+form-decoded OAuth state differs from the live attempt's authorization state; a
+missing expected state falls back to Core's exchange-time state validation.
+Matching callbacks complete as before. An exchange whose response is lost after
 Cloud may have committed the App Session (timeout, unavailable or offline) is
 not reported as a definitive failure: the app asks Core to recover the pending
 attempt with its stored credential (`CloudAuthRecover`) before a retry starts a
@@ -223,7 +227,24 @@ privacy-hidden card can still be tapped. Payloads carry only the phase enum and
 the opaque route key; titles, prompts and tokens never leave the device. A
 malformed or foreign payload is shown untouched. The content handler is called
 exactly once, and the time-expiry callback delivers the best attempt so the
-system never drops the notification.
+system never drops the notification. The app keeps the App Group index warm
+from the session list, not only from alerts and open Live Activities, and
+prunes entries for Hosts that are no longer in the shell.
+
+Tapping a local or enriched remote alert opens its session. The same route is
+used by `whalerein://session?host=<id>&session=<id>[&focus=approval|question]`
+links and by a Live Activity tap: while a card is awaiting approval or a
+question answer its `widgetURL` carries `focus=approval` or `focus=question`.
+When the alert or link names a pending phase (the local notification's `phase`
+key or the remote payload's phase), the shell queues a one-shot focus for the
+opened conversation; once the pending slot renders, it selects the first
+matching actionable approval or answerable question batch, presents that sheet
+automatically and clears the focus. If the conversation settles without a
+matching item, the focus is dropped. A valid alert that reaches the device
+without local metadata carries only a route key: it can still show a banner,
+but a tap closes any open conversation to show the session list (a cold-start
+tap then continues with the normal landing) and never opens a foreign session.
+A route whose Host is outside the current instance behaves the same way.
 
 The Live Activity lock-screen, expanded-island, compact and minimal views draw
 the resolved phase, host, pending count, optional stale hint and privacy flag.
@@ -236,10 +257,24 @@ content owns the expanded-island label and clamp, and tappable surfaces carry
 the button trait. All text-bearing form factors clamp Dynamic Type at
 `.accessibility1`; that is an intentional limit to fit the system geometry. A
 terminal phase ends the card after the system dismissal window, and the card
-shows a refresh hint once ActivityKit marks it stale.
+shows a refresh hint once ActivityKit marks it stale. A session opened with an
+already-terminal projection does not start a card; a card that is on screen
+ends after the dismissal window when its turn completes. A card the user swipes
+away stays dismissed for that turn even after another session is focused.
+Enabling hidden titles ends the old-attributes card immediately; if the turn
+completed or the conversation closed in the same update, the card is removed
+instead of being kept for the dismissal window.
+The coordinator serializes its mutating entry points (apply, scene activation,
+system-dismissal reconciliation, disable and identity reset) with a FIFO
+MainActor gate across provider awaits, so a foreground replay, disable, identity
+reset or stale dismissal check cannot race an in-flight start or clear a newer
+focus.
 
 The routing/content decisions, shared routing keys and exactly-once gate are
-covered by `NotificationPushPlanTests` (13 tests); the Live Activity VoiceOver
+covered by `NotificationPushPlanTests` (13 tests); tap routing and the metadata
+index by `NotificationRuntimeWiringTests`, the Live Activity lifecycle by
+`SessionLiveActivityCoordinatorTests`, and the sign-in attempt fence by
+`CloudSignInRecoveryTests`. The Live Activity VoiceOver
 label, source-level accessibility wiring and prompt sheet policy are covered by
 `SessionActivityDisplayModelTests`, `LiveActivityAccessibilityWiringTests` and
 `NotificationPermissionPromptTests`. The extension's own sources are not

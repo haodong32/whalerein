@@ -373,8 +373,14 @@ Enrollment security properties:
 
 The enrollment token table is additive migration
 `services/access/internal/store/migrations_sqlite/007_standalone_host_enrollment.sql`.
-Migrations `001`-`006` keep their pinned checksums, so an existing node database
-upgrades in place by applying `007` once. The pre-cutover rebuild rule in
+Further additive migrations `008`-`010` add bounded `pairing_evidence` cleanup
+and outcome-reconciliation indexes (`008_pairing_cleanup_indexes.sql`), the
+durable `revocation_cursor.ever_synced` latch
+(`009_revocation_sync_latch.sql`), and the disabled-Standalone-Host rule in
+`grant_authority` (`010_standalone_grant_authority_disabled_host.sql`, so a
+disabled Host's generation-0 device grants are inactive). Released migrations
+keep their pinned checksums, so an existing node database upgrades in place by
+applying the pending migrations once. The pre-cutover rebuild rule in
 [Node database rebuild](#node-database-rebuild-for-the-websocket-cutover) still
 applies to databases created before the WebSocket cutover.
 

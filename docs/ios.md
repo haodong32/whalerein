@@ -132,7 +132,7 @@ Operational commands, scheme behavior and build metadata are documented in the
 | Plan | Command | Covers |
 | --- | --- | --- |
 | `Unit` | `./repo test ios-unit` | XCTest and Swift Testing units for conversation state, presentation, delivery, drafts, diagnostics, localization and notifications. |
-| `UI` | `./repo test ios-ui` | Five deterministic fixture smoke tests (conversation launch, running tools, session switcher, model picker, composer focus); the plan has no automated accessibility audit. |
+| `UI` | `./repo test ios-ui` | Five fixture smoke tests (conversation launch, running tools, session switcher, model picker, composer focus); the runner passes `-retry-tests-on-failure -test-iterations 2` and records no attempt count, so retried passes are not first-attempt passes; the plan has no automated accessibility audit. |
 | `Integration` | `./repo test ios-integration` | Stack-backed XCTest journeys over Swift, UniFFI, Rust Core, Access, and a disposable host fixture. |
 | `Snapshot` | `./repo test ios-snapshot` | Golden-image record/verify for screens, sheets, and components (separate `WhaleReinSnapshot` scheme). |
 

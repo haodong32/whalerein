@@ -226,6 +226,12 @@ func (s *Service) HandleHostResult(ctx context.Context, channelHost string, resu
 	if hasBody && hasReference {
 		return fmt.Errorf("%w: result carries both representations", ErrInvalidResult)
 	}
+	// The request's admitted result bound applies to both representations. A
+	// reference carries the same complete ciphertext as an inline body, so an
+	// over-bound reference must not be stored or advertised even though its
+	// carrier is small. Refusing the representation never changes the
+	// authoritative outcome, error code or command identity.
+	resultLimit := s.resultIngestLimit(row)
 	var referenceBytes []byte
 	if hasReference {
 		reference := result.GetResultReference()
@@ -236,7 +242,18 @@ func (s *Service) HandleHostResult(ctx context.Context, channelHost string, resu
 		if err != nil {
 			return fmt.Errorf("%w: encode result reference", ErrInvalidResult)
 		}
-		referenceBytes = encoded
+		if resultLimit <= 0 || reference.GetCiphertextBytes() > uint64(resultLimit) {
+			s.metrics.ResultRejected()
+			s.logger.Warn("host result reference refused; outcome retained",
+				"host", s.masker.Host(channelHost), "device", s.masker.Device(row.DeviceID),
+				"request", s.masker.Request(row.RequestID), "kind", row.Kind,
+				"bytes", reference.GetCiphertextBytes(), "limit", resultLimit, "trace_id", row.TraceID)
+		} else {
+			referenceBytes = encoded
+		}
+	}
+	if len(referenceBytes) > 0 {
+		reference := result.GetResultReference()
 		// Persist the reference opaquely even when its object is currently
 		// unreadable. The terminal outcome must not be lost to storage
 		// availability; GET and notices return the reference only while it is
@@ -278,7 +295,7 @@ func (s *Service) HandleHostResult(ctx context.Context, channelHost string, resu
 		return nil
 	}
 	resultBody := append([]byte(nil), result.GetResultBody()...)
-	if limit := s.resultIngestLimit(row); int64(len(resultBody)) > limit {
+	if int64(len(resultBody)) > resultLimit {
 		// Refusal of the bulk body never changes the authoritative outcome,
 		// error code or command identity. It becomes a packet-sized terminal
 		// result with scoped recovery guidance.
@@ -286,7 +303,7 @@ func (s *Service) HandleHostResult(ctx context.Context, channelHost string, resu
 		s.logger.Warn("host result body refused; outcome retained",
 			"host", s.masker.Host(channelHost), "device", s.masker.Device(row.DeviceID),
 			"request", s.masker.Request(row.RequestID), "kind", row.Kind,
-			"bytes", len(resultBody), "limit", limit, "trace_id", row.TraceID)
+			"bytes", len(resultBody), "limit", resultLimit, "trace_id", row.TraceID)
 		resultBody = nil
 	}
 	applied, err := s.store.ApplyHostResult(ctx, store.HostResultUpdate{

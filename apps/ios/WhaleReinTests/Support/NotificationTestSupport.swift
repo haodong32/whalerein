@@ -129,6 +129,10 @@ final class FakeLiveActivityProvider: LiveActivityProviding {
     /// placed after newly started ones to verify the coordinator tracks the
     /// exact returned ID rather than `.last`.
     var extraTrailingActiveIds: [String] = []
+    /// Test gates: suspend `start` or `activeActivityIds` so a second
+    /// coordinator entry point can interleave with the suspended provider call.
+    var startGateEnabled = false
+    var activeIdsGateEnabled = false
 
     private(set) var startRequests: [LiveActivityRequest] = []
     private(set) var updates: [Update] = []
@@ -139,6 +143,12 @@ final class FakeLiveActivityProvider: LiveActivityProviding {
 
     private var activeIds: [String] = []
     private var sequence = 0
+    private var startArrivals = 0
+    private var startArrivalWaiters: [CheckedContinuation<Void, Never>] = []
+    private var startReleaseWaiters: [CheckedContinuation<Void, Never>] = []
+    private var activeIdsArrivals = 0
+    private var activeIdsArrivalWaiters: [CheckedContinuation<Void, Never>] = []
+    private var activeIdsReleaseWaiters: [CheckedContinuation<Void, Never>] = []
 
     func isSupported() -> Bool { supported }
 
@@ -146,6 +156,13 @@ final class FakeLiveActivityProvider: LiveActivityProviding {
 
     func start(_ request: LiveActivityRequest) async -> LiveActivityStartResult {
         startRequests.append(request)
+        if startGateEnabled {
+            startArrivals += 1
+            let waiters = startArrivalWaiters
+            startArrivalWaiters.removeAll()
+            for waiter in waiters { waiter.resume() }
+            await withCheckedContinuation { startReleaseWaiters.append($0) }
+        }
         if let forcedStartFailure { return forcedStartFailure }
         sequence += 1
         guard exposesStartedIdentifier else {
@@ -188,7 +205,56 @@ final class FakeLiveActivityProvider: LiveActivityProviding {
         pushTokenHandlers.removeAll()
     }
 
-    func activeActivityIds() async -> [String] { activeIds + extraTrailingActiveIds }
+    func activeActivityIds() async -> [String] {
+        // Read the system inventory at call time, then optionally suspend
+        // before answering, like a real ActivityKit query crossing an actor
+        // boundary while the app keeps processing newer projections.
+        let snapshot = activeIds + extraTrailingActiveIds
+        if activeIdsGateEnabled {
+            activeIdsArrivals += 1
+            let waiters = activeIdsArrivalWaiters
+            activeIdsArrivalWaiters.removeAll()
+            for waiter in waiters { waiter.resume() }
+            await withCheckedContinuation { activeIdsReleaseWaiters.append($0) }
+        }
+        return snapshot
+    }
+
+    /// Suspends until a gated `start` has recorded its request and reached the
+    /// gate, without assuming how many main-actor hops the caller needs.
+    func waitForStart() async {
+        if startArrivals > 0 { return }
+        await withCheckedContinuation { continuation in
+            if startArrivals > 0 {
+                continuation.resume()
+            } else {
+                startArrivalWaiters.append(continuation)
+            }
+        }
+    }
+
+    func releaseStart() {
+        let waiters = startReleaseWaiters
+        startReleaseWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+    }
+
+    func waitForActiveIdsQuery() async {
+        if activeIdsArrivals > 0 { return }
+        await withCheckedContinuation { continuation in
+            if activeIdsArrivals > 0 {
+                continuation.resume()
+            } else {
+                activeIdsArrivalWaiters.append(continuation)
+            }
+        }
+    }
+
+    func releaseActiveIds() {
+        let waiters = activeIdsReleaseWaiters
+        activeIdsReleaseWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+    }
 
     // MARK: - Push-token observation
 

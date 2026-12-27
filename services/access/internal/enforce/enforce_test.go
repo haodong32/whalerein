@@ -10,9 +10,10 @@ import (
 )
 
 type fakeAdmission struct {
-	allowed   []string
-	denied    []string
-	deniedDev []string
+	allowed      []string
+	denied       []string
+	deniedDev    []string
+	completedDev []string
 }
 
 func (f *fakeAdmission) Allow(_ context.Context, hostID, deviceID string) error {
@@ -23,6 +24,9 @@ func (f *fakeAdmission) Deny(hostID, deviceID string) {
 	f.denied = append(f.denied, hostID+"/"+deviceID)
 }
 func (f *fakeAdmission) DenyDevice(deviceID string) { f.deniedDev = append(f.deniedDev, deviceID) }
+func (f *fakeAdmission) CompleteDeviceRevoke(deviceID string) {
+	f.completedDev = append(f.completedDev, deviceID)
+}
 
 type fakeRegistry struct {
 	refs          []ws.Ref
@@ -81,6 +85,9 @@ func TestDeviceRevocationKicksAndReportsEveryAppliedConnection(t *testing.T) {
 	}
 	if len(admission.deniedDev) != 1 || admission.deniedDev[0] != "d1" {
 		t.Fatalf("denied devices = %v", admission.deniedDev)
+	}
+	if len(admission.completedDev) != 1 || admission.completedDev[0] != "d1" {
+		t.Fatalf("device fences were not released after enforcement: %v", admission.completedDev)
 	}
 	if registry.kickedM != 1 {
 		t.Fatalf("kick calls = %d", registry.kickedM)

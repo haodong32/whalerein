@@ -47,6 +47,11 @@ complete affected-project validation from the repository root:
 | Final code validation | `./repo test ID --coverage` for affected projects, plus checks/builds | Run once after the final relevant edit; each affected scope meets coverage. |
 | Documentation only | Review links, command accuracy and `git diff --check` | No product tests unless executable behavior also changed. |
 
+`--coverage` is not available for the iOS lanes: `ios-unit` rejects it, and
+the iOS Unit/Snapshot plans have no coverage gate (`check ios` is not a repo
+target). Validate iOS with `ios-unit`, the relevant snapshot/UI lane,
+`ios-integration` and the architecture-gate/build-channel scripts instead.
+
 Run `./repo plan` to list the projects and commands affected by the current change set; it is a starting point, not a replacement for the rules below.
 
 Choose integration targets by changed behavior, not directory count:
@@ -248,6 +253,13 @@ WHALEREIN_ACCEPTANCE_START_ACCESS='docker start whalerein-access' \
 
 ## Known verification gaps
 
+- `ios-ui` and `ios-ui-smoke` currently pass
+  `-retry-tests-on-failure -test-iterations 2`. A failure that passes on retry
+  is reported as passing, and run facts do not record the attempt count, so a
+  flaky UI regression can look green; treat those lanes as retry-tolerant until
+  attempt accounting or a quarantine list is added. `ios-unit --fast` also
+  builds every test target in the scheme and has a 1800 s `xcodebuild` cap, so
+  a cold Rust XCFramework plus Swift build can be killed under concurrent load.
 - Managed-session authority renewal is covered by unit tests of the delivery
   state machine (`crates/core/src/api/core/authority_tests.rs`) and by review of
   the `ensure_channel_inner` ordering, but there is no end-to-end test that

@@ -62,3 +62,40 @@ enum CloudDevicesPresentation: Equatable, Sendable {
     case list
     case unavailable(ErrorCode)
 }
+
+/// App-level OAuth callback routing for Cloud sign-in.
+///
+/// Core still owns exchange-time state validation and rejects a callback that
+/// does not match the pending attempt. The shell uses this only to route a
+/// callback delivered through the app URL handler to the attempt currently
+/// waiting on the system sheet, so a stale or foreign callback cannot cancel it.
+enum CloudAuthCallbackState {
+    static func matches(_ callback: URL, expectedState: String?) -> Bool {
+        guard let expectedState else { return true }
+        guard let callbackState = formValue(named: "state", in: callback) else {
+            return false
+        }
+        return callbackState == expectedState
+    }
+
+    /// Decode one `application/x-www-form-urlencoded` query value the same way
+    /// Core's OAuth callback parser does (`+` is a space, percent escapes are
+    /// UTF-8). `URLComponents` leaves `+` literal and cannot distinguish `+`
+    /// from `%2B`, so compare form-decoded raw pairs instead.
+    static func formValue(named name: String, in url: URL) -> String? {
+        guard let query = url.query else { return nil }
+        for pair in query.split(separator: "&", omittingEmptySubsequences: true) {
+            let parts = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            guard let rawName = parts.first.map(String.init),
+                  formDecode(rawName) == name
+            else { continue }
+            return parts.count > 1 ? formDecode(String(parts[1])) : ""
+        }
+        return nil
+    }
+
+    private static func formDecode(_ value: String) -> String {
+        let plus = value.replacingOccurrences(of: "+", with: " ")
+        return plus.removingPercentEncoding ?? plus
+    }
+}

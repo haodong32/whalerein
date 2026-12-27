@@ -13,6 +13,11 @@ use std::future::Future;
 use std::pin::Pin;
 use whalerein_proto::{request_payload, response_payload, HistoryRead, RequestPayload};
 
+/// Forward synchronization page size. A Host response with more changes than
+/// requested violates the `HistoryRead.max_messages` bound and is rejected
+/// before any cache write, matching the paged history read contract.
+const SYNC_PAGE_MESSAGES: u32 = 100;
+
 /// Async sink for committed/live conversation updates.
 ///
 /// The observation owner forwards events to its public stream; a plain sync
@@ -212,7 +217,7 @@ impl Core {
                             after_cursor: after.clone(),
                             cut_cursor: cut.clone(),
                             max_bytes: page_bytes,
-                            max_messages: 100,
+                            max_messages: SYNC_PAGE_MESSAGES,
                             page: None,
                             exact: None,
                             continuation: String::new(),
@@ -262,6 +267,12 @@ impl Core {
                 return Err(CoreError::Security(
                     "history page projection mismatch".into(),
                 ));
+            }
+            if batch.changes.len() > SYNC_PAGE_MESSAGES as usize {
+                return Err(CoreError::Api {
+                    code: Some(whalerein_proto::ErrorCode::PayloadTooLarge),
+                    message: "history page exceeded its bound".into(),
+                });
             }
             if projection.is_empty() {
                 projection = page.projection_id.clone();

@@ -128,7 +128,17 @@ For a control operation whose result is needed for recovery, lifecycle or a
 receipt, the Host then durably admits the operation, re-checks the incarnation
 fence and invokes the adapter once. A transport loss after invocation is
 recorded as unknown and is never retried; reconciling an admitted row after a
-restart returns unknown. On open, while holding the single-writer state lock
+restart returns unknown. A post-invocation failure to persist the terminal
+outcome is likewise reported as unknown/unavailable—never a definite
+failed/rejected result and never a fabricated in-progress state—because the
+native effect may already have been applied; a Fork in that state surfaces the
+`UNKNOWN` lifecycle receipt with its parent reconcile key, and the admitted row
+remains the duplicate fence. After such a failure the row stays `admitted`, so a
+later duplicate submission or `GetCommandResult` reports `host_accepted` (not
+`unknown`) until a restart or explicit recovery promotes it; a client that lost
+the immediate uncertain reply and only polls should rely on its bounded retry
+budget rather than treating that lookup as a terminal answer. On open, while
+holding the single-writer state lock
 and before authority activation or any dispatch, the Hub reconciles every
 durable `admitted` row to `unknown` with the restart detail. The same startup
 pass releases approval and question alias reservations taken by an interrupted
@@ -163,8 +173,15 @@ nonterminal result: an `Admitted` row answers outer `host_accepted` with error
 answers outer `unknown` with error `unavailable` and detail "operation outcome
 is uncertain". The distinction lets Access defer the still-executing duplicate
 (and keep its bounded retry lifecycle) while persisting a genuine terminal
-unknown. Older Hosts use `unavailable` for both, so Access treats their
-in-progress duplicate as terminal unknown; a newer Host paired with an older
+unknown. `GetCommandResult` returns those states inside a successful outer
+`HostResult`: an `Admitted` row's inner `CommandResult` carries
+`status=host_accepted` and error code `unspecified`, while an `Unknown` row
+carries `status=unknown` and `unspecified` (keeping `unspecified` lets Core
+recognize a found unknown outcome instead of Host-unavailable). The
+`conflict`/`unavailable` codes and detail text apply to duplicate-submission
+replies, not to this lookup. Older Hosts use `unavailable` for both
+duplicate cases, so Access treats their in-progress duplicate as terminal
+unknown; a newer Host paired with an older
 Access node records `host_accepted` as an intermediate state. Upgrade Access
 and Host together for the in-progress duplicate behavior.
 
@@ -566,6 +583,24 @@ the private Host state directory.
   natively resolved or Hub-answered alias no longer reads back as open and
   answerable. Current Codex and DSH adapters use the native batch path; a
   monotonic legacy revision needs a durable or reservation counter.
+- Approval aliases follow the same pending-view and admission rule:
+  `Hub::approvals` skips an alias with a recorded `outcome` (including a native
+  resolution that leaves `decision` empty), and approval/question dispatch
+  guards plus the atomic admission SQL refuse a stale decision or answer once
+  `decision`/`answered_at` or `outcome` closes the alias. `Hub::approval` keeps
+  a known stale card readable for the terminal projection. `GetApproval`
+  projects, in order: a definitive non-confirmed settlement (`rejected`,
+  `denied`, `failed_before_dispatch` or `resolved`) as `UNAVAILABLE` with an
+  `UNSPECIFIED` decision even when a device decision was recorded, so a native
+  call that refused or did not honour the request never reports the requested
+  `APPROVED`/`REJECTED`; otherwise a recorded `approve`/`reject` decision as
+  `APPROVED`/`REJECTED` (this includes `confirmed` and in-flight `admitted`
+  outcomes, `unknown`, legacy rows without an outcome, and a decided row whose
+  wall-clock expiry has passed); otherwise another terminal outcome as
+  `UNAVAILABLE`; otherwise an expired alias as `EXPIRED`; otherwise `PENDING`.
+  A recorded decision still wins after expiry or an `unknown` outcome when no
+  definitive settlement was recorded; whether that should become terminal
+  expiry is an owner decision.
 - If the previous process applied an approval or question decision natively but
   stopped before recording the journal outcome, startup release reopens the
   alias as pending while the native request is gone. `Hub::approvals` lists

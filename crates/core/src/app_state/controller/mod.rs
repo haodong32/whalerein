@@ -404,6 +404,21 @@ impl Shared {
             ) => Some(message.authored_at_unix_ms),
             _ => None,
         };
+        let live_user_commit = match &event.payload {
+            crate::api::SessionEventPayload::Conversation(
+                crate::conversation::ViewUpdate::Message { message, .. },
+            ) if message.role == crate::conversation::MessageRole::User => Some((
+                message.delivery_id.as_deref(),
+                crate::app_state::stores::conversation::message_text_block(message),
+            )),
+            _ => None,
+        };
+        let history_messages = match &event.payload {
+            crate::api::SessionEventPayload::HistorySnapshot(snapshot) => {
+                Some(snapshot.page.messages.as_slice())
+            }
+            _ => None,
+        };
         let is_committed_message = committed_message_at.is_some();
         // Only fence and start a queue refresh when there is a runtime that can
         // complete it; otherwise the queue would stay Loading forever.
@@ -411,6 +426,23 @@ impl Shared {
         let ((deltas, queue_token, seen_to_persist, claimed_deferred_interrupt), snapshots) = self
             .mutate(|state| {
                 if !state.conversation.is_current(generation, &session) {
+                    // A committed user message for a switched-away conversation
+                    // is not applied to the UI, but it still proves an in-flight
+                    // send whose deferred stop was carried. Record that
+                    // session-scoped proof so reopening the conversation
+                    // dispatches the stop instead of discarding it.
+                    if let Some((delivery_id, text)) = live_user_commit {
+                        state.conversation.mark_carried_live_commit_for_session(
+                            &session,
+                            Some(generation),
+                            delivery_id,
+                            text,
+                        );
+                    } else if let Some(messages) = history_messages {
+                        state
+                            .conversation
+                            .reconcile_carried_stops_with_messages(&session, messages);
+                    }
                     return (Vec::new(), None, None, false);
                 }
                 let was_running = state.conversation.running();
@@ -441,8 +473,14 @@ impl Shared {
                 // A live commit can be the proof that arms a deferred stop;
                 // only claim it when there is a runtime to dispatch the RPC,
                 // otherwise `interrupting` would stay stuck true forever.
-                let claimed_deferred_interrupt =
-                    runtime.is_some() && state.conversation.claim_deferred_interrupt();
+                // A reopened conversation has no transient send row, so a live
+                // commit that proves a carried stop dispatches it here instead
+                // of waiting for a command lane that may never settle.
+                let claimed_deferred_interrupt = runtime.is_some()
+                    && (state.conversation.claim_deferred_interrupt()
+                        || state
+                            .conversation
+                            .claim_live_committed_carried_stop_for_current());
                 (
                     deltas,
                     queue_token,

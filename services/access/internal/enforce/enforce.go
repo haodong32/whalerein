@@ -26,6 +26,12 @@ type Admission interface {
 	Allow(ctx context.Context, hostID, deviceID string) error
 	Deny(hostID, deviceID string)
 	DenyDevice(deviceID string)
+	// CompleteDeviceRevoke releases one provisional device-wide fence. A
+	// component that installs a device fence must balance it once its own
+	// enforcement work is done; otherwise the fence outlives the revocation
+	// and a later confirmed pairing for that device ID is refused as if the
+	// revocation were still in flight.
+	CompleteDeviceRevoke(deviceID string)
 }
 
 // Registry is the live connection registry the transport owns.
@@ -129,6 +135,14 @@ func (e *Enforcer) enforce(frozen store.RevocationScope, deviceWide, hostWide bo
 			}, ws.CloseRevoked, "device revoked") {
 				closed[ref] = struct{}{}
 			}
+		}
+		// The caller holds its own provisional device fence across the durable
+		// revocation. The enforcer's duplicate fence is only needed while its
+		// own connection close runs, so release it here: an unmatched fence
+		// would permanently refuse a later confirmed repair pairing for the
+		// same device ID (and clear only on restart).
+		for _, deviceID := range ids {
+			e.admission.CompleteDeviceRevoke(deviceID)
 		}
 	}
 	for _, grant := range grants {

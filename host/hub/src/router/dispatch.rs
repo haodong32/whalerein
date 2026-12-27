@@ -17,6 +17,32 @@ fn fence_failure_detail(error: &HubError) -> String {
     format!("{TARGET_CHANGED_BEFORE_DISPATCH}: {reason}")
 }
 
+/// Receipt for a native invocation whose terminal outcome could not be
+/// durably recorded.
+///
+/// The adapter already ran, so reporting a definite failure would invite a
+/// retry that applies the effect twice, while reporting the local outcome
+/// would contradict the still-`admitted` journal row any duplicate consults.
+/// Wire `unknown` is the one outcome Access may later upgrade and the client
+/// treats as recoverable rather than failed; the admitted row still fences a
+/// duplicate from invoking the adapter again. For a Fork the transport turns
+/// this state into the `UNKNOWN` lifecycle receipt carrying the parent
+/// reconcile key, matching what a recovered uncertain Fork reports.
+fn unrecorded_outcome(
+    operation: &RoutedOperation,
+    instance: Option<String>,
+    session: Option<PublicSessionId>,
+) -> OperationReceipt {
+    OperationReceipt {
+        operation_id: operation.operation_id.clone(),
+        state: ReceiptState::Unknown,
+        instance,
+        session,
+        detail: Some("operation outcome is uncertain".into()),
+        result: None,
+    }
+}
+
 impl Hub {
     /// Route one operation through the full admission pipeline.
     pub async fn dispatch(
@@ -824,7 +850,10 @@ impl Hub {
                 Some(&resolved.instance.incarnation),
             );
         }
-        if alias.decision.is_some() {
+        // A device decision or a native/terminal outcome closes the alias. A
+        // native resolution records only `outcome` (no decision), so checking
+        // the decision alone would let a stale card decide it again.
+        if alias.decision.is_some() || alias.outcome.is_some() {
             return self.deny_error(
                 authority,
                 grant,
@@ -959,22 +988,38 @@ impl Hub {
         let detail = outcome.detail();
         let result = outcome.result();
         drop(permit);
-        self.store
-            .complete_approval(authority, public_id.as_str(), state_label(state))?;
-        self.finish(
-            authority,
-            grant,
-            operation,
-            state,
-            code,
-            Some(&detail),
-            result.as_ref(),
-        )?;
+        let session_id = PublicSessionId::from_hex(&session.public_id)?;
+        // The native decision was applied. If its alias outcome or the journal
+        // row cannot be recorded, report the outcome as uncertain rather than
+        // a definite failure that would make the device retry a decision the
+        // source may already have honoured.
+        let recorded = self
+            .store
+            .complete_approval(authority, public_id.as_str(), state_label(state))
+            .map_err(HubError::from)
+            .and_then(|()| {
+                self.finish(
+                    authority,
+                    grant,
+                    operation,
+                    state,
+                    code,
+                    Some(&detail),
+                    result.as_ref(),
+                )
+            });
+        if recorded.is_err() {
+            return Ok(unrecorded_outcome(
+                operation,
+                Some(resolved.instance.public_id.clone()),
+                Some(session_id),
+            ));
+        }
         Ok(OperationReceipt {
             operation_id: operation.operation_id.clone(),
             state: receipt_state(state),
             instance: Some(resolved.instance.public_id.clone()),
-            session: Some(PublicSessionId::from_hex(&session.public_id)?),
+            session: Some(session_id),
             detail: Some(detail),
             result,
         })
@@ -1077,7 +1122,10 @@ impl Hub {
                 );
             }
         }
-        if alias.answered {
+        // `answered_at` is set by a device answer; a native resolution records
+        // only `outcome`. Either way the alias is decided and a stale answer
+        // from a cached card must not be admitted or dispatched again.
+        if alias.answered || alias.outcome.is_some() {
             return self.deny_error(
                 authority,
                 grant,
@@ -1198,22 +1246,38 @@ impl Hub {
         let detail = outcome.detail();
         let result = outcome.result();
         drop(permit);
-        self.store
-            .complete_question(authority, public_id.as_str(), state_label(state))?;
-        self.finish(
-            authority,
-            grant,
-            operation,
-            state,
-            code,
-            Some(&detail),
-            result.as_ref(),
-        )?;
+        let session_id = PublicSessionId::from_hex(&session.public_id)?;
+        // The native answer was applied. If its alias outcome or the journal
+        // row cannot be recorded, report the outcome as uncertain rather than
+        // a definite failure that would make the device answer a question the
+        // source may already have accepted.
+        let recorded = self
+            .store
+            .complete_question(authority, public_id.as_str(), state_label(state))
+            .map_err(HubError::from)
+            .and_then(|()| {
+                self.finish(
+                    authority,
+                    grant,
+                    operation,
+                    state,
+                    code,
+                    Some(&detail),
+                    result.as_ref(),
+                )
+            });
+        if recorded.is_err() {
+            return Ok(unrecorded_outcome(
+                operation,
+                Some(resolved.instance.public_id.clone()),
+                Some(session_id),
+            ));
+        }
         Ok(OperationReceipt {
             operation_id: operation.operation_id.clone(),
             state: receipt_state(state),
             instance: Some(resolved.instance.public_id.clone()),
-            session: Some(PublicSessionId::from_hex(&session.public_id)?),
+            session: Some(session_id),
             detail: Some(detail),
             result,
         })
@@ -1754,19 +1818,12 @@ impl Hub {
             Some(&detail),
             result.as_ref(),
         );
-        if persisted.is_err() && operation.kind == OperationKind::Fork {
-            // The admitted row is the only durable evidence when persisting
-            // the outcome fails. Keep it recoverable without replaying fork.
-            return Ok(OperationReceipt {
-                operation_id: operation.operation_id.clone(),
-                state: ReceiptState::Admitted,
-                instance,
-                session,
-                detail: None,
-                result: None,
-            });
+        if persisted.is_err() {
+            // The adapter already ran (or was invoked and may have run); an
+            // unrecorded terminal outcome must never surface as a definite
+            // failure or as a settled success the journal cannot back.
+            return Ok(unrecorded_outcome(operation, instance, session));
         }
-        persisted?;
         Ok(OperationReceipt {
             operation_id: operation.operation_id.clone(),
             state: receipt_state(state),

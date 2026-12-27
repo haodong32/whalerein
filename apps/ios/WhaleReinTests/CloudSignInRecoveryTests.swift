@@ -8,6 +8,7 @@
 
 import Foundation
 import Testing
+import AuthenticationServices
 import WhaleReinMobile
 @testable import WhaleRein
 
@@ -216,6 +217,97 @@ struct CloudSignInRecoveryTests {
         #expect(cloud.phase == .signedOut)
     }
 
+    @Test("a cancelled sheet's late completion cannot cancel a newer sign-in attempt")
+    func staleSheetCompletionAfterCancelDoesNotSettleNewAttempt() async throws {
+        let fake = ScriptedCloud()
+        fake.authStartResult = attempt()
+        let (cloud, authenticator) = makeModel(fake)
+
+        await cloud.signIn()
+        let firstAttemptCompletion = try #require(authenticator.completions.first)
+        await cloud.cancelSignIn()
+        #expect(cloud.wasCancelled)
+
+        // The user retries while the cancelled system sheet's completion is
+        // still in flight; Core now holds a newer pending attempt.
+        fake.authStartResult = CloudAuthAttemptInfo(
+            url: "https://login.example.test/authorize?state=state-2",
+            attemptId: "attempt-2"
+        )
+        await cloud.signIn()
+        #expect(cloud.phase == .authorizing)
+
+        // `ASWebAuthenticationSession.cancel()` reports `canceledLogin` to the
+        // old session's completion asynchronously. It belongs to attempt 1 and
+        // must not touch attempt 2.
+        firstAttemptCompletion(
+            nil,
+            NSError(
+                domain: ASWebAuthenticationSessionErrorDomain,
+                code: ASWebAuthenticationSessionError.canceledLogin.rawValue
+            )
+        )
+        await waitUntil(attempts: 50) {
+            fake.authCancelCount > 1 || cloud.phase != .authorizing
+        }
+
+        #expect(
+            cloud.phase == .authorizing,
+            "the late completion of the cancelled sheet must not settle the new attempt"
+        )
+        #expect(!cloud.wasCancelled)
+        #expect(
+            fake.authCancelCount == 1,
+            "only the explicit cancel may cancel a Core attempt"
+        )
+
+        // The live attempt is still the one the system sheet can complete.
+        fake.authCompleteResult = CloudTestFixtures.account
+        let callback = try #require(
+            URL(string: "whalerein://auth/callback?code=code-2&state=state-2")
+        )
+        authenticator.finish(callbackURL: callback)
+        await waitUntil { cloud.phase.isSignedIn }
+        #expect(cloud.phase.isSignedIn)
+        #expect(cloud.errorCode == nil)
+    }
+
+    @Test("an app callback naming a different OAuth state cannot cancel the live attempt")
+    func foreignStateAppCallbackDoesNotCancelLiveAttempt() async throws {
+        let fake = ScriptedCloud()
+        fake.authStartResult = attempt()
+        fake.authCompleteError = ShellError(.unauthorized)
+        let (cloud, authenticator) = makeModel(fake)
+
+        await cloud.signIn()
+        #expect(cloud.phase == .authorizing)
+        #expect(authenticator.cancelCount == 0)
+
+        // A callback from an older attempt (or a foreign link) reaches the app
+        // URL handler while the current attempt's sheet is still authorizing.
+        // Core owns the OAuth state check and would reject it, but the shell
+        // must not cancel the live sheet or consume the callback for it.
+        let foreign = try #require(
+            URL(string: "whalerein://auth/callback?code=code-old&state=state-old")
+        )
+        await cloud.receiveCallback(foreign)
+
+        #expect(cloud.phase == .authorizing, "the live attempt must keep its sheet")
+        #expect(cloud.errorCode == nil)
+        #expect(cloud.authPresented, "the live sheet stays presented")
+        #expect(fake.authCompleteRequestCount == 0, "a foreign callback is not forwarded")
+        #expect(authenticator.cancelCount == 0, "the live sheet must not be cancelled")
+
+        // The callback naming the live attempt still completes the sign-in.
+        fake.authCompleteError = nil
+        fake.authCompleteResult = CloudTestFixtures.account
+        await cloud.receiveCallback(callback)
+        #expect(fake.authCompleteRequestCount == 1)
+        #expect(cloud.phase.isSignedIn)
+        #expect(cloud.errorCode == nil)
+        #expect(fake.hostsRequestCount == 1)
+    }
+
     @Test("the Cloud callback parser accepts the registered route and rejects foreign links")
     func callbackRouteMatching() throws {
         #expect(CloudSignInModel.isCloudCallback(callback))
@@ -224,5 +316,16 @@ struct CloudSignInRecoveryTests {
         #expect(!CloudSignInModel.isCloudCallback(URL(string: "whalerein://auth/other?code=x")!))
         #expect(!CloudSignInModel.isCloudCallback(URL(string: "https://auth/callback?code=x")!))
         #expect(!CloudSignInModel.isCloudCallback(URL(string: "whalerein://auth/callbackx?code=x")!))
+    }
+
+    private func waitUntil(
+        attempts: Int = 100,
+        _ condition: @MainActor () -> Bool
+    ) async {
+        for _ in 0..<attempts {
+            if condition() { return }
+            await Task.yield()
+            try? await Task.sleep(for: .milliseconds(10))
+        }
     }
 }

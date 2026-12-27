@@ -930,6 +930,7 @@ enum AppArgs {
     Open {
         #[arg(value_name = "SESSION_ID")]
         session: String,
+        /// Select the Host for this operation.
         #[arg(long, value_name = "HOST_ID")]
         host: Option<String>,
     },

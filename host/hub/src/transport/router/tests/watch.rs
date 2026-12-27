@@ -850,6 +850,7 @@ async fn watch_events_are_sealed_for_the_device_channel() {
                 digest_hex: "00".into(),
                 expires_at_unix_ms: 1_000,
                 decision: None,
+                outcome: None,
             },
         })
         .await

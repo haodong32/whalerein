@@ -106,6 +106,13 @@ struct CloudFixture {
     /// When set, the target-idempotent revoke response returns this existing
     /// durable operation id instead of echoing the request's id.
     revocation_operation: Option<String>,
+    /// Operation id recorded for the current per-Host revocation row.
+    revocation_recorded: Option<String>,
+    /// Accepted revoke operation ids (row id and fresh-id aliases) in the
+    /// current installation key generation.
+    revocation_generation_ids: Vec<String>,
+    /// Revoke operation ids superseded by a committed key rotation.
+    revocation_superseded: Vec<String>,
     /// Operation ids sent to the Host/Device revoke endpoint, in request order.
     revocation_requests: Vec<String>,
     /// Client ids sent to the installation revoke endpoint, in request order.
@@ -161,6 +168,27 @@ struct CloudFixture {
 }
 
 impl CloudFixture {
+    /// Cloud registers every live revoke id for the installation and marks
+    /// them superseded when a key rotation commits; the per-Host rows it
+    /// cleared no longer exist.
+    fn supersede_revocation_ids(&mut self) {
+        let mut ids: Vec<String> = self
+            .revocation_operation
+            .take()
+            .into_iter()
+            .chain(self.revocation_recorded.take())
+            .chain(std::mem::take(&mut self.revocation_generation_ids))
+            .filter(|id| !id.is_empty())
+            .collect();
+        ids.sort();
+        ids.dedup();
+        for id in ids {
+            if !self.revocation_superseded.contains(&id) {
+                self.revocation_superseded.push(id);
+            }
+        }
+    }
+
     fn handle(&mut self, request: MockRequest) -> MockResponse {
         let origin = format!("https://{}", request.headers["host"]);
         if request.path == "/api/v1/client/login" {
@@ -396,6 +424,7 @@ impl CloudFixture {
                     }
                 } else {
                     self.rotation_committed = Some((operation.clone(), key.clone()));
+                    self.supersede_revocation_ids();
                     if self.drop_rotation_response {
                         return MockResponse::empty(503);
                     }
@@ -415,7 +444,24 @@ impl CloudFixture {
                 let body: Value = serde_json::from_slice(&request.body).unwrap();
                 let requested = body["operationId"].as_str().unwrap().to_owned();
                 self.revocation_requests.push(requested.clone());
-                let operation = self.revocation_operation.clone().unwrap_or(requested);
+                if self.revocation_superseded.contains(&requested) {
+                    return MockResponse::json(409, &json!({"code": "intent_conflict"}));
+                }
+                let operation = if let Some(current) = self
+                    .revocation_recorded
+                    .clone()
+                    .or_else(|| self.revocation_operation.clone())
+                {
+                    current
+                } else {
+                    self.revocation_recorded = Some(requested.clone());
+                    requested.clone()
+                };
+                for id in [&requested, &operation] {
+                    if !id.is_empty() && !self.revocation_generation_ids.contains(id) {
+                        self.revocation_generation_ids.push(id.clone());
+                    }
+                }
                 MockResponse::json(200, &json!({"operationId": operation, "state":"revoked"}))
             }
             "/api/v1/client/sessions" => MockResponse::json(
@@ -592,6 +638,9 @@ async fn cloud_session_connect_recovers_original_pairing_after_logout_and_route_
         logout_requests: 0,
         host_unavailable: true,
         revocation_operation: None,
+        revocation_recorded: None,
+        revocation_generation_ids: Vec::new(),
+        revocation_superseded: Vec::new(),
         revocation_requests: Vec::new(),
         client_revocation_requests: Vec::new(),
         revoked_session_number: None,
@@ -1081,6 +1130,9 @@ async fn cloud_core_for_revocation_test() -> (
         logout_requests: 0,
         host_unavailable: false,
         revocation_operation: None,
+        revocation_recorded: None,
+        revocation_generation_ids: Vec::new(),
+        revocation_superseded: Vec::new(),
         revocation_requests: Vec::new(),
         client_revocation_requests: Vec::new(),
         revoked_session_number: None,
@@ -1201,6 +1253,142 @@ async fn cloud_revocation_reuses_the_adopted_durable_id_on_retry() {
     );
 }
 
+/// Key rotation is an installation generation boundary: Cloud supersedes every
+/// revoke operation id accepted before the rotation while clearing the per-Host
+/// revocation rows. A Host re-paired on the new key generation must therefore
+/// send a fresh revocation id, while a true retry before rotation (and an exact
+/// retry of the new id) stays on the same id.
+#[tokio::test]
+async fn a_rotated_installation_revokes_its_re_paired_host_with_a_fresh_operation_id() {
+    let (core, cloud, regional, _access, _account, _directory) =
+        cloud_core_for_revocation_test().await;
+    let first = core.revoke_cloud("host-2").await.expect("first revocation");
+    assert_eq!(first.state, cloud_pairing::CloudRevocationState::Revoked);
+    let first_id = first.operation_id.clone();
+    assert_eq!(
+        core.local_cloud_revocation_state().unwrap(),
+        Some("revoked")
+    );
+
+    // A true retry before rotation replays the same operation id.
+    let retry = core
+        .revoke_cloud("host-2")
+        .await
+        .expect("pre-rotation retry");
+    assert_eq!(retry.operation_id, first_id);
+    {
+        let sent = cloud.lock().unwrap().revocation_requests.clone();
+        assert_eq!(sent, vec![first_id.clone(), first_id.clone()]);
+    }
+
+    // Rotation starts a new key generation and revokes every Host grant, so
+    // the Host must be re-paired under the new key before it can be removed.
+    core.rotate_device().await.expect("installation rotation");
+    // Hide the rotated generation's revoked grant so the reconnect is a fresh
+    // pairing instead of a grant reuse, matching Cloud's rotation outcome.
+    regional.lock().unwrap().host.extra_host = false;
+    core.connect_cloud("host-2")
+        .await
+        .expect("re-pair the Host on the new key generation");
+    regional.lock().unwrap().host.extra_host = true;
+
+    let fresh = core
+        .revoke_cloud("host-2")
+        .await
+        .expect("post-rotation revocation");
+    assert_eq!(fresh.state, cloud_pairing::CloudRevocationState::Revoked);
+    assert_ne!(
+        fresh.operation_id, first_id,
+        "a post-rotation revocation must not replay a superseded operation id"
+    );
+    let fresh_id = fresh.operation_id.clone();
+    assert_eq!(
+        core.local_cloud_revocation_state().unwrap(),
+        Some("revoked")
+    );
+
+    // The exact retry of the new id is idempotent and sends that same id.
+    let retry = core
+        .revoke_cloud("host-2")
+        .await
+        .expect("exact retry of the new id");
+    assert_eq!(retry.operation_id, fresh_id);
+    {
+        let sent = cloud.lock().unwrap().revocation_requests.clone();
+        assert_eq!(sent.len(), 4);
+        assert_eq!(sent[2], fresh_id);
+        assert_eq!(sent[3], fresh_id);
+    }
+}
+
+/// Cloud rotation clears every per-Host revocation row and starts a new key
+/// generation, so the local revocation projection from the old generation must
+/// not keep describing the re-paired installation as revoked.
+#[tokio::test]
+async fn a_rotated_installation_drops_the_pre_rotation_revocation_state() {
+    let (core, _cloud, regional, _access, _account, _directory) =
+        cloud_core_for_revocation_test().await;
+    core.revoke_cloud("host-2").await.expect("first revocation");
+    assert_eq!(
+        core.local_cloud_revocation_state().unwrap(),
+        Some("revoked")
+    );
+
+    core.rotate_device().await.expect("installation rotation");
+    regional.lock().unwrap().host.extra_host = false;
+    core.connect_cloud("host-2")
+        .await
+        .expect("re-pair the Host on the new key generation");
+    regional.lock().unwrap().host.extra_host = true;
+    assert_eq!(
+        core.local_cloud_revocation_state().unwrap(),
+        None,
+        "a pre-rotation revocation must not describe the rotated installation"
+    );
+}
+
+/// A persisted operation id can also be superseded outside this profile (for
+/// example another operator rotated the shared client installation while the
+/// local key stayed unchanged). Cloud's terminal `409 intent_conflict` must
+/// retire that stale id and open one fresh operation instead of blocking the
+/// Host removal.
+#[tokio::test]
+async fn a_conflicting_persisted_revocation_id_is_retired_for_a_fresh_intent() {
+    let (core, cloud, _regional, _access, _account, _directory) =
+        cloud_core_for_revocation_test().await;
+    let first = core.revoke_cloud("host-2").await.expect("first revocation");
+    let first_id = first.operation_id.clone();
+    {
+        let mut fixture = cloud.lock().unwrap();
+        fixture.revocation_recorded = None;
+        fixture.revocation_superseded.push(first_id.clone());
+    }
+
+    let fresh = core
+        .revoke_cloud("host-2")
+        .await
+        .expect("a stale persisted operation id must not block revocation");
+    assert_ne!(fresh.operation_id, first_id);
+    assert_eq!(fresh.state, cloud_pairing::CloudRevocationState::Revoked);
+    let fresh_id = fresh.operation_id.clone();
+    let requests = cloud.lock().unwrap().revocation_requests.clone();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[1], first_id, "the stale id is tried first");
+    assert_eq!(
+        requests[2], fresh_id,
+        "the terminal conflict retires the stale id and retries once with a new one"
+    );
+
+    let retry = core
+        .revoke_cloud("host-2")
+        .await
+        .expect("exact retry of the fresh id");
+    assert_eq!(retry.operation_id, fresh_id);
+    let requests = cloud.lock().unwrap().revocation_requests.clone();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[3], fresh_id);
+}
+
 /// A client-key rotation revokes every Host grant. The local profile keeps its
 /// old Host pin and cached pairing material, so re-pairing that same Host must
 /// not treat the authoritative absence of a reusable grant as a fatal error.
@@ -1242,6 +1430,9 @@ async fn rotated_client_can_re_pair_its_hosts_after_rotation() {
         logout_requests: 0,
         host_unavailable: false,
         revocation_operation: None,
+        revocation_recorded: None,
+        revocation_generation_ids: Vec::new(),
+        revocation_superseded: Vec::new(),
         revocation_requests: Vec::new(),
         client_revocation_requests: Vec::new(),
         revoked_session_number: None,
@@ -2099,6 +2290,9 @@ async fn managed_ws_fixture() -> ManagedWsFixture {
         logout_requests: 0,
         host_unavailable: false,
         revocation_operation: None,
+        revocation_recorded: None,
+        revocation_generation_ids: Vec::new(),
+        revocation_superseded: Vec::new(),
         revocation_requests: Vec::new(),
         client_revocation_requests: Vec::new(),
         revoked_session_number: None,
