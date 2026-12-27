@@ -1221,10 +1221,12 @@ func (r *Registry) KickQuotaDevice(deviceID string) int {
 	})
 }
 
-// KickHost closes every connection of one Host.
+// KickHost closes every Host connection of one Host without closing Device
+// connections that carry the same HostID from a 0-RTT dial. Device Host scopes
+// are enforced separately via DropHostScope.
 func (r *Registry) KickHost(hostID string) int {
 	return r.Kick(CloseRevoked, "host revoked", func(p Principal) bool {
-		return p.HostID != "" && p.HostID == hostID
+		return p.Kind == KindHost && p.HostID != "" && p.HostID == hostID
 	})
 }
 

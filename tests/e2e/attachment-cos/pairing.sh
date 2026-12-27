@@ -107,8 +107,10 @@ fixture_access_status() {
 import pathlib, sys, urllib.error, urllib.request
 port, host, credential_file = sys.argv[1:]
 credential = pathlib.Path(credential_file).read_text().strip()
-request = urllib.request.Request(f"http://127.0.0.1:{port}/v1/hosts/{host}/authority",
-    data=b"{}", headers={"Authorization": f"Bearer {credential}", "Content-Type": "application/json"})
+request = urllib.request.Request(
+    f"http://127.0.0.1:{port}/v1/hosts/{host}/authority",
+    headers={"Authorization": f"Bearer {credential}"},
+)
 try:
     with urllib.request.urlopen(request, timeout=5) as response:
         print(response.status)
@@ -201,8 +203,8 @@ scenario_pairing() {
     run_cli_as a agent list --host "$HOST_ID" || die "generation two could not connect after the delayed revocation"
     record_pairing_check "PAIRING_OLD_REVOCATION_IGNORED exit=0 generation=2"
     credential=$(active_fixture_credential_path a "$device")
-    [ "$(fixture_access_status "$credential")" = 400 ] ||
-        die "Access did not authenticate the active generation before payload validation"
+    [ "$(fixture_access_status "$credential")" = 204 ] ||
+        die "Access did not authorize the active generation on GET /v1/hosts/{host}/authority"
 
     status=0
     run_cli_as a host connect --invite-stdin <"$RUN_DIR/invitation-4.txt" || status=$?
@@ -219,7 +221,7 @@ scenario_pairing() {
     owner_command "{\"action\":\"revoke\",\"device_id\":\"$device\"}"
     [ "$(host_pairing_sql 'SELECT count(*) FROM grants WHERE revoked_at IS NULL')" = 0 ] ||
         die "Host grant survived owner revocation"
-    [ "$(fixture_access_status "$credential")" = 400 ] ||
+    [ "$(fixture_access_status "$credential")" = 204 ] ||
         die "Access must still authorize generation two while its notification is held"
     status=0
     run_cli_as a agent list --host "$HOST_ID" || status=$?

@@ -58,6 +58,9 @@ def test_two_native_hosts_colliding_session_ids_require_explicit_routing(rust_sc
                 watch.close()
 
         other.fail_next_inventory_read()
+        # Trigger an actual source inventory read synchronously rather than
+        # relying on ListSessions' 5-second background refresh debounce.
+        assert not other.owner("refresh_inventory")["complete"]
         ambiguous()
         assert device.call("session", "wait", shared, "--timeout", "3", "--host", scenario.host)["reason"] == "idle"
         fork = device.call("session", "fork", shared, "--host", other.host)["lifecycle_receipt"]

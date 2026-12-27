@@ -150,10 +150,8 @@ def test_requested_ios_detects_core_without_requiring_swift_changes(tmp_path):
     assert [(job["target"], job["shard"]) for job in jobs] == [
         ("ios-unit", ""),
         ("ios-unit", ""),
-        ("ios-ui", "1/4"),
-        ("ios-ui", "2/4"),
-        ("ios-ui", "3/4"),
-        ("ios-ui", "4/4"),
+        ("ios-ui", "1/2"),
+        ("ios-ui", "2/2"),
     ]
     # Every job pins the image that carries its Xcode and simulator runtime, so
     # the workflow cannot fall back to a runner that has neither.
@@ -191,8 +189,6 @@ def test_ios_merge_group_shared_inputs_select_the_native_matrix(tmp_path):
         "ios-unit",
         "ios-ui",
         "ios-ui",
-        "ios-ui",
-        "ios-ui",
     ]
 
 
@@ -226,8 +222,6 @@ def test_ios_schedule_requests_stack_integration(tmp_path):
     assert [job["target"] for job in json.loads(outputs["matrix"])["include"]] == [
         "ios-unit",
         "ios-unit",
-        "ios-ui",
-        "ios-ui",
         "ios-ui",
         "ios-ui",
     ]
