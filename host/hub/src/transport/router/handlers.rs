@@ -1135,7 +1135,18 @@ impl HostRouter {
                 whalerein_proto::OnlineStatus::Failed,
                 error_code_for(row.code.as_deref()),
             ),
-            crate::store::JournalState::Admitted | crate::store::JournalState::Unknown => (
+            // An `Admitted` row is the explicit nonterminal in-progress
+            // state, the same answer a duplicate command submission receives
+            // (`host_accepted`). Only an `Unknown` row is an unconfirmed
+            // terminal outcome. Polling clients keep waiting for
+            // `received`/`host_accepted` and settle `unknown` as a final
+            // uncertainty, so collapsing the two reports a duplicate
+            // recovery as settled while its native call is still running.
+            crate::store::JournalState::Admitted => (
+                whalerein_proto::OnlineStatus::HostAccepted,
+                ErrorCode::Unspecified,
+            ),
+            crate::store::JournalState::Unknown => (
                 whalerein_proto::OnlineStatus::Unknown,
                 ErrorCode::Unspecified,
             ),

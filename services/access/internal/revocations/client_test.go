@@ -1169,3 +1169,87 @@ func TestSyncPrunesAppliedCommandsBelowTheOverlapFloor(t *testing.T) {
 		t.Fatalf("command inside the overlap window was pruned: %v", fence.commands)
 	}
 }
+
+// A fresh node that bootstraps past a compaction watermark can still receive
+// retained entries below that watermark. Persisting the watermark as cursor
+// progress before those retained entries are applied lets a transient page
+// failure (or crash) skip them forever: the next poll starts from the raised
+// cursor minus the bounded overlap. Revoked sessions from the skipped range
+// would stay admitted.
+func TestFreshBaselineRecoveryCannotSkipRetainedRevocations(t *testing.T) {
+	now := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
+	const (
+		total     = 600
+		firstPage = 256
+	)
+	const watermark int64 = 500
+	var failedOnce atomic.Bool
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		since, err := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)
+		if err != nil {
+			t.Errorf("since = %v", err)
+			return
+		}
+		// The second page fails once so the first sync stops after applying the
+		// first page only. On retry the same server answers normally.
+		if since == firstPage && !failedOnce.Swap(true) {
+			http.Error(w, "transient storage error", http.StatusServiceUnavailable)
+			return
+		}
+		entries := make([]map[string]any, 0, pageSize)
+		for seq := since + 1; seq <= since+pageSize && seq <= total; seq++ {
+			entries = append(entries, map[string]any{
+				"seq": seq, "kind": "session_revoked",
+				"targetId": "session-" + strconv.FormatInt(seq, 10), "minRevision": 1,
+			})
+		}
+		next := since
+		if len(entries) > 0 {
+			next = since + int64(len(entries))
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"entries": entries, "next": next, "compactedThrough": watermark,
+		})
+	})
+	fence := &fakeFence{}
+	applier := &fakeApplier{}
+	client := newTestClient(t, handler, fence, applier, now)
+
+	if err := client.Sync(context.Background()); err == nil {
+		t.Fatal("first sync unexpectedly succeeded despite the failing second page")
+	}
+	fence.mu.Lock()
+	progressed, syncedAt := fence.seq, fence.syncedAt
+	fence.mu.Unlock()
+	if progressed > firstPage {
+		t.Fatalf("durable cursor progress = %d after applying only seq 1..%d; a later poll can skip retained entries",
+			progressed, firstPage)
+	}
+	if !syncedAt.IsZero() {
+		t.Fatalf("failed fresh baseline sync left freshness at %v", syncedAt)
+	}
+
+	// Retry the same database after the transient failure.
+	retry := newTestClient(t, handler, fence, applier, now)
+	if err := retry.Sync(context.Background()); err != nil {
+		t.Fatalf("retry sync: %v", err)
+	}
+	fence.mu.Lock()
+	fenced := map[string]bool{}
+	for _, batch := range fence.fenced {
+		for _, entry := range batch {
+			fenced[entry.TargetID] = true
+		}
+	}
+	seq := fence.seq
+	fence.mu.Unlock()
+	if seq < total {
+		t.Fatalf("cursor after full drain = %d, want at least %d", seq, total)
+	}
+	for i := 1; i <= total; i++ {
+		id := "session-" + strconv.Itoa(i)
+		if !fenced[id] {
+			t.Fatalf("retained revocation %s (seq %d) was skipped after the transient failure", id, i)
+		}
+	}
+}

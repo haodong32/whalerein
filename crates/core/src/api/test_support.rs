@@ -7,6 +7,8 @@
 pub use whalerein_proto as wire;
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -271,6 +273,8 @@ fn sort_wire_sessions(sessions: &mut [whalerein_proto::SessionSummary]) {
 }
 
 type Handler = Arc<dyn Fn(MockRequest) -> MockResponse + Send + Sync>;
+type AsyncHandler =
+    Arc<dyn Fn(MockRequest) -> Pin<Box<dyn Future<Output = MockResponse> + Send>> + Send + Sync>;
 pub type HeaderHook = Arc<dyn Fn(&MockRequest) -> Vec<(String, String)> + Send + Sync>;
 
 fn no_headers() -> HeaderHook {
@@ -299,6 +303,33 @@ impl MockServer {
                     break;
                 };
                 tokio::spawn(serve_mock(stream, handler.clone(), headers.clone()));
+            }
+        });
+        Self {
+            url: url::Url::parse(&format!("http://{address}")).unwrap(),
+            task,
+        }
+    }
+
+    /// Start a mock whose handler can await test gates before it applies the
+    /// request.
+    ///
+    /// A synchronous handler that blocks a runtime worker can strand the woken
+    /// task on that worker's local queue; tests that must hold one request
+    /// while another is served should use this entry point instead.
+    pub async fn start_async(handler: AsyncHandler) -> Self {
+        Self::start_async_with_headers(handler, no_headers()).await
+    }
+
+    pub async fn start_async_with_headers(handler: AsyncHandler, headers: HeaderHook) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(serve_mock_async(stream, handler.clone(), headers.clone()));
             }
         });
         Self {
@@ -383,38 +414,58 @@ async fn serve_mock(
     if let Some(request) = read_request(&mut stream).await {
         let extra_headers = headers(&request);
         let response = handler(request);
-        if response.delay_ms > 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(response.delay_ms)).await;
-        }
-        // Status zero simulates a persisted request whose HTTP receipt is lost.
-        if response.status == 0 {
-            return;
-        }
-        let reason = if response.status < 300 { "OK" } else { "Error" };
-        // The relay-object read route is representation-selected by media
-        // type. Tests script raw JSON fixtures and raw ciphertext through the
-        // same mock, so expose JSON bodies as JSON and every other body as the
-        // ciphertext stream.
-        let content_type = if serde_json::from_slice::<serde_json::Value>(&response.body).is_ok() {
-            "application/json"
-        } else {
-            "application/octet-stream"
-        };
-        let mut head = format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
-            response.status,
-            reason,
-            content_type,
-            response.body.len()
-        );
-        for (name, value) in extra_headers {
-            head.push_str(&format!("{name}: {value}\r\n"));
-        }
-        head.push_str("\r\n");
-        let _ = stream.write_all(head.as_bytes()).await;
-        let _ = stream.write_all(&response.body).await;
-        let _ = stream.shutdown().await;
+        write_mock_response(&mut stream, response, extra_headers).await;
     }
+}
+
+async fn serve_mock_async(
+    mut stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    handler: AsyncHandler,
+    headers: HeaderHook,
+) {
+    if let Some(request) = read_request(&mut stream).await {
+        let extra_headers = headers(&request);
+        let response = handler(request).await;
+        write_mock_response(&mut stream, response, extra_headers).await;
+    }
+}
+
+async fn write_mock_response(
+    stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
+    response: MockResponse,
+    extra_headers: Vec<(String, String)>,
+) {
+    if response.delay_ms > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(response.delay_ms)).await;
+    }
+    // Status zero simulates a persisted request whose HTTP receipt is lost.
+    if response.status == 0 {
+        return;
+    }
+    let reason = if response.status < 300 { "OK" } else { "Error" };
+    // The relay-object read route is representation-selected by media
+    // type. Tests script raw JSON fixtures and raw ciphertext through the
+    // same mock, so expose JSON bodies as JSON and every other body as the
+    // ciphertext stream.
+    let content_type = if serde_json::from_slice::<serde_json::Value>(&response.body).is_ok() {
+        "application/json"
+    } else {
+        "application/octet-stream"
+    };
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        response.status,
+        reason,
+        content_type,
+        response.body.len()
+    );
+    for (name, value) in extra_headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
+    let _ = stream.write_all(head.as_bytes()).await;
+    let _ = stream.write_all(&response.body).await;
+    let _ = stream.shutdown().await;
 }
 
 pub(crate) async fn read_request(

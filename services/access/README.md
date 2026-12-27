@@ -46,11 +46,16 @@ shares its store.
 
 Access applies one squashed, checksummed, apply-once schema
 (`internal/store/migrations_sqlite/001_schema.sql`) plus append-only additive
-migrations `002`-`009`. Migration `007_standalone_host_enrollment.sql` adds the
+migrations `002`-`010`. Migration `007_standalone_host_enrollment.sql` adds the
 Standalone Host enrollment token table and the two `hosts` columns
-(`disabled_at`, `relay_credential_hash`); migration `009_revocation_sync_latch.sql`
-adds the durable `revocation_cursor.ever_synced` latch; because `001`-`005` keep
-their pinned checksums, an existing node upgrades in place. This is a hard cutover for
+(`disabled_at`, `relay_credential_hash`); migration
+`008_pairing_cleanup_indexes.sql` adds bounded pairing-cleanup and
+outcome-reconciliation indexes; migration `009_revocation_sync_latch.sql` adds
+the durable `revocation_cursor.ever_synced` latch; migration
+`010_standalone_grant_authority_disabled_host.sql` recreates `grant_authority` so
+a generation-0 grant is active only while its Standalone Host is not disabled.
+Released migrations keep their pinned checksums, so an existing node upgrades in
+place by applying pending migrations once. This is a hard cutover for
 databases created before the WebSocket cutover: such a database has a different
 checksum and is refused at startup with an explicit rebuild instruction. Stop the node,
 delete the SQLite file, let Access create the new schema, then let every paired
@@ -325,6 +330,14 @@ this `node_id`/`incarnation` in its enrollment credential, signs the route
 tuple in `HostReady`, and Access verifies the enrolled Host keys before
 forwarding `HostRouteAttach` to Central.
 
+A heartbeat response may also list `evictHostIds`. Access deletes the evicted
+Hosts' durable enrollments, immediately reconciles the in-memory admission cache
+so cached grants go inactive instead of surviving the admission TTL, and closes
+their live Host connections and Device Host scopes. External HostReady (direct
+or queued attach) then refreshes admission when enrollment becomes ready, so a
+same-generation return can revive preserved grants while a higher-generation
+re-enrollment leaves the old grant denied.
+
 ### Session alert forwarding
 
 When a Cloud control URL is configured, a managed Host's reliable
@@ -534,6 +547,13 @@ credential whose SHA-256 matches `hosts.relay_credential_hash`. There is no
 auto-created Host row and no `host_provisioning_token` fallback in Standalone
 mode. `hosts revoke` sets `disabled_at`, closes live WebSocket connections and
 invalidates the Host's WS credential and signature key on the next request.
+Its generation-0 device grants become inactive while the Host is disabled (the
+grant rows stay unrevoked, so the admin `deviceCount` reports only active grants
+and Device HTTPS/WS authority fails until the Host is enabled again). A fresh
+enrollment token re-enrolls the same Host id: re-enrollment with the same hybrid
+identity clears `disabled_at` and preserves those grants, while re-enrollment
+with a rotated hybrid identity revokes them, so previously paired Devices must
+pair again.
 First start on an empty `hosts` table logs one line containing `enroll-host`.
 
 ## WebSocket transport
@@ -620,7 +640,11 @@ attempt. No private Noise state is persisted by Access.
 
 Global device revocation invalidates all its credentials. Host-scoped revocation
 preserves other live grants; the last revoked grant invalidates credentials, so a
-later explicitly approved repair cannot resurrect old tokens. Successful pairing
+later explicitly approved repair cannot resurrect old tokens. A completed
+device-wide revocation releases its provisional in-memory device fence, so a
+later confirmed repair pairing for the same device ID is admitted without an
+Access restart (it still rotates credentials; old tokens are not restored).
+Successful pairing
 with another Host preserves earlier credentials. Repairing the only Host rotates
 its credentials; a repair with other live Hosts preserves their credentials. A new invitation is a deliberate
 operator-authorized re-enrollment, not automatic restoration of revoked access.

@@ -1107,3 +1107,49 @@ async fn an_unexpected_history_response_payload_is_a_protocol_version_error() {
     assert_eq!(exact.exit_code(), 9);
     assert_eq!(exact.action(), "upgrade");
 }
+
+/// A reference Core accepted within the WIRE field bounds must survive the
+/// token round trip consumers use to persist and pass it back (`--message`).
+#[test]
+fn message_reference_tokens_round_trip_at_wire_field_bounds() {
+    let session = SessionKey::new("h".repeat(200), "s".repeat(512)).unwrap();
+    let reference =
+        MessageReference::new(session, "m".repeat(512), "a".repeat(4096), "p".repeat(128)).unwrap();
+    let token = reference.to_token();
+    let parsed: MessageReference = token
+        .parse()
+        .expect("a reference accepted at its field bounds must round-trip");
+    assert_eq!(parsed, reference);
+}
+
+/// A continuation Core issued for cursors within the WIRE bound must be
+/// accepted when a consumer resumes it; otherwise the first page cannot walk
+/// the older history it advertised.
+#[tokio::test]
+async fn history_continuation_tokens_round_trip_at_cursor_bounds() {
+    let (_directory, core, _access) = paired().await;
+    let session = key(&core);
+    let cut = "c".repeat(4096);
+    let next = "n".repeat(4096);
+    let continuation = core
+        .page_continuation(
+            &session,
+            "projection-1",
+            &cut,
+            &next,
+            HistorySource::Online,
+            0,
+            "",
+        )
+        .unwrap();
+    let token = continuation.to_string();
+    let parsed: HistoryContinuation = token
+        .parse()
+        .expect("a continuation issued for bounded cursors must round-trip");
+    let binding = core
+        .continuation_from_token(&parsed, &session, HistoryMode::Source)
+        .expect("the round-tripped continuation must still bind");
+    assert_eq!(binding.projection, "projection-1");
+    assert_eq!(binding.cut, cut);
+    assert_eq!(binding.next, next);
+}

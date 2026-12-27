@@ -99,6 +99,10 @@ enum CloudTestFixtures {
 @MainActor
 final class FakeCloudAuthenticator: CloudWebAuthenticator {
     var completion: (@MainActor (URL?, Error?) -> Void)?
+    /// Every sheet completion handed to `authenticate`, in attempt order. A
+    /// cancelled session can still invoke its completion late, so tests need
+    /// the earlier closure after a newer attempt has replaced `completion`.
+    private(set) var completions: [@MainActor (URL?, Error?) -> Void] = []
     private(set) var cancelCount = 0
 
     func authenticate(
@@ -108,6 +112,7 @@ final class FakeCloudAuthenticator: CloudWebAuthenticator {
         completion: @escaping @MainActor (URL?, Error?) -> Void
     ) {
         self.completion = completion
+        completions.append(completion)
     }
 
     func cancel() {

@@ -86,7 +86,12 @@ Each heartbeat reports node draining state (`WHALEREIN_ACCESS_DRAIN`), live load
 telemetry (`wsConnections`, `cpuPercent`, `memPercent`), enrolled Host IDs and
 active route summaries. Central responds with `evictHostIds` for Hosts that have
 migrated away or been removed, plus any active workspace quota blocks; Access
-cleans up evicted enrollments and disconnects their stale WebSocket connections.
+evicts the durable enrollments, immediately reconciles the in-memory admission
+cache so cached grants go inactive rather than surviving the admission TTL, and
+closes the stale Host connections and Device Host scopes. External HostReady
+readiness (direct or queued attach) refreshes that Host's admission state after
+advancing enrollment, so a same-generation return can revive its preserved
+grants while a higher-generation re-enrollment leaves the old grant denied.
 Central stops new placement for a draining node while established routes stay
 served.
 
@@ -174,12 +179,21 @@ There is no silent fallback from system verification to custom roots.
 | `temporary_ciphertext_leases` | Idempotent reader leases that keep capacity charged until close. |
 | `object_download_charges` | Idempotent `(object, Device)` S3 download charge inside the presign TTL; expired rows may be replaced. |
 
-Application tables use one checksummed, apply-once SQLite schema. The
-`standalone_host_enrollment_tokens` table and the two additive `hosts` columns
-(`disabled_at`, `relay_credential_hash`) arrive in migration
-`007_standalone_host_enrollment.sql`; `001`-`006` keep their pinned checksums, so
-an existing node upgrades in place by applying `007` once. A changed checksum or
-a database with an unknown newer migration prevents startup. One
+Application tables use one checksummed, apply-once SQLite schema plus
+append-only migrations `002`-`010`. Migration
+`007_standalone_host_enrollment.sql` adds the `standalone_host_enrollment_tokens`
+table and the two additive `hosts` columns (`disabled_at`,
+`relay_credential_hash`). Migration `008_pairing_cleanup_indexes.sql` adds the
+indexes for bounded `pairing_evidence` cleanup and `pairing_outcomes`
+reconciliation by COMMIT request. Migration `009_revocation_sync_latch.sql` adds
+the durable `revocation_cursor.ever_synced` latch (backfilled for existing rows
+with a non-zero cursor or freshness timestamp). Migration
+`010_standalone_grant_authority_disabled_host.sql` recreates `grant_authority` so
+a generation-0 grant is inactive while its Host row is disabled, leaving
+External generation and tombstone rules unchanged. Released
+migrations keep their pinned checksums, so an existing node upgrades in place by
+applying the pending migrations once. A changed checksum or a database with an
+unknown newer migration prevents startup. One
 serialized writer, WAL, foreign keys and full synchronous commits keep local
 transactions short. A busy or full disk is a retryable failure. The server
 runs SQLite migrations directly: each migration and its `schema_migrations`
@@ -794,6 +808,15 @@ incarnation-bound notice when online. It preserves credentials for other live
 grants; revoking the last grant removes the credentials. Local settings cleanup uses the generation
 observed before its HTTP request, so it cannot remove a concurrently repaired peer.
 
+A device-wide revocation holds a provisional in-memory device fence while the
+durable write commits and the device's connections close; enforcement releases
+its own duplicate fence when its close work finishes, and the caller releases
+the provisional fence when the revocation returns. The durable revocation,
+revoked credentials and per-grant denials remain in place, but no device fence
+outlives the completed revocation, so a later confirmed repair pairing for the
+same device ID is admitted without an Access restart. Repair still rotates
+credentials; old tokens are not restored.
+
 Revocation notices and ACK updates are bound to each device's grant generation,
 not a shared batch timestamp. Host revocation watermarks survive re-pairing;
 old notices preserve newer peers and old COMMIT retries cannot restore revoked
@@ -890,6 +913,17 @@ credential with the same `401`, and never calls `EnsureHost` or accepts
 (invitations, grant revocation, readiness) after a revoke; managed rows leave
 the column `NULL`, so External behavior is unchanged. A WS reconnect after a
 revoke is rejected at the handshake.
+
+Disabling a Standalone Host also makes its generation-0 device grants inactive:
+migration `010` makes `grant_authority` treat generation-0 grants as inactive
+while their Host row is disabled, so Device HTTPS/WS authority is denied and the
+admin Host directory's `deviceCount` counts only active grants (a disabled Host
+reports zero) even though the grant rows stay unrevoked. A fresh operator enrollment
+token re-enrolls the same Host id: same-key re-enrollment clears `disabled_at`
+and replaces the relay credential while preserving those unrevoked generation-0
+grants, whereas re-enrollment with a rotated hybrid identity revokes them, so
+previously paired Devices must pair again. External (generation > 0) grants are
+unaffected.
 
 ## WebSocket listeners and flow control
 
@@ -1029,12 +1063,19 @@ newly re-paired grant stays active.
 ## Known gaps and open decisions
 
 - **Eviction leaves node-local grant rows in place (open question).** The
-  eviction callback (`cmd/server/server.go` `OnEvictHosts`) calls
-  `EvictEnrollments`, which deletes only `external_enrollments` and
-  `external_operations`; `grant_authority` (the `grants` rows),
-  `device_credentials` and `pairing_outcomes` survive. Admission and listing
-  use the `grant_authority` view, which fences a managed grant by the current
-  ready enrollment generation, so an evicted Host's grant is inactive and a
+  eviction callback (`cmd/server/server.go` `OnEvictHosts`, implemented by
+  `cmd/server/eviction.go`) calls `EvictEnrollments`, which deletes only
+  `external_enrollments` and `external_operations`; `grant_authority` (the
+  `grants` rows), `device_credentials` and `pairing_outcomes` survive. The
+  callback then reconciles the in-memory admission cache (mirroring the admin
+  Host-revoke path), so cached active grants for the evicted Host are
+  invalidated immediately rather than admitting it for the admission TTL, and
+  closes the Host connections and Device Host scopes. External HostReady
+  readiness (direct or queued attach) then reconciles the returned Host's
+  admission so a same-generation return revives its preserved grant while a
+  superseded generation stays denied. Admission and listing use the
+  `grant_authority` view, which fences a managed grant by the current ready
+  enrollment generation, so an evicted Host's grant is inactive and a
   re-enrolled Host (higher generation) does not revive the old grant. Cloud
   grant snapshots/status, device-session pairing outcomes and late confirmation
   previously read raw `grants` without that fence and reported superseded

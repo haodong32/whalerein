@@ -210,3 +210,80 @@ func TestStagerClampsParentDeadlineToRetention(t *testing.T) {
 		t.Fatalf("short deadline = %v, want %v", backend.reservedInput.ParentDeadline, shortDeadline)
 	}
 }
+
+// REQUEST and RESULT staging replaces the wire deadline with the durable
+// request row's ExpiresAt before applying the retention clamp. Pin both
+// directions: a row deadline beyond retention is clamped, and a shorter row
+// deadline wins over a later wire value.
+func TestStagerClampsRequestAndResultDeadlinesToRetention(t *testing.T) {
+	now := testNow.UTC()
+	retention := 10 * time.Minute
+	ciphertext := []byte("bounded-request-body")
+	digest := sha256.Sum256(ciphertext)
+	finished := testObject()
+	finished.Backend = store.ObjectBackendS3
+	finished.Length = int64(len(ciphertext))
+	finished.Digest = digest[:]
+	finished.ExpiresAt = now.Add(time.Hour)
+
+	for _, tc := range []struct {
+		name         string
+		purpose      whalereinv1.PayloadPurpose
+		rowDeadline  time.Time
+		wireDeadline time.Time
+		want         time.Time
+	}{
+		{
+			name:         "request row deadline beyond retention is clamped",
+			purpose:      whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_REQUEST,
+			rowDeadline:  now.Add(time.Hour),
+			wireDeadline: now.Add(3 * time.Minute),
+			want:         now.Add(retention),
+		},
+		{
+			name:         "result row deadline below retention wins over later wire value",
+			purpose:      whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_RESULT,
+			rowDeadline:  now.Add(3 * time.Minute),
+			wireDeadline: now.Add(time.Hour),
+			want:         now.Add(3 * time.Minute),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			finished.Purpose = whalereinv1.PayloadPurpose_name[int32(tc.purpose)]
+			backend := &fakeBackend{mode: BackendS3, finishObject: finished}
+			metadata := &fakeStore{
+				command: store.Request{
+					RequestID: "request-1", HostID: "host-1", DeviceID: "device-1",
+					DeviceSessionID: "app-session-1", ChannelID: "channel-1",
+					ExpiresAt: tc.rowDeadline,
+					Stamp: &store.GrantStamp{
+						GrantGeneration: 7, RevocationGeneration: 3,
+						DeviceRevocationGeneration: 2,
+					},
+				},
+				objects: map[string]store.PayloadObject{},
+				grant:   testGrant(),
+			}
+			stager, err := NewStagerWithBackend(metadata, backend, StagerConfig{
+				Enabled: true, Backend: string(BackendS3), NodeID: "node-1", OwnerID: "owner-1",
+				Retention: retention,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			stager.now = func() time.Time { return now }
+
+			_, err = stager.Stage(context.Background(), StageRequest{
+				HostID: "host-1", DeviceID: "device-1", ChannelID: "channel-1",
+				RequestID: "request-1", Purpose: tc.purpose,
+				ExpiresAt: tc.wireDeadline, Ciphertext: ciphertext,
+			})
+			if err != nil {
+				t.Fatalf("stage %s: %v", tc.purpose, err)
+			}
+			if !backend.reservedInput.ParentDeadline.Equal(tc.want) {
+				t.Fatalf("reserved ParentDeadline = %v, want %v", backend.reservedInput.ParentDeadline, tc.want)
+			}
+		})
+	}
+}

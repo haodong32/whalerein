@@ -207,6 +207,21 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 			NICTxBytes: counters.TxBytes, NICRxBytes: counters.RxBytes,
 		}
 	}
+	admissionService, err := admission.New(admission.Dependencies{
+		Store: db,
+		Config: admission.Config{
+			MaximumEntries:     cfg.Admission.MaxEntries,
+			TTL:                cfg.Admission.TTL.D(),
+			LoadTimeout:        cfg.Admission.LoadTimeout.D(),
+			MaxBackgroundLoads: cfg.Admission.MaxBackgroundLoads,
+		},
+		Metrics: metrics,
+		Masker:  masker,
+		Logger:  logger,
+	})
+	if err != nil {
+		return err
+	}
 	var blockEnforcer *blocks.Enforcer
 	var blockHandler *blocks.BlockHandler
 	var controlClient *control.Client
@@ -219,33 +234,25 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		if err != nil {
 			return fmt.Errorf("workspace block handler: %w", err)
 		}
+		evictor := hostEvictor{store: db, admission: admissionService, transport: wsServer}
 		controlClient, err = control.New(control.Config{
-			BaseURL:     cfg.External.ControlURL,
-			Token:       cfg.External.NodeToken,
-			NodeID:      cfg.External.NodeID,
-			Incarnation: cfg.External.Incarnation,
-			RegionID:    cfg.External.Region,
-			HTTPSURL:    cfg.PublicURL,
-			WSURL:       cfg.External.WSURL,
-			Version:     releaseVersion,
-			Capacity:    uint32(cfg.External.NodeCapacity),
-			Interval:    cfg.External.Sync.ReportInterval.D(),
-			Health:      healthProvider,
-			Store:       db,
-			Presence:    wsServer,
-			Blocks:      blockHandler,
-			OnEvictHosts: func(evictCtx context.Context, hostIDs []string) error {
-				if _, err := db.EvictEnrollments(evictCtx, hostIDs); err != nil {
-					return err
-				}
-				for _, hostID := range hostIDs {
-					wsServer.KickHost(hostID)
-					wsServer.DropHostScope(func(p ws.Principal) bool { return p.Kind == ws.KindDevice }, hostID)
-				}
-				return nil
-			},
-			OnSuccess: func(at time.Time) { metrics.ControlLastSuccess.Set(float64(at.Unix())) },
-			Logger:    logger,
+			BaseURL:      cfg.External.ControlURL,
+			Token:        cfg.External.NodeToken,
+			NodeID:       cfg.External.NodeID,
+			Incarnation:  cfg.External.Incarnation,
+			RegionID:     cfg.External.Region,
+			HTTPSURL:     cfg.PublicURL,
+			WSURL:        cfg.External.WSURL,
+			Version:      releaseVersion,
+			Capacity:     uint32(cfg.External.NodeCapacity),
+			Interval:     cfg.External.Sync.ReportInterval.D(),
+			Health:       healthProvider,
+			Store:        db,
+			Presence:     wsServer,
+			Blocks:       blockHandler,
+			OnEvictHosts: evictor.EvictHosts,
+			OnSuccess:    func(at time.Time) { metrics.ControlLastSuccess.Set(float64(at.Unix())) },
+			Logger:       logger,
 		})
 		if err != nil {
 			return fmt.Errorf("control client: %w", err)
@@ -297,22 +304,6 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		if err != nil {
 			return fmt.Errorf("standalone enrollment: %w", err)
 		}
-	}
-
-	admissionService, err := admission.New(admission.Dependencies{
-		Store: db,
-		Config: admission.Config{
-			MaximumEntries:     cfg.Admission.MaxEntries,
-			TTL:                cfg.Admission.TTL.D(),
-			LoadTimeout:        cfg.Admission.LoadTimeout.D(),
-			MaxBackgroundLoads: cfg.Admission.MaxBackgroundLoads,
-		},
-		Metrics: metrics,
-		Masker:  masker,
-		Logger:  logger,
-	})
-	if err != nil {
-		return err
 	}
 
 	enforcer := enforce.New(admissionService)
@@ -410,6 +401,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 			Retention:        cfg.Storage.Retention.D(),
 			UploadTimeout:    cfg.Storage.UploadTimeout.D(),
 			ReadTimeout:      cfg.Storage.ReadTimeout.D(),
+			EnvelopeBytes:    transport.EnvelopeBytes,
 			PresignTTL:       cfg.Storage.S3.PresignTTL.D(),
 
 			VerifyRatePerSecond: cfg.Storage.VerifyRatePerSecond,
@@ -592,6 +584,15 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	// HostReady is the only readiness source that advances an external
 	// enrollment. A probe principal cannot publish a Result, so it never
 	// reaches this handler, and the auth replay keeps its existing behavior.
+	// A same-generation return after eviction revives the Host's preserved
+	// grants, so readiness also refreshes its cached admission decisions; a
+	// superseded generation stays inactive and denied.
+	handleEnrollmentReady := func(ctx context.Context, hostID string) error {
+		if externalService == nil {
+			return nil
+		}
+		return advanceHostReadyAndAdmission(ctx, hostID, externalService, admissionService)
+	}
 	var routeControl route.ControlClient
 	if controlClient != nil {
 		routeControl = controlClient
@@ -602,10 +603,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		Observe: func(operation string, ok bool) { observeRoute(metrics, operation, ok) },
 		Pending: db, Summary: db.SetHostSummary,
 		OnAttached: func(ctx context.Context, hostID string) error {
-			if externalService == nil {
-				return nil
-			}
-			if err := externalService.HandleHostReady(ctx, hostID); err != nil {
+			if err := handleEnrollmentReady(ctx, hostID); err != nil {
 				return err
 			}
 			if controlClient != nil {
@@ -629,13 +627,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	}
 	handleReady := func(ctx context.Context, hostID string, ready *whalereinv1.HostReady) error {
 		err := processHostReady(ctx, hostID, ready, routeService, db.SetHostDirectory,
-			authService.ReplayPendingRevocations,
-			func(ctx context.Context, hostID string) error {
-				if externalService == nil {
-					return nil
-				}
-				return externalService.HandleHostReady(ctx, hostID)
-			}, logger)
+			authService.ReplayPendingRevocations, handleEnrollmentReady, logger)
 		if err == nil && controlClient != nil {
 			controlClient.Trigger()
 		}

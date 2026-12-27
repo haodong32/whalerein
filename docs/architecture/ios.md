@@ -369,9 +369,15 @@ the `ActivityAttributes`/`ContentState` contract (field names match the APNs
 configuration and the golden snapshots, the App Group `NotificationMetadataStore`
 (per-instance bucket, atomic writes, `completeUntilFirstUserAuthentication`,
 200-entry LRU, schema-version check that recovers corrupt or foreign-version
-files as empty) that the Notification Service Extension reads, and
-the `DeepLinkRoute` codec for `whalerein://session?host&session`, plus the pure
-Notification Service Extension decisions and exactly-once delivery gate
+files as empty; its cross-bucket lookup prefers the reader's own instance, then
+the recorded `activeInstanceId`, then the most recently updated match) that the
+Notification Service Extension reads, and
+the `DeepLinkRoute` codec for
+`whalerein://session?host=<id>&session=<id>[&focus=approval|question]` (ids are
+bounded to 512 UTF-8 bytes; `liveActivityURL(hostId:sessionId:phase:)` adds
+`focus` for the awaiting phases so a Live Activity tap lands on the pending
+input), plus the pure Notification Service Extension decisions and exactly-once
+delivery gate
 (`NotificationPushPlan`, `NotificationPushRouting`,
 `NotificationPushEnrichment.plan`, `NotificationPushUserInfo`,
 `NotificationPushContent`, `resolvedContent` and `NotificationDeliveryGate`)
@@ -420,10 +426,22 @@ target is iOS-only (`SUPPORTS_MACCATALYST: NO`) and embedded with
   (unsupported stub elsewhere). `SessionLiveActivityCoordinator` tracks exactly
   one activity: it requests only while the scene is active, updates in place for
   one activation (apart from the two restarts that immutable attributes force: a
-  lock-screen privacy change and a local-only activity upgraded to remote
-  updates), ends with the system dismissal window on a terminal phase, ends
-  everything immediately when the switch is turned off or the identity goes
-  away, and reconciles activities the user dismissed in the system UI. The
+  non-terminal lock-screen privacy change and a local-only activity upgraded to
+  remote updates), ends with the system dismissal window on a terminal phase,
+  ends everything immediately when the switch is turned off or the identity goes
+  away, and reconciles activities the user dismissed in the system UI. A session
+  whose projection is already terminal when focused starts no card (only a
+  tracked activation that reaches terminal ends with the dismissal window). A
+  user's system swipe-away is remembered per route and activation across later
+  focus switches, so returning to that session does not resurrect the card until
+  a new turn starts. A lock-screen privacy change ends the old-attributes card
+  immediately; it re-requests under the new attributes only while the projection
+  is non-terminal, and a terminal or cleared projection is ended without a
+  replacement card. Every mutating entry point (`apply`, scene activation,
+  system-dismissal reconciliation, disable and identity reset) is serialized by
+  a FIFO MainActor gate held across provider awaits, so an in-flight start
+  cannot race a foreground replay, disable, identity reset or a stale dismissal
+  check; the later entry observes the state the previous entry left. The
   provider requests the activity with `pushType: .token` when the runtime proves
   remote pushes are eligible (Cloud instance, granted permission and a confirmed
   registration) and falls back to a tokenless request instead of losing the
@@ -442,6 +460,35 @@ target is iOS-only (`SUPPORTS_MACCATALYST: NO`) and embedded with
   cleanup, session open/close badge handling and notification taps through the
   existing `pendingDeepLink` cold-start buffer. `AppEnvironment` injects the seams with
   inert defaults so previews and tests never touch the OS.
+- Notification taps and session links share one route. `NotificationRoute`
+  carries the route key, optional Host/session ids and a desensitized `phase`
+  (the top-level `phase` written by the local coordinator, or the nested remote
+  payload's phase). A tap with a Host and session deep-links to that session; an
+  `awaiting_approval`/`awaiting_question` phase is mapped to a one-shot
+  `PendingSessionFocus` (`.approval()`/`.question()` wildcard) carried by
+  `AppStateBridge.setPendingSessionFocus`. Once the conversation is open,
+  `PendingInputSlotView` selects the first matching actionable approval or
+  answerable non-unavailable question batch and auto-presents its sheet, then
+  clears the focus; if the conversation settles without a match,
+  `clearStalePendingFocusIfSettled` drops it. `whalerein://session?...&focus=`
+  URLs (from a Live Activity `widgetURL` or an external link) use the same
+  `handleDeepLink`/`openConversation(focus:)` path. A route that carries only a
+  route key (metadata missing on this device) or names a Host outside the
+  current instance closes any open conversation to the session list instead of
+  opening a foreign session.
+- The runtime keeps the App Group metadata index warm for the Notification
+  Service Extension: when `(sessionList?.revision, shell?.revision)` changes,
+  `syncSessionMetadata` mirrors every row of the current session-list projection
+  (title, Host/session ids and labels, with a blank title or Host label falling
+  back to its id; filtered-out sessions keep their existing entries) under
+  Core's `route_key` in the current instance's bucket. It evicts the
+  host-id-only fallback key when a fingerprint-backed key replaces it, and, when
+  the shell has Hosts, prunes entries whose Host is no longer in that list; the
+  store merges batches, keeps the newer `updatedAt` and an existing
+  `workspaceLabel`, and records the writing `activeInstanceId` for the
+  extension's cross-bucket lookup. The revision watermark skips unchanged ticks
+  and resets on identity reconfigure/cleanup; an identity reset removes the
+  instance bucket.
 - Settings renders the value-driven `NotificationSettingsView` from
   `NotificationSettingsModel` state/actions; the permission prompt is only shown
   from an explicit user action, never on cold launch. The in-app page never
@@ -546,11 +593,15 @@ time-expiry callback; the time-expiry path delivers the remembered best attempt,
 so the system never drops the notification. `NotificationService` keeps only OS
 glue: it parses the `whalerein` dictionary (`v`, `route_key`, `event_id`,
 `phase`), looks up the App Group `NotificationMetadataStore` by `route_key`
-across instance buckets, starts the gate, makes a mutable copy, resolves the
-content and assigns `title`/`body`, merges routing entries into `userInfo`, and
-delivers the best attempt from `serviceExtensionTimeWillExpire`. A malformed or
-foreign payload is delivered untouched. A valid alert whose route key has no
-local metadata keeps only the route key. Current route-less policy:
+across instance buckets (preferring its own bucket, then the app's recorded
+`activeInstanceId`, then the most recently updated match), starts the gate,
+makes a mutable copy, resolves the content and assigns `title`/`body`, merges
+routing entries into `userInfo`, and delivers the best attempt from
+`serviceExtensionTimeWillExpire`. A malformed or foreign payload is delivered
+untouched. A valid alert whose route key has no local metadata keeps only the
+route key. The app keeps the index warm from the session list
+(`syncSessionMetadata`), so sessions that never opened a Live Activity or
+raised an alert are still enrichable. Current route-less policy:
 the app still presents a foreground banner for it, but it has no session to
 deep-link to; a tap closes any open conversation to show the session list (a
 cold-start tap then continues with the normal landing) and never opens a
@@ -564,6 +615,15 @@ Tests: `./repo test ios-unit` covers the coordinators, preferences, metadata
 store, notification routing (including route-key-only remote alerts), the NSE
 routing/content seam and exactly-once decisions (`NotificationPushPlanTests`,
 13 tests, including routing-key resolution and the app-router round-trip), the
+notification runtime wiring (`NotificationRuntimeWiringTests`: an enriched
+approval tap opens the session and queues approval focus; a snapshot mirrors
+session rows into the metadata index), the Live Activity lifecycle
+(`SessionLiveActivityCoordinatorTests`: terminal focus, per-route dismissal and
+privacy-priority end, FIFO serialization of overlapping start/disable/reset/
+foreground replay and stale dismissal reconciliation), the Cloud sign-in
+attempt fence (`CloudSignInRecoveryTests`: lost-exchange recovery, cancellable
+phases, a cancelled sheet's late completion and ignoring a foreign-state app
+callback), the
 Live Activity VoiceOver label (`SessionActivityDisplayModelTests`), the Live
 Activity accessibility wiring guardrail
 (`LiveActivityAccessibilityWiringTests`), the adaptive permission-prompt sheet

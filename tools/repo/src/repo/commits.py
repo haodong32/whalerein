@@ -26,7 +26,12 @@ def message_errors(text: str) -> list[str]:
     """Return format and private-key problems in a commit message."""
     errors: list[str] = []
     lines = _normalize(text)
-    if _PEM.search("\n".join(lines)):
+    # The hook receives the message file before git's final cleanup, and
+    # `git commit -F` (cleanup=whitespace by default) or `--cleanup=verbatim`
+    # keeps comment lines, so a key block there still reaches the commit.
+    # Scan every line git may store: only the scissors suffix, which marks the
+    # verbose diff, is excluded.
+    if _PEM.search("\n".join(_normalize(text, strip_comments=False))):
         errors.append("commit message contains a private key")
     if not lines:
         errors.append("commit message is empty")
@@ -88,12 +93,12 @@ def read_staged(root: Path) -> tuple[list[str], str]:
     return [item for item in names.split("\0") if item], patch
 
 
-def _normalize(text: str) -> list[str]:
+def _normalize(text: str, *, strip_comments: bool = True) -> list[str]:
     raw: list[str] = []
     for line in text.splitlines():
         if line.startswith(_SCISSORS):
             break
-        if line.startswith("#"):
+        if strip_comments and line.startswith("#"):
             continue
         raw.append(line.rstrip())
     while raw and raw[0] == "":

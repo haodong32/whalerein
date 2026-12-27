@@ -422,6 +422,54 @@ final class NotificationRuntimeWiringTests: XCTestCase {
         )
     }
 
+    func testEnrichedApprovalTapOpensSessionAndQueuesApprovalFocus() async throws {
+        let bridge = try AppStateBridge.scenario("activity.awaiting-approval")
+        let runtime = try makeRuntime(bridge: bridge)
+        let hostId = try XCTUnwrap(bridge.hosts.first?.hostId)
+        let route = NotificationRoute(
+            routeKey: String(repeating: "5", count: 32),
+            hostId: hostId,
+            sessionId: "session-activity",
+            phase: SessionActivityPhaseValue.awaitingApproval.rawValue
+        )
+
+        runtime.handleNotificationOpen(route)
+
+        XCTAssertEqual(runtime.conversation?.sessionId, "session-activity")
+        XCTAssertEqual(bridge.pendingSessionFocus?.hostId, hostId)
+        XCTAssertEqual(bridge.pendingSessionFocus?.sessionId, "session-activity")
+        XCTAssertEqual(
+            bridge.pendingSessionFocus?.target,
+            .approval(nil),
+            "an approval alert tap must queue the matching action sheet"
+        )
+    }
+
+    func testNotificationSnapshotMirrorsSessionRowsIntoTheMetadataIndex() async throws {
+        let bridge = try AppStateBridge.scenario("sessions.multi-workspace")
+        let runtime = try makeRuntime(bridge: bridge)
+        let hostId = try XCTUnwrap(bridge.hosts.first?.hostId)
+        await bridge.loadSessions(hostId: hostId)
+        let row = try XCTUnwrap(
+            bridge.sessionRows.first { !$0.routeKey.isEmpty && !$0.title.isEmpty }
+        )
+
+        runtime.notificationsDidChange()
+
+        let mirrored = await waitUntil {
+            (try? self.metadataStore.entry(forRouteKey: row.routeKey)?.title) == row.title
+        }
+        XCTAssertTrue(
+            mirrored,
+            "the NSE metadata index must learn every session row's title and routing identity"
+        )
+        let entry = try XCTUnwrap(try metadataStore.entry(forRouteKey: row.routeKey))
+        XCTAssertEqual(entry.hostId, row.hostId)
+        XCTAssertEqual(entry.sessionId, row.sessionId)
+        XCTAssertEqual(entry.hostLabel, row.hostLabel)
+        XCTAssertEqual(entry.workspaceLabel, row.workspaceName)
+    }
+
     func testDisablingAlertsWhileLiveActivitiesEnabledKeepsRemoteRegistration() async throws {
         let runtime = try makeRuntime()
         let delegate = AppDelegate()
@@ -462,5 +510,17 @@ final class NotificationRuntimeWiringTests: XCTestCase {
         for _ in 0..<10 {
             await Task.yield()
         }
+    }
+
+    private func waitUntil(
+        attempts: Int = 100,
+        _ condition: @MainActor () -> Bool
+    ) async -> Bool {
+        for _ in 0..<attempts {
+            if condition() { return true }
+            await Task.yield()
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return condition()
     }
 }

@@ -288,10 +288,12 @@ func (s *Service) Cleanup(ctx context.Context) (CleanupResult, error) {
 	return result, errors.Join(errs...)
 }
 
-// Recover reconciles durable rows with a persisted provider upload id after a
-// restart or a lost provider response. It never releases quota: a matching
-// completed object is published when the row still allows it, and everything
-// else is fenced for confirmed cleanup.
+// Recover reconciles durable rows after a restart or a lost provider response:
+// rows with a persisted provider upload id are checked against the provider,
+// and stale reservations that never recorded an upload id are fenced without a
+// provider query. It never releases quota: a matching completed object is
+// published when the row still allows it, and everything else is fenced for
+// confirmed cleanup.
 func (s *Service) Recover(ctx context.Context) error {
 	if s == nil || s.store == nil {
 		return fmt.Errorf("%w: service is not initialized", ErrUnavailable)
@@ -348,6 +350,24 @@ func (s *Service) Recover(ctx context.Context) error {
 			continue
 		}
 		repairs++
+	}
+	// A reservation whose provider upload id was never persisted (a crash
+	// between the durable admission and SetPayloadUploadID, or a failed cleanup
+	// write after a provider create rejection) has no multipart upload for the
+	// provider pass to settle. Once its upload window elapsed it is still stale:
+	// fence it so cleanup can release the charge and the active upload slot
+	// instead of holding both until the object's retention deadline.
+	unprepared, err := s.store.S3UnpreparedReservations(ctx, now.Add(-s.config.UploadTimeout), recoverBatch*recoverRounds)
+	if err != nil {
+		errs = append(errs, fmt.Errorf("%w: unprepared reservation query failed", ErrUnavailable))
+	} else {
+		for _, object := range unprepared {
+			if _, err := s.store.CancelPayload(ctx, store.PayloadReadScope{ObjectID: object.ObjectID}, now); err != nil {
+				errs = append(errs, fmt.Errorf("%w: stale reservation was not fenced", ErrUnavailable))
+				continue
+			}
+			repairs++
+		}
 	}
 	if repairs > 0 {
 		s.logger.Info("s3 payload recovered", "repairs", repairs)

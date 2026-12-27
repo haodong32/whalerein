@@ -257,6 +257,14 @@ func (c *Client) Sync(ctx context.Context) error {
 	}
 	const maxPagesPerSync = 16
 	appliedNew := false
+	// progressCursor is the highest sequence this node actually applied.
+	// Unlike since, which may be raised to a fresh-node compaction baseline for
+	// the gap check, it must never move ahead of processed entries: crash
+	// recovery resumes from it, and the bounded overlap re-read cannot cover an
+	// arbitrary jump. Retained entries below a fresh-node watermark are applied
+	// across pages, so persisting the watermark here would let a later failure
+	// skip the entries between the last applied page and the watermark.
+	progressCursor := since
 	for attempt := 0; attempt < maxPagesPerSync; attempt++ {
 		page, err := c.fetch(ctx, readFrom)
 		if err != nil {
@@ -272,12 +280,15 @@ func (c *Client) Sync(ctx context.Context) error {
 		// so entries purged before its first sync predate anything it could
 		// protect. Baseline the cursor at the watermark so later compactions are
 		// still detected; retained entries (including any below the watermark)
-		// are still applied by the loop below.
+		// are still applied by the loop below. The durable latch, not a zero
+		// cursor alone, identifies that database: an interrupted baseline may
+		// have persisted applied progress while the latch is still unset, and
+		// it must continue past the same watermark rather than fail closed.
 		//
 		// Do not infer gaps from seq continuity: PostgreSQL bigserial rollbacks
 		// and environment-filtered pages legitimately leave unused sequence IDs.
 		if page.CompactedThrough > since {
-			if since == 0 && !everSynced {
+			if !everSynced {
 				since = page.CompactedThrough
 			} else {
 				// The local cursor cannot prove completeness: clear freshness now
@@ -408,6 +419,9 @@ func (c *Client) Sync(ctx context.Context) error {
 				}
 			}
 		}
+		if next > progressCursor {
+			progressCursor = next
+		}
 		if next > since {
 			since = next
 		}
@@ -419,7 +433,7 @@ func (c *Client) Sync(ctx context.Context) error {
 		more := len(rawEntries) >= pageSize && next > readFrom
 		if more {
 			c.syncedAt.Store(0)
-			if err := c.fence.AdvanceRevocationCursorProgress(ctx, since); err != nil {
+			if err := c.fence.AdvanceRevocationCursorProgress(ctx, progressCursor); err != nil {
 				return fmt.Errorf("revocations: advance cursor progress: %w", err)
 			}
 			readFrom = next

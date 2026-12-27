@@ -25,7 +25,16 @@ const MAX_PAGE_BYTES: u32 = 1024 * 1024;
 /// authorization token. Expiry forces an explicit restart instead of silently
 /// walking a changed cut.
 const CONTINUATION_TTL_MS: i64 = 60 * 60 * 1000;
-const MAX_TOKEN_CHARS: usize = 8192;
+/// Decoded JSON payload budget for one Core-owned history token.
+///
+/// A continuation carries two history cursors and a reference carries its
+/// opaque source locator; WIRE bounds each cursor/locator at 4096 bytes and the
+/// surrounding scope at its own identifier bounds. Printable characters such
+/// as quotes and backslashes double under JSON escaping, so the payload budget
+/// must exceed a single field's bound.
+const MAX_TOKEN_PAYLOAD_BYTES: usize = 24 * 1024;
+/// Maximum printable token length accepted or produced for that payload.
+const MAX_TOKEN_CHARS: usize = 32 * 1024;
 
 #[cfg(test)]
 thread_local! {
@@ -374,7 +383,7 @@ fn decode_token<T: for<'de> Deserialize<'de>>(domain: &str, token: &str) -> Core
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(body)
         .map_err(|_| CoreError::InvalidInput("invalid history token".into()))?;
-    if bytes.len() > 4096 {
+    if bytes.len() > MAX_TOKEN_PAYLOAD_BYTES {
         return Err(CoreError::InvalidInput("invalid history token".into()));
     }
     let expected = hex::encode(crate::util::sha256(

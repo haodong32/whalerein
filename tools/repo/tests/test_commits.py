@@ -90,6 +90,11 @@ def test_commit_check_rejects_private_key_material_in_message():
         f"+{pem_header}\n"
     )
     assert commitmsg.message_errors(verbose_scissors) == []
+    # `git commit -F` defaults to `--cleanup=whitespace` and `--cleanup=verbatim`
+    # keeps comments, so a comment-prefixed key line is stored in the commit
+    # message even though format checks ignore comment lines.
+    commented = f"fix(repo): keep the reviewed message intact\n\n# {pem_header}\n"
+    assert any("private key" in item for item in commitmsg.message_errors(commented))
 
 
 def test_commit_check_rejects_sensitive_staged_paths_and_added_key_blocks():

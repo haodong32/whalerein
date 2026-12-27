@@ -51,6 +51,27 @@ func (s *Store) S3PendingUploads(ctx context.Context, limit int) ([]PayloadObjec
 	return collectPayloads(rows)
 }
 
+// S3UnpreparedReservations lists reserved S3 rows whose provider upload id was
+// never persisted and whose preparation window has elapsed. They have no
+// multipart upload for Recover to query against the provider, so the caller
+// fences them for cleanup directly. A row still inside its upload window is
+// left alone.
+func (s *Store) S3UnpreparedReservations(ctx context.Context, before time.Time, limit int) ([]PayloadObject, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	rows, err := s.poolQuery(ctx, `SELECT `+payloadColumns+`
+		FROM temporary_ciphertext_objects
+		WHERE backend = 's3' AND state = 'reserved' AND upload_id = ''
+		  AND updated_at <= ?1
+		ORDER BY updated_at, object_id
+		LIMIT ?2`, before.UTC(), limit)
+	if err != nil {
+		return nil, err
+	}
+	return collectPayloads(rows)
+}
+
 // S3LiveUploadIDs returns every provider upload id still owned by a reserved,
 // unexpired row. The incomplete-upload sweep protects against a bounded
 // reconciliation page: a fixed LIMIT can omit an older live upload and let the

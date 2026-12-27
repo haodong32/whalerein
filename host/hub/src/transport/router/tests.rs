@@ -2424,6 +2424,407 @@ async fn a_missing_channel_command_with_an_admitted_journal_reports_in_progress(
     assert_eq!(first.state, crate::ReceiptState::Confirmed);
 }
 
+/// `GetCommandResult` must distinguish an in-flight journal admission from an
+/// unconfirmed terminal outcome. An `Admitted` row is the explicit nonterminal
+/// `host_accepted` state (the same answer a duplicate command submission
+/// receives); reporting `unknown` makes a polling client
+/// (`await_command_result`) settle the command as uncertain while its native
+/// call is still running and about to confirm.
+#[tokio::test]
+async fn a_command_result_while_admitted_reports_in_progress() {
+    let (hub, router, mut device) = fixture().await;
+    let held = crate::Gate::new();
+    let spec = crate::synthetic::SyntheticInstanceSpec::new(
+        "reg-a",
+        "reg-a",
+        "reg-a",
+        crate::StoreKind::Isolated,
+    )
+    .with_session(crate::synthetic::session(
+        "native-1", "One", true, true, None,
+    ))
+    .with_send()
+    .with_execute_gate(held.clone());
+    let _ = attach_spec(&hub, spec).await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    let operation = crate::RoutedOperation {
+        operation_id: "result-admitted".into(),
+        protocol_version: crate::CURRENT_PROTOCOL_VERSION,
+        target: crate::OperationTarget::Session(crate::PublicSessionId::from_hex(session).unwrap()),
+        kind: crate::OperationKind::Send,
+        payload: crate::OperationPayload::Deliver {
+            text: "hello".into(),
+            images: Vec::new(),
+            mode: crate::DeliveryMode::StartIfIdle,
+        },
+        deadline_ms: 30_000,
+    };
+    let owner = DeviceId::parse(PHONE).unwrap();
+    let dispatch = tokio::spawn({
+        let hub = hub.clone();
+        async move { hub.dispatch(&owner, operation).await }
+    });
+    held.wait_entered().await;
+
+    let in_progress =
+        command_result_view(&router, &mut device, "q-result-admitted", "result-admitted").await;
+    assert!(
+        in_progress.found,
+        "the admitted journal row must be found: {in_progress:?}"
+    );
+    assert_eq!(
+        in_progress.status,
+        whalerein_proto::OnlineStatus::HostAccepted as i32,
+        "an Admitted journal row is in progress, not an unconfirmed terminal outcome: {in_progress:?}"
+    );
+    assert_eq!(
+        in_progress.error_code,
+        whalerein_proto::ErrorCode::Unspecified as i32,
+        "{in_progress:?}"
+    );
+
+    held.release();
+    let first = dispatch.await.unwrap().unwrap();
+    assert_eq!(first.state, crate::ReceiptState::Confirmed);
+
+    let settled =
+        command_result_view(&router, &mut device, "q-result-settled", "result-admitted").await;
+    assert_eq!(
+        settled.status,
+        whalerein_proto::OnlineStatus::Succeeded as i32,
+        "the confirmed row must read back as succeeded: {settled:?}"
+    );
+}
+
+/// The distinct `Unknown` journal state keeps its `unknown` result: only an
+/// in-flight admission becomes `host_accepted`, never an unconfirmed outcome.
+#[tokio::test]
+async fn a_command_result_for_an_unknown_journal_row_stays_unknown() {
+    let (hub, router, mut device) = fixture().await;
+    let spec = crate::synthetic::SyntheticInstanceSpec::new(
+        "reg-a",
+        "reg-a",
+        "reg-a",
+        crate::StoreKind::Isolated,
+    )
+    .with_session(crate::synthetic::session(
+        "native-1", "One", true, true, None,
+    ))
+    .with_send()
+    .disconnect_after_admit();
+    let _ = attach_spec(&hub, spec).await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    let first = command_host_with_id(
+        &router,
+        &mut device,
+        "q-result-unknown",
+        "result-unknown",
+        send_command_payload(&session),
+    )
+    .await;
+    assert_eq!(
+        first.status,
+        whalerein_proto::OnlineStatus::Unknown as i32,
+        "{first:?}"
+    );
+
+    let result = command_result_view(
+        &router,
+        &mut device,
+        "q-result-unknown-view",
+        "result-unknown",
+    )
+    .await;
+    assert!(result.found, "{result:?}");
+    assert_eq!(
+        result.status,
+        whalerein_proto::OnlineStatus::Unknown as i32,
+        "an unconfirmed terminal outcome must stay unknown: {result:?}"
+    );
+}
+
+/// A native send that succeeded but whose durable outcome could not be
+/// recorded must not be reported as a definite failure: `failed` is final for
+/// Access, so a caller would retry a send that already happened. The outcome
+/// is uncertain (`unknown`) and the admitted journal row still fences a
+/// duplicate retry from executing twice.
+#[tokio::test]
+async fn a_journal_finish_failure_after_a_confirmed_send_is_not_a_definite_failure() {
+    let (hub, router, mut device) = fixture().await;
+    let spec = crate::synthetic::SyntheticInstanceSpec::new(
+        "reg-a",
+        "reg-a",
+        "reg-a",
+        crate::StoreKind::Isolated,
+    )
+    .with_session(crate::synthetic::session(
+        "native-1", "One", true, true, None,
+    ))
+    .with_send();
+    let source = attach_spec(&hub, spec).await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+
+    // Fail the durable outcome write after the adapter accepted the send. The
+    // admitted journal row and the native effect both exist; only the terminal
+    // outcome could not be persisted.
+    let database = hub.config().state_dir.join("hub-state.sqlite");
+    let connection = rusqlite::Connection::open(database).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER reject_journal_finish
+             BEFORE UPDATE OF state ON journal
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected journal finish failure');
+             END;",
+        )
+        .unwrap();
+    drop(connection);
+
+    let reply = command_host_with_id(
+        &router,
+        &mut device,
+        "q-finish-failure",
+        "finish-failure",
+        send_command_payload(&session),
+    )
+    .await;
+    assert_eq!(
+        source.execute_count("reg-a"),
+        1,
+        "the send reached the source before the outcome write failed"
+    );
+    assert_eq!(
+        reply.status,
+        whalerein_proto::OnlineStatus::Unknown as i32,
+        "an invoked send with an unrecorded outcome is uncertain, never a definite failure: {reply:?}"
+    );
+    assert_eq!(
+        reply.error_code,
+        whalerein_proto::ErrorCode::Unavailable as i32,
+        "{reply:?}"
+    );
+    assert_eq!(
+        reply.error_message, "operation outcome is uncertain",
+        "{reply:?}"
+    );
+
+    // The admitted row still fences a duplicate retry, so the caller never
+    // re-executes the already-applied send.
+    let retry = command_host_with_id(
+        &router,
+        &mut device,
+        "q-finish-failure-retry",
+        "finish-failure",
+        send_command_payload(&session),
+    )
+    .await;
+    assert_eq!(
+        retry.status,
+        whalerein_proto::OnlineStatus::HostAccepted as i32,
+        "{retry:?}"
+    );
+    assert_eq!(
+        retry.error_code,
+        whalerein_proto::ErrorCode::Conflict as i32,
+        "{retry:?}"
+    );
+    assert_eq!(
+        source.execute_count("reg-a"),
+        1,
+        "a duplicate retry of an unrecorded send must not execute twice"
+    );
+}
+
+/// The same post-invocation outcome-write failure on a Fork keeps the
+/// reconciliation contract: the immediate reply is the `UNKNOWN` lifecycle
+/// receipt carrying the parent reconcile key (matching a recovered unknown
+/// fork), not a definite failure or an in-progress duplicate.
+#[tokio::test]
+async fn a_journal_finish_failure_after_fork_reports_an_unknown_lifecycle_receipt() {
+    let (hub, router, mut device) = fixture().await;
+    let spec = crate::synthetic::SyntheticInstanceSpec::new(
+        "reg-a",
+        "reg-a",
+        "reg-a",
+        crate::StoreKind::Isolated,
+    )
+    .with_session(crate::synthetic::session(
+        "native-1", "Session", true, true, None,
+    ))
+    .with_send();
+    let source = attach_spec(&hub, spec).await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    let database = hub.config().state_dir.join("hub-state.sqlite");
+    let connection = rusqlite::Connection::open(database).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER reject_fork_journal_finish
+             BEFORE UPDATE OF state ON journal
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected journal finish failure');
+             END;",
+        )
+        .unwrap();
+    drop(connection);
+
+    let reply = query_with_command(
+        &router,
+        &mut device,
+        "q-fork-finish-failure",
+        "fork-finish-failure",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ForkSession(
+                whalerein_proto::ForkSession {
+                    session_id: session.clone(),
+                },
+            )),
+        },
+    )
+    .await;
+    let Some(response_payload::Payload::LifecycleReceipt(receipt)) = reply.payload else {
+        panic!("expected an uncertain fork lifecycle receipt: {reply:?}");
+    };
+    assert_eq!(receipt.operation, "fork");
+    assert_eq!(
+        receipt.disposition,
+        whalerein_proto::LifecycleDisposition::Unknown as i32,
+        "{receipt:?}"
+    );
+    assert_eq!(receipt.reason_code, "NATIVE_OUTCOME_UNCERTAIN");
+    assert_eq!(receipt.reconcile_mode, "PARENT_SESSION_ID");
+    assert_eq!(receipt.reconcile_key, session);
+    assert_eq!(receipt.operation_id, "fork-finish-failure");
+    assert_eq!(
+        source.execute_count("reg-a"),
+        1,
+        "the fork reached the source before the outcome write failed"
+    );
+}
+
+/// An approval decision that the source applied but whose journal outcome
+/// could not be recorded is reported as uncertain, not as a definite failure
+/// that would invite a re-decision; the adapter is invoked exactly once.
+#[tokio::test]
+async fn a_journal_finish_failure_after_an_approval_keeps_the_command_uncertain() {
+    let (hub, router, mut device) = fixture().await;
+    let spec = crate::synthetic::SyntheticInstanceSpec::new(
+        "reg-a",
+        "reg-a",
+        "reg-a",
+        crate::StoreKind::Isolated,
+    )
+    .with_session(crate::synthetic::session(
+        "native-1", "One", true, true, None,
+    ))
+    .with_send()
+    .with_approval(crate::ApprovalRequest {
+        native_id: "approval-1".into(),
+        session: crate::NativeSessionId("native-1".into()),
+        turn: None,
+        tool_name: "shell".into(),
+        call_id: "call-1".into(),
+        reason: "run".into(),
+        version: 1,
+        expires_at_unix_ms: crate::util::now_unix_ms() + 60_000,
+        native_guard: "guard".into(),
+    });
+    let source = attach_spec(&hub, spec).await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    let device_id = DeviceId::parse(PHONE).unwrap();
+    let public_session = crate::PublicSessionId::from_hex(session).unwrap();
+    let pending = hub
+        .approvals(&device_id, Some(&public_session))
+        .await
+        .expect("pending approvals");
+    let approval = pending.first().expect("pending approval").clone();
+    let expected_digest = hex::decode(&approval.digest_hex).expect("approval digest");
+
+    let database = hub.config().state_dir.join("hub-state.sqlite");
+    let connection = rusqlite::Connection::open(database).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER reject_approval_journal_finish
+             BEFORE UPDATE OF state ON journal
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected journal finish failure');
+             END;",
+        )
+        .unwrap();
+    drop(connection);
+
+    let reply = query_host_with_command(
+        &router,
+        &mut device,
+        "q-approval-finish-failure",
+        "approval-finish-failure",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ResolveApproval(
+                whalerein_proto::ResolveApproval {
+                    approval_id: approval.approval_id.as_str().to_owned(),
+                    decision: whalerein_proto::ApprovalDecision::Approve as i32,
+                    expected_digest,
+                    expected_version: approval.version,
+                },
+            )),
+        },
+    )
+    .await;
+    assert_eq!(
+        source.resolve_count("reg-a"),
+        1,
+        "the native approval decision reached the source before the outcome write failed"
+    );
+    assert_eq!(
+        reply.status,
+        whalerein_proto::OnlineStatus::Unknown as i32,
+        "an applied approval whose outcome could not be recorded is uncertain, never a definite failure: {reply:?}"
+    );
+    assert_eq!(
+        reply.error_code,
+        whalerein_proto::ErrorCode::Unavailable as i32,
+        "{reply:?}"
+    );
+    assert_eq!(
+        reply.error_message, "operation outcome is uncertain",
+        "{reply:?}"
+    );
+
+    // The journal row stays admitted, so a duplicate re-decision is refused as
+    // in progress without invoking the adapter a second time.
+    let retry = query_host_with_command(
+        &router,
+        &mut device,
+        "q-approval-finish-failure-retry",
+        "approval-finish-failure",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ResolveApproval(
+                whalerein_proto::ResolveApproval {
+                    approval_id: approval.approval_id.as_str().to_owned(),
+                    decision: whalerein_proto::ApprovalDecision::Approve as i32,
+                    expected_digest: hex::decode(&approval.digest_hex).unwrap(),
+                    expected_version: approval.version,
+                },
+            )),
+        },
+    )
+    .await;
+    assert_eq!(
+        retry.status,
+        whalerein_proto::OnlineStatus::HostAccepted as i32,
+        "{retry:?}"
+    );
+    assert_eq!(
+        source.resolve_count("reg-a"),
+        1,
+        "a duplicate approval decision must not resolve the native request twice"
+    );
+}
+
 /// The durable journal proves the command already completed; a missing-channel
 /// retry returns the retryable pre-dispatch class and never re-executes it.
 #[tokio::test]
@@ -6200,6 +6601,7 @@ async fn approvals_are_listed_and_typed() {
         digest_hex: "00".repeat(32),
         instance: "instance-1".into(),
         decision: Some("approve".into()),
+        outcome: None,
     });
     assert_eq!(approval.digest.len(), 32);
     assert_eq!(
@@ -7090,6 +7492,188 @@ async fn an_expired_approval_resolve_is_approval_expired() {
         result.error_code,
         whalerein_proto::ErrorCode::ApprovalExpired as i32,
         "{result:?}"
+    );
+}
+
+/// A stale approval card stays readable, but its wire state is terminal:
+/// an expired pending row projects `EXPIRED`, a native resolution (which
+/// records only `outcome`, never a device decision) projects `UNAVAILABLE`,
+/// and a recorded decision followed by a definitive `rejected` settlement
+/// projects `UNAVAILABLE` without a decision — never the requested `APPROVED`.
+#[tokio::test]
+async fn stale_approval_reads_project_terminal_states_not_pending() {
+    use whalerein_proto::{ApprovalDecision, ApprovalState};
+
+    let (hub, router, mut device) = fixture().await;
+    let adapter = std::sync::Arc::new(crate::synthetic::SyntheticAdapter::new(vec![
+        crate::synthetic::SyntheticInstanceSpec::new(
+            "reg-a",
+            "reg-a",
+            "reg-a",
+            crate::StoreKind::Isolated,
+        )
+        .with_session(crate::synthetic::session(
+            "native-1", "One", true, true, None,
+        ))
+        .with_send(),
+    ]));
+    hub.register_adapter(adapter.clone()).unwrap();
+    let candidate = adapter.candidate("reg-a").unwrap();
+    let instance = hub.attach_candidate("synthetic", &candidate).await.unwrap();
+    hub.set_checked(&instance.public_id, true).unwrap();
+    hub.refresh_inventory(&instance.public_id).await.unwrap();
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    let binding = hub.authority().unwrap();
+    let store = hub.store();
+    let instance = store
+        .instance_by_public(binding.authority.as_str(), &instance.public_id)
+        .unwrap()
+        .unwrap();
+    let request = |native: &str, expires_at_unix_ms: i64| crate::ApprovalRequest {
+        native_id: native.into(),
+        session: crate::NativeSessionId("native-1".into()),
+        turn: None,
+        tool_name: "shell".into(),
+        call_id: format!("call-{native}"),
+        reason: "fixture".into(),
+        version: 1,
+        expires_at_unix_ms,
+        native_guard: "guard".into(),
+    };
+
+    let expired = store
+        .alias_approval(
+            binding.authority.as_str(),
+            &instance.registration,
+            &instance.incarnation,
+            &session,
+            &request("approval-expired", crate::util::now_unix_ms() - 1_000),
+        )
+        .unwrap();
+    let card = query(
+        &router,
+        &mut device,
+        "q-expired-card",
+        RequestPayload {
+            payload: Some(request_payload::Payload::GetApproval(
+                whalerein_proto::GetApproval {
+                    approval_id: expired.public_id,
+                },
+            )),
+        },
+    )
+    .await;
+    let Some(response_payload::Payload::Approval(card)) = card.payload else {
+        panic!("recorded expired approval");
+    };
+    assert_eq!(
+        card.state,
+        ApprovalState::Expired as i32,
+        "an expired card must project EXPIRED, not PENDING"
+    );
+
+    let resolved = store
+        .alias_approval(
+            binding.authority.as_str(),
+            &instance.registration,
+            &instance.incarnation,
+            &session,
+            &request("approval-resolved", crate::util::now_unix_ms() + 60_000),
+        )
+        .unwrap();
+    store
+        .complete_approval(binding.authority.as_str(), &resolved.public_id, "resolved")
+        .unwrap();
+    let card = query(
+        &router,
+        &mut device,
+        "q-resolved-card",
+        RequestPayload {
+            payload: Some(request_payload::Payload::GetApproval(
+                whalerein_proto::GetApproval {
+                    approval_id: resolved.public_id,
+                },
+            )),
+        },
+    )
+    .await;
+    let Some(response_payload::Payload::Approval(card)) = card.payload else {
+        panic!("recorded resolved approval");
+    };
+    assert_eq!(
+        card.state,
+        ApprovalState::Unavailable as i32,
+        "a natively resolved card must project UNAVAILABLE, not PENDING"
+    );
+    assert_eq!(
+        card.decision,
+        ApprovalDecision::Unspecified as i32,
+        "the Hub never learned the native decision"
+    );
+
+    let rejected = store
+        .alias_approval(
+            binding.authority.as_str(),
+            &instance.registration,
+            &instance.incarnation,
+            &session,
+            &request("approval-rejected", crate::util::now_unix_ms() + 60_000),
+        )
+        .unwrap();
+    let grant = store
+        .active_grant_for_device(binding.authority.as_str(), PHONE)
+        .unwrap()
+        .expect("active grant");
+    let entry = crate::store::NewJournal {
+        grant_id: &grant.grant_id,
+        operation_id: "op-approval-rejected",
+        digest: "digest",
+        kind: "approve",
+        instance_public: Some(&instance.public_id),
+        public_session: Some(&session),
+        incarnation: Some(&instance.incarnation),
+    };
+    assert!(matches!(
+        store
+            .admit_approval(
+                binding.authority.as_str(),
+                &entry,
+                &rejected.public_id,
+                "approve",
+                crate::util::now_unix_ms(),
+            )
+            .unwrap(),
+        crate::store::ApprovalAdmission::Inserted
+    ));
+    store
+        .complete_approval(binding.authority.as_str(), &rejected.public_id, "rejected")
+        .unwrap();
+    let card = query(
+        &router,
+        &mut device,
+        "q-rejected-card",
+        RequestPayload {
+            payload: Some(request_payload::Payload::GetApproval(
+                whalerein_proto::GetApproval {
+                    approval_id: rejected.public_id,
+                },
+            )),
+        },
+    )
+    .await;
+    let Some(response_payload::Payload::Approval(card)) = card.payload else {
+        panic!("recorded rejected approval");
+    };
+    assert_eq!(
+        card.state,
+        ApprovalState::Unavailable as i32,
+        "a definitively rejected settlement must project UNAVAILABLE, not APPROVED"
+    );
+    assert_eq!(
+        card.decision,
+        ApprovalDecision::Unspecified as i32,
+        "the native call refused the requested approval decision"
     );
 }
 

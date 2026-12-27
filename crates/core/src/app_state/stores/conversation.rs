@@ -19,7 +19,7 @@ use crate::app_state::snapshot::{
     ActivityProjection, AppCommandStatus, AppCommandView, AppDeliveryChoice, AppQuestionBatchView,
     AppQuestionFreshness, AppQuestionItemView, AppQuestionOptionView, AppQuestionsView,
     ApprovalItem, AttachmentSummary, BlockPayload, ComposerCapabilities, ConversationAvailability,
-    ConversationSnapshot, HistoryView, ItemState, LivePreview, LoadStatus, PreviewKind,
+    ConversationSnapshot, HistoryView, ItemRole, ItemState, LivePreview, LoadStatus, PreviewKind,
     QueueItemAction, QueueItemView, QueueView, QuotaState, SessionActivityPhase, SessionRef,
     TimelineItem, WaitPhase, WaitView, WatchView,
 };
@@ -113,6 +113,23 @@ struct Send {
 /// Upper bound on stops carried across conversation switches while their send
 /// proof is still outstanding.
 const CARRIED_DEFERRED_STOPS: usize = 8;
+/// Upper bound on same-text committed user identities remembered as the
+/// carried stop's baseline.
+const CARRIED_BASELINE_MATCHES: usize = 32;
+
+/// First visible text block of a committed user message, matching the
+/// timeline's `text_of` identity for the same content.
+pub(crate) fn message_text_block(message: &ConversationMessage) -> Option<&str> {
+    message
+        .blocks
+        .iter()
+        .find_map(|block| match &block.content {
+            Some(crate::conversation::content_block::Content::Text(text)) => {
+                Some(text.text.as_str())
+            }
+            _ => None,
+        })
+}
 
 /// A stop armed on a turn-starting send that was in flight when the user
 /// switched conversations. Its proofs still belong to the submitting session.
@@ -122,9 +139,26 @@ struct CarriedDeferredStop {
     client_id: String,
     operation_id: Option<String>,
     text: String,
+    /// Newest committed timeline identity when the stop was carried. A
+    /// reopened baseline only proves this send from a matching committed user
+    /// message that appears after this point.
+    baseline_tail: Option<String>,
+    /// Committed user-message identities with the same text that were already
+    /// visible when the stop was carried, so reopening cannot mistake an older
+    /// identical message for this send.
+    known_user_ids: Vec<String>,
+    /// Observation generation the submitting conversation was open under when
+    /// the stop was carried; a live commit proof from a stale generation
+    /// cannot claim it.
+    origin_generation: u64,
     /// True once a live commit has proved the send after the conversation
     /// switched away or reopened without its transient `Send` row.
     live_committed: bool,
+    /// True once the live-commit proof dispatched the deferred stop on the
+    /// reopened conversation. The entry remains as proof until the submitting
+    /// command lane settles so its outcome converges instead of reporting a
+    /// send failure, but it can never dispatch a second interrupt.
+    stop_dispatched: bool,
 }
 
 /// Cross-store display evidence for the open conversation.
@@ -696,6 +730,53 @@ impl ConversationStore {
                     && carried.live_committed
             })
         })
+    }
+
+    /// Settle a tracked send because a recovery follow-up proved its reply
+    /// committed, even when the command receipt itself was not accepted.
+    ///
+    /// A receipt that is still unknown leaves the row queued. The canonical
+    /// reply is independent proof that the send committed, so the row, turn and
+    /// command banner converge here. Returns `true` when the row was still
+    /// waiting on that proof.
+    pub(crate) fn settle_send_from_committed_reply(&mut self, operation_id: &str) -> bool {
+        let Some(index) = self.sends.iter().position(|send| {
+            send.operation_id.as_deref() == Some(operation_id)
+                && !matches!(send.state, SendState::Failed | SendState::Rejected)
+        }) else {
+            return false;
+        };
+        let awaiting_proof = !matches!(
+            self.sends[index].state,
+            SendState::Settled | SendState::Accepted
+        ) || self.sends[index].receipt_pending;
+        self.sends[index].state = SendState::Settled;
+        self.sends[index].optimistic = false;
+        self.sends[index].receipt_pending = false;
+        if !awaiting_proof {
+            return false;
+        }
+        let client_id = self.sends[index].id.clone();
+        let delivery = Some(self.sends[index].delivery);
+        self.claim_turn(index);
+        if self.is_newest_submission(&client_id) && self.command.status != AppCommandStatus::Settled
+        {
+            self.command = AppCommandView {
+                status: AppCommandStatus::Settled,
+                command_id: self.command.command_id.clone(),
+                request_id: self
+                    .command
+                    .request_id
+                    .clone()
+                    .or_else(|| Some(operation_id.to_owned())),
+                message_id: self.command.message_id.clone(),
+                delivery: delivery.or(self.command.delivery),
+                error: None,
+                reply_error: self.command.reply_error.clone(),
+            };
+        }
+        self.bump();
+        true
     }
 
     pub(crate) fn open(&mut self, session: &SessionRef) {
@@ -1523,6 +1604,13 @@ impl ConversationStore {
                 self.history.cached = true;
             }
         }
+        if let Some(session) = self.session.clone() {
+            // A live commit that arrived while another conversation was current
+            // is dropped from the UI timeline. A reopened baseline containing
+            // the committed user message is the remaining proof for a carried
+            // deferred stop; reconcile it before the controller claims one.
+            self.reconcile_carried_stops_with_messages(&session, &snapshot.page.messages);
+        }
         self.mark_ready();
     }
 
@@ -1627,6 +1715,9 @@ impl ConversationStore {
             incoming,
             EmptyReplacement::PreserveCommitted,
         );
+        if let Some(session) = self.session.clone() {
+            self.reconcile_carried_stops_with_messages(&session, messages);
+        }
         self.history.window_capped = false;
         self.history.loading = false;
         self.history.cached = true;
@@ -1753,13 +1844,15 @@ impl ConversationStore {
 
     pub(crate) fn begin_interrupt(&mut self) {
         // A stop that is actually being dispatched consumes every deferred
-        // request for this turn; none may remain armed for a later event.
+        // request for this turn; none may remain armed for a later event. A
+        // live-committed carried stop that already dispatched its interrupt
+        // stays only as command-lane proof until the submitting send settles.
         for send in &mut self.sends {
             send.interrupt_after_send = false;
         }
         if let Some(session) = self.session.as_ref() {
             self.carried_deferred_stops
-                .retain(|carried| &carried.session != session);
+                .retain(|carried| &carried.session != session || carried.stop_dispatched);
         }
         self.command = AppCommandView {
             status: AppCommandStatus::Submitted,
@@ -1776,6 +1869,12 @@ impl ConversationStore {
         let Some(session) = self.session.clone() else {
             return;
         };
+        let baseline_tail = self
+            .timeline
+            .iter()
+            .rev()
+            .find(|item| !is_optimistic(item))
+            .map(|item| item.item_id.clone());
         for send in &self.sends {
             if !send.interrupt_after_send
                 || matches!(send.state, SendState::Failed | SendState::Rejected)
@@ -1789,16 +1888,37 @@ impl ConversationStore {
             {
                 continue;
             }
+            let known_user_ids: Vec<String> = self
+                .timeline
+                .iter()
+                .filter(|item| {
+                    !is_optimistic(item)
+                        && item.role == ItemRole::User
+                        && text_of(item) == Some(send.text.as_str())
+                })
+                .rev()
+                .take(CARRIED_BASELINE_MATCHES)
+                .map(|item| item.item_id.clone())
+                .collect();
             self.carried_deferred_stops.push(CarriedDeferredStop {
                 session: session.clone(),
                 client_id: send.id.clone(),
                 operation_id: send.operation_id.clone(),
                 text: send.text.clone(),
+                baseline_tail: baseline_tail.clone(),
+                known_user_ids,
+                origin_generation: self.open_generation,
                 live_committed: matches!(send.state, SendState::Settled | SendState::Accepted),
+                stop_dispatched: false,
             });
         }
         while self.carried_deferred_stops.len() > CARRIED_DEFERRED_STOPS {
-            self.carried_deferred_stops.remove(0);
+            let evict = self
+                .carried_deferred_stops
+                .iter()
+                .position(|carried| carried.stop_dispatched)
+                .unwrap_or(0);
+            self.carried_deferred_stops.remove(evict);
         }
     }
 
@@ -1806,24 +1926,111 @@ impl ConversationStore {
     /// matches a carried deferred stop whose transient `Send` row was cleared
     /// across a switch-and-reopen.
     fn mark_carried_live_commit(&mut self, delivery_id: Option<&str>, text: Option<&str>) {
-        let Some(session) = self.session.as_ref() else {
+        let Some(session) = self.session.clone() else {
             return;
         };
-        let by_id = delivery_id.and_then(|id| {
+        self.mark_carried_live_commit_for_session(&session, None, delivery_id, text);
+    }
+
+    /// Record a live-commit proof for a carried deferred stop on `session`
+    /// even when another conversation is currently open. The controller drops
+    /// non-current conversation events from the UI timeline, but the commit
+    /// still proves the in-flight send and must survive until that session is
+    /// reopened.
+    pub(crate) fn mark_carried_live_commit_for_session(
+        &mut self,
+        session: &SessionRef,
+        origin_generation: Option<u64>,
+        delivery_id: Option<&str>,
+        text: Option<&str>,
+    ) -> bool {
+        let by_id = delivery_id.filter(|id| !id.is_empty()).and_then(|id| {
             self.carried_deferred_stops.iter().position(|carried| {
-                carried.session == *session && !carried.live_committed && carried.client_id == id
+                carried.session == *session
+                    && !carried.live_committed
+                    && origin_generation
+                        .is_none_or(|generation| carried.origin_generation == generation)
+                    && (carried.client_id == id || carried.operation_id.as_deref() == Some(id))
             })
         });
         let index = by_id.or_else(|| {
-            text.and_then(|text| {
+            text.filter(|text| !text.is_empty()).and_then(|text| {
                 self.carried_deferred_stops.iter().position(|carried| {
-                    carried.session == *session && !carried.live_committed && carried.text == text
+                    carried.session == *session
+                        && !carried.live_committed
+                        && origin_generation
+                            .is_none_or(|generation| carried.origin_generation == generation)
+                        && carried.text == text
                 })
             })
         });
         if let Some(index) = index {
             self.carried_deferred_stops[index].live_committed = true;
+            true
+        } else {
+            false
         }
+    }
+
+    /// Reconcile carried stops for `session` with committed user messages from
+    /// a reopened baseline (cached history or a history snapshot, in
+    /// chronological source order).
+    ///
+    /// Matches the durable delivery/operation identity first, then the sent
+    /// text only for messages after the stop's baseline and never for an older
+    /// identical message that was already visible when the stop was carried.
+    pub(crate) fn reconcile_carried_stops_with_messages(
+        &mut self,
+        session: &SessionRef,
+        messages: &[ConversationMessage],
+    ) -> bool {
+        let mut used: Vec<&str> = Vec::new();
+        let mut changed = false;
+        for index in 0..self.carried_deferred_stops.len() {
+            let (client_id, operation_id, text, baseline_tail, known_user_ids) = {
+                let carried = &self.carried_deferred_stops[index];
+                if carried.session != *session || carried.live_committed {
+                    continue;
+                }
+                (
+                    carried.client_id.clone(),
+                    carried.operation_id.clone(),
+                    carried.text.clone(),
+                    carried.baseline_tail.clone(),
+                    carried.known_user_ids.clone(),
+                )
+            };
+            let by_id = messages.iter().rev().find(|message| {
+                message.role == crate::conversation::MessageRole::User
+                    && !used.contains(&message.message_id.as_str())
+                    && message.delivery_id.as_deref().is_some_and(|id| {
+                        id == client_id.as_str() || operation_id.as_deref() == Some(id)
+                    })
+            });
+            let matched = by_id.or_else(|| {
+                let start = baseline_tail
+                    .as_deref()
+                    .and_then(|tail| {
+                        messages
+                            .iter()
+                            .position(|message| message.message_id == tail)
+                    })
+                    .map_or(0, |position| position + 1);
+                messages[start..].iter().rev().find(|message| {
+                    message.role == crate::conversation::MessageRole::User
+                        && !used.contains(&message.message_id.as_str())
+                        && !known_user_ids.iter().any(|id| id == &message.message_id)
+                        && !text.is_empty()
+                        && message_text_block(message) == Some(text.as_str())
+                })
+            });
+            if let Some(message) = matched {
+                used.push(message.message_id.as_str());
+                self.carried_deferred_stops[index].live_committed = true;
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Claim the carried stop that belongs to one submitting send proof.
@@ -1839,6 +2046,15 @@ impl ConversationStore {
         client_id: Option<&str>,
         operation_id: Option<&str>,
     ) -> bool {
+        self.take_carried_deferred_stop_matching(session, client_id, operation_id)
+    }
+
+    fn take_carried_deferred_stop_matching(
+        &mut self,
+        session: &SessionRef,
+        client_id: Option<&str>,
+        operation_id: Option<&str>,
+    ) -> bool {
         let Some(index) = self.carried_deferred_stops.iter().position(|carried| {
             carried.session == *session
                 && match (client_id, operation_id) {
@@ -1849,6 +2065,13 @@ impl ConversationStore {
         }) else {
             return false;
         };
+        let stop_dispatched = self.carried_deferred_stops[index].stop_dispatched;
+        if stop_dispatched {
+            // Keep the live-commit proof until the command lane settles; this
+            // entry is no longer an armed stop and is evicted before armed
+            // entries if the buffer reaches capacity.
+            return false;
+        }
         self.carried_deferred_stops.remove(index);
         if self.session.as_ref() == Some(session) {
             if self.interrupting {
@@ -1857,6 +2080,71 @@ impl ConversationStore {
             self.begin_interrupt();
         }
         true
+    }
+
+    /// Claim a carried deferred stop proved by a live commit that arrived on
+    /// the reopened conversation before its command lane settled.
+    ///
+    /// The live event lane already proved the submission, so the armed stop
+    /// must not wait for a receipt that may be delayed or never arrive. The
+    /// entry stays as proof (marked `stop_dispatched`) until a command-lane
+    /// outcome consumes it, so that outcome converges instead of reporting a
+    /// failed send and no second interrupt can be dispatched.
+    pub(crate) fn claim_live_committed_carried_stop_for_current(&mut self) -> bool {
+        let Some(session) = self.session.clone() else {
+            return false;
+        };
+        if self.interrupting {
+            return false;
+        }
+        let Some(index) = self.carried_deferred_stops.iter().position(|carried| {
+            carried.session == session && carried.live_committed && !carried.stop_dispatched
+        }) else {
+            return false;
+        };
+        self.carried_deferred_stops[index].stop_dispatched = true;
+        self.begin_interrupt();
+        true
+    }
+
+    /// Consume a carried stop whose live commit already proved its submission,
+    /// returning `Some(true)` when the stop still needs an interrupt RPC and
+    /// `Some(false)` when a live commit on the reopened conversation already
+    /// dispatched it. `None` means the proof does not belong to this send.
+    pub(crate) fn converge_live_committed_carried_stop(
+        &mut self,
+        session: &SessionRef,
+        client_id: Option<&str>,
+        operation_id: Option<&str>,
+        consume_dispatched: bool,
+    ) -> Option<bool> {
+        let index = self.carried_deferred_stops.iter().position(|carried| {
+            carried.session == *session
+                && carried.live_committed
+                && match (client_id, operation_id) {
+                    (Some(client), _) => carried.client_id == client,
+                    (None, Some(operation)) => carried.operation_id.as_deref() == Some(operation),
+                    (None, None) => false,
+                }
+        })?;
+        let stop_dispatched = self.carried_deferred_stops[index].stop_dispatched;
+        if stop_dispatched {
+            // Remove the settled entry once the command lane itself has
+            // converged; non-proving recovery calls pass `false` so a later
+            // command-lane failure still converges.
+            if consume_dispatched {
+                self.carried_deferred_stops.remove(index);
+            }
+            return Some(false);
+        }
+        self.carried_deferred_stops.remove(index);
+        if self.session.as_ref() == Some(session) {
+            if self.interrupting {
+                return Some(false);
+            }
+            self.begin_interrupt();
+        }
+        Some(true)
     }
 
     /// Drop a carried stop whose send proof failed before admission, so a late
@@ -1868,12 +2156,15 @@ impl ConversationStore {
         operation_id: Option<&str>,
     ) {
         self.carried_deferred_stops.retain(|carried| {
-            !(carried.session == *session
-                && match (client_id, operation_id) {
-                    (Some(client), _) => carried.client_id == client,
-                    (None, Some(operation)) => carried.operation_id.as_deref() == Some(operation),
-                    (None, None) => false,
-                })
+            carried.stop_dispatched
+                || !(carried.session == *session
+                    && match (client_id, operation_id) {
+                        (Some(client), _) => carried.client_id == client,
+                        (None, Some(operation)) => {
+                            carried.operation_id.as_deref() == Some(operation)
+                        }
+                        (None, None) => false,
+                    })
         });
     }
 
@@ -1942,6 +2233,11 @@ impl ConversationStore {
         true
     }
 
+    /// Finish a stop RPC.
+    ///
+    /// The stop receipt becomes the most recent command and replaces the
+    /// command banner, including a prior send's `reply_error`; the send's
+    /// confirmation and read error stay on the retained-operation projection.
     pub(crate) fn finish_interrupt(&mut self, handle: &CommandHandle) {
         self.interrupting = false;
         self.apply_command_receipt(handle);
@@ -6606,6 +6902,53 @@ mod tests {
         );
         assert!(store.interrupting);
         assert_eq!(store.command_status(), AppCommandStatus::Submitted);
+    }
+
+    #[test]
+    fn a_reopened_baseline_proves_a_carried_stop_only_from_a_newer_commit() {
+        let mut store = opened();
+        let submitting = session();
+        let other = SessionRef::new("host", "other");
+        store.apply_event(&conversation(ViewUpdate::Message {
+            message: message("m-old", "work", MessageRole::User, 10),
+            origin: None,
+            preview_prefix: None,
+        }));
+        let client_id = store.begin_send("work", 20, AppDeliveryChoice::Send);
+        assert!(!store.request_interrupt());
+        store.open(&other);
+        store.open(&submitting);
+        assert!(store.sends.is_empty());
+        let stale_generation = store.carried_deferred_stops[0]
+            .origin_generation
+            .wrapping_sub(1);
+        assert!(
+            !store.mark_carried_live_commit_for_session(
+                &submitting,
+                Some(stale_generation),
+                None,
+                Some("work"),
+            ),
+            "a live commit from a stale observation generation must not prove the carried stop"
+        );
+
+        // Reopening with only the older identical message must not prove the
+        // in-flight send.
+        store.apply_cached_history(&[message("m-old", "work", MessageRole::User, 10)]);
+        assert!(
+            !store.converge_send_after_live_commit(&client_id),
+            "an older identical message must not prove the in-flight send"
+        );
+
+        // A commit after the carried baseline proves it.
+        store.apply_cached_history(&[
+            message("m-old", "work", MessageRole::User, 10),
+            message("m-new", "work", MessageRole::User, 20),
+        ]);
+        assert!(
+            store.converge_send_after_live_commit(&client_id),
+            "a newer committed message must prove the carried send"
+        );
     }
 
     #[test]

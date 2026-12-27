@@ -1502,6 +1502,128 @@ fn approval_and_question_reservations_are_single_use() {
 }
 
 #[test]
+fn native_resolution_closes_approval_and_question_admission() {
+    let (_dir, store) = store();
+    instance(&store);
+    let now = now_unix_ms();
+    let approval_request = ApprovalRequest {
+        native_id: "native-approval".into(),
+        session: NativeSessionId("native-session".into()),
+        turn: None,
+        tool_name: "bash".into(),
+        call_id: "call".into(),
+        reason: "test".into(),
+        version: 1,
+        expires_at_unix_ms: now + 60_000,
+        native_guard: "guard".into(),
+    };
+    let approval = store
+        .alias_approval(
+            authority(),
+            "reg-1",
+            "inc-1",
+            "public-session",
+            &approval_request,
+        )
+        .expect("approval alias");
+    store
+        .complete_approval(authority(), &approval.public_id, "resolved")
+        .expect("native approval resolution");
+    let approval_entry = NewJournal {
+        grant_id: "grant-1",
+        operation_id: "op-stale-approval",
+        digest: "digest",
+        kind: "approve",
+        instance_public: None,
+        public_session: None,
+        incarnation: None,
+    };
+    assert!(
+        matches!(
+            store
+                .admit_approval(
+                    authority(),
+                    &approval_entry,
+                    &approval.public_id,
+                    "approve",
+                    now
+                )
+                .expect("admit approval"),
+            ApprovalAdmission::AlreadyResolved
+        ),
+        "a natively resolved approval must not reserve a new decision"
+    );
+    assert_eq!(
+        store
+            .approval_by_public(authority(), &approval.public_id)
+            .expect("row")
+            .expect("row")
+            .decision,
+        None,
+        "a refused stale decision must not write a decision"
+    );
+
+    let question_request = QuestionRequest {
+        native_id: "native-question".into(),
+        session: NativeSessionId("native-session".into()),
+        turn: None,
+        prompt: "prompt".into(),
+        options: vec![QuestionOption {
+            id: "a".into(),
+            label: "A".into(),
+        }],
+        allows_free_text: false,
+        answers: Some(1),
+        version: 1,
+        expires_at_unix_ms: now + 60_000,
+        native_guard: "guard".into(),
+    };
+    let question = store
+        .alias_question(
+            authority(),
+            "reg-1",
+            "inc-1",
+            "public-session",
+            &question_request,
+        )
+        .expect("question alias");
+    store
+        .complete_question(authority(), &question.public_id, "resolved")
+        .expect("native question resolution");
+    let question_entry = NewJournal {
+        grant_id: "grant-1",
+        operation_id: "op-stale-answer",
+        digest: "digest",
+        kind: "answer_question",
+        instance_public: None,
+        public_session: None,
+        incarnation: None,
+    };
+    assert!(
+        matches!(
+            store
+                .admit_answer(authority(), &question_entry, &question.public_id, now)
+                .expect("admit question"),
+            Admission::DecisionTaken
+        ),
+        "a natively resolved question must not reserve a new answer"
+    );
+    let row = store
+        .question_by_public(authority(), &question.public_id)
+        .expect("row")
+        .expect("row");
+    assert!(
+        !row.answered,
+        "a refused stale answer must not set answered"
+    );
+    assert_eq!(
+        row.outcome.as_deref(),
+        Some("resolved"),
+        "a refused stale answer must preserve the native resolution"
+    );
+}
+
+#[test]
 fn restart_recovery_releases_admitted_approval_and_question_reservations() {
     let (_dir, store) = store();
     instance(&store);

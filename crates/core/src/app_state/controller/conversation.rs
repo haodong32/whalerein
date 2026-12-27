@@ -259,6 +259,11 @@ impl AppController {
                 .set_scope(&session.host_id, Some(&session.session_id));
             state.conversation.generation()
         });
+        // A carried stop already proved by a live commit (before the switch or
+        // while another conversation was current) can dispatch as soon as its
+        // submitting conversation reopens, without waiting for the baseline or
+        // the command lane.
+        self.claim_reopened_carried_stop(session, generation);
         let key = session.key();
         let (title, agent_name, agent_origin, seen_at, running) = {
             let state = self.shared.state.lock().expect("app state");
@@ -318,6 +323,7 @@ impl AppController {
                     .update_conversation_quiet(generation, session, |conv| {
                         conv.apply_cached_history(&messages);
                     });
+                self.claim_reopened_carried_stop(session, generation);
             }
         }
         let capabilities = self
@@ -442,6 +448,7 @@ impl AppController {
             .update_conversation_quiet(generation, &session, |conv| {
                 conv.apply_cached_history(&messages);
             });
+        self.claim_reopened_carried_stop(&session, generation);
         Ok(())
     }
 
@@ -467,7 +474,8 @@ impl AppController {
         else {
             return Ok(());
         };
-        self.apply_send_follow(&session, generation, result).await
+        self.apply_send_follow(&session, Some(generation), result)
+            .await
     }
 
     /// Retry only the reply-content read for a settled send.
@@ -492,7 +500,8 @@ impl AppController {
         else {
             return Ok(());
         };
-        self.apply_send_follow(&session, generation, result).await
+        self.apply_send_follow(&session, Some(generation), result)
+            .await
     }
 
     /// Recover one retained send under its original identity.
@@ -550,8 +559,12 @@ impl AppController {
             .map(|(_, generation)| *generation);
         self.shared
             .update(|state| state.shell.apply_operation(view));
-        if let Some(generation) = open_generation {
-            self.apply_send_follow(&session, generation, result).await
+        if open_generation.is_some() || follow {
+            // A follow-up proof for a conversation that is not open may still
+            // claim a stop carried for its submitting session; `None` forbids
+            // settling whichever conversation happens to be open now.
+            self.apply_send_follow(&session, open_generation, result)
+                .await
         } else {
             Ok(())
         }
@@ -614,10 +627,14 @@ impl AppController {
     /// Recovery can be the first proof that the Host accepted a send the user
     /// had already asked to stop. The deferred stop belongs to the accepted
     /// submission, so it is dispatched once the recovered receipt is applied.
+    /// `generation` is `Some` only when the submitting conversation was open
+    /// when recovery began; `None` means the proof may only claim a carried
+    /// stop for its submitting session, never settle a conversation opened
+    /// later.
     pub(super) async fn apply_send_follow(
         &self,
         session: &SessionRef,
-        generation: u64,
+        generation: Option<u64>,
         result: SendFollowResult,
     ) -> AppResult<()> {
         let accepted = result.receipt.as_ref().is_some_and(|receipt| {
@@ -626,26 +643,56 @@ impl AppController {
                 AppCommandStatus::Accepted | AppCommandStatus::Settled
             )
         });
+        let rejected = result.receipt.as_ref().is_some_and(|receipt| {
+            matches!(command_status(receipt.status), AppCommandStatus::Rejected)
+        });
+        let committed_reply = matches!(
+            result.reply.as_ref(),
+            Some(crate::api::SendReply::Committed { .. })
+        ) || result.message.is_some();
+        // A canonical committed reply is proof the send committed even when its
+        // command receipt is still unknown. A rejected receipt is
+        // contradictory evidence, so it keeps the failed-send discard rule.
+        let proved = accepted || (committed_reply && !rejected);
         let (settled, snapshots) = self.shared.mutate(|state| {
-            if !state.conversation.is_current(generation, session) {
+            if !generation
+                .is_some_and(|generation| state.conversation.is_current(generation, session))
+            {
                 // The user switched while the recovered receipt was in flight.
                 // A stop carried for the submitting session still owns this
                 // proof; use its current generation when it is open again.
-                if accepted
-                    && state.conversation.take_carried_deferred_stop(
+                let (claimed, live_proved) = if proved {
+                    (
+                        state.conversation.take_carried_deferred_stop(
+                            session,
+                            None,
+                            Some(&result.operation_id),
+                        ),
+                        false,
+                    )
+                } else {
+                    match state.conversation.converge_live_committed_carried_stop(
                         session,
                         None,
                         Some(&result.operation_id),
-                    )
-                {
+                        false,
+                    ) {
+                        Some(dispatch) => (dispatch, true),
+                        None => (false, false),
+                    }
+                };
+                if claimed {
                     let generation = if state.conversation.session() == Some(session) {
                         state.conversation.generation()
                     } else {
-                        generation
+                        generation.unwrap_or_default()
                     };
                     return Some(FollowProofOutcome::Carried { generation });
                 }
-                if !accepted {
+                // A recovery that is not itself proof must not discard a stop
+                // already dispatched from a live commit; its proof still owns
+                // the submitting command lane's outcome.
+                if !proved && !live_proved {
                     state.conversation.discard_carried_deferred_stop(
                         session,
                         None,
@@ -664,6 +711,11 @@ impl AppController {
             } else if let Some(error) = result.read_error.clone() {
                 state.conversation.set_reply_error(error);
             }
+            if committed_reply && !rejected {
+                state
+                    .conversation
+                    .settle_send_from_committed_reply(&result.operation_id);
+            }
             super::sync_conversation_session_list(state, session);
             let command = state.conversation.command_view().clone();
             // Capture the receipt settlement before the claim, because
@@ -676,7 +728,7 @@ impl AppController {
             // transient send row left, so its carried stop is matched by the
             // durable operation identity.
             let claimed = state.conversation.claim_deferred_interrupt()
-                || (accepted
+                || (proved
                     && state.conversation.take_carried_deferred_stop(
                         session,
                         None,
@@ -978,8 +1030,24 @@ impl AppController {
                 let (converged, snapshots) = self.shared.mutate(|state| {
                     if state.conversation.session() != Some(session) {
                         // The user switched while the command lane was in
-                        // flight; a carried stop belongs to this failed proof's
-                        // own conversation, not the newly open one.
+                        // flight. A live commit already proved this submission,
+                        // so a command-lane failure after that proof is not a
+                        // send failure: claim the carried stop and dispatch it
+                        // to the submitting conversation, not the newly open
+                        // one. A live commit seen on the reopened conversation
+                        // may already have dispatched the stop; converge that
+                        // proof too so the failure is not surfaced. Without a
+                        // live proof the failed send cannot consume the arming.
+                        if let Some(dispatch) =
+                            state.conversation.converge_live_committed_carried_stop(
+                                session,
+                                Some(&client_id),
+                                None,
+                                true,
+                            )
+                        {
+                            return Some((dispatch, generation));
+                        }
                         state.conversation.discard_carried_deferred_stop(
                             session,
                             Some(&client_id),
@@ -1192,6 +1260,43 @@ impl AppController {
         generation: u64,
     ) -> AppResult<()> {
         self.run_interrupt_rpc(session, generation).await
+    }
+
+    /// Spawn the interrupt RPC for a carried stop whose proof is already
+    /// claimed. The generation only gates applying the finish to the open
+    /// conversation; the RPC still targets the submitting session.
+    fn spawn_deferred_interrupt(&self, session: &SessionRef, generation: u64) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let controller = AppController {
+            shared: Arc::clone(&self.shared),
+        };
+        let session = session.clone();
+        handle.spawn(async move {
+            let _ = controller
+                .dispatch_deferred_interrupt(&session, generation)
+                .await;
+        });
+    }
+
+    /// Claim a carried stop proved by a reopened conversation's baseline and
+    /// dispatch its interrupt. Returns true when an interrupt RPC was spawned.
+    fn claim_reopened_carried_stop(&self, session: &SessionRef, generation: u64) -> bool {
+        let (claimed, snapshots) = self.shared.mutate(|state| {
+            if !state.conversation.is_current(generation, session) {
+                return false;
+            }
+            state
+                .conversation
+                .claim_live_committed_carried_stop_for_current()
+        });
+        if !claimed {
+            return false;
+        }
+        self.shared.publish(snapshots, Vec::new());
+        self.spawn_deferred_interrupt(session, generation);
+        true
     }
 
     /// Shared RPC/finish half of both the user tap and the deferred dispatch.

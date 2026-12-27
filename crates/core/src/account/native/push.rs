@@ -8,7 +8,9 @@
 //! Every mutation re-reads and re-saves the whole account state under
 //! `account.lock`. A Cloud round trip happens outside that lock; its result is
 //! applied only when the journal revision it was computed from is still current,
-//! so a newer user intent always wins over a stale response.
+//! so a newer user intent always wins over a stale response. A superseded
+//! response still re-arms the current leg for one reconciling round trip,
+//! because the older request may have landed on Cloud after the newer one.
 //!
 //! Tokens never leave this module through a projection: [`PushRegistrationStatus`]
 //! carries presence booleans and a truncated fingerprint only.
@@ -266,8 +268,17 @@ impl PushState {
         self.revision = self.revision.wrapping_add(1);
     }
 
+    /// Drop every desired leg while keeping the journal revision monotone.
+    ///
+    /// A cleared journal can be re-stamped for the same account later. If the
+    /// revision restarted at zero, an in-flight round trip from before the
+    /// clear could alias a new intent's revision and settle it. Callers that
+    /// re-stamp a fresh scope can restore the saved revision before their own
+    /// bump.
     pub(super) fn clear(&mut self) {
+        let revision = self.revision.wrapping_add(1);
         *self = Self::default();
+        self.revision = revision;
     }
 
     fn is_empty(&self) -> bool {
@@ -340,6 +351,18 @@ pub(super) fn account_scope(account: &SignedInAccount) -> String {
         "{}\n{}\n{}",
         account.account.issuer, account.account.subject, account.workspace.id
     )
+}
+
+/// Outcome of applying one Cloud push round trip to the durable journal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Settlement {
+    /// The round trip was applied, was for an already-settled revision, or the
+    /// journal no longer belongs to the account that issued it.
+    Done,
+    /// A newer intent superseded the round trip. Its payload may still have
+    /// landed on Cloud after the newer request, so the caller re-asserts the
+    /// current desired state before returning.
+    Reconcile,
 }
 
 impl AccountClient {
@@ -531,7 +554,7 @@ impl AccountClient {
     pub(crate) fn clear_push_state_local(&self) -> CoreResult<()> {
         let _lock = self.lock_push_state_sync()?;
         let mut state = load_state(&self.secrets)?;
-        if state.push.is_empty() {
+        if state.push.is_empty() && state.push.account_scope.is_none() {
             return Ok(());
         }
         state.push.clear();
@@ -572,7 +595,7 @@ impl AccountClient {
 
     /// Reconcile every pending leg with the Cloud push gateway.
     async fn flush_push_registration(&self, device_id: &str) -> CoreResult<PushRegistrationStatus> {
-        let Some((credential, scope)) = self.push_credential()? else {
+        let Some((_credential, scope)) = self.push_credential()? else {
             return self.push_status();
         };
         let api = self.account_api()?;
@@ -586,64 +609,111 @@ impl AccountClient {
             self.clear_push_state_local()?;
             return self.push_status();
         }
-        if registration.registration_pending {
-            let result = match registration.registration.clone() {
+        // Alert-registration leg. A superseded round trip can land on Cloud
+        // after the newer one; settling it re-arms the current revision and
+        // this loop re-asserts the newest desired state. Reload the active
+        // session credential on each iteration so a re-sign-in or refresh for
+        // the same account never re-sends with a revoked token.
+        while let Some((current_credential, current_scope)) = self.push_credential()? {
+            if current_scope != scope {
+                break;
+            }
+            let journal = load_state(&self.secrets)?.push;
+            if journal.account_scope.as_deref() != Some(scope.as_str()) {
+                break;
+            }
+            if !journal.registration_pending {
+                break;
+            }
+            let revision = journal.revision;
+            let result = match journal.registration.clone() {
                 Some(desired) => {
                     let wire = desired.wire()?;
                     tokio::time::timeout(
                         PUSH_SYNC_TIMEOUT,
-                        api.put_push_token(&credential, device_id, &wire),
+                        api.put_push_token(&current_credential, device_id, &wire),
                     )
                     .await
                     .unwrap_or(Err(AccountError::Timeout))
                 }
                 None => tokio::time::timeout(
                     PUSH_SYNC_TIMEOUT,
-                    api.delete_push_token(&credential, device_id),
+                    api.delete_push_token(&current_credential, device_id),
                 )
                 .await
                 .unwrap_or(Err(AccountError::Timeout)),
             };
-            self.settle_registration(registration.revision, result)
-                .await?;
+            match self.settle_registration(revision, &scope, result).await? {
+                Settlement::Done => break,
+                Settlement::Reconcile => continue,
+            }
         }
 
-        let live = load_state(&self.secrets)?.push;
-        if live.live_activity_pending {
-            let result = match live.live_activity.clone() {
+        // Focused Live Activity leg, with the same ordering guarantee.
+        while let Some((current_credential, current_scope)) = self.push_credential()? {
+            if current_scope != scope {
+                break;
+            }
+            let journal = load_state(&self.secrets)?.push;
+            if journal.account_scope.as_deref() != Some(scope.as_str()) {
+                break;
+            }
+            if !journal.live_activity_pending {
+                break;
+            }
+            let revision = journal.revision;
+            let result = match journal.live_activity.clone() {
                 Some(binding) => {
                     let wire = binding.wire();
                     tokio::time::timeout(
                         PUSH_SYNC_TIMEOUT,
-                        api.put_live_activity(&credential, device_id, &wire),
+                        api.put_live_activity(&current_credential, device_id, &wire),
                     )
                     .await
                     .unwrap_or(Err(AccountError::Timeout))
                 }
                 None => tokio::time::timeout(
                     PUSH_SYNC_TIMEOUT,
-                    api.delete_live_activity(&credential, device_id),
+                    api.delete_live_activity(&current_credential, device_id),
                 )
                 .await
                 .unwrap_or(Err(AccountError::Timeout)),
             };
-            self.settle_live_activity(live.revision, result).await?;
+            match self.settle_live_activity(revision, &scope, result).await? {
+                Settlement::Done => break,
+                Settlement::Reconcile => continue,
+            }
         }
 
         self.push_status()
     }
 
     /// Apply one push-registration result to the journal revision it was
-    /// computed from. A newer intent supersedes the result.
+    /// computed from.
+    ///
+    /// A result computed from a superseded revision never settles the current
+    /// intent. The older request may still have landed on Cloud after the
+    /// newer one, so the current alert leg is re-armed and the caller
+    /// re-asserts the newest desired state. A journal dropped or re-stamped for
+    /// another account is never re-armed from an old round trip.
     async fn settle_registration(
         &self,
         revision: u64,
+        scope: &str,
         result: Result<(), AccountError>,
-    ) -> CoreResult<()> {
+    ) -> CoreResult<Settlement> {
         let _lock = self.lock("account.lock").await?;
         let mut state = load_state(&self.secrets)?;
-        if state.push.revision != revision || !state.push.registration_pending {
-            return Ok(());
+        if state.push.account_scope.as_deref() != Some(scope) {
+            return Ok(Settlement::Done);
+        }
+        if state.push.revision != revision {
+            state.push.registration_pending = true;
+            self.save(&state)?;
+            return Ok(Settlement::Reconcile);
+        }
+        if !state.push.registration_pending {
+            return Ok(Settlement::Done);
         }
         match result {
             Ok(()) => {
@@ -669,20 +739,30 @@ impl AccountClient {
                 state.push.registration_error = Some(sync_error_code(&error).to_owned());
             }
         }
-        self.save(&state)
+        self.save(&state)?;
+        Ok(Settlement::Done)
     }
 
     /// Apply one Live Activity result to the journal revision it was computed
-    /// from.
+    /// from, re-arming a superseded leg for reconciliation like the alert leg.
     async fn settle_live_activity(
         &self,
         revision: u64,
+        scope: &str,
         result: Result<(), AccountError>,
-    ) -> CoreResult<()> {
+    ) -> CoreResult<Settlement> {
         let _lock = self.lock("account.lock").await?;
         let mut state = load_state(&self.secrets)?;
-        if state.push.revision != revision || !state.push.live_activity_pending {
-            return Ok(());
+        if state.push.account_scope.as_deref() != Some(scope) {
+            return Ok(Settlement::Done);
+        }
+        if state.push.revision != revision {
+            state.push.live_activity_pending = true;
+            self.save(&state)?;
+            return Ok(Settlement::Reconcile);
+        }
+        if !state.push.live_activity_pending {
+            return Ok(Settlement::Done);
         }
         match result {
             Ok(()) => {
@@ -705,7 +785,8 @@ impl AccountClient {
                 state.push.live_activity_error = Some(sync_error_code(&error).to_owned());
             }
         }
-        self.save(&state)
+        self.save(&state)?;
+        Ok(Settlement::Done)
     }
 
     /// Synchronous best-effort journal lock for identity-reset paths that are
@@ -752,7 +833,7 @@ pub(crate) fn clear_push_state_now(
         return Ok(());
     };
     let mut state = load_state(secrets)?;
-    if state.push.is_empty() {
+    if state.push.is_empty() && state.push.account_scope.is_none() {
         return Ok(());
     }
     state.push.clear();
@@ -1211,7 +1292,15 @@ mod tests {
         let newer_revision = load_state(&secrets).unwrap().push.revision;
         assert_ne!(revision, newer_revision);
 
-        client.settle_registration(revision, Ok(())).await.unwrap();
+        let outcome = client
+            .settle_registration(revision, &scope(&client), Ok(()))
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            Settlement::Reconcile,
+            "a stale settlement must ask the caller to re-assert the newer intent"
+        );
         let state = load_state(&secrets).unwrap().push;
         assert!(
             state.registration_pending,
@@ -1739,5 +1828,468 @@ mod tests {
             requests.lock().unwrap().is_empty(),
             "re-sign-in to a different account must not send live-activity DELETE to the wrong account"
         );
+    }
+
+    /// A slower, older registration round trip that lands on Cloud after a
+    /// newer one must not leave Cloud holding the older desired token while the
+    /// local journal reports the newer token as confirmed.
+    ///
+    /// The mock uses an async handler: blocking a runtime worker on the older
+    /// request can strand the woken task on that worker's local queue.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_superseded_registration_round_trip_does_not_leave_the_newer_token_unconfirmed() {
+        let token_a = token("aa");
+        let token_b = token("bb");
+        let last_token = Arc::new(std::sync::Mutex::new(None::<String>));
+        let last_for_server = Arc::clone(&last_token);
+        let a_in_flight = Arc::new(tokio::sync::Notify::new());
+        let a_in_flight_for_server = Arc::clone(&a_in_flight);
+        let release_a = Arc::new(tokio::sync::Notify::new());
+        let release_a_for_server = Arc::clone(&release_a);
+        let token_a_for_server = token_a.clone();
+        let server = MockServer::start_async(Arc::new(move |request| {
+            let last = Arc::clone(&last_for_server);
+            let a_in_flight = Arc::clone(&a_in_flight_for_server);
+            let release_a = Arc::clone(&release_a_for_server);
+            let token_a = token_a_for_server.clone();
+            Box::pin(async move {
+                if request.method == "PUT" && request.path.ends_with("/push-token") {
+                    let body: serde_json::Value =
+                        serde_json::from_slice(&request.body).unwrap_or_default();
+                    let token = body["deviceToken"].as_str().unwrap_or("").to_owned();
+                    if token == token_a {
+                        // Hold the older request's application until the newer
+                        // registration has already been applied and answered.
+                        a_in_flight.notify_one();
+                        release_a.notified().await;
+                    }
+                    *last.lock().expect("last token") = Some(token);
+                }
+                MockResponse::empty(204)
+            })
+        }))
+        .await;
+        let root = tempfile::tempdir().unwrap();
+        let (client, _secrets) = client_with_state(root.path(), &server).await;
+        let client = Arc::new(client);
+
+        let first = {
+            let client = Arc::clone(&client);
+            let token = token_a.clone();
+            tokio::spawn(async move {
+                client
+                    .set_push_registration("device-1", Some(push_input(&token)))
+                    .await
+            })
+        };
+        a_in_flight.notified().await;
+
+        let newer = client
+            .set_push_registration("device-1", Some(push_input(&token_b)))
+            .await
+            .unwrap();
+        assert!(newer.registration_ready, "the newer registration confirms");
+
+        release_a.notify_one();
+        let _ = first.await.expect("join first");
+
+        assert_eq!(
+            last_token.lock().expect("last token").as_deref(),
+            Some(token_b.as_str()),
+            "the Cloud registration must hold the newest desired token after an older round trip lands"
+        );
+        let status = client.push_status().unwrap();
+        assert!(
+            status.registration_ready,
+            "local readiness must still match the newest confirmed registration"
+        );
+        assert_eq!(
+            status
+                .registration
+                .map(|registration| registration.device_token_fingerprint),
+            Some(token_fingerprint(&token_b))
+        );
+    }
+
+    /// The focused Live Activity leg has the same round-trip ordering hazard:
+    /// an older token rotation that lands after a newer one must not leave
+    /// Cloud holding the older activity binding.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_superseded_live_activity_round_trip_does_not_leave_the_newer_binding() {
+        let token_a = token("a1");
+        let token_b = token("b2");
+        let route_a = "a".repeat(32);
+        let route_b = "b".repeat(32);
+        let last_token = Arc::new(std::sync::Mutex::new(None::<String>));
+        let last_for_server = Arc::clone(&last_token);
+        let a_in_flight = Arc::new(tokio::sync::Notify::new());
+        let a_in_flight_for_server = Arc::clone(&a_in_flight);
+        let release_a = Arc::new(tokio::sync::Notify::new());
+        let release_a_for_server = Arc::clone(&release_a);
+        let token_a_for_server = token_a.clone();
+        let server = MockServer::start_async(Arc::new(move |request| {
+            let last = Arc::clone(&last_for_server);
+            let a_in_flight = Arc::clone(&a_in_flight_for_server);
+            let release_a = Arc::clone(&release_a_for_server);
+            let token_a = token_a_for_server.clone();
+            Box::pin(async move {
+                if request.method == "PUT" && request.path.ends_with("/live-activity") {
+                    let body: serde_json::Value =
+                        serde_json::from_slice(&request.body).unwrap_or_default();
+                    let token = body["activityToken"].as_str().unwrap_or("").to_owned();
+                    if token == token_a {
+                        a_in_flight.notify_one();
+                        release_a.notified().await;
+                    }
+                    *last.lock().expect("last token") = Some(token);
+                }
+                MockResponse::empty(204)
+            })
+        }))
+        .await;
+        let root = tempfile::tempdir().unwrap();
+        let (client, _secrets) = client_with_state(root.path(), &server).await;
+        let client = Arc::new(client);
+        let binding_a = LiveActivityRegistrationInput {
+            host_id: "host-1".to_owned(),
+            route_key: route_a.clone(),
+            activity_token: Some(token_a.clone()),
+            started_at_unix_ms: 1_000,
+        };
+        let binding_b = LiveActivityRegistrationInput {
+            host_id: "host-1".to_owned(),
+            route_key: route_b.clone(),
+            activity_token: Some(token_b.clone()),
+            started_at_unix_ms: 1_000,
+        };
+
+        let first = {
+            let client = Arc::clone(&client);
+            tokio::spawn(async move {
+                client
+                    .set_live_activity_registration("device-1", "", Some(binding_a))
+                    .await
+            })
+        };
+        a_in_flight.notified().await;
+
+        let newer = client
+            .set_live_activity_registration("device-1", "", Some(binding_b))
+            .await
+            .unwrap();
+        assert_eq!(
+            newer
+                .live_activity
+                .as_ref()
+                .map(|binding| binding.route_key.as_str()),
+            Some(route_b.as_str()),
+            "the newer binding confirms locally"
+        );
+
+        release_a.notify_one();
+        let _ = first.await.expect("join first");
+
+        assert_eq!(
+            last_token.lock().expect("last token").as_deref(),
+            Some(token_b.as_str()),
+            "Cloud must hold the newest focused activity after an older round trip lands"
+        );
+        let status = client.push_status().unwrap();
+        assert!(!status.sync_pending);
+        assert!(status.last_error_code.is_none());
+        assert_eq!(
+            status
+                .live_activity
+                .map(|binding| binding.route_key)
+                .as_deref(),
+            Some(route_b.as_str())
+        );
+    }
+
+    /// A journal clear during an older registration round trip must not let
+    /// that round trip alias a later same-account intent's revision.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_cleared_registration_journal_revision_cannot_alias_a_later_intent() {
+        let token_a = token("a3");
+        let token_b = token("b4");
+        let last_token = Arc::new(std::sync::Mutex::new(None::<String>));
+        let last_for_server = Arc::clone(&last_token);
+        let a_in_flight = Arc::new(tokio::sync::Notify::new());
+        let a_in_flight_for_server = Arc::clone(&a_in_flight);
+        let release_a = Arc::new(tokio::sync::Notify::new());
+        let release_a_for_server = Arc::clone(&release_a);
+        let token_a_for_server = token_a.clone();
+        let server = MockServer::start_async(Arc::new(move |request| {
+            let last = Arc::clone(&last_for_server);
+            let a_in_flight = Arc::clone(&a_in_flight_for_server);
+            let release_a = Arc::clone(&release_a_for_server);
+            let token_a = token_a_for_server.clone();
+            Box::pin(async move {
+                if request.method == "PUT" && request.path.ends_with("/push-token") {
+                    let body: serde_json::Value =
+                        serde_json::from_slice(&request.body).unwrap_or_default();
+                    let token = body["deviceToken"].as_str().unwrap_or("").to_owned();
+                    if token == token_a {
+                        a_in_flight.notify_one();
+                        release_a.notified().await;
+                    }
+                    *last.lock().expect("last token") = Some(token);
+                }
+                MockResponse::empty(204)
+            })
+        }))
+        .await;
+        let root = tempfile::tempdir().unwrap();
+        let (client, _secrets) = client_with_state(root.path(), &server).await;
+        let client = Arc::new(client);
+
+        let first = {
+            let client = Arc::clone(&client);
+            let token = token_a.clone();
+            tokio::spawn(async move {
+                client
+                    .set_push_registration("device-1", Some(push_input(&token)))
+                    .await
+            })
+        };
+        a_in_flight.notified().await;
+
+        // An identity transition drops the local journal while A's round trip
+        // is still in flight. Its revision must stay monotone so the later
+        // same-account intent cannot reuse A's revision.
+        client.clear_push_state_local().unwrap();
+        let newer = client
+            .set_push_registration("device-1", Some(push_input(&token_b)))
+            .await
+            .unwrap();
+        assert!(newer.registration_ready, "the newer registration confirms");
+
+        release_a.notify_one();
+        let _ = first.await.expect("join first");
+
+        assert_eq!(
+            last_token.lock().expect("last token").as_deref(),
+            Some(token_b.as_str()),
+            "the cleared journal's old round trip must be reconciled to the newer token"
+        );
+        let status = client.push_status().unwrap();
+        assert!(status.registration_ready);
+        assert!(!status.sync_pending);
+        assert_eq!(
+            status
+                .registration
+                .map(|registration| registration.device_token_fingerprint),
+            Some(token_fingerprint(&token_b))
+        );
+    }
+
+    /// The focused Live Activity leg must keep its revision monotone across a
+    /// journal clear as well.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_cleared_live_activity_journal_revision_cannot_alias_a_later_intent() {
+        let token_a = token("a5");
+        let token_b = token("b6");
+        let route_a = "c".repeat(32);
+        let route_b = "d".repeat(32);
+        let last_token = Arc::new(std::sync::Mutex::new(None::<String>));
+        let last_for_server = Arc::clone(&last_token);
+        let a_in_flight = Arc::new(tokio::sync::Notify::new());
+        let a_in_flight_for_server = Arc::clone(&a_in_flight);
+        let release_a = Arc::new(tokio::sync::Notify::new());
+        let release_a_for_server = Arc::clone(&release_a);
+        let token_a_for_server = token_a.clone();
+        let server = MockServer::start_async(Arc::new(move |request| {
+            let last = Arc::clone(&last_for_server);
+            let a_in_flight = Arc::clone(&a_in_flight_for_server);
+            let release_a = Arc::clone(&release_a_for_server);
+            let token_a = token_a_for_server.clone();
+            Box::pin(async move {
+                if request.method == "PUT" && request.path.ends_with("/live-activity") {
+                    let body: serde_json::Value =
+                        serde_json::from_slice(&request.body).unwrap_or_default();
+                    let token = body["activityToken"].as_str().unwrap_or("").to_owned();
+                    if token == token_a {
+                        a_in_flight.notify_one();
+                        release_a.notified().await;
+                    }
+                    *last.lock().expect("last token") = Some(token);
+                }
+                MockResponse::empty(204)
+            })
+        }))
+        .await;
+        let root = tempfile::tempdir().unwrap();
+        let (client, _secrets) = client_with_state(root.path(), &server).await;
+        let client = Arc::new(client);
+        let binding_a = LiveActivityRegistrationInput {
+            host_id: "host-1".to_owned(),
+            route_key: route_a.clone(),
+            activity_token: Some(token_a.clone()),
+            started_at_unix_ms: 1_000,
+        };
+        let binding_b = LiveActivityRegistrationInput {
+            host_id: "host-1".to_owned(),
+            route_key: route_b.clone(),
+            activity_token: Some(token_b.clone()),
+            started_at_unix_ms: 1_000,
+        };
+
+        let first = {
+            let client = Arc::clone(&client);
+            tokio::spawn(async move {
+                client
+                    .set_live_activity_registration("device-1", "", Some(binding_a))
+                    .await
+            })
+        };
+        a_in_flight.notified().await;
+
+        client.clear_push_state_local().unwrap();
+        let newer = client
+            .set_live_activity_registration("device-1", "", Some(binding_b))
+            .await
+            .unwrap();
+        assert_eq!(
+            newer
+                .live_activity
+                .as_ref()
+                .map(|binding| binding.route_key.as_str()),
+            Some(route_b.as_str()),
+            "the newer binding confirms locally"
+        );
+
+        release_a.notify_one();
+        let _ = first.await.expect("join first");
+
+        assert_eq!(
+            last_token.lock().expect("last token").as_deref(),
+            Some(token_b.as_str()),
+            "the cleared journal's old Live Activity round trip must be reconciled to the newer binding"
+        );
+        let status = client.push_status().unwrap();
+        assert!(!status.sync_pending);
+        assert!(status.last_error_code.is_none());
+        assert_eq!(
+            status
+                .live_activity
+                .map(|binding| binding.route_key)
+                .as_deref(),
+            Some(route_b.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_reloads_refreshed_session_credential_for_same_account() {
+        let token_a = token("c1");
+        let token_b = token("d2");
+        let a_in_flight = Arc::new(tokio::sync::Notify::new());
+        let release_a = Arc::new(tokio::sync::Notify::new());
+        let old_revoked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let last_token = Arc::new(std::sync::Mutex::new(None::<String>));
+
+        let a_in_flight_for_server = Arc::clone(&a_in_flight);
+        let release_a_for_server = Arc::clone(&release_a);
+        let old_revoked_for_server = Arc::clone(&old_revoked);
+        let last_token_for_server = Arc::clone(&last_token);
+        let token_a_for_server = token_a.clone();
+        let server = MockServer::start_async(Arc::new(move |request| {
+            let a_in_flight = Arc::clone(&a_in_flight_for_server);
+            let release_a = Arc::clone(&release_a_for_server);
+            let old_revoked = Arc::clone(&old_revoked_for_server);
+            let last = Arc::clone(&last_token_for_server);
+            let token_a = token_a_for_server.clone();
+            Box::pin(async move {
+                let auth = request
+                    .headers
+                    .get("authorization")
+                    .map(String::as_str)
+                    .unwrap_or("");
+                if request.method == "PUT" && request.path.ends_with("/push-token") {
+                    let body: serde_json::Value =
+                        serde_json::from_slice(&request.body).unwrap_or_default();
+                    let device_token = body["deviceToken"].as_str().unwrap_or("").to_owned();
+                    if device_token == token_a && auth == "Bearer credential-1" {
+                        a_in_flight.notify_one();
+                        release_a.notified().await;
+                        *last.lock().expect("last token") = Some(device_token);
+                        return MockResponse::empty(204);
+                    }
+                    if old_revoked.load(Ordering::SeqCst) && auth == "Bearer credential-1" {
+                        return MockResponse::json(
+                            401,
+                            &serde_json::json!({"error": "unauthenticated"}),
+                        );
+                    }
+                    *last.lock().expect("last token") = Some(device_token);
+                }
+                MockResponse::empty(204)
+            })
+        }))
+        .await;
+
+        let root = tempfile::tempdir().unwrap();
+        let (client, secrets) = client_with_state(root.path(), &server).await;
+        let client = Arc::new(client);
+
+        let first = {
+            let client = Arc::clone(&client);
+            let input_a = push_input(&token_a);
+            tokio::spawn(async move {
+                client
+                    .set_push_registration("device-1", Some(input_a))
+                    .await
+            })
+        };
+        a_in_flight.notified().await;
+
+        // Same account refreshes/re-signs in with credential-2; credential-1 is
+        // now revoked on Cloud.
+        let mut state = load_state(&secrets).unwrap();
+        state.active.as_mut().unwrap().credential = "credential-2".to_owned();
+        client.save(&state).unwrap();
+        old_revoked.store(true, Ordering::SeqCst);
+
+        let newer = client
+            .set_push_registration("device-1", Some(push_input(&token_b)))
+            .await
+            .unwrap();
+        assert!(newer.registration_ready);
+        assert!(newer.last_error_code.is_none());
+
+        release_a.notify_one();
+        let _ = first.await.expect("join first");
+
+        assert_eq!(
+            last_token.lock().expect("last token").as_deref(),
+            Some(token_b.as_str()),
+            "reconcile must re-assert the newest token using the refreshed credential"
+        );
+        let status = client.push_status().unwrap();
+        assert!(status.registration_ready);
+        assert!(!status.sync_pending);
+        assert!(status.last_error_code.is_none());
+    }
+
+    #[tokio::test]
+    async fn clear_push_state_local_drops_account_scope_when_journal_is_empty() {
+        let server = MockServer::start(Arc::new(|_| MockResponse::empty(204))).await;
+        let root = tempfile::tempdir().unwrap();
+        let (client, secrets) = client_with_state(root.path(), &server).await;
+
+        client
+            .set_push_registration("device-1", Some(push_input(&token("e3"))))
+            .await
+            .unwrap();
+        client
+            .set_push_registration("device-1", None)
+            .await
+            .unwrap();
+        let before = load_state(&secrets).unwrap().push;
+        assert!(before.is_empty());
+        assert!(before.account_scope.is_some());
+
+        client.clear_push_state_local().unwrap();
+        let after = load_state(&secrets).unwrap().push;
+        assert!(after.account_scope.is_none());
     }
 }

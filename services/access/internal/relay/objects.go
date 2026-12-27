@@ -307,6 +307,22 @@ func (s *Service) Fetch(ctx context.Context, req ObjectRequest) (FetchResult, er
 		}
 		return FetchResult{}, ErrForbidden
 	}
+	// A resolved ciphertext is one logical message body; serving an object
+	// larger than the negotiated envelope would hand the receiver a body it
+	// cannot accept. Enforce the same bound on reads as on reservations so a
+	// legacy row or a shrunken profile is refused before any plan or stream.
+	if s.config.EnvelopeBytes > 0 && uint64(object.Length) > s.config.EnvelopeBytes {
+		if s.mode == BackendS3 {
+			recordPlan(false)
+		} else {
+			recordFetch(false)
+		}
+		s.observeRelay(relayScope(object.HostID, object.DeviceID), requestID, object.ObjectID, observation.RelayFetch, observation.OutcomeError, 0)
+		if s.metrics != nil {
+			s.metrics.ObserveAccessStage("relay_fetch", time.Since(started), string(observation.OutcomeError))
+		}
+		return FetchResult{}, fmt.Errorf("%w: object exceeds the transport envelope", ErrTooLarge)
+	}
 	workspace := s.workspaceFor(ctx, object.HostID, object.DeviceID)
 	if s.mode == BackendS3 {
 		if err := s.checkObjectBlock(ctx, workspace); err != nil {

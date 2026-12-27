@@ -86,6 +86,15 @@ final class CloudSignInModel {
     /// True while the system sheet owns the attempt. A completion that races a
     /// local cancellation is ignored instead of completing the old attempt.
     private var isAuthenticationActive = false
+    /// Identity of the system-sheet attempt a completion may settle. A
+    /// cancelled session reports its completion asynchronously and can arrive
+    /// after a newer attempt has opened the sheet; the older token keeps it
+    /// from cancelling or completing the new attempt.
+    private var authenticationAttempt: UInt64 = 0
+    /// OAuth `state` carried by the authorization URL the live system sheet is
+    /// completing. An app-level callback delivered for a different attempt must
+    /// not cancel the live sheet or consume the pending attempt.
+    private var attemptAuthorizationState: String?
 
     init(
         bridge: AppStateBridge,
@@ -168,6 +177,7 @@ final class CloudSignInModel {
         transientPhase = nil
         isAuthenticationActive = false
         authPresented = false
+        attemptAuthorizationState = nil
         signOutErrorCode = nil
         isSigningOut = false
         autoOpenedHostId = nil
@@ -233,6 +243,7 @@ final class CloudSignInModel {
         autoOpenedHostId = nil
         isAuthenticationActive = false
         authPresented = false
+        attemptAuthorizationState = nil
         return true
     }
 
@@ -308,13 +319,20 @@ final class CloudSignInModel {
             transientPhase = .authorizing
             authPresented = true
             isAuthenticationActive = true
+            authenticationAttempt &+= 1
+            let attemptToken = authenticationAttempt
+            attemptAuthorizationState = CloudAuthCallbackState.formValue(named: "state", in: url)
             authenticator.authenticate(
                 url: url,
                 callbackURLScheme: CloudSignInModel.callbackScheme,
                 ephemeral: true
             ) { [weak self] callbackURL, error in
                 Task { @MainActor [weak self] in
-                    await self?.authenticationDidFinish(callbackURL: callbackURL, error: error)
+                    await self?.authenticationDidFinish(
+                        attemptToken: attemptToken,
+                        callbackURL: callbackURL,
+                        error: error
+                    )
                 }
             }
         } catch {
@@ -330,6 +348,7 @@ final class CloudSignInModel {
         guard canCancelSignIn, projection.phase != .signedIn else { return }
         isAuthenticationActive = false
         authPresented = false
+        attemptAuthorizationState = nil
         authenticator.cancel()
         transientPhase = nil
         wasCancelled = true
@@ -342,24 +361,38 @@ final class CloudSignInModel {
     /// the completion handler directly; this path exists for a callback that
     /// arrives through the app URL handler while the attempt is authorizing.
     ///
-    /// Every such Cloud callback is forwarded: Core owns the OAuth `state`
-    /// check and rejects a callback that does not match the pending attempt.
+    /// Only a callback naming the live attempt's OAuth `state` is forwarded;
+    /// a stale or foreign callback must not cancel the sheet the user is
+    /// completing. Core still owns the exchange-time state validation.
     func receiveCallback(_ url: URL) async {
         guard Self.isCloudCallback(url) else { return }
         guard stillCurrent(), transientPhase == .authorizing else { return }
+        guard CloudAuthCallbackState.matches(url, expectedState: attemptAuthorizationState) else {
+            // A stale or foreign callback names a different OAuth state. Core
+            // would reject it, but forwarding it would cancel the live sheet and
+            // consume the callback for the attempt the user is actually
+            // completing; leave the live attempt untouched.
+            return
+        }
         isAuthenticationActive = false
         authenticator.cancel()
         authPresented = false
         await complete(callbackURL: url)
     }
 
-    private func authenticationDidFinish(callbackURL: URL?, error: Error?) async {
-        guard isAuthenticationActive,
+    private func authenticationDidFinish(
+        attemptToken: UInt64,
+        callbackURL: URL?,
+        error: Error?
+    ) async {
+        guard attemptToken == authenticationAttempt,
+              isAuthenticationActive,
               stillCurrent(),
               transientPhase == .authorizing
         else { return }
         isAuthenticationActive = false
         authPresented = false
+        attemptAuthorizationState = nil
         if let error {
             await bridge.cloudAuthCancel()
             guard stillCurrent() else { return }
@@ -383,6 +416,7 @@ final class CloudSignInModel {
 
     private func complete(callbackURL: URL) async {
         guard stillCurrent(), transientPhase == .authorizing else { return }
+        attemptAuthorizationState = nil
         transientPhase = .completing
         do {
             // Core owns lost-exchange recovery when the exchange outcome is

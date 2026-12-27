@@ -490,9 +490,9 @@ impl Core {
         self.ensure_authorized_host(host_id)?;
         let config = self.require_config()?;
         let client = self.account_client(false).await?;
-        let scope = format!("{}\n{host_id}", config.device_id);
-        let key = format!("cloud-revoke:{}", crate::util::sha256_hex(scope.as_bytes()));
-        let operation_id: String = match self.load_cloud_pairing(&key)? {
+        let key = self.cloud_revoke_key(&config.device_id, host_id);
+        let stored: Option<String> = self.load_cloud_pairing(&key)?;
+        let mut operation_id: String = match stored.clone() {
             Some(id) => id,
             None => {
                 let id = Self::new_command_id();
@@ -505,14 +505,42 @@ impl Core {
         struct Revoke<'a> {
             operation_id: &'a str,
         }
-        let outcome: CloudRevocationOutcome = client
-            .post_scoped(
-                &["hosts", host_id, "devices", &config.device_id, "revoke"],
-                &Revoke {
-                    operation_id: &operation_id,
-                },
-            )
-            .await?;
+        let mut outcome: Option<CloudRevocationOutcome> = None;
+        for attempt in 0..2 {
+            let request = client
+                .post_scoped(
+                    &["hosts", host_id, "devices", &config.device_id, "revoke"],
+                    &Revoke {
+                        operation_id: &operation_id,
+                    },
+                )
+                .await;
+            match request {
+                Ok(reply) => {
+                    outcome = Some(reply);
+                    break;
+                }
+                // A persisted operation id can become unusable without a local
+                // key change (for example another profile sharing this client
+                // rotated the installation). Cloud refuses a superseded or
+                // rebound id with `409 intent_conflict`; retire that stale
+                // record and its local state, then open exactly one fresh
+                // operation. A fresh id is never superseded, and a genuine
+                // refusal still surfaces on the retry.
+                Err(CoreError::Conflict(_)) if stored.is_some() && attempt == 0 => {
+                    self.options.secrets.delete(&key)?;
+                    self.options.secrets.delete(&format!("{key}:state"))?;
+                    operation_id = Self::new_command_id();
+                    self.save_cloud_pairing(&key, &operation_id)?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let Some(outcome) = outcome else {
+            return Err(CoreError::Internal(
+                "Cloud revocation intent did not settle".into(),
+            ));
+        };
         if outcome.operation_id.is_empty() {
             return Err(CoreError::Security(
                 "Cloud revocation operation identity is missing".into(),
@@ -538,6 +566,25 @@ impl Core {
         // A removed Host can no longer own the device's focused Live Activity.
         self.clear_push_live_activity_for_host(host_id).await;
         Ok(outcome)
+    }
+
+    /// Storage key for one profile's per-Host Cloud revocation intent.
+    ///
+    /// Cloud treats key rotation as an installation generation boundary: it
+    /// records every accepted per-Host revoke id, registers the ids of the
+    /// revoked rows it clears, and marks all of them superseded, so a
+    /// pre-rotation id is refused with `409 intent_conflict` instead of
+    /// removing the rotated (and re-paired) Host. Binding the stored operation
+    /// id and its local state to the current installation key keeps a true
+    /// retry on the same id while rotation starts a fresh operation.
+    fn cloud_revoke_key(&self, device_id: &str, host_id: &str) -> String {
+        let generation = crate::security::load_device_identity(&self.options.secrets, device_id)
+            .ok()
+            .flatten()
+            .map(|identity| crate::util::sha256_hex(identity.public_key()))
+            .unwrap_or_default();
+        let scope = format!("{device_id}\n{generation}\n{host_id}");
+        format!("cloud-revoke:{}", crate::util::sha256_hex(scope.as_bytes()))
     }
 
     /// List registered client devices in the signed-in Cloud workspace.
@@ -736,11 +783,7 @@ impl Core {
         device_id: &str,
         host_id: &str,
     ) -> CoreResult<Option<CloudRevocationState>> {
-        let scope = format!("{device_id}\n{host_id}");
-        let key = format!(
-            "cloud-revoke:{}:state",
-            crate::util::sha256_hex(scope.as_bytes())
-        );
+        let key = format!("{}:state", self.cloud_revoke_key(device_id, host_id));
         self.load_cloud_pairing(&key)
     }
 

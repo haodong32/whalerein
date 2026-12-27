@@ -248,7 +248,7 @@ impl Store {
         let changed = tx.execute(
             "UPDATE approvals SET decision = ?3, outcome = 'admitted', decided_at = ?4
              WHERE authority = ?1 AND public_id = ?2 AND retired = 0 AND active = 1
-               AND decision IS NULL AND expires_at > ?4",
+               AND decision IS NULL AND outcome IS NULL AND expires_at > ?4",
             params![authority, public_id, decision, now],
         )?;
         if changed == 0 {
@@ -257,7 +257,7 @@ impl Store {
                 .query_row(
                     "SELECT CASE
                          WHEN retired != 0 OR active != 1 THEN 'unavailable'
-                         WHEN decision IS NOT NULL THEN 'resolved'
+                         WHEN decision IS NOT NULL OR outcome IS NOT NULL THEN 'resolved'
                          WHEN expires_at <= ?3 THEN 'expired'
                          ELSE 'unavailable'
                      END FROM approvals WHERE authority = ?1 AND public_id = ?2",
@@ -314,7 +314,7 @@ impl Store {
         let changed = tx.execute(
             "UPDATE questions SET answered_at = ?3, outcome = 'admitted'
              WHERE authority = ?1 AND public_id = ?2 AND retired = 0 AND active = 1
-               AND answered_at IS NULL AND expires_at > ?3",
+               AND answered_at IS NULL AND outcome IS NULL AND expires_at > ?3",
             params![authority, public_id, now],
         )?;
         if changed == 0 {

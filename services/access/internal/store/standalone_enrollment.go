@@ -299,11 +299,15 @@ func (s *Store) StandaloneHostCredential(ctx context.Context, hostID string) (St
 
 // ListStandaloneHosts returns every Host row for the admin plane, ordered by
 // host id so a snapshot is deterministic. It never exposes credential material.
+// DeviceCount counts active device-to-host grants through the canonical
+// grant_authority rule, so a disabled Host (or an unconfirmed pairing) does not
+// report its preserved grants as active while its grants remain unrevoked for a
+// later same-key re-enrollment.
 func (s *Store) ListStandaloneHosts(ctx context.Context) ([]StandaloneHost, error) {
 	rows, err := s.poolQuery(ctx, `
 		SELECT h.host_id, h.display_name, h.fingerprint, h.disabled_at, h.updated_at,
-			(SELECT COUNT(*) FROM grants g
-			 WHERE g.host_id = h.host_id AND g.revoked_at IS NULL)
+			(SELECT COUNT(*) FROM grant_authority g
+			 WHERE g.host_id = h.host_id AND g.active)
 		FROM hosts h
 		ORDER BY h.host_id`)
 	if err != nil {

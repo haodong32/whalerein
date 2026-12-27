@@ -6,7 +6,11 @@
 // request only while the scene is active, update in place for one activation,
 // end with the system dismissal window when the turn reaches a terminal phase,
 // and end everything immediately when the user disables Live Activities or the
-// identity that owned the activity goes away.
+// identity that owned the activity goes away. Focusing a session whose
+// projection is already terminal never starts a card, a privacy change ends the
+// old-attributes card immediately instead of keeping its title in a dismissal
+// window, and an activation the user swiped away stays dismissed even after
+// another session is focused.
 //
 // Phase 3 remote updates: a started activity keeps observing its APNs push
 // token (rotation replaces the Cloud binding), and every end path - including a
@@ -89,6 +93,13 @@ final class SessionLiveActivityCoordinator {
         var pushMode: ActivityPushMode
     }
 
+    /// One activation the user swiped away in the system UI. Kept per route so
+    /// focusing another session cannot resurrect a dismissed card.
+    private struct DismissedActivation: Equatable {
+        let routeKey: String
+        let activationKey: String
+    }
+
     private let provider: any LiveActivityProviding
     private let preferences: NotificationPreferencesStore
     private let metadataStore: NotificationMetadataStore
@@ -104,10 +115,19 @@ final class SessionLiveActivityCoordinator {
     /// `sceneDidBecomeActive()`.
     private var latest: (projection: ActivityProjection, hidesTitle: Bool, remotePushEligible: Bool)?
     private var isForeground = true
-    /// The user dismissed this activation in the system UI; do not resurrect it.
-    private var dismissedActivationKey: String?
+    /// Activations the user dismissed in the system UI; do not resurrect them.
+    /// Bounded so a long-lived process keeps only the most recent dismissals.
+    private var dismissedActivations: [DismissedActivation] = []
+    private static let maximumDismissedActivations = 32
     /// This activation already ended with a terminal phase.
     private var endedActivationKey: String?
+    /// Serializes the async entry points that mutate focus and activity state.
+    /// Each of them suspends on ActivityKit calls; without this gate an
+    /// overlapping foreground replay, identity reset, disable or system-state
+    /// reconciliation can interleave and start a second activity, leave an
+    /// identity's card behind, or clear a focus the newer entry just started.
+    private var applyIsHeld = false
+    private var applyWaiters: [CheckedContinuation<Void, Never>] = []
 
     init(
         provider: any LiveActivityProviding,
@@ -179,9 +199,32 @@ final class SessionLiveActivityCoordinator {
         hidesTitleOnLockScreen: Bool,
         remotePushEligible: Bool = false
     ) async {
+        await acquireApply()
+        defer { releaseApply() }
+        await applyProjection(
+            projection: projection,
+            hidesTitleOnLockScreen: hidesTitleOnLockScreen,
+            remotePushEligible: remotePushEligible
+        )
+    }
+
+    private func applyProjection(
+        projection: ActivityProjection?,
+        hidesTitleOnLockScreen: Bool,
+        remotePushEligible: Bool
+    ) async {
         guard let projection else {
             latest = nil
-            await endTracked(immediate: false, outcome: "projection_cleared")
+            // Closing the conversation and enabling the privacy switch can
+            // coalesce into one update: the old title must not remain for the
+            // graceful dismissal window.
+            let privacyChanged = tracked.map {
+                $0.hidesTitle != hidesTitleOnLockScreen
+            } ?? false
+            await endTracked(
+                immediate: privacyChanged,
+                outcome: privacyChanged ? "privacy_changed" : "projection_cleared"
+            )
             return
         }
         latest = (projection, hidesTitleOnLockScreen, remotePushEligible)
@@ -190,12 +233,16 @@ final class SessionLiveActivityCoordinator {
 
     /// Background entry: no new request may be issued from here on.
     func sceneDidLeaveForeground() async {
+        await acquireApply()
+        defer { releaseApply() }
         isForeground = false
     }
 
     /// Foreground return: replay the newest projection, which issues a request
     /// that was deferred while backgrounded.
     func sceneDidBecomeActive() async {
+        await acquireApply()
+        defer { releaseApply() }
         isForeground = true
         await applyLatest()
     }
@@ -205,11 +252,13 @@ final class SessionLiveActivityCoordinator {
     /// being revived. The push-token observation is cancelled and the Cloud
     /// binding is deleted, exactly like an explicit end.
     func reconcileSystemState() async {
+        await acquireApply()
+        defer { releaseApply() }
         guard let tracked else { return }
         let activeIds = await provider.activeActivityIds()
         guard !activeIds.contains(tracked.activityId) else { return }
         provider.cancelPushTokenObservation(activityId: tracked.activityId)
-        dismissedActivationKey = tracked.activationKey
+        rememberDismissed(routeKey: tracked.routeKey, activationKey: tracked.activationKey)
         self.tracked = nil
         notifyUnbound(tracked)
         logEvent(
@@ -224,6 +273,13 @@ final class SessionLiveActivityCoordinator {
     /// User disabled Live Activities: remove every activity now, including the
     /// previous focus.
     func disable() async {
+        await acquireApply()
+        defer { releaseApply() }
+        await disableLocked()
+    }
+
+    /// `disable()` body; callers already hold the apply gate.
+    private func disableLocked() async {
         let hadTracked = tracked != nil
         let previous = tracked
         if let previous {
@@ -235,7 +291,7 @@ final class SessionLiveActivityCoordinator {
         }
         tracked = nil
         endedActivationKey = nil
-        dismissedActivationKey = nil
+        dismissedActivations.removeAll()
         if hadTracked {
             logEvent("liveActivity.ended", routeKey: nil, fields: ["outcome": "disabled"])
         }
@@ -246,6 +302,8 @@ final class SessionLiveActivityCoordinator {
     /// caller already cleared the device's Cloud push registration, so teardown
     /// cannot race a redundant unbind against a new identity's bridge.
     func clearForIdentityReset(notifyUnbound: Bool = true) async {
+        await acquireApply()
+        defer { releaseApply() }
         let previous = tracked
         if let previous {
             provider.cancelPushTokenObservation(activityId: previous.activityId)
@@ -257,19 +315,38 @@ final class SessionLiveActivityCoordinator {
         tracked = nil
         latest = nil
         endedActivationKey = nil
-        dismissedActivationKey = nil
+        dismissedActivations.removeAll()
         isForeground = true
         logEvent("liveActivity.ended", routeKey: nil, fields: ["outcome": "identity_reset"])
     }
 
     // MARK: - Core application
 
+    /// FIFO async gate for the state-mutating entry points. Held across every
+    /// provider await, so a later entry sees the state the previous one left
+    /// behind instead of interleaving with its start/end/update calls.
+    private func acquireApply() async {
+        if !applyIsHeld {
+            applyIsHeld = true
+            return
+        }
+        await withCheckedContinuation { applyWaiters.append($0) }
+    }
+
+    private func releaseApply() {
+        if applyWaiters.isEmpty {
+            applyIsHeld = false
+        } else {
+            applyWaiters.removeFirst().resume()
+        }
+    }
+
     private func applyLatest() async {
         guard let latest else { return }
         let projection = latest.projection
 
         guard preferences.liveActivitiesEnabled else {
-            await disable()
+            await disableLocked()
             return
         }
         guard await systemActivitiesEnabled else {
@@ -299,6 +376,41 @@ final class SessionLiveActivityCoordinator {
                     routeKey: tracked.routeKey,
                     fields: ["outcome": "session_switch"]
                 )
+                // Focusing an already-terminal session has nothing to render:
+                // the previous card ends, but the completed activation must not
+                // start a card that only the dismissal timer would remove. A
+                // session whose activation the user dismissed stays dismissed.
+                guard !projection.phase.isTerminal else { return }
+                guard !isDismissed(
+                    routeKey: projection.routeKey,
+                    activationKey: activation
+                ) else { return }
+                await startActivity(projection: projection, state: state, activation: activation)
+                return
+            }
+
+            if tracked.hidesTitle != latest.hidesTitle {
+                // `hidesTitleOnLockScreen` lives in immutable ActivityAttributes;
+                // end the existing activity immediately so a title never stays
+                // visible after the user turns privacy on. A terminal projection
+                // is not re-requested under the new attributes: the old card is
+                // removed immediately instead of keeping the title through the
+                // terminal dismissal window.
+                provider.cancelPushTokenObservation(activityId: tracked.activityId)
+                await provider.end(
+                    activityId: tracked.activityId,
+                    state: nil,
+                    dismissal: .immediate,
+                    staleDate: staleDate(tracked)
+                )
+                self.tracked = nil
+                notifyUnbound(tracked)
+                logEvent(
+                    "liveActivity.ended",
+                    routeKey: projection.routeKey,
+                    fields: ["outcome": "privacy_changed"]
+                )
+                guard !projection.phase.isTerminal else { return }
                 await startActivity(projection: projection, state: state, activation: activation)
                 return
             }
@@ -315,36 +427,13 @@ final class SessionLiveActivityCoordinator {
                 )
                 self.tracked = nil
                 endedActivationKey = activation
-                dismissedActivationKey = nil
+                clearDismissed(routeKey: projection.routeKey)
                 notifyUnbound(tracked)
                 logEvent(
                     "liveActivity.ended",
                     routeKey: projection.routeKey,
                     fields: ["outcome": "terminal"]
                 )
-                return
-            }
-
-            if tracked.hidesTitle != latest.hidesTitle {
-                // `hidesTitleOnLockScreen` lives in immutable ActivityAttributes;
-                // end the existing activity immediately so a title never stays
-                // visible after the user turns privacy on, and re-request when
-                // foregrounded.
-                provider.cancelPushTokenObservation(activityId: tracked.activityId)
-                await provider.end(
-                    activityId: tracked.activityId,
-                    state: nil,
-                    dismissal: .immediate,
-                    staleDate: staleDate(tracked)
-                )
-                self.tracked = nil
-                notifyUnbound(tracked)
-                logEvent(
-                    "liveActivity.ended",
-                    routeKey: projection.routeKey,
-                    fields: ["outcome": "privacy_changed"]
-                )
-                await startActivity(projection: projection, state: state, activation: activation)
                 return
             }
 
@@ -393,7 +482,7 @@ final class SessionLiveActivityCoordinator {
         // an activation that already ended or was dismissed must not restart.
         if projection.phase.isTerminal { return }
         if endedActivationKey == activation { return }
-        if dismissedActivationKey == activation { return }
+        if isDismissed(routeKey: projection.routeKey, activationKey: activation) { return }
         await startActivity(projection: projection, state: state, activation: activation)
     }
 
@@ -452,7 +541,7 @@ final class SessionLiveActivityCoordinator {
                 pushMode: pushMode
             )
             endedActivationKey = nil
-            dismissedActivationKey = nil
+            clearDismissed(routeKey: projection.routeKey)
             logEvent(
                 "liveActivity.requested",
                 routeKey: projection.routeKey,
@@ -547,6 +636,30 @@ final class SessionLiveActivityCoordinator {
                 startedAtUnixMs: tracked.startedAtUnixMs
             )
         )
+    }
+
+    private func isDismissed(routeKey: String, activationKey: String) -> Bool {
+        dismissedActivations.contains {
+            $0.routeKey == routeKey && $0.activationKey == activationKey
+        }
+    }
+
+    private func rememberDismissed(routeKey: String, activationKey: String) {
+        dismissedActivations.removeAll {
+            $0.routeKey == routeKey && $0.activationKey == activationKey
+        }
+        dismissedActivations.append(
+            DismissedActivation(routeKey: routeKey, activationKey: activationKey)
+        )
+        if dismissedActivations.count > Self.maximumDismissedActivations {
+            dismissedActivations.removeFirst(
+                dismissedActivations.count - Self.maximumDismissedActivations
+            )
+        }
+    }
+
+    private func clearDismissed(routeKey: String) {
+        dismissedActivations.removeAll { $0.routeKey == routeKey }
     }
 
     // MARK: - Stale policy

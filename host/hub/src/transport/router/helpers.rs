@@ -1206,15 +1206,35 @@ pub(crate) fn question_stamp(session: &str) -> whalerein_proto::QuestionStamp {
 }
 
 pub(crate) fn proto_approval(approval: crate::RoutedApproval) -> whalerein_proto::Approval {
-    let decision = match approval.decision.as_deref() {
-        Some("approve") => whalerein_proto::ApprovalDecision::Approve,
-        Some("reject") => whalerein_proto::ApprovalDecision::Reject,
-        _ => whalerein_proto::ApprovalDecision::Unspecified,
+    use whalerein_proto::{ApprovalDecision, ApprovalState};
+    let outcome = approval.outcome.as_deref();
+    // A definitive settlement means the native call refused or did not honour
+    // the requested decision (or resolved without recording one): the card is
+    // terminal and must not report the recorded decision as its state.
+    let definitive = matches!(
+        outcome,
+        Some("rejected" | "denied" | "failed_before_dispatch" | "resolved")
+    );
+    let recorded = match approval.decision.as_deref() {
+        Some("approve") => Some((ApprovalState::Approved, ApprovalDecision::Approve)),
+        Some("reject") => Some((ApprovalState::Rejected, ApprovalDecision::Reject)),
+        _ => None,
     };
-    let state = match approval.decision.as_deref() {
-        Some("approve") => whalerein_proto::ApprovalState::Approved,
-        Some("reject") => whalerein_proto::ApprovalState::Rejected,
-        _ => whalerein_proto::ApprovalState::Pending,
+    let (state, decision) = if definitive {
+        (ApprovalState::Unavailable, ApprovalDecision::Unspecified)
+    } else if let Some(decided) = recorded {
+        // `confirmed`/`admitted` keep the requested decision, as do `unknown`
+        // (uncertain settlement), legacy rows without an outcome, and a
+        // decision recorded before the wall-clock expiry passed.
+        decided
+    } else if outcome.is_some() && outcome != Some("admitted") {
+        // Other terminal outcomes without a decision (e.g. a native
+        // resolution recorded while the request was pending).
+        (ApprovalState::Unavailable, ApprovalDecision::Unspecified)
+    } else if approval.expires_at_unix_ms <= crate::util::now_unix_ms() {
+        (ApprovalState::Expired, ApprovalDecision::Unspecified)
+    } else {
+        (ApprovalState::Pending, ApprovalDecision::Unspecified)
     };
     whalerein_proto::Approval {
         approval_id: approval.approval_id.as_str().to_string(),
@@ -1957,5 +1977,187 @@ mod tests {
             role_code("unknown"),
             whalerein_proto::MessageRole::Unspecified as i32
         );
+    }
+
+    fn routed_approval_for_projection(
+        decision: Option<&str>,
+        outcome: Option<&str>,
+        expires_at_unix_ms: i64,
+    ) -> crate::RoutedApproval {
+        crate::RoutedApproval {
+            approval_id: crate::PublicApprovalId::from_hex("0123456789abcdef0123456789abcdef")
+                .expect("approval id"),
+            session: crate::PublicSessionId::from_hex("fedcba9876543210fedcba9876543210")
+                .expect("session id"),
+            tool_name: "shell".into(),
+            call_id: "call-1".into(),
+            reason: "run".into(),
+            version: 1,
+            expires_at_unix_ms,
+            digest_hex: "00".repeat(32),
+            instance: "instance-1".into(),
+            decision: decision.map(str::to_owned),
+            outcome: outcome.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn proto_approval_projects_live_pending_and_expired_cards() {
+        use whalerein_proto::{ApprovalDecision, ApprovalState};
+
+        let now = crate::util::now_unix_ms();
+        let cases = [
+            (None, None, now + 60_000, ApprovalState::Pending),
+            // AUD-5: an in-flight alias with no recorded decision still reads
+            // pending until expiry.
+            (None, Some("admitted"), now + 60_000, ApprovalState::Pending),
+            (None, None, now - 1_000, ApprovalState::Expired),
+            (None, Some("admitted"), now - 1_000, ApprovalState::Expired),
+        ];
+        for (decision, outcome, expires_at_unix_ms, expected) in cases {
+            let card = proto_approval(routed_approval_for_projection(
+                decision,
+                outcome,
+                expires_at_unix_ms,
+            ));
+            assert_eq!(
+                card.state, expected as i32,
+                "decision={decision:?} outcome={outcome:?} expires_at={expires_at_unix_ms}"
+            );
+            assert_eq!(
+                card.decision,
+                ApprovalDecision::Unspecified as i32,
+                "an undecided card must not invent a decision"
+            );
+        }
+    }
+
+    #[test]
+    fn proto_approval_keeps_the_recorded_decision_for_confirmed_admitted_unknown_and_legacy() {
+        use whalerein_proto::{ApprovalDecision, ApprovalState};
+
+        let now = crate::util::now_unix_ms();
+        let cases = [
+            (
+                "approve",
+                Some("confirmed"),
+                ApprovalState::Approved,
+                ApprovalDecision::Approve,
+            ),
+            (
+                "reject",
+                Some("confirmed"),
+                ApprovalState::Rejected,
+                ApprovalDecision::Reject,
+            ),
+            (
+                "approve",
+                Some("admitted"),
+                ApprovalState::Approved,
+                ApprovalDecision::Approve,
+            ),
+            (
+                "reject",
+                Some("admitted"),
+                ApprovalState::Rejected,
+                ApprovalDecision::Reject,
+            ),
+            (
+                "approve",
+                Some("unknown"),
+                ApprovalState::Approved,
+                ApprovalDecision::Approve,
+            ),
+            (
+                "reject",
+                Some("unknown"),
+                ApprovalState::Rejected,
+                ApprovalDecision::Reject,
+            ),
+            (
+                "approve",
+                None,
+                ApprovalState::Approved,
+                ApprovalDecision::Approve,
+            ),
+            (
+                "reject",
+                None,
+                ApprovalState::Rejected,
+                ApprovalDecision::Reject,
+            ),
+        ];
+        for (decision, outcome, state, wire_decision) in cases {
+            let card = proto_approval(routed_approval_for_projection(
+                Some(decision),
+                outcome,
+                now + 60_000,
+            ));
+            assert_eq!(
+                card.state, state as i32,
+                "decision={decision} outcome={outcome:?}"
+            );
+            assert_eq!(
+                card.decision, wire_decision as i32,
+                "decision={decision} outcome={outcome:?}"
+            );
+        }
+        // Documented residual: a recorded decision still wins after the wall
+        // clock passes expiry when no definitive settlement was recorded.
+        let expired = proto_approval(routed_approval_for_projection(
+            Some("approve"),
+            None,
+            now - 1_000,
+        ));
+        assert_eq!(expired.state, ApprovalState::Approved as i32);
+        assert_eq!(expired.decision, ApprovalDecision::Approve as i32);
+    }
+
+    #[test]
+    fn proto_approval_definitive_settlement_overrides_the_recorded_decision() {
+        use whalerein_proto::{ApprovalDecision, ApprovalState};
+
+        let now = crate::util::now_unix_ms();
+        let cases = [
+            ("approve", "rejected"),
+            ("reject", "rejected"),
+            ("approve", "denied"),
+            ("reject", "denied"),
+            ("approve", "failed_before_dispatch"),
+            ("reject", "failed_before_dispatch"),
+            ("approve", "resolved"),
+            ("reject", "resolved"),
+        ];
+        for (decision, outcome) in cases {
+            let card = proto_approval(routed_approval_for_projection(
+                Some(decision),
+                Some(outcome),
+                now + 60_000,
+            ));
+            assert_eq!(
+                card.state,
+                ApprovalState::Unavailable as i32,
+                "a definitive {outcome} settlement must not report the requested {decision} decision as the state"
+            );
+            assert_eq!(
+                card.decision,
+                ApprovalDecision::Unspecified as i32,
+                "the native call did not honour the requested {decision} decision ({outcome})"
+            );
+        }
+    }
+
+    #[test]
+    fn proto_approval_projects_resolution_without_a_decision_as_unavailable() {
+        use whalerein_proto::{ApprovalDecision, ApprovalState};
+
+        let now = crate::util::now_unix_ms();
+        let card = proto_approval(routed_approval_for_projection(
+            None,
+            Some("resolved"),
+            now + 60_000,
+        ));
+        assert_eq!(card.state, ApprovalState::Unavailable as i32);
+        assert_eq!(card.decision, ApprovalDecision::Unspecified as i32);
     }
 }

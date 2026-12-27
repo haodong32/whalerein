@@ -112,6 +112,12 @@ type Config struct {
 	Retention        time.Duration
 	UploadTimeout    time.Duration
 	ReadTimeout      time.Duration
+	// EnvelopeBytes is the negotiated transport envelope for one complete
+	// logical message. A relay object is the resolved ciphertext of such a
+	// message, so a reservation or fetch may not exceed it. Zero leaves the
+	// bound unset for narrow unit fixtures; production wiring always supplies
+	// the resolved transport envelope.
+	EnvelopeBytes uint64
 	// PresignTTL is the s3 direct-URL lifetime, used only to prove that a URL
 	// cannot outlive the retained object in the configured deployment.
 	PresignTTL time.Duration
