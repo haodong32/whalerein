@@ -262,6 +262,9 @@ struct MessageRowView: View {
                 Button { showsSelectText = true } label: {
                     Label(L10n.conversationMessageSelectText.key, systemImage: "text.cursor")
                 }
+                ShareLink(item: fullText) {
+                    Label(L10n.conversationMessageShare.key, systemImage: "square.and.arrow.up")
+                }
             } preview: {
                 ScrollView {
                     Text(verbatim: fullText)

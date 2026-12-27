@@ -977,15 +977,43 @@ async fn read_attention_counts(
         Ok(Err(_)) => return None,
         Err(_) => return None,
     };
-    let questions =
-        tokio::time::timeout(timeout, attached.connection.questions(Some(native))).await;
-    let questions = match questions {
-        Ok(Ok(items)) => count_unexpired(items.iter().map(|item| item.expires_at_unix_ms)),
-        Ok(Err(AdapterError::Unsupported)) => 0,
-        Ok(Err(_)) => return None,
-        Err(_) => return None,
+    let questions = if attached.connection.supports_question_batches() {
+        let batches =
+            tokio::time::timeout(timeout, attached.connection.question_batches(native)).await;
+        match batches {
+            Ok(Ok(inventory)) => count_answerable_batches(&inventory.batches),
+            Ok(Err(AdapterError::Unsupported)) => 0,
+            Ok(Err(_)) => return None,
+            Err(_) => return None,
+        }
+    } else {
+        let questions =
+            tokio::time::timeout(timeout, attached.connection.questions(Some(native))).await;
+        match questions {
+            Ok(Ok(items)) => count_unexpired(items.iter().map(|item| item.expires_at_unix_ms)),
+            Ok(Err(AdapterError::Unsupported)) => 0,
+            Ok(Err(_)) => return None,
+            Err(_) => return None,
+        }
     };
     Some((approvals, questions))
+}
+
+fn count_answerable_batches(batches: &[crate::question::NativeQuestionBatch]) -> u32 {
+    batches
+        .iter()
+        .filter(|batch| {
+            batch.answerable
+                && match batch.deferred_content {
+                    Some(detail) => {
+                        detail.minimum_wire_bytes <= crate::question::QUESTION_DETAIL_BYTES
+                    }
+                    None => crate::question::wire_question_items(&batch.questions).is_some(),
+                }
+        })
+        .count()
+        .try_into()
+        .unwrap_or(u32::MAX)
 }
 
 /// Read one consistent activity-input snapshot from the adapter.
@@ -1534,5 +1562,69 @@ mod tests {
         assert_eq!(metrics.dropped_total(), 2);
         assert!(pending.is_empty());
         assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn count_answerable_batches_aligns_with_core_batch_rules() {
+        use crate::question::{
+            NativeQuestionBatch, NativeQuestionContent, NativeQuestionItem, NativeQuestionPhase,
+            QUESTION_DETAIL_BYTES,
+        };
+
+        let make_item = |id: &str| NativeQuestionItem {
+            id: id.into(),
+            question: "Pick one".into(),
+            detail: None,
+            header: None,
+            options: Vec::new(),
+            multi_select: false,
+            intent: None,
+        };
+        let multi_question_batch = NativeQuestionBatch {
+            native_id: "b1".into(),
+            session: NativeSessionId("s1".into()),
+            source_epoch: "e1".into(),
+            native_guard: "g1".into(),
+            version: 1,
+            phase: NativeQuestionPhase::Open,
+            answerable: true,
+            questions: vec![make_item("q1"), make_item("q2"), make_item("q3")],
+            deferred_content: None,
+        };
+        let unanswerable = NativeQuestionBatch {
+            native_id: "b2".into(),
+            answerable: false,
+            ..multi_question_batch.clone()
+        };
+        let oversized_deferred = NativeQuestionBatch {
+            native_id: "b3".into(),
+            questions: Vec::new(),
+            deferred_content: Some(NativeQuestionContent {
+                serialized_bytes: QUESTION_DETAIL_BYTES + 10,
+                minimum_wire_bytes: QUESTION_DETAIL_BYTES + 1,
+            }),
+            ..multi_question_batch.clone()
+        };
+        let readable_deferred = NativeQuestionBatch {
+            native_id: "b4".into(),
+            questions: Vec::new(),
+            deferred_content: Some(NativeQuestionContent {
+                serialized_bytes: 512,
+                minimum_wire_bytes: 128,
+            }),
+            ..multi_question_batch.clone()
+        };
+
+        // One multi-question batch counts as 1, not 3; unanswerable and
+        // oversized-deferred batches count as 0.
+        assert_eq!(
+            count_answerable_batches(&[
+                multi_question_batch,
+                unanswerable,
+                oversized_deferred,
+                readable_deferred,
+            ]),
+            2
+        );
     }
 }

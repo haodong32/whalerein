@@ -29,6 +29,9 @@ struct NotificationPushPlan: Equatable, Sendable {
     var title: String?
     /// Extension-catalog key of the generic body for this phase.
     var bodyLocalizationKey: String
+    /// Opaque thread identifier that groups alerts from the same session in
+    /// Notification Center without exposing any session content.
+    var threadIdentifier: String
     /// Routing ids to inject, or nil when the index has no entry for the route.
     var routing: NotificationPushRouting?
 }
@@ -64,6 +67,7 @@ extension NotificationPushRouting {
 struct NotificationPushContent: Equatable, Sendable {
     var title: String
     var body: String
+    var threadIdentifier: String
     /// Empty when the App Group index had no entry for the payload's route key.
     var routingUserInfo: [String: String]
 
@@ -96,6 +100,7 @@ extension NotificationPushEnrichment {
                 hidesTitleOnLockScreen: hidesTitleOnLockScreen
             ),
             bodyLocalizationKey: payload.bodyLocalizationKey,
+            threadIdentifier: payload.routeKey,
             routing: metadata.map {
                 NotificationPushRouting(
                     hostId: $0.hostId,
@@ -118,6 +123,7 @@ extension NotificationPushPlan {
         NotificationPushContent(
             title: title ?? fallbackTitle,
             body: localize(bodyLocalizationKey),
+            threadIdentifier: threadIdentifier,
             routingUserInfo: routing?.userInfo ?? [:]
         )
     }

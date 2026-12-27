@@ -31,14 +31,29 @@ pub fn summarize_tool_arguments(name: &str, args: Option<&Value>) -> Option<Stri
             .filter(|s| !s.trim().is_empty())
             .or_else(|| obj.get("command").and_then(Value::as_str))
             .or_else(|| obj.get("cmd").and_then(Value::as_str)),
-        "read" | "edit" | "write" | "patch" | "view" => obj
+        "read" | "edit" | "write" | "patch" | "view" | "filechange" => obj
             .get("file_path")
             .and_then(Value::as_str)
             .or_else(|| obj.get("path").and_then(Value::as_str)),
-        "grep" | "glob" | "search" | "find" => obj
+        "grep" | "glob" | "search" | "find" | "websearch" => obj
             .get("pattern")
             .and_then(Value::as_str)
             .or_else(|| obj.get("query").and_then(Value::as_str)),
+        name if name == "mcptoolcall" || name.starts_with("mcp:") => [
+            "description",
+            "query",
+            "pattern",
+            "path",
+            "file_path",
+            "title",
+            "name",
+        ]
+        .into_iter()
+        .find_map(|key| {
+            obj.get(key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        }),
         _ => None,
     }?;
     sanitize_single_line_summary(candidate)
@@ -173,5 +188,36 @@ mod tests {
                 .expect("bounded summary");
         assert!(bounded.ends_with('…'));
         assert_eq!(bounded.chars().count(), MAX_TOOL_SUMMARY_CHARS + 1);
+        assert_eq!(
+            summarize_tool_arguments(
+                "fileChange",
+                Some(&serde_json::json!({ "path": "src/lib.rs (+2)" }))
+            )
+            .as_deref(),
+            Some("src/lib.rs (+2)")
+        );
+        assert_eq!(
+            summarize_tool_arguments(
+                "webSearch",
+                Some(&serde_json::json!({ "query": "rust tokio select" }))
+            )
+            .as_deref(),
+            Some("rust tokio select")
+        );
+        assert_eq!(
+            summarize_tool_arguments(
+                "mcp:github/search_issues",
+                Some(&serde_json::json!({ "token": "secret", "query": "is:open label:bug" }))
+            )
+            .as_deref(),
+            Some("is:open label:bug")
+        );
+        assert_eq!(
+            summarize_tool_arguments(
+                "mcpToolCall",
+                Some(&serde_json::json!({ "token": "secret", "password": "hidden" }))
+            ),
+            None
+        );
     }
 }

@@ -1699,6 +1699,9 @@ pub(crate) fn source_capabilities(operations: &[String]) -> whalerein_proto::Sou
         tool_activity: has("tool_activity"),
         conversation_notices: has("conversation_notices"),
         attachments: has("attachment_open"),
+        history_page: has("read_history"),
+        history_exact: has("history_exact") || has("read_message_reply"),
+        send_followup: has("send") && has("queue_list"),
         model_selection: has("set_model"),
         model_catalog: has("list_models"),
         model_read: has("read_model"),
@@ -1706,9 +1709,11 @@ pub(crate) fn source_capabilities(operations: &[String]) -> whalerein_proto::Sou
         pending_queue_edit: has("queue_edit"),
         pending_queue_remove: has("queue_remove"),
         pending_queue_steer: has("queue_promote"),
+        questions_read: has("questions_read") || has("answer_question"),
+        questions_answer_open: has("answer_question"),
+        questions_answer_continued: has("questions_answer_continued"),
         session_fork: has("fork"),
         session_create: has("create_session"),
-        ..Default::default()
     }
 }
 

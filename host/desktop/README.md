@@ -94,6 +94,12 @@ those in unit or browser tests. See
   banner appears.
 - **Reopen routing.** Reopening the app while a pairing claim waits routes to
   the Pairing window; otherwise it opens Settings.
+- **Menu-bar status indicator & logs shortcut.** On macOS, the menu-bar title
+  stays empty while healthy or unconfigured (signed-out Cloud or unbound
+  Standalone); it shows the pending Standalone pairing claim count while claims
+  wait, or `!` when a configured Cloud relay is degraded/offline or a shared
+  Agent reports `conflict` or `identityUnstable`. The tray menu also exposes
+  **Open Logs Folder** (reusing the `open_logs_folder` diagnostic command).
 
 ## Damaged state and startup errors
 

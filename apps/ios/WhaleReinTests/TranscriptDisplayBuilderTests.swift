@@ -837,4 +837,16 @@ struct TranscriptDisplayBuilderTests {
         #expect(WorkSummaryFormatter.label(toolCount: 1, durationText: nil) == oneTool)
         #expect(WorkSummaryFormatter.label(toolCount: 0, durationText: nil) == L10n.conversationWorkingThought.string)
     }
+
+    @Test("ToolLine classifies Codex fileChange, webSearch, and MCP tool names accurately")
+    func toolLineClassifiesCodexAndMcpToolNames() {
+        #expect(ToolLine.semanticIconName(for: "fileChange") == "pencil.line")
+        #expect(ToolLine.semanticIconName(for: "webSearch") == "magnifyingglass")
+        #expect(ToolLine.semanticIconName(for: "read_file") == "doc.text")
+        #expect(ToolLine.semanticIconName(for: "mcp:github/list_prs") == "wrench.and.screwdriver")
+
+        #expect(!ToolLine.isQuestionTool(name: "mcp:docs/ask_question", hasPromptQuestions: false))
+        #expect(ToolLine.isQuestionTool(name: "mcp:docs/ask_question", hasPromptQuestions: true))
+        #expect(ToolLine.isQuestionTool(name: "ask_user_question", hasPromptQuestions: false))
+    }
 }

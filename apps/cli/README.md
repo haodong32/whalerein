@@ -6,10 +6,10 @@ Cloud or staging, use `whalerein login --environment local` or
 development CA.
 
 Use `login --profile NAME --environment ENV` to set up another named profile.
-Successful sign-in selects it for subsequent commands. Switch with
-`whalerein profile use NAME`, or add `--profile NAME` to run a single command
-against that profile. Each profile has its own configuration, device identity
-and data under `~/.whalerein/profiles/`.
+Successful sign-in selects it for subsequent commands. Inspect managed profiles
+with `whalerein profile list`, switch with `whalerein profile use NAME`, or add
+`--profile NAME` to run a single command against that profile. Each profile has
+its own configuration, device identity and data under `~/.whalerein/profiles/`.
 
 For Standalone or explicit configuration, use `--config FILE`. A relative
 `data_dir` resolves beside the selected TOML file.
@@ -42,6 +42,8 @@ whalerein host show               # Agents and client total for the selected Hos
 whalerein agent list              # names and stable IDs of shared Agents
 whalerein agent show <agent-id>    # stable identity and current incarnation
 whalerein session list            # recent sessions across the selected Host
+whalerein session list --active   # running or awaiting-confirmation sessions
+whalerein session list --attention # sessions awaiting approval or a question
 whalerein session list --agent "Agent name" --search release --limit 10
 whalerein session list --all      # include archived sessions
 whalerein session create --agent <agent-id>   # when several are eligible
