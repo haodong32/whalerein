@@ -1184,12 +1184,39 @@ async fn read_instance_attention_maps(
     };
     let questions = tokio::time::timeout(timeout, attached.connection.questions(None)).await;
     let questions_map = match questions {
-        Ok(Ok(items)) => count_unexpired_by_session(
-            items
-                .into_iter()
-                .map(|item| (item.session.0, item.expires_at_unix_ms)),
-            now,
-        ),
+        Ok(Ok(items)) => {
+            if attached.connection.supports_question_batches() {
+                let sessions: BTreeSet<String> =
+                    items.into_iter().map(|item| item.session.0).collect();
+                let mut counts = HashMap::new();
+                for session_id in sessions {
+                    let native = NativeSessionId(session_id.clone());
+                    let batches = tokio::time::timeout(
+                        timeout,
+                        attached.connection.question_batches(&native),
+                    )
+                    .await;
+                    match batches {
+                        Ok(Ok(inventory)) => {
+                            let count = count_answerable_batches(&inventory.batches);
+                            if count > 0 {
+                                counts.insert(session_id, count);
+                            }
+                        }
+                        Ok(Err(AdapterError::Unsupported)) => {}
+                        Ok(Err(_)) | Err(_) => return None,
+                    }
+                }
+                counts
+            } else {
+                count_unexpired_by_session(
+                    items
+                        .into_iter()
+                        .map(|item| (item.session.0, item.expires_at_unix_ms)),
+                    now,
+                )
+            }
+        }
         Ok(Err(AdapterError::Unsupported)) => HashMap::new(),
         Ok(Err(_)) | Err(_) => return None,
     };
