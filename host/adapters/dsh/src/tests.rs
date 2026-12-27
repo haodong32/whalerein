@@ -3004,5 +3004,8 @@ async fn watch_reuses_single_wildcard_approval_subscription_and_watch_activity_s
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(connection.is_closed(), "connection must report is_closed after peer disconnect");
+    assert!(
+        connection.is_closed(),
+        "connection must report is_closed after peer disconnect"
+    );
 }

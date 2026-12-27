@@ -654,6 +654,15 @@ impl Drop for AbortOnDrop {
     }
 }
 
+#[derive(Clone)]
+struct AlertMonitorContext {
+    outbox: Arc<Mutex<Option<Outbox>>>,
+    pending: PendingAlerts,
+    host_id: String,
+    fingerprint: String,
+    config: SessionAlertConfig,
+}
+
 struct InstanceMonitor {
     sessions: watch::Sender<BTreeMap<String, AlertTarget>>,
     task: AbortOnDrop,
@@ -675,15 +684,23 @@ async fn run_session_alert_monitor(
     config: SessionAlertConfig,
     reporting: AlertReporting,
 ) {
+    let context = AlertMonitorContext {
+        outbox,
+        pending,
+        host_id,
+        fingerprint,
+        config,
+    };
     let mut instances: BTreeMap<String, InstanceMonitor> = BTreeMap::new();
-    let mut ticker = tokio::time::interval(config.tick.max(Duration::from_millis(1)));
+    let mut ticker = tokio::time::interval(context.config.tick.max(Duration::from_millis(1)));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         ticker.tick().await;
         let Some(upgraded) = hub.upgrade() else {
             break;
         };
-        let active_outbox = outbox
+        let active_outbox = context
+            .outbox
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
@@ -692,7 +709,7 @@ async fn run_session_alert_monitor(
         // reconnect does not lose an observed attention alert or withdrawal and
         // the retained transitions keep their order ahead of new ones.
         if let Some(active_outbox) = active_outbox.as_ref() {
-            flush_pending_session_alerts(&pending, active_outbox);
+            flush_pending_session_alerts(&context.pending, active_outbox);
         }
         // Without a connected Access transport there is nowhere to forward a
         // transition; keep the detector idle instead of watching every session.
@@ -731,23 +748,10 @@ async fn run_session_alert_monitor(
             };
             let (sessions_tx, sessions_rx) = watch::channel(session_map.clone());
             let task_hub = Arc::downgrade(&upgraded);
-            let task_outbox = Arc::clone(&outbox);
-            let task_pending = pending.clone();
-            let task_host_id = host_id.clone();
-            let task_fingerprint = fingerprint.clone();
-            let task_config = config.clone();
+            let task_context = context.clone();
             let handle = tokio::spawn(async move {
-                run_instance_alert_monitor(
-                    task_hub,
-                    task_outbox,
-                    task_pending,
-                    task_host_id,
-                    task_fingerprint,
-                    representative,
-                    sessions_rx,
-                    task_config,
-                )
-                .await;
+                run_instance_alert_monitor(task_hub, task_context, representative, sessions_rx)
+                    .await;
             });
             instances.insert(
                 instance_key.clone(),
@@ -764,13 +768,9 @@ async fn run_session_alert_monitor(
 /// Monitor all eligible sessions on one live instance incarnation.
 async fn run_instance_alert_monitor(
     hub: Weak<Hub>,
-    outbox: Arc<Mutex<Option<Outbox>>>,
-    pending: PendingAlerts,
-    host_id: String,
-    fingerprint: String,
+    context: AlertMonitorContext,
     representative: AlertTarget,
     sessions_rx: watch::Receiver<BTreeMap<String, AlertTarget>>,
-    config: SessionAlertConfig,
 ) {
     let Some(upgraded) = hub.upgrade() else {
         return;
@@ -780,34 +780,15 @@ async fn run_instance_alert_monitor(
     };
     match attached.connection.watch_activity().await {
         Ok(events) => {
-            run_activity_stream_monitor(
-                attached,
-                events,
-                outbox,
-                pending,
-                host_id,
-                fingerprint,
-                sessions_rx,
-                config,
-            )
-            .await;
+            run_activity_stream_monitor(attached, events, context, sessions_rx).await;
         }
         Err(AdapterError::Unsupported) => {
-            run_per_session_fallback_monitor(
-                hub,
-                outbox,
-                pending,
-                host_id,
-                fingerprint,
-                sessions_rx,
-                config,
-            )
-            .await;
+            run_per_session_fallback_monitor(hub, context, sessions_rx).await;
         }
         Err(_) => {
             // Back off briefly before returning so the outer tick cannot spin
             // on a failing connection.
-            tokio::time::sleep(config.tick.max(Duration::from_millis(1))).await;
+            tokio::time::sleep(context.config.tick.max(Duration::from_millis(1))).await;
         }
     }
 }
@@ -820,17 +801,19 @@ struct TrackedSession {
 }
 
 /// O(1) connection-wide activity monitor for one live instance.
-#[allow(clippy::too_many_arguments)]
 async fn run_activity_stream_monitor(
     attached: Arc<AttachedInstance>,
     mut events: mpsc::Receiver<ActivityEvent>,
-    outbox: Arc<Mutex<Option<Outbox>>>,
-    pending: PendingAlerts,
-    host_id: String,
-    fingerprint: String,
+    context: AlertMonitorContext,
     mut sessions_rx: watch::Receiver<BTreeMap<String, AlertTarget>>,
-    config: SessionAlertConfig,
 ) {
+    let AlertMonitorContext {
+        outbox,
+        pending,
+        host_id,
+        fingerprint,
+        config,
+    } = context;
     let mut tracked: BTreeMap<String, TrackedSession> = BTreeMap::new();
     let initial_targets = sessions_rx.borrow_and_update().clone();
     for (native_id, target) in initial_targets {
@@ -893,15 +876,32 @@ async fn run_activity_stream_monitor(
                         added.push(native_id);
                     }
                 }
-                if baseline_installed {
-                    for native_id in added {
+                if baseline_installed && !added.is_empty() {
+                    if added.len() == 1 {
+                        let native_id = &added[0];
                         let native = NativeSessionId(native_id.clone());
-                        if let Some(inputs) = read_alert_inputs(&attached, &native, config.query_timeout).await {
-                            if let Some(state) = tracked.get_mut(&native_id) {
+                        if let Some(inputs) =
+                            read_alert_inputs(&attached, &native, config.query_timeout).await
+                        {
+                            if let Some(state) = tracked.get_mut(native_id) {
                                 state.tracker.baseline(inputs);
                             }
-                        } else if let Some(state) = tracked.get_mut(&native_id) {
+                        } else if let Some(state) = tracked.get_mut(native_id) {
                             state.needs_baseline = true;
+                        }
+                    } else if let Some(baseline) =
+                        read_instance_alert_baseline(&attached, config.query_timeout).await
+                    {
+                        for native_id in added {
+                            if let Some(state) = tracked.get_mut(&native_id) {
+                                state.tracker.baseline(baseline.inputs_for(&native_id));
+                            }
+                        }
+                    } else {
+                        for native_id in added {
+                            if let Some(state) = tracked.get_mut(&native_id) {
+                                state.needs_baseline = true;
+                            }
                         }
                     }
                 }
@@ -1076,9 +1076,8 @@ async fn run_activity_stream_monitor(
                 } else {
                     let pending_baselines: Vec<String> = tracked
                         .iter()
-                        .filter_map(|(native_id, state)| {
-                            state.needs_baseline.then(|| native_id.clone())
-                        })
+                        .filter(|(_, state)| state.needs_baseline)
+                        .map(|(native_id, _)| native_id.clone())
                         .collect();
                     for native_id in pending_baselines {
                         let native = NativeSessionId(native_id.clone());
@@ -1260,13 +1259,16 @@ fn count_unexpired_by_session(
 /// watch exits quickly so a rejecting source cannot trigger a tight retry loop.
 async fn run_per_session_fallback_monitor(
     hub: Weak<Hub>,
-    outbox: Arc<Mutex<Option<Outbox>>>,
-    pending: PendingAlerts,
-    host_id: String,
-    fingerprint: String,
+    context: AlertMonitorContext,
     mut sessions_rx: watch::Receiver<BTreeMap<String, AlertTarget>>,
-    config: SessionAlertConfig,
 ) {
+    let AlertMonitorContext {
+        outbox,
+        pending,
+        host_id,
+        fingerprint,
+        config,
+    } = context;
     struct FallbackTask {
         handle: AbortOnDrop,
         started_at: Instant,

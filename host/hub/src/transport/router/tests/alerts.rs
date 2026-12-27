@@ -1526,7 +1526,8 @@ async fn activity_stream_monitors_many_sessions_with_zero_per_session_watches() 
         }
         async fn watch_activity(
             &self,
-        ) -> Result<tokio::sync::mpsc::Receiver<crate::ActivityEvent>, crate::AdapterError> {
+        ) -> Result<tokio::sync::mpsc::Receiver<crate::ActivityEvent>, crate::AdapterError>
+        {
             self.activity_watch_calls.fetch_add(1, Ordering::SeqCst);
             let mut rx = self.activity_tx.subscribe();
             let (tx, out) = tokio::sync::mpsc::channel(64);

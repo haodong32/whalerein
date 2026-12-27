@@ -1294,16 +1294,18 @@ impl crate::AgentConnection for CodexConnection {
                         session,
                         running: false,
                     }) => match last_ended_committed.remove(&session) {
-                        Some(committed) => Some(whalerein_hub::ActivityEvent::TurnEnded {
-                            session,
-                            committed,
-                        }),
+                        Some(committed) => {
+                            Some(whalerein_hub::ActivityEvent::TurnEnded { session, committed })
+                        }
                         None => Some(whalerein_hub::ActivityEvent::RunPhaseChanged {
                             session,
                             running: false,
                         }),
                     },
                     Ok(SourceEvent::ApprovalRequested(request)) => {
+                        if approval_sessions.len() >= 1024 {
+                            approval_sessions.clear();
+                        }
                         approval_sessions.insert(request.native_id, request.session.clone());
                         Some(whalerein_hub::ActivityEvent::AttentionChanged {
                             session: request.session,
@@ -1318,6 +1320,9 @@ impl crate::AgentConnection for CodexConnection {
                         }
                     }
                     Ok(SourceEvent::QuestionRequested(request)) => {
+                        if question_sessions.len() >= 1024 {
+                            question_sessions.clear();
+                        }
                         question_sessions.insert(request.native_id, request.session.clone());
                         Some(whalerein_hub::ActivityEvent::AttentionChanged {
                             session: request.session,

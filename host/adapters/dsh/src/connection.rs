@@ -852,9 +852,11 @@ impl AgentConnection for DshConnection {
                     notification = notifications.recv() => notification,
                 };
                 let event = match next {
-                    Ok(notification) => {
-                        project_activity_notification(&watch_id, approval_id.as_deref(), notification)
-                    }
+                    Ok(notification) => project_activity_notification(
+                        &watch_id,
+                        approval_id.as_deref(),
+                        notification,
+                    ),
                     Err(broadcast::error::RecvError::Lagged(_)) => Some(ActivityEvent::Gap {
                         reason: "app-server-activity-overflow".into(),
                     }),
@@ -1666,9 +1668,7 @@ fn project_activity_notification(
     let params = notification.params;
     match notification.method.as_str() {
         "session.activity" if params["watch_id"].as_str() == Some(watch_id) => {
-            let session_id = params["session_id"]
-                .as_str()
-                .filter(|id| !id.is_empty())?;
+            let session_id = params["session_id"].as_str().filter(|id| !id.is_empty())?;
             let session = NativeSessionId(session_id.to_owned());
             match params["kind"].as_str() {
                 Some("turn_started") => Some(ActivityEvent::RunPhaseChanged {
