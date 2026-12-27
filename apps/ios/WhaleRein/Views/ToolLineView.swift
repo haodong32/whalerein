@@ -195,8 +195,12 @@ struct ToolLine: View {
     }
 
     private var isQuestionTool: Bool {
+        Self.isQuestionTool(name: name, hasPromptQuestions: !promptQuestions.isEmpty)
+    }
+
+    static func isQuestionTool(name: String, hasPromptQuestions: Bool) -> Bool {
         let lower = name.lowercased()
-        if lower.hasPrefix("mcp:") && promptQuestions.isEmpty {
+        if lower.hasPrefix("mcp:") && !hasPromptQuestions {
             return false
         }
         return lower.contains("question") || lower.contains("ask_user")
@@ -233,6 +237,10 @@ struct ToolLine: View {
     }
 
     private var semanticIconName: String {
+        Self.semanticIconName(for: name)
+    }
+
+    static func semanticIconName(for name: String) -> String {
         let lower = name.lowercased()
         if lower.contains("bash") || lower.contains("command") || lower.contains("shell") || lower.contains("exec") || lower.contains("terminal") {
             return "terminal"
