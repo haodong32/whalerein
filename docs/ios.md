@@ -136,8 +136,14 @@ Operational commands, scheme behavior and build metadata are documented in the
 | `Integration` | `./repo test ios-integration` | Stack-backed XCTest journeys over Swift, UniFFI, Rust Core, Access, and a disposable host fixture. |
 | `Snapshot` | `./repo test ios-snapshot` | Golden-image record/verify for screens, sheets, and components (separate `WhaleReinSnapshot` scheme). |
 
-Use `--simulator UDID` to select an available device. The command can use a
-single available device or a single booted iPhone by default. Use `--only TEXT`
+Use `--simulator UDID` to select an available device. When `--simulator` is
+omitted, the runner automatically leases an idle device from pre-created pooled
+iPhone simulators (names containing `Pool` or `Golden`, preferring `Golden` for
+`ios-snapshot` and non-`Golden` pool devices for other plans), waits if all
+pooled devices are busy, sweeps orphaned booted pool devices with no active
+lease, and shuts pooled devices down before releasing the lease. If no pooled
+simulators exist, it falls back to a single booted iPhone or a single available
+iPhone. Use `--only TEXT`
 to select a literal substring of a native test ID. Each invocation builds from
 its captured source, leases the device, and saves scoped verification facts
 under `.data/runs/`. It builds before starting the integration fixture and

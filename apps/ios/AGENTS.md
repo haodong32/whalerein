@@ -17,6 +17,7 @@
   coordinator and runtime budgets are not allowlistable: split them into
   coordinator/helper types that take the runtime as an explicit dependency.
 - **Golden snapshots for UI changes.** Cover new or changed screens, sheets, alerts, and states in `WhaleReinSnapshotTests`; present modals over their parent screen via `assertSnapshotSheet` / `assertSnapshotAlert` and keep full-device chrome on screens and sheets. See [docs/testing.md](../../docs/testing.md).
+- **Reuse the local simulator pool.** Never run `xcrun simctl create` or ad-hoc `xcrun simctl boot` to work around simulator contention. Always run iOS tests through `./repo test ios-*`, which automatically leases an idle pooled simulator (`iPhone 17 Golden` for `ios-snapshot`, `Pool` devices for other plans), sweeps orphaned booted pool devices, and shuts the device down before releasing its lease.
 
 ## Commands
 
