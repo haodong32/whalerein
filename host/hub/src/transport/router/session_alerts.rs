@@ -815,6 +815,7 @@ async fn run_instance_alert_monitor(
 struct TrackedSession {
     tracker: SessionAlertTracker,
     refresh_due: bool,
+    needs_baseline: bool,
     observed: bool,
 }
 
@@ -841,6 +842,7 @@ async fn run_activity_stream_monitor(
                     config.running_throttle,
                 ),
                 refresh_due: false,
+                needs_baseline: false,
                 observed: false,
             },
         );
@@ -884,6 +886,7 @@ async fn run_activity_stream_monitor(
                                     config.running_throttle,
                                 ),
                                 refresh_due: false,
+                                needs_baseline: false,
                                 observed: false,
                             },
                         );
@@ -898,7 +901,7 @@ async fn run_activity_stream_monitor(
                                 state.tracker.baseline(inputs);
                             }
                         } else if let Some(state) = tracked.get_mut(&native_id) {
-                            state.refresh_due = true;
+                            state.needs_baseline = true;
                         }
                     }
                 }
@@ -919,7 +922,9 @@ async fn run_activity_stream_monitor(
                             if let Some(signal) = state.tracker.observe(now, now_ms) {
                                 signals.push(signal);
                             }
-                            if !baseline_installed && state.tracker.phase().is_some() {
+                            if (!baseline_installed || state.needs_baseline)
+                                && state.tracker.phase().is_some()
+                            {
                                 state.observed = true;
                             }
                         }
@@ -934,7 +939,9 @@ async fn run_activity_stream_monitor(
                             if let Some(signal) = state.tracker.observe(now, now_ms) {
                                 signals.push(signal);
                             }
-                            if !baseline_installed && state.tracker.phase().is_some() {
+                            if (!baseline_installed || state.needs_baseline)
+                                && state.tracker.phase().is_some()
+                            {
                                 state.observed = true;
                             }
                         }
@@ -949,7 +956,9 @@ async fn run_activity_stream_monitor(
                                         if let Some(signal) = state.tracker.observe(now, now_ms) {
                                             signals.push(signal);
                                         }
-                                        if !baseline_installed && state.tracker.phase().is_some() {
+                                        if (!baseline_installed || state.needs_baseline)
+                                            && state.tracker.phase().is_some()
+                                        {
                                             state.observed = true;
                                         }
                                     }
@@ -973,7 +982,9 @@ async fn run_activity_stream_monitor(
                                     if let Some(signal) = state.tracker.observe(now, now_ms) {
                                         signals.push(signal);
                                     }
-                                    if !baseline_installed && state.tracker.phase().is_some() {
+                                    if (!baseline_installed || state.needs_baseline)
+                                        && state.tracker.phase().is_some()
+                                    {
                                         state.observed = true;
                                     }
                                 }
@@ -1000,10 +1011,12 @@ async fn run_activity_stream_monitor(
                                 let now = Instant::now();
                                 let now_ms = now_unix_ms();
                                 for (native_id, state) in &mut tracked {
+                                    let session_opening = opening || state.needs_baseline;
+                                    state.needs_baseline = false;
                                     if let Some(signal) = apply_recovered_inputs(
                                         &mut state.tracker,
                                         baseline.inputs_for(native_id),
-                                        opening,
+                                        session_opening,
                                         state.observed,
                                         &mut state.refresh_due,
                                         now,
@@ -1039,10 +1052,12 @@ async fn run_activity_stream_monitor(
                         let now = Instant::now();
                         let now_ms = now_unix_ms();
                         for (native_id, state) in &mut tracked {
+                            let session_opening = opening || state.needs_baseline;
+                            state.needs_baseline = false;
                             if let Some(signal) = apply_recovered_inputs(
                                 &mut state.tracker,
                                 baseline.inputs_for(native_id),
-                                opening,
+                                session_opening,
                                 state.observed,
                                 &mut state.refresh_due,
                                 now,
@@ -1058,31 +1073,68 @@ async fn run_activity_stream_monitor(
                             .saturating_mul(2)
                             .min(MAX_RETRY_BACKOFF_MULTIPLIER);
                     }
-                } else if tracked
-                    .values()
-                    .any(|state| state.refresh_due || state.tracker.has_pending_attention())
-                {
-                    let now = Instant::now();
-                    let now_ms = now_unix_ms();
-                    match read_instance_attention_maps(&attached, config.query_timeout).await {
-                        Some((approvals_map, questions_map)) => {
-                            for (native_id, state) in &mut tracked {
-                                if !state.refresh_due && !state.tracker.has_pending_attention() {
-                                    continue;
-                                }
-                                let approvals = approvals_map.get(native_id).copied().unwrap_or(0);
-                                let questions = questions_map.get(native_id).copied().unwrap_or(0);
-                                state.refresh_due = false;
-                                state.tracker.set_counts(approvals, questions);
-                                if let Some(signal) = state.tracker.observe(now, now_ms) {
+                } else {
+                    let pending_baselines: Vec<String> = tracked
+                        .iter()
+                        .filter_map(|(native_id, state)| {
+                            state.needs_baseline.then(|| native_id.clone())
+                        })
+                        .collect();
+                    for native_id in pending_baselines {
+                        let native = NativeSessionId(native_id.clone());
+                        if let Some(inputs) =
+                            read_alert_inputs(&attached, &native, config.query_timeout).await
+                        {
+                            let now = Instant::now();
+                            let now_ms = now_unix_ms();
+                            if let Some(state) = tracked.get_mut(&native_id) {
+                                state.needs_baseline = false;
+                                if let Some(signal) = apply_recovered_inputs(
+                                    &mut state.tracker,
+                                    inputs,
+                                    true,
+                                    state.observed,
+                                    &mut state.refresh_due,
+                                    now,
+                                    now_ms,
+                                ) {
                                     signals.push(signal);
                                 }
                             }
                         }
-                        None => {
-                            for state in tracked.values_mut() {
-                                if state.tracker.has_pending_attention() {
-                                    state.refresh_due = true;
+                    }
+                    if tracked.values().any(|state| {
+                        !state.needs_baseline
+                            && (state.refresh_due || state.tracker.has_pending_attention())
+                    }) {
+                        let now = Instant::now();
+                        let now_ms = now_unix_ms();
+                        match read_instance_attention_maps(&attached, config.query_timeout).await {
+                            Some((approvals_map, questions_map)) => {
+                                for (native_id, state) in &mut tracked {
+                                    if state.needs_baseline
+                                        || (!state.refresh_due
+                                            && !state.tracker.has_pending_attention())
+                                    {
+                                        continue;
+                                    }
+                                    let approvals =
+                                        approvals_map.get(native_id).copied().unwrap_or(0);
+                                    let questions =
+                                        questions_map.get(native_id).copied().unwrap_or(0);
+                                    state.refresh_due = false;
+                                    state.tracker.set_counts(approvals, questions);
+                                    if let Some(signal) = state.tracker.observe(now, now_ms) {
+                                        signals.push(signal);
+                                    }
+                                }
+                            }
+                            None => {
+                                for state in tracked.values_mut() {
+                                    if !state.needs_baseline && state.tracker.has_pending_attention()
+                                    {
+                                        state.refresh_due = true;
+                                    }
                                 }
                             }
                         }

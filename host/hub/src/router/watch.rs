@@ -113,6 +113,26 @@ impl Hub {
         device: &DeviceId,
         public_session: &PublicSessionId,
     ) -> HubResult<WatchHandle> {
+        self.watch_inner(device, public_session, false).await
+    }
+
+    /// Open a scoped watch for the transport router, waiting briefly for a
+    /// local watch permit if a superseded watch is still winding down, without
+    /// ever retrying a remote adapter `Busy` or `Conflict` rejection.
+    pub(crate) async fn watch_with_permit_wait(
+        &self,
+        device: &DeviceId,
+        public_session: &PublicSessionId,
+    ) -> HubResult<WatchHandle> {
+        self.watch_inner(device, public_session, true).await
+    }
+
+    async fn watch_inner(
+        &self,
+        device: &DeviceId,
+        public_session: &PublicSessionId,
+        wait_for_permit: bool,
+    ) -> HubResult<WatchHandle> {
         let WatchTarget {
             binding,
             grant,
@@ -126,7 +146,21 @@ impl Hub {
             &instance.incarnation,
             instance.visibility_generation,
         )?;
-        let watch_permit = self.isolation.begin_watch(&instance.public_id)?;
+        let watch_permit = if wait_for_permit {
+            let mut attempts = 0u8;
+            loop {
+                match self.isolation.begin_watch(&instance.public_id) {
+                    Ok(permit) => break permit,
+                    Err(HubError::Busy) if attempts < 100 => {
+                        attempts += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        } else {
+            self.isolation.begin_watch(&instance.public_id)?
+        };
         let native = NativeSessionId(session.native_id.clone());
         let stream = attached
             .connection
