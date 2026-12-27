@@ -169,12 +169,20 @@ enum SnapshotSettle {
 enum SnapshotSheetDetent {
     case medium
     case large
+    /// Hugs the sheet's intrinsic content height (matching SwiftUI's
+    /// `.presentationDetents([.height(measuredHeight)])`), clamped to the
+    /// maximum detent height.
+    case fitted
+
+    @MainActor
+    static let fittedIdentifier = UISheetPresentationController.Detent.Identifier("snapshot.fitted")
 
     @MainActor
     var uiKitDetent: UISheetPresentationController.Detent {
         switch self {
         case .medium: return .medium()
         case .large: return .large()
+        case .fitted: return .medium()
         }
     }
 
@@ -183,6 +191,7 @@ enum SnapshotSheetDetent {
         switch self {
         case .medium: return .medium
         case .large: return .large
+        case .fitted: return Self.fittedIdentifier
         }
     }
 }
@@ -1180,8 +1189,27 @@ enum SnapshotRenderer {
         sheetController.view.backgroundColor = .systemBackground
         sheetController.modalPresentationStyle = .pageSheet
         if let presentation = sheetController.sheetPresentationController {
-            presentation.detents = [detent.uiKitDetent]
-            presentation.selectedDetentIdentifier = detent.identifier
+            switch detent {
+            case .medium, .large:
+                presentation.detents = [detent.uiKitDetent]
+                presentation.selectedDetentIdentifier = detent.identifier
+            case .fitted:
+                let measuredHeight = ceil(
+                    max(
+                        1,
+                        sheetController.sizeThatFits(
+                            in: CGSize(width: canvas.width, height: .greatestFiniteMagnitude)
+                        ).height
+                    )
+                )
+                let fittedDetent = UISheetPresentationController.Detent.custom(
+                    identifier: SnapshotSheetDetent.fittedIdentifier
+                ) { context in
+                    min(measuredHeight, context.maximumDetentValue)
+                }
+                presentation.detents = [fittedDetent]
+                presentation.selectedDetentIdentifier = SnapshotSheetDetent.fittedIdentifier
+            }
             presentation.prefersGrabberVisible = showGrabber
             presentation.prefersScrollingExpandsWhenScrolledToEdge = false
         }

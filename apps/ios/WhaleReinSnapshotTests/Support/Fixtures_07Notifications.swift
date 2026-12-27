@@ -39,14 +39,9 @@ enum NotificationSettingsBucketFixtures {
     /// screen; this canvas covers the full denied-state content so one golden
     /// locks every row, footnote and action without scrolling.
     static let settingsLargeFontCanvas = CGSize(width: 393, height: 1750)
-    /// The first-run prompt is a medium sheet; the canvas covers its content.
-    static let promptCanvas = CGSize(width: 393, height: 400)
-    /// At accessibility text sizes the prompt is presented as a large,
-    /// scrollable sheet; this canvas covers its full-height content.
-    static let promptLargeFontCanvas = CGSize(width: 393, height: 760)
-    /// The same large sheet at the largest accessibility size (AX5): the copy
-    /// and both actions wrap instead of truncating, and the scrollable content
-    /// is taller than a device sheet.
+    /// The large accessibility sheet at the largest accessibility size (AX5):
+    /// the copy and both actions wrap instead of truncating, and the scrollable
+    /// content is taller than a device sheet.
     static let promptAX5Canvas = CGSize(width: 393, height: 1200)
     static let lockScreenCanvas = CGSize(width: 360, height: 140)
     static let expandedCanvas = CGSize(width: 360, height: 160)
@@ -149,9 +144,9 @@ enum NotificationSettingsBucketFixtures {
         }
     }
 
-    /// The first-run permission prompt sheet content. The system sheet chrome is
-    /// not part of the rendering layer, so the prompt is captured as its own
-    /// sheet canvas (matching how bucket 07 locks the confirmation copy).
+    /// The first-run permission prompt sheet content. Standard and AX3 goldens
+    /// present it over its parent screen via `assertSnapshotSheet`; AX5 renders
+    /// the full scrollable body on a tall canvas.
     static func permissionPromptView() -> some View {
         NotificationPermissionPromptView(
             onAllow: {},

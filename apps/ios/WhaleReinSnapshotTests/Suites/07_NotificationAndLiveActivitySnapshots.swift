@@ -222,48 +222,56 @@ final class Bucket07NotificationAndLiveActivitySettingsSnapshots: XCTestCase {
 
 @MainActor
 final class Bucket07NotificationAndLiveActivityPermissionPromptSnapshots: XCTestCase {
+    private func parentNotificationsSettings() -> some View {
+        NotificationSettingsBucketFixtures.settingsView(
+            state: NotificationSettingsBucketFixtures.notYetAuthorizedState
+        )
+    }
+
     func test_default() {
-        assertSnapshotView(
-            NotificationSettingsBucketFixtures.permissionPromptView(),
+        assertSnapshotSheet(
+            background: parentNotificationsSettings(),
+            sheet: NotificationSettingsBucketFixtures.permissionPromptView(),
+            detent: .fitted,
+            showGrabber: true,
             bucket: .settings,
-            kind: .sheet,
             component: "notification-permission-prompt",
-            state: "default",
-            canvas: NotificationSettingsBucketFixtures.promptCanvas
+            state: "default"
         )
     }
 
     func test_default_dark() {
-        assertSnapshotView(
-            NotificationSettingsBucketFixtures.permissionPromptView(),
+        assertSnapshotSheet(
+            background: parentNotificationsSettings(),
+            sheet: NotificationSettingsBucketFixtures.permissionPromptView(),
+            detent: .fitted,
+            showGrabber: true,
             bucket: .settings,
-            kind: .sheet,
             component: "notification-permission-prompt",
             state: "default",
-            variant: .dark,
-            canvas: NotificationSettingsBucketFixtures.promptCanvas
+            variant: .dark
         )
     }
 
     /// Accessibility text sizes present the prompt as a large scrollable sheet
-    /// so the title, body and actions wrap instead of truncating. The canvas
-    /// covers the full-height sheet content.
+    /// so the title, body and actions wrap instead of truncating.
     func test_default_largeFont() {
-        assertSnapshotView(
-            NotificationSettingsBucketFixtures.permissionPromptView(),
+        assertSnapshotSheet(
+            background: parentNotificationsSettings(),
+            sheet: NotificationSettingsBucketFixtures.permissionPromptView(),
+            detent: .large,
+            showGrabber: true,
             bucket: .settings,
-            kind: .sheet,
             component: "notification-permission-prompt",
             state: "default",
-            variant: .largeFont,
-            canvas: NotificationSettingsBucketFixtures.promptLargeFontCanvas
+            variant: .largeFont
         )
     }
 
     /// Largest accessibility text size (AX5), where the large sheet's
     /// `ScrollView` has to wrap the longest copy and both actions instead of
     /// truncating them. The fixture overrides the environment to AX5; the
-    /// canvas covers the scrollable content height.
+    /// canvas covers the full scrollable content height beyond one screen.
     func test_default_ax5() {
         assertSnapshotView(
             NotificationSettingsBucketFixtures.permissionPromptViewAX5(),
