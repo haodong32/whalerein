@@ -137,6 +137,27 @@ impl TrayState {
         }
     }
 
+    /// Short status indicator shown beside the macOS menu-bar icon only when
+    /// owner attention is needed. Normal healthy or unconfigured states stay
+    /// quiet (`None`).
+    fn status_title(&self) -> Option<String> {
+        if !self.requests.is_empty() {
+            return Some(format!(" {}", self.requests.len()));
+        }
+        if !self.allow_sharing() {
+            return None;
+        }
+        let shared_agent_fault = self.sources.iter().any(|source| {
+            source.remote_enabled && (source.conflict || source.status == "identityUnstable")
+        });
+        let cloud_relay_fault = !self.standalone
+            && matches!(
+                self.cloud_status.as_str(),
+                "degraded" | "disabled" | "stopped"
+            );
+        (shared_agent_fault || cloud_relay_fault).then(|| " !".to_owned())
+    }
+
     fn tooltip(&self) -> String {
         let shared = self
             .sources
@@ -346,6 +367,7 @@ fn menu_plan(view: &TrayState) -> Vec<MenuNode> {
     let mut rows = vec![
         item_node("settings", "Open Hub…", true),
         item_node("advanced", "Advanced…", true),
+        item_node("open-logs", "Open Logs Folder", true),
         MenuNode::Separator,
     ];
     if view.standalone {
@@ -605,6 +627,7 @@ async fn act<R: tauri::Runtime>(
             }
         }
         "retry" => state.retry_cloud(app.clone()).await?,
+        "open-logs" => commands::open_logs_folder(state)?,
         "quit" => commands::quit_hub(app.clone(), state).await?,
         "refresh" => {
             commands::source_views(state.inner()).await?;
@@ -764,6 +787,8 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
                         if let Ok(menu) = menu(&main, &next) {
                             let _ = tray.set_menu(Some(menu));
                             let _ = tray.set_tooltip(Some(next.tooltip()));
+                            #[cfg(target_os = "macos")]
+                            let _ = tray.set_title(next.status_title());
                         }
                     }
                     commands::notify_changed(&main);
@@ -1447,6 +1472,7 @@ mod menu_plan_tests {
             vec![
                 "item settings | Open Hub… | true",
                 "item advanced | Advanced… | true",
+                "item open-logs | Open Logs Folder | true",
                 "separator",
                 "item pairing | Pair a device… | true",
                 "submenu Pair Laptop | true",
@@ -1512,7 +1538,7 @@ mod menu_plan_tests {
         waiting.can_reopen_browser = true;
         let lines = plan_lines(&menu_plan(&waiting), 0);
         assert_eq!(
-            lines[3..6],
+            lines[4..7],
             [
                 "item waiting | Waiting for browser… | false",
                 "item reopen-browser | Reopen browser… | true",
@@ -1526,7 +1552,7 @@ mod menu_plan_tests {
         signed_in.cloud_status = "connecting".to_string();
         let lines = plan_lines(&menu_plan(&signed_in), 0);
         assert_eq!(
-            lines[3..7],
+            lines[4..8],
             [
                 "item account | owner@example.test | false",
                 "item sign-out | Sign out… | true",
@@ -1537,16 +1563,16 @@ mod menu_plan_tests {
 
         signed_in.cloud_status = "degraded".to_string();
         let lines = plan_lines(&menu_plan(&signed_in), 0);
-        assert_eq!(lines[5], "item connection | Reconnecting… | false");
+        assert_eq!(lines[6], "item connection | Reconnecting… | false");
 
         signed_in.cloud_status = "stopped".to_string();
         let lines = plan_lines(&menu_plan(&signed_in), 0);
-        assert_eq!(lines[5], "item connection | Relay offline | false");
+        assert_eq!(lines[6], "item connection | Relay offline | false");
 
         signed_in.cloud_status = "ready".to_string();
         let lines = plan_lines(&menu_plan(&signed_in), 0);
         assert_eq!(
-            lines[3..5],
+            lines[4..6],
             [
                 "item account | owner@example.test | false",
                 "item sign-out | Sign out… | true",
@@ -1557,7 +1583,7 @@ mod menu_plan_tests {
         anonymous.signed_in = true;
         anonymous.cloud_status = "ready".to_string();
         let lines = plan_lines(&menu_plan(&anonymous), 0);
-        assert_eq!(lines[3], "item account | Signed in | false");
+        assert_eq!(lines[4], "item account | Signed in | false");
     }
 
     #[test]
@@ -1571,7 +1597,7 @@ mod menu_plan_tests {
             source("e", "other", "unsupported", false),
         ];
         let lines = plan_lines(&menu_plan(&state), 0);
-        assert_eq!(lines[3], "item sign-in | Sign in with browser… | true");
+        assert_eq!(lines[4], "item sign-in | Sign in with browser… | true");
         let agents = lines
             .iter()
             .position(|line| line == "submenu Agents | true")
@@ -1710,6 +1736,47 @@ mod menu_plan_tests {
         assert!(matches!(menu_window("pairing"), Some(WindowKind::Pairing)));
         assert!(menu_window("share:x").is_none());
         assert_eq!(escape_label("Pair A & B"), "Pair A && B");
+    }
+
+    #[test]
+    fn status_title_surfaces_pairing_requests_and_active_faults_only() {
+        // Signed-out Cloud and unbound Standalone are normal unconfigured states.
+        let mut state = view();
+        assert_eq!(state.status_title(), None);
+
+        state.standalone = true;
+        state.standalone_bound = false;
+        assert_eq!(state.status_title(), None);
+
+        // Connected Cloud with healthy shared agent stays quiet.
+        state.standalone = false;
+        state.signed_in = true;
+        state.cloud_status = "ready".to_owned();
+        state.sources = vec![source("default", "dsh", "ready", true)];
+        assert_eq!(state.status_title(), None);
+
+        // Relay fault while signed in surfaces an alert mark.
+        state.cloud_status = "degraded".to_owned();
+        assert_eq!(state.status_title().as_deref(), Some(" !"));
+
+        // Shared agent conflict or unstable identity surfaces an alert mark.
+        state.cloud_status = "ready".to_owned();
+        state.sources[0].conflict = true;
+        assert_eq!(state.status_title().as_deref(), Some(" !"));
+        state.sources[0].remote_enabled = false;
+        assert_eq!(
+            state.status_title(),
+            None,
+            "unshared local faults stay quiet in the menu bar"
+        );
+        state.sources[0].remote_enabled = true;
+        state.sources[0].conflict = false;
+        state.sources[0].status = "identityUnstable".to_owned();
+        assert_eq!(state.status_title().as_deref(), Some(" !"));
+
+        // Pending pairing claims win over fault indicator and show count.
+        state.requests = vec![("c1".into(), "iPhone".into()), ("c2".into(), "iPad".into())];
+        assert_eq!(state.status_title().as_deref(), Some(" 2"));
     }
 }
 
