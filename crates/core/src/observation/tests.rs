@@ -1724,6 +1724,125 @@ fn a_host_proven_missing_session_is_fatal_but_a_stale_target_is_not() {
     }
 }
 
+#[test]
+fn preserves_host_channel_separates_host_application_errors_from_transport_losses() {
+    for code in [
+        Some(whalerein_proto::ErrorCode::Internal),
+        Some(whalerein_proto::ErrorCode::Conflict),
+        Some(whalerein_proto::ErrorCode::Expired),
+        Some(whalerein_proto::ErrorCode::Unavailable),
+        Some(whalerein_proto::ErrorCode::InstanceUnavailable),
+        Some(whalerein_proto::ErrorCode::RateLimited),
+        Some(whalerein_proto::ErrorCode::SnapshotRequired),
+        None,
+    ] {
+        assert!(
+            preserves_host_channel(&CoreError::Host {
+                code,
+                message: "host error".into(),
+            }),
+            "{code:?} arrived over a healthy channel and must preserve it"
+        );
+    }
+    for error in [
+        CoreError::Host {
+            code: Some(whalerein_proto::ErrorCode::ChannelReplaced),
+            message: "replaced".into(),
+        },
+        CoreError::Host {
+            code: Some(whalerein_proto::ErrorCode::Unauthorized),
+            message: "unauthorized".into(),
+        },
+        CoreError::ChannelMismatch,
+        CoreError::Unavailable("ws down".into()),
+        CoreError::Timeout,
+    ] {
+        assert!(
+            !preserves_host_channel(&error),
+            "{error:?} must rebuild the host channel"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_host_internal_watch_start_failure_preserves_the_channel_and_escalates_backoff() {
+    let (_dir, core, access, listener) = setup(false).await;
+    let key = core.session_key("session-1").await.unwrap();
+    let peer = tokio::spawn(async move {
+        let _stream = subscribe(&listener).await;
+        tokio::time::sleep(Duration::from_secs(15)).await;
+    });
+    let initial_handshakes = access.host.lock().unwrap().channel_handshake_steps;
+    let initial_queries = access.host.lock().unwrap().query_attempts;
+
+    access.host.lock().unwrap().watch_start_error = Some(whalerein_proto::ErrorCode::Internal);
+    let mut observation = core
+        .observe_session(
+            &key,
+            ObservationInterests::conversation(),
+            Cancellation::new(),
+        )
+        .await
+        .unwrap();
+
+    // Wait for two failed watch_session attempts under exponential backoff.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while access.host.lock().unwrap().query_attempts < initial_queries + 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "watch_session did not retry after host internal failure"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    assert_eq!(
+        access.host.lock().unwrap().channel_handshake_steps,
+        initial_handshakes,
+        "a host internal watch failure must not tear down and re-handshake the channel"
+    );
+    assert_ne!(
+        core.runtime.state("host-1"),
+        ConnectionState::Reconnecting,
+        "a session watch internal error must not mark the healthy host reconnecting"
+    );
+    assert!(
+        core.runtime.reconnect_count("host-1") >= 2,
+        "backoff must escalate across repeated host internal failures instead of resetting, got {}",
+        core.runtime.reconnect_count("host-1")
+    );
+
+    // Once the transient Host error clears, the existing channel attaches and
+    // clears the backoff counter.
+    access.host.lock().unwrap().watch_start_error = None;
+    let attached = tokio::time::timeout(Duration::from_secs(6), async {
+        while let Some(event) = observation.next_event().await {
+            if matches!(
+                event.payload,
+                SessionEventPayload::Conversation(ViewUpdate::State(_))
+            ) {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .expect("observation should attach once watch_start_error clears");
+    assert!(attached, "watch must emit baseline state after recovery");
+    assert_eq!(
+        access.host.lock().unwrap().channel_handshake_steps,
+        initial_handshakes,
+        "recovery must reuse the preserved channel without extra handshakes"
+    );
+    assert_eq!(
+        core.runtime.reconnect_count("host-1"),
+        0,
+        "successful watch attachment must clear the accumulated backoff"
+    );
+
+    observation.close().await;
+    peer.abort();
+}
+
 #[tokio::test]
 async fn a_watch_start_not_found_ends_the_observation_instead_of_reconnecting() {
     let access = FakeAccess::start().await;

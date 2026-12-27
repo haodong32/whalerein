@@ -1136,3 +1136,239 @@ async fn injected_watch_loss_consumes_only_the_armed_frame_and_session() {
     assert_eq!(router.fixture_dropped_live_deltas(), 1);
     assert!(!router.fixture_watch_drops.delta.consume("watched"));
 }
+
+#[tokio::test]
+async fn internal_dispatch_error_records_sanitized_diagnostic_with_trace_id() {
+    let (hub, router, mut device) = fixture().await;
+    let diagnostics = Arc::new(crate::observe::Diagnostics::new());
+    let metrics = Arc::new(crate::transport::router::HubMetrics::new());
+    router.set_diagnostics(Arc::clone(&diagnostics));
+    router.set_hub_metrics(Arc::clone(&metrics));
+    attach_shared(&hub, "reg-int-err").await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+
+    // Closing the Hub makes `watch_session` fail inside dispatch with
+    // `HubError::Closed`, which maps to `ErrorCode::Internal`.
+    hub.close();
+    let expires = crate::util::now_unix_ms() + 30_000;
+    let request_aad = aad(&device, "q-int-watch", expires);
+    let payload = RequestPayload {
+        payload: Some(request_payload::Payload::WatchSession(
+            whalerein_proto::WatchSession {
+                session_id: session,
+                interests: Some(whalerein_proto::ObservationInterests {
+                    conversation: true,
+                    questions: false,
+                }),
+            },
+        )),
+    };
+    let frame = device.seal(&request_aad, &payload);
+    let mut watch_request = request(
+        "q-int-watch",
+        RequestKind::Query,
+        &device,
+        frame.encode_to_vec(),
+    );
+    watch_request.expires_at_unix_ms = expires;
+    watch_request.trace_id = "trace-internal-watch-1".into();
+    let result = router
+        .handle(watch_request)
+        .await
+        .expect("failed host result");
+    assert_eq!(result.status, whalerein_proto::OnlineStatus::Failed as i32);
+    assert_eq!(result.error_code, ErrorCode::Internal as i32);
+    assert_eq!(result.error_message, "hub is closed");
+
+    let recent = diagnostics.recent();
+    assert_eq!(recent.len(), 1);
+    assert_eq!(recent[0].code, "request_internal_error");
+    assert_eq!(recent[0].trace_id, "trace-internal-watch-1");
+    assert!(
+        recent[0]
+            .message
+            .contains("watch_session failed with internal error: hub is closed"),
+        "unexpected diagnostic message: {}",
+        recent[0].message
+    );
+    assert_eq!(metrics.errors_total(), 1);
+
+    // Without a diagnostics ring installed, the fallback logging path still
+    // succeeds cleanly on internal errors.
+    let (hub_no_diag, router_no_diag, mut device_no_diag) = fixture().await;
+    attach_shared(&hub_no_diag, "reg-int-nodiag").await;
+    establish(&router_no_diag, &mut device_no_diag).await;
+    hub_no_diag.close();
+    let expires = crate::util::now_unix_ms() + 30_000;
+    let request_aad = aad(&device_no_diag, "q-int-nodiag", expires);
+    let payload = RequestPayload {
+        payload: Some(request_payload::Payload::ListSessions(ListSessions {
+            instance_id: None,
+            ..Default::default()
+        })),
+    };
+    let frame = device_no_diag.seal(&request_aad, &payload);
+    let mut request_no_diag = request(
+        "q-int-nodiag",
+        RequestKind::Query,
+        &device_no_diag,
+        frame.encode_to_vec(),
+    );
+    request_no_diag.expires_at_unix_ms = expires;
+    request_no_diag.trace_id = "trace-no-diag".into();
+    let result_no_diag = router_no_diag
+        .handle(request_no_diag)
+        .await
+        .expect("failed host result without diagnostics");
+    assert_eq!(result_no_diag.error_code, ErrorCode::Internal as i32);
+}
+
+#[test]
+fn safe_internal_detail_redacts_normalizes_and_bounds_text() {
+    use super::super::requests::request_payload_name;
+    use crate::observe::logging::sanitize_detail;
+    use whalerein_proto::request_payload::Payload;
+
+    assert_eq!(sanitize_detail("   \n\t "), "internal error");
+    assert_eq!(
+        sanitize_detail("line1\nBearer secret-token-123\r\ntail"),
+        "line1 Bearer [REDACTED]  tail"
+    );
+    let long = "é".repeat(150);
+    let bounded = sanitize_detail(&long);
+    assert!(bounded.len() <= 200);
+    assert!(bounded.chars().all(|ch| ch == 'é'));
+
+    let cases: &[(Option<Payload>, &str)] = &[
+        (
+            Some(Payload::ListSessions(Default::default())),
+            "list_sessions",
+        ),
+        (
+            Some(Payload::ListSources(Default::default())),
+            "list_sources",
+        ),
+        (
+            Some(Payload::GetRuntimeSnapshot(Default::default())),
+            "get_runtime_snapshot",
+        ),
+        (Some(Payload::GetSession(Default::default())), "get_session"),
+        (
+            Some(Payload::GetApproval(Default::default())),
+            "get_approval",
+        ),
+        (
+            Some(Payload::GetCommandResult(Default::default())),
+            "get_command_result",
+        ),
+        (
+            Some(Payload::SendMessage(Default::default())),
+            "send_message",
+        ),
+        (Some(Payload::Interrupt(Default::default())), "interrupt"),
+        (
+            Some(Payload::ResolveApproval(Default::default())),
+            "resolve_approval",
+        ),
+        (Some(Payload::Ping(Default::default())), "ping"),
+        (
+            Some(Payload::ListApprovals(Default::default())),
+            "list_approvals",
+        ),
+        (
+            Some(Payload::ReadHistory(Default::default())),
+            "read_history",
+        ),
+        (
+            Some(Payload::WatchSession(Default::default())),
+            "watch_session",
+        ),
+        (
+            Some(Payload::CheckVersions(Default::default())),
+            "check_versions",
+        ),
+        (
+            Some(Payload::UnwatchSession(Default::default())),
+            "unwatch_session",
+        ),
+        (
+            Some(Payload::ReadMessageReply(Default::default())),
+            "read_message_reply",
+        ),
+        (
+            Some(Payload::GetHostCapabilities(Default::default())),
+            "get_host_capabilities",
+        ),
+        (Some(Payload::ListModels(Default::default())), "list_models"),
+        (
+            Some(Payload::ReadSessionModel(Default::default())),
+            "read_session_model",
+        ),
+        (
+            Some(Payload::SelectSessionModel(Default::default())),
+            "select_session_model",
+        ),
+        (
+            Some(Payload::WaitSession(Default::default())),
+            "wait_session",
+        ),
+        (
+            Some(Payload::CancelSessionWait(Default::default())),
+            "cancel_session_wait",
+        ),
+        (
+            Some(Payload::ReadWaitState(Default::default())),
+            "read_wait_state",
+        ),
+        (
+            Some(Payload::CreateSession(Default::default())),
+            "create_session",
+        ),
+        (
+            Some(Payload::ReadPendingQueue(Default::default())),
+            "read_pending_queue",
+        ),
+        (
+            Some(Payload::UpdatePendingQueue(Default::default())),
+            "update_pending_queue",
+        ),
+        (
+            Some(Payload::ListQuestions(Default::default())),
+            "list_questions",
+        ),
+        (
+            Some(Payload::GetQuestion(Default::default())),
+            "get_question",
+        ),
+        (
+            Some(Payload::AnswerQuestion(Default::default())),
+            "answer_question",
+        ),
+        (
+            Some(Payload::CancelQuestion(Default::default())),
+            "cancel_question",
+        ),
+        (
+            Some(Payload::CancelQuestionAnswer(Default::default())),
+            "cancel_question_answer",
+        ),
+        (
+            Some(Payload::ForkSession(Default::default())),
+            "fork_session",
+        ),
+        (
+            Some(Payload::OpenAttachment(Default::default())),
+            "open_attachment",
+        ),
+        (None, "unspecified"),
+    ];
+    for (payload, expected) in cases {
+        assert_eq!(
+            request_payload_name(&RequestPayload {
+                payload: payload.clone(),
+            }),
+            *expected
+        );
+    }
+}

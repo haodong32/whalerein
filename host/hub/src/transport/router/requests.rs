@@ -521,6 +521,7 @@ impl HostRouter {
             }
         };
         self.persist_device_activity(&request.device_id, crate::util::now_unix_ms());
+        let payload_name = request_payload_name(&payload);
         // The answered dispatch runs under the request's own deadline. A
         // stale client request no longer exists: the admitted journal fences a
         // replay and the adapter releases its native claim on cancellation.
@@ -528,6 +529,9 @@ impl HostRouter {
         let response = match response {
             Ok(response) => response,
             Err((code, detail)) => {
+                if code == ErrorCode::Internal {
+                    self.record_internal_dispatch_error(payload_name, &request.trace_id, &detail);
+                }
                 let mut result =
                     self.reply(&request, OnlineStatus::Failed, code, "operation failed");
                 result.error_message = detail;
@@ -545,12 +549,17 @@ impl HostRouter {
                 );
             }
             Err(_) => {
+                self.record_internal_dispatch_error(
+                    payload_name,
+                    &request.trace_id,
+                    "response seal failed",
+                );
                 return self.reply(
                     &request,
                     OnlineStatus::Failed,
                     ErrorCode::Internal,
                     "response seal failed",
-                )
+                );
             }
         };
         // A duplicate while the journal is still Admitted is explicitly
@@ -646,6 +655,73 @@ impl HostRouter {
         }
         result.result_body = sealed_bytes;
         result
+    }
+
+    fn record_internal_dispatch_error(&self, payload_name: &str, trace_id: &str, detail: &str) {
+        let summary = format!(
+            "{payload_name} failed with internal error: {}",
+            crate::observe::logging::sanitize_detail(detail)
+        );
+        let trace_id = (!trace_id.trim().is_empty()).then_some(trace_id);
+        if let Some(diagnostics) = self.diagnostics() {
+            diagnostics.record_error(
+                "request_internal_error",
+                ErrorLayer::Router,
+                trace_id,
+                summary,
+            );
+            if let Some(metrics) = self.hub_metrics() {
+                metrics.record_error();
+                metrics.set_recent_errors(diagnostics.len() as u64);
+            }
+            return;
+        }
+        let mut fields =
+            crate::observe::logging::LogFields::new("router", "request_internal_error")
+                .with_error_code("internal");
+        if let Some(trace_id) = trace_id {
+            fields = fields.with_trace_id(trace_id);
+        }
+        crate::observe::logging::error(fields, &summary);
+    }
+}
+
+pub(super) fn request_payload_name(payload: &RequestPayload) -> &'static str {
+    match payload.payload {
+        Some(request_payload::Payload::ListSessions(_)) => "list_sessions",
+        Some(request_payload::Payload::ListSources(_)) => "list_sources",
+        Some(request_payload::Payload::GetRuntimeSnapshot(_)) => "get_runtime_snapshot",
+        Some(request_payload::Payload::GetSession(_)) => "get_session",
+        Some(request_payload::Payload::GetApproval(_)) => "get_approval",
+        Some(request_payload::Payload::GetCommandResult(_)) => "get_command_result",
+        Some(request_payload::Payload::SendMessage(_)) => "send_message",
+        Some(request_payload::Payload::Interrupt(_)) => "interrupt",
+        Some(request_payload::Payload::ResolveApproval(_)) => "resolve_approval",
+        Some(request_payload::Payload::Ping(_)) => "ping",
+        Some(request_payload::Payload::ListApprovals(_)) => "list_approvals",
+        Some(request_payload::Payload::ReadHistory(_)) => "read_history",
+        Some(request_payload::Payload::WatchSession(_)) => "watch_session",
+        Some(request_payload::Payload::CheckVersions(_)) => "check_versions",
+        Some(request_payload::Payload::UnwatchSession(_)) => "unwatch_session",
+        Some(request_payload::Payload::ReadMessageReply(_)) => "read_message_reply",
+        Some(request_payload::Payload::GetHostCapabilities(_)) => "get_host_capabilities",
+        Some(request_payload::Payload::ListModels(_)) => "list_models",
+        Some(request_payload::Payload::ReadSessionModel(_)) => "read_session_model",
+        Some(request_payload::Payload::SelectSessionModel(_)) => "select_session_model",
+        Some(request_payload::Payload::WaitSession(_)) => "wait_session",
+        Some(request_payload::Payload::CancelSessionWait(_)) => "cancel_session_wait",
+        Some(request_payload::Payload::ReadWaitState(_)) => "read_wait_state",
+        Some(request_payload::Payload::CreateSession(_)) => "create_session",
+        Some(request_payload::Payload::ReadPendingQueue(_)) => "read_pending_queue",
+        Some(request_payload::Payload::UpdatePendingQueue(_)) => "update_pending_queue",
+        Some(request_payload::Payload::ListQuestions(_)) => "list_questions",
+        Some(request_payload::Payload::GetQuestion(_)) => "get_question",
+        Some(request_payload::Payload::AnswerQuestion(_)) => "answer_question",
+        Some(request_payload::Payload::CancelQuestion(_)) => "cancel_question",
+        Some(request_payload::Payload::CancelQuestionAnswer(_)) => "cancel_question_answer",
+        Some(request_payload::Payload::ForkSession(_)) => "fork_session",
+        Some(request_payload::Payload::OpenAttachment(_)) => "open_attachment",
+        None => "unspecified",
     }
 }
 
