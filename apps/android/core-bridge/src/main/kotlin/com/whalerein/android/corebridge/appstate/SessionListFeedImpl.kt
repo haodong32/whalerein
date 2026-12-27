@@ -19,12 +19,12 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import com.whalerein.android.corebridge.AppAction
 import com.whalerein.android.corebridge.SessionListDisplayState
 import com.whalerein.android.corebridge.SessionListSnapshot as AppSessionListSnapshot
-import com.whalerein.android.corebridge.StoreSnapshot
 import com.whalerein.android.corebridge.ports.toCoreFailure
 import com.whalerein.android.corebridge.ports.toStableCoreFailure
 
@@ -40,12 +40,8 @@ class SessionListFeedImpl internal constructor(
 
     init {
         scope.launch {
-            controller.snapshot.collect { snapshot ->
-                when (snapshot) {
-                    is StoreSnapshot.All -> apply(snapshot.v1.sessionList)
-                    is StoreSnapshot.SessionList -> apply(snapshot.v1)
-                    else -> Unit
-                }
+            controller.sessionList.filterNotNull().collect { snapshot ->
+                apply(snapshot)
             }
         }
     }
