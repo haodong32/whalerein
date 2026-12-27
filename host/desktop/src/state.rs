@@ -2282,7 +2282,9 @@ mod harness_tests {
             format!("corrupt-installation-{}\n", std::process::id()).as_bytes(),
         )
         .unwrap();
-        let store = whalerein_cloud_account::secrets::KeyringSecretStore::new("com.whalerein.hub");
+        let store = whalerein_cloud_account::secrets::KeyringSecretStore::new(
+            crate::build_info::keyring_service(),
+        );
         let key = format!(
             "account:production:corrupt-installation-{}",
             std::process::id()

@@ -1,5 +1,6 @@
 import { projectServiceSettings } from './bridge.project';
 import type {
+  BuildChannel,
   CloudState,
   DshAppServerHealth,
   ErrorLayer,
@@ -541,7 +542,14 @@ export function demoAgents(scenario: Scenario): MockAgent[] {
   return agents;
 }
 
-export function initialServiceSettings(scenario: Scenario, debug: boolean): ServiceSettings {
+export function initialServiceSettings(
+  scenario: Scenario,
+  debug: boolean,
+  channel?: string | null
+): ServiceSettings {
+  const buildChannel: BuildChannel =
+    channel === 'preview' ? 'preview' : debug || channel === 'dev' ? 'dev' : 'prod';
+  const allowEnvironmentSelection = buildChannel !== 'prod';
   const standalone =
     scenario === 'standalone' ||
     scenario === 'standalone-unset' ||
@@ -565,8 +573,9 @@ export function initialServiceSettings(scenario: Scenario, debug: boolean): Serv
   const signedIn = !standalone && !signedOut;
   return projectServiceSettings({
     mode: standalone ? 'standalone' : 'cloud',
-    cloudEnvironment: debug ? 'staging' : 'production',
-    allowEnvironmentSelection: debug,
+    buildChannel,
+    cloudEnvironment: allowEnvironmentSelection ? 'staging' : 'production',
+    allowEnvironmentSelection,
     accountEmail: signedIn ? 'operator@example.test' : null,
     standaloneRelay:
       scenario === 'standalone' ||

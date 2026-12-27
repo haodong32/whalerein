@@ -37,9 +37,27 @@ sources. Extra arguments are forwarded to the binary: `pnpm hub -- --autostart`
 starts the tray without opening a window.
 
 `pnpm hub:ui` runs Vite in development mode, where the bridge falls back to the
-mock fixtures. Useful query parameters: `?debug=1` (environment switch),
+mock fixtures. Useful query parameters: `?debug=1` (dev environment switch),
+`?channel=preview` (preview environment switch),
 `?scenario=ready|codex-setup|dsh-app-server-conflict|...`, `?owner=devices` and
 `?pairing=expired|paired|error`.
+
+## Build channels
+
+Hub uses the same three-channel axis as iOS (`dev`, `preview`, `prod`):
+
+| Channel | Build switch | Bundle / Keyring ID | Display name | Cloud environment switch |
+| --- | --- | --- | --- | --- |
+| `dev` | `debug_assertions` (`pnpm hub`) | `com.whalerein.hub` | `WhaleRein Hub` | on (`DEBUG`) |
+| `preview` | `--features preview --config tauri.preview.conf.json` | `com.whalerein.hub.preview` | `WhaleRein Hub Preview` | on (`PREVIEW`) |
+| `prod` | release default (no `preview` feature) | `com.whalerein.hub` | `WhaleRein Hub` | off (fail-closed `Production`) |
+
+`preview` uses the brand lime-on-dark icon set under `host/desktop/icons/preview/`
+and isolates app data, OS Keychain/Credential Manager entries, single-instance
+locks, and autostart registration from `prod`, so both installs can run
+side-by-side on macOS and Windows. Ad Hoc packaging scripts
+(`scripts/export-macos.sh`, `scripts/export-windows.ps1`) default to `preview`
+and accept `--channel prod` / `-Channel prod` for production packages.
 
 ## Snapshot fixtures
 

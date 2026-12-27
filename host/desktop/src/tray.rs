@@ -17,7 +17,9 @@ use crate::windows::{self, WindowKind};
 const TRAY_ID: &str = "whalerein-hub";
 #[cfg(target_os = "macos")]
 const MARK: &[u8] = include_bytes!("../../../assets/brand/png/whalerein-mark-light-512.png");
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), feature = "preview"))]
+const MARK: &[u8] = include_bytes!("../icons/preview/128x128@2x.png");
+#[cfg(all(not(target_os = "macos"), not(feature = "preview")))]
 const MARK: &[u8] = include_bytes!("../../../assets/brand/png/whalerein-icon-192.png");
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -165,7 +167,8 @@ impl TrayState {
             ""
         };
         format!(
-            "WhaleRein Hub · {status}{awake}\n{shared} shared · {} connected",
+            "{} · {status}{awake}\n{shared} shared · {} connected",
+            crate::build_info::display_name(),
             self.live_count()
         )
     }
@@ -445,7 +448,7 @@ fn menu_plan(view: &TrayState) -> Vec<MenuNode> {
             })
             .collect();
         rows.push(MenuNode::Submenu {
-            label: "DEBUG · Cloud environment".to_string(),
+            label: crate::build_info::environment_menu_label().to_string(),
             enabled: !view.standalone,
             children: environments,
         });
@@ -463,7 +466,11 @@ fn menu_plan(view: &TrayState) -> Vec<MenuNode> {
         view.prevent_sleep,
     ));
     rows.push(MenuNode::Separator);
-    rows.push(item_node("quit", "Quit WhaleRein Hub", true));
+    rows.push(item_node(
+        "quit",
+        crate::build_info::quit_menu_label(),
+        true,
+    ));
     rows
 }
 
@@ -471,13 +478,13 @@ fn menu_plan(view: &TrayState) -> Vec<MenuNode> {
 fn initial_menu_plan() -> Vec<MenuNode> {
     vec![
         item_node("settings", "Open Hub…", true),
-        item_node("quit", "Quit WhaleRein Hub", true),
+        item_node("quit", crate::build_info::quit_menu_label(), true),
     ]
 }
 
 /// The tray tooltip before state is known.
 fn tray_tooltip() -> &'static str {
-    "WhaleRein Hub"
+    crate::build_info::display_name()
 }
 
 /// The bundled tray mark for this platform.
@@ -729,7 +736,7 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
                     if let Err(error) = act(&app, app.state::<AppState>(), &id).await {
                         app.dialog()
                             .message(error)
-                            .title("WhaleRein Hub")
+                            .title(crate::build_info::display_name())
                             .kind(MessageDialogKind::Error)
                             .show(|_| {});
                     }
@@ -924,7 +931,10 @@ mod harness_tests {
     fn tooltip_reports_mode_sign_in_and_sharing_status() {
         let mut state = view();
         state.standalone = true;
-        assert!(state.tooltip().starts_with("WhaleRein Hub · Standalone"));
+        assert!(state.tooltip().starts_with(&format!(
+            "{} · Standalone",
+            crate::build_info::display_name()
+        )));
         assert!(state.tooltip().ends_with("0 shared · 0 connected"));
 
         let mut state = view();
@@ -955,7 +965,10 @@ mod harness_tests {
             state.cloud_status = cloud.to_string();
             let tooltip = state.tooltip();
             assert!(
-                tooltip.starts_with(&format!("WhaleRein Hub · {expected}")),
+                tooltip.starts_with(&format!(
+                    "{} · {expected}",
+                    crate::build_info::display_name()
+                )),
                 "Cloud state {cloud:?} must not be reported as a connection in progress: {tooltip}"
             );
         }
@@ -979,9 +992,10 @@ mod harness_tests {
         state.standalone = true;
         assert!(!state.tooltip().contains("awake"));
         state.sleep_guard_active = true;
-        assert!(state
-            .tooltip()
-            .starts_with("WhaleRein Hub · Standalone · awake"));
+        assert!(state.tooltip().starts_with(&format!(
+            "{} · Standalone · awake",
+            crate::build_info::display_name()
+        )));
     }
 
     #[test]
@@ -1058,8 +1072,14 @@ mod harness_tests {
         assert!(read.sources.is_empty());
         assert!(read.requests.is_empty());
         assert!(read.devices.is_empty());
-        assert_eq!(read.debug_environment.is_some(), cfg!(debug_assertions));
-        assert!(read.tooltip().starts_with("WhaleRein Hub · Standalone"));
+        assert_eq!(
+            read.debug_environment.is_some(),
+            crate::service::allow_environment_selection()
+        );
+        assert!(read.tooltip().starts_with(&format!(
+            "{} · Standalone",
+            crate::build_info::display_name()
+        )));
 
         let cloud = crate::test_support::MockApp::new();
         cloud.configure(crate::service::Mode::Cloud, None);
@@ -1444,14 +1464,20 @@ mod menu_plan_tests {
                 "  submenu Old & slow | true",
                 "    item disconnect:d2 | Disconnect | false",
                 "  item disconnect-all | Disconnect all… | true",
-                "submenu DEBUG · Cloud environment | false",
+                &format!(
+                    "submenu {} | false",
+                    crate::build_info::environment_menu_label()
+                ),
                 "  check environment:production | Production | true | false",
                 "  check environment:staging | Staging | true | true",
                 "  check environment:local | Local | true | false",
                 "check autostart | Launch at login | true | true",
                 "check prevent-sleep | Keep awake while sharing | true | false",
                 "separator",
-                "item quit | Quit WhaleRein Hub | true",
+                &format!(
+                    "item quit | {} | true",
+                    crate::build_info::quit_menu_label()
+                ),
             ]
         );
     }
@@ -1662,11 +1688,14 @@ mod menu_plan_tests {
         assert_eq!(
             plan_lines(&initial_menu_plan(), 0),
             [
-                "item settings | Open Hub… | true",
-                "item quit | Quit WhaleRein Hub | true",
+                "item settings | Open Hub… | true".to_string(),
+                format!(
+                    "item quit | {} | true",
+                    crate::build_info::quit_menu_label()
+                ),
             ]
         );
-        assert_eq!(tray_tooltip(), "WhaleRein Hub");
+        assert_eq!(tray_tooltip(), crate::build_info::display_name());
         let mark = Image::from_bytes(tray_mark()).unwrap();
         assert!(mark.width() > 0);
         assert_eq!(mark.width(), mark.height());

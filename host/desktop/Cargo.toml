@@ -20,6 +20,9 @@ tempfile = { workspace = true }
 
 [features]
 default = []
+# Release-optimized Preview build (`com.whalerein.hub.preview`): isolated
+# Keychain service, Preview display name/icon, and Staging/Local selector.
+preview = []
 # Local-only browser/Keychain/Access acceptance probe (`#[ignore]` by default).
 cloud-e2e = []
 

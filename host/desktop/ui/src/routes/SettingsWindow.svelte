@@ -368,7 +368,8 @@
     {:else}
       {#if settings.allowEnvironmentSelection && !standalone}
         <label class="debug-bar">
-          <strong>DEBUG</strong> Cloud environment
+          <strong>{settings.buildChannel === 'preview' ? 'PREVIEW' : 'DEBUG'}</strong> Cloud
+          environment
           <select
             aria-label="Cloud environment"
             value={settings.cloudEnvironment}

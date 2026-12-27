@@ -14,7 +14,7 @@ use tauri::{AppHandle, Manager};
 use tauri_plugin_notification::{NotificationExt, PermissionState};
 
 /// Title shared by every Hub notification.
-const NOTIFICATION_TITLE: &str = "WhaleRein Hub";
+const NOTIFICATION_TITLE: &str = crate::build_info::display_name();
 /// Body used when a waiting device reported no usable display name.
 const PAIRING_FALLBACK: &str = "A device is waiting for pairing approval";
 /// Body used when a shared Agent row has no usable label.
@@ -685,7 +685,7 @@ mod tests {
         assert_eq!(
             sink.notes(),
             vec![DesktopNotification {
-                title: "WhaleRein Hub".into(),
+                title: crate::build_info::display_name().into(),
                 body: "iPhone is waiting for pairing approval".into(),
             }]
         );
@@ -796,7 +796,7 @@ mod tests {
         assert_eq!(
             sink.notes(),
             vec![DesktopNotification {
-                title: "WhaleRein Hub".into(),
+                title: crate::build_info::display_name().into(),
                 body: "DSH: sharing needs attention".into(),
             }]
         );

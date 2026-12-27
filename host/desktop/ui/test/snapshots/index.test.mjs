@@ -88,6 +88,12 @@ describe('hub-01-settings', () => {
       wait: async (p) => expect(p.getByLabel('Cloud environment')).toBeVisible()
     },
     {
+      state: 'cloud-preview-env',
+      scenario: 'cloud',
+      channel: 'preview',
+      wait: async (p) => expect(p.getByText('PREVIEW', { exact: true })).toBeVisible()
+    },
+    {
       state: 'cloud-discovery-error',
       scenario: 'discovery-error',
       wait: async (p) => expect(p.getByRole('button', { name: 'Retry' })).toBeVisible()
@@ -135,7 +141,8 @@ describe('hub-01-settings', () => {
           height: 580,
           scenario: spec.scenario,
           owner: spec.owner,
-          debug: spec.debug
+          debug: spec.debug,
+          channel: spec.channel
         },
         async (page) => {
           await spec.wait(page);

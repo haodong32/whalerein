@@ -320,7 +320,11 @@ export function createMockBridge(): HubBridge {
                   : null
         }
       : null;
-  const service = initialServiceSettings(scenario, params.get('debug') === '1');
+  const service = initialServiceSettings(
+    scenario,
+    params.get('debug') === '1',
+    params.get('channel')
+  );
   // Production keeps a Standalone enrollment dormant while Cloud is selected,
   // and a Cloud account survives a Standalone detour; the fixture mirrors both
   // so mode switches exercise the same projections as `AppState`.

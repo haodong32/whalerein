@@ -1,0 +1,15 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "WhaleRein Hub Preview",
+  "identifier": "com.whalerein.hub.preview",
+  "bundle": {
+    "icon": [
+      "icons/preview/32x32.png",
+      "icons/preview/128x128.png",
+      "icons/preview/128x128@2x.png",
+      "icons/preview/icon.icns",
+      "icons/preview/icon.ico"
+    ],
+    "shortDescription": "WhaleRein Hub Preview"
+  }
+}

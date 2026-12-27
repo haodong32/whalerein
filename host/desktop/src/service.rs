@@ -194,7 +194,8 @@ impl ServiceConfig {
 }
 
 pub fn allow_environment_selection() -> bool {
-    cfg!(debug_assertions) || std::env::var("WHALEREIN_HUB_DEBUG_ENV").as_deref() == Ok("1")
+    crate::build_info::channel().allows_environment_selection_by_default()
+        || std::env::var("WHALEREIN_HUB_DEBUG_ENV").as_deref() == Ok("1")
 }
 
 pub fn load_config(data_dir: &Path) -> Result<Option<ServiceConfig>, String> {
@@ -493,6 +494,7 @@ pub fn remove_standalone_ca(path: &Path) {
 #[serde(rename_all = "camelCase")]
 pub struct ServiceSettings {
     pub mode: String,
+    pub build_channel: String,
     pub cloud_environment: String,
     pub allow_environment_selection: bool,
     pub account_email: Option<String>,
@@ -542,6 +544,7 @@ impl ServiceRuntime {
             .flatten();
         ServiceSettings {
             mode: self.configured.mode.as_str().to_string(),
+            build_channel: crate::build_info::channel().as_str().to_string(),
             cloud_environment: self.configured.environment.as_str().to_string(),
             allow_environment_selection: allow_environment_selection(),
             account_email: self.account.as_ref().map(|value| value.email().to_string()),
@@ -913,6 +916,7 @@ OVHgG+hy6do2uQOy09l48IkmNlv6q9DNXDCkwYx9pPJmuAI3P9Mh7I5c0z4=
                 "{:?}",
                 ServiceSettings {
                     mode: "standalone".to_string(),
+                    build_channel: "prod".to_string(),
                     cloud_environment: "production".to_string(),
                     allow_environment_selection: false,
                     account_email: None,
@@ -1702,7 +1706,7 @@ OVHgG+hy6do2uQOy09l48IkmNlv6q9DNXDCkwYx9pPJmuAI3P9Mh7I5c0z4=
         }
     }
 
-    #[cfg(not(debug_assertions))]
+    #[cfg(all(not(debug_assertions), not(feature = "preview")))]
     #[test]
     fn release_build_locks_environment_to_production_by_default() {
         let _guard = std::env::var_os("WHALEREIN_HUB_DEBUG_ENV");
@@ -1725,5 +1729,14 @@ OVHgG+hy6do2uQOy09l48IkmNlv6q9DNXDCkwYx9pPJmuAI3P9Mh7I5c0z4=
         .unwrap();
         let loaded = load_config(dir.path()).unwrap().unwrap();
         assert_eq!(loaded.environment, CloudEnvironment::Production);
+    }
+
+    #[cfg(feature = "preview")]
+    #[test]
+    fn preview_build_allows_environment_selection_by_default() {
+        assert!(allow_environment_selection());
+        let runtime = ServiceRuntime::default();
+        assert_eq!(runtime.settings().build_channel, "preview");
+        assert!(runtime.settings().allow_environment_selection);
     }
 }

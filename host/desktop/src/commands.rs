@@ -2155,7 +2155,7 @@ mod command_tests {
     fn quit_and_sign_out_dialog_decisions_are_pure() {
         assert!(quit_confirmation(0).is_none());
         let (title, message) = quit_confirmation(1).expect("one device");
-        assert_eq!(title, "Quit WhaleRein Hub?");
+        assert_eq!(title, crate::build_info::quit_dialog_title());
         assert!(message.ends_with("1 connected device will be disconnected."));
         let (_, message) = quit_confirmation(3).expect("three devices");
         assert!(message.ends_with("3 connected devices will be disconnected."));

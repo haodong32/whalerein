@@ -5,6 +5,7 @@
 //! agent processes keep running.
 
 mod auth;
+mod build_info;
 mod codex_setup;
 mod commands;
 mod notifications;

@@ -1,4 +1,5 @@
 export type ServiceMode = 'standalone' | 'cloud';
+export type BuildChannel = 'dev' | 'preview' | 'prod';
 export type CloudEnvironment = 'local' | 'staging' | 'production';
 export type PairingState = 'idle' | 'waiting' | 'paired' | 'expired' | 'error';
 
@@ -108,6 +109,7 @@ export interface DiagnosticsEndpoint {
 
 export interface ServiceSettings {
   mode: ServiceMode;
+  buildChannel: BuildChannel;
   cloudEnvironment: CloudEnvironment;
   allowEnvironmentSelection: boolean;
   accountEmail: string | null;
