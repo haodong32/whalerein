@@ -8,6 +8,7 @@ mod auth;
 mod build_info;
 mod codex_setup;
 mod commands;
+mod gui_path;
 mod notifications;
 mod products;
 mod runtime;
@@ -134,6 +135,7 @@ fn handle_run_event<R: tauri::Runtime>(app: &tauri::AppHandle<R>, event: tauri::
 }
 
 pub fn run() {
+    gui_path::hydrate();
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let application = configure(tauri::Builder::default())
         .setup(|app| {
