@@ -165,6 +165,8 @@ enum AccountArgs {
 
 #[derive(Debug, Subcommand)]
 enum ProfileAction {
+    /// List managed client profiles and show the active selection.
+    List,
     /// Use an existing profile for subsequent commands.
     Use { name: String },
 }
@@ -173,6 +175,9 @@ impl AccountArgs {
     fn into_command(self) -> (Command, Option<String>) {
         match self {
             Self::Login { environment } => (Command::Login { environment }, None),
+            Self::Profile {
+                action: ProfileAction::List,
+            } => (Command::ListProfiles, None),
             Self::Profile {
                 action: ProfileAction::Use { name },
             } => (Command::UseProfile { name }, None),
@@ -315,6 +320,12 @@ enum SessionArgs {
         /// Match a case-insensitive title substring.
         #[arg(long, value_name = "TITLE")]
         search: Option<String>,
+        /// Show only running sessions or sessions waiting for confirmation.
+        #[arg(long, conflicts_with = "attention")]
+        active: bool,
+        /// Show only sessions waiting for approval or a question answer.
+        #[arg(long)]
+        attention: bool,
         /// Maximum number of matching sessions to show.
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
         limit: Option<u32>,
@@ -511,6 +522,8 @@ impl SessionArgs {
                 instance,
                 all,
                 search,
+                active,
+                attention,
                 limit,
             } => (
                 Command::Sessions {
@@ -518,6 +531,8 @@ impl SessionArgs {
                     instance,
                     all,
                     search,
+                    active,
+                    attention,
                     limit,
                 },
                 host,
@@ -1125,6 +1140,8 @@ pub enum Command {
     AccountRevokeSession {
         id: String,
     },
+    /// List managed client profiles.
+    ListProfiles,
     /// Select a named profile.
     UseProfile {
         name: String,
@@ -1156,6 +1173,8 @@ pub enum Command {
         instance: Option<String>,
         all: bool,
         search: Option<String>,
+        active: bool,
+        attention: bool,
         limit: Option<u32>,
     },
 
@@ -1480,6 +1499,7 @@ impl Command {
     pub fn name(&self) -> &'static str {
         match self {
             Self::Login { .. } => "login",
+            Self::ListProfiles => "profile.list",
             Self::UseProfile { .. } => "profile.use",
             Self::AccountStatus => "status",
             Self::AccountSessions => "account.sessions",
@@ -2071,5 +2091,45 @@ mod coverage_tests {
             } => {}
             other => panic!("unexpected action {other:?}"),
         }
+    }
+
+    #[test]
+    fn profile_list_and_session_list_state_filters_parse() {
+        let (command, host) = Cli::try_parse_from(["whalerein", "profile", "list"])
+            .unwrap()
+            .into_command();
+        assert!(matches!(command, Command::ListProfiles));
+        assert_eq!(command.name(), "profile.list");
+        assert!(host.is_none());
+
+        let (active_cmd, _) = Cli::try_parse_from(["whalerein", "session", "list", "--active"])
+            .unwrap()
+            .into_command();
+        assert!(matches!(
+            active_cmd,
+            Command::Sessions {
+                active: true,
+                attention: false,
+                ..
+            }
+        ));
+
+        let (attention_cmd, _) =
+            Cli::try_parse_from(["whalerein", "session", "list", "--attention"])
+                .unwrap()
+                .into_command();
+        assert!(matches!(
+            attention_cmd,
+            Command::Sessions {
+                active: false,
+                attention: true,
+                ..
+            }
+        ));
+
+        assert!(
+            Cli::try_parse_from(["whalerein", "session", "list", "--active", "--attention"])
+                .is_err()
+        );
     }
 }

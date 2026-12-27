@@ -27,14 +27,15 @@ use whalerein_core::{Core, CoreError};
 use crate::cli::{AppCommand, Cli, Command, ModelAction, QueueCommand};
 use crate::diagnostics::CliDiagnosticSink;
 use crate::output::{
-    approval_data, command_data, core_error_outcome, download_data, history_message_data,
-    history_page_data, host_connection_data, hosts_data, is_tail_output, lifecycle_error_code,
-    lifecycle_exit_code, manifest_data, render_agent, render_agents, render_approval,
-    render_approvals, render_command, render_download, render_history_message, render_history_page,
-    render_host_status, render_hosts, render_lifecycle_outcome, render_manifest, render_models,
-    render_pair, render_pairing_history, render_questions, render_queue, render_session_model,
-    render_sessions, render_snapshot, retain_visible_sessions, sanitize_field, sessions_data,
-    snapshot_data, tail_event_json, CliError, CliOutcome, DownloadProgressRenderer, TailRenderer,
+    approval_data, command_data, core_error_outcome, download_data, filter_sessions_by_state,
+    history_message_data, history_page_data, host_connection_data, hosts_data, is_tail_output,
+    lifecycle_error_code, lifecycle_exit_code, manifest_data, render_agent, render_agents,
+    render_approval, render_approvals, render_command, render_download, render_history_message,
+    render_history_page, render_host_status, render_hosts, render_lifecycle_outcome,
+    render_manifest, render_models, render_pair, render_pairing_history, render_questions,
+    render_queue, render_session_model, render_sessions, render_snapshot, retain_visible_sessions,
+    sanitize_field, sessions_data, snapshot_data, tail_event_json, CliError, CliOutcome,
+    DownloadProgressRenderer, TailRenderer,
 };
 use crate::session_target::{self, PageMatch, SessionInputError};
 use crate::signal::{read_stdin_bounded, StdinReadError};
@@ -585,6 +586,15 @@ where
     // fresh shell with no sign-in, and before the message body is read.
     if let Command::Completion { shell } = &command {
         return completion_outcome(&command, *shell, json);
+    }
+    if matches!(command, Command::ListProfiles) {
+        return match crate::profile::list_profiles(config.as_deref(), profile.as_deref()) {
+            Ok(inventory) => {
+                let human = crate::profile::render_profiles(&inventory);
+                CliOutcome::success(&command, json!(inventory), human)
+            }
+            Err(error) => core_error_outcome(&command, error),
+        };
     }
     if let Command::Send { operation_id, .. } = &mut command {
         operation_id.get_or_insert_with(Core::new_command_id);
@@ -1334,6 +1344,8 @@ async fn dispatch(
             instance,
             all,
             search,
+            active,
+            attention,
             limit,
         } => {
             // Core owns the listing policy: Agent resolution, page bounds,
@@ -1354,6 +1366,7 @@ async fn dispatch(
                 list.sessions
                     .retain(|session| session.title.to_lowercase().contains(&search));
             }
+            filter_sessions_by_state(&mut list, *active, *attention);
             let total = list.sessions.len();
             if let Some(limit) = limit.or_else(|| (!*all && !cli.json).then_some(20)) {
                 list.sessions.truncate(limit as usize);
@@ -2182,12 +2195,12 @@ async fn dispatch(
                 doctor(core, command, cli, export.as_deref()).await
             }
         }
-        // Completion is answered before dispatch, before any profile or Host
-        // access; this arm only keeps the match exhaustive.
-        Command::Completion { .. } => Ok(CliOutcome::local_failure(
+        // Completion and `profile list` are answered before dispatch, before
+        // any Core or Host access; this arm only keeps the match exhaustive.
+        Command::Completion { .. } | Command::ListProfiles => Ok(CliOutcome::local_failure(
             command,
             "internal_error",
-            "completion was routed to the raw dispatcher",
+            "local command was routed to the raw dispatcher",
             1,
         )),
     };

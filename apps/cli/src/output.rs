@@ -1603,6 +1603,16 @@ pub fn retain_visible_sessions(list: &mut SessionList, all: bool) {
     }
 }
 
+/// Apply `--active` or `--attention` filtering before display truncation.
+pub fn filter_sessions_by_state(list: &mut SessionList, active: bool, attention: bool) {
+    if active {
+        list.sessions
+            .retain(|session| session.running || session.needs_confirmation);
+    } else if attention {
+        list.sessions.retain(|session| session.needs_confirmation);
+    }
+}
+
 pub fn render_agents(host_id: &str, agents: &[whalerein_core::api::SourceInstance]) -> String {
     use std::fmt::Write;
 
