@@ -87,7 +87,9 @@ class SessionListFeedImplTest {
     @Test
     fun `open skips duplicate LoadSessions when Bootstrap already primed cached inventory`() = runBlocking {
         val bridge = AppControllerBridge.scenario("sessions.multi-workspace")
-        val host = HostRef(InstanceId("local"), HostId("host-local"))
+        // Use a dedicated Host ID so the scenario bridge's initial Ready
+        // snapshot for "host-local" cannot race with the primed Cached fixture.
+        val host = HostRef(InstanceId("local"), HostId("host-primed"))
         val cachedSnapshot = com.whalerein.android.corebridge.SessionListSnapshot(
             revision = 1uL,
             hostId = host.hostId.value,

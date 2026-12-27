@@ -548,6 +548,35 @@ func TestRegistryKickHelpersAndAccessors(t *testing.T) {
 	_ = device.CloseNow()
 }
 
+func TestKickHostPreservesZeroRTTDeviceConnections(t *testing.T) {
+	server := newTestServer(t, newAuthFixture())
+	url := newTestURL(t, server)
+
+	host := dial(t, url, "host:h:host-credential")
+	defer host.CloseNow()
+	device := dial(t, url+"?host_id=h", "device-token")
+	defer device.CloseNow()
+	waitConnections(t, server, 2)
+
+	// Re-enrollment or eviction kicks the Host connection, while 0-RTT Device
+	// connections carrying the same HostID remain open for selective scope drops.
+	if kicked := server.KickHost("h"); kicked != 1 {
+		t.Fatalf("KickHost closed %d connections, want 1", kicked)
+	}
+	waitConnections(t, server, 1)
+	if _, ok := server.Registry().HostConnection("h"); ok {
+		t.Fatal("HostConnection still present after KickHost")
+	}
+	if ids := server.ConnectedDeviceIDs(); !ids["d"] || len(ids) != 1 {
+		t.Fatalf("connected devices after KickHost = %+v, want only d", ids)
+	}
+
+	writeFrame(t, device, Frame{Type: TypeSubscribe, MessageID: 1, Channel: "host/h/device/d/event"})
+	if ack := readFrame(t, device, TypeAck); ack.ErrorCode != statusOK {
+		t.Fatalf("0-RTT device subscribe ack after KickHost = %+v, want OK", ack)
+	}
+}
+
 // TestServerValidationHandshakesAndServe proves the transport refuses a partial
 // or invalid configuration and maps handshake refusals to HTTP statuses.
 func TestServerValidationHandshakesAndServe(t *testing.T) {

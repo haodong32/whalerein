@@ -111,6 +111,9 @@ jobs:
       DEVELOPER_DIR: ${{ format('/Applications/Xcode_{0}.app/Contents/Developer', matrix.xcode) }}
     strategy:
       fail-fast: false
+      # Cap concurrent macOS jobs below the 5-slot account limit so iOS lanes
+      # do not starve Full CI's macOS jobs or time out waiting in the queue.
+      max-parallel: 3
       matrix: ${{ fromJSON(needs.changes.outputs.matrix) }}
     steps:
       - name: Check out source

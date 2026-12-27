@@ -286,8 +286,6 @@ def test_ios_matrix_selects_the_requested_suite():
         "ios-unit",
         "ios-ui",
         "ios-ui",
-        "ios-ui",
-        "ios-ui",
     ]
     assert ci.ios_matrix("integration") == {"include": []}
 
@@ -389,10 +387,8 @@ def test_ios_plan_emits_heavy_matrix_only_for_full_events(monkeypatch, capsys):
     assert [(job["name"], job["target"], job["shard"]) for job in jobs] == [
         ("unit", "ios-unit", ""),
         ("unit-ios18", "ios-unit", ""),
-        ("ui-1", "ios-ui", "1/4"),
-        ("ui-2", "ios-ui", "2/4"),
-        ("ui-3", "ios-ui", "3/4"),
-        ("ui-4", "ios-ui", "4/4"),
+        ("ui-1", "ios-ui", "1/2"),
+        ("ui-2", "ios-ui", "2/2"),
     ]
     assert all("release_scan" not in job for job in jobs)
 
@@ -402,8 +398,6 @@ def test_ios_plan_emits_heavy_matrix_only_for_full_events(monkeypatch, capsys):
     assert [job["target"] for job in matrix["include"]] == [
         "ios-unit",
         "ios-unit",
-        "ios-ui",
-        "ios-ui",
         "ios-ui",
         "ios-ui",
     ]

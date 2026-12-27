@@ -261,8 +261,8 @@ def ios_matrix(suite: str = "") -> dict:
         jobs.append(_ios_job("smoke", "ios-ui-smoke", IOS_PRIMARY))
     elif suite != "unit":
         jobs.append(_ios_job("unit-ios18", "ios-unit", IOS_BASELINE))
-        for index in range(1, 5):
-            jobs.append(_ios_job(f"ui-{index}", "ios-ui", IOS_PRIMARY, shard=f"{index}/4"))
+        for index in range(1, 3):
+            jobs.append(_ios_job(f"ui-{index}", "ios-ui", IOS_PRIMARY, shard=f"{index}/2"))
     return {"include": jobs}
 
 

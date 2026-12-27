@@ -304,3 +304,23 @@ func TestProviderContentRequiresMatchingCiphertextDigest(t *testing.T) {
 		t.Fatalf("matching ciphertext = %v", err)
 	}
 }
+
+func TestProviderOriginNormalizesValidAndRejectsInvalidConfig(t *testing.T) {
+	origin, err := ProviderOrigin(Config{
+		Bucket:          "relay-bucket",
+		Region:          "ap-beijing",
+		Endpoint:        "https://cos.ap-beijing.myqcloud.com",
+		AccessKeyID:     "ak",
+		SecretAccessKey: "sk",
+		PresignTTL:      10 * time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("valid ProviderOrigin error = %v", err)
+	}
+	if origin != "https://relay-bucket.cos.ap-beijing.myqcloud.com" {
+		t.Fatalf("ProviderOrigin = %q, want https://relay-bucket.cos.ap-beijing.myqcloud.com", origin)
+	}
+	if _, err := ProviderOrigin(Config{}); err == nil {
+		t.Fatal("ProviderOrigin accepted empty config")
+	}
+}
