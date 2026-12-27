@@ -208,12 +208,12 @@ the shell acknowledges it. The event id and route key are deterministic
 truncated SHA-256 values; pending events are bounded and trimmed oldest-first.
 Shells render these values and never re-derive a phase or hash a route key.
 
-Two cross-slice limits remain visible here. Core derives the route key from the
+One cross-slice limit remains visible here: Core derives the route key from the
 Host fingerprint with a Host-id fallback while Hub always hashes the fingerprint,
 so a cached Host row without a fingerprint can produce a different key on each
-side. Core counts answerable question batches in `pending_count` while the Hub
-alert path counts flattened question items, so the remote Live Activity count
-can differ for a multi-question batch.
+side. `pending_count` is now aligned across Core and Hub for question-batch
+adapters (both count answerable batches whose content fits within the wire
+budget).
 
 A confirmed create/fork result is retained in `retained_mutation` independently
 of the inspected management scope. A result that arrives after the user moved on

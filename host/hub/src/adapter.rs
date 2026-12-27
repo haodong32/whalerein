@@ -65,6 +65,9 @@ pub struct SourceFeatures {
     pub tool_activity: bool,
     pub conversation_notices: bool,
     pub attachments: bool,
+    pub history_exact: bool,
+    pub questions_read: bool,
+    pub questions_answer_continued: bool,
 }
 
 impl SourceFeatures {
@@ -75,6 +78,12 @@ impl SourceFeatures {
             (self.tool_activity, "tool_activity"),
             (self.conversation_notices, "conversation_notices"),
             (self.attachments, "attachments"),
+            (self.history_exact, "history_exact"),
+            (self.questions_read, "questions_read"),
+            (
+                self.questions_answer_continued,
+                "questions_answer_continued",
+            ),
         ]
         .into_iter()
         .filter_map(|(enabled, name)| enabled.then_some(name))

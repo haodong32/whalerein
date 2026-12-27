@@ -79,6 +79,10 @@ impl Initialize {
                 && self.supports("attachment.open")
                 && self.supports("attachment.pull")
                 && self.supports("attachment.close"),
+            history_exact: self.supports("session.history"),
+            questions_read: self.supports("question.list"),
+            questions_answer_continued: self.supports("question.answer")
+                && self.supports("question.answer_admission"),
         }
     }
 }

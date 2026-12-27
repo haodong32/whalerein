@@ -92,34 +92,22 @@ a **supported subset**:
 | `userMessage` | `USER` message with joined text inputs; image/skill/mention inputs are not projected |
 | `agentMessage` | `ASSISTANT` text message |
 | `commandExecution` | `TOOL` `ToolActivity` scoped by item id; `command` is summarized, `aggregatedOutput` becomes the result text, and `status` maps `completed`→succeeded, `failed`→failed, `inProgress`/`declined`/unknown→unknown |
+| `fileChange` | `TOOL` `ToolActivity` (`name="fileChange"`) scoped by item id; summary shows the first changed path (plus `(+N)` when multiple), result lists bounded changed paths and kinds without dumping raw diffs, and `status` follows `commandExecution` |
+| `mcpToolCall` | `TOOL` `ToolActivity` (`name="mcp:<server>/<tool>"`) scoped by item id; summary uses the allowlisted argument summarizer, result carries bounded error or text output, and `status` maps `completed`→succeeded, `failed`→failed, `inProgress`/unknown→unknown |
+| `webSearch` | `TOOL` `ToolActivity` (`name="webSearch"`) scoped by item id; `query` is summarized, `item/started` emits preparation, and `item/completed`/history map to succeeded |
 | `reasoning` | `ASSISTANT` reasoning block when the summary is non-empty |
 | `plan` | `ASSISTANT` text message |
 | anything else | dropped (`NativeItem::Other`) |
 
 Consequences that callers must know:
 
-- Codex documents additional item types — `fileChange`, `mcpToolCall`,
-  `webSearch`, `collabToolCall`, `dynamicToolCall`, `imageView`,
-  review/compaction items — and
-  the adapter does **not** parse or project them yet. Their content never
-  reaches history or live updates, and `seen_items` deduplication only tracks
-  mapped items with an id. `SourceFeatures.tool_activity = true` describes the
-  mapped `commandExecution` tool activity; it is not a promise that every
-  documented Codex item type is rendered.
-- File-change *approval* requests are mapped, but the file-change *item* is not,
-  so a user can approve a write and see no corresponding tool entry in history.
-- The pinned 0.130.0 release documents these shapes for the tool-bearing items
-  (from the `rust-v0.130.0` app-server README): `fileChange`
-  `{id, changes: [{path, kind, diff}], status}` with
-  `status ∈ {inProgress, completed, failed, declined}`; `mcpToolCall`
-  `{id, server, tool, status, arguments, result?, error?}` with
-  `status ∈ {inProgress, completed, failed}`; `webSearch` `{id, query, action?}`;
-  `collabToolCall` `{id, tool, status, senderThreadId, receiverThreadId?,
-  newThreadId?, prompt?, agentStatus?}`; `imageView` `{id, path}`; review
-  items `{id, review}`; `contextCompaction` `{id}`. Mapping them into
-  `ToolActivity` is deliberately left as a follow-up because it needs a
-  display-safe summary policy and ordering/call-id correlation tests; see
-  "Known gaps" below.
+- Codex documents additional item types — `collabToolCall`, `dynamicToolCall`,
+  `imageView`, and review/compaction items — and the adapter does **not** parse
+  or project them yet. Their content never reaches history or live updates, and
+  `seen_items` deduplication only tracks mapped items with an id.
+  `SourceFeatures.tool_activity = true` describes the mapped tool items
+  (`commandExecution`, `fileChange`, `mcpToolCall`, `webSearch`); it is not a
+  promise that every documented Codex item type is rendered.
 
 ## History, cursors and watch
 
@@ -192,12 +180,9 @@ cargo test -p whalerein-hub-codex
 
 ## Known gaps and follow-ups
 
-- **Item types (CODEX-R1).** `fileChange`, `mcpToolCall`, `webSearch`,
-  `collabToolCall`, `dynamicToolCall`, `imageView` and review/compaction items
-  are dropped. Their pinned 0.130.0 shapes are recorded above; adding them
-  needs Hub summary categories for `fileChange`/`mcpToolCall`/`webSearch`
-  (`host/hub/src/util.rs::summarize_tool_arguments` currently recognizes
-  neither) and a display-safe `ToolActivity` outcome/ordering policy.
+- **Remaining item types (CODEX-R1).** `collabToolCall`, `dynamicToolCall`,
+  `imageView`, and review/compaction items remain dropped (`fileChange`,
+  `mcpToolCall`, and `webSearch` are now mapped into bounded `ToolActivity`).
 - **`workspace` on create (CODEX-R3).** `CreateRequest.workspace` is not mapped
   or rejected on `thread/start`; Hub's `CreateSession.workspace_id` can therefore
   be silently ignored for Codex. Needs a product decision: reject as
@@ -206,10 +191,8 @@ cargo test -p whalerein-hub-codex
   `loaded_unindexed_sessions` still map native `NotFound` through
   `rpc_reject_to_error` to `Protocol`; reachability is narrow (a vanished thread
   is normally caught by state/history/watch).
-- **Declined tool outcome.** A declined `commandExecution` has no dedicated
-  `ToolOutcome` and stays `Unknown`, identical to an unsettled command.
-- **`state.deltas`.** The adapter retains provisional agent-message deltas for
-  diagnostics only; they are write-only preview state and bounded to 256 items.
+- **Declined tool outcome.** A declined `commandExecution` or `fileChange` has no
+  dedicated `ToolOutcome` and stays `Unknown`, identical to an unsettled item.
 - **Large-turn frame limit.** Because 0.130.0 has no per-item history verb,
   history pages carry full turns. A single turn with enough persisted item
   output to exceed the 16 MiB frame limit still fails the read; a future

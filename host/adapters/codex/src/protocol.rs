@@ -240,6 +240,36 @@ pub(crate) enum CommandExecutionStatus {
     Other,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum McpToolCallStatus {
+    #[default]
+    InProgress,
+    Completed,
+    Failed,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FileChangeEntry {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub kind: Value,
+}
+
+impl FileChangeEntry {
+    pub fn kind_label(&self) -> Option<&str> {
+        self.kind
+            .as_str()
+            .or_else(|| self.kind.get("type").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub(crate) enum NativeItem {
@@ -262,6 +292,33 @@ pub(crate) enum NativeItem {
         #[serde(default)]
         status: CommandExecutionStatus,
     },
+    FileChange {
+        id: String,
+        #[serde(default)]
+        changes: Vec<FileChangeEntry>,
+        #[serde(default)]
+        status: CommandExecutionStatus,
+    },
+    McpToolCall {
+        id: String,
+        #[serde(default)]
+        server: String,
+        #[serde(default)]
+        tool: String,
+        #[serde(default)]
+        status: McpToolCallStatus,
+        #[serde(default)]
+        arguments: Option<Value>,
+        #[serde(default)]
+        result: Option<Value>,
+        #[serde(default)]
+        error: Option<Value>,
+    },
+    WebSearch {
+        id: String,
+        #[serde(default)]
+        query: String,
+    },
     Reasoning {
         id: String,
         #[serde(default)]
@@ -282,6 +339,9 @@ impl NativeItem {
             Self::UserMessage { id, .. }
             | Self::AgentMessage { id, .. }
             | Self::CommandExecution { id, .. }
+            | Self::FileChange { id, .. }
+            | Self::McpToolCall { id, .. }
+            | Self::WebSearch { id, .. }
             | Self::Reasoning { id, .. }
             | Self::Plan { id, .. } => Some(id),
             Self::Other => None,
@@ -909,5 +969,39 @@ mod tests {
             serde_json::from_value(json!({"type": "userMessage", "id": "u", "content": []}))
                 .unwrap();
         assert_eq!(user.id(), Some("u"));
+        let file_change: NativeItem = serde_json::from_value(json!({
+            "type": "fileChange",
+            "id": "fc1",
+            "status": "completed",
+            "changes": [
+                {"path": "src/main.rs", "kind": "update", "diff": "@@ ... @@"},
+                {"path": "src/new.rs", "kind": {"type": "add"}}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(file_change.id(), Some("fc1"));
+        let NativeItem::FileChange { changes, .. } = file_change else {
+            panic!("expected fileChange");
+        };
+        assert_eq!(changes[0].kind_label(), Some("update"));
+        assert_eq!(changes[1].kind_label(), Some("add"));
+        let mcp: NativeItem = serde_json::from_value(json!({
+            "type": "mcpToolCall",
+            "id": "m1",
+            "server": "github",
+            "tool": "search",
+            "status": "failed",
+            "arguments": {"query": "bug"},
+            "error": {"message": "rate limited"}
+        }))
+        .unwrap();
+        assert_eq!(mcp.id(), Some("m1"));
+        let web: NativeItem = serde_json::from_value(json!({
+            "type": "webSearch",
+            "id": "w1",
+            "query": "rust async"
+        }))
+        .unwrap();
+        assert_eq!(web.id(), Some("w1"));
     }
 }

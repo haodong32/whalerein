@@ -377,9 +377,10 @@ heartbeat) and a fresh transition into `running` within 15 seconds of the last
 one is coalesced; a `running` signal after an attention phase is the
 desktop-resolved withdrawal and bypasses that window. Attention and terminal
 transitions are published immediately. `pending_count` counts unexpired
-approval/question items as the adapter lists them, while Core counts answerable
-question batches; the two can differ for a multi-question batch (see Current
-limits).
+approvals and, when the adapter supports question batches, answerable batches
+whose content fits within `QUESTION_DETAIL_BYTES` (matching Core's
+`ConversationStore`); legacy adapters without batch support fall back to
+counting unexpired question items.
 
 Signals enter the reliable 512-slot control outbox; live previews travel on a
 separate bounded best-effort lane and cannot occupy control slots (see Relay
@@ -535,21 +536,6 @@ the private Host state directory.
   upgrade alone does not unblock AC-32. Its approval auto-review payloads are
   explicitly unstable and are not a review contract.
 - Windows packaging and process-lifetime behavior are not verified.
-- The Hub's `source_capabilities` mapping
-  (`host/hub/src/transport/router/helpers.rs`) fills only the operation-derived
-  subset: history, resumable history, live text, interrupt, approvals, delivery
-  modes, live reasoning, tool activity, conversation notices, attachments,
-  model selection/catalog/read, pending queue, fork and create. It never sets
-  `history_page`, `history_exact`, `send_followup`, `questions_read`,
-  `questions_answer_open` or `questions_answer_continued`, although adapters
-  serve the underlying question and paged-history operations. Under the wire
-  rule that an absent flag means unsupported, Core's capability projection and
-  the CLI summary report those facets unsupported. Filling the flags from
-  adapter support is an open follow-up; no contract change is implied.
-- Codex `state.deltas` (`host/adapters/codex/src/connection.rs`) accumulates
-  per-item provisional text for diagnostics only: no code reads it, the map is
-  cleared only after 256 items, and one entry's text is not bounded. It affects
-  no protocol output or history state; remove it or bound it in a follow-up.
 - Host display names are clamped asymmetrically for Standalone owner renames:
   the local Hub accepts up to 120 characters (`DISPLAY_NAME_LIMIT`) and
   `update_standalone_display_name` pushes that name to the live router, while
@@ -654,14 +640,6 @@ the private Host state directory.
   coalesces `running` per pair), but WIRE currently specifies transition-only,
   so adding it is a WIRE + Hub owner decision. Otherwise document and accept the
   stale hint.
-- **`pending_count` derivation differs from Core.** Hub counts flattened
-  unexpired approval/question items while Core counts answerable question
-  batches. The value reaches the Live Activity `pendingCount`, so remote and
-  local counts can disagree for a multi-question batch; an unanswerable or
-  recycled batch can also derive `awaiting_question` in Hub where Core derives
-  `running`. Aligning the derivation is an owner decision
-  (`crates/core/src/app_state/stores/conversation.rs` vs
-  `host/hub/src/transport/router/session_alerts.rs`).
 - **Session-alert transport residual.** A signal refused by a full or closing
   control outbox is retained by the monitor (bounded at 64) and a signal already
   queued in a recycled outbox is carried by the transport (bounded at 512), both
