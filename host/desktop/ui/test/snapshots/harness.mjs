@@ -155,6 +155,7 @@ export async function createSnapshotHarness() {
     owner,
     pairing,
     debug = false,
+    channel,
     beforeNavigate
   } = {}) {
     const context = await base.browser.newContext({
@@ -183,6 +184,7 @@ export async function createSnapshotHarness() {
     if (owner) params.set('owner', owner);
     if (pairing) params.set('pairing', pairing);
     if (debug) params.set('debug', '1');
+    if (channel) params.set('channel', channel);
     const query = params.toString();
     await page.goto(`${base.baseURL}/${query ? `?${query}` : ''}#${route}`);
     await page.waitForFunction(() => Boolean(window.__whaleReinHubMock));

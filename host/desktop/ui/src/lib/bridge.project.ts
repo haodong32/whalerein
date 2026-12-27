@@ -2,6 +2,7 @@ import { HubBridgeError } from './bridge.types';
 import type {
   AgentIncarnation,
   AppServerState,
+  BuildChannel,
   BuildInfo,
   ChannelState,
   CloudEnvironment,
@@ -316,12 +317,18 @@ export function isRelayAddress(value: string): boolean {
   return match !== null && isRelayHost(match[1]) && isRelayPort(match[2]);
 }
 
+const BUILD_CHANNELS = new Set<BuildChannel>(['dev', 'preview', 'prod']);
+
 export function projectServiceSettings(raw: unknown): ServiceSettings {
   const value = (raw ?? {}) as Record<string, unknown>;
   const allowEnvironmentSelection = value.allowEnvironmentSelection === true;
+  const buildChannel: BuildChannel = BUILD_CHANNELS.has(value.buildChannel as BuildChannel)
+    ? (value.buildChannel as BuildChannel)
+    : 'prod';
   const relay = value.standaloneRelay;
   return {
     mode: value.mode === 'standalone' ? 'standalone' : 'cloud',
+    buildChannel,
     cloudEnvironment:
       allowEnvironmentSelection &&
       CLOUD_ENVIRONMENTS.has(value.cloudEnvironment as CloudEnvironment)

@@ -6,6 +6,9 @@
 use tauri::image::Image;
 use tauri::{AppHandle, Emitter, Manager, Runtime, WebviewUrl, WebviewWindowBuilder};
 
+#[cfg(feature = "preview")]
+const WINDOW_ICON: &[u8] = include_bytes!("../icons/preview/128x128@2x.png");
+#[cfg(not(feature = "preview"))]
 const WINDOW_ICON: &[u8] = include_bytes!("../../../assets/brand/png/whalerein-icon-192.png");
 
 #[derive(Clone, Copy)]
@@ -26,7 +29,7 @@ impl WindowKind {
 
     fn title(self) -> &'static str {
         match self {
-            Self::Settings => "WhaleRein Hub",
+            Self::Settings => crate::build_info::display_name(),
             Self::Pairing => "Pair a device",
             Self::Advanced => "Advanced",
         }
@@ -128,7 +131,7 @@ mod mock_window_tests {
             (
                 WindowKind::Settings,
                 "settings",
-                "WhaleRein Hub",
+                crate::build_info::display_name(),
                 "#/settings",
                 (520.0, 580.0),
             ),

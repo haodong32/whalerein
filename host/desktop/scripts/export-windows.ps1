@@ -8,6 +8,9 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$OutputDir,
 
+    [ValidateSet('preview', 'prod')]
+    [string]$Channel = 'preview',
+
     [string]$WorkRoot = 'D:\whalerein-ota',
 
     [string]$BuildNumber = '',
@@ -25,6 +28,20 @@ $Root = (Resolve-Path (Join-Path $DesktopDir '..\..')).Path
 
 if (-not $BuildNumber) {
     $BuildNumber = (Get-Date).ToUniversalTime().ToString('yyyyMMddHHmm')
+}
+
+if ($Channel -eq 'preview') {
+    $ProductName = 'WhaleRein Hub Preview'
+    $BundleId = 'com.whalerein.hub.preview'
+    $ArtifactPrefix = 'WhaleRein-Hub-Preview'
+    $DisplayName = 'WhaleRein Hub Preview (Windows)'
+    $TauriArgs = @('build', '--bundles', 'nsis', '--features', 'preview', '--config', 'tauri.windows.conf.json', '--config', 'tauri.preview.conf.json')
+} else {
+    $ProductName = 'WhaleRein Hub'
+    $BundleId = 'com.whalerein.hub'
+    $ArtifactPrefix = 'WhaleRein-Hub'
+    $DisplayName = 'WhaleRein Hub (Windows)'
+    $TauriArgs = @('build', '--bundles', 'nsis', '--config', 'tauri.windows.conf.json')
 }
 
 # Route all build caches and temp files onto WorkRoot (e.g. D:\whalerein-ota) so C: stays clean.
@@ -163,24 +180,24 @@ try {
 
 Push-Location $DesktopDir
 try {
-    Invoke-Checked 'Building WhaleRein Hub Windows NSIS installer' {
-        pnpm dlx '@tauri-apps/cli@2' build --bundles nsis --config tauri.windows.conf.json
+    Invoke-Checked "Building $ProductName Windows NSIS installer (channel=$Channel)" {
+        & pnpm dlx '@tauri-apps/cli@2' @TauriArgs
     }
 } finally {
     Pop-Location
 }
 
 $nsisDir = Join-Path $CargoTargetDir 'release\bundle\nsis'
-$installer = Get-ChildItem -Path $nsisDir -Filter '*-setup.exe' -ErrorAction SilentlyContinue |
+$installer = Get-ChildItem -Path $nsisDir -Filter "${ProductName}_*-setup.exe" -ErrorAction SilentlyContinue |
     Sort-Object LastWriteTimeUtc -Descending |
     Select-Object -First 1
 if (-not $installer) {
-    throw "NSIS installer not found in $nsisDir"
+    throw "NSIS installer matching '${ProductName}_*-setup.exe' not found in $nsisDir"
 }
 
 $tauriConf = Get-Content (Join-Path $DesktopDir 'tauri.conf.json') -Raw | ConvertFrom-Json
 $version = [string]$tauriConf.version
-$finalName = "WhaleRein-Hub-$version-$BuildNumber-x64-setup.exe"
+$finalName = "$ArtifactPrefix-$version-$BuildNumber-x64-setup.exe"
 $finalExe = Join-Path $OutputDir $finalName
 Copy-Item -Force $installer.FullName $finalExe
 
@@ -194,7 +211,9 @@ $builtAtUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
 
 $metadata = [ordered]@{
     target              = 'hub-windows'
-    display_name        = 'WhaleRein Hub (Windows)'
+    channel             = $Channel
+    bundle_id           = $BundleId
+    display_name        = $DisplayName
     arch                = 'x64'
     marketing_version   = $version
     build_number        = $BuildNumber

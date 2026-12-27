@@ -2,9 +2,9 @@
 # Builds, signs, optionally notarizes, and packages WhaleRein Hub for macOS
 # (Apple Silicon arm64 .dmg).
 #
-# Environment-agnostic build entrypoint: callers supply signing identities or
-# notarization flags via CLI options/env so no personal signing identifiers,
-# cloud buckets, or distribution URLs live in this repository.
+# Environment-agnostic build entrypoint: callers supply channel, signing
+# identities, or notarization flags via CLI options/env so no personal signing
+# identifiers, cloud buckets, or distribution URLs live in this repository.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -12,6 +12,7 @@ DESKTOP_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 ROOT="$(cd -- "${DESKTOP_DIR}/../.." && pwd)"
 
 OUTPUT_DIR=""
+CHANNEL="preview"
 BUILD_NUMBER=""
 TARGET_TRIPLE="aarch64-apple-darwin"
 SIGNING_IDENTITY="auto"
@@ -23,6 +24,7 @@ Usage: export-macos.sh --output-dir <DIR> [options]
 
 Options:
   --output-dir <DIR>           Directory for exported .dmg and metadata.json
+  --channel <preview|prod>     Build channel (default: preview)
   --build-number <NUM>         Build identifier (default: UTC YYYYMMDDHHMM)
   --target <TRIPLE>            Rust target triple (default: aarch64-apple-darwin)
   --signing-identity <ID>      Code signing identity, 'auto' (Developer ID if
@@ -37,6 +39,10 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --output-dir)
       OUTPUT_DIR="$2"
+      shift 2
+      ;;
+    --channel)
+      CHANNEL="$2"
       shift 2
       ;;
     --build-number)
@@ -74,6 +80,29 @@ fi
 if [[ -z "${BUILD_NUMBER}" ]]; then
   BUILD_NUMBER="$(date -u +%Y%m%d%H%M)"
 fi
+
+case "${CHANNEL}" in
+  preview)
+    PRODUCT_NAME="WhaleRein Hub Preview"
+    BUNDLE_ID="com.whalerein.hub.preview"
+    DMG_PREFIX="WhaleRein-Hub-Preview"
+    DISPLAY_NAME="WhaleRein Hub Preview (macOS)"
+    ICON_SRC="${DESKTOP_DIR}/icons/preview/128x128@2x.png"
+    TAURI_EXTRA_ARGS=(--features preview --config tauri.preview.conf.json)
+    ;;
+  prod)
+    PRODUCT_NAME="WhaleRein Hub"
+    BUNDLE_ID="com.whalerein.hub"
+    DMG_PREFIX="WhaleRein-Hub"
+    DISPLAY_NAME="WhaleRein Hub (macOS)"
+    ICON_SRC="${DESKTOP_DIR}/icons/128x128@2x.png"
+    TAURI_EXTRA_ARGS=()
+    ;;
+  *)
+    echo "error: unsupported --channel '${CHANNEL}' (expected preview or prod)" >&2
+    exit 2
+    ;;
+esac
 
 mkdir -p "${OUTPUT_DIR}"
 OUTPUT_DIR="$(cd -- "${OUTPUT_DIR}" && pwd)"
@@ -119,18 +148,19 @@ if [[ ! -f "${ROOT}/node_modules/.modules.yaml" ]]; then
 fi
 (cd "${ROOT}" && pnpm --dir host/desktop/ui build)
 
-echo "==> Building WhaleRein Hub.app (${TARGET_TRIPLE})"
+echo "==> Building ${PRODUCT_NAME}.app (channel=${CHANNEL}, target=${TARGET_TRIPLE})"
 (
   cd "${DESKTOP_DIR}"
   # Disable Tauri's internal DMG AppleScript bundler (fails headless in launchd);
   # we create a deterministic UDZO DMG via hdiutil below.
   APPLE_SIGNING_IDENTITY="-" pnpm dlx @tauri-apps/cli@2 build \
     --bundles app \
-    --target "${TARGET_TRIPLE}"
+    --target "${TARGET_TRIPLE}" \
+    "${TAURI_EXTRA_ARGS[@]}"
 )
 
 CARGO_TARGET_ROOT="${CARGO_TARGET_DIR:-${ROOT}/target}"
-APP_BUNDLE="${CARGO_TARGET_ROOT}/${TARGET_TRIPLE}/release/bundle/macos/WhaleRein Hub.app"
+APP_BUNDLE="${CARGO_TARGET_ROOT}/${TARGET_TRIPLE}/release/bundle/macos/${PRODUCT_NAME}.app"
 if [[ ! -d "${APP_BUNDLE}" ]]; then
   echo "error: built app bundle not found at ${APP_BUNDLE}" >&2
   exit 1
@@ -142,12 +172,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
-STAGED_APP="${WORK_TMP}/dmg-root/WhaleRein Hub.app"
+STAGED_APP="${WORK_TMP}/dmg-root/${PRODUCT_NAME}.app"
 mkdir -p "${WORK_TMP}/dmg-root"
 cp -R "${APP_BUNDLE}" "${STAGED_APP}"
 ln -s /Applications "${WORK_TMP}/dmg-root/Applications"
 
-echo "==> Signing WhaleRein Hub.app (identity: ${SIGNING_IDENTITY})"
+echo "==> Signing ${PRODUCT_NAME}.app (identity: ${SIGNING_IDENTITY})"
 if [[ "${SIGNED_DEVELOPER_ID}" == "1" ]]; then
   codesign --force --deep --options runtime --timestamp --sign "${SIGNING_IDENTITY}" "${STAGED_APP}"
   codesign --verify --deep --strict --verbose=2 "${STAGED_APP}"
@@ -163,13 +193,13 @@ elif [[ "${TARGET_TRIPLE}" == universal-* ]]; then
   ARCH_LABEL="universal"
 fi
 
-DMG_NAME="WhaleRein-Hub-${VERSION}-${BUILD_NUMBER}-${ARCH_LABEL}.dmg"
+DMG_NAME="${DMG_PREFIX}-${VERSION}-${BUILD_NUMBER}-${ARCH_LABEL}.dmg"
 FINAL_DMG="${OUTPUT_DIR}/${DMG_NAME}"
 rm -f "${FINAL_DMG}"
 
 echo "==> Creating DMG: ${DMG_NAME}"
 hdiutil create \
-  -volname "WhaleRein Hub" \
+  -volname "${PRODUCT_NAME}" \
   -srcfolder "${WORK_TMP}/dmg-root" \
   -ov \
   -format UDZO \
@@ -189,7 +219,6 @@ if [[ "${SHOULD_NOTARIZE}" == "1" ]]; then
 fi
 
 ICON_OUT=""
-ICON_SRC="${DESKTOP_DIR}/icons/128x128@2x.png"
 if [[ -f "${ICON_SRC}" ]]; then
   ICON_OUT="${OUTPUT_DIR}/hub-icon.png"
   cp -f "${ICON_SRC}" "${ICON_OUT}"
@@ -200,7 +229,7 @@ GIT_BRANCH="$(git -C "${ROOT}" rev-parse --abbrev-ref HEAD 2>/dev/null || echo u
 BUILT_AT_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 METADATA_JSON="${OUTPUT_DIR}/metadata.json"
 
-python3 - "${METADATA_JSON}" "${FINAL_DMG}" "${VERSION}" "${BUILD_NUMBER}" "${ARCH_LABEL}" "${GIT_COMMIT}" "${GIT_BRANCH}" "${BUILT_AT_UTC}" "${SIGNED_DEVELOPER_ID}" "${NOTARIZED}" "${ICON_OUT}" <<'PY'
+python3 - "${METADATA_JSON}" "${FINAL_DMG}" "${CHANNEL}" "${BUNDLE_ID}" "${DISPLAY_NAME}" "${VERSION}" "${BUILD_NUMBER}" "${ARCH_LABEL}" "${GIT_COMMIT}" "${GIT_BRANCH}" "${BUILT_AT_UTC}" "${SIGNED_DEVELOPER_ID}" "${NOTARIZED}" "${ICON_OUT}" <<'PY'
 import hashlib
 import json
 import sys
@@ -208,15 +237,18 @@ from pathlib import Path
 
 meta_path = Path(sys.argv[1])
 dmg_path = Path(sys.argv[2])
-version = sys.argv[3]
-build_number = sys.argv[4]
-arch = sys.argv[5]
-git_commit = sys.argv[6]
-git_branch = sys.argv[7]
-built_at_utc = sys.argv[8]
-signed = sys.argv[9] == "1"
-notarized = sys.argv[10] == "1"
-icon_out = sys.argv[11]
+channel = sys.argv[3]
+bundle_id = sys.argv[4]
+display_name = sys.argv[5]
+version = sys.argv[6]
+build_number = sys.argv[7]
+arch = sys.argv[8]
+git_commit = sys.argv[9]
+git_branch = sys.argv[10]
+built_at_utc = sys.argv[11]
+signed = sys.argv[12] == "1"
+notarized = sys.argv[13] == "1"
+icon_out = sys.argv[14]
 
 h = hashlib.sha256()
 with dmg_path.open("rb") as fh:
@@ -225,7 +257,9 @@ with dmg_path.open("rb") as fh:
 
 metadata = {
     "target": "hub-macos",
-    "display_name": "WhaleRein Hub (macOS)",
+    "channel": channel,
+    "bundle_id": bundle_id,
+    "display_name": display_name,
     "arch": arch,
     "marketing_version": version,
     "build_number": build_number,

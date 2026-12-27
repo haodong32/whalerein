@@ -37,7 +37,7 @@ pub(crate) async fn quit_hub_with<R: tauri::Runtime>(
 pub(crate) fn quit_confirmation(connected_devices: usize) -> Option<(&'static str, String)> {
     (connected_devices > 0).then(|| {
         (
-            "Quit WhaleRein Hub?",
+            crate::build_info::quit_dialog_title(),
             device_impact(
                 "Agent sharing will stop until Hub starts again.",
                 connected_devices,

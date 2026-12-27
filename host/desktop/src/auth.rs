@@ -116,7 +116,9 @@ impl AccountClient {
             environment,
             api_origin: environment.catalog().api_origin.into(),
             installation_id: installation_id.to_string(),
-            secrets: std::sync::Arc::new(KeyringSecretStore::new("com.whalerein.hub")),
+            secrets: std::sync::Arc::new(KeyringSecretStore::new(
+                crate::build_info::keyring_service(),
+            )),
         }
     }
 
@@ -1103,7 +1105,9 @@ mod protocol_tests {
         // request.
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let installation = format!("host-corrupt-entry-{}", std::process::id());
-        let store = whalerein_cloud_account::secrets::KeyringSecretStore::new("com.whalerein.hub");
+        let store = whalerein_cloud_account::secrets::KeyringSecretStore::new(
+            crate::build_info::keyring_service(),
+        );
         let key = format!("account:production:{installation}");
         store.save(&key, b"not-json").unwrap();
         let client = AccountClient::new(CloudEnvironment::Production, &installation);

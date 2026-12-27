@@ -41,7 +41,7 @@ async function fixturePage(t, options) {
 
 async function windowTest(
   t,
-  { route = '/settings', colorScheme = 'light', owner, scenario, debug, pairing } = {}
+  { route = '/settings', colorScheme = 'light', owner, scenario, debug, channel, pairing } = {}
 ) {
   const page = await fixturePage(t, {
     colorScheme,
@@ -53,6 +53,7 @@ async function windowTest(
   if (owner) params.set('owner', owner);
   if (pairing) params.set('pairing', pairing);
   if (debug) params.set('debug', '1');
+  if (channel) params.set('channel', channel);
   await page.goto(`${harness.baseURL}/?${params}#${route}`);
   await page.waitForFunction(() => Boolean(window.__whaleReinHubMock));
   return page;
@@ -328,6 +329,10 @@ test('AC-09 production hides the environment control and debug can switch enviro
   await environment.selectOption('local');
   await waitForCall(debug, 'switch_service_mode', { mode: 'cloud', cloudEnvironment: 'local' });
   await expect(button(debug, 'Sign in with browser')).toBeVisible();
+
+  const preview = await windowTest(t, { channel: 'preview', scenario: 'cloud' });
+  await expect(preview.getByText('PREVIEW', { exact: true })).toBeVisible();
+  await expect(preview.getByLabel('Cloud environment')).toHaveValue('staging');
 });
 
 test('Failed debug environment switch restores the displayed environment', async (t) => {
