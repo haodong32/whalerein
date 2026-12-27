@@ -49,6 +49,7 @@ final class NotificationService: UNNotificationServiceExtension {
         )
         mutable.title = content.title
         mutable.body = content.body
+        mutable.threadIdentifier = content.threadIdentifier
         // Add the local routing identity the app needs for a tap; the payload
         // itself never carries a Host or session id.
         if !content.routingUserInfo.isEmpty {

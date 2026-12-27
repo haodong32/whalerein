@@ -39,10 +39,13 @@ final class NotificationPushPlanTests: XCTestCase {
         )
         XCTAssertEqual(plan.title, "Fix the failing build")
         XCTAssertEqual(plan.bodyLocalizationKey, "PUSH_APPROVAL_REQUIRED_BODY")
+        XCTAssertEqual(plan.threadIdentifier, routeKey)
         XCTAssertEqual(
             plan.routing,
             NotificationPushRouting(hostId: "host-1", sessionId: "session-1", routeKey: routeKey)
         )
+        let content = plan.resolvedContent(fallbackTitle: "Fallback") { $0 }
+        XCTAssertEqual(content.threadIdentifier, routeKey)
     }
 
     func testPrivacySwitchHidesTheTitleButKeepsRouting() {

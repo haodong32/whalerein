@@ -120,8 +120,61 @@ struct ComposerStatusBanner: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
             .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .accessibilityElement(children: .contain)
-            .accessibilityIdentifier("composer.recovery")
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("composer.recovery")
+        }
+    }
+}
+
+// MARK: - Title menu
+
+/// Navigation title menu items for ConversationView, keeping the screen file
+/// within the view-size budget.
+struct ConversationTitleMenuContent: View {
+    let canFork: Bool
+    let reasoningVisible: Bool
+    let wrapCodeLines: Bool
+    let onShowDetails: () -> Void
+    let onFork: () -> Void
+    let onToggleReasoning: (() -> Void)?
+    let onToggleWrapCodeLines: (() -> Void)?
+
+    var body: some View {
+        Button(L10n.sessionsDetailsTitle.key, action: onShowDetails)
+        if canFork {
+            Button(L10n.sessionsForkAction.key, action: onFork)
+        }
+        if onToggleReasoning != nil || onToggleWrapCodeLines != nil {
+            Divider()
+        }
+        if let onToggleReasoning {
+            toggleButton(
+                title: L10n.settingsReasoning.key,
+                isOn: reasoningVisible,
+                action: onToggleReasoning
+            )
+        }
+        if let onToggleWrapCodeLines {
+            toggleButton(
+                title: L10n.settingsWrapCodeLines.key,
+                isOn: wrapCodeLines,
+                action: onToggleWrapCodeLines
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func toggleButton(
+        title: LocalizedStringKey,
+        isOn: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            if isOn {
+                Label(title, systemImage: "checkmark")
+            } else {
+                Text(title)
+            }
         }
     }
 }

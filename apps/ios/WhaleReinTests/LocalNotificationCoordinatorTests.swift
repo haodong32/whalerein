@@ -292,17 +292,25 @@ final class LocalNotificationCoordinatorTests: XCTestCase {
     // MARK: - Badge
 
     func testBadgeFollowsUnviewedAttentionNotifications() async {
-        let approval = NotificationTestSupport.alert(
+        let approvalA = NotificationTestSupport.alert(
             eventId: "a",
             phase: .awaitingApproval,
             routeKey: "11111111111111111111111111111111"
         )
-        await coordinator.consume(alerts: [approval], openRouteKey: nil, appIsActive: false)
-        XCTAssertEqual(lastBadge, 1)
+        let questionB = NotificationTestSupport.alert(
+            eventId: "b",
+            phase: .awaitingQuestion,
+            routeKey: "22222222222222222222222222222222"
+        )
+        await coordinator.consume(alerts: [approvalA, questionB], openRouteKey: nil, appIsActive: false)
+        XCTAssertEqual(lastBadge, 2)
 
-        await coordinator.removeDelivered(routeKey: approval.routeKey)
+        await coordinator.removeDelivered(routeKey: approvalA.routeKey)
+        XCTAssertEqual(lastBadge, 1)
+        XCTAssertEqual(center.removedDeliveredIdentifiers.last, [approvalA.eventId])
+
+        await coordinator.removeDelivered(routeKey: questionB.routeKey)
         XCTAssertEqual(lastBadge, 0)
-        XCTAssertEqual(center.removedDeliveredIdentifiers.last, [approval.eventId])
 
         await coordinator.acknowledgeAll()
         XCTAssertEqual(lastBadge, 0)
@@ -380,6 +388,10 @@ final class LocalNotificationCoordinatorTests: XCTestCase {
         // The metadata mirror still feeds the Notification Service Extension.
         let entry = try? metadataStore.entry(for: alert.routeKey)
         XCTAssertEqual(entry?.title, alert.title)
+        XCTAssertTrue(
+            center.badges.isEmpty,
+            "remote-ready alert deferral must not overwrite the APNs-managed badge"
+        )
     }
 
     func testRemoteDeliveryNotReadyKeepsTheLocalFallback() async {
