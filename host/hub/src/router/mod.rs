@@ -1109,6 +1109,7 @@ pub(crate) fn watch_start_error(error: AdapterError) -> HubError {
             offered: 0,
             expected: 0,
         },
+        AdapterError::Transport(_) => HubError::Offline,
         other => HubError::Adapter(format!("watch could not start ({})", error_kind(&other))),
     }
 }

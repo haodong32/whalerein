@@ -141,7 +141,9 @@ impl Registry {
             .unwrap_or_default();
         let mut live = Vec::new();
         for entry in previous {
-            if entry.attached.identity.incarnation == identity.incarnation {
+            if entry.attached.identity.incarnation == identity.incarnation
+                || entry.attached.connection.is_closed()
+            {
                 continue;
             }
             if tokio::time::timeout(LIVE_PROBE_DEADLINE, entry.attached.connection.probe_live())
@@ -172,9 +174,10 @@ impl Registry {
             .unwrap_or_default();
         let mut live = Vec::new();
         for entry in previous {
-            if tokio::time::timeout(LIVE_PROBE_DEADLINE, entry.attached.connection.probe_live())
-                .await
-                .unwrap_or(false)
+            if !entry.attached.connection.is_closed()
+                && tokio::time::timeout(LIVE_PROBE_DEADLINE, entry.attached.connection.probe_live())
+                    .await
+                    .unwrap_or(false)
             {
                 live.push(entry);
             }
@@ -238,7 +241,8 @@ impl Registry {
             .and_then(|scope| scope.get(agent_id))
             .is_some_and(|entries| {
                 entries.iter().any(|entry| {
-                    entry.endpoint.fingerprint == candidate.endpoint.fingerprint
+                    !entry.attached.connection.is_closed()
+                        && entry.endpoint.fingerprint == candidate.endpoint.fingerprint
                         && candidate
                             .instance_id
                             .as_ref()
@@ -366,7 +370,10 @@ impl Registry {
             .and_then(|scope| scope.get(public_id))
             .map(Vec::as_slice)
         {
-            Some([entry]) if entry.attached.identity.incarnation == incarnation => {
+            Some([entry])
+                if entry.attached.identity.incarnation == incarnation
+                    && !entry.attached.connection.is_closed() =>
+            {
                 Ok(entry.attached.clone())
             }
             _ => Err(HubError::Offline),
@@ -402,7 +409,10 @@ impl Registry {
                 .and_then(|scope| scope.get(&row.public_id))
                 .map(Vec::as_slice)
             {
-                Some([entry]) if entry.attached.identity.incarnation == row.incarnation => {
+                Some([entry])
+                    if entry.attached.identity.incarnation == row.incarnation
+                        && !entry.attached.connection.is_closed() =>
+                {
                     Some(entry.attached.clone())
                 }
                 _ => None,
@@ -480,6 +490,7 @@ mod tests {
         identity: InstanceIdentity,
         capabilities: CapabilitySet,
         live: Arc<std::sync::atomic::AtomicBool>,
+        closed: Arc<std::sync::atomic::AtomicBool>,
     }
 
     #[async_trait]
@@ -490,8 +501,11 @@ mod tests {
         fn capabilities(&self) -> &CapabilitySet {
             &self.capabilities
         }
+        fn is_closed(&self) -> bool {
+            self.closed.load(std::sync::atomic::Ordering::SeqCst)
+        }
         async fn probe_live(&self) -> bool {
-            self.live.load(std::sync::atomic::Ordering::SeqCst)
+            !self.is_closed() && self.live.load(std::sync::atomic::Ordering::SeqCst)
         }
         async fn list_sessions(
             &self,
@@ -627,10 +641,12 @@ mod tests {
             .into_iter()
             .collect();
         let live = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let connection = FakeConnection {
             identity: identity.clone(),
             capabilities: capabilities.clone(),
             live: live.clone(),
+            closed,
         };
         (
             AttachedInstance {
@@ -1202,5 +1218,86 @@ mod tests {
         assert!(!rendered.contains("reg-a"));
         assert!(!rendered.contains("fp-1"));
         assert!(!format!("{registry:?}").contains("reg-a"));
+    }
+
+    #[tokio::test]
+    async fn closed_connection_is_not_treated_as_live_and_allows_reattach() {
+        let (_dir, registry, authority) = fixture();
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let identity = InstanceIdentity {
+            product_key: "synthetic".into(),
+            registration: "reg-closed".into(),
+            incarnation: "inc-same".into(),
+            label: "Instance".into(),
+            store: StoreKind::Isolated,
+        };
+        let capabilities: CapabilitySet = [OperationKind::ListSessions, OperationKind::Watch]
+            .into_iter()
+            .collect();
+        let first_attached = AttachedInstance {
+            identity: identity.clone(),
+            capabilities: capabilities.clone(),
+            features: Default::default(),
+            connection: Arc::new(FakeConnection {
+                identity: identity.clone(),
+                capabilities: capabilities.clone(),
+                live: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                closed: closed.clone(),
+            }),
+        };
+        let mut cand = candidate("reg-closed", "fp-closed");
+        cand.instance_id = Some("inc-same".into());
+        let row = registry
+            .register(&authority, "synthetic", "synthetic", &cand, first_attached)
+            .await
+            .expect("initial attach");
+        registry
+            .set_checked(&authority, &row.public_id, true)
+            .expect("check");
+        let checked = registry.instance(&authority, &row.public_id).unwrap();
+
+        assert!(registry.has_incarnation(&authority, &row.public_id, &cand));
+        assert!(registry
+            .fence(
+                &authority,
+                &row.public_id,
+                "inc-same",
+                checked.visibility_generation.0
+            )
+            .is_ok());
+
+        // When the underlying transport dies, the same incarnation must stop
+        // matching so the supervisor reattaches and callers observe Offline.
+        closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            !registry.has_incarnation(&authority, &row.public_id, &cand),
+            "a closed connection must not satisfy has_incarnation"
+        );
+        assert!(matches!(
+            registry.fence(
+                &authority,
+                &row.public_id,
+                "inc-same",
+                checked.visibility_generation.0
+            ),
+            Err(HubError::Offline)
+        ));
+        assert!(registry.live(&authority, &row.public_id).unwrap().is_none());
+
+        // Reattaching the same incarnation with a fresh open connection heals it.
+        let replacement = attached("reg-closed", "inc-same", "fp-closed");
+        registry
+            .register(&authority, "synthetic", "synthetic", &cand, replacement)
+            .await
+            .expect("reattach");
+        assert!(registry.has_incarnation(&authority, &row.public_id, &cand));
+        assert!(registry
+            .fence(
+                &authority,
+                &row.public_id,
+                "inc-same",
+                checked.visibility_generation.0
+            )
+            .is_ok());
     }
 }

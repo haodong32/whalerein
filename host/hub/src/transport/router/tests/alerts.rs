@@ -1461,3 +1461,279 @@ async fn immediate_gap_rebaseline_withdraws_pending_attention_and_handles_turn_e
     assert_eq!(terminal.phase, 4, "completed after resolution and turn end");
     assert_eq!(terminal.pending_count, 0);
 }
+
+/// Adapters that implement `AgentConnection::watch_activity` must be monitored
+/// via a single O(1) connection-wide stream with zero per-session `watch()`
+/// calls, even when the instance has dozens of active sessions.
+#[tokio::test]
+async fn activity_stream_monitors_many_sessions_with_zero_per_session_watches() {
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex as StdMutex;
+
+    struct ActivityOnlyConnection {
+        identity: crate::InstanceIdentity,
+        capabilities: crate::CapabilitySet,
+        sessions: Vec<crate::SessionSummary>,
+        approvals: Arc<StdMutex<Vec<crate::ApprovalRequest>>>,
+        activity_tx: tokio::sync::broadcast::Sender<crate::ActivityEvent>,
+        watch_calls: Arc<AtomicUsize>,
+        activity_watch_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl crate::AgentConnection for ActivityOnlyConnection {
+        fn identity(&self) -> &crate::InstanceIdentity {
+            &self.identity
+        }
+        fn capabilities(&self) -> &crate::CapabilitySet {
+            &self.capabilities
+        }
+        async fn list_sessions(
+            &self,
+            _cursor: Option<String>,
+        ) -> Result<crate::SessionPage, crate::AdapterError> {
+            Ok(crate::adapter::complete_page(self.sessions.clone()))
+        }
+        async fn read_history(
+            &self,
+            _session: &crate::NativeSessionId,
+            _cursor: Option<crate::HistoryCursor>,
+            _limit: usize,
+        ) -> Result<crate::HistoryPage, crate::AdapterError> {
+            Err(crate::AdapterError::Unsupported)
+        }
+        async fn read_state(
+            &self,
+            session: &crate::NativeSessionId,
+        ) -> Result<crate::RuntimeState, crate::AdapterError> {
+            Ok(crate::RuntimeState {
+                session: session.clone(),
+                phase: "idle".into(),
+                turn: None,
+                selected_model: None,
+                selected_effort: None,
+                model_read: None,
+            })
+        }
+        async fn watch(
+            &self,
+            _session: &crate::NativeSessionId,
+            _interests: crate::Interests,
+        ) -> Result<crate::WatchStream, crate::AdapterError> {
+            self.watch_calls.fetch_add(1, Ordering::SeqCst);
+            Err(crate::AdapterError::Rejected(crate::RejectCode::Busy))
+        }
+        async fn watch_activity(
+            &self,
+        ) -> Result<tokio::sync::mpsc::Receiver<crate::ActivityEvent>, crate::AdapterError> {
+            self.activity_watch_calls.fetch_add(1, Ordering::SeqCst);
+            let mut rx = self.activity_tx.subscribe();
+            let (tx, out) = tokio::sync::mpsc::channel(64);
+            tokio::spawn(async move {
+                while let Ok(event) = rx.recv().await {
+                    if tx.send(event).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            Ok(out)
+        }
+        async fn approvals(
+            &self,
+            session: Option<&crate::NativeSessionId>,
+        ) -> Result<Vec<crate::ApprovalRequest>, crate::AdapterError> {
+            let items = self.approvals.lock().unwrap().clone();
+            Ok(match session {
+                Some(target) => items.into_iter().filter(|a| &a.session == target).collect(),
+                None => items,
+            })
+        }
+        async fn questions(
+            &self,
+            _session: Option<&crate::NativeSessionId>,
+        ) -> Result<Vec<crate::QuestionRequest>, crate::AdapterError> {
+            Ok(Vec::new())
+        }
+        async fn execute(
+            &self,
+            _command: crate::NativeCommand,
+        ) -> Result<crate::ExecutionOutcome, crate::AdapterError> {
+            Err(crate::AdapterError::Unsupported)
+        }
+    }
+
+    struct ActivityOnlyAdapter {
+        connection: Arc<ActivityOnlyConnection>,
+    }
+
+    #[async_trait]
+    impl crate::AgentAdapter for ActivityOnlyAdapter {
+        fn product_key(&self) -> &'static str {
+            "activity-only"
+        }
+        async fn discover(&self) -> Result<Vec<crate::AgentCandidate>, crate::AdapterError> {
+            Ok(vec![crate::AgentCandidate {
+                product: "activity-only".into(),
+                agent_key: "activity-only-profile".into(),
+                profile: "default".into(),
+                locator: None,
+                display_hint: "default".into(),
+                instance_id: Some("inc-act-1".into()),
+                registration_key: "reg-act-only".into(),
+                label: "Activity Only".into(),
+                endpoint: crate::EndpointRef {
+                    fingerprint: "fp-act-only".into(),
+                    descriptor: "mem://act-only".into(),
+                },
+                store: crate::StoreKind::Isolated,
+                install: crate::InstallState::Installed,
+                live: true,
+            }])
+        }
+        async fn attach(
+            &self,
+            _candidate: &crate::AgentCandidate,
+        ) -> Result<crate::AttachedInstance, crate::AdapterError> {
+            Ok(crate::AttachedInstance {
+                identity: self.connection.identity.clone(),
+                capabilities: self.connection.capabilities.clone(),
+                features: Default::default(),
+                connection: self.connection.clone(),
+            })
+        }
+    }
+
+    let (hub, router, _device, mut outbox) = fixture_with_outbox().await;
+    let sessions: Vec<crate::SessionSummary> = (0..25)
+        .map(|i| crate::SessionSummary {
+            native_id: crate::NativeSessionId(format!("session-{i}")),
+            title: format!("Session {i}"),
+            cwd: None,
+            updated_at_unix_ms: 1_700_000_000_000 + i,
+            scope: crate::ScopeProof {
+                store_id: None,
+                proved_membership: true,
+                evidence: "isolated".into(),
+            },
+            verified_target: true,
+            running: false,
+            queued_prompts: 0,
+            archived: false,
+            needs_confirmation: false,
+        })
+        .collect();
+    let approvals = Arc::new(StdMutex::new(Vec::new()));
+    let watch_calls = Arc::new(AtomicUsize::new(0));
+    let activity_watch_calls = Arc::new(AtomicUsize::new(0));
+    let (activity_tx, _) = tokio::sync::broadcast::channel(64);
+    let connection = Arc::new(ActivityOnlyConnection {
+        identity: crate::InstanceIdentity {
+            product_key: "activity-only".into(),
+            registration: "reg-act-only".into(),
+            incarnation: "inc-act-1".into(),
+            label: "Activity Only".into(),
+            store: crate::StoreKind::Isolated,
+        },
+        capabilities: [
+            crate::OperationKind::ListSessions,
+            crate::OperationKind::ReadState,
+            crate::OperationKind::Watch,
+        ]
+        .into_iter()
+        .collect(),
+        sessions,
+        approvals: Arc::clone(&approvals),
+        activity_tx: activity_tx.clone(),
+        watch_calls: Arc::clone(&watch_calls),
+        activity_watch_calls: Arc::clone(&activity_watch_calls),
+    });
+    hub.register_adapter(Arc::new(ActivityOnlyAdapter { connection }))
+        .expect("register activity-only adapter");
+    let discovered = hub.discover().await.expect("discover");
+    let source = discovered
+        .into_iter()
+        .find(|s| s.product_key == "activity-only")
+        .expect("discovered activity-only adapter");
+    let attached = hub.attach(&source).await.expect("attach");
+    hub.set_checked(&attached.public_id, true).expect("check");
+    hub.refresh_inventory(&attached.public_id)
+        .await
+        .expect("refresh inventory");
+
+    let targets = hub.alert_targets().expect("targets");
+    assert_eq!(targets.len(), 25);
+    let target24 = targets
+        .iter()
+        .find(|t| t.session_native == "session-24")
+        .expect("session-24 target");
+    let expected_route = crate::transport::router::session_alerts::session_route_key(
+        &router.fingerprint(),
+        &target24.session_public,
+    );
+
+    router.enable_session_alerts_with(fast_config(Duration::from_millis(50)));
+    for _ in 0..200 {
+        if activity_watch_calls.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        activity_watch_calls.load(Ordering::SeqCst),
+        1,
+        "must open exactly one connection-wide activity stream"
+    );
+    assert_eq!(
+        watch_calls.load(Ordering::SeqCst),
+        0,
+        "must never open per-session conversation watches when watch_activity is supported"
+    );
+
+    let s24 = crate::NativeSessionId("session-24".into());
+    let _ = activity_tx.send(crate::ActivityEvent::RunPhaseChanged {
+        session: s24.clone(),
+        running: true,
+    });
+    let running = next_alert(&mut outbox).await;
+    assert_eq!(running.route_key, expected_route);
+    assert_eq!(running.phase, 1, "running");
+
+    let mut req = approval_named("approval-s24", 60_000);
+    req.session = s24.clone();
+    approvals.lock().unwrap().push(req);
+    let _ = activity_tx.send(crate::ActivityEvent::AttentionChanged {
+        session: s24.clone(),
+    });
+    let awaiting = next_alert(&mut outbox).await;
+    assert_eq!(awaiting.route_key, expected_route);
+    assert_eq!(awaiting.phase, 2, "awaiting_approval");
+    assert_eq!(awaiting.pending_count, 1);
+
+    approvals.lock().unwrap().clear();
+    let _ = activity_tx.send(crate::ActivityEvent::AttentionChanged {
+        session: s24.clone(),
+    });
+    let withdrawn = next_alert(&mut outbox).await;
+    assert_eq!(withdrawn.phase, 1, "withdrawal back to running");
+
+    let _ = activity_tx.send(crate::ActivityEvent::TurnEnded {
+        session: s24.clone(),
+        committed: true,
+    });
+    let completed = next_alert(&mut outbox).await;
+    assert_eq!(completed.phase, 4, "completed");
+
+    let _ = activity_tx.send(crate::ActivityEvent::RunPhaseChanged {
+        session: s24.clone(),
+        running: true,
+    });
+    let _ = activity_tx.send(crate::ActivityEvent::TurnEnded {
+        session: s24,
+        committed: false,
+    });
+    let failed = next_alert(&mut outbox).await;
+    assert_eq!(failed.phase, 5, "failed");
+
+    assert_eq!(watch_calls.load(Ordering::SeqCst), 0);
+}

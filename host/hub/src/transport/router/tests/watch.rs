@@ -90,6 +90,11 @@ fn watch_start_adapter_rejections_keep_their_wire_class() {
             ErrorCode::ProtocolVersionIncompatible,
             "protocol version incompatible",
         ),
+        (
+            AdapterError::Transport("socket closed".into()),
+            ErrorCode::Unavailable,
+            "Agent unavailable",
+        ),
     ] {
         let mapped = crate::router::watch_start_error(error);
         assert_eq!(
@@ -100,7 +105,6 @@ fn watch_start_adapter_rejections_keep_their_wire_class() {
     }
     // Unclassified or infrastructure failures stay internal and retryable.
     for error in [
-        AdapterError::Transport("socket closed".into()),
         AdapterError::Protocol("bad frame".into()),
         AdapterError::Internal("boom".into()),
         AdapterError::AttachmentRejected("attachment".into()),

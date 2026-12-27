@@ -2779,3 +2779,230 @@ async fn retry_cancellation_survives_page_boundaries_and_matches_live_projection
 
     server.abort();
 }
+
+#[tokio::test]
+async fn watch_reuses_single_wildcard_approval_subscription_and_watch_activity_streams_events() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use whalerein_hub::ActivityEvent;
+
+    let home = TestHome::new();
+    let mut listener = home.listen(INCARNATION);
+    let subscribe_calls = Arc::new(AtomicUsize::new(0));
+    let subscribe_calls_server = Arc::clone(&subscribe_calls);
+    let hello = json!({
+        "protocol_version": 1, "server_version": "9.8.7", "dsh_version": "fixture",
+        "profile": "work", "profile_id": PROFILE_ID, "profile_dir": home.profile,
+        "dsh_home": home.home, "incarnation_id": INCARNATION,
+        "capabilities": [
+            "session.list", "session.watch", "session.unwatch",
+            "session.watch_activity", "session.unwatch_activity",
+            "approval.list", "approval.subscribe"
+        ],
+        "features": {
+            "live_text": true, "live_reasoning": true, "tool_activity": true,
+            "conversation_notices": true, "attachments": false
+        }
+    });
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let server = tokio::spawn(async move {
+        while let Some(socket) = listener.accept().await {
+            let hello = hello.clone();
+            let subscribe_calls_server = Arc::clone(&subscribe_calls_server);
+            let mut shutdown = shutdown_rx.clone();
+            tokio::spawn(async move {
+                let (reader, mut writer) = tokio::io::split(socket);
+                let mut lines = BufReader::new(reader).lines();
+                let mut watch_seq = 0usize;
+                loop {
+                    let line = tokio::select! {
+                        _ = shutdown.wait_for(|done| *done) => break,
+                        line = lines.next_line() => match line {
+                            Ok(Some(line)) => line,
+                            _ => break,
+                        },
+                    };
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    let method = request["method"].as_str().unwrap();
+                    let params = &request["params"];
+                    let result = match method {
+                        "initialize" => hello.clone(),
+                        "ping" => json!({"ok": true, "incarnation_id": INCARNATION}),
+                        "session.watch" => {
+                            watch_seq += 1;
+                            json!({"watch_id": format!("w-{watch_seq}"), "baseline_seq": 1})
+                        }
+                        "session.unwatch" | "session.unwatch_activity" => json!({"ok": true}),
+                        "approval.subscribe" => {
+                            assert!(
+                                params.get("session_id").is_none(),
+                                "approval.subscribe must be a single connection-wide wildcard subscription"
+                            );
+                            let count = subscribe_calls_server.fetch_add(1, Ordering::SeqCst) + 1;
+                            if count > 1 {
+                                send(
+                                    &mut writer,
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": request["id"],
+                                        "error": {"code": -32013, "message": "limit_exceeded"}
+                                    }),
+                                )
+                                .await;
+                                continue;
+                            }
+                            let mut item = approval();
+                            item["session_id"] = json!("session-0");
+                            json!({"subscription_id": "sub-all", "pending": [item]})
+                        }
+                        "approval.list" => json!({"items": []}),
+                        "session.watch_activity" => json!({"watch_id": "act-1"}),
+                        other => panic!("unexpected method {other}"),
+                    };
+                    send(
+                        &mut writer,
+                        json!({"jsonrpc": "2.0", "id": request["id"], "result": result}),
+                    )
+                    .await;
+
+                    if method == "approval.subscribe" {
+                        let mut other = approval();
+                        other["approval_id"] = json!("approval-other");
+                        other["session_id"] = json!("session-1");
+                        send(
+                            &mut writer,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "approval.changed",
+                                "params": {"subscription_id": "sub-all", "kind": "asked", "approval": other}
+                            }),
+                        )
+                        .await;
+                        let mut mine = approval();
+                        mine["approval_id"] = json!("approval-0");
+                        mine["session_id"] = json!("session-0");
+                        send(
+                            &mut writer,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "approval.changed",
+                                "params": {"subscription_id": "sub-all", "kind": "resolved", "approval": mine}
+                            }),
+                        )
+                        .await;
+                    } else if method == "session.watch_activity" {
+                        for payload in [
+                            json!({"watch_id": "act-1", "session_id": "session-19", "kind": "turn_started"}),
+                            json!({"watch_id": "act-1", "session_id": "session-19", "kind": "questions_changed"}),
+                            json!({"watch_id": "act-1", "session_id": "session-19", "kind": "turn_ended", "committed": true}),
+                            json!({"watch_id": "act-1", "session_id": "session-19", "kind": "turn_ended", "committed": false}),
+                        ] {
+                            send(
+                                &mut writer,
+                                json!({"jsonrpc": "2.0", "method": "session.activity", "params": payload}),
+                            )
+                            .await;
+                        }
+                        let mut asked = approval();
+                        asked["session_id"] = json!("session-19");
+                        send(
+                            &mut writer,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "approval.changed",
+                                "params": {"subscription_id": "sub-all", "kind": "asked", "approval": asked}
+                            }),
+                        )
+                        .await;
+                    }
+                }
+            });
+        }
+    });
+
+    let adapter = home.adapter();
+    let rows = adapter.discover().await.unwrap();
+    let connection = adapter.attach(&rows[0]).await.unwrap().connection;
+    assert!(!connection.is_closed());
+
+    // Open 20 concurrent watches (> DSH's 16-subscription cap) and verify only
+    // one connection-wide approval.subscribe({}) is issued.
+    let mut streams = Vec::new();
+    for i in 0..20 {
+        let stream = connection
+            .watch(
+                &NativeSessionId(format!("session-{i}")),
+                Interests {
+                    conversation: true,
+                    questions: true,
+                    approvals: true,
+                },
+            )
+            .await
+            .expect("concurrent watch should never hit approval subscription cap");
+        streams.push(stream);
+    }
+    assert_eq!(subscribe_calls.load(Ordering::SeqCst), 1);
+
+    // session-0's watch must receive its pending approval and its resolved event,
+    // ignoring session-1's approval without emitting a Gap.
+    let first = streams[0].events.recv().await.unwrap();
+    assert!(matches!(first, SourceEvent::ApprovalRequested(_)));
+    let second = streams[0].events.recv().await.unwrap();
+    assert!(
+        matches!(second, SourceEvent::ApprovalResolved { ref native_id } if native_id == "approval-0"),
+        "expected session-0 ApprovalResolved, got {second:?}"
+    );
+
+    // Connection-wide watch_activity receives turn boundaries, questions_changed,
+    // and approval.changed via the single shared approval subscription.
+    let mut activity = connection
+        .watch_activity()
+        .await
+        .expect("watch_activity stream");
+    assert_eq!(subscribe_calls.load(Ordering::SeqCst), 1);
+    let target = NativeSessionId("session-19".into());
+    assert_eq!(
+        activity.recv().await,
+        Some(ActivityEvent::RunPhaseChanged {
+            session: target.clone(),
+            running: true,
+        })
+    );
+    assert_eq!(
+        activity.recv().await,
+        Some(ActivityEvent::AttentionChanged {
+            session: target.clone(),
+        })
+    );
+    assert_eq!(
+        activity.recv().await,
+        Some(ActivityEvent::TurnEnded {
+            session: target.clone(),
+            committed: true,
+        })
+    );
+    assert_eq!(
+        activity.recv().await,
+        Some(ActivityEvent::TurnEnded {
+            session: target.clone(),
+            committed: false,
+        })
+    );
+    assert_eq!(
+        activity.recv().await,
+        Some(ActivityEvent::AttentionChanged { session: target })
+    );
+
+    drop(streams);
+    let _ = shutdown_tx.send(true);
+    server.abort();
+    // Dropping the server closes the socket so the transport flips to closed.
+    for _ in 0..100 {
+        if connection.is_closed() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(connection.is_closed(), "connection must report is_closed after peer disconnect");
+}

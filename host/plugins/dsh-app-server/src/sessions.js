@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 
 import { ERROR, rpcError } from './constants.js'
+import { createActivityWatches } from './activity-watches.js'
 import { observeLifecycle } from './lifecycle.js'
 import { createQuestions } from './questions.js'
 import { createSessionWatches } from './session-watches.js'
@@ -443,13 +444,26 @@ export function createSessions(ctx, {
     return { outcome: 'cancelled' }
   })
 
-  let notifyQuestionsChanged
+  let watchQuestionsChanged
   if (typeof controller?.follow === 'function') {
     const watches = createSessionWatches(controller, previewTrace)
-    notifyQuestionsChanged = watches.notifyQuestionsChanged
+    watchQuestionsChanged = watches.notifyQuestionsChanged
     bind('session.watch', [], watches.watch)
     bind('session.unwatch', [], watches.unwatch)
   }
+
+  const activityWatches = typeof ctx.on === 'function' ? createActivityWatches(ctx) : null
+  if (activityWatches) {
+    bind('session.watch_activity', [], activityWatches.watch)
+    bind('session.unwatch_activity', [], activityWatches.unwatch)
+  }
+
+  const notifyQuestionsChanged = (watchQuestionsChanged || activityWatches)
+    ? sessionId => {
+      watchQuestionsChanged?.(sessionId)
+      activityWatches?.notifyQuestionsChanged(sessionId)
+    }
+    : undefined
 
   if (readModelCatalog) {
     bind('model.list', [], async () => {
@@ -603,6 +617,7 @@ export function createSessions(ctx, {
     capabilities,
     features: { live_text: live, live_reasoning: live, tool_activity: live, conversation_notices: live },
     close() {
+      activityWatches?.close()
       questions.close()
       lifecycle.close()
     },

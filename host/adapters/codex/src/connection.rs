@@ -1051,6 +1051,10 @@ impl crate::AgentConnection for CodexConnection {
         &self.capabilities
     }
 
+    fn is_closed(&self) -> bool {
+        !self.rpc.is_alive()
+    }
+
     async fn list_sessions(&self, cursor: Option<String>) -> Result<SessionPage, AdapterError> {
         let mut params = json!({"limit": SESSION_PAGE_SIZE});
         if let Some(cursor) = &cursor {
@@ -1228,6 +1232,131 @@ impl crate::AgentConnection for CodexConnection {
             baseline: Some(baseline),
             events,
         })
+    }
+
+    async fn watch_activity(
+        &self,
+    ) -> Result<mpsc::Receiver<whalerein_hub::ActivityEvent>, AdapterError> {
+        if !self
+            .capabilities
+            .contains(&crate::types::OperationKind::Watch)
+            || self.config.read_only
+        {
+            return Err(AdapterError::Unsupported);
+        }
+        let mut receiver = self.state.events.subscribe();
+        let mut approval_sessions: HashMap<String, NativeSessionId> = self
+            .state
+            .approvals
+            .snapshot(None)
+            .await
+            .into_iter()
+            .map(|item| (item.native_id, item.session))
+            .collect();
+        let mut question_sessions: HashMap<String, NativeSessionId> = self
+            .state
+            .questions
+            .snapshot(None)
+            .await
+            .into_iter()
+            .map(|item| (item.native_id, item.session))
+            .collect();
+        let mut last_ended_committed: HashMap<NativeSessionId, bool> = HashMap::new();
+        let rpc = Arc::clone(&self.rpc);
+        let (sender, events) = mpsc::channel(256);
+        tokio::spawn(async move {
+            loop {
+                let next = tokio::select! {
+                    _ = sender.closed() => break,
+                    _ = rpc.wait_closed() => break,
+                    event = receiver.recv() => event,
+                };
+                let activity = match next {
+                    Ok(SourceEvent::RunPhaseChanged {
+                        session,
+                        running: true,
+                    }) => {
+                        last_ended_committed.remove(&session);
+                        Some(whalerein_hub::ActivityEvent::RunPhaseChanged {
+                            session,
+                            running: true,
+                        })
+                    }
+                    Ok(SourceEvent::Live {
+                        session,
+                        update: crate::LiveUpdate::Ended { committed, .. },
+                        ..
+                    }) => {
+                        last_ended_committed.insert(session, committed);
+                        None
+                    }
+                    Ok(SourceEvent::RunPhaseChanged {
+                        session,
+                        running: false,
+                    }) => match last_ended_committed.remove(&session) {
+                        Some(committed) => Some(whalerein_hub::ActivityEvent::TurnEnded {
+                            session,
+                            committed,
+                        }),
+                        None => Some(whalerein_hub::ActivityEvent::RunPhaseChanged {
+                            session,
+                            running: false,
+                        }),
+                    },
+                    Ok(SourceEvent::ApprovalRequested(request)) => {
+                        approval_sessions.insert(request.native_id, request.session.clone());
+                        Some(whalerein_hub::ActivityEvent::AttentionChanged {
+                            session: request.session,
+                        })
+                    }
+                    Ok(SourceEvent::ApprovalResolved { native_id }) => {
+                        match approval_sessions.remove(&native_id) {
+                            Some(session) => {
+                                Some(whalerein_hub::ActivityEvent::AttentionChanged { session })
+                            }
+                            None => Some(whalerein_hub::ActivityEvent::AttentionChangedAll),
+                        }
+                    }
+                    Ok(SourceEvent::QuestionRequested(request)) => {
+                        question_sessions.insert(request.native_id, request.session.clone());
+                        Some(whalerein_hub::ActivityEvent::AttentionChanged {
+                            session: request.session,
+                        })
+                    }
+                    Ok(SourceEvent::QuestionResolved { native_id }) => {
+                        match question_sessions.remove(&native_id) {
+                            Some(session) => {
+                                Some(whalerein_hub::ActivityEvent::AttentionChanged { session })
+                            }
+                            None => Some(whalerein_hub::ActivityEvent::AttentionChangedAll),
+                        }
+                    }
+                    Ok(SourceEvent::QuestionsChanged { session }) => {
+                        Some(whalerein_hub::ActivityEvent::AttentionChanged { session })
+                    }
+                    Ok(SourceEvent::SessionWithdrawn { native_id }) => {
+                        last_ended_committed.remove(&native_id);
+                        Some(whalerein_hub::ActivityEvent::SessionWithdrawn { session: native_id })
+                    }
+                    Ok(SourceEvent::Gap { reason, .. }) => {
+                        Some(whalerein_hub::ActivityEvent::Gap { reason })
+                    }
+                    Ok(_) => None,
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        Some(whalerein_hub::ActivityEvent::Gap {
+                            reason: format!("activity stream skipped {skipped} events"),
+                        })
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                };
+                if let Some(activity) = activity {
+                    if sender.send(activity).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(events)
     }
 
     async fn create_session(
@@ -3254,5 +3383,90 @@ mod tests {
             })
             .collect();
         assert!(file_change_result_text(&many).contains("(+5 more files)"));
+    }
+
+    #[tokio::test]
+    async fn watch_activity_streams_turns_and_closes_when_rpc_dies() {
+        let no_watch = test_connection(Box::new(FailingWriter), Box::new(PendingReader));
+        assert!(matches!(
+            no_watch.watch_activity().await,
+            Err(AdapterError::Unsupported)
+        ));
+
+        let (rpc, requests) = crate::rpc::RpcClient::start(
+            Box::new(FailingWriter),
+            Box::new(PendingReader),
+            Duration::from_millis(200),
+        );
+        let connection = CodexConnection::start(
+            InstanceIdentity {
+                product_key: "codex".into(),
+                registration: "registration".into(),
+                incarnation: "incarnation".into(),
+                label: "test".into(),
+                store: StoreKind::Isolated,
+            },
+            [crate::types::OperationKind::Watch].into_iter().collect(),
+            rpc,
+            requests,
+            ScopeEvidence {
+                store: StoreKind::Isolated,
+                store_id: "store".into(),
+                codex_home: PathBuf::from("/tmp"),
+            },
+            ConnectionConfig {
+                approval_ttl: Duration::from_secs(60),
+                read_only: false,
+            },
+            InitializeResult {
+                codex_home: "/tmp".into(),
+                user_agent: "test".into(),
+                platform_family: "unix".into(),
+                platform_os: "macos".into(),
+            },
+        );
+        assert!(!connection.is_closed());
+        let mut rx = connection
+            .watch_activity()
+            .await
+            .expect("codex watch_activity");
+
+        connection
+            .on_notification(crate::rpc::Notification {
+                method: notification::TURN_STARTED.into(),
+                params: serde_json::json!({
+                    "threadId": "t-activity",
+                    "turn": { "id": "turn-1", "status": "inProgress", "items": [] }
+                }),
+            })
+            .await;
+        assert_eq!(
+            rx.recv().await,
+            Some(whalerein_hub::ActivityEvent::RunPhaseChanged {
+                session: NativeSessionId("t-activity".into()),
+                running: true,
+            })
+        );
+
+        connection
+            .on_notification(crate::rpc::Notification {
+                method: notification::TURN_COMPLETED.into(),
+                params: serde_json::json!({
+                    "threadId": "t-activity",
+                    "turn": { "id": "turn-1", "status": "completed", "items": [] }
+                }),
+            })
+            .await;
+        assert_eq!(
+            rx.recv().await,
+            Some(whalerein_hub::ActivityEvent::TurnEnded {
+                session: NativeSessionId("t-activity".into()),
+                committed: true,
+            })
+        );
+
+        connection.rpc.close();
+        assert!(connection.is_closed());
+        assert_eq!(rx.recv().await, None);
     }
 }

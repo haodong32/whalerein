@@ -1027,6 +1027,30 @@ pub enum SourceEvent {
     },
 }
 
+/// Connection-wide session activity event emitted by an adapter's O(1)
+/// background activity stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ActivityEvent {
+    /// A session entered or left its active turn.
+    RunPhaseChanged {
+        session: NativeSessionId,
+        running: bool,
+    },
+    /// A session finished a turn with its authoritative committed outcome.
+    TurnEnded {
+        session: NativeSessionId,
+        committed: bool,
+    },
+    /// Pending approvals or questions changed for one session.
+    AttentionChanged { session: NativeSessionId },
+    /// Pending approvals or questions changed for an unidentified session.
+    AttentionChangedAll,
+    /// One session was withdrawn from the live instance.
+    SessionWithdrawn { session: NativeSessionId },
+    /// Activity events were dropped or interrupted; re-baseline the instance.
+    Gap { reason: String },
+}
+
 /// Public (Hub-issued) identifiers.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct PublicSessionId(String);

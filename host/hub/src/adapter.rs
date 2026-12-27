@@ -11,10 +11,10 @@ use async_trait::async_trait;
 use tokio::sync::mpsc;
 
 use crate::types::{
-    ApprovalRequest, CapabilitySet, Completeness, Decision, HistoryCursor, HistoryMessage,
-    HistoryPage, InstanceIdentity, Interests, MessageReplyEvidence, NativeCommand, NativeSessionId,
-    QuestionAnswer, QuestionRequest, QueueSnapshot, RejectCode, RuntimeState, SessionPage,
-    SessionSummary, SourceEvent, StoreKind,
+    ActivityEvent, ApprovalRequest, CapabilitySet, Completeness, Decision, HistoryCursor,
+    HistoryMessage, HistoryPage, InstanceIdentity, Interests, MessageReplyEvidence, NativeCommand,
+    NativeSessionId, QuestionAnswer, QuestionRequest, QueueSnapshot, RejectCode, RuntimeState,
+    SessionPage, SessionSummary, SourceEvent, StoreKind,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -165,9 +165,17 @@ pub trait AgentConnection: Send + Sync {
     /// carries `Completeness::Complete`.
     async fn list_sessions(&self, cursor: Option<String>) -> Result<SessionPage, AdapterError>;
 
+    /// Whether the underlying adapter transport is already closed.
+    ///
+    /// A closed connection must never be treated as a live incarnation by the
+    /// registry; returning `true` allows the supervisor to reattach cleanly.
+    fn is_closed(&self) -> bool {
+        false
+    }
+
     /// Probe the existing runtime connection before replacing an incarnation.
     async fn probe_live(&self) -> bool {
-        self.list_sessions(None).await.is_ok()
+        !self.is_closed() && self.list_sessions(None).await.is_ok()
     }
 
     async fn read_history(
@@ -264,6 +272,13 @@ pub trait AgentConnection: Send + Sync {
         session: &NativeSessionId,
         interests: Interests,
     ) -> Result<WatchStream, AdapterError>;
+
+    /// Open one connection-wide activity stream for background session-alert
+    /// detection across all sessions on this instance, without opening
+    /// per-session conversation watches.
+    async fn watch_activity(&self) -> Result<mpsc::Receiver<ActivityEvent>, AdapterError> {
+        Err(AdapterError::Unsupported)
+    }
 
     async fn models(&self, _session: &NativeSessionId) -> Result<ModelCatalog, AdapterError> {
         Err(AdapterError::Unsupported)

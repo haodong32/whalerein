@@ -50,6 +50,7 @@ impl From<RpcFailure> for AdapterError {
                 -32004 => Self::Rejected(RejectCode::Expired),
                 -32005 | -32010 => Self::Rejected(RejectCode::StaleTarget),
                 -32011 => Self::Rejected(RejectCode::ProtocolMismatch),
+                -32013 => Self::Rejected(RejectCode::Busy),
                 -32600 | -32602 => Self::Rejected(RejectCode::InvalidRequest),
                 -32014 => Self::Unauthorized,
                 -32015 => Self::ResponseTooLarge,
@@ -184,6 +185,10 @@ impl Transport {
 
     pub(crate) fn close(&self) {
         self.shared.close();
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        *self.shared.closed.borrow()
     }
 
     pub(crate) fn start_heartbeat(self: &Arc<Self>, incarnation: String) {

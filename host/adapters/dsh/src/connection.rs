@@ -15,10 +15,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc};
 use whalerein_hub::{
-    AdapterError, AgentConnection, ApprovalRequest, CapabilitySet, Completeness, CreateRequest,
-    CreatedSession, Decision, DeliveryMode, ExecutionOutcome, HistoryCursor, HistoryPage,
-    InstanceIdentity, Interests, MessageReplyEvidence, ModelCatalog, ModelGroup, ModelOption,
-    NativeAttachmentRef, NativeCommand, NativeSessionId, NativeTurnId, QuestionAnswer,
+    ActivityEvent, AdapterError, AgentConnection, ApprovalRequest, CapabilitySet, Completeness,
+    CreateRequest, CreatedSession, Decision, DeliveryMode, ExecutionOutcome, HistoryCursor,
+    HistoryPage, InstanceIdentity, Interests, MessageReplyEvidence, ModelCatalog, ModelGroup,
+    ModelOption, NativeAttachmentRef, NativeCommand, NativeSessionId, NativeTurnId, QuestionAnswer,
     QuestionOption, QuestionRequest, QueueEntry, QueueSnapshot, Receipt, RejectCode, RuntimeState,
     ScopeProof, SessionPage, SessionSummary, SourceAttachment, SourceAttachmentChunk, SourceEvent,
     TurnInput, WaitInput, WaitObservation, WaitReason, WaitState, WatchStream,
@@ -50,6 +50,10 @@ pub struct DshConnection {
     rpc: Arc<Transport>,
     attachments: Mutex<HashMap<String, Attachment>>,
     queue_updates: Mutex<HashMap<String, Weak<QueueUpdateLock>>>,
+    /// Single connection-wide `approval.subscribe({})` subscription ID shared
+    /// by all foreground watches and the background activity stream so watch
+    /// fan-out never exhausts DSH's per-client approval subscription cap.
+    approval_subscription: tokio::sync::Mutex<Option<String>>,
 }
 
 /// Dropping a Host command at its deadline must release the native claim
@@ -151,7 +155,47 @@ impl DshConnection {
             rpc: instance.rpc,
             attachments: Mutex::new(HashMap::new()),
             queue_updates: Mutex::default(),
+            approval_subscription: tokio::sync::Mutex::new(None),
         }
+    }
+
+    /// Ensure the single connection-wide wildcard `approval.subscribe({})` is
+    /// active and return `(subscription_id, pending_for_session)`.
+    async fn ensure_approval_subscription(
+        &self,
+        session: Option<&NativeSessionId>,
+    ) -> Result<(String, Vec<ApprovalItem>), AdapterError> {
+        let existing = {
+            let mut guard = self.approval_subscription.lock().await;
+            if let Some(id) = guard.as_ref() {
+                Some(id.clone())
+            } else {
+                let reply: Value = self.call("approval.subscribe", json!({})).await?;
+                let id = required_str(&reply, "subscription_id")?.to_owned();
+                let all_pending: Vec<ApprovalItem> =
+                    decode("approval.subscribe", reply["pending"].clone())?;
+                *guard = Some(id.clone());
+                let pending = match session {
+                    Some(target) => all_pending
+                        .into_iter()
+                        .filter(|item| item.session_id == target.0)
+                        .collect(),
+                    None => all_pending,
+                };
+                return Ok((id, pending));
+            }
+        };
+        let id = existing.expect("checked Some above");
+        let pending = match session {
+            Some(target) if self.hello.supports("approval.list") => {
+                let reply: Value = self
+                    .call("approval.list", session_filter(Some(target)))
+                    .await?;
+                decode("approval.list", reply["items"].clone())?
+            }
+            _ => Vec::new(),
+        };
+        Ok((id, pending))
     }
 
     async fn request(&self, method: &str, params: Value) -> Result<Value, RpcFailure> {
@@ -494,6 +538,9 @@ fn create_error(failure: RpcFailure) -> AdapterError {
             -32600 | -32602 => AdapterError::Rejected(RejectCode::InvalidRequest),
             -32010 => AdapterError::Rejected(RejectCode::StaleTarget),
             -32011 => AdapterError::Rejected(RejectCode::ProtocolMismatch),
+            // A server limit rejection during create may follow a native write;
+            // keep create uncertain just like unavailable/internal errors.
+            -32013 => AdapterError::Protocol(RpcFailure::Remote(remote).to_string()),
             _ => AdapterError::from(RpcFailure::Remote(remote)),
         },
         RpcFailure::FrameLimit => AdapterError::Rejected(RejectCode::InvalidRequest),
@@ -558,8 +605,12 @@ impl AgentConnection for DshConnection {
         &self.capabilities
     }
 
+    fn is_closed(&self) -> bool {
+        self.rpc.is_closed()
+    }
+
     async fn probe_live(&self) -> bool {
-        self.rpc.ping(&self.identity.incarnation).await
+        !self.rpc.is_closed() && self.rpc.ping(&self.identity.incarnation).await
     }
 
     async fn list_sessions(&self, cursor: Option<String>) -> Result<SessionPage, AdapterError> {
@@ -750,16 +801,7 @@ impl AgentConnection for DshConnection {
         };
         let mut pending = Vec::new();
         if interests.approvals && self.hello.supports("approval.subscribe") {
-            let subscription = self
-                .call("approval.subscribe", session_filter(Some(session)))
-                .await;
-            let parsed = subscription.and_then(|reply: Value| {
-                Ok((
-                    required_str(&reply, "subscription_id")?.to_owned(),
-                    decode("approval.subscribe", reply["pending"].clone())?,
-                ))
-            });
-            match parsed {
+            match self.ensure_approval_subscription(Some(session)).await {
                 Ok((id, items)) => {
                     watch.approval_id = Some(id);
                     pending = items;
@@ -776,6 +818,61 @@ impl AgentConnection for DshConnection {
         let (sender, events) = mpsc::channel(256);
         tokio::spawn(watch.run(Arc::clone(&self.rpc), notifications, sender, pending));
         Ok(WatchStream { baseline, events })
+    }
+
+    async fn watch_activity(&self) -> Result<mpsc::Receiver<ActivityEvent>, AdapterError> {
+        if !self.hello.supports("session.watch_activity") {
+            return Err(AdapterError::Unsupported);
+        }
+        let mut notifications = self.rpc.notifications();
+        let reply: Value = self.call("session.watch_activity", json!({})).await?;
+        let watch_id = required_str(&reply, "watch_id")?.to_owned();
+        let approval_id = if self.hello.supports("approval.subscribe") {
+            match self.ensure_approval_subscription(None).await {
+                Ok((id, _)) => Some(id),
+                Err(error) => {
+                    let _ = self
+                        .rpc
+                        .request("session.unwatch_activity", json!({"watch_id": watch_id}))
+                        .await;
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
+        let (sender, receiver) = mpsc::channel(256);
+        let rpc = Arc::clone(&self.rpc);
+        tokio::spawn(async move {
+            let mut closed = rpc.closed();
+            loop {
+                let next = tokio::select! {
+                    _ = sender.closed() => break,
+                    _ = closed.wait_for(|closed| *closed) => break,
+                    notification = notifications.recv() => notification,
+                };
+                let event = match next {
+                    Ok(notification) => {
+                        project_activity_notification(&watch_id, approval_id.as_deref(), notification)
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => Some(ActivityEvent::Gap {
+                        reason: "app-server-activity-overflow".into(),
+                    }),
+                    Err(broadcast::error::RecvError::Closed) => break,
+                };
+                if let Some(event) = event {
+                    if sender.send(event).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            if !rpc.is_closed() {
+                let _ = rpc
+                    .request("session.unwatch_activity", json!({"watch_id": watch_id}))
+                    .await;
+            }
+        });
+        Ok(receiver)
     }
 
     async fn models(&self, session: &NativeSessionId) -> Result<ModelCatalog, AdapterError> {
@@ -1561,6 +1658,53 @@ impl TurnTracking {
     }
 }
 
+fn project_activity_notification(
+    watch_id: &str,
+    approval_id: Option<&str>,
+    notification: Notification,
+) -> Option<ActivityEvent> {
+    let params = notification.params;
+    match notification.method.as_str() {
+        "session.activity" if params["watch_id"].as_str() == Some(watch_id) => {
+            let session_id = params["session_id"]
+                .as_str()
+                .filter(|id| !id.is_empty())?;
+            let session = NativeSessionId(session_id.to_owned());
+            match params["kind"].as_str() {
+                Some("turn_started") => Some(ActivityEvent::RunPhaseChanged {
+                    session,
+                    running: true,
+                }),
+                Some("turn_ended") => Some(ActivityEvent::TurnEnded {
+                    session,
+                    committed: params["committed"].as_bool().unwrap_or(false),
+                }),
+                Some("questions_changed") => Some(ActivityEvent::AttentionChanged { session }),
+                _ => None,
+            }
+        }
+        "approval.changed"
+            if approval_id.is_some() && params["subscription_id"].as_str() == approval_id =>
+        {
+            match params["kind"].as_str() {
+                Some("asked" | "resolved" | "cancelled" | "expired") => {
+                    match params["approval"]["session_id"]
+                        .as_str()
+                        .filter(|id| !id.is_empty())
+                    {
+                        Some(session_id) => Some(ActivityEvent::AttentionChanged {
+                            session: NativeSessionId(session_id.to_owned()),
+                        }),
+                        None => Some(ActivityEvent::AttentionChangedAll),
+                    }
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 struct Watch {
     id: String,
     session: NativeSessionId,
@@ -1628,12 +1772,10 @@ impl Watch {
                 }
             }
         }
-        let unwatch = rpc.request("session.unwatch", json!({"watch_id": self.id}));
-        if let Some(id) = &self.approval_id {
-            let unsubscribe = rpc.request("approval.unsubscribe", json!({"subscription_id": id}));
-            let _ = tokio::join!(unwatch, unsubscribe);
-        } else {
-            let _ = unwatch.await;
+        if !rpc.is_closed() {
+            let _ = rpc
+                .request("session.unwatch", json!({"watch_id": self.id}))
+                .await;
         }
     }
 
@@ -1644,12 +1786,13 @@ impl Watch {
                 if self.approval_id.as_deref() == params["subscription_id"].as_str()
                     && self.approval_id.is_some() =>
             {
-                let Some(item) = serde_json::from_value::<ApprovalItem>(params["approval"].clone())
-                    .ok()
-                    .filter(|item| item.session_id == self.session.0)
+                let Ok(item) = serde_json::from_value::<ApprovalItem>(params["approval"].clone())
                 else {
                     return vec![self.gap("invalid-approval-event")];
                 };
+                if item.session_id != self.session.0 {
+                    return Vec::new();
+                }
                 match params["kind"].as_str() {
                     Some("asked") => vec![SourceEvent::ApprovalRequested(approval(item))],
                     Some("resolved" | "cancelled" | "expired") => {
@@ -2097,6 +2240,7 @@ mod tests {
             (-32005, RejectCode::StaleTarget),
             (-32010, RejectCode::StaleTarget),
             (-32011, RejectCode::ProtocolMismatch),
+            (-32013, RejectCode::Busy),
             (-32600, RejectCode::InvalidRequest),
             (-32602, RejectCode::InvalidRequest),
         ] {
@@ -2111,7 +2255,7 @@ mod tests {
         }
         // Replies that may follow a native mutation, or that name no definite
         // native rejection, must stay uncertain for non-command callers.
-        for rpc in [-32012, -32013, -32603] {
+        for rpc in [-32012, -32603] {
             assert!(
                 matches!(
                     AdapterError::from(RpcFailure::Remote(RpcError { code: rpc })),
