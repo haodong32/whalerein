@@ -468,6 +468,17 @@ impl Runtime {
         self.notify_connectivity(host_id);
     }
 
+    /// Reset the reconnect backoff counter after a watch reattaches over an
+    /// existing channel without pulsing connectivity waiters.
+    pub fn clear_reconnect_backoff(&self, host_id: &str) {
+        let mut inner = self.inner.lock().expect("runtime mutex");
+        inner
+            .hosts
+            .entry(host_id.to_owned())
+            .or_default()
+            .reconnect_count = 0;
+    }
+
     /// Schedule the next reconnect attempt and return its backoff delay.
     pub fn next_reconnect_delay(&self, host_id: &str) -> Duration {
         let mut inner = self.inner.lock().expect("runtime mutex");

@@ -62,6 +62,29 @@ pub(crate) enum QuestionSignal {
     TransportLost { code: String },
 }
 
+/// Host-originated application failures that arrived over a live encrypted
+/// channel. The Host connection and Noise channel are still healthy, so
+/// retrying must keep the existing channel and let reconnect backoff escalate
+/// instead of tearing down the channel (whose fresh handshake would flash
+/// `Reconnecting` and reset the backoff counter on every attempt).
+fn preserves_host_channel(error: &CoreError) -> bool {
+    matches!(
+        error,
+        CoreError::Host {
+            code: Some(
+                whalerein_proto::ErrorCode::Internal
+                    | whalerein_proto::ErrorCode::Conflict
+                    | whalerein_proto::ErrorCode::Expired
+                    | whalerein_proto::ErrorCode::Unavailable
+                    | whalerein_proto::ErrorCode::InstanceUnavailable
+                    | whalerein_proto::ErrorCode::RateLimited
+                    | whalerein_proto::ErrorCode::SnapshotRequired
+            ) | None,
+            ..
+        }
+    )
+}
+
 /// Failures a reconnect cannot fix. Everything else during a watch is treated
 /// as a transient transport/path problem and retried with backoff.
 fn watch_fatal(error: &CoreError) -> bool {
@@ -565,6 +588,7 @@ async fn run_owner(
                 }
             }
             Err(error) if !watch_fatal(&error) => {
+                let keep_channel = preserves_host_channel(&error);
                 if let Some(paged) = paged.as_mut() {
                     let mut sink = paged_sink(&core, &events, &key, &observation_id, generation);
                     paged.transport_unavailable(error.code(), &mut sink).await;
@@ -574,10 +598,18 @@ async fn run_owner(
                 // loop is still running, so a bounded caller reports the
                 // actionable cause instead of a bare timeout.
                 *shared.last.lock().expect("observation error mutex") = Some(error);
-                let _ = core
-                    .runtime
-                    .set_state(&key.host_id, ConnectionState::Reconnecting);
-                fresh = true;
+                if keep_channel {
+                    fresh = false;
+                    // Ignore any connectivity wake produced by our own initial
+                    // handshake during this attempt so backoff still applies;
+                    // a later network restore or user retry will still wake.
+                    connectivity.borrow_and_update();
+                } else {
+                    let _ = core
+                        .runtime
+                        .set_state(&key.host_id, ConnectionState::Reconnecting);
+                    fresh = true;
+                }
                 tokio::select! {
                     _ = shared.stop.cancelled() => {}
                     _ = cancellation.cancelled() => {}
@@ -1012,6 +1044,7 @@ async fn run_connection(
     }
     core.diagnostics
         .record_stage("core", "watch_ready", "succeeded", "none");
+    core.runtime.clear_reconnect_backoff(&key.host_id);
     let watch_ready_ns = core.diagnostics.bench().now_ns();
     let connection_id = format!("{}:{connection_generation}", key.host_id);
     emit_join_at(

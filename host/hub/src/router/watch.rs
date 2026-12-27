@@ -139,7 +139,19 @@ impl Hub {
                 },
             )
             .await
-            .map_err(watch_start_error)?;
+            .map_err(|error| {
+                let detail = error.to_string();
+                let mapped = watch_start_error(error);
+                if matches!(mapped, HubError::Adapter(_)) {
+                    let bounded = crate::observe::logging::sanitize_detail(&detail);
+                    crate::observe::logging::warn(
+                        crate::observe::logging::LogFields::new("router", "watch_start_failed")
+                            .with_error_code("internal"),
+                        &format!("adapter watch start failed: {bounded}"),
+                    );
+                }
+                mapped
+            })?;
         let (sender, receiver) = mpsc::channel(self.isolation.config().event_buffer.max(1));
         let authority_changes = self.authority_changes.subscribe();
         let agent_changes = self.agent_changes.subscribe();

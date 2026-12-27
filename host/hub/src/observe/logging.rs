@@ -129,6 +129,30 @@ pub fn error(fields: LogFields<'_>, summary: &str) {
     emit(Level::ERROR, fields, summary);
 }
 
+const MAX_LOG_DETAIL_BYTES: usize = 200;
+
+/// Redact, collapse control characters, and bound a free-form diagnostic detail
+/// so it fits cleanly on one structured log line.
+pub fn sanitize_detail(detail: &str) -> String {
+    let redacted = redact_text(detail);
+    let cleaned: String = redacted
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return "internal error".to_string();
+    }
+    if trimmed.len() <= MAX_LOG_DETAIL_BYTES {
+        return trimmed.to_string();
+    }
+    let mut end = MAX_LOG_DETAIL_BYTES;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    trimmed[..end].trim_end().to_string()
+}
+
 /// Log one stable diagnostic record without adding its free-form content.
 pub fn error_info(info: &ErrorInfo) {
     let fields = LogFields::new("hub", "error")
