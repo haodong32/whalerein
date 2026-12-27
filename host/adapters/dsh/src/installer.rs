@@ -124,6 +124,23 @@ impl CommandRunner for ProcessRunner {
     }
 }
 
+struct PreparedBundle {
+    path: PathBuf,
+    temp: Option<tempfile::TempDir>,
+}
+
+impl PreparedBundle {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn keep(mut self) {
+        if let Some(temp) = self.temp.take() {
+            let _ = temp.keep();
+        }
+    }
+}
+
 pub struct PluginInstaller {
     home: PathBuf,
     bundle_dir: PathBuf,
@@ -191,12 +208,16 @@ impl PluginInstaller {
                 );
             }
         }
-        if let Some(target) = target {
-            self.command(profile, "add", &target.to_string_lossy())
+        if let Some(target) = &target {
+            self.command(profile, "add", &target.path().to_string_lossy())
                 .await?;
         }
         if !installed_app_server(&path).is_some_and(|item| item.compatible) {
             return Err("DSH did not record a compatible App Server installation.".into());
+        }
+        if let Some(target) = target {
+            // DSH may keep a link to the package source after installation succeeds.
+            target.keep();
         }
         // An endpoint can confirm plugin startup only after the profile loads it.
         // A profile that has yet to load the package is indistinguishable from
@@ -211,7 +232,7 @@ impl PluginInstaller {
         self.command(profile, "remove", PLUGIN_PACKAGE).await
     }
 
-    fn prepare_bundle(&self) -> Result<PathBuf, String> {
+    fn prepare_bundle(&self) -> Result<PreparedBundle, String> {
         if !compatible_manifest(&self.bundle_dir.join("package.json")) {
             return Err("The bundled DSH App Server manifest is invalid.".into());
         }
@@ -230,7 +251,10 @@ impl PluginInstaller {
             return Err("The bundled DSH App Server is missing its Windows pipe component.".into());
         }
         let Some(cache) = &self.cache else {
-            return Ok(self.bundle_dir.clone());
+            return Ok(PreparedBundle {
+                path: self.bundle_dir.clone(),
+                temp: None,
+            });
         };
         std::fs::create_dir_all(cache)
             .map_err(|_| "The DSH App Server package cache is unavailable.")?;
@@ -271,8 +295,10 @@ impl PluginInstaller {
             std::fs::copy(self.bundle_dir.join(relative), target)
                 .map_err(|_| "The Windows pipe component could not be copied.")?;
         }
-        // DSH may keep a link to the package source.
-        Ok(prepared.keep())
+        Ok(PreparedBundle {
+            path: prepared.path().to_path_buf(),
+            temp: Some(prepared),
+        })
     }
 
     async fn command(&self, profile: &str, action: &str, package: &str) -> Result<(), String> {
@@ -495,6 +521,27 @@ mod tests {
         let calls = runner.calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0][3], "remove");
+    }
+
+    #[tokio::test]
+    async fn failed_install_cleans_up_prepared_bundle_directory() {
+        let runner = Arc::new(FixtureRunner {
+            fail: true,
+            ..Default::default()
+        });
+        let (root, installer, _profile) = setup(runner.clone());
+        assert!(matches!(
+            installer.install("work", false).await,
+            InstallOutcome::Failed { .. }
+        ));
+        let remaining: Vec<_> = std::fs::read_dir(root.path().join("cache"))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert!(
+            remaining.is_empty(),
+            "failed installation must remove the temporary bundle directory"
+        );
     }
 
     #[test]

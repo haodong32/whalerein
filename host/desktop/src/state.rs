@@ -1383,6 +1383,9 @@ fn register_builtin_adapters<R: tauri::Runtime>(
     if bundle_dir.exists() {
         let mut config = whalerein_hub_dsh::DshConfig::new(bundle_dir);
         config.bundle_cache = Some(state_dir.join("dsh-app-server-bundles"));
+        if let Some(bin) = dsh_bin_override() {
+            config = config.with_dsh_bin(bin);
+        }
         if let Ok(dsh) = whalerein_hub_dsh::DshAdapter::new(config) {
             let dsh = Arc::new(dsh);
             let _ = hub.register_adapter(dsh.clone());
@@ -1426,6 +1429,14 @@ fn installation_id(dir: &std::path::Path) -> Result<String, Box<dyn std::error::
         return Err("stored installation id is empty".into());
     }
     Ok(value.to_string())
+}
+
+/// Resolve an explicit DSH CLI executable override from the environment.
+fn dsh_bin_override() -> Option<String> {
+    std::env::var("WHALEREIN_DSH_BIN")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
 }
 
 /// Resolve the packaged DSH App Server, an explicit override, or the
@@ -2261,6 +2272,18 @@ mod harness_tests {
         let hub = Hub::open(HubConfig::new(dir.path().join("host"))).unwrap();
         let dsh = register_builtin_adapters(&hub, &app.handle());
         assert_eq!(dsh.is_some(), dsh_bundle_dir(&app.handle()).is_some());
+    }
+
+    #[test]
+    fn dsh_bin_override_trims_and_ignores_blank_values() {
+        let _guard = env_lock();
+        std::env::remove_var("WHALEREIN_DSH_BIN");
+        assert_eq!(dsh_bin_override(), None);
+        std::env::set_var("WHALEREIN_DSH_BIN", "   ");
+        assert_eq!(dsh_bin_override(), None);
+        std::env::set_var("WHALEREIN_DSH_BIN", " /opt/custom/bin/dsh ");
+        assert_eq!(dsh_bin_override().as_deref(), Some("/opt/custom/bin/dsh"));
+        std::env::remove_var("WHALEREIN_DSH_BIN");
     }
 
     #[cfg(target_os = "macos")]
