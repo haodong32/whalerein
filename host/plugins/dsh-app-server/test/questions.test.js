@@ -603,3 +603,28 @@ test('DSH 0.3 AgentRegistry without roots() captures root questions and skips su
   assert.deepEqual(await pending, answer)
   app.close()
 })
+
+test('unscoped question.list checks only live root agents and ignores cold or migration-required sessions', async () => {
+  const { call, close, controller } = setup()
+  let listCalled = false
+  controller.list = async () => {
+    listCalled = true
+    return {
+      items: [
+        { sessionId: 'fixture' },
+        { sessionId: 'cold-migration-required' },
+        { sessionId: 'subagent-row', origin: 'subagent' },
+      ],
+    }
+  }
+  const origProjections = controller.projections
+  controller.projections = async ({ sessionId }) => {
+    if (sessionId !== 'fixture') return { kind: 'migration-required', values: {} }
+    return origProjections({ sessionId })
+  }
+  const result = await call('question.list', {})
+  assert.equal(result.availability, 'available')
+  assert.deepEqual(result.items, [])
+  assert.equal(listCalled, false)
+  close()
+})

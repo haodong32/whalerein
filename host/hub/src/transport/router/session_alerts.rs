@@ -847,14 +847,20 @@ async fn run_activity_stream_monitor(
     }
 
     let mut baseline_installed = false;
+    let base_tick = config.tick.max(Duration::from_millis(1));
+    let mut baseline_retry_multiplier = 1u32;
+    let mut next_baseline_retry = Instant::now();
     if let Some(baseline) = read_instance_alert_baseline(&attached, config.query_timeout).await {
         for (native_id, state) in &mut tracked {
             state.tracker.baseline(baseline.inputs_for(native_id));
         }
         baseline_installed = true;
+    } else {
+        next_baseline_retry = Instant::now() + base_tick;
+        baseline_retry_multiplier = 2;
     }
 
-    let mut refresh = tokio::time::interval(config.tick.max(Duration::from_millis(1)));
+    let mut refresh = tokio::time::interval(base_tick);
     refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut gap_rebaseline_due = false;
 
@@ -990,6 +996,7 @@ async fn run_activity_stream_monitor(
                                 let opening = !baseline_installed;
                                 baseline_installed = true;
                                 gap_rebaseline_due = false;
+                                baseline_retry_multiplier = 1;
                                 let now = Instant::now();
                                 let now_ms = now_unix_ms();
                                 for (native_id, state) in &mut tracked {
@@ -1008,6 +1015,11 @@ async fn run_activity_stream_monitor(
                             }
                             None => {
                                 gap_rebaseline_due = true;
+                                next_baseline_retry =
+                                    Instant::now() + base_tick.saturating_mul(baseline_retry_multiplier);
+                                baseline_retry_multiplier = baseline_retry_multiplier
+                                    .saturating_mul(2)
+                                    .min(MAX_RETRY_BACKOFF_MULTIPLIER);
                             }
                         }
                     }
@@ -1015,10 +1027,15 @@ async fn run_activity_stream_monitor(
             }
             _ = refresh.tick() => {
                 if !baseline_installed || gap_rebaseline_due {
+                    let now = Instant::now();
+                    if now < next_baseline_retry {
+                        continue;
+                    }
                     let opening = !baseline_installed;
                     if let Some(baseline) = read_instance_alert_baseline(&attached, config.query_timeout).await {
                         baseline_installed = true;
                         gap_rebaseline_due = false;
+                        baseline_retry_multiplier = 1;
                         let now = Instant::now();
                         let now_ms = now_unix_ms();
                         for (native_id, state) in &mut tracked {
@@ -1034,6 +1051,12 @@ async fn run_activity_stream_monitor(
                                 signals.push(signal);
                             }
                         }
+                    } else {
+                        next_baseline_retry =
+                            Instant::now() + base_tick.saturating_mul(baseline_retry_multiplier);
+                        baseline_retry_multiplier = baseline_retry_multiplier
+                            .saturating_mul(2)
+                            .min(MAX_RETRY_BACKOFF_MULTIPLIER);
                     }
                 } else if tracked
                     .values()
@@ -1129,13 +1152,21 @@ async fn read_instance_alert_baseline(
     timeout: Duration,
 ) -> Option<InstanceAlertBaseline> {
     let (approvals, questions) = read_instance_attention_maps(attached, timeout).await?;
+    let list_timeout = if timeout >= QUERY_TIMEOUT {
+        Duration::from_secs(5)
+    } else {
+        timeout
+    };
     let mut running = HashMap::new();
     let mut cursor: Option<String> = None;
     for _ in 0..MAX_BASELINE_PAGES {
-        let page = tokio::time::timeout(timeout, attached.connection.list_sessions(cursor.clone()))
-            .await
-            .ok()?
-            .ok()?;
+        let page = tokio::time::timeout(
+            list_timeout,
+            attached.connection.list_sessions(cursor.clone()),
+        )
+        .await
+        .ok()?
+        .ok()?;
         for summary in page.sessions {
             running.insert(summary.native_id.0, summary.running);
         }
