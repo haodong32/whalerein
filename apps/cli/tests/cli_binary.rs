@@ -2073,12 +2073,12 @@ fn profile_list_runs_without_core_and_rejects_explicit_config() {
     std::fs::create_dir_all(&prod).unwrap();
     std::fs::write(
         staging.join("config.toml"),
-        "version = 1\nservice = \"whalerein-cloud\"\ncloud_environment = \"staging\"\ndata_dir = \"./state\"\n",
+        "version = 1\nservice = \"whalerein_cloud\"\ncloud_environment = \"staging\"\ndata_dir = \"./state\"\n",
     )
     .unwrap();
     std::fs::write(
         prod.join("config.toml"),
-        "version = 1\nservice = \"whalerein-cloud\"\ndata_dir = \"./state\"\n",
+        "version = 1\nservice = \"whalerein_cloud\"\ndata_dir = \"./state\"\n",
     )
     .unwrap();
     std::fs::write(home.join(".whalerein").join("active-profile"), "staging\n").unwrap();

@@ -120,8 +120,8 @@ struct ComposerStatusBanner: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
             .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("composer.recovery")
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("composer.recovery")
         }
     }
 }

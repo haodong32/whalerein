@@ -140,6 +140,7 @@ impl TrayState {
     /// Short status indicator shown beside the macOS menu-bar icon only when
     /// owner attention is needed. Normal healthy or unconfigured states stay
     /// quiet (`None`).
+    #[cfg(any(target_os = "macos", test))]
     fn status_title(&self) -> Option<String> {
         if !self.requests.is_empty() {
             return Some(format!(" {}", self.requests.len()));

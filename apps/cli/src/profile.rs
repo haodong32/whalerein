@@ -267,6 +267,9 @@ fn read_profile_metadata(path: &Path) -> (Option<String>, Option<String>) {
     let mut environment = None;
     for raw_line in text.lines() {
         let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.starts_with('[') {
+            break;
+        }
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
@@ -281,7 +284,7 @@ fn read_profile_metadata(path: &Path) -> (Option<String>, Option<String>) {
             _ => {}
         }
     }
-    if service.as_deref() == Some("whalerein-cloud") && environment.is_none() {
+    if service.as_deref() == Some("whalerein_cloud") && environment.is_none() {
         environment = Some("production".to_owned());
     }
     (service, environment)
@@ -334,28 +337,21 @@ mod tests {
         assert!(legacy.legacy_config.is_some());
         assert!(render_profiles(&legacy).contains("* legacy config"));
 
-        // Managed profiles sort by name and honor active-profile.
+        // Managed profiles generated through Core::create_config sort by name
+        // and honor active-profile, ensuring our reader matches Core's schema.
         let staging_dir = dir.path().join("profiles").join("staging");
         let prod_dir = dir.path().join("profiles").join("production");
         let standalone_dir = dir.path().join("profiles").join("home-lan");
         std::fs::create_dir_all(&staging_dir).unwrap();
         std::fs::create_dir_all(&prod_dir).unwrap();
         std::fs::create_dir_all(&standalone_dir).unwrap();
-        std::fs::write(
-            staging_dir.join("config.toml"),
-            "version = 1\nservice = \"whalerein-cloud\"\ncloud_environment = \"staging\"\ndata_dir = \"./state\"\n",
-        )
-        .unwrap();
-        std::fs::write(
-            prod_dir.join("config.toml"),
-            "version = 1\nservice = \"whalerein-cloud\"\ndata_dir = \"./state\"\n",
-        )
-        .unwrap();
-        std::fs::write(
-            standalone_dir.join("config.toml"),
-            "version = 1\nservice = \"standalone\"\ndata_dir = \"./state\"\n",
-        )
-        .unwrap();
+        let mut staging_cfg = ClientConfig::new(ClientService::WhaleReinCloud, "./state");
+        staging_cfg.cloud_environment = Some(Environment::Staging);
+        Core::create_config(&staging_dir.join("config.toml"), &staging_cfg).unwrap();
+        let prod_cfg = ClientConfig::new(ClientService::WhaleReinCloud, "./state");
+        Core::create_config(&prod_dir.join("config.toml"), &prod_cfg).unwrap();
+        let standalone_cfg = ClientConfig::new(ClientService::Standalone, "./state");
+        Core::create_config(&standalone_dir.join("config.toml"), &standalone_cfg).unwrap();
         std::fs::write(dir.path().join("active-profile"), "staging\n").unwrap();
 
         let listed = list_profiles_in(dir.path()).expect("listed");
@@ -370,8 +366,8 @@ mod tests {
         assert!(listed.profiles[2].active);
         assert!(!listed.profiles[1].active);
         let human = render_profiles(&listed);
-        assert!(human.contains("* staging (whalerein-cloud / staging)"));
-        assert!(human.contains("  production (whalerein-cloud / production)"));
+        assert!(human.contains("* staging (whalerein_cloud / staging)"));
+        assert!(human.contains("  production (whalerein_cloud / production)"));
         assert!(human.contains("  home-lan (standalone)"));
     }
 

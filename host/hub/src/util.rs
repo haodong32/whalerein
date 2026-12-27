@@ -45,7 +45,6 @@ pub fn summarize_tool_arguments(name: &str, args: Option<&Value>) -> Option<Stri
             "pattern",
             "path",
             "file_path",
-            "url",
             "title",
             "name",
         ]
