@@ -33,18 +33,19 @@ pub(crate) struct AlertTarget {
 }
 
 impl AlertTarget {
+    /// Stable identity of one observable instance incarnation/generation.
+    pub(crate) fn instance_key(&self) -> String {
+        format!(
+            "{}|{}|{}|{}",
+            self.authority, self.instance, self.incarnation, self.visibility_generation
+        )
+    }
+
     /// Stable identity of one observable session incarnation. A generation,
     /// incarnation or authority change produces a different key so the monitor
     /// replaces its watch instead of forwarding stale state.
     pub(crate) fn key(&self) -> String {
-        format!(
-            "{}|{}|{}|{}|{}",
-            self.authority,
-            self.instance,
-            self.incarnation,
-            self.visibility_generation,
-            self.session_public
-        )
+        format!("{}|{}", self.instance_key(), self.session_public)
     }
 }
 

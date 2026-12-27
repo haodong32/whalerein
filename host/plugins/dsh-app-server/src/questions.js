@@ -74,7 +74,10 @@ export function createQuestions(ctx, controller, onChanged) {
 
   function listRoots() {
     if (hasRoots) return agents.roots()
-    return agents.list().filter(agent => agent?.session?.header?.origin !== 'subagent')
+    return agents.list().filter(agent => {
+      const origin = agent?.session?.header?.origin
+      return origin !== 'subagent' && origin !== 'side'
+    })
   }
 
   function isRoot(agent) {
@@ -239,10 +242,15 @@ export function createQuestions(ctx, controller, onChanged) {
     let sessionIds
     if (params.session_id !== undefined) {
       sessionIds = [sessionIdOf(params)]
-    } else if (typeof controller.list === 'function') {
-      sessionIds = (await controller.list({}, client.signal)).items.map(row => row.sessionId)
     } else {
-      sessionIds = listRoots().map(agent => String(agent.session.id))
+      // Only live root Agents (and currently captured open requests) can hold
+      // answerable questions. Scanning every cold or migration-required row
+      // from controller.list() is O(N) and fails the aggregate inventory if any
+      // cold session lacks a sequenced projection.
+      sessionIds = [
+        ...listRoots().map(agent => String(agent.session.id)),
+        ...[...open.values()].filter(owns).map(record => record.item.session_id),
+      ]
     }
     const items = []
     for (const sessionId of new Set(sessionIds)) {

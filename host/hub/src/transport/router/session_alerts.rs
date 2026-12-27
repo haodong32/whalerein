@@ -44,11 +44,12 @@
 //! installed happened during a transport gap and is still not replayed; the
 //! replacement connection re-baselines silently.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use whalerein_proto::SessionAlertSignal;
@@ -60,7 +61,7 @@ use crate::observe::Diagnostics;
 use crate::router::{AlertTarget, Hub};
 use crate::runtime::ErrorLayer;
 use crate::transport::alert_metrics::AlertMetrics;
-use crate::types::{Interests, LiveUpdate, NativeSessionId, SourceEvent};
+use crate::types::{ActivityEvent, Interests, LiveUpdate, NativeSessionId, SourceEvent};
 use crate::util::now_unix_ms;
 
 use super::{relay_version, Outbox};
@@ -640,7 +641,40 @@ impl super::HostRouter {
     }
 }
 
+/// Maximum session-inventory pages fetched for one O(1) instance baseline.
+const MAX_BASELINE_PAGES: usize = 64;
+/// Maximum retry backoff multiplier for a failing monitor task.
+const MAX_RETRY_BACKOFF_MULTIPLIER: u32 = 16;
+
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+#[derive(Clone)]
+struct AlertMonitorContext {
+    outbox: Arc<Mutex<Option<Outbox>>>,
+    pending: PendingAlerts,
+    host_id: String,
+    fingerprint: String,
+    config: SessionAlertConfig,
+}
+
+struct InstanceMonitor {
+    sessions: watch::Sender<BTreeMap<String, AlertTarget>>,
+    task: AbortOnDrop,
+}
+
 /// One router's monitor run loop.
+///
+/// Groups eligible sessions by live instance incarnation and spawns one
+/// instance-level monitor task per Agent. Adapters implementing
+/// [`crate::AgentConnection::watch_activity`] use a single O(1) connection-wide
+/// activity stream and O(1) bulk baseline; adapters that report `Unsupported`
+/// fall back to per-session watches with bounded retry backoff.
 async fn run_session_alert_monitor(
     hub: Weak<Hub>,
     outbox: Arc<Mutex<Option<Outbox>>>,
@@ -650,15 +684,23 @@ async fn run_session_alert_monitor(
     config: SessionAlertConfig,
     reporting: AlertReporting,
 ) {
-    let mut tasks: BTreeMap<String, JoinHandle<()>> = BTreeMap::new();
-    let mut ticker = tokio::time::interval(config.tick.max(Duration::from_millis(1)));
+    let context = AlertMonitorContext {
+        outbox,
+        pending,
+        host_id,
+        fingerprint,
+        config,
+    };
+    let mut instances: BTreeMap<String, InstanceMonitor> = BTreeMap::new();
+    let mut ticker = tokio::time::interval(context.config.tick.max(Duration::from_millis(1)));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         ticker.tick().await;
         let Some(upgraded) = hub.upgrade() else {
             break;
         };
-        let active_outbox = outbox
+        let active_outbox = context
+            .outbox
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
@@ -667,15 +709,13 @@ async fn run_session_alert_monitor(
         // reconnect does not lose an observed attention alert or withdrawal and
         // the retained transitions keep their order ahead of new ones.
         if let Some(active_outbox) = active_outbox.as_ref() {
-            flush_pending_session_alerts(&pending, active_outbox);
+            flush_pending_session_alerts(&context.pending, active_outbox);
         }
         // Without a connected Access transport there is nowhere to forward a
         // transition; keep the detector idle instead of watching every session.
         let connected = active_outbox.is_some();
         if !connected {
-            for (_, task) in std::mem::take(&mut tasks) {
-                task.abort();
-            }
+            instances.clear();
             continue;
         }
         let targets = match upgraded.alert_targets() {
@@ -687,16 +727,624 @@ async fn run_session_alert_monitor(
                 Vec::new()
             }
         };
-        let mut wanted = BTreeSet::new();
+        let mut grouped: BTreeMap<String, BTreeMap<String, AlertTarget>> = BTreeMap::new();
         for target in targets {
-            let key = target.key();
-            wanted.insert(key.clone());
-            if let Some(existing) = tasks.get(&key) {
-                if !existing.is_finished() {
+            grouped
+                .entry(target.instance_key())
+                .or_default()
+                .insert(target.session_native.clone(), target);
+        }
+        for (instance_key, session_map) in &grouped {
+            if let Some(existing) = instances.get(instance_key) {
+                if !existing.task.0.is_finished() {
+                    if *existing.sessions.borrow() != *session_map {
+                        existing.sessions.send_replace(session_map.clone());
+                    }
                     continue;
                 }
             }
+            let Some(representative) = session_map.values().next().cloned() else {
+                continue;
+            };
+            let (sessions_tx, sessions_rx) = watch::channel(session_map.clone());
             let task_hub = Arc::downgrade(&upgraded);
+            let task_context = context.clone();
+            let handle = tokio::spawn(async move {
+                run_instance_alert_monitor(task_hub, task_context, representative, sessions_rx)
+                    .await;
+            });
+            instances.insert(
+                instance_key.clone(),
+                InstanceMonitor {
+                    sessions: sessions_tx,
+                    task: AbortOnDrop(handle),
+                },
+            );
+        }
+        instances.retain(|key, _| grouped.contains_key(key));
+    }
+}
+
+/// Monitor all eligible sessions on one live instance incarnation.
+async fn run_instance_alert_monitor(
+    hub: Weak<Hub>,
+    context: AlertMonitorContext,
+    representative: AlertTarget,
+    sessions_rx: watch::Receiver<BTreeMap<String, AlertTarget>>,
+) {
+    let Some(upgraded) = hub.upgrade() else {
+        return;
+    };
+    let Ok(attached) = upgraded.alert_attached(&representative) else {
+        return;
+    };
+    match attached.connection.watch_activity().await {
+        Ok(events) => {
+            run_activity_stream_monitor(attached, events, context, sessions_rx).await;
+        }
+        Err(AdapterError::Unsupported) => {
+            run_per_session_fallback_monitor(hub, context, sessions_rx).await;
+        }
+        Err(_) => {
+            // Back off briefly before returning so the outer tick cannot spin
+            // on a failing connection.
+            tokio::time::sleep(context.config.tick.max(Duration::from_millis(1))).await;
+        }
+    }
+}
+
+struct TrackedSession {
+    tracker: SessionAlertTracker,
+    refresh_due: bool,
+    needs_baseline: bool,
+    observed: bool,
+}
+
+/// O(1) connection-wide activity monitor for one live instance.
+async fn run_activity_stream_monitor(
+    attached: Arc<AttachedInstance>,
+    mut events: mpsc::Receiver<ActivityEvent>,
+    context: AlertMonitorContext,
+    mut sessions_rx: watch::Receiver<BTreeMap<String, AlertTarget>>,
+) {
+    let AlertMonitorContext {
+        outbox,
+        pending,
+        host_id,
+        fingerprint,
+        config,
+    } = context;
+    let mut tracked: BTreeMap<String, TrackedSession> = BTreeMap::new();
+    let initial_targets = sessions_rx.borrow_and_update().clone();
+    for (native_id, target) in initial_targets {
+        tracked.insert(
+            native_id,
+            TrackedSession {
+                tracker: SessionAlertTracker::new(
+                    session_route_key(&fingerprint, &target.session_public),
+                    config.running_throttle,
+                ),
+                refresh_due: false,
+                needs_baseline: false,
+                observed: false,
+            },
+        );
+    }
+
+    let mut baseline_installed = false;
+    let base_tick = config.tick.max(Duration::from_millis(1));
+    let mut baseline_retry_multiplier = 1u32;
+    let mut next_baseline_retry = Instant::now();
+    if let Some(baseline) = read_instance_alert_baseline(&attached, config.query_timeout).await {
+        for (native_id, state) in &mut tracked {
+            state.tracker.baseline(baseline.inputs_for(native_id));
+        }
+        baseline_installed = true;
+    } else {
+        next_baseline_retry = Instant::now() + base_tick;
+        baseline_retry_multiplier = 2;
+    }
+
+    let mut refresh = tokio::time::interval(base_tick);
+    refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut gap_rebaseline_due = false;
+
+    loop {
+        let mut signals = Vec::new();
+        tokio::select! {
+            changed = sessions_rx.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                let latest = sessions_rx.borrow_and_update().clone();
+                tracked.retain(|native_id, _| latest.contains_key(native_id));
+                let mut added = Vec::new();
+                for (native_id, target) in latest {
+                    if !tracked.contains_key(&native_id) {
+                        tracked.insert(
+                            native_id.clone(),
+                            TrackedSession {
+                                tracker: SessionAlertTracker::new(
+                                    session_route_key(&fingerprint, &target.session_public),
+                                    config.running_throttle,
+                                ),
+                                refresh_due: false,
+                                needs_baseline: false,
+                                observed: false,
+                            },
+                        );
+                        added.push(native_id);
+                    }
+                }
+                if baseline_installed && !added.is_empty() {
+                    if added.len() == 1 {
+                        let native_id = &added[0];
+                        let native = NativeSessionId(native_id.clone());
+                        if let Some(inputs) =
+                            read_alert_inputs(&attached, &native, config.query_timeout).await
+                        {
+                            if let Some(state) = tracked.get_mut(native_id) {
+                                state.tracker.baseline(inputs);
+                            }
+                        } else if let Some(state) = tracked.get_mut(native_id) {
+                            state.needs_baseline = true;
+                        }
+                    } else if let Some(baseline) =
+                        read_instance_alert_baseline(&attached, config.query_timeout).await
+                    {
+                        for native_id in added {
+                            if let Some(state) = tracked.get_mut(&native_id) {
+                                state.tracker.baseline(baseline.inputs_for(&native_id));
+                            }
+                        }
+                    } else {
+                        for native_id in added {
+                            if let Some(state) = tracked.get_mut(&native_id) {
+                                state.needs_baseline = true;
+                            }
+                        }
+                    }
+                }
+            }
+            event = events.recv() => {
+                let Some(event) = event else {
+                    return;
+                };
+                let now = Instant::now();
+                let now_ms = now_unix_ms();
+                match event {
+                    ActivityEvent::RunPhaseChanged { session, running } => {
+                        if let Some(state) = tracked.get_mut(&session.0) {
+                            let was_running = state.tracker.note_running(running);
+                            if !running && was_running {
+                                state.tracker.note_turn_ended();
+                            }
+                            if let Some(signal) = state.tracker.observe(now, now_ms) {
+                                signals.push(signal);
+                            }
+                            if (!baseline_installed || state.needs_baseline)
+                                && state.tracker.phase().is_some()
+                            {
+                                state.observed = true;
+                            }
+                        }
+                    }
+                    ActivityEvent::TurnEnded { session, committed } => {
+                        if let Some(state) = tracked.get_mut(&session.0) {
+                            state.tracker.note_live_ended(committed);
+                            let was_running = state.tracker.note_running(false);
+                            if was_running {
+                                state.tracker.note_turn_ended();
+                            }
+                            if let Some(signal) = state.tracker.observe(now, now_ms) {
+                                signals.push(signal);
+                            }
+                            if (!baseline_installed || state.needs_baseline)
+                                && state.tracker.phase().is_some()
+                            {
+                                state.observed = true;
+                            }
+                        }
+                    }
+                    ActivityEvent::AttentionChanged { session } => {
+                        if tracked.contains_key(&session.0) {
+                            match read_attention_counts(&attached, &session, config.query_timeout).await {
+                                Some((approvals, questions)) => {
+                                    if let Some(state) = tracked.get_mut(&session.0) {
+                                        state.refresh_due = false;
+                                        state.tracker.set_counts(approvals, questions);
+                                        if let Some(signal) = state.tracker.observe(now, now_ms) {
+                                            signals.push(signal);
+                                        }
+                                        if (!baseline_installed || state.needs_baseline)
+                                            && state.tracker.phase().is_some()
+                                        {
+                                            state.observed = true;
+                                        }
+                                    }
+                                }
+                                None => {
+                                    if let Some(state) = tracked.get_mut(&session.0) {
+                                        state.refresh_due = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ActivityEvent::AttentionChangedAll => {
+                        match read_instance_attention_maps(&attached, config.query_timeout).await {
+                            Some((approvals_map, questions_map)) => {
+                                for (native_id, state) in &mut tracked {
+                                    let approvals = approvals_map.get(native_id).copied().unwrap_or(0);
+                                    let questions = questions_map.get(native_id).copied().unwrap_or(0);
+                                    state.refresh_due = false;
+                                    state.tracker.set_counts(approvals, questions);
+                                    if let Some(signal) = state.tracker.observe(now, now_ms) {
+                                        signals.push(signal);
+                                    }
+                                    if (!baseline_installed || state.needs_baseline)
+                                        && state.tracker.phase().is_some()
+                                    {
+                                        state.observed = true;
+                                    }
+                                }
+                            }
+                            None => {
+                                for state in tracked.values_mut() {
+                                    if state.tracker.has_pending_attention() {
+                                        state.refresh_due = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ActivityEvent::SessionWithdrawn { session } => {
+                        tracked.remove(&session.0);
+                    }
+                    ActivityEvent::Gap { .. } => {
+                        match read_instance_alert_baseline(&attached, config.query_timeout).await {
+                            Some(baseline) => {
+                                let opening = !baseline_installed;
+                                baseline_installed = true;
+                                gap_rebaseline_due = false;
+                                baseline_retry_multiplier = 1;
+                                let now = Instant::now();
+                                let now_ms = now_unix_ms();
+                                for (native_id, state) in &mut tracked {
+                                    let session_opening = opening || state.needs_baseline;
+                                    state.needs_baseline = false;
+                                    if let Some(signal) = apply_recovered_inputs(
+                                        &mut state.tracker,
+                                        baseline.inputs_for(native_id),
+                                        session_opening,
+                                        state.observed,
+                                        &mut state.refresh_due,
+                                        now,
+                                        now_ms,
+                                    ) {
+                                        signals.push(signal);
+                                    }
+                                }
+                            }
+                            None => {
+                                gap_rebaseline_due = true;
+                                next_baseline_retry =
+                                    Instant::now() + base_tick.saturating_mul(baseline_retry_multiplier);
+                                baseline_retry_multiplier = baseline_retry_multiplier
+                                    .saturating_mul(2)
+                                    .min(MAX_RETRY_BACKOFF_MULTIPLIER);
+                            }
+                        }
+                    }
+                }
+            }
+            _ = refresh.tick() => {
+                if !baseline_installed || gap_rebaseline_due {
+                    let now = Instant::now();
+                    if now < next_baseline_retry {
+                        continue;
+                    }
+                    let opening = !baseline_installed;
+                    if let Some(baseline) = read_instance_alert_baseline(&attached, config.query_timeout).await {
+                        baseline_installed = true;
+                        gap_rebaseline_due = false;
+                        baseline_retry_multiplier = 1;
+                        let now = Instant::now();
+                        let now_ms = now_unix_ms();
+                        for (native_id, state) in &mut tracked {
+                            let session_opening = opening || state.needs_baseline;
+                            state.needs_baseline = false;
+                            if let Some(signal) = apply_recovered_inputs(
+                                &mut state.tracker,
+                                baseline.inputs_for(native_id),
+                                session_opening,
+                                state.observed,
+                                &mut state.refresh_due,
+                                now,
+                                now_ms,
+                            ) {
+                                signals.push(signal);
+                            }
+                        }
+                    } else {
+                        next_baseline_retry =
+                            Instant::now() + base_tick.saturating_mul(baseline_retry_multiplier);
+                        baseline_retry_multiplier = baseline_retry_multiplier
+                            .saturating_mul(2)
+                            .min(MAX_RETRY_BACKOFF_MULTIPLIER);
+                    }
+                } else {
+                    let pending_baselines: Vec<String> = tracked
+                        .iter()
+                        .filter(|(_, state)| state.needs_baseline)
+                        .map(|(native_id, _)| native_id.clone())
+                        .collect();
+                    for native_id in pending_baselines {
+                        let native = NativeSessionId(native_id.clone());
+                        if let Some(inputs) =
+                            read_alert_inputs(&attached, &native, config.query_timeout).await
+                        {
+                            let now = Instant::now();
+                            let now_ms = now_unix_ms();
+                            if let Some(state) = tracked.get_mut(&native_id) {
+                                state.needs_baseline = false;
+                                if let Some(signal) = apply_recovered_inputs(
+                                    &mut state.tracker,
+                                    inputs,
+                                    true,
+                                    state.observed,
+                                    &mut state.refresh_due,
+                                    now,
+                                    now_ms,
+                                ) {
+                                    signals.push(signal);
+                                }
+                            }
+                        }
+                    }
+                    if tracked.values().any(|state| {
+                        !state.needs_baseline
+                            && (state.refresh_due || state.tracker.has_pending_attention())
+                    }) {
+                        let now = Instant::now();
+                        let now_ms = now_unix_ms();
+                        match read_instance_attention_maps(&attached, config.query_timeout).await {
+                            Some((approvals_map, questions_map)) => {
+                                for (native_id, state) in &mut tracked {
+                                    if state.needs_baseline
+                                        || (!state.refresh_due
+                                            && !state.tracker.has_pending_attention())
+                                    {
+                                        continue;
+                                    }
+                                    let approvals =
+                                        approvals_map.get(native_id).copied().unwrap_or(0);
+                                    let questions =
+                                        questions_map.get(native_id).copied().unwrap_or(0);
+                                    state.refresh_due = false;
+                                    state.tracker.set_counts(approvals, questions);
+                                    if let Some(signal) = state.tracker.observe(now, now_ms) {
+                                        signals.push(signal);
+                                    }
+                                }
+                            }
+                            None => {
+                                for state in tracked.values_mut() {
+                                    if !state.needs_baseline && state.tracker.has_pending_attention()
+                                    {
+                                        state.refresh_due = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for mut signal in signals {
+            signal.host_id.clone_from(&host_id);
+            publish_session_alert(&outbox, &pending, signal);
+        }
+    }
+}
+
+struct InstanceAlertBaseline {
+    approvals: HashMap<String, u32>,
+    questions: HashMap<String, u32>,
+    running: HashMap<String, bool>,
+}
+
+impl InstanceAlertBaseline {
+    fn inputs_for(&self, native_id: &str) -> AlertInputs {
+        AlertInputs {
+            approvals: self.approvals.get(native_id).copied().unwrap_or(0),
+            questions: self.questions.get(native_id).copied().unwrap_or(0),
+            running: self.running.get(native_id).copied().unwrap_or(false),
+        }
+    }
+}
+
+/// Read pending approval and question counts for every session on one instance
+/// in O(1) adapter calls (two unscoped inventory queries).
+async fn read_instance_attention_maps(
+    attached: &Arc<AttachedInstance>,
+    timeout: Duration,
+) -> Option<(HashMap<String, u32>, HashMap<String, u32>)> {
+    let now = now_unix_ms();
+    let approvals = tokio::time::timeout(timeout, attached.connection.approvals(None)).await;
+    let approvals_map = match approvals {
+        Ok(Ok(items)) => count_unexpired_by_session(
+            items
+                .into_iter()
+                .map(|item| (item.session.0, item.expires_at_unix_ms)),
+            now,
+        ),
+        Ok(Err(AdapterError::Unsupported)) => HashMap::new(),
+        Ok(Err(_)) | Err(_) => return None,
+    };
+    let questions = tokio::time::timeout(timeout, attached.connection.questions(None)).await;
+    let questions_map = match questions {
+        Ok(Ok(items)) => {
+            if attached.connection.supports_question_batches() {
+                let sessions: BTreeSet<String> =
+                    items.into_iter().map(|item| item.session.0).collect();
+                let mut counts = HashMap::new();
+                for session_id in sessions {
+                    let native = NativeSessionId(session_id.clone());
+                    let batches = tokio::time::timeout(
+                        timeout,
+                        attached.connection.question_batches(&native),
+                    )
+                    .await;
+                    match batches {
+                        Ok(Ok(inventory)) => {
+                            let count = count_answerable_batches(&inventory.batches);
+                            if count > 0 {
+                                counts.insert(session_id, count);
+                            }
+                        }
+                        Ok(Err(AdapterError::Unsupported)) => {}
+                        Ok(Err(_)) | Err(_) => return None,
+                    }
+                }
+                counts
+            } else {
+                count_unexpired_by_session(
+                    items
+                        .into_iter()
+                        .map(|item| (item.session.0, item.expires_at_unix_ms)),
+                    now,
+                )
+            }
+        }
+        Ok(Err(AdapterError::Unsupported)) => HashMap::new(),
+        Ok(Err(_)) | Err(_) => return None,
+    };
+    Some((approvals_map, questions_map))
+}
+
+/// Read an instance-wide baseline (approvals, questions, and running flags)
+/// without issuing per-session RPCs.
+async fn read_instance_alert_baseline(
+    attached: &Arc<AttachedInstance>,
+    timeout: Duration,
+) -> Option<InstanceAlertBaseline> {
+    let (approvals, questions) = read_instance_attention_maps(attached, timeout).await?;
+    let list_timeout = if timeout >= QUERY_TIMEOUT {
+        Duration::from_secs(5)
+    } else {
+        timeout
+    };
+    let mut running = HashMap::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..MAX_BASELINE_PAGES {
+        let page = tokio::time::timeout(
+            list_timeout,
+            attached.connection.list_sessions(cursor.clone()),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        for summary in page.sessions {
+            running.insert(summary.native_id.0, summary.running);
+        }
+        match page.next_cursor {
+            Some(next) if cursor.as_ref() != Some(&next) => cursor = Some(next),
+            _ => {
+                return Some(InstanceAlertBaseline {
+                    approvals,
+                    questions,
+                    running,
+                })
+            }
+        }
+    }
+    Some(InstanceAlertBaseline {
+        approvals,
+        questions,
+        running,
+    })
+}
+
+fn count_unexpired_by_session(
+    items: impl Iterator<Item = (String, i64)>,
+    now: i64,
+) -> HashMap<String, u32> {
+    let mut counts: HashMap<String, u32> = HashMap::new();
+    for (session, expires) in items {
+        if expires == 0 || expires > now {
+            let entry = counts.entry(session).or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
+    }
+    counts
+}
+
+/// Fallback per-session monitor for adapters that do not implement
+/// [`crate::AgentConnection::watch_activity`] (such as synthetic fixtures or
+/// legacy DSH App Server builds). Applies exponential backoff per target when a
+/// watch exits quickly so a rejecting source cannot trigger a tight retry loop.
+async fn run_per_session_fallback_monitor(
+    hub: Weak<Hub>,
+    context: AlertMonitorContext,
+    mut sessions_rx: watch::Receiver<BTreeMap<String, AlertTarget>>,
+) {
+    let AlertMonitorContext {
+        outbox,
+        pending,
+        host_id,
+        fingerprint,
+        config,
+    } = context;
+    struct FallbackTask {
+        handle: AbortOnDrop,
+        started_at: Instant,
+    }
+    struct RetryState {
+        next_allowed: Instant,
+        multiplier: u32,
+    }
+
+    let base_tick = config.tick.max(Duration::from_millis(1));
+    let mut tasks: BTreeMap<String, FallbackTask> = BTreeMap::new();
+    let mut retries: BTreeMap<String, RetryState> = BTreeMap::new();
+    let mut ticker = tokio::time::interval(base_tick);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        let targets = sessions_rx.borrow_and_update().clone();
+        let now = Instant::now();
+        let mut wanted = BTreeSet::new();
+        for target in targets.into_values() {
+            let key = target.key();
+            wanted.insert(key.clone());
+            if let Some(existing) = tasks.get(&key) {
+                if !existing.handle.0.is_finished() {
+                    continue;
+                }
+                let lifetime = now.saturating_duration_since(existing.started_at);
+                if lifetime < base_tick.saturating_mul(2) {
+                    let retry = retries.entry(key.clone()).or_insert(RetryState {
+                        next_allowed: now,
+                        multiplier: 1,
+                    });
+                    retry.next_allowed = now + base_tick.saturating_mul(retry.multiplier);
+                    retry.multiplier = retry
+                        .multiplier
+                        .saturating_mul(2)
+                        .min(MAX_RETRY_BACKOFF_MULTIPLIER);
+                } else {
+                    retries.remove(&key);
+                }
+                tasks.remove(&key);
+            }
+            if retries
+                .get(&key)
+                .is_some_and(|retry| now < retry.next_allowed)
+            {
+                continue;
+            }
+            let task_hub = hub.clone();
             let task_outbox = Arc::clone(&outbox);
             let task_pending = pending.clone();
             let task_host_id = host_id.clone();
@@ -714,18 +1362,25 @@ async fn run_session_alert_monitor(
                 )
                 .await;
             });
-            tasks.insert(key, handle);
+            tasks.insert(
+                key,
+                FallbackTask {
+                    handle: AbortOnDrop(handle),
+                    started_at: now,
+                },
+            );
         }
-        tasks.retain(|key, task| {
-            if wanted.contains(key) {
-                return true;
+        tasks.retain(|key, _| wanted.contains(key));
+        retries.retain(|key, _| wanted.contains(key));
+
+        tokio::select! {
+            changed = sessions_rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
             }
-            task.abort();
-            false
-        });
-    }
-    for (_, task) in tasks {
-        task.abort();
+            _ = ticker.tick() => {}
+        }
     }
 }
 

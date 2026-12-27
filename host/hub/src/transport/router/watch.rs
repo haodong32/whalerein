@@ -136,19 +136,11 @@ impl HostRouter {
             ))?;
             (channel, outbox)
         };
-        let handle = {
-            let mut attempts = 0u8;
-            loop {
-                match self.hub.watch(device, session).await {
-                    Ok(handle) => break handle,
-                    Err(crate::HubError::Busy) if attempts < 100 => {
-                        attempts += 1;
-                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                    }
-                    Err(error) => return Err(hub_error(error)),
-                }
-            }
-        };
+        let handle = self
+            .hub
+            .watch_with_permit_wait(device, session)
+            .await
+            .map_err(hub_error)?;
         let watch_id = hex::encode(crate::util::random_bytes(16));
         let (cancel, cancel_rx) = tokio::sync::oneshot::channel();
         let key = whalerein_proto::SessionKey {

@@ -90,6 +90,11 @@ fn watch_start_adapter_rejections_keep_their_wire_class() {
             ErrorCode::ProtocolVersionIncompatible,
             "protocol version incompatible",
         ),
+        (
+            AdapterError::Transport("socket closed".into()),
+            ErrorCode::Unavailable,
+            "Agent unavailable",
+        ),
     ] {
         let mapped = crate::router::watch_start_error(error);
         assert_eq!(
@@ -100,7 +105,6 @@ fn watch_start_adapter_rejections_keep_their_wire_class() {
     }
     // Unclassified or infrastructure failures stay internal and retryable.
     for error in [
-        AdapterError::Transport("socket closed".into()),
         AdapterError::Protocol("bad frame".into()),
         AdapterError::Internal("boom".into()),
         AdapterError::AttachmentRejected("attachment".into()),
@@ -1371,4 +1375,192 @@ fn safe_internal_detail_redacts_normalizes_and_bounds_text() {
             *expected
         );
     }
+}
+
+/// A remote adapter `RejectCode::Busy` on `watch` must fail immediately on the
+/// first attempt rather than triggering the local `WatchPermit` handoff retry
+/// loop (100 attempts).
+#[tokio::test]
+async fn remote_watch_busy_is_not_retried_by_permit_wait() {
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct BusyWatchConnection {
+        identity: crate::InstanceIdentity,
+        capabilities: crate::CapabilitySet,
+        watch_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl crate::AgentConnection for BusyWatchConnection {
+        fn identity(&self) -> &crate::InstanceIdentity {
+            &self.identity
+        }
+        fn capabilities(&self) -> &crate::CapabilitySet {
+            &self.capabilities
+        }
+        async fn list_sessions(
+            &self,
+            _cursor: Option<String>,
+        ) -> Result<crate::SessionPage, crate::AdapterError> {
+            Ok(crate::adapter::complete_page(vec![crate::SessionSummary {
+                native_id: crate::NativeSessionId("busy-native-1".into()),
+                title: "Busy".into(),
+                cwd: None,
+                updated_at_unix_ms: 1_700_000_000_000,
+                scope: crate::ScopeProof {
+                    store_id: None,
+                    proved_membership: true,
+                    evidence: "isolated".into(),
+                },
+                verified_target: true,
+                running: false,
+                queued_prompts: 0,
+                archived: false,
+                needs_confirmation: false,
+            }]))
+        }
+        async fn read_history(
+            &self,
+            _session: &crate::NativeSessionId,
+            _cursor: Option<crate::HistoryCursor>,
+            _limit: usize,
+        ) -> Result<crate::HistoryPage, crate::AdapterError> {
+            Err(crate::AdapterError::Unsupported)
+        }
+        async fn read_state(
+            &self,
+            session: &crate::NativeSessionId,
+        ) -> Result<crate::RuntimeState, crate::AdapterError> {
+            Ok(crate::RuntimeState {
+                session: session.clone(),
+                phase: "idle".into(),
+                turn: None,
+                selected_model: None,
+                selected_effort: None,
+                model_read: None,
+            })
+        }
+        async fn watch(
+            &self,
+            _session: &crate::NativeSessionId,
+            _interests: crate::Interests,
+        ) -> Result<crate::WatchStream, crate::AdapterError> {
+            self.watch_calls.fetch_add(1, Ordering::SeqCst);
+            Err(crate::AdapterError::Rejected(crate::RejectCode::Busy))
+        }
+        async fn execute(
+            &self,
+            _command: crate::NativeCommand,
+        ) -> Result<crate::ExecutionOutcome, crate::AdapterError> {
+            Err(crate::AdapterError::Unsupported)
+        }
+    }
+
+    struct BusyWatchAdapter {
+        connection: Arc<BusyWatchConnection>,
+    }
+
+    #[async_trait]
+    impl crate::AgentAdapter for BusyWatchAdapter {
+        fn product_key(&self) -> &'static str {
+            "busy-watch"
+        }
+        async fn discover(&self) -> Result<Vec<crate::AgentCandidate>, crate::AdapterError> {
+            Ok(vec![crate::AgentCandidate {
+                product: "busy-watch".into(),
+                agent_key: "busy-watch-profile".into(),
+                profile: "default".into(),
+                locator: None,
+                display_hint: "default".into(),
+                instance_id: Some("inc-busy-1".into()),
+                registration_key: "reg-busy-watch".into(),
+                label: "Busy Watch".into(),
+                endpoint: crate::EndpointRef {
+                    fingerprint: "fp-busy-watch".into(),
+                    descriptor: "mem://busy-watch".into(),
+                },
+                store: crate::StoreKind::Isolated,
+                install: crate::InstallState::Installed,
+                live: true,
+            }])
+        }
+        async fn attach(
+            &self,
+            _candidate: &crate::AgentCandidate,
+        ) -> Result<crate::AttachedInstance, crate::AdapterError> {
+            Ok(crate::AttachedInstance {
+                identity: self.connection.identity.clone(),
+                capabilities: self.connection.capabilities.clone(),
+                features: Default::default(),
+                connection: self.connection.clone(),
+            })
+        }
+    }
+
+    let (hub, router, mut device, _outbox) = fixture_with_outbox().await;
+    let watch_calls = Arc::new(AtomicUsize::new(0));
+    let connection = Arc::new(BusyWatchConnection {
+        identity: crate::InstanceIdentity {
+            product_key: "busy-watch".into(),
+            registration: "reg-busy-watch".into(),
+            incarnation: "inc-busy-1".into(),
+            label: "Busy Watch".into(),
+            store: crate::StoreKind::Isolated,
+        },
+        capabilities: [
+            crate::OperationKind::ListSessions,
+            crate::OperationKind::ReadState,
+            crate::OperationKind::Watch,
+        ]
+        .into_iter()
+        .collect(),
+        watch_calls: Arc::clone(&watch_calls),
+    });
+    hub.register_adapter(Arc::new(BusyWatchAdapter { connection }))
+        .expect("register");
+    let source = hub
+        .discover()
+        .await
+        .expect("discover")
+        .into_iter()
+        .find(|s| s.product_key == "busy-watch")
+        .expect("source");
+    let attached = hub.attach(&source).await.expect("attach");
+    hub.set_checked(&attached.public_id, true).expect("check");
+    hub.refresh_inventory(&attached.public_id)
+        .await
+        .expect("refresh");
+
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    let expires = crate::util::now_unix_ms() + 30_000;
+    let request_aad = aad(&device, "q-busy-watch", expires);
+    let payload = RequestPayload {
+        payload: Some(request_payload::Payload::WatchSession(
+            whalerein_proto::WatchSession {
+                session_id: session,
+                interests: None,
+            },
+        )),
+    };
+    let frame = device.seal(&request_aad, &payload);
+    let mut watch_request = request(
+        "q-busy-watch",
+        RequestKind::Query,
+        &device,
+        frame.encode_to_vec(),
+    );
+    watch_request.expires_at_unix_ms = expires;
+    watch_request.trace_id = "trace-busy-watch".into();
+    let response = router
+        .handle(watch_request)
+        .await
+        .expect("failed host result");
+    assert_eq!(response.error_code, ErrorCode::Conflict as i32);
+    assert_eq!(
+        watch_calls.load(Ordering::SeqCst),
+        1,
+        "remote Busy rejection must not be retried by the local permit-wait loop"
+    );
 }

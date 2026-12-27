@@ -10,6 +10,7 @@ import { bulkMethods, bulkQuota } from './bulk.js'
 
 const KNOWN_METHODS = new Set([
   'session.list', 'session.state', 'session.history', 'session.watch', 'session.unwatch',
+  'session.watch_activity', 'session.unwatch_activity',
   'session.wait_state', 'model.list', 'model.read', 'queue.read', 'approval.list',
   'approval.subscribe', 'approval.unsubscribe', 'question.list', 'question.content', 'attachment.open',
   'attachment.pull', 'attachment.close', ...FENCED_METHODS,
