@@ -54,6 +54,10 @@ BINDING_INPUTS = (
     "apps/ios/scripts/prepare-bindings.py",
 )
 FAST_TEST_COUNT = re.compile(r"(?:Executed|Test run with) (\d+) tests?")
+GOLDEN_SIMULATOR_RE = re.compile(r"\bgolden\b", re.IGNORECASE)
+POOL_SIMULATOR_RE = re.compile(r"\b(?:pool|golden)\b", re.IGNORECASE)
+SIMULATOR_LEASE_WAIT_SECONDS = 600.0
+SIMULATOR_LEASE_POLL_SECONDS = 0.5
 SMOKE_CASES = {
     "ScenarioSmokeUITests/testIdleReadyScenarioLaunchesIntoConversation",
     "ScenarioSmokeUITests/testModelPickerScenarioLaunchesIntoConversation",
@@ -90,39 +94,67 @@ def _json(result, failure):
         raise VerificationError(failure) from exc
 
 
-def _select_simulator_device(devices, selected):
-    available = [
-        device for group in devices.values() for device in group if device.get("isAvailable")
-    ]
+def _is_golden_simulator(device: dict) -> bool:
+    return bool(GOLDEN_SIMULATOR_RE.search(device.get("name", "")))
+
+
+def _is_pool_simulator(device: dict) -> bool:
+    return bool(POOL_SIMULATOR_RE.search(device.get("name", "")))
+
+
+def _available_devices_with_runtime(devices: dict) -> list[tuple[dict, str]]:
+    entries = []
+    for label, group in devices.items():
+        runtime = _runtime_label(label)
+        for device in group:
+            if device.get("isAvailable"):
+                entries.append((device, runtime))
+    return entries
+
+
+def _candidate_simulators(
+    devices: dict,
+    selected: str | None,
+    *,
+    target: str = "ios-unit",
+) -> list[tuple[dict, str]]:
+    available = _available_devices_with_runtime(devices)
     if selected:
-        matches = [device for device in available if device["udid"].lower() == selected.lower()]
+        matches = [entry for entry in available if entry[0]["udid"].lower() == selected.lower()]
         if len(matches) != 1:
             raise VerificationError("unknown-simulator", 2)
-        return matches[0]
-    phones = [device for device in available if device["name"].startswith("iPhone")]
-    booted = [device for device in phones if device["state"] == "Booted"]
+        return matches
+    phones = [entry for entry in available if entry[0].get("name", "").startswith("iPhone")]
+    pool = [entry for entry in phones if _is_pool_simulator(entry[0])]
+    if pool:
+        prefer_golden = target == "ios-snapshot"
+        return sorted(
+            pool,
+            key=lambda entry: (
+                0 if _is_golden_simulator(entry[0]) == prefer_golden else 1,
+                0 if entry[0].get("state") == "Booted" else 1,
+                entry[0].get("name", ""),
+                entry[0].get("udid", ""),
+            ),
+        )
+    booted = [entry for entry in phones if entry[0].get("state") == "Booted"]
     if len(booted) == 1:
-        return booted[0]
+        return booted
     if len(phones) == 1:
-        return phones[0]
+        return phones
     raise VerificationError("select-simulator-udid", 3)
 
 
-def _simulator(ctx, runner, root, selected):
-    devices = _json(
-        ctx.run(runner, ["xcrun", "simctl", "list", "devices", "available", "-j"], root),
-        "simulator-inventory-failed",
-    )["devices"]
-    device = _select_simulator_device(devices, selected)
-    runtime = next(
-        (
-            label
-            for label, group in devices.items()
-            if any(item.get("udid") == device["udid"] for item in group)
-        ),
-        "unknown",
+def _select_simulator_device(devices, selected, *, target="ios-unit"):
+    return _candidate_simulators(devices, selected, target=target)[0][0]
+
+
+def _list_simulators(runner, root, *, ctx=None) -> dict:
+    command = ["xcrun", "simctl", "list", "devices", "available", "-j"]
+    result = (
+        ctx.run(runner, command, root) if ctx is not None else runner.run(command, root, quiet=True)
     )
-    return device, _runtime_label(runtime)
+    return _json(result, "simulator-inventory-failed")["devices"]
 
 
 def _runtime_label(name):
@@ -132,19 +164,80 @@ def _runtime_label(name):
     return "iOS " + match.group(1) + (("." + match.group(2)) if match.group(2) else "")
 
 
-def _lease(ctx, udid):
+def _lease_directory() -> Path:
+    directory = Path.home() / "Library" / "Caches" / "whalerein" / "simulator-leases"
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return directory
+
+
+def _try_acquire_lease(udid: str):
     import fcntl
 
     if not re.fullmatch(r"[a-fA-F0-9-]{36}", udid):
         raise VerificationError("invalid-simulator-udid", 2)
-    directory = Path.home() / "Library" / "Caches" / "whalerein" / "simulator-leases"
-    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    handle = (directory / f"{udid.lower()}.lock").open("a")
+    handle = (_lease_directory() / f"{udid.lower()}.lock").open("a")
     try:
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError as exc:
+    except BlockingIOError:
         handle.close()
-        raise VerificationError("simulator-leased", 3) from exc
+        return None
+    return handle
+
+
+def _acquire_from_candidates(
+    candidates: list[tuple[dict, str]],
+    *,
+    wait_seconds: float,
+    out=None,
+):
+    deadline = time.monotonic() + max(0.0, wait_seconds)
+    announced_wait = False
+    while True:
+        for device, runtime in candidates:
+            handle = _try_acquire_lease(device["udid"])
+            if handle is not None:
+                return device, runtime, handle
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise VerificationError("simulator-leased", 3)
+        if not announced_wait and out is not None:
+            out.info("All pooled iOS simulators are busy; waiting for an available device")
+            announced_wait = True
+        time.sleep(min(SIMULATOR_LEASE_POLL_SECONDS, remaining))
+
+
+def _shutdown_simulator(runner, root, udid: str, timeout: float = 60.0) -> None:
+    runner.run(
+        ["xcrun", "simctl", "shutdown", udid],
+        root,
+        timeout=max(1.0, timeout),
+        quiet=True,
+    )
+
+
+def _sweep_idle_pool_simulators(runner, root, devices: dict, *, exclude_udid: str) -> list[str]:
+    """Shut down booted pool simulators that have no active lease."""
+    swept = []
+    for device, _ in _available_devices_with_runtime(devices):
+        udid = device["udid"]
+        if (
+            udid.lower() == exclude_udid.lower()
+            or not _is_pool_simulator(device)
+            or device.get("state") != "Booted"
+        ):
+            continue
+        handle = _try_acquire_lease(udid)
+        if handle is None:
+            continue
+        try:
+            _shutdown_simulator(runner, root, udid, timeout=30.0)
+            swept.append(udid)
+        finally:
+            handle.close()
+    return swept
+
+
+def _register_lease(ctx, udid: str, handle) -> None:
     ctx.register_cleanup("simulator-lease", lambda deadline: handle.close())
     ctx.record_resource(
         "simulator",
@@ -395,9 +488,11 @@ def _binding_fingerprint(source: Path) -> str:
     return digest.hexdigest()
 
 
-def _ensure_simulator_booted(ctx, runner, root, device) -> None:
+def _ensure_simulator_booted(ctx, runner, root, device, *, on_boot=None) -> None:
     if device.get("state") == "Booted":
         return
+    if on_boot is not None:
+        on_boot()
     udid = device["udid"]
     with ctx.phase("simulator-boot"):
         boot = ctx.run(runner, ["xcrun", "simctl", "bootstatus", udid, "-b"], root, timeout=240)
@@ -521,13 +616,44 @@ def _run_platform(ctx, runner, root, target, simulator, shard):
                 runner.require(tool)
             if not ctx.run(runner, ["docker", "info", "--format", "{{.Architecture}}"], root).ok:
                 raise VerificationError("docker-unavailable", 3)
-        device, runtime = _simulator(ctx, runner, root, simulator)
-        udid = device["udid"]
+        devices = _list_simulators(runner, root, ctx=ctx)
+        candidates = _candidate_simulators(devices, simulator, target=target)
+        wait_seconds = (
+            min(ctx.remaining(), SIMULATOR_LEASE_WAIT_SECONDS)
+            if simulator is None and any(_is_pool_simulator(item) for item, _ in candidates)
+            else 0.0
+        )
         with ctx.phase("lock-wait"):
-            _lease(ctx, udid)
+            device, runtime, lease_handle = _acquire_from_candidates(
+                candidates,
+                wait_seconds=wait_seconds,
+                out=runner.out,
+            )
+            udid = device["udid"]
+            _register_lease(ctx, udid, lease_handle)
+        should_shutdown = [_is_pool_simulator(device) and device.get("state") == "Booted"]
+
+        def _cleanup_simulator(deadline):
+            if should_shutdown[0]:
+                _shutdown_simulator(
+                    runner,
+                    root,
+                    udid,
+                    timeout=max(1.0, deadline - time.monotonic()),
+                )
+
+        # Registered after simulator-lease so LIFO cleanup shuts down before releasing the lock.
+        ctx.register_cleanup("simulator-shutdown", _cleanup_simulator)
+        _sweep_idle_pool_simulators(runner, root, devices, exclude_udid=udid)
     destination = f"platform=iOS Simulator,id={udid}"
     pristine, revision = _build(ctx, runner, root, captured, target, plan, destination)
-    _ensure_simulator_booted(ctx, runner, root, device)
+    _ensure_simulator_booted(
+        ctx,
+        runner,
+        root,
+        device,
+        on_boot=lambda: should_shutdown.__setitem__(0, True),
+    )
     source = captured.root
     command = [
         "xcodebuild",
@@ -708,42 +834,65 @@ def run_ios_fast(runner, root, *, case_filter=None, simulator=None):
         raise ToolMissingError("iOS unit tests require macOS and Xcode")
     for tool in ("xcodebuild", "xcrun"):
         runner.require(tool)
-    devices = _json(
-        runner.run(["xcrun", "simctl", "list", "devices", "available", "-j"], root, quiet=True),
-        "simulator-inventory-failed",
-    )["devices"]
+    devices = _list_simulators(runner, root)
     try:
-        device = _select_simulator_device(devices, simulator)
+        candidates = _candidate_simulators(devices, simulator, target="ios-unit")
     except VerificationError:
         if simulator:
             raise
         phones = [
-            d
-            for group in devices.values()
-            for d in group
-            if d.get("isAvailable") and d.get("name", "").startswith("iPhone")
+            entry
+            for entry in _available_devices_with_runtime(devices)
+            if entry[0].get("name", "").startswith("iPhone")
         ]
         if not phones:
             raise
-        device = next((d for d in phones if d.get("state") == "Booted"), phones[0])
+        candidates = sorted(
+            phones,
+            key=lambda entry: (
+                0 if entry[0].get("state") == "Booted" else 1,
+                entry[0].get("name", ""),
+                entry[0].get("udid", ""),
+            ),
+        )
+    wait_seconds = (
+        SIMULATOR_LEASE_WAIT_SECONDS
+        if simulator is None and any(_is_pool_simulator(item) for item, _ in candidates)
+        else 0.0
+    )
+    device, _, lease_handle = _acquire_from_candidates(
+        candidates,
+        wait_seconds=wait_seconds,
+        out=runner.out,
+    )
     udid = device["udid"]
-    project = root / "apps" / "ios" / "WhaleRein.xcodeproj"
-    if not project.is_dir():
-        generate_project(root, runner)
-    only_target = f"WhaleReinTests/{case_filter}" if case_filter else "WhaleReinTests"
-    argv = [
-        "xcodebuild",
-        "test",
-        "-project",
-        str(project),
-        "-scheme",
-        "WhaleRein",
-        "-destination",
-        f"id={udid}",
-        f"-only-testing:{only_target}",
-    ]
-    runner.out.info(f"ios-unit --fast ({device['name']}, {udid}): {only_target}")
-    result = runner.run(argv, root, timeout=1800)
+    try:
+        _sweep_idle_pool_simulators(runner, root, devices, exclude_udid=udid)
+        project = root / "apps" / "ios" / "WhaleRein.xcodeproj"
+        if not project.is_dir():
+            generate_project(root, runner)
+        only_target = f"WhaleReinTests/{case_filter}" if case_filter else "WhaleReinTests"
+        argv = [
+            "xcodebuild",
+            "test",
+            "-project",
+            str(project),
+            "-scheme",
+            "WhaleRein",
+            "-destination",
+            f"id={udid}",
+            "-parallel-testing-enabled",
+            "NO",
+            f"-only-testing:{only_target}",
+        ]
+        runner.out.info(f"ios-unit --fast ({device['name']}, {udid}): {only_target}")
+        result = runner.run(argv, root, timeout=1800)
+    finally:
+        try:
+            if _is_pool_simulator(device) or device.get("state") != "Booted":
+                _shutdown_simulator(runner, root, udid, timeout=30.0)
+        finally:
+            lease_handle.close()
     if not result.ok:
         runner.out.error(result.tail())
     elif _fast_test_count(result.output) == 0:

@@ -28,10 +28,18 @@ PLIST = {"TestConfigurations": [{"TestTargets": [{"EnvironmentVariables": {"EXIS
 
 
 class Xcode:
-    def __init__(self, fault, *, names=("checkConnection()",), device_state="Booted"):
+    def __init__(
+        self,
+        fault,
+        *,
+        names=("checkConnection()",),
+        device_state="Booted",
+        devices=None,
+    ):
         self.fault = fault
         self.names = names
         self.device_state = device_state
+        self.devices = devices
         self.boot_checks = 0
         self.executed = None
         self.commands = []
@@ -48,6 +56,8 @@ class Xcode:
         self.commands.append(args)
         assert quiet and timeout > 0
         if args[:3] == ("xcrun", "simctl", "list"):
+            if self.devices is not None:
+                return self.result({"devices": self.devices})
             return self.result(
                 {
                     "devices": {
@@ -199,9 +209,17 @@ class Xcode:
         if args[:2] == ("xcrun", "xcresulttool"):
             if self.fault == "result-read":
                 return self.result(code=124)
+            reported_device = "wrong-device" if self.fault == "device" else DEVICE
+            if self.fault != "device":
+                for cmd in reversed(self.commands):
+                    if "-destination" in cmd:
+                        dest = cmd[cmd.index("-destination") + 1]
+                        if "id=" in dest:
+                            reported_device = dest.split("id=", 1)[1]
+                            break
             return self.result(
                 {
-                    "devices": [{"deviceId": "wrong-device" if self.fault == "device" else DEVICE}],
+                    "devices": [{"deviceId": reported_device}],
                     "testNodes": []
                     if self.fault == "missing"
                     else [
@@ -616,3 +634,179 @@ def test_binding_fingerprints_cover_the_preparation_script(tmp_path):
     assert stamp_after != stamp_before, (
         "the binding stamp and CI cache key must change when its preparation script changes"
     )
+
+
+POOL_GOLDEN = "94800F8D-8517-4DCC-AA86-11CD82BEB72A"
+POOL_ONE = "B24B69FB-6178-4E0E-9825-2B9E8B6C8BEF"
+POOL_TWO = "519357E0-35E6-43DE-A561-A3CBF0691B1E"
+PERSONAL = "11111111-2222-3333-4444-555555555555"
+
+
+def _pool_devices(
+    *,
+    golden_state="Shutdown",
+    pool1_state="Shutdown",
+    pool2_state="Shutdown",
+    personal_state=None,
+):
+    group = [
+        {
+            "isAvailable": True,
+            "name": "iPhone 17 Golden",
+            "udid": POOL_GOLDEN,
+            "state": golden_state,
+        },
+        {"isAvailable": True, "name": "iPhone 17 Pool-1", "udid": POOL_ONE, "state": pool1_state},
+        {"isAvailable": True, "name": "iPhone 17 Pool-2", "udid": POOL_TWO, "state": pool2_state},
+    ]
+    if personal_state is not None:
+        group.append(
+            {
+                "isAvailable": True,
+                "name": "iPhone 17 Personal",
+                "udid": PERSONAL,
+                "state": personal_state,
+            }
+        )
+    return {"com.apple.CoreSimulator.SimRuntime.iOS-27-3": group}
+
+
+def test_simulator_pool_selection_prioritizes_golden_for_snapshots_and_rotates_past_busy(
+    checkout, tmp_path
+):
+    devices = _pool_devices()
+    snap_order = [
+        d["udid"] for d, _ in ios._candidate_simulators(devices, None, target="ios-snapshot")
+    ]
+    unit_order = [d["udid"] for d, _ in ios._candidate_simulators(devices, None, target="ios-unit")]
+    assert snap_order == [POOL_GOLDEN, POOL_ONE, POOL_TWO]
+    assert unit_order == [POOL_ONE, POOL_TWO, POOL_GOLDEN]
+
+    # Hold a real lease on Pool-1 and verify ios-unit automatically rotates to Pool-2,
+    # boots it, and shuts it down on cleanup.
+    busy = ios._try_acquire_lease(POOL_ONE)
+    assert busy is not None
+    try:
+        xcode = Xcode(None, devices=devices)
+        result = ios.run_ios(
+            xcode,
+            checkout,
+            "ios-unit",
+            output=tmp_path / "rotate",
+        )
+        assert result.exit_code == 0
+        report = json.loads((tmp_path / "rotate" / "report.json").read_text())
+        assert report["verification"]["identities"]["xctest-simulator"]["actual"] == [POOL_TWO]
+        assert ("xcrun", "simctl", "shutdown", POOL_TWO) in xcode.commands
+    finally:
+        busy.close()
+
+
+def test_simulator_pool_waits_for_released_lease_and_times_out_when_exhausted(
+    checkout, monkeypatch
+):
+    import threading
+
+    monkeypatch.setattr(ios, "SIMULATOR_LEASE_POLL_SECONDS", 0.01)
+    devices = _pool_devices()
+    candidates = ios._candidate_simulators(devices, None, target="ios-unit")
+    handles = [ios._try_acquire_lease(d["udid"]) for d, _ in candidates]
+    assert all(h is not None for h in handles)
+    out = Messages()
+    try:
+        with pytest.raises(VerificationError, match="simulator-leased"):
+            ios._acquire_from_candidates(candidates, wait_seconds=0.03, out=out)
+        assert any("waiting for an available device" in msg for msg in out.infos)
+
+        def release_one():
+            import time as _time
+
+            _time.sleep(0.03)
+            handles[1].close()
+            handles[1] = None
+
+        thread = threading.Thread(target=release_one)
+        thread.start()
+        device, _, acquired = ios._acquire_from_candidates(candidates, wait_seconds=1.0, out=out)
+        thread.join()
+        try:
+            assert device["udid"] == POOL_TWO
+        finally:
+            acquired.close()
+    finally:
+        for handle in handles:
+            if handle is not None:
+                handle.close()
+
+
+def test_simulator_pool_sweeps_orphaned_booted_devices_and_shuts_down_booted_pool_device(
+    checkout, tmp_path
+):
+    # Pool-1 is already Booted (simulating a previous SIGKILL crash),
+    # Pool-2 is Booted without a lease (orphan -> must be swept),
+    # Golden is Booted WITH an active lease (in use -> must NOT be touched),
+    # Personal is non-pool Booted (user debugging -> must NOT be touched).
+    devices = _pool_devices(
+        golden_state="Booted",
+        pool1_state="Booted",
+        pool2_state="Booted",
+        personal_state="Booted",
+    )
+    golden_lease = ios._try_acquire_lease(POOL_GOLDEN)
+    assert golden_lease is not None
+    try:
+        xcode = Xcode(None, devices=devices)
+        result = ios.run_ios(xcode, checkout, "ios-unit", output=tmp_path / "sweep")
+        assert result.exit_code == 0
+        shutdowns = [cmd[3] for cmd in xcode.commands if cmd[:3] == ("xcrun", "simctl", "shutdown")]
+        assert POOL_TWO in shutdowns
+        assert POOL_ONE in shutdowns
+        assert POOL_GOLDEN not in shutdowns
+        assert PERSONAL not in shutdowns
+    finally:
+        golden_lease.close()
+
+
+def test_run_ios_fast_rotates_pool_disables_parallel_clones_and_shuts_down(checkout, tmp_path):
+    devices = _pool_devices(pool2_state="Booted")
+    calls = []
+
+    class FastRunner:
+        out = Messages()
+
+        def require(self, tool):
+            return tool
+
+        def run(self, argv, cwd, **kwargs):
+            calls.append(tuple(map(str, argv)))
+            if argv[:3] == ["xcrun", "simctl", "list"]:
+                return ProcessResult(
+                    argv=tuple(argv),
+                    cwd=str(cwd),
+                    returncode=0,
+                    stdout=json.dumps({"devices": devices}),
+                )
+            if argv[:3] == ["xcrun", "simctl", "shutdown"]:
+                return ProcessResult(argv=tuple(argv), cwd=str(cwd), returncode=0, stdout="")
+            return ProcessResult(
+                argv=tuple(argv),
+                cwd=str(cwd),
+                returncode=0,
+                stdout="Test run with 2 tests in 1 suite passed",
+            )
+
+    (checkout / "apps/ios/WhaleRein.xcodeproj").mkdir(parents=True)
+    # Pool-2 is Booted (preferred over Shutdown Pool-1), lock Pool-2 so fast rotates to Pool-1.
+    busy = ios._try_acquire_lease(POOL_TWO)
+    assert busy is not None
+    try:
+        data, code = ios.run_ios_fast(FastRunner(), checkout, case_filter="TinyTests")
+        assert code == 0
+        assert data["simulator"] == POOL_ONE
+        xcode_cmd = next(cmd for cmd in calls if cmd[:2] == ("xcodebuild", "test"))
+        assert "-parallel-testing-enabled" in xcode_cmd
+        assert xcode_cmd[xcode_cmd.index("-parallel-testing-enabled") + 1] == "NO"
+        assert ("xcrun", "simctl", "shutdown", POOL_ONE) in calls
+        assert ("xcrun", "simctl", "shutdown", POOL_TWO) not in calls
+    finally:
+        busy.close()
