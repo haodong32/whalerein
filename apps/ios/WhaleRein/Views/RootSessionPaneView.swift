@@ -116,6 +116,7 @@ struct RootSessionPaneView: View {
                 wrapCodeLines: wrapCodeLines,
                 isCached: app.isOfflineCached,
                 onToggleReasoning: { app.setReasoningVisible(!app.reasoningVisible) },
+                onToggleWrapCodeLines: { wrapCodeLines.toggle() },
                 onShowDetails: {
                     actions.showDetails(hostId: active.hostId, sessionId: active.sessionId)
                 },

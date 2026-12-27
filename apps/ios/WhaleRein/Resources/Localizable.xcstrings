@@ -3490,6 +3490,23 @@
         }
       }
     },
+    "conversation.message.share" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Share"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "分享"
+          }
+        }
+      }
+    },
     "conversation.messageCount" : {
       "extractionState" : "manual",
       "localizations" : {

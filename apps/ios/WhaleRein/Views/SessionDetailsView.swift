@@ -84,12 +84,28 @@ struct SessionDetailsView: View {
                     .accessibilityIdentifier("details.agent")
             }
             if !absolutePath.isEmpty {
-                LabeledContent(L10nKey.sessionsDetailsCwd.key) {
-                    Text(verbatim: absolutePath)
-                        .lineLimit(3)
-                        .multilineTextAlignment(.trailing)
-                        .accessibilityIdentifier("details.cwd")
+                Button {
+                    PlatformPasteboard.setString(absolutePath)
+                    copyFeedback.markCopied("cwd")
+                } label: {
+                    LabeledContent(L10nKey.sessionsDetailsCwd.key) {
+                        HStack(spacing: 6) {
+                            Text(verbatim: absolutePath)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(3)
+                                .multilineTextAlignment(.trailing)
+                            Image(systemName: copyFeedback.copiedKey == "cwd" ? "checkmark" : "doc.on.doc")
+                                .font(.caption2)
+                                .foregroundStyle(
+                                    copyFeedback.copiedKey == "cwd" ? Color.green : Color.secondary
+                                )
+                                .accessibilityHidden(true)
+                        }
+                    }
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("details.cwd")
             }
             LabeledContent(L10nKey.sessionsDetailsStatus.key) {
                 Text(statusKey.key)

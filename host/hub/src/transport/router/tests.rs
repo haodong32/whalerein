@@ -8917,6 +8917,58 @@ fn source_capabilities_project_queue_actions() {
     assert!(capabilities.pending_queue_steer);
 }
 
+#[test]
+fn source_capabilities_project_history_followup_and_question_facets() {
+    let full = super::source_capabilities(&[
+        "read_history".into(),
+        "history_exact".into(),
+        "send".into(),
+        "queue_list".into(),
+        "questions_read".into(),
+        "answer_question".into(),
+        "questions_answer_continued".into(),
+    ]);
+    assert!(full.history_page);
+    assert!(full.history_exact);
+    assert!(full.send_followup);
+    assert!(full.questions_read);
+    assert!(full.questions_answer_open);
+    assert!(full.questions_answer_continued);
+
+    let codex_like = super::source_capabilities(&[
+        "read_history".into(),
+        "send".into(),
+        "questions_read".into(),
+        "answer_question".into(),
+    ]);
+    assert!(codex_like.history_page);
+    assert!(!codex_like.history_exact);
+    assert!(!codex_like.send_followup);
+    assert!(codex_like.questions_read);
+    assert!(codex_like.questions_answer_open);
+    assert!(!codex_like.questions_answer_continued);
+
+    let reply_based = super::source_capabilities(&["read_message_reply".into()]);
+    assert!(reply_based.history_exact);
+    assert!(!reply_based.history_page);
+    assert!(!reply_based.questions_read);
+
+    let features = crate::SourceFeatures {
+        live_text: true,
+        live_reasoning: false,
+        tool_activity: true,
+        conversation_notices: false,
+        attachments: false,
+        history_exact: true,
+        questions_read: true,
+        questions_answer_continued: true,
+    };
+    let names = features.names();
+    assert!(names.contains(&"history_exact"));
+    assert!(names.contains(&"questions_read"));
+    assert!(names.contains(&"questions_answer_continued"));
+}
+
 #[tokio::test]
 async fn queue_response_covers_every_placement_and_action() {
     let (_hub, router, _device) = fixture().await;

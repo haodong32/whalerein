@@ -221,15 +221,20 @@ on this device" are distinct states.
 Cloud remote alerts arrive through the Notification Service Extension. The
 extension enriches a locally known alert with the session title stored in the
 App Group index unless "Hide session title on lock screen" is on, in which case
-the lock screen and VoiceOver use the localized phase label; routing ids are attached
-only when local metadata exists, so a tap deep-links to the session and a
+the lock screen and VoiceOver use the localized phase label; it sets
+`threadIdentifier` to the opaque `routeKey` so notifications from the same
+session group together in Notification Center, and attaches routing ids only
+when local metadata exists, so a tap deep-links to the session and a
 privacy-hidden card can still be tapped. Payloads carry only the phase enum and
 the opaque route key; titles, prompts and tokens never leave the device. A
 malformed or foreign payload is shown untouched. The content handler is called
 exactly once, and the time-expiry callback delivers the best attempt so the
 system never drops the notification. The app keeps the App Group index warm
 from the session list, not only from alerts and open Live Activities, and
-prunes entries for Hosts that are no longer in the shell.
+prunes entries for Hosts that are no longer in the shell. Local attention
+notifications keep the app badge aligned with the count of distinct unviewed
+attention sessions, without overwriting an APNs-managed badge while remote
+delivery is active.
 
 Tapping a local or enriched remote alert opens its session. The same route is
 used by `whalerein://session?host=<id>&session=<id>[&focus=approval|question]`

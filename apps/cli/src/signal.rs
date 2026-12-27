@@ -668,6 +668,7 @@ impl Command {
             | Self::App { .. }
             | Self::Connect { .. }
             | Self::DefaultHost { .. }
+            | Self::ListProfiles
             | Self::Completion { .. } => CommandSemantics::READ_ONLY,
         }
     }

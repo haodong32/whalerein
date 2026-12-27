@@ -108,7 +108,9 @@ final class LocalNotificationCoordinator {
                 ]
             )
         }
-        await updateBadge()
+        if !(remoteDeliveryReady && posted == 0 && attentionRouteKeys.isEmpty) {
+            await updateBadge()
+        }
     }
 
     /// Identity reset / notifications switched off: drop everything we own and
@@ -224,7 +226,7 @@ final class LocalNotificationCoordinator {
     }
 
     private func updateBadge() async {
-        await dependencies.center.setBadge(attentionRouteKeys.isEmpty ? 0 : 1)
+        await dependencies.center.setBadge(attentionRouteKeys.count)
     }
 
     private func clearDeliveredState() async {

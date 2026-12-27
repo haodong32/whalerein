@@ -2,8 +2,11 @@
 
 The CLI selects a named profile or explicit configuration path and SecretStore,
 then opens Core and formats typed outcomes. The login command can initialize a
-named profile with the shared typed config writer. The active profile changes
-only on successful login or explicit profile selection. On Windows, Core
+named profile with the shared typed config writer. `profile list` runs before
+opening Core or the SecretStore to inspect managed profiles under
+`~/.whalerein/profiles/`, the active selection, and any active legacy
+`~/.whalerein/config.toml` (rejecting `--config` or `--profile`). The active
+profile changes only on successful login or explicit profile selection. On Windows, Core
 protects new secrets with current-user DPAPI and stores the encrypted values
 under `%LOCALAPPDATA%\whalerein\secrets`. Existing Credential Manager entries
 remain readable and credential deletion clears both stores. On Unix, the
@@ -65,9 +68,12 @@ eligible Agent and multiple eligible Agents produce `selection_required`
 and uses `--agent` only to fence that owner.
 `session list` aggregates the authorized Host inventory by default and
 filters by Agent when requested. A complete filtered response replaces only
-that Agent's cached summaries. Fallback applies the same filter. Human output
-defaults to the 20 most recent matches and marks incomplete or cached results.
-JSON is complete by default and supports an explicit `--limit`.
+that Agent's cached summaries. Fallback applies the same filter. Mutually
+exclusive `--active` (running or awaiting confirmation) and `--attention`
+(awaiting confirmation) flags filter the aggregated rows locally before the
+display cap is applied. Human output defaults to the 20 most recent matches and
+marks incomplete or cached results. JSON is complete by default and supports an
+explicit `--limit`.
 Core assembles that complete inventory: it resolves the Agent ID or exact name
 (falling back to the cached catalog when the Host is offline), drains every page
 of the Host's opaque cursor, restarts a traversal whose cursor the Host

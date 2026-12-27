@@ -14,6 +14,7 @@ struct ConversationView: View {
     var wrapCodeLines: Bool = false
     let isCached: Bool
     var onToggleReasoning: (() -> Void)? = nil
+    var onToggleWrapCodeLines: (() -> Void)? = nil
     var onShowDetails: () -> Void = {}
     var onFork: () -> Void = {}
 
@@ -76,20 +77,15 @@ struct ConversationView: View {
             .inlineNavigationTitle()
             .navigationSubtitleIfPresent(subtitle)
             .toolbarTitleMenu {
-                Button(L10n.sessionsDetailsTitle.key, action: onShowDetails)
-                if canFork {
-                    Button(L10n.sessionsForkAction.key, action: onFork)
-                }
-                if let onToggleReasoning {
-                    Divider()
-                    Button(action: onToggleReasoning) {
-                        if reasoningVisible {
-                            Label(L10n.settingsReasoning.key, systemImage: "checkmark")
-                        } else {
-                            Text(L10n.settingsReasoning.key)
-                        }
-                    }
-                }
+                ConversationTitleMenuContent(
+                    canFork: canFork,
+                    reasoningVisible: reasoningVisible,
+                    wrapCodeLines: wrapCodeLines,
+                    onShowDetails: onShowDetails,
+                    onFork: onFork,
+                    onToggleReasoning: onToggleReasoning,
+                    onToggleWrapCodeLines: onToggleWrapCodeLines
+                )
             }
     }
 

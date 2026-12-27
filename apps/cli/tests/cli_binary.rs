@@ -2062,3 +2062,55 @@ fn app_json_projects_the_remote_push_registration_shape() {
     assert_eq!(push["live_activity"], serde_json::Value::Null);
     assert!(push.get("device_token").is_none());
 }
+
+#[test]
+fn profile_list_runs_without_core_and_rejects_explicit_config() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let staging = home.join(".whalerein").join("profiles").join("staging");
+    let prod = home.join(".whalerein").join("profiles").join("production");
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::create_dir_all(&prod).unwrap();
+    std::fs::write(
+        staging.join("config.toml"),
+        "version = 1\nservice = \"whalerein_cloud\"\ncloud_environment = \"staging\"\ndata_dir = \"./state\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        prod.join("config.toml"),
+        "version = 1\nservice = \"whalerein_cloud\"\ndata_dir = \"./state\"\n",
+    )
+    .unwrap();
+    std::fs::write(home.join(".whalerein").join("active-profile"), "staging\n").unwrap();
+
+    let result = binary()
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .args(["--json", "profile", "list"])
+        .output()
+        .unwrap();
+    let value = outcome(&result, 0);
+    assert_eq!(value["command"], "profile.list");
+    assert_eq!(value["data"]["active"], "staging");
+    let profiles = value["data"]["profiles"].as_array().unwrap();
+    assert_eq!(profiles.len(), 2);
+    assert_eq!(profiles[0]["name"], "production");
+    assert_eq!(profiles[0]["active"], false);
+    assert_eq!(profiles[1]["name"], "staging");
+    assert_eq!(profiles[1]["active"], true);
+
+    let rejected = binary()
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .args([
+            "--json",
+            "--config",
+            prod.join("config.toml").to_str().unwrap(),
+            "profile",
+            "list",
+        ])
+        .output()
+        .unwrap();
+    let error = outcome(&rejected, 2);
+    assert_eq!(error["error"]["code"], "invalid_argument");
+}

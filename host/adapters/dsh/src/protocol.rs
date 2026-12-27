@@ -79,6 +79,10 @@ impl Initialize {
                 && self.supports("attachment.open")
                 && self.supports("attachment.pull")
                 && self.supports("attachment.close"),
+            history_exact: self.supports("session.history"),
+            questions_read: self.supports("question.list"),
+            questions_answer_continued: self.supports("question.answer")
+                && self.supports("question.answer_admission"),
         }
     }
 }
@@ -267,4 +271,59 @@ pub struct WireModelSelection {
     pub model: String,
     #[serde(alias = "reasoningEffort", default)]
     pub effort: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn initialize(capabilities: &[&str]) -> Initialize {
+        Initialize {
+            protocol_version: PROTOCOL_VERSION,
+            server_version: "1.0.0".into(),
+            profile: "default".into(),
+            profile_id: "profile-1".into(),
+            profile_dir: PathBuf::from("/tmp/profile"),
+            dsh_home: PathBuf::from("/tmp/dsh"),
+            incarnation_id: "inc-1".into(),
+            capabilities: capabilities.iter().map(|s| (*s).to_owned()).collect(),
+            features: Features {
+                live_text: true,
+                live_reasoning: true,
+                tool_activity: true,
+                conversation_notices: true,
+                attachments: true,
+            },
+        }
+    }
+
+    #[test]
+    fn source_features_map_history_and_question_capabilities_accurately() {
+        let full = initialize(&[
+            "session.watch",
+            "session.history",
+            "question.list",
+            "question.answer",
+            "question.answer_admission",
+            "attachment.open",
+            "attachment.pull",
+            "attachment.close",
+        ])
+        .source_features();
+        assert!(full.history_exact);
+        assert!(full.questions_read);
+        assert!(full.questions_answer_continued);
+
+        // Answering without admission support does not advertise continued mode.
+        let open_only = initialize(&["question.list", "question.answer"]).source_features();
+        assert!(!open_only.history_exact);
+        assert!(open_only.questions_read);
+        assert!(!open_only.questions_answer_continued);
+
+        // Absent capabilities stay false.
+        let minimal = initialize(&[]).source_features();
+        assert!(!minimal.history_exact);
+        assert!(!minimal.questions_read);
+        assert!(!minimal.questions_answer_continued);
+    }
 }

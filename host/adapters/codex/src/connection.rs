@@ -22,11 +22,12 @@ use crate::discovery::store_id_for;
 use crate::identity::now_unix_ms;
 use crate::protocol::{
     method, notification, AgentMessageDeltaParams, CommandApprovalParams, CommandExecutionStatus,
-    ErrorNotificationParams, FileChangeApprovalParams, InitializeResult, ItemNotificationParams,
-    JsonId, ModelListResult, NativeItem, NativeThread, NativeTurn, ServerRequestResolvedParams,
-    ThreadListResult, ThreadLoadedListResult, ThreadMutationResult, ThreadNameUpdatedParams,
-    ThreadReadResult, ThreadStartedParams, ThreadStatusChangedParams, ToolUserInputParams,
-    TurnNotificationParams, TurnStartResult, TurnSteerResult, TurnsListResult, UserInput,
+    ErrorNotificationParams, FileChangeApprovalParams, FileChangeEntry, InitializeResult,
+    ItemNotificationParams, JsonId, McpToolCallStatus, ModelListResult, NativeItem, NativeThread,
+    NativeTurn, ServerRequestResolvedParams, ThreadListResult, ThreadLoadedListResult,
+    ThreadMutationResult, ThreadNameUpdatedParams, ThreadReadResult, ThreadStartedParams,
+    ThreadStatusChangedParams, ToolUserInputParams, TurnNotificationParams, TurnStartResult,
+    TurnSteerResult, TurnsListResult, UserInput,
 };
 use crate::rpc::{RpcClient, RpcFailure, ServerRequest};
 use crate::types::{
@@ -94,7 +95,6 @@ struct State {
     /// Threads created through this exact connection in a shared store.
     created: std::sync::RwLock<HashSet<String>>,
     seen_items: Mutex<HashSet<String>>,
-    deltas: Mutex<HashMap<String, String>>,
     approvals: ApprovalRegistry,
     questions: QuestionRegistry,
     events: broadcast::Sender<SourceEvent>,
@@ -135,7 +135,6 @@ impl CodexConnection {
             threads: Mutex::new(HashMap::new()),
             created: std::sync::RwLock::new(HashSet::new()),
             seen_items: Mutex::new(HashSet::new()),
-            deltas: Mutex::new(HashMap::new()),
             approvals: ApprovalRegistry::default(),
             questions: QuestionRegistry::default(),
             events,
@@ -561,15 +560,6 @@ impl CodexConnection {
                             },
                         });
                     }
-                    // Provisional text is also retained for diagnostics.
-                    let mut deltas = self.state.deltas.lock().await;
-                    deltas
-                        .entry(params.item_id.clone())
-                        .or_default()
-                        .push_str(&params.delta);
-                    if deltas.len() > 256 {
-                        deltas.clear();
-                    }
                 }
             }
             notification::SERVER_REQUEST_RESOLVED => {
@@ -659,7 +649,7 @@ impl CodexConnection {
     }
 
     async fn emit_tool_started(&self, thread: &str, item: &NativeItem) {
-        let NativeItem::CommandExecution { id, command, .. } = item else {
+        let Some((id, activity)) = tool_started_activity(item) else {
             return;
         };
         self.publish(SourceEvent::HistoryBatch {
@@ -670,22 +660,7 @@ impl CodexConnection {
                 authored_at_unix_ms: 0,
                 message_id: format!("tool-start-{id}"),
                 role: "tool".into(),
-                blocks: vec![whalerein_hub::HistoryBlock::ToolActivity(
-                    whalerein_hub::ToolActivity {
-                        call_id: id.clone(),
-                        name: "commandExecution".into(),
-                        summary: whalerein_hub::summarize_tool_arguments(
-                            "commandExecution",
-                            Some(&json!({ "command": command })),
-                        ),
-                        progress: None,
-                        stages: vec![whalerein_hub::ToolStage::Preparation],
-                        result: Vec::new(),
-                        outcome: whalerein_hub::ToolOutcome::Unspecified,
-                        failure_code: None,
-                        questions: Vec::new(),
-                    },
-                )],
+                blocks: vec![whalerein_hub::HistoryBlock::ToolActivity(activity)],
                 text: String::new(),
             }],
             cursor: HistoryCursor(format!("tool-start:{id}")),
@@ -2060,6 +2035,118 @@ fn item_to_message(item: &NativeItem) -> Option<HistoryMessage> {
                 text,
             })
         }
+        NativeItem::FileChange {
+            id,
+            changes,
+            status,
+        } => {
+            let summary = file_change_summary(changes);
+            let text = file_change_result_text(changes);
+            let result = if text.is_empty() {
+                Vec::new()
+            } else {
+                vec![whalerein_hub::ToolResultPart::Text { text: text.clone() }]
+            };
+            Some(HistoryMessage {
+                origin_attempt: None,
+                authored_at_unix_ms: 0,
+                message_id: id.clone(),
+                role: "tool".into(),
+                blocks: vec![whalerein_hub::HistoryBlock::ToolActivity(
+                    whalerein_hub::ToolActivity {
+                        call_id: id.clone(),
+                        name: "fileChange".into(),
+                        summary,
+                        progress: None,
+                        stages: vec![
+                            whalerein_hub::ToolStage::Execution,
+                            whalerein_hub::ToolStage::Settlement,
+                        ],
+                        result,
+                        outcome: command_tool_outcome(*status),
+                        failure_code: None,
+                        questions: Vec::new(),
+                    },
+                )],
+                text,
+            })
+        }
+        NativeItem::McpToolCall {
+            id,
+            server,
+            tool,
+            status,
+            arguments,
+            result,
+            error,
+        } => {
+            let name = mcp_tool_name(server, tool);
+            let summary = whalerein_hub::summarize_tool_arguments(&name, arguments.as_ref());
+            let text = mcp_result_text(error.as_ref(), result.as_ref());
+            let result_parts = if text.is_empty() {
+                Vec::new()
+            } else {
+                vec![whalerein_hub::ToolResultPart::Text { text: text.clone() }]
+            };
+            Some(HistoryMessage {
+                origin_attempt: None,
+                authored_at_unix_ms: 0,
+                message_id: id.clone(),
+                role: "tool".into(),
+                blocks: vec![whalerein_hub::HistoryBlock::ToolActivity(
+                    whalerein_hub::ToolActivity {
+                        call_id: id.clone(),
+                        name,
+                        summary,
+                        progress: None,
+                        stages: vec![
+                            whalerein_hub::ToolStage::Execution,
+                            whalerein_hub::ToolStage::Settlement,
+                        ],
+                        result: result_parts,
+                        outcome: mcp_tool_outcome(*status),
+                        failure_code: None,
+                        questions: Vec::new(),
+                    },
+                )],
+                text,
+            })
+        }
+        NativeItem::WebSearch { id, query } => {
+            let summary = whalerein_hub::summarize_tool_arguments(
+                "webSearch",
+                Some(&json!({ "query": query })),
+            );
+            let text = bound_tool_text(query.trim(), 4 * 1024);
+            let result = if text.is_empty() {
+                Vec::new()
+            } else {
+                vec![whalerein_hub::ToolResultPart::Text { text: text.clone() }]
+            };
+            Some(HistoryMessage {
+                origin_attempt: None,
+                authored_at_unix_ms: 0,
+                message_id: id.clone(),
+                role: "tool".into(),
+                blocks: vec![whalerein_hub::HistoryBlock::ToolActivity(
+                    whalerein_hub::ToolActivity {
+                        call_id: id.clone(),
+                        name: "webSearch".into(),
+                        summary,
+                        progress: None,
+                        stages: vec![
+                            whalerein_hub::ToolStage::Execution,
+                            whalerein_hub::ToolStage::Settlement,
+                        ],
+                        result,
+                        outcome: whalerein_hub::ToolOutcome::Succeeded,
+                        failure_code: None,
+                        questions: Vec::new(),
+                    },
+                )],
+                text,
+            })
+        }
         NativeItem::Plan { id, text } => Some(HistoryMessage {
             origin_attempt: None,
             authored_at_unix_ms: 0,
@@ -2103,6 +2190,161 @@ fn command_tool_outcome(status: CommandExecutionStatus) -> whalerein_hub::ToolOu
         | CommandExecutionStatus::Declined
         | CommandExecutionStatus::Other => ToolOutcome::Unknown,
     }
+}
+
+fn mcp_tool_outcome(status: McpToolCallStatus) -> whalerein_hub::ToolOutcome {
+    use whalerein_hub::ToolOutcome;
+    match status {
+        McpToolCallStatus::Completed => ToolOutcome::Succeeded,
+        McpToolCallStatus::Failed => ToolOutcome::Failed,
+        McpToolCallStatus::InProgress | McpToolCallStatus::Other => ToolOutcome::Unknown,
+    }
+}
+
+fn tool_started_activity(item: &NativeItem) -> Option<(&str, whalerein_hub::ToolActivity)> {
+    let (id, name, summary) = match item {
+        NativeItem::CommandExecution { id, command, .. } => (
+            id.as_str(),
+            "commandExecution".to_string(),
+            whalerein_hub::summarize_tool_arguments(
+                "commandExecution",
+                Some(&json!({ "command": command })),
+            ),
+        ),
+        NativeItem::FileChange { id, changes, .. } => (
+            id.as_str(),
+            "fileChange".to_string(),
+            file_change_summary(changes),
+        ),
+        NativeItem::McpToolCall {
+            id,
+            server,
+            tool,
+            arguments,
+            ..
+        } => {
+            let name = mcp_tool_name(server, tool);
+            let summary = whalerein_hub::summarize_tool_arguments(&name, arguments.as_ref());
+            (id.as_str(), name, summary)
+        }
+        NativeItem::WebSearch { id, query } => (
+            id.as_str(),
+            "webSearch".to_string(),
+            whalerein_hub::summarize_tool_arguments("webSearch", Some(&json!({ "query": query }))),
+        ),
+        _ => return None,
+    };
+    Some((
+        id,
+        whalerein_hub::ToolActivity {
+            call_id: id.to_string(),
+            name,
+            summary,
+            progress: None,
+            stages: vec![whalerein_hub::ToolStage::Preparation],
+            result: Vec::new(),
+            outcome: whalerein_hub::ToolOutcome::Unspecified,
+            failure_code: None,
+            questions: Vec::new(),
+        },
+    ))
+}
+
+fn file_change_summary(changes: &[FileChangeEntry]) -> Option<String> {
+    let paths: Vec<&str> = changes
+        .iter()
+        .map(|entry| entry.path.trim())
+        .filter(|path| !path.is_empty())
+        .collect();
+    let first = *paths.first()?;
+    let raw = if paths.len() > 1 {
+        format!("{first} (+{})", paths.len() - 1)
+    } else {
+        first.to_string()
+    };
+    whalerein_hub::summarize_tool_arguments("fileChange", Some(&json!({ "path": raw })))
+}
+
+fn file_change_result_text(changes: &[FileChangeEntry]) -> String {
+    const MAX_ENTRIES: usize = 50;
+    const MAX_BYTES: usize = 8 * 1024;
+    let mut lines = Vec::new();
+    let total = changes
+        .iter()
+        .filter(|entry| !entry.path.trim().is_empty())
+        .count();
+    for entry in changes
+        .iter()
+        .filter(|entry| !entry.path.trim().is_empty())
+        .take(MAX_ENTRIES)
+    {
+        let path = entry.path.trim();
+        if let Some(kind) = entry.kind_label() {
+            lines.push(format!("{kind}: {path}"));
+        } else {
+            lines.push(path.to_string());
+        }
+    }
+    if total > MAX_ENTRIES {
+        lines.push(format!("… (+{} more files)", total - MAX_ENTRIES));
+    }
+    bound_tool_text(&lines.join("\n"), MAX_BYTES)
+}
+
+fn mcp_tool_name(server: &str, tool: &str) -> String {
+    let server = server.trim();
+    let tool = tool.trim();
+    match (server.is_empty(), tool.is_empty()) {
+        (false, false) => format!("mcp:{server}/{tool}"),
+        (true, false) => format!("mcp:{tool}"),
+        (false, true) => format!("mcp:{server}"),
+        (true, true) => "mcpToolCall".into(),
+    }
+}
+
+fn mcp_result_text(error: Option<&Value>, result: Option<&Value>) -> String {
+    const MAX_ERROR_BYTES: usize = 4 * 1024;
+    const MAX_RESULT_BYTES: usize = 8 * 1024;
+    if let Some(error) = error {
+        let message = error
+            .as_str()
+            .or_else(|| error.get("message").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|text| !text.is_empty());
+        if let Some(message) = message {
+            return bound_tool_text(message, MAX_ERROR_BYTES);
+        }
+        return bound_tool_text(&error.to_string(), MAX_ERROR_BYTES);
+    }
+    let Some(result) = result else {
+        return String::new();
+    };
+    if let Some(text) = result.as_str() {
+        return bound_tool_text(text.trim(), MAX_RESULT_BYTES);
+    }
+    if let Some(content) = result.get("content").and_then(Value::as_array) {
+        let parts: Vec<&str> = content
+            .iter()
+            .filter_map(|entry| entry.get("text").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .collect();
+        if !parts.is_empty() {
+            return bound_tool_text(&parts.join("\n"), MAX_RESULT_BYTES);
+        }
+    }
+    bound_tool_text(&result.to_string(), MAX_RESULT_BYTES)
+}
+
+fn bound_tool_text(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
 }
 
 fn thread_title(thread: &NativeThread) -> String {
@@ -2903,5 +3145,114 @@ mod tests {
             Some(false),
             "thread/status/changed(idle) must emit SessionUpserted with running=false"
         );
+    }
+
+    #[test]
+    fn codex_tool_items_project_file_change_mcp_and_web_search() {
+        let file_item: NativeItem = serde_json::from_value(serde_json::json!({
+            "type": "fileChange",
+            "id": "fc-1",
+            "status": "completed",
+            "changes": [
+                {"path": "src/lib.rs", "kind": "update", "diff": "SECRET_DIFF_BODY"},
+                {"path": "src/new.rs", "kind": {"type": "add"}}
+            ]
+        }))
+        .unwrap();
+        let (started_id, started) = tool_started_activity(&file_item).expect("started fileChange");
+        assert_eq!(started_id, "fc-1");
+        assert_eq!(started.name, "fileChange");
+        assert_eq!(started.summary.as_deref(), Some("src/lib.rs (+1)"));
+
+        let message = item_to_message(&file_item).expect("fileChange message");
+        assert_eq!(message.role, "tool");
+        assert!(!message.text.contains("SECRET_DIFF_BODY"));
+        assert!(message.text.contains("update: src/lib.rs"));
+        assert!(message.text.contains("add: src/new.rs"));
+        let whalerein_hub::HistoryBlock::ToolActivity(activity) = &message.blocks[0] else {
+            panic!("expected ToolActivity");
+        };
+        assert_eq!(activity.outcome, whalerein_hub::ToolOutcome::Succeeded);
+
+        let mcp_ok: NativeItem = serde_json::from_value(serde_json::json!({
+            "type": "mcpToolCall",
+            "id": "mcp-1",
+            "server": "docs",
+            "tool": "lookup",
+            "status": "completed",
+            "arguments": {"query": "tokio", "api_key": "secret"},
+            "result": {"content": [{"type": "text", "text": "found entry"}]}
+        }))
+        .unwrap();
+        let (_, started_mcp) = tool_started_activity(&mcp_ok).expect("started mcp");
+        assert_eq!(started_mcp.name, "mcp:docs/lookup");
+        assert_eq!(started_mcp.summary.as_deref(), Some("tokio"));
+        let mcp_msg = item_to_message(&mcp_ok).expect("mcp message");
+        assert_eq!(mcp_msg.text, "found entry");
+        let whalerein_hub::HistoryBlock::ToolActivity(activity) = &mcp_msg.blocks[0] else {
+            panic!("expected ToolActivity");
+        };
+        assert_eq!(activity.outcome, whalerein_hub::ToolOutcome::Succeeded);
+
+        let mcp_err: NativeItem = serde_json::from_value(serde_json::json!({
+            "type": "mcpToolCall",
+            "id": "mcp-2",
+            "server": "",
+            "tool": "ping",
+            "status": "failed",
+            "error": {"message": "timeout"}
+        }))
+        .unwrap();
+        let err_msg = item_to_message(&mcp_err).expect("mcp err message");
+        assert_eq!(err_msg.text, "timeout");
+        let whalerein_hub::HistoryBlock::ToolActivity(activity) = &err_msg.blocks[0] else {
+            panic!("expected ToolActivity");
+        };
+        assert_eq!(activity.name, "mcp:ping");
+        assert_eq!(activity.outcome, whalerein_hub::ToolOutcome::Failed);
+
+        let web_item: NativeItem = serde_json::from_value(serde_json::json!({
+            "type": "webSearch",
+            "id": "web-1",
+            "query": "whalerein protocol"
+        }))
+        .unwrap();
+        let (_, started_web) = tool_started_activity(&web_item).expect("started web");
+        assert_eq!(started_web.name, "webSearch");
+        assert_eq!(started_web.summary.as_deref(), Some("whalerein protocol"));
+        let web_msg = item_to_message(&web_item).expect("web message");
+        let whalerein_hub::HistoryBlock::ToolActivity(activity) = &web_msg.blocks[0] else {
+            panic!("expected ToolActivity");
+        };
+        assert_eq!(activity.outcome, whalerein_hub::ToolOutcome::Succeeded);
+        assert_eq!(web_msg.text, "whalerein protocol");
+
+        // Exercise truncation and fallback branches cleanly.
+        assert_eq!(mcp_tool_name("srv", ""), "mcp:srv");
+        assert_eq!(mcp_tool_name("", ""), "mcpToolCall");
+        assert_eq!(
+            mcp_tool_outcome(McpToolCallStatus::InProgress),
+            whalerein_hub::ToolOutcome::Unknown
+        );
+        assert!(bound_tool_text("hello世界", 7).ends_with('…'));
+        assert_eq!(
+            mcp_result_text(None, Some(&serde_json::json!("raw"))),
+            "raw"
+        );
+        assert_eq!(
+            mcp_result_text(None, Some(&serde_json::json!({"ok": true}))),
+            r#"{"ok":true}"#
+        );
+        assert_eq!(
+            mcp_result_text(Some(&serde_json::json!({"code": 500})), None),
+            r#"{"code":500}"#
+        );
+        let many: Vec<FileChangeEntry> = (0..55)
+            .map(|i| FileChangeEntry {
+                path: format!("f{i}.rs"),
+                kind: serde_json::Value::Null,
+            })
+            .collect();
+        assert!(file_change_result_text(&many).contains("(+5 more files)"));
     }
 }

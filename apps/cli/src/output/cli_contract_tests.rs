@@ -586,6 +586,57 @@ fn archived_sessions_hide_by_default_and_render_on_request() {
 }
 
 #[test]
+fn filter_sessions_by_state_selects_active_or_attention_rows() {
+    let make = |id: &str, running: bool, needs_confirmation: bool| {
+        let mut s: whalerein_core::api::SessionSummary =
+            whalerein_proto::SessionSummary::default().into();
+        s.session_id = id.into();
+        s.running = running;
+        s.needs_confirmation = needs_confirmation;
+        s
+    };
+    let base = SessionList {
+        sessions: vec![
+            make("idle", false, false),
+            make("running", true, false),
+            make("confirm", false, true),
+            make("both", true, true),
+        ],
+        source: "remote".into(),
+        complete: true,
+        next_cursor: None,
+        archived_count: 0,
+        workspaces: vec![],
+    };
+
+    let mut active = base.clone();
+    filter_sessions_by_state(&mut active, true, false);
+    assert_eq!(
+        active
+            .sessions
+            .iter()
+            .map(|s| s.session_id.as_str())
+            .collect::<Vec<_>>(),
+        ["running", "confirm", "both"]
+    );
+
+    let mut attention = base.clone();
+    filter_sessions_by_state(&mut attention, false, true);
+    assert_eq!(
+        attention
+            .sessions
+            .iter()
+            .map(|s| s.session_id.as_str())
+            .collect::<Vec<_>>(),
+        ["confirm", "both"]
+    );
+
+    let mut unchanged = base;
+    filter_sessions_by_state(&mut unchanged, false, false);
+    assert_eq!(unchanged.sessions.len(), 4);
+}
+
+#[test]
 fn session_rendering_keeps_ids_and_escapes_titles() {
     let mut session: whalerein_core::api::SessionSummary =
         whalerein_proto::SessionSummary::default().into();
