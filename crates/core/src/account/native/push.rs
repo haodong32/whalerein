@@ -12,9 +12,24 @@
 //! response still re-arms the current leg for one reconciling round trip,
 //! because the older request may have landed on Cloud after the newer one.
 //!
+//! Two layers keep a foreground re-entry from turning its many identical push
+//! projections into a burst of identical `PUT` requests:
+//!
+//! - Every write entry point first compares the journal with the requested
+//!   intent and is a pure no-op (no write, no network) when the journal already
+//!   records it. A still-pending identical intent is journaled as-is: the
+//!   revision is not bumped, so a late settlement still matches it.
+//! - [`AccountClient::flush_push_registration`] claims one process-wide in-flight
+//!   marker per `(instance, account scope, device, journal revision)` and skips
+//!   the round trip when an identical flush already owns it. A *newer* intent is
+//!   never queued behind an older round trip; it flushes concurrently and the
+//!   revision/settlement reconciliation above still makes it win.
+//!
 //! Tokens never leave this module through a projection: [`PushRegistrationStatus`]
 //! carries presence booleans and a truncated fingerprint only.
 
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use zeroize::Zeroize;
@@ -34,7 +49,7 @@ use whalerein_cloud_account::push::{
 const PUSH_SYNC_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Per-event switches persisted with the desired registration.
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct StoredPreferences {
     #[serde(default)]
     alerts_enabled: bool,
@@ -50,7 +65,7 @@ struct StoredPreferences {
 ///
 /// The token strings are cleared on drop; only the stored secret document ever
 /// holds their plaintext beyond the dispatch that produced it.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct DesiredRegistration {
     platform: String,
     bundle_id: String,
@@ -146,7 +161,7 @@ impl DesiredRegistration {
 }
 
 /// One desired focused Live Activity binding persisted before any Cloud request.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct DesiredLiveActivity {
     host_id: String,
     route_key: String,
@@ -289,6 +304,70 @@ impl PushState {
             && self.registration_error.is_none()
             && self.live_activity_error.is_none()
     }
+
+    /// Whether the journal already records exactly this alert-registration
+    /// intent for the given account scope and carries no error to clear.
+    ///
+    /// A clearing intent (`None`) additionally owns the documented local Live
+    /// Activity cleanup, so it only matches when the sibling leg is already
+    /// clear, settled and error-free; otherwise the call must still write to
+    /// perform that cleanup.
+    fn records_registration(&self, scope: &str, desired: Option<&DesiredRegistration>) -> bool {
+        self.account_scope.as_deref() == Some(scope)
+            && self.registration.as_ref() == desired
+            && self.registration_error.is_none()
+            && (desired.is_some()
+                || (self.live_activity.is_none()
+                    && !self.live_activity_pending
+                    && self.live_activity_error.is_none()))
+    }
+
+    /// Whether the journal already records exactly this focused Live Activity
+    /// intent for the given account scope and carries no error to clear.
+    fn records_live_activity(&self, scope: &str, desired: Option<&DesiredLiveActivity>) -> bool {
+        self.account_scope.as_deref() == Some(scope)
+            && self.live_activity.as_ref() == desired
+            && self.live_activity_error.is_none()
+    }
+}
+
+/// One in-flight flush, keyed by the exact journal revision it is driving.
+///
+/// The runtime directory identifies the profile whose secret document owns the
+/// journal, the scope names the account inside it, and the device selects the
+/// Cloud row the round trip writes. The revision makes the claim a *duplicate*
+/// filter rather than a queue: a newer intent (a different revision) never
+/// waits for an older network round trip.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct FlushKey {
+    runtime_dir: std::path::PathBuf,
+    scope: String,
+    device_id: String,
+    revision: u64,
+}
+
+/// Process-wide set of flush claims.
+///
+/// The guard is a `std` mutex because the critical section only inserts or
+/// removes one key and never awaits: holding a `tokio` mutex across the whole
+/// network flush would serialize a newer intent behind an older round trip,
+/// which is exactly the foreground latency this coalescing must avoid.
+fn in_flight_flushes() -> &'static Mutex<HashSet<FlushKey>> {
+    static IN_FLIGHT: OnceLock<Mutex<HashSet<FlushKey>>> = OnceLock::new();
+    IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Releases one flush claim when the flushing scope ends (normally, on an early
+/// return, or when the task is cancelled and the future is dropped).
+struct FlushClaim(FlushKey);
+
+impl Drop for FlushClaim {
+    fn drop(&mut self) {
+        let mut in_flight = in_flight_flushes()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        in_flight.remove(&self.0);
+    }
 }
 
 /// Content-free projection of one journal snapshot.
@@ -404,6 +483,11 @@ impl AccountClient {
     /// (nothing is attributed or sent), while an explicit removal (`None`)
     /// clears any retained local token so a subsequent sign-in cannot re-upload
     /// a token after OS permission denial or user opt-out.
+    ///
+    /// Strictly idempotent: re-asserting the intent the journal already records
+    /// for this account writes nothing and opens no round trip (an identical
+    /// flush still in flight is coalesced), so the several projections a
+    /// foreground re-entry produces cost no bandwidth.
     pub(crate) async fn set_push_registration(
         &self,
         device_id: &str,
@@ -436,25 +520,50 @@ impl AccountClient {
             return self.push_status();
         };
         let desired = input.map(DesiredRegistration::from_input).transpose()?;
-        self.mutate_push(|push| {
-            if push.account_scope.as_deref() != Some(scope.as_str()) {
-                let previous_revision = push.revision;
-                push.clear();
-                push.revision = previous_revision;
-            }
-            push.account_scope = Some(scope);
-            let clearing = desired.is_none();
-            push.registration = desired;
-            push.registration_pending = true;
-            push.registration_error = None;
-            if clearing {
-                push.live_activity = None;
-                push.live_activity_pending = false;
-                push.live_activity_error = None;
-            }
-            push.bump();
-        })
-        .await?;
+        // Strict idempotency: iOS foreground re-entry fires many identical
+        // projections of the same retained token. The comparison and the write
+        // run under the same profile lock, so two concurrent identical sets
+        // cannot both observe the pre-write journal and each bump the revision
+        // (which would make both flush and re-send the same PUT). Writing the
+        // intent again would also invalidate the settlement of the identical
+        // round trip in flight and make it re-send, so a journal that already
+        // records this intent is left untouched; a pending one is re-flushed
+        // under the in-flight coalescing below.
+        let wrote = self
+            .mutate_push_idempotent(|push| {
+                if push.records_registration(&scope, desired.as_ref()) {
+                    return false;
+                }
+                if push.account_scope.as_deref() != Some(scope.as_str()) {
+                    let previous_revision = push.revision;
+                    push.clear();
+                    push.revision = previous_revision;
+                }
+                push.account_scope = Some(scope);
+                let clearing = desired.is_none();
+                push.registration = desired;
+                push.registration_pending = true;
+                push.registration_error = None;
+                if clearing {
+                    push.live_activity = None;
+                    push.live_activity_pending = false;
+                    push.live_activity_error = None;
+                }
+                push.bump();
+                true
+            })
+            .await?;
+        if !wrote {
+            let pending = {
+                let push = load_state(&self.secrets)?.push;
+                push.registration_pending || push.live_activity_pending
+            };
+            return if pending {
+                self.flush_push_registration(device_id).await
+            } else {
+                self.push_status()
+            };
+        }
         self.flush_push_registration(device_id).await
     }
 
@@ -463,6 +572,8 @@ impl AccountClient {
     /// `binding: None` unbinds the device's focused activity. Without a usable
     /// Cloud App session, setting a binding is a safe no-op while `None` clears
     /// any retained local Live Activity binding.
+    ///
+    /// Idempotent under the same rule as [`Self::set_push_registration`].
     pub(crate) async fn set_live_activity_registration(
         &self,
         device_id: &str,
@@ -492,19 +603,37 @@ impl AccountClient {
             return self.push_status();
         };
         let desired = input.map(DesiredLiveActivity::from_input).transpose()?;
-        self.mutate_push(|push| {
-            if push.account_scope.as_deref() != Some(scope.as_str()) {
-                let previous_revision = push.revision;
-                push.clear();
-                push.revision = previous_revision;
-            }
-            push.account_scope = Some(scope);
-            push.live_activity = desired;
-            push.live_activity_pending = true;
-            push.live_activity_error = None;
-            push.bump();
-        })
-        .await?;
+        // The focused-binding leg has the same strict idempotency contract as
+        // the alert leg, including the same lock-scoped comparison.
+        let wrote = self
+            .mutate_push_idempotent(|push| {
+                if push.records_live_activity(&scope, desired.as_ref()) {
+                    return false;
+                }
+                if push.account_scope.as_deref() != Some(scope.as_str()) {
+                    let previous_revision = push.revision;
+                    push.clear();
+                    push.revision = previous_revision;
+                }
+                push.account_scope = Some(scope);
+                push.live_activity = desired;
+                push.live_activity_pending = true;
+                push.live_activity_error = None;
+                push.bump();
+                true
+            })
+            .await?;
+        if !wrote {
+            let pending = {
+                let push = load_state(&self.secrets)?.push;
+                push.registration_pending || push.live_activity_pending
+            };
+            return if pending {
+                self.flush_push_registration(device_id).await
+            } else {
+                self.push_status()
+            };
+        }
         self.flush_push_registration(device_id).await
     }
 
@@ -593,22 +722,86 @@ impl AccountClient {
         self.save(&state)
     }
 
+    /// Mutate the journal under the profile lock unless `mutate` reports that
+    /// the requested intent is already recorded.
+    ///
+    /// The comparison and the write run inside one `account.lock` critical
+    /// section, so concurrent identical callers cannot both observe the
+    /// pre-write journal and each bump the revision. A caller that finds the
+    /// intent recorded performs no write; the closure returns `false` to say so
+    /// and the caller decides whether an in-flight round trip still needs to be
+    /// coalesced. Returns `true` when this call wrote the journal.
+    async fn mutate_push_idempotent(
+        &self,
+        mutate: impl FnOnce(&mut PushState) -> bool,
+    ) -> CoreResult<bool> {
+        let _lock = self.lock("account.lock").await?;
+        let mut state = load_state(&self.secrets)?;
+        if !mutate(&mut state.push) {
+            return Ok(false);
+        }
+        self.save(&state)?;
+        Ok(true)
+    }
+
+    /// Claim the process-wide in-flight marker for one flush revision.
+    ///
+    /// Returns `None` when an identical flush (same profile, account scope,
+    /// device and journal revision) already owns the marker. Lock ordering is
+    /// fixed: this only ever takes the registry mutex, never `account.lock`, and
+    /// it releases it before the flush takes `account.lock`, so the order is
+    /// always registry → `account.lock` and never the reverse. The returned
+    /// guard is not a lock: it holds no mutex for the duration of the flush and
+    /// only removes its own key when it ends.
+    fn claim_flush(&self, scope: &str, device_id: &str, revision: u64) -> Option<FlushClaim> {
+        let key = FlushKey {
+            runtime_dir: self.instance.runtime_dir(),
+            scope: scope.to_owned(),
+            device_id: device_id.to_owned(),
+            revision,
+        };
+        let mut in_flight = in_flight_flushes()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !in_flight.insert(key.clone()) {
+            return None;
+        }
+        Some(FlushClaim(key))
+    }
+
     /// Reconcile every pending leg with the Cloud push gateway.
+    ///
+    /// The pending re-check and the claim are one synchronous step (no await
+    /// between them), and each leg loop re-reads the journal after claiming and
+    /// performs no request once its leg is no longer pending. A duplicate that
+    /// only arrived to observe a settlement therefore never touches the
+    /// network.
     async fn flush_push_registration(&self, device_id: &str) -> CoreResult<PushRegistrationStatus> {
         let Some((_credential, scope)) = self.push_credential()? else {
             return self.push_status();
         };
-        let api = self.account_api()?;
-
-        let registration = load_state(&self.secrets)?.push;
-        if (registration.registration_pending || registration.live_activity_pending)
-            && registration.account_scope.as_deref() != Some(scope.as_str())
+        let journal = load_state(&self.secrets)?.push;
+        if (journal.registration_pending || journal.live_activity_pending)
+            && journal.account_scope.as_deref() != Some(scope.as_str())
         {
             // The journal belongs to another account; drop it instead of
             // applying it under the wrong workspace.
             self.clear_push_state_local()?;
             return self.push_status();
         }
+        if !journal.registration_pending && !journal.live_activity_pending {
+            // Nothing to reconcile: a duplicate call that lost the race to the
+            // flush that settled this intent performs no network I/O.
+            return self.push_status();
+        }
+        // In-flight coalescing, keyed by the exact journal revision this call
+        // would drive. A duplicate of an identical intent already in flight
+        // returns the current projection; a different (newer) intent gets its
+        // own claim and flushes concurrently instead of waiting here.
+        let Some(_claim) = self.claim_flush(&scope, device_id, journal.revision) else {
+            return self.push_status();
+        };
+        let api = self.account_api()?;
         // Alert-registration leg. A superseded round trip can land on Cloud
         // after the newer one; settling it re-arms the current revision and
         // this loop re-asserts the newest desired state. Reload the active
@@ -960,7 +1153,7 @@ mod tests {
         }))
         .await;
         let root = tempfile::tempdir().unwrap();
-        let (client, _secrets) = client_with_state(root.path(), &server).await;
+        let (client, secrets) = client_with_state(root.path(), &server).await;
 
         let status = client
             .set_push_registration("device-1", Some(push_input(&token("cd"))))
@@ -983,13 +1176,210 @@ mod tests {
         assert!(!rendered.contains(&token("cd")));
         assert!(!rendered.contains(&token("ab")));
 
-        // A second identical set is idempotent and still flushes once.
+        // A second identical set is a strict no-op: no write, no request. This is
+        // what keeps a foreground re-entry from re-sending the same PUT for
+        // every projection of the retained token.
+        let revision = load_state(&secrets).unwrap().push.revision;
         let status = client
             .set_push_registration("device-1", Some(push_input(&token("cd"))))
             .await
             .unwrap();
         assert!(status.registration_ready);
-        assert_eq!(counter.load(Ordering::SeqCst), 2);
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            load_state(&secrets).unwrap().push.revision,
+            revision,
+            "an identical settled intent must not touch the journal"
+        );
+    }
+
+    /// A failed leg keeps its error, so an identical set must not be treated as
+    /// a no-op: it is the caller asking for a retry.
+    #[tokio::test]
+    async fn a_failed_registration_is_retried_by_an_identical_set() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_for_server = Arc::clone(&attempts);
+        let fail_first = Arc::new(AtomicUsize::new(1));
+        let server = MockServer::start(Arc::new(move |_request| {
+            attempts_for_server.fetch_add(1, Ordering::SeqCst);
+            if fail_first.swap(0, Ordering::SeqCst) == 1 {
+                MockResponse::empty(503)
+            } else {
+                MockResponse::empty(204)
+            }
+        }))
+        .await;
+        let root = tempfile::tempdir().unwrap();
+        let (client, _secrets) = client_with_state(root.path(), &server).await;
+
+        let failed = client
+            .set_push_registration("device-1", Some(push_input(&token("31"))))
+            .await
+            .unwrap();
+        assert!(failed.sync_pending);
+        assert_eq!(failed.last_error_code.as_deref(), Some("unavailable"));
+
+        let retried = client
+            .set_push_registration("device-1", Some(push_input(&token("31"))))
+            .await
+            .unwrap();
+        assert!(retried.registration_ready);
+        assert!(retried.last_error_code.is_none());
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            2,
+            "the identical set retried the failed leg instead of short-circuiting"
+        );
+    }
+
+    /// Two identical sets that race must still produce exactly one round trip.
+    /// The comparison and the write share the profile lock, so the loser
+    /// observes the winner's journal instead of bumping the revision again, and
+    /// the in-flight coalescing makes its flush a network-free no-op.
+    #[tokio::test]
+    async fn concurrent_identical_sets_issue_one_round_trip() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let counter_for_server = Arc::clone(&counter);
+        let server = MockServer::start(Arc::new(move |_request| {
+            counter_for_server.fetch_add(1, Ordering::SeqCst);
+            MockResponse::empty(204)
+        }))
+        .await;
+        let root = tempfile::tempdir().unwrap();
+        let (client, _secrets) = client_with_state(root.path(), &server).await;
+        let client = Arc::new(client);
+
+        let (left, right) = tokio::join!(
+            client.set_push_registration("device-1", Some(push_input(&token("ab")))),
+            client.set_push_registration("device-1", Some(push_input(&token("ab")))),
+        );
+        assert!(left.is_ok(), "{left:?}");
+        assert!(right.is_ok(), "{right:?}");
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            1,
+            "identical concurrent sets must share one round trip"
+        );
+        assert!(client.push_status().unwrap().registration_ready);
+    }
+
+    /// The focused Live Activity leg is idempotent the same way: re-asserting
+    /// the settled binding writes nothing and sends nothing.
+    #[tokio::test]
+    async fn a_settled_identical_live_activity_is_a_zero_write_no_op() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let counter_for_server = Arc::clone(&counter);
+        let server = MockServer::start(Arc::new(move |_request| {
+            counter_for_server.fetch_add(1, Ordering::SeqCst);
+            MockResponse::empty(204)
+        }))
+        .await;
+        let root = tempfile::tempdir().unwrap();
+        let (client, secrets) = client_with_state(root.path(), &server).await;
+        let binding = LiveActivityRegistrationInput {
+            host_id: "host-1".to_owned(),
+            route_key: "a".repeat(32),
+            activity_token: Some(token("57")),
+            started_at_unix_ms: 1_000,
+        };
+        client
+            .set_live_activity_registration("device-1", "", Some(binding.clone()))
+            .await
+            .unwrap();
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+        let revision = load_state(&secrets).unwrap().push.revision;
+
+        let status = client
+            .set_live_activity_registration("device-1", "", Some(binding))
+            .await
+            .unwrap();
+        assert!(!status.sync_pending);
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            load_state(&secrets).unwrap().push.revision,
+            revision,
+            "an identical settled binding must not touch the journal"
+        );
+    }
+
+    /// A foreground re-entry fires the same projection from several callbacks.
+    /// Every duplicate that lands while the first request is in flight must be
+    /// coalesced into it instead of opening its own round trip.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn identical_registrations_coalesce_into_the_in_flight_flush() {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let first_in_flight = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let server = {
+            let requests = Arc::clone(&requests);
+            let first_in_flight = Arc::clone(&first_in_flight);
+            let release = Arc::clone(&release);
+            MockServer::start_async(Arc::new(move |request| {
+                let requests = Arc::clone(&requests);
+                let first_in_flight = Arc::clone(&first_in_flight);
+                let release = Arc::clone(&release);
+                Box::pin(async move {
+                    if request.method == "PUT" && request.path.ends_with("/push-token") {
+                        // Only the first request is held; any unexpected
+                        // duplicate still answers so the assertions below fail
+                        // with a count instead of hanging the test.
+                        if requests.fetch_add(1, Ordering::SeqCst) == 0 {
+                            first_in_flight.notify_one();
+                            release.notified().await;
+                        }
+                    }
+                    MockResponse::empty(204)
+                })
+            }))
+            .await
+        };
+        let root = tempfile::tempdir().unwrap();
+        let (client, secrets) = client_with_state(root.path(), &server).await;
+        let client = Arc::new(client);
+
+        let first = {
+            let client = Arc::clone(&client);
+            tokio::spawn(async move {
+                client
+                    .set_push_registration("device-1", Some(push_input(&token("c3"))))
+                    .await
+            })
+        };
+        first_in_flight.notified().await;
+        let revision = load_state(&secrets).unwrap().push.revision;
+
+        let duplicates: Vec<_> = (0..4)
+            .map(|_| {
+                let client = Arc::clone(&client);
+                tokio::spawn(async move {
+                    client
+                        .set_push_registration("device-1", Some(push_input(&token("c3"))))
+                        .await
+                })
+            })
+            .collect();
+        for duplicate in duplicates {
+            let status = duplicate.await.unwrap().unwrap();
+            assert!(
+                status.registration.is_some(),
+                "the duplicate still projects the retained registration"
+            );
+        }
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            1,
+            "identical concurrent sets must coalesce into one in-flight request"
+        );
+        assert_eq!(
+            load_state(&secrets).unwrap().push.revision,
+            revision,
+            "a duplicate must not re-arm the identical intent's revision"
+        );
+
+        release.notify_one();
+        let status = first.await.unwrap().unwrap();
+        assert!(status.registration_ready);
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

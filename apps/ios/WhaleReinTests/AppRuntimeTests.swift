@@ -370,6 +370,40 @@ struct AppRuntimeTests {
         #expect(bridge.sessionHostId == authorizedHost)
     }
 
+    @Test("refreshSwitcher loads the page without waiting for the shell refresh")
+    func refreshSwitcherDoesNotWaitForShellRefresh() async throws {
+        let (runtime, dir) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        await runtime.launchRestore()
+        let bridge = try #require(runtime.bridge)
+        let hostId = try #require(runtime.selectedHostId)
+
+        var loads: [String] = []
+        runtime.sessionLoadProbe = { loadHostId in loads.append(loadHostId) }
+
+        // Hold the shell/directory control plane. A pull-to-refresh with an
+        // authorized Host must finish its data-plane page load and end the
+        // spinner without waiting for this refresh.
+        bridge.hostsLoadStatus = .loading
+        let gate = AsyncStream<Void>.makeStream()
+        bridge.hostsLoadTask = Task {
+            for await _ in gate.stream { break }
+            bridge.hostsLoadStatus = .ready
+        }
+
+        await runtime.refreshSwitcher()
+
+        #expect(loads == [hostId], "the refresh must load the selected Host's page")
+        #expect(bridge.sessionHostId == hostId)
+        #expect(
+            bridge.hostsLoadStatus == .loading,
+            "the background shell refresh must still be in flight"
+        )
+
+        gate.continuation.yield()
+        #expect(await waitUntil { bridge.hostsLoadStatus == .ready })
+    }
+
     @Test("only an active, resumed, paired and unrevoked scene reconnects on a path change")
     func pathChangeReconnectsOnlyWhenAuthorized() async throws {
         let (runtime, dir) = try makeRuntime()

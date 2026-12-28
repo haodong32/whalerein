@@ -849,6 +849,16 @@ not deliver the same transition to its connection. The subscription is
 grant-gated, and a Device connection ending on the bound Host can therefore
 release that Host's channels without waiting for global offline.
 
+A Device bound to a Host (`?host_id=<id>` at the handshake) also observes that
+Host's own presence on `presence/{host_id}`. The channel is part of the fixed
+device subscription set, so it costs no SUBSCRIBE round trip, and Access pushes
+a one-byte snapshot (`1` online, `0` offline) immediately after registration,
+ordered with the connect/disconnect transitions through the same presence
+sequencer. A client can therefore tell "my relay to Access is subscribed" from
+"the Host itself is online" instead of inferring one from the other. Presence
+frames are server-published only: a client cannot publish there and forge
+liveness.
+
 ## Standalone enrollment and Host whitelist
 
 Standalone Access has no account plane, so an operator mints a registration URI

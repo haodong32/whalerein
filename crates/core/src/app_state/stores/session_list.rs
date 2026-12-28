@@ -928,6 +928,7 @@ fn decorate_rows(
 mod tests {
     use super::*;
     use crate::api::{SessionList, SessionSummary};
+    use crate::app_state::error::ErrorCode;
     use crate::app_state::snapshot::SessionStatus;
 
     fn summary(id: &str, cwd: &str, updated: i64, archived: bool) -> SessionSummary {
@@ -1274,6 +1275,102 @@ mod tests {
         assert_eq!(snapshot.display_state, SessionListDisplayState::Content);
         assert!(snapshot.showing_cached);
         assert_eq!(snapshot.rows.len(), 1);
+    }
+
+    /// The list window's iron rule: under one Host, a reload (and a reload whose
+    /// page fails) never clears rows that are already displayed and never leaves
+    /// `Content`. Only an authoritative successful page may replace the window.
+    #[test]
+    fn a_same_host_reload_and_its_failure_never_blank_the_window() {
+        let mut store = SessionListStore::default();
+        let first = store.begin_load("host");
+        store.apply_page(
+            first,
+            "host",
+            &list(vec![summary("live-1", "/w", 10, false)], "remote", true),
+            &HashMap::new(),
+            &[agent("agent", "DSH", true)],
+            false,
+        );
+        assert_eq!(
+            store.snapshot().display_state,
+            SessionListDisplayState::Content
+        );
+
+        // A same-Host reload (background reconcile, foreground resume, pull to
+        // refresh) starts while the live rows are displayed: it must not flash
+        // `Loading` or drop them.
+        let reload = store.begin_load("host");
+        let reloading = store.snapshot();
+        assert_eq!(
+            reloading.display_state,
+            SessionListDisplayState::Content,
+            "a same-Host reload must keep the displayed window in Content"
+        );
+        assert_eq!(reloading.rows.len(), 1);
+        assert!(reloading.error.is_none());
+
+        // The cached overlay painted under that reload cannot regress the live
+        // rows or claim the window is cache-backed.
+        store.apply_cached(
+            reload,
+            "host",
+            &[summary("stale-1", "/w", 1, false)],
+            &HashMap::new(),
+            &[],
+        );
+        let overlaid = store.snapshot();
+        assert_eq!(overlaid.rows.len(), 1);
+        assert_eq!(overlaid.rows[0].session_id, "live-1");
+        assert_eq!(overlaid.display_state, SessionListDisplayState::Content);
+        assert!(!overlaid.showing_cached);
+
+        // The reload's page then fails. The rows stay, the window stays
+        // Content, and the failure is reported beside them instead of a fake
+        // cache success that would leave `showing_cached` set with no error (the
+        // permanent "connecting" state) or blank the window on the next apply.
+        store.fail(reload, AppError::from_code("host_offline"));
+        let failed = store.snapshot();
+        assert_eq!(
+            failed.display_state,
+            SessionListDisplayState::Content,
+            "a failed same-Host reload must not blank the window"
+        );
+        assert_eq!(failed.rows.len(), 1);
+        assert_eq!(failed.rows[0].session_id, "live-1");
+        assert_eq!(
+            failed.error.as_ref().map(|error| error.code),
+            Some(ErrorCode::HostOffline)
+        );
+        assert!(
+            !failed.showing_cached,
+            "live rows stay live rows even while the refresh error is shown"
+        );
+        assert!(
+            store.needs_reconcile(),
+            "a reported failure makes the next connectivity recovery reconcile"
+        );
+
+        // An authoritative successful page still replaces the window.
+        let replaced = store.begin_load("host");
+        store.apply_page(
+            replaced,
+            "host",
+            &list(vec![summary("live-2", "/w", 20, false)], "remote", true),
+            &HashMap::new(),
+            &[],
+            false,
+        );
+        let replaced = store.snapshot();
+        assert_eq!(
+            replaced
+                .rows
+                .iter()
+                .map(|row| row.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["live-2"]
+        );
+        assert!(replaced.error.is_none());
     }
 
     #[test]
