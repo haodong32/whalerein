@@ -15246,6 +15246,69 @@ async fn resume_does_not_reattach_a_conversation_paused_for_another_host() {
 }
 
 #[tokio::test]
+async fn resume_reattaches_the_user_selected_active_host_over_default_host() {
+    let shell = crate::app_state::backend::ShellStatus {
+        paired: true,
+        default_host: Some("host-a".into()),
+        hosts: vec![cached_host("host-a"), cached_host("host-b")],
+        ..crate::app_state::backend::ShellStatus::default()
+    };
+    let (controller, backend, session) =
+        paused_conversation_controller(shell, "host-b", "session-b");
+    // User switches away from default_host ("host-a") to "host-b", opens a
+    // conversation there, backgrounds the app, and returns to the foreground.
+    controller
+        .dispatch(AppAction::SetActiveHost {
+            host_id: Some("host-b".into()),
+        })
+        .await
+        .expect("select host-b");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open");
+    wait_until(&controller, |_| {
+        backend
+            .observe_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 1
+    })
+    .await;
+    controller
+        .dispatch(AppAction::PauseConversation)
+        .await
+        .expect("pause");
+
+    controller
+        .dispatch(AppAction::Resume)
+        .await
+        .expect("resume");
+    wait_until(&controller, |_| {
+        backend
+            .observe_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 2
+    })
+    .await;
+    assert_eq!(
+        backend
+            .monitored_host_ids
+            .lock()
+            .expect("monitored host ids")
+            .as_slice(),
+        &[vec!["host-b".to_owned()]],
+        "resume must monitor the user's active Host instead of reverting to default_host"
+    );
+    assert_eq!(
+        all(&controller).session_list.host_id,
+        "host-b",
+        "resume must reload the active Host's session list"
+    );
+}
+
+#[tokio::test]
 async fn network_restored_reattaches_the_paused_open_conversation() {
     let (controller, backend, session) =
         paused_conversation_controller(paired_host_shell("host-local"), "host-local", "session-a");

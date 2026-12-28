@@ -404,6 +404,146 @@ struct AppRuntimeTests {
         #expect(await waitUntil { bridge.hostsLoadStatus == .ready })
     }
 
+    @Test("background shell refresh closes conversation and settings when unpaired")
+    func refreshSwitcherBackgroundShellClosesConversationWhenUnpaired() async throws {
+        let (runtime, dir) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        await runtime.launchRestore()
+        let bridge = try #require(runtime.bridge)
+        let hostId = try #require(runtime.selectedHostId)
+        let session = try #require(bridge.sessionRows.first)
+        runtime.openConversation(hostId: hostId, session: session)
+        runtime.router.presented = .settings
+        #expect(runtime.conversation != nil)
+        #expect(runtime.router.presented == .settings)
+
+        // Hold the background shell refresh, then have it resolve with an
+        // unpaired shell projection (matching a remote sign-out / revocation).
+        bridge.hostsLoadStatus = .loading
+        let gate = AsyncStream<Void>.makeStream()
+        bridge.hostsLoadTask = Task {
+            for await _ in gate.stream { break }
+            bridge.apply(.shell(ProjectionFixtures.shell(
+                revision: (bridge.shell?.revision ?? 0) + 100,
+                auth: .signedOut,
+                hosts: [],
+                landing: .unpaired
+            )))
+            bridge.hostsLoadStatus = .ready
+        }
+
+        await runtime.refreshSwitcher()
+        #expect(runtime.conversation != nil, "fast path finishes before the background shell resolves")
+
+        gate.continuation.yield()
+        let cleanedUp = await waitUntil {
+            !runtime.isPaired && runtime.conversation == nil && runtime.router.presented == nil
+        }
+        #expect(cleanedUp, "background shell refresh must close conversation and settings when unpaired")
+    }
+
+    @Test("background shell refresh closes conversation when its Host is removed")
+    func refreshSwitcherBackgroundShellClosesConversationWhenHostRemoved() async throws {
+        let (runtime, dir) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        await runtime.launchRestore()
+        let bridge = try #require(runtime.bridge)
+        let hostId = try #require(runtime.selectedHostId)
+        let session = try #require(bridge.sessionRows.first)
+        runtime.openConversation(hostId: hostId, session: session)
+        #expect(runtime.conversation?.hostId == hostId)
+
+        // Hold the background shell refresh, then resolve with an empty Host
+        // directory while still paired.
+        bridge.hostsLoadStatus = .loading
+        let gate = AsyncStream<Void>.makeStream()
+        bridge.hostsLoadTask = Task {
+            for await _ in gate.stream { break }
+            bridge.apply(.shell(ProjectionFixtures.shell(
+                revision: (bridge.shell?.revision ?? 0) + 100,
+                auth: .paired,
+                hosts: [],
+                landing: .paired(activeHostId: "", landingSession: nil)
+            )))
+            bridge.hostsLoadStatus = .ready
+        }
+
+        await runtime.refreshSwitcher()
+        #expect(runtime.conversation?.hostId == hostId)
+
+        gate.continuation.yield()
+        let cleanedUp = await waitUntil {
+            runtime.conversation == nil && runtime.rootState == .empty(.noHosts)
+        }
+        #expect(cleanedUp, "background shell refresh must close the conversation when its Host disappears")
+    }
+
+    @Test("selectHostInSwitcher activates monitor and activeHost for the newly selected Host")
+    func selectHostInSwitcherMovesMonitorToSelectedHost() async throws {
+        let (runtime, dir) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        await runtime.launchRestore()
+        let bridge = try #require(runtime.bridge)
+        let hostId = try #require(runtime.selectedHostId)
+
+        // Stop the monitor first so we can observe selectHostInSwitcher
+        // restarting monitoring for the newly selected Host.
+        await bridge.stopHostMonitorAndWait()
+        #expect(!bridge.isHostMonitorActive)
+
+        await runtime.selectHostInSwitcher(hostId)
+
+        let active = await waitUntil { bridge.isHostMonitorActive }
+        #expect(active, "switching Host must start monitoring the selected Host")
+        #expect(runtime.selectedHostId == hostId)
+        #expect(bridge.sessionHostId == hostId)
+    }
+
+    @Test("losing network pauses an open conversation immediately and recovery reattaches it")
+    func networkLossPausesConversationAndRecoveryReattaches() async throws {
+        let (runtime, dir) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        await runtime.launchRestore()
+        let bridge = try #require(runtime.bridge)
+        let ready = await waitUntil { bridge.conversation?.availability == .live }
+        #expect(ready)
+
+        await runtime.handleNetworkPathChange(isSatisfied: true, interfaceSignature: "wifi")
+        await runtime.handleNetworkPathChange(isSatisfied: false, interfaceSignature: "")
+        #expect(
+            bridge.conversation?.availability == .reconnecting,
+            "losing network must immediately move an open conversation out of live"
+        )
+
+        await runtime.handleNetworkPathChange(isSatisfied: true, interfaceSignature: "cellular")
+        let recovered = await waitUntil { bridge.conversation?.availability == .live }
+        #expect(recovered, "restoring network must automatically reattach the paused conversation")
+        #expect(bridge.isHostMonitorActive)
+    }
+
+    @Test("cross-host openConversation moves Host monitoring to the target Host")
+    func openConversationCrossHostMovesMonitorToTargetHost() async throws {
+        let (runtime, dir) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        await runtime.launchRestore()
+        let bridge = try #require(runtime.bridge)
+        let hostId = try #require(runtime.selectedHostId)
+        let session = try #require(bridge.sessionRows.first)
+
+        await bridge.stopHostMonitorAndWait()
+        #expect(!bridge.isHostMonitorActive)
+
+        // Simulate currently viewing another Host when a notification or deep
+        // link opens a conversation on `hostId`.
+        runtime.selectedHostId = "other-host"
+        #expect(runtime.selectedHostId == "other-host")
+
+        runtime.openConversation(hostId: hostId, sessionId: session.sessionId, title: session.title)
+        let active = await waitUntil { bridge.isHostMonitorActive }
+        #expect(active, "cross-host openConversation must move Host monitoring to the target Host")
+        #expect(runtime.selectedHostId == hostId)
+    }
+
     @Test("only an active, resumed, paired and unrevoked scene reconnects on a path change")
     func pathChangeReconnectsOnlyWhenAuthorized() async throws {
         let (runtime, dir) = try makeRuntime()

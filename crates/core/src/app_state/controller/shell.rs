@@ -556,12 +556,12 @@ impl AppController {
                 .map(|host| host.host_id.as_str())
                 .collect();
             let target = snapshot
-                .default_host
+                .active_host
                 .clone()
                 .filter(|host| known_hosts.contains(&host.as_str()))
                 .or_else(|| {
                     snapshot
-                        .active_host
+                        .default_host
                         .clone()
                         .filter(|host| known_hosts.contains(&host.as_str()))
                 })

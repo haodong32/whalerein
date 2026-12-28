@@ -9,6 +9,57 @@ from environment import wait
 pytestmark = pytest.mark.chain
 
 
+def test_host_offline_presence_fails_fast_and_recovers_after_restart(
+    rust_scenario, rust_paired_device
+):
+    """Access's 101 presence header and presence feed let Core detect an offline Host fast and recover on restart."""
+    import time
+
+    scenario, device = rust_scenario, rust_paired_device
+    live = device.call("host", "status", "--host", scenario.host)
+    assert live["connection"]["state"] == "connected", f"expected connected host status: {live}"
+
+    # Stop the real Rust Host while Access stays up; wait until Access sees the
+    # Host offline so the next client dial observes X-WhaleRein-Host-Online: 0.
+    scenario.plugin.stop()
+    wait(
+        lambda: any(
+            host["host_id"] == scenario.host and not host["online"]
+            for host in device.hosts()
+        ),
+        timeout=15,
+        process=scenario.access,
+    )
+
+    started = time.monotonic()
+    offline = device.call("host", "status", "--host", scenario.host)
+    elapsed = time.monotonic() - started
+    assert offline["connection"]["state"] == "offline", (
+        f"expected offline host status: {offline}"
+    )
+    assert offline["connection"]["code"] == "host_offline", (
+        f"expected host_offline code: {offline}"
+    )
+    assert elapsed < 3.0, (
+        f"host status waited {elapsed:.2f}s instead of failing fast on the offline presence header"
+    )
+
+    # Restart the real Host and verify end-to-end status recovers to connected.
+    scenario.start_plugin()
+    wait(
+        lambda: any(
+            host["host_id"] == scenario.host and host["online"]
+            for host in device.hosts()
+        ),
+        timeout=30,
+        process=scenario.plugin,
+    )
+    recovered = device.call("host", "status", "--host", scenario.host)
+    assert recovered["connection"]["state"] == "connected", (
+        f"expected recovered host status: {recovered}"
+    )
+
+
 def test_invitation_directory_discloses_display_metadata_before_pairing(rust_scenario):
     """A valid invitation can discover the Host display name and OS family without creating a grant."""
     import urllib.parse
