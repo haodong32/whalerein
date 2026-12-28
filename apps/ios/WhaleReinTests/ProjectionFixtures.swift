@@ -36,7 +36,8 @@ enum ProjectionFixtures {
         deviceAccessState: InstanceDeviceAccess = .ready,
         cloud: CloudSnapshot = .empty,
         pairing: PairingSnapshot = PairingSnapshot(loading: false, prompt: nil, outcome: nil),
-        sessionAlerts: [SessionAlertEvent] = []
+        sessionAlerts: [SessionAlertEvent] = [],
+        activeActivity: ActivityProjection? = nil
     ) -> ShellSnapshot {
         ShellSnapshot(
             revision: revision,
@@ -72,7 +73,8 @@ enum ProjectionFixtures {
             pendingOperations: [],
             cachedMessage: nil,
             lastReadMessage: nil,
-            sessionAlerts: sessionAlerts
+            sessionAlerts: sessionAlerts,
+            activeActivity: activeActivity
         )
     }
 

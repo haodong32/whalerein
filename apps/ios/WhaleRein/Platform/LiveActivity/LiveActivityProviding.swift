@@ -30,6 +30,17 @@ enum LiveActivityDismissal: Equatable, Sendable {
     case after(Date)
 }
 
+/// Lightweight snapshot of one ActivityKit activity currently known to the OS.
+struct LiveActivityRecord: Equatable, Sendable {
+    var id: String
+    var hostId: String
+    var sessionId: String
+    var routeKey: String
+    var hidesTitleOnLockScreen: Bool
+    var isActive: Bool
+    var contentState: SessionActivityContentState
+}
+
 /// Everything the OS layer needs to request one Live Activity. It is a plain
 /// value so the seam has no ActivityKit type in its signature.
 struct LiveActivityRequest: Equatable, Sendable {
@@ -71,6 +82,10 @@ protocol LiveActivityProviding: AnyObject {
     ) async
     func endAll(immediate: Bool, staleDate: Date) async
     func activeActivityIds() async -> [String]
+    /// Current ActivityKit activities known to the OS, used as the source of
+    /// truth for single-card reconciliation and adoption after relaunch or
+    /// remote push-to-start.
+    func currentActivities() async -> [LiveActivityRecord]
     /// Observe the APNs push token of one activity (Phase 3 remote updates).
     func observePushTokenUpdates(activityId: String, _ handler: @escaping @Sendable (Data) -> Void)
     /// Stop observing one activity's push token. Idempotent; every end path and
@@ -121,6 +136,8 @@ final class UnsupportedLiveActivityProvider: LiveActivityProviding {
     }
 
     func activeActivityIds() async -> [String] { [] }
+
+    func currentActivities() async -> [LiveActivityRecord] { [] }
 
     func observePushTokenUpdates(activityId: String, _ handler: @escaping @Sendable (Data) -> Void) {
         _ = activityId
@@ -246,6 +263,20 @@ final class ActivityKitLiveActivityProvider: LiveActivityProviding {
 
     func activeActivityIds() async -> [String] {
         Activity<SessionActivityAttributes>.activities.map(\.id)
+    }
+
+    func currentActivities() async -> [LiveActivityRecord] {
+        Activity<SessionActivityAttributes>.activities.map { activity in
+            LiveActivityRecord(
+                id: activity.id,
+                hostId: activity.attributes.hostId,
+                sessionId: activity.attributes.sessionId,
+                routeKey: activity.attributes.routeKey,
+                hidesTitleOnLockScreen: activity.attributes.hidesTitleOnLockScreen,
+                isActive: activity.activityState == .active || activity.activityState == .stale,
+                contentState: activity.content.state
+            )
+        }
     }
 
     // MARK: - Push tokens

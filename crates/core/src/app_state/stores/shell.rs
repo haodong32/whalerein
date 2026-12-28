@@ -8,8 +8,8 @@ use crate::app_state::activity::MAX_PENDING_ALERTS;
 use crate::app_state::backend::{RetainedOperation, RetainedOperations, ShellStatus};
 use crate::app_state::error::AppError;
 use crate::app_state::snapshot::{
-    AccessState, AppCachedMessageEvidence, AppMessageRead, AppPairingOutcome, AppPairingPrompt,
-    AppRetainedOperation, AuthState, CloudDirectoryHostEntry, CloudHostAccess,
+    AccessState, ActivityProjection, AppCachedMessageEvidence, AppMessageRead, AppPairingOutcome,
+    AppPairingPrompt, AppRetainedOperation, AuthState, CloudDirectoryHostEntry, CloudHostAccess,
     CloudHostDisplayState, HostConnectionState, HostRow, InstanceAccountState,
     InstanceDeviceAccess, InstanceServiceKind, LastSessionRef, PushSnapshot, RecoverySignal,
     RetainedOperationKind, SessionAlertEvent, SessionRef, ShellLandingState, ShellSnapshot,
@@ -69,6 +69,8 @@ struct ShellIdentity {
     /// Pending activity reminders, oldest first, bounded to
     /// [`MAX_PENDING_ALERTS`]. Identity-scoped so an identity reset clears them.
     session_alerts: Vec<SessionAlertEvent>,
+    /// Shell-wide focused session activity, surviving conversation close.
+    active_activity: Option<ActivityProjection>,
     /// Remote push and Live Activity registration projection.
     push: PushSnapshot,
     cloud: CloudStore,
@@ -227,6 +229,7 @@ impl ShellStore {
             cached_message: id.cached_message.clone(),
             last_read_message: id.last_read_message.clone(),
             session_alerts: id.session_alerts.clone(),
+            active_activity: id.active_activity.clone(),
             push: id.push.clone(),
         }
     }
@@ -906,16 +909,45 @@ impl ShellStore {
         true
     }
 
-    /// Drop reminders belonging to removed Hosts.
+    /// Shell-wide focused session activity, if any.
+    pub(crate) fn active_activity(&self) -> Option<&ActivityProjection> {
+        self.identity.active_activity.as_ref()
+    }
+
+    /// Replace the shell-wide focused session activity, bumping the shell
+    /// revision only when the value actually changed.
+    pub(crate) fn set_active_activity(&mut self, next: Option<ActivityProjection>) -> bool {
+        if self.identity.active_activity == next {
+            return false;
+        }
+        self.identity.active_activity = next;
+        self.bump();
+        true
+    }
+
+    /// Drop reminders and active activity belonging to removed Hosts.
     pub(crate) fn clear_hosts(&mut self, removed_hosts: &[String]) -> bool {
         if removed_hosts.is_empty() {
             return false;
         }
+        let mut changed = false;
         let before = self.identity.session_alerts.len();
         self.identity
             .session_alerts
             .retain(|alert| !removed_hosts.contains(&alert.session.host_id));
-        if self.identity.session_alerts.len() == before {
+        if self.identity.session_alerts.len() != before {
+            changed = true;
+        }
+        if self
+            .identity
+            .active_activity
+            .as_ref()
+            .is_some_and(|activity| removed_hosts.contains(&activity.session.host_id))
+        {
+            self.identity.active_activity = None;
+            changed = true;
+        }
+        if !changed {
             return false;
         }
         self.bump();

@@ -20,6 +20,8 @@ final class NotificationPreferencesStore {
         static let liveActivitiesEnabled = prefix + "liveActivitiesEnabled"
         static let hidesTitleOnLockScreen = prefix + "hidesTitleOnLockScreen"
         static let hasRequestedAuthorization = prefix + "hasRequestedAuthorization"
+        static let permissionPromptDismissCount = prefix + "permissionPromptDismissCount"
+        static let permissionPromptNextEligibleAt = prefix + "permissionPromptNextEligibleAt"
     }
 
     @ObservationIgnored private let defaults: UserDefaults
@@ -54,6 +56,18 @@ final class NotificationPreferencesStore {
         didSet { defaults.set(hasRequestedAuthorization, forKey: Key.hasRequestedAuthorization) }
     }
 
+    /// Number of times the user dismissed the automatic notification permission
+    /// prompt ("Not Now" or swipe-down). Drives the progressive backoff cooldown.
+    var permissionPromptDismissCount: Int {
+        didSet { defaults.set(permissionPromptDismissCount, forKey: Key.permissionPromptDismissCount) }
+    }
+
+    /// Earliest Unix timestamp (seconds) when the automatic notification
+    /// permission prompt may be shown again after a dismissal.
+    var permissionPromptNextEligibleAt: TimeInterval {
+        didSet { defaults.set(permissionPromptNextEligibleAt, forKey: Key.permissionPromptNextEligibleAt) }
+    }
+
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         self.alertsEnabled = Self.bool(defaults, Key.alertsEnabled, fallback: true)
@@ -65,6 +79,13 @@ final class NotificationPreferencesStore {
             defaults,
             Key.hasRequestedAuthorization,
             fallback: false
+        )
+        self.permissionPromptDismissCount = max(
+            0,
+            defaults.integer(forKey: Key.permissionPromptDismissCount)
+        )
+        self.permissionPromptNextEligibleAt = defaults.double(
+            forKey: Key.permissionPromptNextEligibleAt
         )
     }
 

@@ -1,26 +1,10 @@
-// Single-session Live Activity focus, driven exclusively by Core's
-// `ConversationSnapshot.activity` projection.
+// Single-session Live Activity reconciler driven by Core's `ActivityProjection`.
 //
-// Core decides the phase, route key, activation start and pending count. This
-// coordinator maps the projection onto at most one ActivityKit activity:
-// request only while the scene is active, update in place for one activation,
-// end with the system dismissal window when the turn reaches a terminal phase,
-// and end everything immediately when the user disables Live Activities or the
-// identity that owned the activity goes away. Focusing a session whose
-// projection is already terminal never starts a card, a privacy change ends the
-// old-attributes card immediately instead of keeping its title in a dismissal
-// window, and an activation the user swiped away stays dismissed even after
-// another session is focused.
-//
-// Phase 3 remote updates: a started activity keeps observing its APNs push
-// token (rotation replaces the Cloud binding), and every end path - including a
-// system swipe-away found by `reconcileSystemState()` - cancels that
-// observation and forwards an unbind. The stale deadline is part of every
-// `ActivityContent`: an hour while remote APNs updates are active, five minutes
-// for a local-only card.
-//
-// Log fields are limited to allowlisted scalars; only a truncated route-key
-// prefix and token byte length are ever attached.
+// Reconciles desired Core state against `Activity<SessionActivityAttributes>.activities`
+// as the OS source of truth: adopts surviving or push-to-start cards, enforces
+// at most one active card, ends terminal turns with the dismissal window, and
+// ends cleared/disabled/privacy-changed cards immediately. Log fields are
+// limited to allowlisted scalars (truncated route-key prefix and token length).
 
 import Foundation
 import WhaleReinMobile
@@ -215,16 +199,17 @@ final class SessionLiveActivityCoordinator {
     ) async {
         guard let projection else {
             latest = nil
-            // Closing the conversation and enabling the privacy switch can
-            // coalesce into one update: the old title must not remain for the
-            // graceful dismissal window.
+            // When Core no longer projects an active session, clear any
+            // tracked or orphaned non-terminal activity immediately so a
+            // "Running" card can never linger on the Lock Screen.
             let privacyChanged = tracked.map {
                 $0.hidesTitle != hidesTitleOnLockScreen
             } ?? false
             await endTracked(
-                immediate: privacyChanged,
+                immediate: true,
                 outcome: privacyChanged ? "privacy_changed" : "projection_cleared"
             )
+            await endOtherSystemActivities(excluding: nil, onlyNonTerminal: !privacyChanged)
             return
         }
         latest = (projection, hidesTitleOnLockScreen, remotePushEligible)
@@ -359,131 +344,179 @@ final class SessionLiveActivityCoordinator {
         let activation = Self.activationKey(for: projection)
 
         if let tracked {
-            guard tracked.routeKey == projection.routeKey else {
-                // Single focus: close the previous session before requesting the
-                // next one.
+            let systemActivities = await provider.currentActivities()
+            if !systemActivities.contains(where: { $0.id == tracked.activityId && $0.isActive }) {
                 provider.cancelPushTokenObservation(activityId: tracked.activityId)
-                await provider.end(
-                    activityId: tracked.activityId,
-                    state: nil,
-                    dismissal: .immediate,
-                    staleDate: staleDate(tracked)
-                )
+                rememberDismissed(routeKey: tracked.routeKey, activationKey: tracked.activationKey)
                 self.tracked = nil
                 notifyUnbound(tracked)
                 logEvent(
-                    "liveActivity.ended",
+                    "liveActivity.reconciled",
                     routeKey: tracked.routeKey,
-                    fields: ["outcome": "session_switch"]
+                    fields: ["outcome": "system_dismissed"]
                 )
-                // Focusing an already-terminal session has nothing to render:
-                // the previous card ends, but the completed activation must not
-                // start a card that only the dismissal timer would remove. A
-                // session whose activation the user dismissed stays dismissed.
-                guard !projection.phase.isTerminal else { return }
-                guard !isDismissed(
-                    routeKey: projection.routeKey,
-                    activationKey: activation
-                ) else { return }
-                await startActivity(projection: projection, state: state, activation: activation)
-                return
-            }
+            } else {
+                await endSystemActivities(systemActivities, excluding: tracked.activityId)
+                if tracked.routeKey != projection.routeKey || tracked.activationKey != activation {
+                    let outcome = tracked.routeKey != projection.routeKey
+                        ? "session_switch"
+                        : "new_activation"
+                    await endTracked(immediate: true, outcome: outcome)
+                    guard !projection.phase.isTerminal,
+                          !isDismissed(routeKey: projection.routeKey, activationKey: activation)
+                    else { return }
+                    await startActivity(projection: projection, state: state, activation: activation)
+                    return
+                }
 
-            if tracked.hidesTitle != latest.hidesTitle {
-                // `hidesTitleOnLockScreen` lives in immutable ActivityAttributes;
-                // end the existing activity immediately so a title never stays
-                // visible after the user turns privacy on. A terminal projection
-                // is not re-requested under the new attributes: the old card is
-                // removed immediately instead of keeping the title through the
-                // terminal dismissal window.
-                provider.cancelPushTokenObservation(activityId: tracked.activityId)
-                await provider.end(
+                if tracked.hidesTitle != latest.hidesTitle {
+                    await endTracked(immediate: true, outcome: "privacy_changed")
+                    guard !projection.phase.isTerminal else { return }
+                    await startActivity(projection: projection, state: state, activation: activation)
+                    return
+                }
+
+                if projection.phase.isTerminal {
+                    guard endedActivationKey != activation else { return }
+                    await endTracked(immediate: false, state: state, outcome: "terminal")
+                    endedActivationKey = activation
+                    clearDismissed(routeKey: projection.routeKey)
+                    return
+                }
+
+                if latest.remotePushEligible,
+                   isForeground,
+                   tracked.pushMode.canUpgradeToRemote {
+                    await endTracked(immediate: true, state: state, outcome: "remote_upgrade")
+                    await startActivity(projection: projection, state: state, activation: activation)
+                    return
+                }
+
+                guard tracked.contentState != state else { return }
+                await provider.update(
                     activityId: tracked.activityId,
-                    state: nil,
-                    dismissal: .immediate,
+                    state: state,
                     staleDate: staleDate(tracked)
                 )
-                self.tracked = nil
-                notifyUnbound(tracked)
+                self.tracked?.contentState = state
                 logEvent(
-                    "liveActivity.ended",
+                    "liveActivity.updated",
                     routeKey: projection.routeKey,
-                    fields: ["outcome": "privacy_changed"]
+                    fields: ["outcome": "updated", "count": String(state.pendingCount)]
                 )
-                guard !projection.phase.isTerminal else { return }
-                await startActivity(projection: projection, state: state, activation: activation)
                 return
             }
+        }
 
-            if projection.phase.isTerminal {
-                guard endedActivationKey != activation else { return }
+        // No tracked activity in memory: reconcile against the OS inventory so
+        // an activity surviving relaunch or started via remote push-to-start is
+        // adopted (or cleanly ended on terminal phase) instead of duplicated.
+        let systemActivities = await provider.currentActivities()
+        let activeMatching = systemActivities.filter {
+            $0.isActive && $0.routeKey == projection.routeKey
+        }
+
+        if projection.phase.isTerminal {
+            if let existing = activeMatching.last {
                 let dismissAt = clock().addingTimeInterval(Self.terminalDismissalWindow)
-                provider.cancelPushTokenObservation(activityId: tracked.activityId)
+                provider.cancelPushTokenObservation(activityId: existing.id)
                 await provider.end(
-                    activityId: tracked.activityId,
+                    activityId: existing.id,
                     state: state,
                     dismissal: .after(dismissAt),
-                    staleDate: staleDate(tracked)
+                    staleDate: staleDate(remoteUpdatesActive: latest.remotePushEligible)
                 )
-                self.tracked = nil
+                await endOtherSystemActivities(excluding: existing.id)
                 endedActivationKey = activation
                 clearDismissed(routeKey: projection.routeKey)
-                notifyUnbound(tracked)
+                notifyUnbound(
+                    hostId: existing.hostId,
+                    sessionId: existing.sessionId,
+                    routeKey: existing.routeKey,
+                    startedAtUnixMs: projection.startedAtUnixMs
+                )
                 logEvent(
                     "liveActivity.ended",
                     routeKey: projection.routeKey,
-                    fields: ["outcome": "terminal"]
+                    fields: ["outcome": "terminal_adopted"]
                 )
-                return
+            } else {
+                await endOtherSystemActivities(excluding: nil, onlyNonTerminal: true)
             }
+            return
+        }
 
-            // A tokenless activity cannot start receiving remote updates later:
-            // replace it with a `.token` activity once the Cloud registration is
-            // confirmed and the scene can request one. Only `.localOnly`
-            // activations upgrade, so a `.remoteRequested` fallback cannot
-            // restart-loop for the same activation.
-            if latest.remotePushEligible,
-               isForeground,
-               tracked.pushMode.canUpgradeToRemote {
-                provider.cancelPushTokenObservation(activityId: tracked.activityId)
-                await provider.end(
-                    activityId: tracked.activityId,
-                    state: state,
-                    dismissal: .immediate,
-                    staleDate: staleDate(tracked)
-                )
-                self.tracked = nil
-                notifyUnbound(tracked)
-                logEvent(
-                    "liveActivity.ended",
-                    routeKey: projection.routeKey,
-                    fields: ["outcome": "remote_upgrade"]
-                )
-                await startActivity(projection: projection, state: state, activation: activation)
-                return
-            }
+        if endedActivationKey == activation { return }
+        if isDismissed(routeKey: projection.routeKey, activationKey: activation) { return }
 
-            guard tracked.contentState != state else { return }
-            await provider.update(
-                activityId: tracked.activityId,
-                state: state,
-                staleDate: staleDate(tracked)
-            )
-            self.tracked?.contentState = state
-            logEvent(
-                "liveActivity.updated",
+        if let adopted = activeMatching.last(where: {
+            $0.hidesTitleOnLockScreen == latest.hidesTitle
+        }) {
+            await endOtherSystemActivities(excluding: adopted.id)
+            let pushMode: ActivityPushMode = latest.remotePushEligible ? .remoteActive : .localOnly
+            tracked = Tracked(
+                activityId: adopted.id,
+                hostId: projection.session.hostId,
+                sessionId: projection.session.sessionId,
                 routeKey: projection.routeKey,
-                fields: ["outcome": "updated", "count": String(state.pendingCount)]
+                startedAtUnixMs: projection.startedAtUnixMs,
+                activationKey: activation,
+                hidesTitle: latest.hidesTitle,
+                contentState: state,
+                pushMode: pushMode
+            )
+            endedActivationKey = nil
+            clearDismissed(routeKey: projection.routeKey)
+            observePushToken(activityId: adopted.id)
+            if adopted.contentState != state {
+                await provider.update(
+                    activityId: adopted.id,
+                    state: state,
+                    staleDate: staleDate(remoteUpdatesActive: pushMode.usesRemoteStaleWindow)
+                )
+            }
+            logEvent(
+                "liveActivity.adopted",
+                routeKey: projection.routeKey,
+                fields: ["outcome": "adopted", "remote": pushMode.logValue]
             )
             return
         }
 
-        // No tracked activity: a terminal projection has nothing to render, and
-        // an activation that already ended or was dismissed must not restart.
-        if projection.phase.isTerminal { return }
-        if endedActivationKey == activation { return }
-        if isDismissed(routeKey: projection.routeKey, activationKey: activation) { return }
+        await endOtherSystemActivities(excluding: nil)
         await startActivity(projection: projection, state: state, activation: activation)
+    }
+
+    /// Immediately ends any OS-known activities other than `excludedId`,
+    /// enforcing the single-card invariant across relaunches and push-to-start.
+    private func endOtherSystemActivities(
+        excluding excludedId: String?,
+        onlyNonTerminal: Bool = false
+    ) async {
+        let activities = await provider.currentActivities()
+        await endSystemActivities(
+            activities,
+            excluding: excludedId,
+            onlyNonTerminal: onlyNonTerminal
+        )
+    }
+
+    private func endSystemActivities(
+        _ activities: [LiveActivityRecord],
+        excluding excludedId: String?,
+        onlyNonTerminal: Bool = false
+    ) async {
+        let fallbackStale = staleDate(remoteUpdatesActive: false)
+        for activity in activities where activity.id != excludedId {
+            if onlyNonTerminal, !activity.isActive { continue }
+            provider.cancelPushTokenObservation(activityId: activity.id)
+            await provider.end(
+                activityId: activity.id,
+                state: nil,
+                dismissal: .immediate,
+                staleDate: fallbackStale
+            )
+        }
     }
 
     private func startActivity(
@@ -575,7 +608,11 @@ final class SessionLiveActivityCoordinator {
         }
     }
 
-    private func endTracked(immediate: Bool, outcome: String) async {
+    private func endTracked(
+        immediate: Bool,
+        state: SessionActivityContentState? = nil,
+        outcome: String
+    ) async {
         guard let tracked else { return }
         let dismissal: LiveActivityDismissal = immediate
             ? .immediate
@@ -583,7 +620,7 @@ final class SessionLiveActivityCoordinator {
         provider.cancelPushTokenObservation(activityId: tracked.activityId)
         await provider.end(
             activityId: tracked.activityId,
-            state: nil,
+            state: state,
             dismissal: dismissal,
             staleDate: staleDate(tracked)
         )
@@ -627,13 +664,27 @@ final class SessionLiveActivityCoordinator {
 
     /// The activity no longer exists: unbind the Cloud push address.
     private func notifyUnbound(_ tracked: Tracked) {
+        notifyUnbound(
+            hostId: tracked.hostId,
+            sessionId: tracked.sessionId,
+            routeKey: tracked.routeKey,
+            startedAtUnixMs: tracked.startedAtUnixMs
+        )
+    }
+
+    private func notifyUnbound(
+        hostId: String,
+        sessionId: String,
+        routeKey: String,
+        startedAtUnixMs: Int64
+    ) {
         onPushToken?(
             LiveActivityPushToken(
-                hostId: tracked.hostId,
-                sessionId: tracked.sessionId,
-                routeKey: tracked.routeKey,
+                hostId: hostId,
+                sessionId: sessionId,
+                routeKey: routeKey,
                 tokenHex: "",
-                startedAtUnixMs: tracked.startedAtUnixMs
+                startedAtUnixMs: startedAtUnixMs
             )
         )
     }

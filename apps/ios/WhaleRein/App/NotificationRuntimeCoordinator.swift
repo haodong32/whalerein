@@ -247,10 +247,11 @@ extension AppRuntime {
               !isAccessBlocked else {
             return
         }
-        let activity = bridge.conversation?.activity
-        if let activity {
-            notificationOpenRouteKey = activity.routeKey
+        let openConversationActivity = bridge.conversation?.activity
+        if let openConversationActivity {
+            notificationOpenRouteKey = openConversationActivity.routeKey
         }
+        let activity = bridge.shell?.activeActivity ?? openConversationActivity
         let metadataRevision = (bridge.sessionList?.revision, bridge.shell?.revision)
         if metadataRevision != lastSyncedNotificationMetadataRevision {
             lastSyncedNotificationMetadataRevision = metadataRevision
@@ -260,18 +261,25 @@ extension AppRuntime {
         let openRouteKey = notificationOpenRouteKey
         let appIsActive = scene.phase == .active
         let systemAuthorized = await isNotificationsAuthorized()
+        let liveActivitiesAllowed = await liveActivity.systemActivitiesEnabled
         guard !Task.isCancelled, activationGeneration == generation else { return }
         notificationsAuthorized = systemAuthorized
-        if !systemAuthorized {
+        let canUseRemoteAlerts = notificationPreferences.alertsEnabled && systemAuthorized
+        let canUseRemoteLiveActivities =
+            notificationPreferences.liveActivitiesEnabled && liveActivitiesAllowed
+        if !canUseRemoteAlerts && !canUseRemoteLiveActivities {
             await clearPushRegistrationForSystemDenialIfNeeded()
             guard !Task.isCancelled, activationGeneration == generation else { return }
         }
         // Single delivery: once Cloud push is registered and the system
         // permission is granted, the remote copy is authoritative and the
         // local fallback for the same alert must not also fire.
-        let remoteDeliveryReady = systemAuthorized
-            && (bridge.shell?.push.registrationReady ?? false)
-        let remotePushEligible = remoteDeliveryReady
+        let pushRegistered = bridge.shell?.push.registrationReady ?? false
+        let remoteDeliveryReady = systemAuthorized && pushRegistered
+        // Live Activity remote APNs updates rely on the system Live Activities
+        // switch rather than notification alert authorization.
+        let remotePushEligible = liveActivitiesAllowed
+            && pushRegistered
             && activeInstance?.service == .cloud
 
         await liveActivity.apply(
@@ -556,8 +564,12 @@ extension AppRuntime {
     /// Cloud registration (reverse sync).
     func requestRemoteNotificationRegistrationIfAuthorized() async {
         let authorized = await isNotificationsAuthorized()
+        let liveActivitiesAllowed = await liveActivity.systemActivitiesEnabled
         notificationsAuthorized = authorized
-        guard authorized else {
+        let canUseRemoteAlerts = notificationPreferences.alertsEnabled && authorized
+        let canUseRemoteLiveActivities =
+            notificationPreferences.liveActivitiesEnabled && liveActivitiesAllowed
+        guard canUseRemoteAlerts || canUseRemoteLiveActivities else {
             await clearPushRegistrationForSystemDenialIfNeeded()
             return
         }
@@ -641,16 +653,26 @@ extension AppRuntime {
     /// Publish the current desired registration to Core.
     private func publishPushRegistration() async {
         guard let bridge, let token = remoteDeviceToken else { return }
-        guard notificationPreferences.alertsEnabled || notificationPreferences.liveActivitiesEnabled else {
+        let liveActivitiesAllowed = await liveActivity.systemActivitiesEnabled
+        let effectiveAlerts = notificationPreferences.alertsEnabled && notificationsAuthorized
+        let effectiveLiveActivities =
+            notificationPreferences.liveActivitiesEnabled && liveActivitiesAllowed
+        guard effectiveAlerts || effectiveLiveActivities else {
             await clearPushRegistrationForMasterSwitch()
             return
         }
+        let preferences = PushPreferences(
+            alertsEnabled: effectiveAlerts,
+            approvalsEnabled: notificationPreferences.approvalsEnabled,
+            completionEnabled: notificationPreferences.completionEnabled,
+            liveActivitiesEnabled: effectiveLiveActivities
+        )
         let action = RemotePushRegistration.action(
             deviceTokenHex: token,
             pushToStartTokenHex: remotePushToStartToken,
             channel: BuildInfo.current.channel,
             bundleIdentifier: Bundle.main.bundleIdentifier ?? "com.whalerein.ios",
-            preferences: RemotePushRegistration.preferences(notificationPreferences)
+            preferences: preferences
         )
         await bridge.dispatchBestEffort(action)
         appLog.log(

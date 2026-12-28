@@ -15,6 +15,13 @@ import UserNotifications
 struct DeliveredNotification: Equatable, Sendable {
     let identifier: String
     let routeKey: String
+    let phase: String?
+
+    init(identifier: String, routeKey: String, phase: String? = nil) {
+        self.identifier = identifier
+        self.routeKey = routeKey
+        self.phase = phase
+    }
 }
 
 @MainActor
@@ -73,9 +80,11 @@ final class SystemNotificationCenter: NotificationCenterProviding {
             ) else {
                 return nil
             }
+            let route = NotificationRoute(userInfo: notification.request.content.userInfo)
             return DeliveredNotification(
                 identifier: notification.request.identifier,
-                routeKey: routeKey
+                routeKey: routeKey,
+                phase: route?.phase
             )
         }
     }
