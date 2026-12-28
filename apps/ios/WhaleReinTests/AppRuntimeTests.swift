@@ -478,6 +478,27 @@ struct AppRuntimeTests {
         #expect(cleanedUp, "background shell refresh must close the conversation when its Host disappears")
     }
 
+    @Test("selectHostInSwitcher activates monitor and activeHost for the newly selected Host")
+    func selectHostInSwitcherMovesMonitorToSelectedHost() async throws {
+        let (runtime, dir) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        await runtime.launchRestore()
+        let bridge = try #require(runtime.bridge)
+        let hostId = try #require(runtime.selectedHostId)
+
+        // Stop the monitor first so we can observe selectHostInSwitcher
+        // restarting monitoring for the newly selected Host.
+        await bridge.stopHostMonitorAndWait()
+        #expect(!bridge.isHostMonitorActive)
+
+        await runtime.selectHostInSwitcher(hostId)
+
+        let active = await waitUntil { bridge.isHostMonitorActive }
+        #expect(active, "switching Host must start monitoring the selected Host")
+        #expect(runtime.selectedHostId == hostId)
+        #expect(bridge.sessionHostId == hostId)
+    }
+
     @Test("only an active, resumed, paired and unrevoked scene reconnects on a path change")
     func pathChangeReconnectsOnlyWhenAuthorized() async throws {
         let (runtime, dir) = try makeRuntime()
