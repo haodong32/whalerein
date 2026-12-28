@@ -194,6 +194,16 @@ for old, new in {
     'cleanup_interval: 30s': f'cleanup_interval: {cleanup}',
     'presign_ttl: 10m': f'presign_ttl: {presign}',
     'upload_timeout: 2m': f'upload_timeout: {upload_timeout}',
+    # The 32 MiB boundary fixture must fit one logical transport envelope: the
+    # Host reserves the ciphertext length (plaintext plus STREAM framing), so the
+    # envelope has to grow with the object limit and reserved_bytes has to keep
+    # covering one envelope (the packaged default reserves 32 MiB, which is
+    # smaller than the framed 32 MiB fixture).
+    '  profile: default': (
+        '  profile: default'
+        f'\n  envelope_bytes: {max_object}'
+        f'\n  reserved_bytes: {2 * int(max_object)}'
+    ),
     'max_object_bytes: 16777216': f'max_object_bytes: {max_object}',
     'max_host_bytes: 268435456': 'max_host_bytes: 2147483648',
     'max_node_bytes: 1073741824': 'max_node_bytes: 4294967296',

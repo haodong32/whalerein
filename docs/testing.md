@@ -304,12 +304,10 @@ WHALEREIN_ACCEPTANCE_START_ACCESS='docker start whalerein-access' \
 - The attachment object E2E now runs locally with the local files backend:
   `./tests/e2e/attachment-cos/run.sh --backend files` passes all ten scenarios
   (baseline, image, restart, host_metrics, devices, limits, enospc, retention;
-  presign and multipart skip because they need S3/COS). On an Apple-silicon
-  macOS host the `limits` scenario is the exception: the 32 MiB download fails
-  with `attachment_transfer ... code=unavailable stage=download_open`, while
-  the other five executed scenarios pass, and the same failure reproduces at
-  base `9b6c30dc`, so treat that scenario as Linux/CI-only evidence there. Its
-  investigation fixed
+  presign and multipart skip because they need S3/COS). The `limits` fixture
+  renders a transport envelope and reserved budget that cover the framed 32 MiB
+  ciphertext, so the boundary is exercised end to end instead of failing the
+  Access envelope check. Its investigation fixed
   the config-example rewriting, the WebSocket probe subprotocol and a real
   device-presence gap: Access now lets a granted Host follow
   `presence/device/{id}` and the Host releases that device's channels on the
