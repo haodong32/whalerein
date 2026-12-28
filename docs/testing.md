@@ -124,12 +124,17 @@ builds still run there, while only the listed platforms run tests and coverage.
     Golden simulator (`4B73584A-4700-43A6-A18B-FEEB5564FAA4`). `assertSnapshotAlert`
     does not capture the alert's Liquid-Glass card and `assertSnapshotSheet` does
     not model full sheet chrome; see [ios.md](ios.md#golden-snapshot-tests) for
-    the known pre-existing baseline failures. On the 2026-12-26 Golden baseline
-    the full verify reports **307 cases / 306 comparisons / 298 passed / 9 known
-    failures**; recent additions include the expanded-island content,
-    permission-prompt AX5 and notification-settings largefont goldens. The AX5
-    prompt render is pinned by a fixture-level `dynamicTypeSize` override and an
-    `-ax5` state suffix because the shared `largefont` variant pins AX3.
+    the refresh history and the remaining documented gaps. After the
+    2026-12-28 golden refresh on the reference host's iOS 27.3 (build 24C64) /
+    Xcode 27.3 (27C47) toolchain, the full verify reports **310 cases, 310
+    passed**: the 67 baselines that predated that runtime were re-recorded
+    after visual review showed only text/material/gradient rendering drift, and
+    the diagnostics loading frame is pinned by a Debug-only
+    `DiagnosticsModel.captureOverride` seam instead of racing its capture.
+    Recent additions include the expanded-island content, permission-prompt AX5
+    and notification-settings largefont goldens. The AX5 prompt render is pinned
+    by a fixture-level `dynamicTypeSize` override and an `-ax5` state suffix
+    because the shared `largefont` variant pins AX3.
   - **Hub**: `./repo test hub-snapshot [--record] [--only TEXT]` runs Playwright +
     `pngjs` against Vite `hub-fixtures` with frozen clock/locale/animations across
     `hub-01-settings` … `hub-04-enroll-modal` (`desktop_light`, `desktop_dark`,

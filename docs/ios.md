@@ -280,22 +280,29 @@ overlap the rows behind it while production renders the alert normally;
 `assertSnapshotSheet` does not model full sheet chrome, and an autofocused
 medium-detent sheet can expand during capture.
 
-On the Golden baseline, the full verify run during the 2026-12-26 patrol reports
-**307 cases / 306 comparisons, 298 passed / 9 known failures**:
-`07-settings/sheet/diagnostics/idle-loading__iphone_light` embeds the live Core
-revision, `05-composer-controls/sheet/pending-queue-edit/editing__iphone_light`
-hits the medium-sheet capture limit, and 7 pre-`#187` composer-area goldens
-remain (`composer-options` active-models-efforts dark and largefont, four
-conversation screens, `session-create/agent-selection`). Do not re-record these
-during a regression-freeze run; they need a separate golden-refresh pass after
-a pinned Core-revision seam and a stable sheet capture exist. Earlier in the
-same patrol the run reported 303 cases / 302 comparisons with 20 failures (the
-same 9 known plus 11 legitimate `#191` drift); the patrol reviewed and
-re-recorded those 11 stale baselines (the 8 `07-settings` screens that gained
-the Notifications & Live Activity row, the `sign-out-cloud` confirmation
-background and the two `state-gallery` frames that lacked device chrome), added
-the `notification-permission-prompt`
-`default__iphone_light_largefont` baseline, and later added three more goldens:
+The full verify run during the 2026-12-26 patrol reported 307 cases / 306
+comparisons, 298 passed / 9 known failures. The 2026-12-28 golden refresh
+resolved them: the baselines were re-recorded on the reference host's iOS 27.3
+(build 24C64) / Xcode 27.3 (27C47) toolchain after visual review showed only
+text antialiasing, Liquid-Glass material and dark-mode background-gradient
+drift, and the full verify now reports **310 cases, 310 passed** in consecutive
+runs. The refresh re-recorded 79 baselines plus the diagnostics loading frame.
+`05-composer-controls/sheet/pending-queue-edit/editing__iphone_light` captures
+the expanded medium sheet, and
+`07-settings/sheet/diagnostics/idle-loading__iphone_light` is pinned by the
+Debug-only `DiagnosticsModel.captureOverride` seam that holds the sheet's
+initial load open instead of racing it. The loaded diagnostics frame still
+embeds the live `source:<fingerprint>` Core revision, so it remains a
+documented gap until an app-level seam can inject the Core version. A
+regression-freeze run must still not absorb layout drift: re-record only during
+an explicit refresh pass with visual review. Earlier in the 2026-12-26 patrol
+the run reported 303 cases / 302 comparisons with 20 failures (the same 9 known
+plus 11 legitimate `#191` drift); the patrol reviewed and re-recorded those 11
+stale baselines (the 8 `07-settings` screens that gained the Notifications &
+Live Activity row, the `sign-out-cloud` confirmation background and the two
+`state-gallery` frames that lacked device chrome), added the
+`notification-permission-prompt` `default__iphone_light_largefont` baseline, and
+later added three more goldens:
 `live-activity-island-expanded-content/awaiting-approval__iphone_light_largefont`,
 `notification-permission-prompt/default-ax5__iphone_light_largefont` (AX5 is
 pinned by a fixture-level `dynamicTypeSize` override with an `-ax5` state
