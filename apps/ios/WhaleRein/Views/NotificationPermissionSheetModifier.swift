@@ -31,7 +31,7 @@ struct NotificationPermissionSheetModifier: ViewModifier {
             NotificationPermissionPromptView(
                 onAllow: {
                     runtime.notifications.actions.requestAuthorization()
-                    runtime.notifications.dismissPermissionPrompt()
+                    runtime.notifications.dismissPermissionPrompt(recordBackoff: false)
                 },
                 onNotNow: {
                     runtime.notifications.dismissPermissionPrompt()

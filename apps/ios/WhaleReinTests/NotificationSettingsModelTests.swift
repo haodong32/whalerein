@@ -17,6 +17,7 @@ final class NotificationSettingsModelTests: XCTestCase {
     private var authorizationStatus: UNAuthorizationStatus = .authorized
     private var liveActivitiesEnabled = true
     private var liveActivitiesSupported = true
+    private var now = Date(timeIntervalSince1970: 1_700_000_000)
     private var model: NotificationSettingsModel!
 
     override func setUp() {
@@ -31,6 +32,7 @@ final class NotificationSettingsModelTests: XCTestCase {
         authorizationStatus = .authorized
         liveActivitiesEnabled = true
         liveActivitiesSupported = true
+        now = Date(timeIntervalSince1970: 1_700_000_000)
         model = makeModel()
     }
 
@@ -53,7 +55,8 @@ final class NotificationSettingsModelTests: XCTestCase {
             liveActivitiesSystemEnabled: { [unowned self] in self.liveActivitiesEnabled },
             liveActivitiesSupported: { [unowned self] in self.liveActivitiesSupported },
             openSystemSettings: { [unowned self] in self.openSystemSettingsCount += 1 },
-            onChange: { [unowned self] in self.onChangeCount += 1 }
+            onChange: { [unowned self] in self.onChangeCount += 1 },
+            clock: { [unowned self] in self.now }
         ))
     }
 
@@ -276,5 +279,55 @@ final class NotificationSettingsModelTests: XCTestCase {
         preferences.hasRequestedAuthorization = true
         model.offerPermissionPromptIfNeeded()
         XCTAssertFalse(model.showsPermissionPrompt)
+    }
+
+    func testDismissingPromptAppliesProgressiveBackoffAndNeverDoubleCounts() {
+        let expectedIntervals: [TimeInterval] = [
+            24 * 3600,
+            3 * 24 * 3600,
+            7 * 24 * 3600,
+            30 * 24 * 3600,
+            30 * 24 * 3600,
+        ]
+
+        for (index, interval) in expectedIntervals.enumerated() {
+            model.offerPermissionPromptIfNeeded()
+            XCTAssertTrue(model.showsPermissionPrompt, "should show on attempt \(index + 1)")
+
+            // Calling dismiss twice (e.g. "Not Now" button + SwiftUI sheet onDismiss)
+            // must only record one dismissal.
+            model.dismissPermissionPrompt()
+            model.dismissPermissionPrompt()
+            XCTAssertEqual(preferences.permissionPromptDismissCount, index + 1)
+
+            // Immediately and just before cooldown expiry: must NOT re-prompt.
+            model.offerPermissionPromptIfNeeded()
+            XCTAssertFalse(model.showsPermissionPrompt)
+
+            now = now.addingTimeInterval(interval - 1)
+            model.offerPermissionPromptIfNeeded()
+            XCTAssertFalse(model.showsPermissionPrompt)
+
+            // Once cooldown expires: eligible again.
+            now = now.addingTimeInterval(1)
+        }
+    }
+
+    func testRefreshSyncsSystemAuthorizedStatusAndSuppressesPrompt() async {
+        authorizationStatus = .authorized
+        await model.refresh()
+
+        XCTAssertTrue(preferences.hasRequestedAuthorization)
+        model.offerPermissionPromptIfNeeded()
+        XCTAssertFalse(model.showsPermissionPrompt)
+    }
+
+    func testAllowDismissalDoesNotRecordBackoff() {
+        model.offerPermissionPromptIfNeeded()
+        XCTAssertTrue(model.showsPermissionPrompt)
+
+        model.dismissPermissionPrompt(recordBackoff: false)
+        XCTAssertEqual(preferences.permissionPromptDismissCount, 0)
+        XCTAssertEqual(preferences.permissionPromptNextEligibleAt, 0)
     }
 }

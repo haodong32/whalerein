@@ -25,6 +25,10 @@ use crate::app_state::stores::op_fence::{OpFence, OpToken};
 #[derive(Default)]
 pub(crate) struct SessionListStore {
     revision: u64,
+    /// Monotone counter incremented only when authoritative backend row data
+    /// lands (`apply_page`, `sync_live_status`, `upsert_row`), independent of
+    /// local UI transitions like `begin_load` or filter/search edits.
+    data_generation: u64,
     load: OpFence,
     more: OpFence,
     host_id: String,
@@ -63,6 +67,10 @@ pub(crate) struct SessionListStore {
 impl SessionListStore {
     pub(crate) fn revision(&self) -> u64 {
         self.revision
+    }
+
+    pub(crate) fn data_generation(&self) -> u64 {
+        self.data_generation
     }
 
     fn bump(&mut self) {
@@ -500,6 +508,7 @@ impl SessionListStore {
         } else {
             SessionListDisplayState::Content
         };
+        self.data_generation += 1;
         self.bump();
     }
 
@@ -635,6 +644,7 @@ impl SessionListStore {
             })
             .unwrap_or(false);
         if changed {
+            self.data_generation += 1;
             self.bump();
         }
     }
@@ -650,6 +660,7 @@ impl SessionListStore {
         } else {
             SessionListDisplayState::Content
         };
+        self.data_generation += 1;
         self.bump();
     }
 
@@ -832,6 +843,7 @@ impl SessionListStore {
         }
         let window = self.rows.clone();
         self.remember_rows(&window);
+        self.data_generation += 1;
         self.bump();
     }
 
