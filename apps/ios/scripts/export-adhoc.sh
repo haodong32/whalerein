@@ -350,7 +350,9 @@ print(json.dumps(metadata, indent=2))
 PY
 
 if [[ "${KEEP_ARCHIVE}" == "1" && "${ARCHIVE_PATH}" == "${WORK_TMP}"/* ]]; then
-  mv -f "${ARCHIVE_PATH}" "${OUTPUT_DIR}/WhaleRein-${CHANNEL}.xcarchive"
+  FINAL_ARCHIVE="${OUTPUT_DIR}/WhaleRein-${CHANNEL}.xcarchive"
+  rm -rf -- "${FINAL_ARCHIVE}"
+  mv -f "${ARCHIVE_PATH}" "${FINAL_ARCHIVE}"
 fi
 
 echo "==> Exported ${FINAL_IPA}"

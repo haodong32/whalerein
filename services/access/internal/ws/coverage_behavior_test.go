@@ -853,7 +853,7 @@ func TestAccessReadyAdvertisementIsBoundedAndDeduplicated(t *testing.T) {
 
 	// Readiness work is refused after shutdown.
 	server.ShutdownRelay()
-	if server.startReadinessWork(time.Second, func(context.Context) {}) {
+	if server.startReadinessWork(readyWorkKey{hostID: "h", kind: "ready"}, time.Second, func(context.Context) {}) {
 		t.Fatal("readiness work started after shutdown")
 	}
 }

@@ -78,6 +78,17 @@ def test_unregistered_change_reports_a_note():
     ]
 
 
+def test_platform_and_local_stack_changes_get_actionable_instructions():
+    ios = suggest.suggest(ROOT, ["apps/ios/WhaleRein/App/WhaleReinApp.swift"])
+    assert not any("No registered project is affected" in note for note in ios["notes"])
+    assert any("./repo test ios-unit" in note for note in ios["notes"])
+
+    stack = suggest.suggest(ROOT, ["tools/ios-stack/ios_stack.py"])
+    assert stack["projects"] == ["repo"]
+    assert "./repo test repo --coverage" in stack["final"]
+    assert not any("No registered project is affected" in note for note in stack["notes"])
+
+
 def test_working_paths_include_committed_staged_and_untracked(tmp_path):
     def git(*args):
         subprocess.run(

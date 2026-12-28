@@ -1064,6 +1064,9 @@ impl Scanner<'_> {
             b'[' => match self.find_close("\\]", end) {
                 Some(close) => {
                     let inner = self.source[index + 2..close].trim();
+                    if inner.is_empty() {
+                        return false;
+                    }
                     self.out.push_str("$$");
                     self.out.push_str(inner);
                     self.out.push_str("$$");
@@ -2196,6 +2199,20 @@ mod tests {
                 work <= source.len() * 8,
                 "closer search scanned {work} bytes for {} bytes of input",
                 source.len()
+            );
+        }
+    }
+
+    #[test]
+    fn empty_latex_delimiters_remain_literal_text() {
+        // The inline branch already refuses an empty body; display delimiters
+        // must degrade to literal text too instead of emitting an empty `$$$$`
+        // math block. Whitespace-only content follows the same rule.
+        for source in [r"\[\]", r"\[  \]", "\\[\n \t \\]", r"\(\)", r"\(  \)"] {
+            assert_eq!(
+                preprocess_text(source),
+                source,
+                "empty LaTeX delimiter {source:?} must stay literal"
             );
         }
     }

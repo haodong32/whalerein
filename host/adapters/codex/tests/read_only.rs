@@ -241,3 +241,44 @@ async fn read_only_history_falls_back_to_thread_read_without_experimental_list()
     assert!(ro.messages.iter().any(|message| message.text == "seed"));
     assert_eq!(rw.head_cursor, ro.head_cursor);
 }
+
+/// A read-only polling watch reports one reset when its app-server source goes
+/// away and then closes its stream. Keeping the sender alive forever made the
+/// Hub keep the watch permit for a dead source.
+#[tokio::test]
+async fn read_only_watch_reports_reset_and_closes_after_source_disconnect() {
+    let _serial = ENV_LOCK.lock().await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = FakeStore::new(directory.path().join("codex-home"));
+    std::fs::create_dir_all(&store.home).unwrap();
+    let server = FakeServer::start(Arc::clone(&store)).await;
+    let binary = fake_binary(directory.path());
+    let read_only = local_read_only(&store, &server, &binary).await;
+    let thread = store.seed_thread("/tmp/project", "seed").await;
+    let mut watch = read_only
+        .watch(
+            &NativeSessionId(thread),
+            Interests {
+                conversation: true,
+                questions: false,
+                approvals: false,
+            },
+        )
+        .await
+        .expect("open read-only watch");
+
+    server.force_disconnect().await;
+    let reset = tokio::time::timeout(Duration::from_secs(9), watch.events.recv())
+        .await
+        .expect("read-only poll must notice the disconnect")
+        .expect("watch stream must yield the reset before closing");
+    assert!(
+        matches!(reset, SourceEvent::HistoryReset { .. }),
+        "expected a history reset for the disconnected source, got {reset:?}"
+    );
+    let closed = tokio::time::timeout(Duration::from_secs(2), watch.events.recv()).await;
+    assert!(
+        matches!(closed, Ok(None)),
+        "read-only watch stream stayed open after reporting source disconnect: {closed:?}"
+    );
+}

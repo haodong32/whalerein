@@ -1564,3 +1564,54 @@ async fn remote_watch_busy_is_not_retried_by_permit_wait() {
         "remote Busy rejection must not be retried by the local permit-wait loop"
     );
 }
+
+#[tokio::test]
+async fn permit_wait_revalidates_target_after_uncheck_and_does_not_open_watch() {
+    let (hub, router, mut device) = fixture_with_limits(crate::IsolationConfig {
+        max_watches_per_instance: 1,
+        ..Default::default()
+    })
+    .await;
+    let _adapter = attach_shared(&hub, "reg-revalidate").await;
+    let agent_id = hub.alert_targets().expect("targets")[0].instance.clone();
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+
+    let session_id = crate::types::PublicSessionId::from_hex(&session).expect("session id");
+    let device_id = crate::types::DeviceId::parse(device.id.clone()).expect("device id");
+
+    // Hold the only watch permit for this instance.
+    let first_watch = hub
+        .watch(&device_id, &session_id)
+        .await
+        .expect("first watch holds permit");
+
+    // Start a second watch that must wait for the local permit.
+    let hub_wait = std::sync::Arc::clone(&hub);
+    let device_wait = device_id.clone();
+    let session_wait = session_id.clone();
+    let waiter = tokio::spawn(async move {
+        hub_wait
+            .watch_with_permit_wait(&device_wait, &session_wait)
+            .await
+    });
+
+    // Give the waiter a moment to enter the permit-wait loop, then uncheck the
+    // instance and release the first watch permit.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    hub.set_checked(&agent_id, false).expect("uncheck instance");
+    drop(first_watch);
+
+    let err = waiter
+        .await
+        .expect("join waiter")
+        .err()
+        .expect("waiter must reject after instance is unchecked");
+    assert!(
+        matches!(
+            err,
+            crate::HubError::NotChecked | crate::HubError::StaleTarget
+        ),
+        "expected NotChecked or StaleTarget after uncheck during permit wait, got {err:?}"
+    );
+}

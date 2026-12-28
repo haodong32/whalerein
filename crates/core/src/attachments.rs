@@ -567,31 +567,23 @@ fn is_reserved_name(name: &str) -> bool {
         .unwrap_or(name)
         .trim()
         .to_ascii_uppercase();
-    matches!(
+    if matches!(
         stem.as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    )
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    // Windows reserves COM1..COM9 and LPT1..LPT9, including their
+    // superscript-digit aliases (COM¹..COM³, LPT¹..LPT³).
+    for prefix in ["COM", "LPT"] {
+        if let Some(suffix) = stem.strip_prefix(prefix) {
+            return matches!(
+                suffix,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            );
+        }
+    }
+    false
 }
 
 /// Resolve the safe local filename a download uses when the caller supplies no

@@ -472,7 +472,7 @@ impl PairingFailure {
     pub fn from_wire(code: &str) -> Self {
         match code {
             "invitation_empty" => Self::Empty,
-            "invitation_malformed" => Self::Malformed,
+            "invitation_malformed" | "invitation_invalid" => Self::Malformed,
             "invitation_unsupported_scheme" => Self::UnsupportedScheme,
             "invitation_invalid_access_url" => Self::InvalidAccessUrl,
             "invitation_missing_token" => Self::MissingToken,

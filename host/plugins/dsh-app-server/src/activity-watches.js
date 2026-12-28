@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 
 import { ERROR, rpcError } from './constants.js'
+import { isTopLevelSession } from './session-origin.js'
 import { requiredString } from './session-values.js'
 
 const MAX_ACTIVITY_WATCHES_PER_CLIENT = 4
@@ -8,11 +9,6 @@ const MAX_ACTIVITY_WATCHES_PER_CLIENT = 4
 function turnEndCommitted(data) {
   const kind = data?.reason?.kind
   return kind === 'completed' || kind === 'max-tokens'
-}
-
-function isTopLevelSession(session) {
-  const origin = session?.header?.origin
-  return origin !== 'subagent' && origin !== 'side'
 }
 
 /**

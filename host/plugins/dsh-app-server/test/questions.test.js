@@ -542,9 +542,15 @@ test('DSH 0.3 AgentRegistry without roots() captures root questions and skips su
     session: { id: 'child-session', header: { origin: 'subagent' } },
     inbox: { nextTurn: [], nextStep: [] },
   }
+  const sideAgent = {
+    id: 'side-session',
+    session: { id: 'side-session', header: { origin: 'side' } },
+    inbox: { nextTurn: [], nextStep: [] },
+  }
   const live = new Map([
     [rootAgent.id, rootAgent],
     [childAgent.id, childAgent],
+    [sideAgent.id, sideAgent],
   ])
   const listeners = new Map()
   const services = {
@@ -590,6 +596,16 @@ test('DSH 0.3 AgentRegistry without roots() captures root questions and skips su
   assert.equal(subagentPassedThrough, true)
   assert.deepEqual(subagentResult, answer)
 
+  // Side conversations are surfaced through their source Session, never as
+  // answerable top-level questions, even when DSH lacks agents.roots().
+  let sideNextCalled = false
+  const sidePending = handler(
+    { agent: sideAgent, questions, signal: new AbortController().signal },
+    async () => { sideNextCalled = true; return new Promise(() => {}) },
+  )
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(sideNextCalled, true, 'side conversation request passes to next()')
+
   // Root agent requests are captured and visible in both session-scoped and aggregate lists.
   const pending = handler(
     { agent: rootAgent, questions, signal: new AbortController().signal },
@@ -598,9 +614,12 @@ test('DSH 0.3 AgentRegistry without roots() captures root questions and skips su
   const aggregate = await app.methods['question.list']({}, client)
   assert.equal(aggregate.items.length, 1)
   assert.equal(aggregate.items[0].session_id, 'root-session')
+  const sideList = await app.methods['question.list']({ session_id: 'side-session' }, client)
+  assert.deepEqual(sideList.items, [], 'side-session questions are not answerable or listed')
   const [item] = aggregate.items
   assert.deepEqual(await app.methods['question.answer']({ ...item, answer }, client), { outcome: 'confirmed' })
   assert.deepEqual(await pending, answer)
+  void sidePending
   app.close()
 })
 

@@ -89,10 +89,8 @@ def plan(root: Path, paths: list[str]) -> dict:
     shared = ids - {ANDROID_STATE}
     selected = set()
     for path in paths:
-        if path.endswith(".md") or path.startswith(
-            ("docs/", ".local-docs/", "apps/ios/", "tools/ios-stack/")
-        ):
-            # The iOS application and its local stack have their own macOS workflow.
+        if path.endswith(".md") or path.startswith(("docs/", ".local-docs/", "apps/ios/")):
+            # The iOS application has its own macOS workflow.
             continue
         owners = {
             p["id"]
@@ -111,6 +109,11 @@ def plan(root: Path, paths: list[str]) -> dict:
             pass
         elif path.startswith("contracts/client-environment/"):
             owners.add("core")
+        elif path.startswith("tools/ios-stack/"):
+            # The local iOS stack tooling and its unit tests live under the
+            # repository tool's Python project, so its changes must select
+            # `repo` rather than skipping validation as an iOS app change.
+            owners.add("repo")
         elif path.startswith(("proto/", "tests/fixtures/")):
             owners |= shared
         elif path in ("Cargo.toml", "Cargo.lock"):

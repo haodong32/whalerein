@@ -1181,11 +1181,17 @@ impl crate::AgentConnection for CodexConnection {
         let mut cursor = baseline.clone();
         let (sender, events) = mpsc::channel(256);
         let session = session.clone();
+        let rpc = Arc::clone(&self.rpc);
         tokio::spawn(async move {
             loop {
                 let event = tokio::select! {
                     event = receiver.recv() => event,
                     _ = sender.closed() => break,
+                    // The broadcast channel belongs to this connection, not
+                    // the RPC. Close the watch when the native App Server
+                    // exits so a held adapter Arc cannot keep the Hub's watch
+                    // and permit alive on a dead source.
+                    _ = rpc.wait_closed() => break,
                 };
                 match event {
                     Ok(mut event) => {

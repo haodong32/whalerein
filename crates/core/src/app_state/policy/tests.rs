@@ -1173,6 +1173,24 @@ fn rejects_an_unparseable_expiry() {
 }
 
 #[test]
+fn rejects_non_finite_fractional_or_overflowing_expiry() {
+    // `exp` is an integer Unix-seconds deadline. A float parser would accept
+    // non-finite values (`inf` saturates to `i64::MAX`, never expiring) and
+    // silently truncate fractions, turning malformed invitations into live or
+    // misclassified ones.
+    for expiry in ["inf", "infinity", "NaN", "1e309", "1800000000.5", "+-1"] {
+        let link = format!(
+            "whalerein://pair?access=https%3A%2F%2Fhost.example&token=abcdefgh12345&exp={expiry}"
+        );
+        assert_eq!(
+            parse_invitation(&link, INVITATION_NOW_MS),
+            Err(PairingFailure::Malformed),
+            "exp={expiry:?} must be rejected as malformed"
+        );
+    }
+}
+
+#[test]
 fn query_lookup_is_first_wins() {
     let invitation = parse_invitation(
         "whalerein://pair?access=https%3A%2F%2Ffirst.example&access=https%3A%2F%2Fsecond.example&token=firsttoken123&token=secondtoken456&host=first-host&host=second-host",
