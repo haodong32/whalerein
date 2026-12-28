@@ -1146,10 +1146,15 @@ impl HostConnection {
                             // Interrupt active conversation/live subscribers
                             // immediately when the Hub goes offline so an open
                             // conversation does not stay stuck in `live` until
-                            // a watch timeout; the relay socket stays open to
-                            // auto-reconnect when presence recovers.
-                            if !online && was_connected {
-                                owner.interrupt_subscribers(|| CoreError::HostOffline);
+                            // a watch timeout, and clear the cached Noise
+                            // channel generation so a restarted Hub gets a
+                            // fresh handshake on the first try when presence
+                            // recovers. The relay socket itself stays open.
+                            if !online {
+                                owner.channel_generation.store(0, Ordering::SeqCst);
+                                if was_connected {
+                                    owner.interrupt_subscribers(|| CoreError::HostOffline);
+                                }
                             }
                         }
                         WsConnectionEvent::Disconnected => {

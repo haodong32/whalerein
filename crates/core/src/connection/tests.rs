@@ -1034,6 +1034,10 @@ async fn upgrade_offline_host_header_projects_offline_without_flashing_connected
 #[tokio::test]
 async fn host_presence_offline_interrupts_active_subscribers() {
     let (connection, relay) = presence_connection().await;
+    connection
+        .channel_generation
+        .store(connection.generation(), Ordering::SeqCst);
+    assert_eq!(connection.channel_generation(), connection.generation());
     let (parts, _guard) = connection.subscribe();
 
     relay.publish_presence("host-1", false, true);
@@ -1053,6 +1057,11 @@ async fn host_presence_offline_interrupts_active_subscribers() {
     assert!(
         matches!(error, Some(CoreError::HostOffline)),
         "expected HostOffline interruption, got {error:?}"
+    );
+    assert_eq!(
+        connection.channel_generation(),
+        0,
+        "offline presence must invalidate the cached Noise channel generation before Hub restart"
     );
     assert_eq!(
         relay.connections(),
