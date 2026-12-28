@@ -2483,6 +2483,7 @@ mod tests {
             tick: Duration::from_secs(3600),
             running_throttle: Duration::from_secs(15),
             query_timeout: Duration::from_secs(1),
+            ..Default::default()
         });
         assert!(
             router.fixture_retain_session_alerts(2),

@@ -10,14 +10,17 @@
 //! actionable approvals > answerable questions > running > failed > completed,
 //! and an idle session emits nothing.
 //!
-//! `running` is transition-only (one signal per phase change; no periodic
-//! heartbeat): entering `running` again within 15 seconds of the last `running`
-//! emission is coalesced, except a withdrawal after an attention phase, which
-//! is always sent. Attention and terminal transitions are sent immediately,
-//! including the transition that withdraws an alert after a desktop user
-//! resolves the pending approval or question. Because approvals and questions
-//! also end by their own TTL without a native event, the detector keeps
-//! refreshing the pending inventory while attention is pending (and after a
+//! `running` is emitted on a phase change, plus one low-frequency keepalive
+//! while a turn keeps running (25 minutes, below the one-hour Live Activity
+//! stale window) so a long turn does not stop refreshing the device card.
+//! Entering `running` again within 15 seconds of the last `running` emission is
+//! coalesced, except a withdrawal after an attention phase, which is always
+//! sent; the keepalive refreshes the same emission clock and is best effort
+//! (never retained for replay). Attention and terminal transitions are sent
+//! immediately, including the transition that withdraws an alert after a
+//! desktop user resolves the pending approval or question. Because approvals
+//! and questions also end by their own TTL without a native event, the detector
+//! keeps refreshing the pending inventory while attention is pending (and after a
 //! failed inventory read), so an expiry or a recovered read still advances the
 //! derived phase. The refresh runs on the monitor tick (`DEFAULT_TICK`, 1 s):
 //! each pending session issues its approval/question inventory reads once per
@@ -75,6 +78,13 @@ pub(crate) const ALERT_EVENT_DOMAIN: &str = "whalerein/push-event/v1";
 pub(crate) const TRUNCATED_HEX_LEN: usize = 32;
 /// Coalescing window of the `running` phase, per session.
 pub(crate) const RUNNING_THROTTLE: Duration = Duration::from_secs(15);
+/// Low-frequency keepalive of the `running` phase, per session.
+///
+/// A continuous turn never changes phase again, so without a keepalive the
+/// announced `running` phase would age out of the device Live Activity stale
+/// window (one hour). The interval stays below that window, travels on the
+/// existing monitor tick, and issues no adapter RPC.
+pub(crate) const RUNNING_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(25 * 60);
 /// How often the monitor reconciles its watch set with the live session set and
 /// each watch refreshes time-bounded attention inventory.
 pub(crate) const DEFAULT_TICK: Duration = Duration::from_secs(1);
@@ -214,6 +224,21 @@ impl PendingAlerts {
         }
     }
 
+    /// Hand one best-effort keepalive to the outbox without ever retaining it.
+    ///
+    /// A keepalive is only useful while it is fresh, so it is dropped when the
+    /// queue is closed, when a real transition is still retained ahead of it, or
+    /// when the outbox refuses it. It never enters the retention queue: retaining
+    /// it would push an approval or terminal transition out of the bounded buffer
+    /// and replay a stale heartbeat after the reconnect.
+    fn deliver_best_effort(&self, outbox: &Outbox, signal: SessionAlertSignal) {
+        let queue = self.lock_queue();
+        if queue.closed || !queue.signals.is_empty() {
+            return;
+        }
+        let _ = outbox.send(super::Outbound::SessionAlert { signal });
+    }
+
     /// Close the queue and drain every retained transition for graceful
     /// shutdown. Returns how many alerts were discarded; the caller records the
     /// single bounded shutdown disposition. Once closed, later observations are
@@ -320,6 +345,7 @@ pub(crate) struct AlertInputs {
 pub(crate) struct SessionAlertTracker {
     route_key: String,
     throttle: Duration,
+    heartbeat: Duration,
     approvals: u32,
     questions: u32,
     running: bool,
@@ -335,10 +361,15 @@ pub(crate) struct SessionAlertTracker {
 }
 
 impl SessionAlertTracker {
-    pub(crate) fn new(route_key: impl Into<String>, throttle: Duration) -> Self {
+    pub(crate) fn new(
+        route_key: impl Into<String>,
+        throttle: Duration,
+        heartbeat: Duration,
+    ) -> Self {
         Self {
             route_key: route_key.into(),
             throttle,
+            heartbeat,
             approvals: 0,
             questions: 0,
             running: false,
@@ -367,6 +398,18 @@ impl SessionAlertTracker {
         self.questions = inputs.questions;
         self.running = inputs.running;
         self.phase = self.derive();
+    }
+
+    /// Install the watch-opening inventory at `now` without raising an alert.
+    ///
+    /// A session that is already running when the detector attaches records the
+    /// keepalive clock as well, so attaching never immediately emits a heartbeat
+    /// for a turn that was already announced by the pre-attach baseline.
+    pub(crate) fn baseline_at(&mut self, inputs: AlertInputs, now: Instant) {
+        self.baseline(inputs);
+        if self.phase == Some(AlertPhase::Running) {
+            self.last_running_emit = Some(now);
+        }
     }
 
     /// Replace the approval/question counts after an inventory refresh.
@@ -473,6 +516,46 @@ impl SessionAlertTracker {
             relay_version: relay_version(),
         })
     }
+
+    /// Derive the low-frequency `running` keepalive that is due, if any.
+    ///
+    /// The keepalive only refreshes an already announced `running` phase: it is
+    /// due when that phase is still running with no approval or question able to
+    /// replace it, the configured interval is non-zero, and at least that
+    /// interval has elapsed since the last `running` emission. A missing
+    /// emission instant is due because [`Self::baseline_at`] records it whenever
+    /// the opening snapshot is already running, so `None` only means no
+    /// `running` phase has been announced yet. On emission the same clock
+    /// `observe` uses is refreshed and the shared sequence advances, so the
+    /// keepalive carries a fresh transition id without repeating the previous
+    /// phase signal.
+    pub(crate) fn heartbeat(&mut self, now: Instant, now_ms: i64) -> Option<SessionAlertSignal> {
+        if self.phase != Some(AlertPhase::Running)
+            || !self.running
+            || self.heartbeat.is_zero()
+            || self.has_pending_attention()
+        {
+            return None;
+        }
+        if self
+            .last_running_emit
+            .is_some_and(|last| now.saturating_duration_since(last) < self.heartbeat)
+        {
+            return None;
+        }
+        self.last_running_emit = Some(now);
+        let sequence = self.sequence;
+        self.sequence = self.sequence.wrapping_add(1);
+        Some(SessionAlertSignal {
+            host_id: String::new(),
+            route_key: self.route_key.clone(),
+            event_id: alert_event_id(&self.route_key, AlertPhase::Running, now_ms, sequence),
+            phase: AlertPhase::Running.wire_value(),
+            pending_count: 0,
+            timestamp_unix_ms: now_ms,
+            relay_version: relay_version(),
+        })
+    }
 }
 
 /// Configuration of the background monitor. Tests use shorter intervals.
@@ -483,6 +566,8 @@ pub struct SessionAlertConfig {
     pub tick: Duration,
     /// Per-session `running` coalescing window.
     pub running_throttle: Duration,
+    /// Per-session low-frequency keepalive of a continuously running turn.
+    pub running_heartbeat: Duration,
     /// Bound on one adapter inventory read.
     pub query_timeout: Duration,
 }
@@ -492,6 +577,7 @@ impl Default for SessionAlertConfig {
         Self {
             tick: DEFAULT_TICK,
             running_throttle: RUNNING_THROTTLE,
+            running_heartbeat: RUNNING_HEARTBEAT_INTERVAL,
             query_timeout: QUERY_TIMEOUT,
         }
     }
@@ -823,6 +909,7 @@ async fn run_activity_stream_monitor(
                 tracker: SessionAlertTracker::new(
                     session_route_key(&fingerprint, &target.session_public),
                     config.running_throttle,
+                    config.running_heartbeat,
                 ),
                 refresh_due: false,
                 needs_baseline: false,
@@ -836,8 +923,11 @@ async fn run_activity_stream_monitor(
     let mut baseline_retry_multiplier = 1u32;
     let mut next_baseline_retry = Instant::now();
     if let Some(baseline) = read_instance_alert_baseline(&attached, config.query_timeout).await {
+        let now = Instant::now();
         for (native_id, state) in &mut tracked {
-            state.tracker.baseline(baseline.inputs_for(native_id));
+            state
+                .tracker
+                .baseline_at(baseline.inputs_for(native_id), now);
         }
         baseline_installed = true;
     } else {
@@ -867,6 +957,7 @@ async fn run_activity_stream_monitor(
                                 tracker: SessionAlertTracker::new(
                                     session_route_key(&fingerprint, &target.session_public),
                                     config.running_throttle,
+                                    config.running_heartbeat,
                                 ),
                                 refresh_due: false,
                                 needs_baseline: false,
@@ -884,7 +975,7 @@ async fn run_activity_stream_monitor(
                             read_alert_inputs(&attached, &native, config.query_timeout).await
                         {
                             if let Some(state) = tracked.get_mut(native_id) {
-                                state.tracker.baseline(inputs);
+                                state.tracker.baseline_at(inputs, Instant::now());
                             }
                         } else if let Some(state) = tracked.get_mut(native_id) {
                             state.needs_baseline = true;
@@ -892,9 +983,12 @@ async fn run_activity_stream_monitor(
                     } else if let Some(baseline) =
                         read_instance_alert_baseline(&attached, config.query_timeout).await
                     {
+                        let now = Instant::now();
                         for native_id in added {
                             if let Some(state) = tracked.get_mut(&native_id) {
-                                state.tracker.baseline(baseline.inputs_for(&native_id));
+                                state
+                                    .tracker
+                                    .baseline_at(baseline.inputs_for(&native_id), now);
                             }
                         }
                     } else {
@@ -1137,6 +1231,18 @@ async fn run_activity_stream_monitor(
                                 }
                             }
                         }
+                    }
+                }
+                // A continuously running turn never changes phase again, so the
+                // announced `running` phase would stop refreshing until the turn
+                // ends. The keepalive rides this same tick: it issues no adapter
+                // RPC and is best effort, so it is dropped rather than retained
+                // when the transport is gone or a real transition is waiting.
+                let now = Instant::now();
+                let now_ms = now_unix_ms();
+                for state in tracked.values_mut() {
+                    if let Some(signal) = state.tracker.heartbeat(now, now_ms) {
+                        publish_session_heartbeat(&outbox, &pending, &host_id, signal);
                     }
                 }
             }
@@ -1422,13 +1528,14 @@ async fn run_session_alert_watch(
     let mut tracker = SessionAlertTracker::new(
         session_route_key(&fingerprint, &target.session_public),
         config.running_throttle,
+        config.running_heartbeat,
     );
     // Whether the watch-opening inventory baseline has been installed. A failed
     // initial read leaves the tracker at its fabricated idle phase until the
     // tick retry succeeds.
     let mut baseline_installed = false;
     if let Some(inputs) = read_alert_inputs(&attached, &native, config.query_timeout).await {
-        tracker.baseline(inputs);
+        tracker.baseline_at(inputs, Instant::now());
         baseline_installed = true;
     }
     let mut events = stream.events;
@@ -1542,6 +1649,15 @@ async fn run_session_alert_watch(
                         None => None,
                     }
                 } else if !refresh_due && !tracker.has_pending_attention() {
+                    // A continuously running turn never changes phase again, so
+                    // the same tick carries its low-frequency keepalive. It is
+                    // best effort and never retained: a refused keepalive is
+                    // dropped instead of being replayed after a reconnect.
+                    let now = Instant::now();
+                    let now_ms = now_unix_ms();
+                    if let Some(signal) = tracker.heartbeat(now, now_ms) {
+                        publish_session_heartbeat(&outbox, &pending, &host_id, signal);
+                    }
                     continue;
                 } else {
                     // A failed event read left the phase unconfirmed, and
@@ -1606,7 +1722,7 @@ fn apply_recovered_inputs(
         tracker.set_counts(inputs.approvals, inputs.questions);
         tracker.observe(now, now_ms)
     } else {
-        tracker.baseline(inputs);
+        tracker.baseline_at(inputs, now);
         None
     }
 }
@@ -1748,6 +1864,33 @@ fn publish_session_alert(
     pending.deliver_or_retain(&outbox, signal);
 }
 
+/// Hand the low-frequency `running` keepalive to the connected transport.
+///
+/// A keepalive loses its purpose once stale, so it is best effort: it is
+/// dropped when no transport is connected, when a real transition is still
+/// retained ahead of it, or when the outbox refuses it. Unlike
+/// [`publish_session_alert`] it never enters the retention buffer and never
+/// counts as a dropped transition. Like every other transition signal it is
+/// stamped with the publishing Host identity, because Access validates
+/// `signal.host_id` against the verified Host principal and would reject an
+/// unstamped keepalive.
+fn publish_session_heartbeat(
+    outbox: &Arc<Mutex<Option<Outbox>>>,
+    pending: &PendingAlerts,
+    host_id: &str,
+    mut signal: SessionAlertSignal,
+) {
+    signal.host_id = host_id.to_owned();
+    let outbox = outbox
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let Some(outbox) = outbox else {
+        return;
+    };
+    pending.deliver_best_effort(&outbox, signal);
+}
+
 /// Deliver retained transitions to a replacement transport outbox in order.
 ///
 /// A signal that still cannot be enqueued stays at the front of the buffer for
@@ -1806,7 +1949,11 @@ mod tests {
 
     #[test]
     fn route_key_matches_the_client_core_derivation() {
-        let tracker = SessionAlertTracker::new("route-key-value", RUNNING_THROTTLE);
+        let tracker = SessionAlertTracker::new(
+            "route-key-value",
+            RUNNING_THROTTLE,
+            RUNNING_HEARTBEAT_INTERVAL,
+        );
         assert_eq!(tracker.route_key(), "route-key-value");
         let route = session_route_key("fingerprint-1", "session-1");
         assert_eq!(route.len(), 32);
@@ -1845,7 +1992,8 @@ mod tests {
     #[test]
     fn phase_priority_is_approvals_then_questions_then_running() {
         let now = Instant::now();
-        let mut tracker = SessionAlertTracker::new("route", RUNNING_THROTTLE);
+        let mut tracker =
+            SessionAlertTracker::new("route", RUNNING_THROTTLE, RUNNING_HEARTBEAT_INTERVAL);
         tracker.baseline(inputs(0, 0, false));
         assert_eq!(tracker.phase(), None);
 
@@ -1884,7 +2032,8 @@ mod tests {
     #[test]
     fn desktop_resolution_withdraws_attention_inside_the_throttle_window() {
         let now = Instant::now();
-        let mut tracker = SessionAlertTracker::new("route", RUNNING_THROTTLE);
+        let mut tracker =
+            SessionAlertTracker::new("route", RUNNING_THROTTLE, RUNNING_HEARTBEAT_INTERVAL);
         tracker.baseline(inputs(0, 0, false));
         tracker.note_running(true);
         assert!(tracker.observe(now, 1).is_some());
@@ -1907,7 +2056,8 @@ mod tests {
     #[test]
     fn running_is_coalesced_to_one_signal_per_window() {
         let now = Instant::now();
-        let mut tracker = SessionAlertTracker::new("route", Duration::from_secs(15));
+        let mut tracker =
+            SessionAlertTracker::new("route", Duration::from_secs(15), RUNNING_HEARTBEAT_INTERVAL);
         tracker.baseline(inputs(0, 0, false));
         tracker.note_running(true);
         assert!(tracker.observe(now, 1).is_some(), "first run heartbeat");
@@ -1944,9 +2094,124 @@ mod tests {
     }
 
     #[test]
+    fn running_heartbeat_is_not_due_before_the_configured_interval() {
+        let now = Instant::now();
+        let heartbeat = Duration::from_secs(300);
+        let mut tracker = SessionAlertTracker::new("route", RUNNING_THROTTLE, heartbeat);
+        tracker.baseline_at(inputs(0, 0, true), now);
+        assert_eq!(tracker.phase(), Some(AlertPhase::Running));
+        assert!(
+            tracker.heartbeat(now, 1).is_none(),
+            "a baseline that is already running must not emit a keepalive immediately"
+        );
+        assert!(
+            tracker
+                .heartbeat(now + heartbeat - Duration::from_millis(1), 2)
+                .is_none(),
+            "the keepalive is not due before the configured interval elapses"
+        );
+
+        // A running transition observed after the baseline arms the same clock,
+        // so its keepalive is not immediately due either.
+        let mut transitioned = SessionAlertTracker::new("route", RUNNING_THROTTLE, heartbeat);
+        transitioned.baseline_at(inputs(0, 0, false), now);
+        transitioned.note_running(true);
+        assert!(transitioned.observe(now, 3).is_some());
+        assert!(transitioned
+            .heartbeat(now + Duration::from_millis(10), 4)
+            .is_none());
+    }
+
+    #[test]
+    fn running_heartbeat_repeats_with_a_fresh_event_id_and_sequence() {
+        let now = Instant::now();
+        let heartbeat = Duration::from_secs(300);
+        let mut tracker = SessionAlertTracker::new("route", RUNNING_THROTTLE, heartbeat);
+        tracker.baseline_at(inputs(0, 0, true), now);
+        let route_key = tracker.route_key().to_owned();
+
+        let first = tracker
+            .heartbeat(now + heartbeat, 1_798_000_000_000)
+            .expect("the first keepalive is due after one interval");
+        assert_eq!(first.phase, AlertPhase::Running.wire_value());
+        assert_eq!(first.pending_count, 0);
+        assert_eq!(first.timestamp_unix_ms, 1_798_000_000_000);
+        assert_eq!(
+            first.event_id,
+            alert_event_id(&route_key, AlertPhase::Running, 1_798_000_000_000, 0),
+            "a keepalive carries the same transition-id shape as observe"
+        );
+
+        let second = tracker
+            .heartbeat(now + heartbeat + heartbeat, 1_798_000_060_000)
+            .expect("the next keepalive is due after another interval");
+        assert_ne!(
+            first.event_id, second.event_id,
+            "each keepalive must carry a fresh event id"
+        );
+        assert_eq!(
+            second.event_id,
+            alert_event_id(&route_key, AlertPhase::Running, 1_798_000_060_000, 1),
+            "the keepalive advances the same per-session sequence as observe"
+        );
+        assert!(
+            tracker
+                .heartbeat(now + heartbeat + heartbeat + heartbeat, 1_798_000_120_000)
+                .is_some(),
+            "the interval keeps repeating while the turn keeps running"
+        );
+    }
+
+    #[test]
+    fn running_heartbeat_is_silent_outside_a_continuous_running_phase() {
+        let now = Instant::now();
+        let heartbeat = Duration::from_secs(300);
+
+        // Idle: no phase has been announced, so there is nothing to refresh.
+        let mut idle = SessionAlertTracker::new("route", RUNNING_THROTTLE, heartbeat);
+        idle.baseline_at(inputs(0, 0, false), now);
+        assert!(idle.heartbeat(now + heartbeat, 1).is_none());
+
+        // Pending attention wins over running, even before the phase is
+        // re-derived: a keepalive must never compete with an alert.
+        let mut attention = SessionAlertTracker::new("route", RUNNING_THROTTLE, heartbeat);
+        attention.baseline_at(inputs(0, 0, true), now);
+        attention.set_counts(1, 0);
+        assert!(attention.heartbeat(now + heartbeat, 2).is_none());
+        assert_eq!(
+            attention
+                .observe(now + heartbeat, 2)
+                .map(|signal| signal.phase),
+            Some(AlertPhase::AwaitingApproval.wire_value())
+        );
+        assert!(attention
+            .heartbeat(now + heartbeat + heartbeat, 3)
+            .is_none());
+
+        // Terminal: the turn ended, so its announced running phase is gone.
+        let mut terminal = SessionAlertTracker::new("route", RUNNING_THROTTLE, heartbeat);
+        terminal.baseline_at(inputs(0, 0, true), now);
+        terminal.note_running(false);
+        terminal.note_turn_ended();
+        assert_eq!(
+            terminal
+                .observe(now + Duration::from_secs(1), 4)
+                .map(|signal| signal.phase),
+            Some(AlertPhase::Completed.wire_value())
+        );
+        assert!(terminal.heartbeat(now + heartbeat + heartbeat, 5).is_none());
+
+        // A zero interval disables the keepalive entirely.
+        let mut disabled = SessionAlertTracker::new("route", RUNNING_THROTTLE, Duration::ZERO);
+        disabled.baseline_at(inputs(0, 0, true), now);
+        assert!(disabled.heartbeat(now + heartbeat, 6).is_none());
+    }
+
+    #[test]
     fn terminal_outcome_tracks_the_attempt_commit() {
         let now = Instant::now();
-        let mut tracker = SessionAlertTracker::new("route", RUNNING_THROTTLE);
+        let mut tracker =
+            SessionAlertTracker::new("route", RUNNING_THROTTLE, RUNNING_HEARTBEAT_INTERVAL);
         tracker.baseline(inputs(0, 0, false));
 
         tracker.note_running(true);
@@ -2044,6 +2309,112 @@ mod tests {
         );
         assert_eq!(metrics.retained_total(), 0);
         assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn a_running_heartbeat_never_displaces_a_retained_transition() {
+        let (router, _slot, mut receiver) = alert_outbox_slot();
+        let outbox = router.outbox().expect("test outbox");
+        let pending = PendingAlerts::default();
+        // Publish the monitor-owned buffer through the same handle the router
+        // exposes to graceful shutdown.
+        *router
+            .retained_session_alerts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(pending.clone());
+
+        let heartbeat = SessionAlertSignal {
+            phase: AlertPhase::Running.wire_value(),
+            ..Default::default()
+        };
+        assert_eq!(router.retained_session_alert_count(), 0);
+        pending.deliver_best_effort(&outbox, heartbeat.clone());
+        assert!(
+            receiver.try_recv().is_ok(),
+            "with an empty retention queue the keepalive is sent directly"
+        );
+        assert_eq!(router.retained_session_alert_count(), 0);
+
+        // While a real transition is retained, the keepalive is dropped instead
+        // of being queued behind it or displacing it.
+        pending.push(SessionAlertSignal {
+            phase: AlertPhase::AwaitingApproval.wire_value(),
+            ..Default::default()
+        });
+        pending.deliver_best_effort(&outbox, heartbeat);
+        assert_eq!(
+            router.retained_session_alert_count(),
+            1,
+            "a heartbeat must not enter or grow the retention queue"
+        );
+        assert!(
+            receiver.try_recv().is_err(),
+            "a heartbeat behind a retained transition is dropped, not sent out of order"
+        );
+        assert_eq!(
+            router.discard_retained_session_alerts(),
+            1,
+            "shutdown still drains exactly the retained transition"
+        );
+    }
+
+    #[test]
+    fn a_running_heartbeat_is_dropped_when_the_transport_refuses_it() {
+        let heartbeat = SessionAlertSignal {
+            phase: AlertPhase::Running.wire_value(),
+            ..Default::default()
+        };
+
+        // Full outbox: the keepalive is dropped, never retained.
+        let (router, _slot, _receiver) = alert_outbox_slot();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        router.set_outbox(
+            sender,
+            Arc::new(crate::transport::router::OverflowSignal::new()),
+        );
+        let outbox = router.outbox().expect("test outbox");
+        assert!(
+            outbox
+                .send(super::super::Outbound::SessionAlert {
+                    signal: SessionAlertSignal {
+                        phase: AlertPhase::Completed.wire_value(),
+                        ..Default::default()
+                    }
+                })
+                .is_ok(),
+            "the single outbox slot is filled by a real transition"
+        );
+        let pending = PendingAlerts::default();
+        pending.deliver_best_effort(&outbox, heartbeat.clone());
+        assert!(
+            pending.is_empty(),
+            "a keepalive refused by a full outbox is never retained for replay"
+        );
+        assert!(receiver.try_recv().is_ok());
+        assert!(receiver.try_recv().is_err());
+
+        // Closed outbox: same silent drop, no panic.
+        let (router, _slot, _receiver) = alert_outbox_slot();
+        let (sender, receiver) = tokio::sync::mpsc::channel(8);
+        drop(receiver);
+        router.set_outbox(
+            sender,
+            Arc::new(crate::transport::router::OverflowSignal::new()),
+        );
+        let outbox = router.outbox().expect("test outbox");
+        let pending = PendingAlerts::default();
+        pending.deliver_best_effort(&outbox, heartbeat.clone());
+        assert!(pending.is_empty());
+
+        // Closed retention queue: a keepalive observed after the shutdown drain
+        // is dropped rather than retained or handed to the dying outbox.
+        let (router, _slot, mut receiver) = alert_outbox_slot();
+        let outbox = router.outbox().expect("test outbox");
+        let pending = PendingAlerts::default();
+        assert_eq!(pending.close_and_take_all(), 0);
+        pending.deliver_best_effort(&outbox, heartbeat);
+        assert!(pending.is_empty());
+        assert!(receiver.try_recv().is_err());
     }
 
     /// A router whose outbox slot is shared with the test, plus the control

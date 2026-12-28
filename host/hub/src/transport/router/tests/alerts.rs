@@ -152,6 +152,7 @@ fn fast_config(throttle: Duration) -> SessionAlertConfig {
         tick: Duration::from_millis(10),
         running_throttle: throttle,
         query_timeout: Duration::from_millis(500),
+        ..Default::default()
     }
 }
 
@@ -275,6 +276,58 @@ async fn monitor_publishes_attention_withdrawal_and_terminal_transitions() {
     );
     let completed = next_alert(&mut outbox).await;
     assert_eq!(completed.phase, 4, "completed");
+}
+
+/// A continuously running turn stops changing phase, so the monitor refreshes
+/// the announced `running` phase with a low-frequency keepalive on the existing
+/// tick. A keepalive is best effort and must never enter the retained-transition
+/// buffer.
+#[tokio::test]
+async fn monitor_publishes_running_heartbeats_without_retaining_them() {
+    let (hub, router, _device, mut outbox) = fixture_with_outbox().await;
+    let adapter = attach_spec(
+        &hub,
+        shared_spec("reg-heartbeat").with_runtime_phase("running"),
+    )
+    .await;
+    router.enable_session_alerts_with(SessionAlertConfig {
+        tick: Duration::from_millis(10),
+        running_throttle: Duration::from_millis(20),
+        running_heartbeat: Duration::from_millis(120),
+        ..Default::default()
+    });
+    wait_for_background_watch(&adapter, "reg-heartbeat").await;
+
+    // The state that already existed when the watch opened is a silent
+    // baseline, so attaching must not emit a keepalive immediately.
+    expect_no_alert(&mut outbox, Duration::from_millis(60)).await;
+
+    let first = tokio::time::timeout(Duration::from_secs(2), next_alert(&mut outbox))
+        .await
+        .expect("a continuously running turn must emit a keepalive");
+    assert_eq!(first.phase, 1, "running keepalive");
+    assert_eq!(
+        first.host_id, "host-1",
+        "a keepalive is stamped with the publishing Host identity like every \
+         other transition signal, because Access validates it"
+    );
+    assert_eq!(first.pending_count, 0);
+    assert!(is_truncated_hex(&first.event_id));
+
+    let second = tokio::time::timeout(Duration::from_secs(2), next_alert(&mut outbox))
+        .await
+        .expect("the keepalive must repeat while the turn keeps running");
+    assert_eq!(second.phase, 1, "running keepalive");
+    assert_eq!(second.host_id, "host-1");
+    assert_ne!(
+        first.event_id, second.event_id,
+        "each keepalive must carry a fresh transition id"
+    );
+    assert_eq!(
+        router.retained_session_alert_count(),
+        0,
+        "keepalives are delivered directly and never retained for replay"
+    );
 }
 
 #[tokio::test]
@@ -601,6 +654,7 @@ async fn timed_out_baseline_run_phase_read_is_retried_so_a_later_completion_is_p
         tick: Duration::from_millis(10),
         running_throttle: Duration::from_millis(50),
         query_timeout: Duration::from_millis(80),
+        ..Default::default()
     });
     wait_for_background_watch(&adapter, "reg-baseline-stalled").await;
     // The baseline read is stalled on the run-phase sample and will time out.
@@ -689,6 +743,7 @@ async fn approval_update_is_not_dropped_when_read_running_blocks() {
         tick: Duration::from_millis(10),
         running_throttle: Duration::from_millis(50),
         query_timeout: Duration::from_millis(80),
+        ..Default::default()
     });
     wait_for_background_watch(&adapter, "reg-state-blocked").await;
     expect_no_alert(&mut outbox, Duration::from_millis(60)).await;
@@ -1364,6 +1419,7 @@ async fn failed_gap_rebaseline_still_withdraws_an_announced_attention_alert() {
         tick: Duration::from_millis(10),
         running_throttle: Duration::from_millis(50),
         query_timeout: Duration::from_millis(80),
+        ..Default::default()
     });
     wait_for_background_watch(&adapter, "reg-gap-attention").await;
     assert!(
@@ -1427,6 +1483,7 @@ async fn immediate_gap_rebaseline_withdraws_pending_attention_and_handles_turn_e
         tick: Duration::from_secs(60),
         running_throttle: Duration::from_millis(50),
         query_timeout: Duration::from_secs(1),
+        ..Default::default()
     });
     wait_for_background_watch(&adapter, "reg-gap-immediate").await;
     assert!(
