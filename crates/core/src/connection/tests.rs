@@ -661,3 +661,292 @@ async fn a_request_lane_transport_failure_reports_its_generation_for_recycling()
     wait_for_connections(&server, 2).await;
     wait_for_state(&connection, ConnectionState::Connected).await;
 }
+
+// ---------------------------------------------------------------------------
+// Hub presence (`presence/{host_id}`): the relay's subscription state and the
+// Hub's own presence are two facts projected onto one public `ConnectionState`.
+// ---------------------------------------------------------------------------
+
+/// A minimal in-process relay that pushes Hub presence frames to every
+/// connected Device. It answers the WebSocket handshake, drains client frames
+/// and lets a test publish the Access presence feed.
+struct PresenceRelay {
+    url: String,
+    clients: Arc<Mutex<Vec<mpsc::UnboundedSender<tokio_tungstenite::tungstenite::Message>>>>,
+    connections: Arc<AtomicU64>,
+}
+
+impl PresenceRelay {
+    #[allow(clippy::result_large_err)]
+    async fn start() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!(
+            "ws://{}{}",
+            listener.local_addr().expect("addr"),
+            whalerein_endpoint::WS_PATH
+        );
+        let clients: Arc<
+            Mutex<Vec<mpsc::UnboundedSender<tokio_tungstenite::tungstenite::Message>>>,
+        > = Arc::new(Mutex::new(Vec::new()));
+        let connections = Arc::new(AtomicU64::new(0));
+        let shared_clients = clients.clone();
+        let shared_connections = connections.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                shared_connections.fetch_add(1, Ordering::SeqCst);
+                let (sender, mut receiver) = mpsc::unbounded_channel();
+                shared_clients
+                    .lock()
+                    .expect("presence clients")
+                    .push(sender);
+                tokio::spawn(async move {
+                    use futures_util::{SinkExt, StreamExt};
+                    use tokio_tungstenite::tungstenite::handshake::server::{
+                        ErrorResponse, Request, Response,
+                    };
+                    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+                    let socket = tokio_tungstenite::accept_hdr_async(
+                        stream,
+                        |_request: &Request, mut response: Response| {
+                            response.headers_mut().insert(
+                                "sec-websocket-protocol",
+                                tokio_tungstenite::tungstenite::http::HeaderValue::from_static(
+                                    crate::access::ws::WS_SUBPROTOCOL,
+                                ),
+                            );
+                            Ok::<Response, ErrorResponse>(response)
+                        },
+                    )
+                    .await;
+                    let Ok(socket) = socket else {
+                        return;
+                    };
+                    let (mut sink, mut incoming) = socket.split();
+                    loop {
+                        tokio::select! {
+                            message = receiver.recv() => {
+                                let Some(message) = message else { break };
+                                if sink.send(message).await.is_err() {
+                                    break;
+                                }
+                            }
+                            message = incoming.next() => {
+                                match message {
+                                    Some(Ok(WsMessage::Ping(payload))) => {
+                                        if sink.send(WsMessage::Pong(payload)).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => break,
+                                    Some(Ok(_)) => {}
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        Self {
+            url,
+            clients,
+            connections,
+        }
+    }
+
+    fn connections(&self) -> u64 {
+        self.connections.load(Ordering::SeqCst)
+    }
+
+    /// Publish one presence snapshot or transition for `host_id`.
+    fn publish_presence(&self, host_id: &str, online: bool, reliable: bool) {
+        self.publish_body(host_id, vec![u8::from(online)], reliable);
+    }
+
+    /// Publish an arbitrary presence body to prove foreign bodies are ignored.
+    fn publish_body(&self, host_id: &str, body: Vec<u8>, reliable: bool) {
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+        let frame = crate::access::ws::Frame {
+            kind: Some(crate::access::ws::FrameType::Deliver),
+            flags: if reliable {
+                crate::access::ws::FLAG_RELIABLE
+            } else {
+                0
+            },
+            message_id: 1,
+            channel: crate::access::ws::presence_channel(host_id),
+            body,
+            ..Default::default()
+        };
+        let bytes = frame.encode().expect("presence frame");
+        for client in self.clients.lock().expect("presence clients").iter() {
+            let _ = client.send(WsMessage::Binary(bytes.clone().into()));
+        }
+    }
+}
+
+async fn presence_connection() -> (Arc<HostConnection>, PresenceRelay) {
+    let relay = PresenceRelay::start().await;
+    let mut settings = WsSettings::parse(&relay.url).expect("settings");
+    // Presence tests never need liveness traffic; keep the long ping cadence
+    // out of the assertions.
+    settings.ping_interval = Duration::from_secs(60);
+    let connection = test_connection(settings, "host-1", "device-1", "token");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        connection.wait_ready(&Cancellation::new()),
+    )
+    .await
+    .expect("relay subscribed")
+    .expect("ready");
+    (connection, relay)
+}
+
+#[tokio::test]
+async fn host_presence_offline_projects_offline_without_recycling_the_relay() {
+    let (connection, relay) = presence_connection().await;
+    assert_eq!(connection.snapshot().state, ConnectionState::Connected);
+    let generation = connection.generation();
+
+    relay.publish_presence("host-1", false, true);
+    wait_for_state(&connection, ConnectionState::Offline).await;
+    let snapshot = connection.snapshot();
+    assert!(
+        snapshot.code.is_none(),
+        "Hub presence must not look like a terminal code: {:?}",
+        snapshot.code
+    );
+    assert!(connection.is_running());
+
+    // An offline Hub is not a WebSocket fault: a retire request for a real
+    // transport miss can arrive in the same window and must not tear the relay
+    // down, and presence itself never asks for a recycle.
+    connection.recycle_for(generation, "reply_timeout");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        relay.connections(),
+        1,
+        "presence offline must not reconnect the relay"
+    );
+    assert_eq!(connection.snapshot().state, ConnectionState::Offline);
+    assert_eq!(connection.generation(), generation);
+}
+
+#[tokio::test]
+async fn host_presence_online_recovers_to_connected_without_reconnecting() {
+    let (connection, relay) = presence_connection().await;
+    let generation = connection.generation();
+
+    relay.publish_presence("host-1", false, true);
+    wait_for_state(&connection, ConnectionState::Offline).await;
+    assert_eq!(
+        connection.runtime.state("host-1"),
+        ConnectionState::Offline,
+        "the runtime must carry the projected state the shell monitors"
+    );
+
+    relay.publish_presence("host-1", true, true);
+    wait_for_state(&connection, ConnectionState::Connected).await;
+    assert_eq!(
+        connection.runtime.state("host-1"),
+        ConnectionState::Connected,
+        "presence recovery must wake the shell's session reconcile"
+    );
+    assert_eq!(
+        relay.connections(),
+        1,
+        "the same relay generation is reused"
+    );
+    assert_eq!(connection.generation(), generation);
+}
+
+#[tokio::test]
+async fn wait_ready_fails_fast_when_the_hub_is_offline() {
+    let (connection, relay) = presence_connection().await;
+    relay.publish_presence("host-1", false, true);
+    wait_for_state(&connection, ConnectionState::Offline).await;
+
+    let started = tokio::time::Instant::now();
+    let error = tokio::time::timeout(
+        Duration::from_secs(2),
+        connection.wait_ready(&Cancellation::new()),
+    )
+    .await
+    .expect("wait_ready must not wait out the caller's deadline")
+    .expect_err("an offline Hub is never ready");
+    assert!(matches!(error, CoreError::HostOffline), "got {error:?}");
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+#[tokio::test]
+async fn a_hub_offline_relay_keeps_the_request_lane_for_durable_rows() {
+    let (connection, relay) = presence_connection().await;
+    relay.publish_presence("host-1", false, true);
+    wait_for_state(&connection, ConnectionState::Offline).await;
+
+    // Access owns the durable receipt/state rows and keeps accepting
+    // submissions while it retries the Hub. The lane therefore stays usable for
+    // an already-published command instead of failing as a dead transport.
+    let lane = tokio::time::timeout(
+        Duration::from_secs(1),
+        connection.wait_request_lane(tokio::time::Instant::now() + Duration::from_secs(5)),
+    )
+    .await
+    .expect("a hub-offline lane must not be treated as a terminal transport")
+    .expect("the relay-subscribed lane stays ready while the Hub is offline");
+    assert!(
+        lane.is_ready(),
+        "the Access-served request lane stays ready through a Hub outage"
+    );
+}
+
+#[tokio::test]
+async fn a_foreign_presence_body_neither_changes_the_state_nor_recycles() {
+    let (connection, relay) = presence_connection().await;
+    let generation = connection.generation();
+
+    relay.publish_body("host-1", Vec::new(), true);
+    relay.publish_body("host-1", vec![2], true);
+    relay.publish_body("other-host", vec![0], true);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    assert_eq!(connection.snapshot().state, ConnectionState::Connected);
+    assert_eq!(relay.connections(), 1);
+    assert_eq!(connection.generation(), generation);
+}
+
+#[tokio::test]
+async fn a_projection_before_the_relay_subscribes_keeps_the_reconnect_state() {
+    let (global, _) = broadcast::channel(8);
+    let runtime = Arc::new(Runtime::new());
+    let connection = HostConnection::start(input(runtime.clone()), global);
+    // Access cannot report presence before the relay subscribed; a projection
+    // must not turn the reconnect vocabulary into Connected on its own.
+    connection.note_hub_presence(true);
+    connection.project_connection_state();
+    assert_eq!(connection.snapshot().state, ConnectionState::Connecting);
+    assert_eq!(runtime.state("host"), ConnectionState::Connecting);
+}
+
+#[tokio::test]
+async fn a_refused_lifecycle_transition_never_publishes_a_live_snapshot() {
+    let connections = HostConnections::new();
+    let runtime = Arc::new(Runtime::new());
+    let connection = connections.connect(input(runtime.clone()));
+    runtime.revoke();
+
+    // The runtime keeps Revoked terminal: a late transport observation must not
+    // resurrect a live state on the watch snapshot.
+    connection.set_state(ConnectionState::Connected);
+    assert_ne!(connection.snapshot().state, ConnectionState::Connected);
+    assert_eq!(runtime.state("host"), ConnectionState::Revoked);
+
+    // The terminal epilogue still tells observers the handle is over.
+    connection.publish_end_state(ConnectionState::Offline);
+    assert_eq!(connection.snapshot().state, ConnectionState::Offline);
+}

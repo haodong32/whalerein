@@ -157,6 +157,15 @@ workspace filter and requests page one in one transition, so a filtered cold
 start issues a single page query instead of loading an unfiltered page and
 reloading it.
 
+The app-state list paints cached rows itself and then reads the authoritative
+page through Core's strict one-page remote read. A reload, and a reload whose
+page fails, keeps the displayed rows and `Content` while surfacing the error
+beside them; only an authoritative successful page replaces the window. The
+public `sessions_page` projection keeps its documented CLI offline-cache
+fallback, which app-state deliberately does not use because a synthetic cache
+success would leave `showing_cached` set without an error and could trap the
+list in a permanent "connecting" state.
+
 ## Stores
 
 | Store | Owns | Snapshot highlights |

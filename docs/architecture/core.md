@@ -219,6 +219,17 @@ revocation reconciliation, never as a network wait inside the platform
 callback. Invalid input (a missing or non-hex device token, malformed bundle id,
 route key or activity token) is rejected before anything is stored.
 
+Every push write entry point is strictly idempotent: the comparison against the
+journal and the write share the `account.lock` critical section, so re-asserting
+an intent the journal already records writes nothing and opens no round trip,
+and concurrent identical projections of the same retained token coalesce onto
+one in-flight flush per journal revision. A newer intent is never queued behind
+an older round trip, so a foreground re-entry that projects the same token many
+times pays no duplicate `PUT`/`DELETE`. The retries triggered by resume,
+connectivity recovery and the authoritative shell read run in the background;
+that shell snapshot's push projection may therefore lag one apply behind a
+settling journal, and the next read publishes the converged state.
+
 `ShellSnapshot.push` is the content-free projection: platform, bundle id, APNs
 environment, token presence booleans, a truncated token fingerprint, per-event
 preferences, `sync_pending`, `last_error_code`, `registration_ready` and the
@@ -667,6 +678,22 @@ usable again wakes a sleeping backoff without resetting its counter, so a
 flapping Host keeps escalating; only a proven handshake or an explicit
 connectivity reset (a platform `NetworkRestored` signal or the cold-start and
 foreground reset for that Host) resets it.
+
+The connection owner keeps two facts apart and projects them onto the existing
+public `ConnectionState` without adding an FFI state: whether the relay
+(device WebSocket) is subscribed, and whether Access reports the Hub online on
+`presence/{host_id}`. A subscribed relay with an offline Hub projects a
+non-terminal `Offline` with no code, and the socket, ping and reauth loops stay
+alive until presence recovers, so a Hub outage no longer looks like a forever
+`connecting` relay or triggers a self-sustaining recycle/reconnect loop. A
+readiness wait fails at once as `host_offline` instead of waiting out its
+deadline, while a subscription alone never counts as Host reachability. An
+Access node that predates the presence feed reports nothing, so a subscribed
+relay keeps projecting `connected` and relay reachability remains the only
+signal. The data plane never waits for the control plane: a profile with a
+persisted Access route dials its WebSocket immediately, and the
+`/api/v1/client/hosts` directory read reconciles a migrated route in the
+background (retire the stale handle, reset backoff, dial the new node).
 
 A query deadline covers connection readiness, publication and receipt. Dropping
 the operation releases its correlation entry. A WebSocket credential refusal is

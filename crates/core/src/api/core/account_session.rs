@@ -165,6 +165,74 @@ impl Core {
         else {
             return Ok(false);
         };
+        if !self.apply_authoritative_route(expected_session, &route)? {
+            return Ok(false);
+        }
+        // Disconnect only the migrated Host so sibling active Hosts in the
+        // same Cloud session keep running uninterrupted.
+        self.connections.disconnect(host_id);
+        Ok(true)
+    }
+
+    /// Apply the authoritative Access route for this profile's own Host from a
+    /// `/api/v1/client/hosts` directory response.
+    ///
+    /// The directory is the control-plane truth for routing. When it names a
+    /// different node this retires the stale connection synchronously, resets
+    /// the Host's reconnect backoff and dials the new route in the background —
+    /// exactly the migration the disconnect-time route refresh performs. A Host
+    /// that was not connected is left for its next on-demand connect. Sibling
+    /// Hosts in the same Cloud session are untouched. Returns the Host ids whose
+    /// persisted route actually migrated.
+    pub async fn reconcile_directory_routes(
+        &self,
+        hosts: &[crate::api::AccountHost],
+    ) -> CoreResult<Vec<String>> {
+        let Some(config) = self.current_config() else {
+            return Ok(Vec::new());
+        };
+        let host_id = config.host_id;
+        let Some(route) = hosts
+            .iter()
+            .find(|host| host.host_id == host_id)
+            .and_then(|host| host.route.as_ref())
+            .filter(|route| route.usable())
+            .cloned()
+        else {
+            return Ok(Vec::new());
+        };
+        let expected_session = self.current_cloud_session_id()?;
+        // Read the running fact before the patch retires the handle, exactly as
+        // the disconnect-time route refresh does: a Host that was not connected
+        // must not be resurrected by a directory pass.
+        let was_running = self.connections.running(&host_id).is_some();
+        if !self.apply_authoritative_route(expected_session, &route)? {
+            return Ok(Vec::new());
+        }
+        self.connections.disconnect(&host_id);
+        if !was_running {
+            return Ok(vec![host_id]);
+        }
+        self.runtime.reset_reconnect(&host_id);
+        let core = self.clone();
+        let dialed = host_id.clone();
+        tokio::spawn(async move {
+            let _ = core.host_connection(&dialed).await;
+        });
+        Ok(vec![host_id])
+    }
+
+    /// Apply one Central-advertised route to the persisted profile.
+    ///
+    /// Load, compare and patch under one config lock so a concurrent field
+    /// update is never replaced by a stale whole-config copy, and a route
+    /// generation older than the persisted fence can never regress it. Returns
+    /// true only when the Access route actually moved.
+    fn apply_authoritative_route(
+        &self,
+        expected_session: Option<String>,
+        route: &crate::route::HostRoute,
+    ) -> CoreResult<bool> {
         // Load, compare and patch under one lock so a concurrent field update is
         // never replaced by a stale whole-config copy, and a route generation
         // that is older than the persisted fence can never regress it.
@@ -176,20 +244,13 @@ impl Core {
             return Ok(false);
         };
         let previous_generation = latest.route_generation;
-        let changed = apply_route(&mut latest, &route)?;
+        let changed = apply_route(&mut latest, route)?;
         if !changed && latest.route_generation == previous_generation {
             return Ok(false);
         }
         self.config_store().save(&latest)?;
         *guard = Some(latest);
-        drop(guard);
-        if !changed {
-            return Ok(false);
-        }
-        // Disconnect only the migrated Host so sibling active Hosts in the
-        // same Cloud session keep running uninterrupted.
-        self.connections.disconnect(host_id);
-        Ok(true)
+        Ok(changed)
     }
 
     /// Best-effort background Client->Access latency probe and report to

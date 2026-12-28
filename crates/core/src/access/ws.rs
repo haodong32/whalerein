@@ -356,6 +356,11 @@ pub enum WsConnectionEvent {
     Connected { generation: u64 },
     /// Every subscription is installed; queries may be published.
     Subscribed { generation: u64 },
+    /// The Hub presence Access pushes on `presence/{host_id}`: a one-byte
+    /// snapshot right after registration and a reliable transition whenever the
+    /// Hub starts or stops. This is the authority for "is the Hub running",
+    /// independent of whether the relay itself is subscribed.
+    HostPresence { online: bool },
     /// The WebSocket session ended. Waiters bound to the old generation fail.
     Disconnected,
 }
@@ -1034,6 +1039,13 @@ impl DeviceWsClient {
         device_heartbeat_ack_channel(&self.host_id, &self.device_id)
     }
 
+    /// Per-Host Hub presence channel Access auto-subscribes for every bound
+    /// Device. It carries no ciphertext envelope: the body is exactly one byte
+    /// (`1` online, `0` offline).
+    pub fn presence_channel(&self) -> String {
+        presence_channel(&self.host_id)
+    }
+
     fn request_handle(&self) -> Result<Arc<RequestHandle>, AccessError> {
         self.request_slot
             .get()
@@ -1615,6 +1627,23 @@ impl DeviceWsClient {
                             if frame.kind == Some(FrameType::Ack) && frame.error_code == 0 {
                                 saw_healthy = true;
                             }
+                            // Hub presence is a raw one-byte side channel, not a
+                            // sealed envelope: it belongs to no session and must
+                            // never reach the event, notice or reply lanes.
+                            if frame.kind == Some(FrameType::Deliver)
+                                && frame.channel == self.presence_channel()
+                            {
+                                if let Err(error) = self
+                                    .handle_presence_frame(&frame, &mut sink, on_state)
+                                    .await
+                                {
+                                    return disconnected_from(
+                                        &error,
+                                        session_is_stable(connected_at, saw_healthy),
+                                    );
+                                }
+                                continue;
+                            }
                             match self.handle_frame(
                                 frame,
                                 *generation,
@@ -1776,6 +1805,40 @@ impl DeviceWsClient {
                 }
             }
         }
+    }
+
+    /// Handle one inbound `presence/{host_id}` frame.
+    ///
+    /// Access pushes a one-byte snapshot on registration and a reliable
+    /// transition on every presence change. The body is not a sealed envelope,
+    /// so it is interpreted here and never handed to the delivery lanes.
+    ///
+    /// A body this build does not accept is forward-compatible noise, not a
+    /// contract failure: the frame is dropped and the session lives on. A
+    /// reliable frame is always acknowledged first, because Access tracks a
+    /// pending slot per reliable delivery and an unacked presence frame leaks
+    /// that slot.
+    async fn handle_presence_frame<G>(
+        &self,
+        frame: &Frame,
+        sink: &mut Sink,
+        on_state: &mut G,
+    ) -> Result<(), AccessError>
+    where
+        G: FnMut(WsConnectionEvent),
+    {
+        let online = match frame.body.as_slice() {
+            [0] => Some(false),
+            [1] => Some(true),
+            _ => None,
+        };
+        if frame.flags & FLAG_RELIABLE != 0 {
+            self.send_frame(sink, ack_for(frame.message_id)).await?;
+        }
+        if let Some(online) = online {
+            on_state(WsConnectionEvent::HostPresence { online });
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2454,6 +2517,13 @@ pub fn device_state_channel(host_id: &str, device_id: &str) -> String {
 /// Access-to-device heartbeat acknowledgement lane.
 pub fn device_heartbeat_ack_channel(host_id: &str, device_id: &str) -> String {
     format!("host/{host_id}/device/{device_id}/heartbeat-ack")
+}
+
+/// Per-Host Hub presence feed. Access auto-subscribes every Device bound to the
+/// Host and pushes a one-byte snapshot (`1` online, `0` offline) on
+/// registration, then a reliable transition on every presence change.
+pub fn presence_channel(host_id: &str) -> String {
+    format!("presence/{host_id}")
 }
 
 #[cfg(test)]
@@ -4039,6 +4109,107 @@ mod tests {
 
     #[tokio::test]
     #[allow(clippy::result_large_err)]
+    async fn presence_frames_emit_state_events_and_ack_only_reliable_ones() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("accept");
+            let mut ws = tokio_tungstenite::accept_hdr_async(
+                tcp,
+                |_request: &Request, mut response: Response| {
+                    response.headers_mut().insert(
+                        "sec-websocket-protocol",
+                        tokio_tungstenite::tungstenite::http::HeaderValue::from_static(
+                            WS_SUBPROTOCOL,
+                        ),
+                    );
+                    Ok::<Response, ErrorResponse>(response)
+                },
+            )
+            .await
+            .expect("ws accept");
+            for (message_id, body, reliable) in [
+                // A two-byte body is not a presence snapshot: a reliable frame
+                // is still acknowledged so Access releases its pending slot.
+                (40u64, vec![1u8, 0], true),
+                // An unknown snapshot value is forward-compatible noise.
+                (41, vec![2u8], true),
+                // A reliable offline transition and a best-effort online one.
+                (42, vec![0u8], true),
+                (43, vec![1u8], false),
+            ] {
+                let frame = Frame {
+                    kind: Some(FrameType::Deliver),
+                    flags: if reliable { FLAG_RELIABLE } else { 0 },
+                    message_id,
+                    channel: presence_channel("host"),
+                    body,
+                    ..Frame::default()
+                };
+                ws.send(WsMessage::Binary(frame.encode().expect("presence").into()))
+                    .await
+                    .expect("send presence");
+            }
+            // Every reliable presence frame owes an acknowledgement, including
+            // the ones whose body this build drops.
+            tokio::time::timeout(Duration::from_secs(5), async move {
+                let mut acknowledged = Vec::new();
+                while acknowledged.len() < 3 {
+                    let Some(Ok(WsMessage::Binary(bytes))) = ws.next().await else {
+                        break;
+                    };
+                    let Ok(frame) = Frame::decode(&bytes) else {
+                        continue;
+                    };
+                    if frame.kind == Some(FrameType::Ack) {
+                        acknowledged.push(frame.message_id);
+                    }
+                }
+                acknowledged
+            })
+            .await
+            .expect("presence acknowledgements")
+        });
+
+        let mut settings = test_settings();
+        settings.endpoint = Url::parse(&format!("ws://{addr}/v1/ws")).expect("url");
+        let client =
+            DeviceWsClient::with_diagnostics(settings, "host", "device", "token", Arc::default());
+        let presence = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (presence_sink, stop_flag) = (Arc::clone(&presence), Arc::clone(&stop));
+        let result = client
+            .run(
+                || stop_flag.load(Ordering::SeqCst),
+                |_| panic!("presence frames must not reach the control lane"),
+                |_| panic!("presence frames must not reach the live lane"),
+                |_| panic!("presence frames must not reach the notice lane"),
+                |_| panic!("presence frames must not reach the reply lane"),
+                |event| {
+                    if let WsConnectionEvent::HostPresence { online } = event {
+                        let mut presence = presence_sink.lock().expect("presence");
+                        presence.push(online);
+                        if presence.len() == 2 {
+                            stop_flag.store(true, Ordering::SeqCst);
+                        }
+                    }
+                },
+                None,
+            )
+            .await;
+        assert!(result.is_ok(), "presence frames must not end the session");
+        assert_eq!(*presence.lock().expect("presence"), vec![false, true]);
+        assert_eq!(server.await.expect("server"), vec![40, 41, 42]);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::result_large_err)]
     async fn a_full_session_subscribes_pings_reauths_publishes_and_reconnects() {
         use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 
@@ -4229,6 +4400,9 @@ mod tests {
                             }
                             WsConnectionEvent::Subscribed { generation } => {
                                 format!("subscribed:{generation}")
+                            }
+                            WsConnectionEvent::HostPresence { online } => {
+                                format!("presence:{online}")
                             }
                             WsConnectionEvent::Disconnected => "disconnected".to_owned(),
                         };
