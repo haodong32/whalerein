@@ -61,6 +61,18 @@ struct SwitcherCacheTests {
             "Core keeps cached rows in content state, so the view must still show the refresh error"
         )
 
+        snapshot.connectionPresentation = .hostOffline(cached: true)
+        #expect(
+            AppStateBridge.inlineSessionListError(snapshot) == nil,
+            "when the header badge already reports hostOffline(cached: true), suppress the duplicate inline hostOffline row"
+        )
+
+        snapshot.error = AppError(code: .unauthorized, retryable: false)
+        #expect(
+            AppStateBridge.inlineSessionListError(snapshot)?.code == .unauthorized,
+            "non-offline refresh errors remain visible even while showing cached offline rows"
+        )
+
         snapshot.displayState = .failed
         #expect(
             AppStateBridge.inlineSessionListError(snapshot) == nil,

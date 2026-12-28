@@ -217,6 +217,12 @@ final class SessionRoutingCoordinator {
               (runtime.bridge?.hosts ?? []).contains(where: { $0.hostId == hostId })
         else { return }
         runtime.applySelectedHost(hostId)
+        // Bootstrap and Resume monitor only the active Host; switching Hosts
+        // must move the monitor to the newly selected Host so its live presence
+        // and auto-reconcile work immediately.
+        if !runtime.scene.defersObservationStart {
+            runtime.bridge?.startHostMonitor(hostIds: [hostId])
+        }
         await runtime.shellLaunch.loadSessionsForRuntime(hostId: hostId)
         guard generation == runtime.activationGeneration, let bridge = runtime.bridge else { return }
         if let access = bridge.shell?.access {

@@ -39,6 +39,9 @@ pub const WS_SUBPROTOCOL: &str = "whalerein.v1";
 /// Optional upgrade response header carrying the bound Host's initial presence
 /// (`"1"` online, `"0"` offline) on the 101 response.
 const HOST_ONLINE_HEADER: &str = "x-whalerein-host-online";
+/// Bounded pong deadline after a platform connectivity change (`network_restored`)
+/// probes a live WebSocket for a half-open TCP drop.
+const CONNECTIVITY_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 /// A hard-disconnected device must be observable promptly; the connection
 /// sends a protocol ping on this cadence so a dead peer is detected without
 /// waiting for TCP.
@@ -860,6 +863,10 @@ pub struct DeviceWsClient {
     request_slot: Arc<RequestSlot>,
     /// Generation-scoped retirement signal from the connection owner.
     recycle: Option<watch::Receiver<Recycle>>,
+    /// Per-Host connectivity wake-up from `Runtime::subscribe_connectivity`.
+    /// Interrupts reconnect backoff sleeps and probes live sockets on network
+    /// transitions (e.g. Wi-Fi <-> 5G) so half-open TCP links recover in seconds.
+    connectivity_wake: Option<watch::Receiver<u64>>,
 }
 
 impl DeviceWsClient {
@@ -896,6 +903,7 @@ impl DeviceWsClient {
             requests: Arc::new(RequestWaiters::default()),
             request_slot: Arc::new(RequestSlot::default()),
             recycle: None,
+            connectivity_wake: None,
         }
     }
 
@@ -921,6 +929,14 @@ impl DeviceWsClient {
     /// Listen for generation-scoped retirement requests from the owner.
     pub(crate) fn with_recycle(mut self, recycle: watch::Receiver<Recycle>) -> Self {
         self.recycle = Some(recycle);
+        self
+    }
+
+    /// Listen for per-Host connectivity wake-ups (`NetworkRestored` /
+    /// `reset_reconnect`) to cut reconnect backoff sleeps and probe live
+    /// sockets for half-open TCP drops.
+    pub(crate) fn with_connectivity_wake(mut self, wake: watch::Receiver<u64>) -> Self {
+        self.connectivity_wake = Some(wake);
         self
     }
 
@@ -1390,13 +1406,28 @@ impl DeviceWsClient {
                     let Some(delay) = delay else {
                         return Ok(());
                     };
-                    tokio::time::sleep(delay).await;
-                    // Only a session that stayed usable resets the escalation.
-                    // An accept-then-close peer keeps backing off.
-                    if session_stable {
+                    let woke_early = match self.connectivity_wake.clone() {
+                        Some(mut wake) => {
+                            let _ = wake.borrow_and_update();
+                            tokio::select! {
+                                _ = tokio::time::sleep(delay) => false,
+                                changed = wake.changed() => changed.is_ok(),
+                            }
+                        }
+                        None => {
+                            tokio::time::sleep(delay).await;
+                            false
+                        }
+                    };
+                    // Only a session that stayed usable (or an explicit
+                    // network-restored wake) resets the escalation. An
+                    // accept-then-close peer keeps backing off.
+                    if session_stable || woke_early {
                         attempt = 0;
                         permit_rejections = 0;
-                        self.note_connection_stable();
+                        if session_stable {
+                            self.note_connection_stable();
+                        }
                     } else {
                         attempt = attempt.saturating_add(1);
                     }
@@ -1537,6 +1568,10 @@ impl DeviceWsClient {
         let current_generation = *generation;
         let has_recycle = self.recycle.is_some();
         let mut recycle_wait = self.recycle.clone();
+        let mut connectivity_wait = self.connectivity_wake.clone();
+        if let Some(wake) = connectivity_wait.as_mut() {
+            let _ = wake.borrow_and_update();
+        }
         loop {
             if should_stop() {
                 let _ = write_message(
@@ -1733,6 +1768,32 @@ impl DeviceWsClient {
                                 &AccessError::transport("WebSocket ping failed"),
                                 session_is_stable(connected_at, saw_healthy),
                             );
+                    }
+                }
+                connectivity_changed = async {
+                    match connectivity_wait.as_mut() {
+                        Some(wake) => wake.changed().await.is_ok(),
+                        None => std::future::pending::<bool>().await,
+                    }
+                } => {
+                    if !connectivity_changed {
+                        connectivity_wait = None;
+                        continue;
+                    }
+                    // A platform network change (e.g. Wi-Fi <-> 5G) may leave
+                    // the existing TCP socket half-open. Send one immediate
+                    // ping and bound the pong deadline so a dead socket
+                    // reconnects in seconds while a healthy socket stays up.
+                    if write_message(&mut sink, WsMessage::Ping(Vec::new().into()), WRITE_TIMEOUT).await.is_err() {
+                        return disconnected_from(
+                            &AccessError::transport("WebSocket connectivity probe failed"),
+                            session_is_stable(connected_at, saw_healthy),
+                        );
+                    }
+                    let probe_deadline =
+                        tokio::time::Instant::now() + CONNECTIVITY_PROBE_TIMEOUT.min(read_timeout);
+                    if probe_deadline < read_deadline {
+                        read_deadline = probe_deadline;
                     }
                 }
                 _ = renewal_due, if renew_at.is_some() && !renewal_in_flight => {
