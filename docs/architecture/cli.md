@@ -66,6 +66,13 @@ name. For create and model-catalog reads, an omitted selector uses the sole
 eligible Agent and multiple eligible Agents produce `selection_required`
 (exit 2); `session model set` binds a selection to the session's owning Agent
 and uses `--agent` only to fence that owner.
+`session create --cwd PATH` starts the session in a working directory, while
+`--workspace ID` selects a shared workspace instead; the two flags are mutually
+exclusive. A workspace is an Agent concept: the DSH adapter forwards it, and the
+Codex adapter rejects the request as `unsupported` because `thread/start`
+accepts only a `cwd`. `--preset NAME` selects an Agent preset, and
+`--session-id ID` asks the Host to reuse that existing public session; an Agent
+that cannot reuse it returns a new session instead.
 `session list` aggregates the authorized Host inventory by default and
 filters by Agent when requested. A complete filtered response replaces only
 that Agent's cached summaries. Fallback applies the same filter. Mutually
@@ -87,12 +94,15 @@ Every session command resolves its `<SESSION_ID>` positional once, through one
 selector policy. `-` reads `WHALEREIN_SESSION`, an exact id already in the local
 inventory or a canonical UUID resolves with no extra request, a unique
 case-insensitive prefix expands against exactly one bounded recent page, and
-`@latest` selects the newest non-archived session on that same page (archived
-rows are used only when the page has no visible session). `@latest` is a local
-selector: an empty or unreadable page is a local `not_found` (exit 3), and the
-literal placeholder is never forwarded to the Host. A command whose own
-`--timeout` leaves one second or less skips the page so a short observation
-window is not spent on resolution.
+`@latest` selects the newest non-archived session on that same page. The page
+read asks for visible sessions only, so the selector's archived fallback
+applies only when a Host answers with archived rows despite the archive filter.
+`@latest` is a local selector: an empty or unreadable page is a local
+`not_found` (exit 3), and the literal placeholder is never forwarded to the
+Host. Prefix expansion skips the page when the command's own `--timeout` leaves
+one second or less, so a short observation window is not spent on resolution;
+`@latest` still reads within whatever budget remains, because it cannot be
+forwarded.
 
 `doctor` captures one immutable, redacted document. When an authorized Host
 resolves, it consumes that Host's canonical `RuntimeSnapshot` through one

@@ -48,6 +48,7 @@ whalerein session list --agent "Agent name" --search release --limit 10
 whalerein session list --cwd /work/project  # one exact working directory
 whalerein session list --all      # include archived sessions
 whalerein session create --agent <agent-id>   # when several are eligible
+whalerein session create --workspace <workspace-id>  # shared workspace (DSH Agents)
 whalerein session watch @latest --until-idle  # wait for the newest session to settle
 whalerein session history <session-id>
 whalerein session send <session-id> "Hello"
@@ -86,6 +87,11 @@ creation and model lookup, an omitted selector uses the sole eligible Agent
 and several eligible Agents require a selection; `session model set` binds a
 selection to the session's owning Agent and uses `--agent` only to fence that
 owner.
+`session create --cwd PATH` starts the session in one working directory and
+`--workspace ID` selects a shared workspace instead; the flags are mutually
+exclusive. A workspace is an Agent concept: DSH forwards it, while the Codex
+adapter rejects the request as `unsupported` because its protocol accepts only
+a working directory.
 Session IDs belong to the selected Host.
 
 ### Shell completion and shorter session targets
