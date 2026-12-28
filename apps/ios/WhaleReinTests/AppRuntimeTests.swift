@@ -499,6 +499,51 @@ struct AppRuntimeTests {
         #expect(bridge.sessionHostId == hostId)
     }
 
+    @Test("losing network pauses an open conversation immediately and recovery reattaches it")
+    func networkLossPausesConversationAndRecoveryReattaches() async throws {
+        let (runtime, dir) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        await runtime.launchRestore()
+        let bridge = try #require(runtime.bridge)
+        let ready = await waitUntil { bridge.conversation?.availability == .live }
+        #expect(ready)
+
+        await runtime.handleNetworkPathChange(isSatisfied: true, interfaceSignature: "wifi")
+        await runtime.handleNetworkPathChange(isSatisfied: false, interfaceSignature: "")
+        #expect(
+            bridge.conversation?.availability == .reconnecting,
+            "losing network must immediately move an open conversation out of live"
+        )
+
+        await runtime.handleNetworkPathChange(isSatisfied: true, interfaceSignature: "cellular")
+        let recovered = await waitUntil { bridge.conversation?.availability == .live }
+        #expect(recovered, "restoring network must automatically reattach the paused conversation")
+        #expect(bridge.isHostMonitorActive)
+    }
+
+    @Test("cross-host openConversation moves Host monitoring to the target Host")
+    func openConversationCrossHostMovesMonitorToTargetHost() async throws {
+        let (runtime, dir) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        await runtime.launchRestore()
+        let bridge = try #require(runtime.bridge)
+        let hostId = try #require(runtime.selectedHostId)
+        let session = try #require(bridge.sessionRows.first)
+
+        await bridge.stopHostMonitorAndWait()
+        #expect(!bridge.isHostMonitorActive)
+
+        // Simulate currently viewing another Host when a notification or deep
+        // link opens a conversation on `hostId`.
+        runtime.selectedHostId = "other-host"
+        #expect(runtime.selectedHostId == "other-host")
+
+        runtime.openConversation(hostId: hostId, sessionId: session.sessionId, title: session.title)
+        let active = await waitUntil { bridge.isHostMonitorActive }
+        #expect(active, "cross-host openConversation must move Host monitoring to the target Host")
+        #expect(runtime.selectedHostId == hostId)
+    }
+
     @Test("only an active, resumed, paired and unrevoked scene reconnects on a path change")
     func pathChangeReconnectsOnlyWhenAuthorized() async throws {
         let (runtime, dir) = try makeRuntime()
