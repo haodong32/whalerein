@@ -147,7 +147,12 @@ Consequences that callers must know:
 - Read-write history, state and watch treat "thread removed" as a definite
   `NotFound`; "not materialized" remains an empty-history case.
 - `create_session` maps a classified `thread/start` rejection to a definite
-  `Rejected(code)`; only wording with no rejection class stays uncertain.
+  `Rejected(code)`; only wording with no rejection class stays uncertain. Its
+  entry guard rejects unsupported request shapes before the transport: a
+  read-only source, `preferred_session`, and `workspace` all return
+  `Unsupported`. `thread/start` accepts only `cwd` and has no workspace id, so
+  Hub's `CreateSession.workspace_id` is rejected explicitly at the adapter
+  boundary instead of being silently ignored (resolved CODEX-R3).
 - Transport loss before a frame enters the writer queue (`FailureKind::NotSent`)
   is a definite rejection for mutations; queued-but-unanswered requests and
   deadlines stay uncertain. Message replies (`write_resolution`) that were not
@@ -183,10 +188,6 @@ cargo test -p whalerein-hub-codex
 - **Remaining item types (CODEX-R1).** `collabToolCall`, `dynamicToolCall`,
   `imageView`, and review/compaction items remain dropped (`fileChange`,
   `mcpToolCall`, and `webSearch` are now mapped into bounded `ToolActivity`).
-- **`workspace` on create (CODEX-R3).** `CreateRequest.workspace` is not mapped
-  or rejected on `thread/start`; Hub's `CreateSession.workspace_id` can therefore
-  be silently ignored for Codex. Needs a product decision: reject as
-  unsupported or map to `thread/start.cwd`.
 - **Non-history `NotFound` (CODEX-R4).** `list_sessions`, `models`/`catalog` and
   `loaded_unindexed_sessions` still map native `NotFound` through
   `rpc_reject_to_error` to `Protocol`; reachability is narrow (a vanished thread

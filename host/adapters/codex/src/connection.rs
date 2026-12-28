@@ -1374,7 +1374,10 @@ impl crate::AgentConnection for CodexConnection {
         &self,
         request: whalerein_hub::CreateRequest,
     ) -> Result<whalerein_hub::CreatedSession, AdapterError> {
-        if self.config.read_only || request.preferred_session.is_some() {
+        if self.config.read_only
+            || request.preferred_session.is_some()
+            || request.workspace.is_some()
+        {
             return Err(AdapterError::Unsupported);
         }
         let mut params = json!({});
@@ -3136,6 +3139,31 @@ mod tests {
         let frame = frames.recv().await.unwrap();
         assert_eq!(frame["id"], serde_json::json!("r"));
         assert_eq!(frame["result"]["decision"], serde_json::json!("decline"));
+    }
+
+    #[tokio::test]
+    async fn create_session_rejects_a_workspace_id_without_sending_a_request() {
+        let (sender, mut frames) = mpsc::unbounded_channel();
+        let (_inbound, receiver) = mpsc::unbounded_channel();
+        let connection = test_connection(
+            Box::new(CollectingWriter { sender }),
+            Box::new(ChannelReader { receiver }),
+        );
+        let error = connection
+            .create_session(whalerein_hub::CreateRequest {
+                request_id: "create-workspace".into(),
+                preferred_session: None,
+                cwd: Some("/tmp/project".into()),
+                workspace: Some("workspace-1".into()),
+                preset: None,
+            })
+            .await
+            .expect_err("thread/start has no workspace id, so the create must be refused");
+        assert!(matches!(error, AdapterError::Unsupported));
+        assert!(
+            frames.try_recv().is_err(),
+            "an unsupported create request must be rejected before it reaches the transport"
+        );
     }
 
     #[test]
