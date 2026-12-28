@@ -97,3 +97,46 @@ func TestDeviceFixedChannelsIncludeHostPresence(t *testing.T) {
 		t.Fatal("bound device subscribed to a foreign Host presence")
 	}
 }
+
+// The 101 Switching Protocols response carries the bound Host's initial
+// presence so the client knows before reading its first frame whether the Hub
+// is already offline, avoiding a transient "connected" flash on upgrade.
+func TestBoundDeviceUpgradeResponseCarriesHostOnlineHeader(t *testing.T) {
+	server := newTestServer(t, newAuthFixture())
+	httpServer := httptest.NewServer(server.Handler())
+	t.Cleanup(httpServer.Close)
+	url := "ws" + strings.TrimPrefix(httpServer.URL, "http") + "/v1/ws"
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Offline Host -> header is "0".
+	offlineDevice, resp, err := websocket.Dial(ctx, url+"?host_id=h", &websocket.DialOptions{
+		Subprotocols: []string{Subprotocol},
+		HTTPHeader:   map[string][]string{"Authorization": {"Bearer device-token"}},
+	})
+	if err != nil {
+		t.Fatalf("dial offline device: %v", err)
+	}
+	t.Cleanup(func() { _ = offlineDevice.CloseNow() })
+	if got := resp.Header.Get(HostOnlineHeader); got != "0" {
+		t.Fatalf("%s = %q while Host is offline; want %q", HostOnlineHeader, got, "0")
+	}
+
+	// Bring the Host online, then dial a second bound Device -> header is "1".
+	host := dial(t, url, "host:h:host-credential")
+	waitConnections(t, server, 2)
+	_ = host
+
+	onlineDevice, resp, err := websocket.Dial(ctx, url+"?host_id=h", &websocket.DialOptions{
+		Subprotocols: []string{Subprotocol},
+		HTTPHeader:   map[string][]string{"Authorization": {"Bearer device-token"}},
+	})
+	if err != nil {
+		t.Fatalf("dial online device: %v", err)
+	}
+	t.Cleanup(func() { _ = onlineDevice.CloseNow() })
+	if got := resp.Header.Get(HostOnlineHeader); got != "1" {
+		t.Fatalf("%s = %q while Host is online; want %q", HostOnlineHeader, got, "1")
+	}
+}

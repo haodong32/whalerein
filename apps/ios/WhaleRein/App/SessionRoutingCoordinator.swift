@@ -154,13 +154,22 @@ final class SessionRoutingCoordinator {
     /// reset cannot publish into the next activation.
     private func refreshShellInBackground(generation: UInt64) {
         guard let bridge = runtime.bridge else { return }
-        Task { [runtime] in
+        Task { [weak self, runtime] in
             await bridge.loadHosts()
-            guard generation == runtime.activationGeneration else { return }
+            guard let self, generation == runtime.activationGeneration else { return }
             if let access = bridge.shell?.access {
                 runtime.applyCoreAccess(access)
             }
+            guard !runtime.isAccessBlocked else { return }
             runtime.refreshPairedState()
+            if !runtime.isPaired {
+                runtime.closeConversation()
+                if runtime.router.presented == .settings {
+                    runtime.router.dismiss()
+                }
+                return
+            }
+            closeConversationIfHostRemoved()
         }
     }
 

@@ -36,6 +36,9 @@ use crate::diagnostics::journal::{DiagnosticKind, Diagnostics};
 
 /// The one accepted subprotocol version.
 pub const WS_SUBPROTOCOL: &str = "whalerein.v1";
+/// Optional upgrade response header carrying the bound Host's initial presence
+/// (`"1"` online, `"0"` offline) on the 101 response.
+const HOST_ONLINE_HEADER: &str = "x-whalerein-host-online";
 /// A hard-disconnected device must be observable promptly; the connection
 /// sends a protocol ping on this cadence so a dead peer is detected without
 /// waiting for TCP.
@@ -1427,12 +1430,12 @@ impl DeviceWsClient {
             Ok(request) => request,
             Err(error) => return Outcome::Terminal(error),
         };
-        let socket = match self.connect(request).await {
-            Ok(socket) => {
+        let (socket, initial_host_online) = match self.connect(request).await {
+            Ok(connected) => {
                 // The endpoint exists, so earlier refusals were not
                 // consecutive evidence of an incompatible deployment.
                 *endpoint_refusals = 0;
-                socket
+                connected
             }
             Err(error) if is_endpoint_refusal(&error) => {
                 let Some(next) = next_endpoint_refusal(*endpoint_refusals) else {
@@ -1482,6 +1485,13 @@ impl DeviceWsClient {
             frame_bytes: u64::from(self.settings.budget.packet_bytes).min(MAX_FRAME_BYTES as u64),
         });
         let (mut sink, mut stream) = socket.split();
+        // Seed Hub presence from the 101 upgrade header BEFORE publishing
+        // `Subscribed` so an already-offline Hub projects `Connecting -> Offline`
+        // directly without flashing a transient `Connected` state. Older Access
+        // nodes omit the header and fall back to the sequenced presence frame.
+        if let Some(online) = initial_host_online {
+            on_state(WsConnectionEvent::HostPresence { online });
+        }
         // Access auto-subscribes all fixed inbound device channels during the
         // `?host_id=<id>` HTTP upgrade, so the connection is usable immediately
         // with zero post-upgrade handshake frames.
@@ -2128,7 +2138,13 @@ impl DeviceWsClient {
     async fn connect(
         &self,
         request: tokio_tungstenite::tungstenite::http::Request<()>,
-    ) -> Result<WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>, AccessError> {
+    ) -> Result<
+        (
+            WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
+            Option<bool>,
+        ),
+        AccessError,
+    > {
         let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
             .max_message_size(Some(MAX_FRAME_BYTES))
             .max_frame_size(Some(MAX_FRAME_BYTES));
@@ -2147,19 +2163,34 @@ impl DeviceWsClient {
                         .await
                         .map_err(|error| handshake_error(&error))?;
                 verify_subprotocol(&response)?;
-                Ok(socket)
+                Ok((socket, parse_host_online_header(&response)))
             } else {
                 let (socket, response) = connect_async_with_config(request, Some(config), true)
                     .await
                     .map_err(|error| handshake_error(&error))?;
                 verify_subprotocol(&response)?;
-                Ok(socket)
+                Ok((socket, parse_host_online_header(&response)))
             }
         };
         match tokio::time::timeout(CONNECT_TIMEOUT, handshake).await {
             Ok(result) => result,
             Err(_) => Err(AccessError::wait_timeout("WebSocket connect timed out")),
         }
+    }
+}
+
+fn parse_host_online_header<T>(
+    response: &tokio_tungstenite::tungstenite::http::Response<T>,
+) -> Option<bool> {
+    match response
+        .headers()
+        .get(HOST_ONLINE_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+    {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
     }
 }
 
@@ -4206,6 +4237,81 @@ mod tests {
         assert!(result.is_ok(), "presence frames must not end the session");
         assert_eq!(*presence.lock().expect("presence"), vec![false, true]);
         assert_eq!(server.await.expect("server"), vec![40, 41, 42]);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::result_large_err)]
+    async fn upgrade_host_online_header_emits_presence_before_subscribed() {
+        use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("accept");
+            let _ws = tokio_tungstenite::accept_hdr_async(
+                tcp,
+                |_request: &Request, mut response: Response| {
+                    response.headers_mut().insert(
+                        "sec-websocket-protocol",
+                        tokio_tungstenite::tungstenite::http::HeaderValue::from_static(
+                            WS_SUBPROTOCOL,
+                        ),
+                    );
+                    response.headers_mut().insert(
+                        HOST_ONLINE_HEADER,
+                        tokio_tungstenite::tungstenite::http::HeaderValue::from_static("0"),
+                    );
+                    Ok::<Response, ErrorResponse>(response)
+                },
+            )
+            .await
+            .expect("ws accept");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+
+        let mut settings = test_settings();
+        settings.endpoint = Url::parse(&format!("ws://{addr}/v1/ws")).expect("url");
+        let client =
+            DeviceWsClient::with_diagnostics(settings, "host", "device", "token", Arc::default());
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (events_sink, stop_flag) = (Arc::clone(&events), Arc::clone(&stop));
+        let result = client
+            .run(
+                || stop_flag.load(Ordering::SeqCst),
+                |_| true,
+                |_| true,
+                |_| true,
+                |_| true,
+                |event| {
+                    let mut log = events_sink.lock().expect("events");
+                    match event {
+                        WsConnectionEvent::Connected { .. } => log.push("connected"),
+                        WsConnectionEvent::HostPresence { online: false } => {
+                            log.push("presence:offline")
+                        }
+                        WsConnectionEvent::HostPresence { online: true } => {
+                            log.push("presence:online")
+                        }
+                        WsConnectionEvent::Subscribed { .. } => {
+                            log.push("subscribed");
+                            stop_flag.store(true, Ordering::SeqCst);
+                        }
+                        WsConnectionEvent::Disconnected => log.push("disconnected"),
+                    }
+                },
+                None,
+            )
+            .await;
+        assert!(result.is_ok(), "handshake must succeed: {result:?}");
+        assert_eq!(
+            *events.lock().expect("events"),
+            vec!["connected", "presence:offline", "subscribed"],
+            "initial presence must arrive before Subscribed so an offline Hub never flashes Connected"
+        );
+        server.await.expect("server");
     }
 
     #[tokio::test]
