@@ -14,6 +14,8 @@ struct ApprovalCardView: View {
     /// Distinct haptics: allowing is a success, rejecting is a warning.
     @State private var allowFeedback = 0
     @State private var rejectFeedback = 0
+    /// Per-row "Copied" confirmation for the detail sheet's clipboard rows.
+    @State private var copyFeedback = CopyFeedback()
 
     private var isPending: Bool {
         approval.actionable
@@ -91,6 +93,9 @@ struct ApprovalCardView: View {
         .onChange(of: autoPresent) { _, _ in
             triggerAutoPresentIfNeeded()
         }
+        .onChange(of: showsSheet) { _, isPresented in
+            if !isPresented { copyFeedback.reset() }
+        }
     }
 
     private func triggerAutoPresentIfNeeded() {
@@ -99,7 +104,10 @@ struct ApprovalCardView: View {
         onAutoPresentConsumed?()
     }
 
-    private var approvalSheet: some View {
+    /// The detail sheet content. Internal so the golden-snapshot suite can
+    /// present the production sheet in its own sheet harness; the card still
+    /// presents it through `.sheet` in the app.
+    var approvalSheet: some View {
         NavigationStack {
             List {
                 if let errorKey = bridge.conversationActionError {
@@ -130,15 +138,22 @@ struct ApprovalCardView: View {
                         }
                     }
                     if !approval.reviewAction.isEmpty {
-                        Text(verbatim: approval.reviewAction)
-                            .font(.subheadline)
-                            .textSelection(.enabled)
+                        copyableDetailRow(
+                            text: approval.reviewAction,
+                            key: "reviewAction",
+                            font: .subheadline,
+                            color: .primary,
+                            accessibilityId: "approval.copy.reviewAction.\(approval.approvalId)"
+                        )
                     }
                     if !approval.reviewTarget.isEmpty {
-                        Text(verbatim: approval.reviewTarget)
-                            .font(.footnote.monospaced())
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
+                        copyableDetailRow(
+                            text: approval.reviewTarget,
+                            key: "reviewTarget",
+                            font: .footnote.monospaced(),
+                            color: .secondary,
+                            accessibilityId: "approval.copy.reviewTarget.\(approval.approvalId)"
+                        )
                     }
                     if !approval.reviewImpact.isEmpty {
                         Text(verbatim: approval.reviewImpact)
@@ -195,5 +210,38 @@ struct ApprovalCardView: View {
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
+    }
+
+    /// One selectable detail line with a compact trailing copy affordance. The
+    /// icon flips to a checkmark while this row's write is the latest copy.
+    private func copyableDetailRow(
+        text: String,
+        key: String,
+        font: Font,
+        color: Color,
+        accessibilityId: String
+    ) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(verbatim: text)
+                .font(font)
+                .foregroundStyle(color)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button {
+                PlatformPasteboard.setString(text)
+                copyFeedback.markCopied(key)
+            } label: {
+                Image(systemName: copyFeedback.copiedKey == key ? "checkmark" : "doc.on.doc")
+                    .font(.caption2)
+                    .foregroundStyle(
+                        copyFeedback.copiedKey == key ? Color.green : Color.secondary
+                    )
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text(L10n.conversationMessageCopy.key))
+            .accessibilityIdentifier(accessibilityId)
+        }
     }
 }

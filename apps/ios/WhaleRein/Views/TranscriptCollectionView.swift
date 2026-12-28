@@ -17,6 +17,7 @@ struct TranscriptCollectionView: UIViewRepresentable {
     @Binding var isNearBottom: Bool
     @Binding var hasUnreadBelow: Bool
     var onInitialLayoutReady: (() -> Void)? = nil
+    var onReuseInComposer: ((String) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
@@ -25,7 +26,8 @@ struct TranscriptCollectionView: UIViewRepresentable {
             sessionId: sessionId,
             isNearBottom: $isNearBottom,
             hasUnreadBelow: $hasUnreadBelow,
-            onInitialLayoutReady: onInitialLayoutReady
+            onInitialLayoutReady: onInitialLayoutReady,
+            onReuseInComposer: onReuseInComposer
         )
     }
 
@@ -74,7 +76,8 @@ struct TranscriptCollectionView: UIViewRepresentable {
             hostId: hostId,
             sessionId: sessionId,
             scrollToBottomTrigger: scrollToBottomTrigger,
-            onInitialLayoutReady: onInitialLayoutReady
+            onInitialLayoutReady: onInitialLayoutReady,
+            onReuseInComposer: onReuseInComposer
         )
     }
 }

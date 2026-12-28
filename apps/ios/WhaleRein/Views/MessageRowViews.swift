@@ -19,6 +19,9 @@ struct MessageRowView: View {
     var expandedBlockIds: Set<String>? = nil
     var onToggleExpand: ((String) -> Void)? = nil
     var onInlineLayoutToggle: (() -> Void)? = nil
+    /// Seeds the composer with this user message. Only user rows offer the
+    /// action, and only when the owning screen supplies the closure.
+    var onReuseInComposer: ((String) -> Void)? = nil
     @State private var showsFailure = false
     @State private var showsSelectText = false
     @State private var copyFeedback = CopyFeedback()
@@ -259,6 +262,13 @@ struct MessageRowView: View {
         } else {
             content.contextMenu {
                 Button(L10n.conversationMessageCopy.key) { PlatformPasteboard.setString(fullText) }
+                if item.role == .user, let onReuseInComposer {
+                    Button {
+                        onReuseInComposer(fullText)
+                    } label: {
+                        Label(L10n.conversationMessageReuse.key, systemImage: "arrow.uturn.left")
+                    }
+                }
                 Button { showsSelectText = true } label: {
                     Label(L10n.conversationMessageSelectText.key, systemImage: "text.cursor")
                 }
