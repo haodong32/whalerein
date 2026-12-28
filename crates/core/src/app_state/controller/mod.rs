@@ -27,10 +27,10 @@ use crate::app_state::error::{AppError, AppResult, ErrorCode};
 use crate::app_state::observer::{
     AppEvent, AppEventReceiver, AppObserver, ObserverHub, SubscriptionHandle,
 };
-use crate::app_state::scope::AccountScope;
 use crate::app_state::policy::{
     effective_idle_delivery, effective_running_delivery, resolve_delivery, CapabilityProjection,
 };
+use crate::app_state::scope::AccountScope;
 use crate::app_state::scope::ScopeToken;
 use crate::app_state::snapshot::{
     AccessState, AppAttachmentDescriptor, AppCachedMessageEvidence, AppCommandStatus,

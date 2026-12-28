@@ -1608,7 +1608,10 @@ async fn permit_wait_revalidates_target_after_uncheck_and_does_not_open_watch() 
         .err()
         .expect("waiter must reject after instance is unchecked");
     assert!(
-        matches!(err, crate::HubError::NotChecked | crate::HubError::StaleTarget),
+        matches!(
+            err,
+            crate::HubError::NotChecked | crate::HubError::StaleTarget
+        ),
         "expected NotChecked or StaleTarget after uncheck during permit wait, got {err:?}"
     );
 }

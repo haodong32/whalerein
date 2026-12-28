@@ -1758,7 +1758,12 @@ async fn unanswerable_question_batch_does_not_raise_an_alert() {
     batch.answerable = false;
     batch.phase = NativeQuestionPhase::ReplyQueued;
     let mut source = question_batch_fixture().with_runtime_phase("running");
-    source.question_inventory.as_mut().expect("batch inventory").batches.clear();
+    source
+        .question_inventory
+        .as_mut()
+        .expect("batch inventory")
+        .batches
+        .clear();
     let adapter = attach_spec(&hub, source).await;
 
     router.enable_session_alerts_with(fast_config(Duration::from_millis(50)));
@@ -1767,10 +1772,7 @@ async fn unanswerable_question_batch_does_not_raise_an_alert() {
 
     assert!(adapter.set_questions("batch", vec![flat.clone()]));
     assert!(adapter.set_question_inventory("batch", Some(inventory)));
-    adapter.emit(
-        "batch",
-        crate::SourceEvent::QuestionRequested(flat),
-    );
+    adapter.emit("batch", crate::SourceEvent::QuestionRequested(flat));
     expect_no_alert(&mut outbox, Duration::from_millis(150)).await;
 }
 
@@ -1790,7 +1792,12 @@ async fn multi_question_batch_counts_as_one_pending_item() {
         .question_inventory
         .expect("batch inventory");
     let mut source = question_batch_fixture().with_runtime_phase("running");
-    source.question_inventory.as_mut().expect("batch inventory").batches.clear();
+    source
+        .question_inventory
+        .as_mut()
+        .expect("batch inventory")
+        .batches
+        .clear();
     let adapter = attach_spec(&hub, source).await;
 
     router.enable_session_alerts_with(fast_config(Duration::from_millis(50)));
