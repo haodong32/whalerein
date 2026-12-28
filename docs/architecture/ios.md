@@ -161,6 +161,13 @@ A Source delivery ID can associate the receipt with a committed user row
 whose canonical message ID differs. The association works with either
 arrival order and is scoped to the selected session.
 
+A user row's context menu copies the message, selects its text, or seeds the
+Core-owned draft: the shell writes `AppStateBridge.draftText`, calls the
+debounced save and focuses the composer, and never owns draft state itself.
+The approval detail sheet gives the review action and target rows the same
+one-tap copy through the shared `CopyFeedback` state that every other copy
+control uses.
+
 Core bounds the resident transcript window (1,000 items or 4 MiB of block
 text). Older pages stop loading once the window is full; the snapshot reports
 `window_capped` so the header explains the stop instead of offering an action

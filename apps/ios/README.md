@@ -428,7 +428,10 @@ temporary directory.
    rows for short or accessibility-size transcripts, plain-text streaming
    preview, native Markdown for committed assistant text (AttributedString inline + fenced code parser),
    typed tool/notice/question/approval rows, copy confirmation, approval card
-   with Allow Once/Reject bound to version+digest, composer with draft,
+   with Allow Once/Reject bound to version+digest, user-message context actions
+   (copy, Edit in Composer, select text), approval detail rows with one-tap copy
+   of the review action and target, a next-review capsule in the toolbar while
+   another session of the Host waits on the user, composer with draft,
    capability-aware Send/Steer/Queue, Stop and uncertain/pending status,
    jump-to-latest while scrolled up, and a cached/offline banner when the open
    session came from cached sessions.
