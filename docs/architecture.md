@@ -15,7 +15,7 @@ flowchart LR
     Access <-->|WebSocket channels| Hub["Hub Host (host/hub)"]
     Access <-->|WebSocket queries, replies, control and device live| Core
     Hub -->|0600 UDS / Pipe JSON-RPC| DSH["DSH + @whalerein/dsh-app-server"]
-    Hub -->|0600 UDS / stdio JSON-RPC| Codex["Codex App Server"]
+    Hub -->|owned stdio JSON-RPC / CODEX_HOME| Codex["Codex App Server"]
 ```
 
 | Component | Code | Architecture |

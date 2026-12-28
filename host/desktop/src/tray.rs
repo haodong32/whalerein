@@ -677,7 +677,6 @@ async fn act<R: tauri::Runtime>(
                 "share" | "unshare" => {
                     state.toggle_owner_agent(target, action == "share").await?;
                 }
-                "connect" => windows::open_codex_setup(app, target)?,
                 "disconnect" => state.disconnect_owner_device(target)?,
                 "revoke" => {
                     let active = state
@@ -844,7 +843,6 @@ mod tests {
             status: status.to_owned(),
             remote_enabled,
             can_toggle: true,
-            read_only: false,
             detail: None,
             capabilities: Vec::new(),
             app_server: None,
@@ -930,8 +928,8 @@ mod tests {
                 checked: true,
             })
             .chain(std::iter::once(AgentEntry::Item {
-                id: "connect:p4".to_owned(),
-                label: "codex · p4 · Connect…".to_owned(),
+                id: "share:p4".to_owned(),
+                label: "codex · p4 · Install plugin…".to_owned(),
                 enabled: true,
             }))
             .collect();
@@ -976,7 +974,7 @@ mod tests {
         assert!(matches!(
             &entries[4],
             AgentEntry::Item { id, label, enabled: true }
-            if id == "connect:p4" && label.ends_with("Connect…")
+            if id == "share:p4" && label.ends_with("Install plugin…")
         ));
     }
 }
@@ -1000,7 +998,6 @@ mod harness_tests {
             status: status.to_owned(),
             remote_enabled,
             can_toggle: true,
-            read_only: false,
             detail: None,
             capabilities: Vec::new(),
             app_server: None,
@@ -1145,8 +1142,8 @@ mod harness_tests {
         assert_eq!(
             entries[2],
             AgentEntry::Item {
-                id: "connect:setup".to_string(),
-                label: "codex · setup · Connect…".to_string(),
+                id: "share:setup".to_string(),
+                label: "codex · setup · Install plugin…".to_string(),
                 enabled: true,
             }
         );
@@ -1225,7 +1222,7 @@ mod harness_tests {
     }
 
     #[tokio::test]
-    async fn tray_actions_refresh_ignore_unknown_ids_and_open_codex_setup() {
+    async fn tray_actions_refresh_ignore_unknown_ids_and_open_no_windows() {
         let (app, _runtime) = standalone_app().await;
         let state = app.state();
         act(&app.handle(), state.clone(), "refresh").await.unwrap();
@@ -1235,10 +1232,14 @@ mod harness_tests {
         act(&app.handle(), state.clone(), "unknown:target")
             .await
             .unwrap();
+        // The removed Codex connect action is just an unknown action now:
+        // it must be ignored without opening any window.
         act(&app.handle(), state.clone(), "connect:public-codex")
             .await
             .unwrap();
-        assert!(app.handle().get_webview_window("settings").is_some());
+        assert!(app.handle().get_webview_window("settings").is_none());
+        assert!(app.handle().get_webview_window("pairing").is_none());
+        assert!(app.handle().get_webview_window("advanced").is_none());
         // Without a relay the owner view is unavailable, and the action says so.
         let error = act(&app.handle(), state.clone(), "disconnect:missing")
             .await
@@ -1546,7 +1547,6 @@ mod menu_plan_tests {
             status: status.to_string(),
             remote_enabled: remote,
             can_toggle: true,
-            read_only: false,
             detail: None,
             capabilities: Vec::new(),
             app_server: None,
@@ -1787,7 +1787,7 @@ mod menu_plan_tests {
             [
                 "  check unshare:a | dsh · a | false | true",
                 "  check share:b | dsh · b | false | false",
-                "  item connect:c | codex · c · Connect… | true",
+                "  item share:c | codex · c · Install plugin… | false",
                 "  check share:d | dsh · d | false | false",
                 "  check share:e | other · e | false | false",
             ]
@@ -1892,7 +1892,7 @@ mod menu_plan_tests {
             [
                 "item warning:conflict | dsh · conflict (profile conflict) | false",
                 "item warning:unstable | dsh · unstable (profile identity unavailable) | false",
-                "item connect:setup | codex · setup · Connect… | false",
+                "item share:setup | codex · setup · Install plugin… | false",
             ]
         );
     }

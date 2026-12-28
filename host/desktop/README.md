@@ -39,7 +39,7 @@ starts the tray without opening a window.
 `pnpm hub:ui` runs Vite in development mode, where the bridge falls back to the
 mock fixtures. Useful query parameters: `?debug=1` (dev environment switch),
 `?channel=preview` (preview environment switch),
-`?scenario=ready|codex-setup|dsh-app-server-conflict|...`, `?owner=devices` and
+`?scenario=ready|codex-local|dsh-app-server-conflict|...`, `?owner=devices` and
 `?pairing=expired|paired|error`.
 
 ## Build channels

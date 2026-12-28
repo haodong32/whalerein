@@ -44,7 +44,7 @@ interface BridgeCall {
 
 /** Browser-only controls used by the Playwright acceptance suite. */
 interface HubMockControl {
-  readonly calls: BridgeCall[];
+  calls: BridgeCall[];
   /** Choose the outcome of the next three-step enrollment diagnostic. */
   setEnrollOutcome(outcome: EnrollOutcome): void;
   /** Reject the next `enroll_standalone_server` call without a diagnostic result. */
@@ -62,7 +62,6 @@ interface HubMockControl {
   setRemoteDisableUnavailable(): void;
   setCloudState(state: CloudState, message?: string | null): void;
   setNetwork(state: 'ok' | 'error'): void;
-  setCodexSocketReady(ready?: boolean): void;
   setDshControlOffline(): void;
   setDiscoveryFailure(enabled: boolean): void;
   setRuntimeSnapshotFailure(enabled: boolean): void;
@@ -72,11 +71,6 @@ interface HubMockControl {
    * time, so a test can prove a stale response never overwrites newer data.
    */
   holdNextSourceResponses(count: number, delayMs?: number): void;
-  /** Hold the next Codex connect/restart response or pairing status read open. */
-  holdNextCodexConnect(): void;
-  releaseCodexConnect(): void;
-  holdNextCodexRestart(): void;
-  releaseCodexRestart(): void;
   /** Hold the next enrollment URI parse response open at its captured result. */
   holdNextEnrollParse(): void;
   releaseEnrollParse(): void;
@@ -112,13 +106,7 @@ declare global {
 }
 
 type BridgeHoldKind =
-  | 'codex-connect'
-  | 'codex-restart'
-  | 'parse-enroll'
-  | 'enroll'
-  | 'pairing-status'
-  | 'owner-snapshot'
-  | 'window-close';
+  'parse-enroll' | 'enroll' | 'pairing-status' | 'owner-snapshot' | 'window-close';
 
 interface BridgeHold {
   promise: Promise<void>;
@@ -349,8 +337,6 @@ export function createMockBridge(): HubBridge {
     BridgeHoldKind,
     { pending: BridgeHold | null; release: (() => void) | null }
   > = {
-    'codex-connect': { pending: null, release: null },
-    'codex-restart': { pending: null, release: null },
     'parse-enroll': { pending: null, release: null },
     enroll: { pending: null, release: null },
     'pairing-status': { pending: null, release: null },
@@ -474,7 +460,6 @@ export function createMockBridge(): HubBridge {
         status: agent.status,
         remoteEnabled: agent.remoteEnabled,
         canToggle: agent.canToggle,
-        readOnly: agent.readOnly,
         detail: agent.detail,
         agentId: agent.runtime ? agent.id : null,
         profile: agent.runtime ? 'default' : null,
@@ -814,9 +799,6 @@ export function createMockBridge(): HubBridge {
       record('confirm_native', { title, message });
       return nativeConfirmation;
     },
-    async onConnectCodex() {
-      return () => {};
-    },
     async onStateChanged(refresh) {
       window.addEventListener(HUB_STATE_CHANGED, refresh);
       return () => window.removeEventListener(HUB_STATE_CHANGED, refresh);
@@ -856,40 +838,6 @@ export function createMockBridge(): HubBridge {
       agent.status = 'needsRestart';
       agent.detail = RESTART_DETAIL;
       return { sources: cloneControls(), restartRequired: true };
-    },
-    async connectCodex(id) {
-      record('connect_codex', { id });
-      await waitForHold('codex-connect');
-      if (
-        scenario === 'codex-setup' &&
-        !agents.some((agent) => agent.id === id && agent.canToggle)
-      ) {
-        return {
-          state: 'setup',
-          running: true,
-          automatic: true,
-          cliCommand: "codex app-server daemon start && codex --remote 'unix:///test/socket'",
-          desktopCommand:
-            "open --env 'CODEX_APP_SERVER_WS_URL=ws+unix:///test/socket:/rpc' /Applications/ChatGPT.app",
-          serverCommand: null
-        };
-      }
-      const agent = agents.find((entry) => entry.id === id);
-      if (agent) {
-        agent.remoteEnabled = true;
-        agent.status = 'ready';
-        agent.runtime = 'attached';
-      }
-      return { state: 'connected', sources: cloneControls() };
-    },
-    async restartCodexClient(id, client) {
-      record('restart_codex_client', { id, client });
-      await waitForHold('codex-restart');
-      const agent = agents.find((entry) => entry.id === id);
-      if (agent) {
-        agent.status = 'off';
-        agent.canToggle = true;
-      }
     },
     async setSourceRemoteEnabled(id, enabled) {
       record('set_source_remote_enabled', { id, enabled });
@@ -1078,13 +1026,6 @@ export function createMockBridge(): HubBridge {
           : null
       };
     },
-    setCodexSocketReady(ready = true) {
-      const agent = agents.find((entry) => entry.id === 'codex-local');
-      if (agent) {
-        agent.status = ready ? 'off' : 'notRunning';
-        agent.canToggle = ready;
-      }
-    },
     setDshControlOffline() {
       const agent = agents.find((entry) => entry.id === 'external-agent');
       if (agent) agent.status = 'notRunning';
@@ -1119,18 +1060,6 @@ export function createMockBridge(): HubBridge {
     holdNextSourceResponses(count, delayMs = 1000) {
       sourceHoldRemaining = Math.max(0, Math.trunc(count));
       sourceHoldDelayMs = Math.max(0, Math.trunc(delayMs));
-    },
-    holdNextCodexConnect() {
-      holdNext('codex-connect');
-    },
-    releaseCodexConnect() {
-      releaseHeld('codex-connect');
-    },
-    holdNextCodexRestart() {
-      holdNext('codex-restart');
-    },
-    releaseCodexRestart() {
-      releaseHeld('codex-restart');
     },
     holdNextEnrollParse() {
       holdNext('parse-enroll');

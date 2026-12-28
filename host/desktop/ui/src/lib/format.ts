@@ -29,7 +29,6 @@ export interface Agent {
   label: string;
   remoteEnabled: boolean;
   canToggle: boolean;
-  readOnly?: boolean;
   status: AgentStatus;
   detail: string | null;
   agentId: string | null;
@@ -119,7 +118,8 @@ const HOST_SOURCE_PRODUCT = 'host';
  * stable row identity: each control claims at most one snapshot row with the
  * same product + label, and every leftover snapshot row stays distinct instead
  * of sharing a synthetic key. A control the snapshot does not list keeps its
- * control-side status, never falling back to a switch-derived guess.
+ * control-side status, except an off row whose switch can still start sharing:
+ * that row is reported as available so the owner can enable it in place.
  */
 export function mergeAgents(snapshot: RuntimeSnapshot | null, controls: SourceControl[]): Agent[] {
   // The runtime snapshot carries an explicit pseudo-source for Host-owned
@@ -146,15 +146,17 @@ export function mergeAgents(snapshot: RuntimeSnapshot | null, controls: SourceCo
       control.product.toLowerCase() === 'dsh' &&
       control.status === 'notRunning' &&
       !control.appServer?.runningVersion;
+    // An off control row whose switch can enable sharing, with no live snapshot
+    // row behind it, is an agent that is present but not sharing yet.
+    const availableToShare =
+      control.status === 'off' && control.canToggle && (!source || source.state === 'offline');
     const status: AgentStatus = control.conflict
       ? 'conflict'
       : control.status === 'error'
         ? 'error'
         : dshOffline
           ? 'notRunning'
-          : control.product === 'codex' &&
-              control.status === 'off' &&
-              ((control.readOnly && control.canToggle) || source?.state === 'offline')
+          : availableToShare
             ? 'available'
             : source
               ? runtimeStatus(source, control.remoteEnabled)
@@ -165,7 +167,6 @@ export function mergeAgents(snapshot: RuntimeSnapshot | null, controls: SourceCo
       label: control.label,
       remoteEnabled: control.remoteEnabled,
       canToggle: control.canToggle,
-      ...(control.readOnly ? { readOnly: true } : {}),
       status,
       detail:
         status === 'conflict'

@@ -1,18 +1,26 @@
-//! Read-only discovery of installed Codex builds and configured endpoints.
+//! Discovery of the local Codex profile and explicitly configured endpoints.
 //!
-//! Discovery never installs, upgrades or starts a product. It reports the
-//! binary/version it actually found, the managed data root, explicitly
-//! configured external endpoints and whether each endpoint is reachable now.
+//! Discovery never installs, upgrades, starts or signs in a product. It reports
+//! the binary/version it actually found, the resolved Codex home, explicitly
+//! configured external endpoints and whether each configured endpoint is
+//! reachable now.
+//!
+//! The default candidate is the user's own Codex profile (`$CODEX_HOME`, falling
+//! back to `$HOME/.codex`). Attaching it lazily spawns
+//! `codex app-server --listen stdio://` with that home, so no shared daemon and
+//! no socket coordination is required.
 
 use std::path::{Path, PathBuf};
 
 use crate::identity::sha256_hex;
 use crate::CodexAdapterConfig;
 
+pub(crate) const LOCAL_DESCRIPTOR: &str = "local-stdio";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum EndpointKind {
-    /// Managed App Server on a user-private Unix socket.
-    ManagedUnix(PathBuf),
+    /// The default lazily spawned stdio App Server over the user's Codex home.
+    LocalStdio,
     /// Explicitly configured external Unix socket (WebSocket framing).
     ExternalUnix(PathBuf),
     /// Explicitly configured external TCP WebSocket endpoint.
@@ -24,9 +32,8 @@ pub(crate) enum EndpointKind {
 impl EndpointKind {
     pub(crate) fn descriptor(&self) -> String {
         match self {
-            Self::ManagedUnix(path) | Self::ExternalUnix(path) => {
-                format!("unix:{}", path.display())
-            }
+            Self::LocalStdio => LOCAL_DESCRIPTOR.to_string(),
+            Self::ExternalUnix(path) => format!("unix:{}", path.display()),
             Self::ExternalWs(url) => url.clone(),
             Self::Stdio(binary) => format!("stdio:{}", binary.display()),
         }
@@ -34,7 +41,8 @@ impl EndpointKind {
 
     pub(crate) fn path(&self) -> Option<&Path> {
         match self {
-            Self::ManagedUnix(path) | Self::ExternalUnix(path) => Some(path),
+            Self::LocalStdio => None,
+            Self::ExternalUnix(path) => Some(path),
             Self::Stdio(path) => Some(path),
             Self::ExternalWs(_) => None,
         }
@@ -42,6 +50,9 @@ impl EndpointKind {
 }
 
 pub(crate) fn parse_descriptor(descriptor: &str) -> Option<EndpointKind> {
+    if descriptor == LOCAL_DESCRIPTOR {
+        return Some(EndpointKind::LocalStdio);
+    }
     if let Some(path) = descriptor.strip_prefix("unix:") {
         return Some(EndpointKind::ExternalUnix(PathBuf::from(path)));
     }
@@ -52,6 +63,31 @@ pub(crate) fn parse_descriptor(descriptor: &str) -> Option<EndpointKind> {
         return Some(EndpointKind::Stdio(PathBuf::from(path)));
     }
     None
+}
+
+/// Resolve the Codex home the local profile serves.
+///
+/// Priority: explicit adapter configuration, `$CODEX_HOME`, `$HOME/.codex`.
+/// A relative or non-UTF-8 location is not a usable profile. The directory may
+/// not exist yet (the user installed Codex but has not signed in); attachment
+/// reports the login prompt instead of discovery hiding the profile.
+pub(crate) fn resolve_codex_home(config: &CodexAdapterConfig) -> Option<PathBuf> {
+    let candidate = config.codex_home.clone().or_else(|| {
+        std::env::var_os("CODEX_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".codex")))
+    })?;
+    usable_home(&candidate).then_some(candidate)
+}
+
+fn usable_home(path: &Path) -> bool {
+    path.is_absolute() && path.to_str().is_some()
+}
+
+/// Whether the profile has been initialized (a `codex login`/Desktop run
+/// created the home directory).
+pub(crate) fn codex_home_ready(path: &Path) -> bool {
+    path.is_dir()
 }
 
 /// Candidate executables in priority order. A deliberately configured path is
@@ -69,7 +105,7 @@ pub(crate) fn binary_candidates(config: &CodexAdapterConfig) -> Vec<PathBuf> {
     if let Some(binary) = std::env::var_os("WHALEREIN_CODEX_BINARY") {
         paths.push(binary.into());
     }
-    if let Some(root) = &config.data_root {
+    if let Some(root) = &config.codex_home {
         paths.extend(names.iter().map(|name| root.join("bin").join(name)));
     }
     if let Some(path) = std::env::var_os("PATH") {
@@ -131,73 +167,58 @@ pub(crate) fn parse_version(output: &str) -> Option<String> {
         .map(|token| token.trim().to_string())
 }
 
-/// Locate the local Codex profile and its existing App Server endpoint.
-/// This only describes the endpoint, even when the server is offline.
-pub(crate) fn local_endpoint() -> Option<crate::ExternalEndpoint> {
-    #[cfg(unix)]
-    {
-        let root = match std::env::var_os("CODEX_HOME") {
-            Some(path) => PathBuf::from(path),
-            None => PathBuf::from(std::env::var_os("HOME")?).join(".codex"),
-        };
-        if !root.is_absolute() || !root.is_dir() {
-            return None;
-        }
-        let socket = std::env::var_os("WHALEREIN_CODEX_SOCKET")
-            .or_else(|| std::env::var_os("WHALEREIN_CODEX_DESKTOP_SOCKET"))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| root.join("app-server-control/app-server-control.sock"));
-        if !socket.is_absolute() || socket.to_str().is_none() {
-            return None;
-        }
-        Some(crate::ExternalEndpoint {
-            label: "Local".into(),
-            descriptor: EndpointKind::ExternalUnix(socket).descriptor(),
-            data_root: root,
-            store_id: None,
-            opt_in: true,
-            expected_account: None,
-        })
-    }
-    #[cfg(not(unix))]
-    None
+/// Numeric release triple, ignoring prerelease/build suffixes and a leading
+/// `v`. The adapter accepts `0.130.0`, `0.130.0-beta`, and `v0.171.0`; it rejects
+/// a token without a numeric release.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Release {
+    major: u64,
+    minor: u64,
+    patch: u64,
 }
 
-/// Require a native socket restricted to the current user.
-#[cfg(unix)]
-pub(crate) fn private_unix_socket(path: &Path) -> bool {
-    use std::os::unix::fs::FileTypeExt;
-    std::fs::metadata(path).is_ok_and(|metadata| metadata.file_type().is_socket())
-        && crate::identity::is_user_private(path)
+pub(crate) fn parse_release(version: &str) -> Option<Release> {
+    let trimmed = version.trim();
+    let trimmed = trimmed.strip_prefix('v').unwrap_or(trimmed);
+    // SemVer prerelease and build metadata are not part of the ordering the
+    // adapter needs: any prerelease of a supported release is accepted.
+    let core = trimmed.split(['-', '+']).next().unwrap_or("").trim();
+    let mut parts = core.split('.');
+    let major = numeric(parts.next()?)?;
+    // Missing trailing components default to zero (`0.130` -> 0.130.0); an
+    // existing component that is not numeric makes the whole token invalid.
+    let minor = match parts.next() {
+        Some(component) => numeric(component)?,
+        None => 0,
+    };
+    let patch = match parts.next() {
+        Some(component) => numeric(component)?,
+        None => 0,
+    };
+    Some(Release {
+        major,
+        minor,
+        patch,
+    })
 }
 
-#[cfg(not(unix))]
-pub(crate) fn private_unix_socket(_path: &Path) -> bool {
-    false
+fn numeric(part: &str) -> Option<u64> {
+    let digits: String = part.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() || digits.len() != part.len() {
+        return None;
+    }
+    digits.parse().ok()
 }
 
-pub(crate) fn default_data_root() -> PathBuf {
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home).join("Library/Application Support/WhaleRein Hub/codex");
-        }
-    }
-    #[cfg(target_os = "windows")]
-    {
-        if let Ok(local) = std::env::var("LOCALAPPDATA") {
-            return PathBuf::from(local).join("WhaleRein Hub").join("codex");
-        }
-    }
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        return PathBuf::from(xdg).join("whalerein-hub").join("codex");
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home)
-            .join(".local/share/whalerein-hub")
-            .join("codex");
-    }
-    std::env::temp_dir().join("whalerein-hub-codex")
+/// Whether `version` satisfies the adapter's minimum release gate.
+pub(crate) fn version_supported(version: &str, minimum: &str) -> bool {
+    let Some(version) = parse_release(version) else {
+        return false;
+    };
+    let Some(minimum) = parse_release(minimum) else {
+        return false;
+    };
+    version >= minimum
 }
 
 /// Explicit shared-store identifier. Never a raw path.
@@ -208,11 +229,14 @@ pub(crate) fn store_id_for(codex_home: &Path) -> String {
     sha256_hex(&["whalerein/codex/store/v1", &canonical.to_string_lossy()])
 }
 
-/// Fast reachability probe. It opens the transport but does not handshake, so
-/// it cannot prove identity; `attach` does that.
+/// Fast reachability probe for an explicitly configured endpoint. It opens the
+/// transport but does not handshake, so it cannot prove identity; `attach` does.
+/// The default local profile is not running until the Hub starts it, so it is
+/// never reported as live.
 pub(crate) async fn endpoint_reachable(kind: &EndpointKind) -> bool {
     match kind {
-        EndpointKind::ManagedUnix(path) | EndpointKind::ExternalUnix(path) => {
+        EndpointKind::LocalStdio => false,
+        EndpointKind::ExternalUnix(path) => {
             #[cfg(unix)]
             {
                 matches!(
@@ -265,6 +289,10 @@ mod tests {
             parse_descriptor("stdio:/usr/local/bin/codex"),
             Some(EndpointKind::Stdio(PathBuf::from("/usr/local/bin/codex")))
         );
+        assert_eq!(
+            parse_descriptor(LOCAL_DESCRIPTOR),
+            Some(EndpointKind::LocalStdio)
+        );
         assert_eq!(parse_descriptor("tcp://x"), None);
     }
 
@@ -298,9 +326,8 @@ mod tests {
 
     #[test]
     fn endpoint_kinds_render_descriptors_and_paths() {
-        let unix = EndpointKind::ManagedUnix(PathBuf::from("/tmp/managed.sock"));
-        assert_eq!(unix.descriptor(), "unix:/tmp/managed.sock");
-        assert_eq!(unix.path(), Some(Path::new("/tmp/managed.sock")));
+        assert_eq!(EndpointKind::LocalStdio.descriptor(), LOCAL_DESCRIPTOR);
+        assert_eq!(EndpointKind::LocalStdio.path(), None);
         let external = EndpointKind::ExternalUnix(PathBuf::from("/tmp/external.sock"));
         assert_eq!(external.descriptor(), "unix:/tmp/external.sock");
         assert_eq!(external.path(), Some(Path::new("/tmp/external.sock")));
@@ -314,8 +341,6 @@ mod tests {
 
     #[test]
     fn version_parsing_skips_lines_without_a_release_token() {
-        // Only the first line is inspected; a token without a digit is not a
-        // release, so a multi-line banner yields no version.
         assert_eq!(parse_version("codex-cli\n0.130.0\n"), None);
         assert_eq!(parse_version(""), None);
         assert_eq!(parse_version("   \n"), None);
@@ -323,6 +348,51 @@ mod tests {
             parse_version("codex-cli v0.130.0-beta"),
             Some("v0.130.0-beta".into())
         );
+    }
+
+    #[test]
+    fn releases_are_compared_numerically_and_suffixes_are_tolerated() {
+        assert_eq!(
+            parse_release("0.130.0"),
+            Some(Release {
+                major: 0,
+                minor: 130,
+                patch: 0
+            })
+        );
+        assert_eq!(
+            parse_release("v0.171.0-alpha.13.2"),
+            Some(Release {
+                major: 0,
+                minor: 171,
+                patch: 0
+            })
+        );
+        assert_eq!(
+            parse_release("0.130"),
+            Some(Release {
+                major: 0,
+                minor: 130,
+                patch: 0
+            })
+        );
+        assert_eq!(
+            parse_release("1+local"),
+            Some(Release {
+                major: 1,
+                minor: 0,
+                patch: 0
+            })
+        );
+        assert_eq!(parse_release("garbage"), None);
+        assert_eq!(parse_release(""), None);
+        assert_eq!(parse_release("0.x.0"), None);
+        assert!(version_supported("0.130.0", "0.130.0"));
+        assert!(version_supported("0.130.0-beta", "0.130.0"));
+        assert!(version_supported("0.171.0-alpha.13.2", "0.130.0"));
+        assert!(version_supported("v1.0.0", "0.130.0"));
+        assert!(!version_supported("0.129.9", "0.130.0"));
+        assert!(!version_supported("garbage", "0.130.0"));
     }
 
     fn write_script(path: &Path, body: &str) {
@@ -376,92 +446,45 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn detects_a_cli_profile_socket_without_desktop_configuration() {
-        let _serial = ENV_LOCK.lock().unwrap();
-        let profile = tempfile::tempdir().unwrap();
-        let _codex_home = EnvGuard::set("CODEX_HOME", profile.path());
-        let _socket = EnvGuard::unset("WHALEREIN_CODEX_SOCKET");
-        let _former_socket = EnvGuard::unset("WHALEREIN_CODEX_DESKTOP_SOCKET");
-
-        let endpoint = local_endpoint().unwrap();
-        assert_eq!(endpoint.label, "Local");
-        assert_eq!(endpoint.data_root, profile.path());
-        let default = profile
-            .path()
-            .join("app-server-control/app-server-control.sock");
-        assert_eq!(
-            parse_descriptor(&endpoint.descriptor),
-            Some(EndpointKind::ExternalUnix(default))
-        );
-
-        let legacy = profile.path().join("legacy.sock");
-        let shared = profile.path().join("shared.sock");
-        let _former_socket = EnvGuard::set("WHALEREIN_CODEX_DESKTOP_SOCKET", &legacy);
-        assert_eq!(
-            parse_descriptor(&local_endpoint().unwrap().descriptor),
-            Some(EndpointKind::ExternalUnix(legacy))
-        );
-        let _socket = EnvGuard::set("WHALEREIN_CODEX_SOCKET", &shared);
-        assert_eq!(
-            parse_descriptor(&local_endpoint().unwrap().descriptor),
-            Some(EndpointKind::ExternalUnix(shared))
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn default_root_honors_platform_and_xdg_roots() {
+    fn codex_home_prefers_config_then_environment_then_home() {
         let _serial = ENV_LOCK.lock().unwrap();
         let directory = tempfile::tempdir().unwrap();
-        {
-            let _home = EnvGuard::set("HOME", directory.path());
-            let _xdg = EnvGuard::unset("XDG_DATA_HOME");
-            let root = default_data_root();
-            #[cfg(target_os = "macos")]
-            assert_eq!(
-                root,
-                directory
-                    .path()
-                    .join("Library/Application Support/WhaleRein Hub/codex")
-            );
-            #[cfg(not(target_os = "macos"))]
-            assert_eq!(
-                root,
-                directory.path().join(".local/share/whalerein-hub/codex")
-            );
-        }
-        {
-            let _home = EnvGuard::unset("HOME");
-            let _xdg = EnvGuard::set("XDG_DATA_HOME", directory.path());
-            assert_eq!(
-                default_data_root(),
-                directory.path().join("whalerein-hub").join("codex")
-            );
-        }
-        {
-            let _home = EnvGuard::set("HOME", directory.path());
-            let _xdg = EnvGuard::unset("XDG_DATA_HOME");
-            #[cfg(target_os = "macos")]
-            assert_eq!(
-                default_data_root(),
-                directory
-                    .path()
-                    .join("Library/Application Support/WhaleRein Hub/codex")
-            );
-            #[cfg(not(target_os = "macos"))]
-            assert_eq!(
-                default_data_root(),
-                directory.path().join(".local/share/whalerein-hub/codex")
-            );
-        }
-        {
-            let _home = EnvGuard::unset("HOME");
-            let _xdg = EnvGuard::unset("XDG_DATA_HOME");
-            assert_eq!(
-                default_data_root(),
-                std::env::temp_dir().join("whalerein-hub-codex")
-            );
-        }
+        let explicit = directory.path().join("explicit");
+        let configured = CodexAdapterConfig {
+            codex_home: Some(explicit.clone()),
+            ..CodexAdapterConfig::default()
+        };
+        let _home = EnvGuard::set("HOME", directory.path());
+        let _codex_home = EnvGuard::set("CODEX_HOME", directory.path().join("env-home"));
+        assert_eq!(resolve_codex_home(&configured), Some(explicit));
+
+        let config = CodexAdapterConfig::default();
+        assert_eq!(
+            resolve_codex_home(&config),
+            Some(directory.path().join("env-home"))
+        );
+        let _codex_home = EnvGuard::unset("CODEX_HOME");
+        assert_eq!(
+            resolve_codex_home(&config),
+            Some(directory.path().join(".codex"))
+        );
+        let _home = EnvGuard::unset("HOME");
+        assert_eq!(resolve_codex_home(&config), None);
+        // A relative home is not a usable profile.
+        let relative = CodexAdapterConfig {
+            codex_home: Some(PathBuf::from("relative/codex")),
+            ..CodexAdapterConfig::default()
+        };
+        assert_eq!(resolve_codex_home(&relative), None);
+    }
+
+    #[test]
+    fn an_uninitialized_codex_home_is_not_ready() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join(".codex");
+        assert!(!codex_home_ready(&home));
+        std::fs::create_dir(&home).unwrap();
+        assert!(codex_home_ready(&home));
     }
 
     #[cfg(unix)]
@@ -557,8 +580,13 @@ mod tests {
     #[tokio::test]
     async fn reachability_covers_each_endpoint_kind() {
         let directory = tempfile::tempdir().unwrap();
-        let missing = directory.path().join("missing.sock");
-        assert!(!endpoint_reachable(&EndpointKind::ManagedUnix(missing.clone())).await);
+        assert!(!endpoint_reachable(&EndpointKind::LocalStdio).await);
+        assert!(
+            !endpoint_reachable(&EndpointKind::ExternalUnix(
+                directory.path().join("missing.sock")
+            ))
+            .await
+        );
 
         #[cfg(unix)]
         {
