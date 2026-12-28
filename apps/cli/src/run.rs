@@ -17,8 +17,8 @@ use whalerein_core::api::{
     AttachmentLimits, AttachmentReference, Cancellation, ClientService, CreateSessionInput,
     DiagnosticContext, DiagnosticExportMode, DiagnosticExportTarget, DownloadRequest,
     ObservationInterests, OnlineStatus, PairingDecision, PairingPrompt, PendingQueueAction,
-    SecretStore, SessionEventPayload, SessionInventoryRequest, SessionKey, SessionList,
-    SessionListRequest, SessionModel, WaitReason,
+    QuestionFreshness, SecretStore, SessionEventPayload, SessionInventoryRequest, SessionKey,
+    SessionList, SessionListRequest, SessionModel, WaitReason,
 };
 use whalerein_core::conversation::{ApprovalState, RunPhase, ViewUpdate};
 use whalerein_core::history::{HistoryPageRequest, MessageReference};
@@ -2864,34 +2864,48 @@ fn cli_request_outcome(result: &Result<CliOutcome, CoreError>) -> CommandOutcome
     }
 }
 
-/// Why `session watch --until-idle` should stop for one delivered event.
+/// Tracks Core's normalized run-state and question facets for `session watch --until-idle`.
 ///
-/// The decision reads Core's normalized fields directly, so the command uses
-/// the same vocabulary as `session wait`: pending user input wins over an idle
-/// phase, a question batch stops only when it is answerable, and an initial
-/// attach whose approval query is still in flight never looks idle. Any other
-/// event keeps watching.
-fn until_idle_stop_reason(payload: &SessionEventPayload) -> Option<&'static str> {
-    match payload {
-        SessionEventPayload::Conversation(ViewUpdate::State(state)) => {
-            if state
-                .approvals
-                .iter()
-                .any(|approval| approval.state == ApprovalState::Pending)
-            {
-                Some("awaiting_approval")
-            } else if state.run_phase == RunPhase::Idle && state.approvals_loaded {
-                Some("idle")
-            } else {
+/// The decision uses the same vocabulary as `session wait`: pending user input
+/// wins over an idle phase, a question batch stops only when it is answerable,
+/// and an idle phase stops only once both the approval query (`approvals_loaded`)
+/// and the initial question snapshot (`freshness != Loading`) have settled. That
+/// way an idle baseline arriving ahead of an answerable question batch never
+/// misreports `idle` instead of `awaiting_question`.
+#[derive(Default)]
+struct UntilIdleGate {
+    idle_ready: bool,
+    questions_settled: bool,
+}
+
+impl UntilIdleGate {
+    fn observe(&mut self, payload: &SessionEventPayload) -> Option<&'static str> {
+        match payload {
+            SessionEventPayload::Conversation(ViewUpdate::State(state)) => {
+                if state
+                    .approvals
+                    .iter()
+                    .any(|approval| approval.state == ApprovalState::Pending)
+                {
+                    self.idle_ready = false;
+                    return Some("awaiting_approval");
+                }
+                self.idle_ready = state.run_phase == RunPhase::Idle && state.approvals_loaded;
+                (self.idle_ready && self.questions_settled).then_some("idle")
+            }
+            SessionEventPayload::Conversation(ViewUpdate::Reset) => {
+                self.idle_ready = false;
                 None
             }
+            SessionEventPayload::Questions(view) => {
+                if view.batches.iter().any(|batch| batch.answerable) {
+                    return Some("awaiting_question");
+                }
+                self.questions_settled = view.freshness != QuestionFreshness::Loading;
+                (self.idle_ready && self.questions_settled).then_some("idle")
+            }
+            _ => None,
         }
-        SessionEventPayload::Questions(view) => view
-            .batches
-            .iter()
-            .any(|batch| batch.answerable)
-            .then_some("awaiting_question"),
-        _ => None,
     }
 }
 
@@ -2915,6 +2929,7 @@ async fn tail(
     let mut closed = false;
     let mut stopped = false;
     let mut stop_reason: Option<&'static str> = None;
+    let mut idle_gate = UntilIdleGate::default();
     let mut write_error: Option<std::io::Error> = None;
     let mut attached = false;
     let mut emitted = 0u64;
@@ -2942,7 +2957,7 @@ async fn tail(
             #[cfg(any(test, feature = "bench"))]
             let preview_range = event.preview_range;
             let stop_after = until_idle
-                .then(|| until_idle_stop_reason(&event.payload))
+                .then(|| idle_gate.observe(&event.payload))
                 .flatten();
             let SessionEventPayload::Conversation(update) = event.payload else {
                 if let Some(reason) = stop_after {

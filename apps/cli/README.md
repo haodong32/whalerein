@@ -185,9 +185,10 @@ never to `session create --session-id`.
   `session watch --until-idle` instead exits `0` once Core reports an idle run
   phase or pending user input, with the reason (`idle`, `awaiting_approval` or
   `awaiting_question`) as `data.stop_reason` in JSON and on stderr in human
-  mode. It waits for the initial approval read, so a task that already finished
-  does not hang the command; `--timeout` still wins and reports `timeout`.
-  `--once` and `--until-idle` cannot be combined.
+  mode. It waits for the initial approval and question reads to settle before
+  reporting `idle`, so a task that already finished does not hang the command
+  and a pending question is not misreported as `idle`; `--timeout` still wins
+  and reports `timeout`. `--once` and `--until-idle` cannot be combined.
 - `session list --cwd PATH` shows only one exact working directory. A trailing
   `/` is ignored and the filter runs before `--limit`, so the limit counts
   matching sessions.

@@ -276,28 +276,73 @@ fn question_payload(answerable: bool) -> SessionEventPayload {
 }
 
 #[test]
-fn until_idle_stop_reason_reads_core_state_and_question_fields() {
-    // A running phase keeps watching, and the approvals_loaded gate prevents a
-    // false idle while the initial approval query is still in flight.
+fn until_idle_gate_reads_core_state_and_waits_for_initial_questions() {
+    // An idle state arriving before the initial question facet settles must not
+    // exit as `idle`; if an answerable question arrives next, it wins.
+    let mut gate = UntilIdleGate::default();
     assert_eq!(
-        until_idle_stop_reason(&idle_state_payload(RunPhase::Running, Vec::new(), true)),
+        gate.observe(&idle_state_payload(RunPhase::Idle, Vec::new(), true)),
         None
     );
     assert_eq!(
-        until_idle_stop_reason(&idle_state_payload(RunPhase::Idle, Vec::new(), false)),
+        gate.observe(&SessionEventPayload::Questions(QuestionView::loading())),
         None
     );
     assert_eq!(
-        until_idle_stop_reason(&idle_state_payload(RunPhase::Idle, Vec::new(), true)),
+        gate.observe(&question_payload(true)),
+        Some("awaiting_question")
+    );
+
+    // Once the question facet settles with no answerable batch (Current or
+    // Unsupported), the pending idle state completes immediately.
+    let mut settled_gate = UntilIdleGate::default();
+    assert_eq!(
+        settled_gate.observe(&idle_state_payload(RunPhase::Idle, Vec::new(), true)),
+        None
+    );
+    assert_eq!(settled_gate.observe(&question_payload(false)), Some("idle"));
+
+    let mut unsupported_gate = UntilIdleGate::default();
+    assert_eq!(
+        unsupported_gate.observe(&idle_state_payload(RunPhase::Idle, Vec::new(), true)),
+        None
+    );
+    assert_eq!(
+        unsupported_gate.observe(&SessionEventPayload::Questions(QuestionView {
+            freshness: QuestionFreshness::Unsupported,
+            stamp: None,
+            batches: Vec::new(),
+            error: None,
+        })),
         Some("idle")
     );
+
+    // With questions already settled, running / unloaded approvals / stopping /
+    // reset keep watching, while pending approval wins over idle.
+    let mut state_gate = UntilIdleGate::default();
+    assert_eq!(state_gate.observe(&question_payload(false)), None);
     assert_eq!(
-        until_idle_stop_reason(&idle_state_payload(RunPhase::Stopping, Vec::new(), true)),
+        state_gate.observe(&idle_state_payload(RunPhase::Running, Vec::new(), true)),
         None
     );
-    // Pending user input wins over the idle phase; a resolved approval does not.
     assert_eq!(
-        until_idle_stop_reason(&idle_state_payload(
+        state_gate.observe(&idle_state_payload(RunPhase::Idle, Vec::new(), false)),
+        None
+    );
+    assert_eq!(
+        state_gate.observe(&idle_state_payload(RunPhase::Stopping, Vec::new(), true)),
+        None
+    );
+    assert_eq!(
+        state_gate.observe(&SessionEventPayload::HistoryUnavailable { code: "x".into() }),
+        None
+    );
+    assert_eq!(
+        state_gate.observe(&SessionEventPayload::Conversation(ViewUpdate::Reset)),
+        None
+    );
+    assert_eq!(
+        state_gate.observe(&idle_state_payload(
             RunPhase::Idle,
             vec![pending_approval()],
             true
@@ -307,26 +352,8 @@ fn until_idle_stop_reason_reads_core_state_and_question_fields() {
     let mut approved = pending_approval();
     approved.state = ApprovalState::Approved;
     assert_eq!(
-        until_idle_stop_reason(&idle_state_payload(RunPhase::Idle, vec![approved], true)),
+        state_gate.observe(&idle_state_payload(RunPhase::Idle, vec![approved], true)),
         Some("idle")
-    );
-    // Only an answerable batch stops the watch.
-    assert_eq!(
-        until_idle_stop_reason(&question_payload(true)),
-        Some("awaiting_question")
-    );
-    assert_eq!(until_idle_stop_reason(&question_payload(false)), None);
-    assert_eq!(
-        until_idle_stop_reason(&SessionEventPayload::Questions(QuestionView::loading())),
-        None
-    );
-    assert_eq!(
-        until_idle_stop_reason(&SessionEventPayload::HistoryUnavailable { code: "x".into() }),
-        None
-    );
-    assert_eq!(
-        until_idle_stop_reason(&SessionEventPayload::Conversation(ViewUpdate::Reset)),
-        None
     );
 }
 
@@ -436,6 +463,30 @@ async fn cli_session_watch_until_idle_does_not_stop_on_unloaded_approvals() {
         started.elapsed() >= Duration::from_secs(3),
         "an unloaded approvals baseline must not stop the watch: {:?}",
         started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn cli_session_watch_until_idle_exits_on_an_answerable_question_even_when_idle() {
+    let fixture = Fixture::paired().await;
+    // The fixture leaves the run phase idle and serves an answerable question
+    // batch. The gate must wait for the initial question snapshot so the idle
+    // state cannot win the race over `awaiting_question`.
+    let outcome = fixture
+        .run(&[
+            "session",
+            "watch",
+            "session-1",
+            "--until-idle",
+            "--timeout",
+            "15",
+        ])
+        .await;
+    assert_eq!(outcome.exit, 0, "{outcome:?}");
+    assert_eq!(
+        outcome.to_json()["data"]["stop_reason"],
+        "awaiting_question",
+        "{outcome:?}"
     );
 }
 

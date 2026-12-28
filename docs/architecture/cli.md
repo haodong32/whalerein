@@ -162,14 +162,15 @@ presentation policy only and never changes authorization.
 subscribes to Core's conversation and question facets plus the bounded recent
 history window (the default watch subscription stays conversation-only) and
 exits `0` when a delivered normalized state reports pending approval
-(`stop_reason: "awaiting_approval"`), an idle run phase whose approval query has
-loaded (`"idle"`), or an answerable question batch (`"awaiting_question"`). The
-`approvals_loaded` gate keeps an initial attach whose approval read is still in
-flight from looking idle, so a fast task that finished before the watch started
-does not hang the command. An explicit `--timeout` still wins and reports
-`"timeout"`. JSON keeps the streamed events and adds `data.stop_reason` to the
-final envelope; human mode writes the stop vocabulary to stderr. `--once` and
-`--until-idle` are mutually exclusive.
+(`stop_reason: "awaiting_approval"`), an answerable question batch
+(`"awaiting_question"`), or an idle run phase once both the initial approval
+query (`approvals_loaded`) and initial question snapshot (`freshness != Loading`)
+have settled (`"idle"`). Waiting for both initial reads keeps an in-flight
+approval or question read from looking idle while still exiting immediately on a
+fast task that finished before the watch started. An explicit `--timeout` still
+wins and reports `"timeout"`. JSON keeps the streamed events and adds
+`data.stop_reason` to the final envelope; human mode writes the stop vocabulary
+to stderr. `--once` and `--until-idle` are mutually exclusive.
 
 Human tool-result text is bounded (8 KiB per result) with an explicit hidden-byte
 marker; a global `--full` disables the cap for human output. JSON always carries
