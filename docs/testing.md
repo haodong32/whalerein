@@ -126,11 +126,15 @@ builds still run there, while only the listed platforms run tests and coverage.
     not model full sheet chrome; see [ios.md](ios.md#golden-snapshot-tests) for
     the refresh history and the remaining documented gaps. After the
     2026-12-28 golden refresh on the reference host's iOS 27.3 (build 24C64) /
-    Xcode 27.3 (27C47) toolchain, the full verify reports **310 cases, 310
-    passed**: the 67 baselines that predated that runtime were re-recorded
-    after visual review showed only text/material/gradient rendering drift, and
-    the diagnostics loading frame is pinned by a Debug-only
-    `DiagnosticsModel.captureOverride` seam instead of racing its capture.
+    Xcode 27.3 (27C47) toolchain, the full verify reports **311 cases, 311
+    passed** (the 310 previously verified cases plus the new diagnostics loaded
+    frame): the 67 baselines that predated that runtime were re-recorded after
+    visual review showed only text/material/gradient rendering drift, and both
+    capture-bearing diagnostics frames are pinned by a Debug-only
+    `DiagnosticsModel.captureOverride` seam instead of racing the capture or
+    embedding Core's live `source:<fingerprint>` revision —
+    `diagnosticsLoadingModel()` holds the initial load open and
+    `diagnosticsLoadedModel()` injects a fixed synthetic capture.
     Recent additions include the expanded-island content, permission-prompt AX5
     and notification-settings largefont goldens. The AX5 prompt render is pinned
     by a fixture-level `dynamicTypeSize` override and an `-ax5` state suffix

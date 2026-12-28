@@ -285,15 +285,20 @@ comparisons, 298 passed / 9 known failures. The 2026-12-28 golden refresh
 resolved them: the baselines were re-recorded on the reference host's iOS 27.3
 (build 24C64) / Xcode 27.3 (27C47) toolchain after visual review showed only
 text antialiasing, Liquid-Glass material and dark-mode background-gradient
-drift, and the full verify now reports **310 cases, 310 passed** in consecutive
-runs. The refresh re-recorded 79 baselines plus the diagnostics loading frame.
+drift, and the full verify now reports **311 cases, 311 passed** in consecutive
+runs (the 310 previously verified cases plus the new diagnostics loaded frame).
+The 2026-12-28 refresh re-recorded 79 baselines plus the diagnostics loading
+frame; a follow-up record added the single
+`07-settings/sheet/diagnostics/loaded__iphone_light` baseline and left every
+other PNG unchanged.
 `05-composer-controls/sheet/pending-queue-edit/editing__iphone_light` captures
-the expanded medium sheet, and
-`07-settings/sheet/diagnostics/idle-loading__iphone_light` is pinned by the
-Debug-only `DiagnosticsModel.captureOverride` seam that holds the sheet's
-initial load open instead of racing it. The loaded diagnostics frame still
-embeds the live `source:<fingerprint>` Core revision, so it remains a
-documented gap until an app-level seam can inject the Core version. A
+the expanded medium sheet, and both capture-bearing diagnostics frames are
+pinned by the Debug-only `DiagnosticsModel.captureOverride` seam, which
+compiles out of Release: `diagnosticsLoadingModel()` holds the sheet's initial
+load open instead of racing it, and `diagnosticsLoadedModel()` injects a fixed
+synthetic capture — fixed capture time and app/Core/protocol versions, one
+synthetic Host label, no retained failure — so the `loaded` frame no longer
+embeds the live `source:<fingerprint>` Core revision. A
 regression-freeze run must still not absorb layout drift: re-record only during
 an explicit refresh pass with visual review. Earlier in the 2026-12-26 patrol
 the run reported 303 cases / 302 comparisons with 20 failures (the same 9 known

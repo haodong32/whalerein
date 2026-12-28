@@ -243,6 +243,58 @@ enum SettingsBucketFixtures {
         return model
     }
 
+    /// A deterministic, fully loaded diagnostics model built through the same
+    /// Debug `DiagnosticsModel.captureOverride` seam as the loading fixture.
+    /// The override replaces the bridge capture wholesale, so every fact the
+    /// `loaded` frame renders is fixed here — capture time, app/Core/protocol
+    /// versions, one synthetic Host label and an empty failure — instead of
+    /// embedding Core's generated `source:<fingerprint>` revision, a real Host
+    /// fingerprint, a pairing token or any captured message content. The seam
+    /// compiles out of Release, so production always takes the bridge path.
+    @MainActor
+    static func diagnosticsLoadedModel() async -> DiagnosticsModel {
+        let model = diagnosticsModel(bridge: nil)
+        model.captureOverride = { _ in diagnosticsLoadedCapture }
+        await model.load()
+        return model
+    }
+
+    /// The exact synthetic capture the `diagnostics/loaded` golden renders.
+    /// `text`/`bytes` mirror the summary facts but stay wholly synthetic; the
+    /// full-report disclosure is collapsed, so they never enter the frame.
+    static var diagnosticsLoadedCapture: DiagnosticsCapture {
+        let text = """
+            whalerein/diagnostics/v1
+            source:fixture
+            core:0.0.0-fixture
+            protocol:1
+            captured_at_unix_ms: 1767225600000
+            host: host-fixture connected
+            """
+        return DiagnosticsCapture(
+            text: text,
+            bytes: Data(text.utf8),
+            localHostRefs: [:],
+            appVersion: fixedAppVersion,
+            summary: DiagnosticsSummaryView(
+                schema: "whalerein/diagnostics/v1",
+                capturedAtUnixMs: 1_767_225_600_000,
+                coreVersion: "0.0.0-fixture",
+                protocolVersion: 1,
+                address: nil,
+                hosts: [
+                    DiagnosticsSummaryHost(
+                        label: "host-fixture",
+                        connectionState: "connected"
+                    )
+                ],
+                lastFailure: nil,
+                redactionFields: ["host and device ids", "message content"],
+                fieldNames: []
+            )
+        )
+    }
+
     static func cloudModel(
         bridge: AppStateBridge,
         account: CloudAccountProfile?,
