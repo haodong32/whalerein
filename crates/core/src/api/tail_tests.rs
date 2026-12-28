@@ -11,6 +11,12 @@ fn key(host: &str, session: &str) -> crate::api::SessionKey {
     crate::api::SessionKey::new(host, session).unwrap()
 }
 
+/// Upper bound for a watch in these tests. Each callback ends the watch as soon
+/// as its expected update arrives, so a generous bound costs nothing on the
+/// passing path while keeping instrumented coverage runs (several times slower,
+/// especially on Windows) from expiring mid-handshake.
+const WATCH_BOUND: Duration = Duration::from_secs(30);
+
 async fn setup() -> (tempfile::TempDir, Core, FakeAccess, TcpListener) {
     let access = FakeAccess::start().await;
     let dir = tempfile::tempdir().unwrap();
@@ -491,7 +497,7 @@ async fn cold_cache_watch_reports_new_live_output_but_not_the_snapshot() {
     let mut previews = 0;
     let mut state_seen = false;
     let count = core
-        .watch_session(&key, Some(Duration::from_secs(3)), |update| {
+        .watch_session(&key, Some(WATCH_BOUND), |update| {
             match update {
                 ViewUpdate::Message { .. } => messages += 1,
                 ViewUpdate::Preview { .. } => {
@@ -695,7 +701,7 @@ async fn gap_recovery_delivers_unseen_committed_messages_and_not_the_baseline() 
     let key = core.session_key("session-1").await.unwrap();
     let mut delivered = Vec::new();
     let count = core
-        .watch_session(&key, Some(Duration::from_secs(3)), |update| {
+        .watch_session(&key, Some(WATCH_BOUND), |update| {
             if let ViewUpdate::State(_) = update {
                 // Make the recovery read return the whole committed history,
                 // including the message the viewer already saw before attach.
@@ -1147,7 +1153,7 @@ async fn a_live_burst_during_attach_does_not_drop_preview_frames() {
     let key = core.session_key("session-1").await.unwrap();
     let mut previews = 0;
     let _ = core
-        .watch_session(&key, Some(Duration::from_secs(3)), |update| {
+        .watch_session(&key, Some(WATCH_BOUND), |update| {
             if matches!(update, ViewUpdate::Preview { .. }) {
                 previews += 1;
             }
@@ -1206,7 +1212,7 @@ async fn gap_recovery_with_a_lost_local_cursor_delivers_the_missed_messages() {
     let key = core.session_key("session-1").await.unwrap();
     let mut delivered = Vec::new();
     let count = core
-        .watch_session(&key, Some(Duration::from_secs(3)), |update| {
+        .watch_session(&key, Some(WATCH_BOUND), |update| {
             if let ViewUpdate::State(_) = update {
                 {
                     let mut host = access.host.lock().unwrap();
@@ -1280,7 +1286,7 @@ async fn reconnect_delivers_one_committed_id_once_across_attach_and_buffered_bat
     let key = core.session_key("session-1").await.unwrap();
     let mut delivered = Vec::new();
     let _ = core
-        .watch_session(&key, Some(Duration::from_secs(3)), |update| {
+        .watch_session(&key, Some(WATCH_BOUND), |update| {
             if let ViewUpdate::Message { message, .. } = update {
                 delivered.push(message.message_id.clone());
             }
@@ -1321,7 +1327,7 @@ async fn a_user_and_assistant_pair_are_two_distinct_ids_each_delivered_once() {
     let key = core.session_key("session-1").await.unwrap();
     let mut delivered = Vec::new();
     let _ = core
-        .watch_session(&key, Some(Duration::from_secs(3)), |update| {
+        .watch_session(&key, Some(WATCH_BOUND), |update| {
             if let ViewUpdate::Message { message, .. } = update {
                 delivered.push(message.message_id.clone());
             }
