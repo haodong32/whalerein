@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"log/slog"
 	"net"
 	"net/http"
 	"time"
 
 	"github.com/whalerein/whalerein/services/access/internal/admission"
+	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/services/access/internal/ws"
 )
 
@@ -37,6 +39,8 @@ func openAdminListener(address string, handler http.Handler) (*http.Server, net.
 type standalonePresence struct {
 	server    *ws.Server
 	admission *admission.Service
+	logger    *slog.Logger
+	masker    *diagnostics.Masker
 }
 
 func (p standalonePresence) IsHostOnline(ctx context.Context, hostID string) bool {
@@ -49,7 +53,14 @@ func (p standalonePresence) DeviceOnline(deviceID string) bool {
 
 func (p standalonePresence) KickHost(hostID string) int {
 	if p.admission != nil {
-		_ = p.admission.Reconcile(context.Background())
+		if err := p.admission.ReconcileHost(context.Background(), hostID); err != nil && p.logger != nil {
+			hostLabel := hostID
+			if p.masker != nil {
+				hostLabel = p.masker.Host(hostID)
+			}
+			p.logger.Warn("host revoke admission reconcile failed; hot cache invalidated",
+				"host", hostLabel, "error", err.Error())
+		}
 	}
 	kicked := p.server.KickHost(hostID)
 	p.server.DropHostScope(func(pr ws.Principal) bool { return pr.Kind == ws.KindDevice }, hostID)

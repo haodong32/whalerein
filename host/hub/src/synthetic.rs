@@ -432,6 +432,10 @@ struct Runtime {
     /// fixture can replace them to model a desktop user resolving one.
     approvals: Mutex<Vec<ApprovalRequest>>,
     questions: Mutex<Vec<QuestionRequest>>,
+    /// Pending native question batches; tests can install or clear them to
+    /// model a question arriving or being answered after the alert baseline.
+    #[cfg(test)]
+    question_inventory: Mutex<Option<crate::question::NativeQuestionInventory>>,
     /// One-shot replacement for the fixed `approval_list_error` /
     /// `question_read_error` fixture, so a test can fail an inventory read
     /// after a baseline was already established and recover later.
@@ -455,6 +459,8 @@ impl Runtime {
         // Clone before `spec` moves into the runtime.
         let pending_approvals = spec.approvals.clone();
         let pending_questions = spec.questions.clone();
+        #[cfg(test)]
+        let pending_question_inventory = spec.question_inventory.clone();
         #[cfg(test)]
         let approval_list_failure = spec.approval_list_error;
         let guards = spec
@@ -490,6 +496,8 @@ impl Runtime {
             watchers: Mutex::new(Vec::new()),
             approvals: Mutex::new(pending_approvals),
             questions: Mutex::new(pending_questions),
+            #[cfg(test)]
+            question_inventory: Mutex::new(pending_question_inventory),
             #[cfg(test)]
             approval_list_failure: Mutex::new(approval_list_failure),
             #[cfg(test)]
@@ -584,6 +592,24 @@ impl SyntheticAdapter {
             .questions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = questions;
+        true
+    }
+
+    /// Replace the pending native question batches reported for one instance.
+    /// `None` clears batch support so the legacy flattened inventory is used.
+    #[cfg(test)]
+    pub fn set_question_inventory(
+        &self,
+        registration: &str,
+        inventory: Option<crate::question::NativeQuestionInventory>,
+    ) -> bool {
+        let Some(runtime) = self.runtime(registration) else {
+            return false;
+        };
+        *runtime
+            .question_inventory
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = inventory;
         true
     }
 
@@ -1180,7 +1206,11 @@ impl AgentConnection for SyntheticConnection {
 
     #[cfg(test)]
     fn supports_question_batches(&self) -> bool {
-        self.runtime.spec.question_inventory.is_some()
+        self.runtime
+            .question_inventory
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some()
     }
 
     #[cfg(test)]
@@ -1197,8 +1227,9 @@ impl AgentConnection for SyntheticConnection {
         }
         let mut inventory = self
             .runtime
-            .spec
             .question_inventory
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
             .ok_or(AdapterError::Unsupported)?;
         let answered = self.runtime.answered.lock().unwrap();

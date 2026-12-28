@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[3]
         ([], set()),
         (["docs/testing.md", "README.md", ".local-docs/acceptance/result"], set()),
         (["apps/ios/WhaleRein/App/WhaleReinApp.swift"], set()),
-        (["tools/ios-stack/ios_stack.py"], set()),
+        (["tools/ios-stack/ios_stack.py"], {"repo"}),
         (["crates/core/src/api.rs"], {"core", "cli"}),
         (["apps/cli/src/main.rs"], {"cli"}),
         (

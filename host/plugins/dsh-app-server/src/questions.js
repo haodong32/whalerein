@@ -3,6 +3,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 
 import { combineAndRestore } from './combined-signal.js'
 import { ERROR, rpcError } from './constants.js'
+import { isTopLevelSession } from './session-origin.js'
 import {
   callSignal, cursorFor, fingerprint, readCursor, requiredString, sessionIdOf,
 } from './session-values.js'
@@ -74,16 +75,13 @@ export function createQuestions(ctx, controller, onChanged) {
 
   function listRoots() {
     if (hasRoots) return agents.roots()
-    return agents.list().filter(agent => {
-      const origin = agent?.session?.header?.origin
-      return origin !== 'subagent' && origin !== 'side'
-    })
+    return agents.list().filter(agent => isTopLevelSession(agent?.session))
   }
 
   function isRoot(agent) {
     if (!agent || agents.get(agent.id) !== agent) return false
     if (hasRoots) return agents.roots().includes(agent)
-    return agent.session?.header?.origin !== 'subagent'
+    return isTopLevelSession(agent.session)
   }
 
   function ownerId(agent) {

@@ -4,6 +4,7 @@ import { ERROR, rpcError } from './constants.js'
 import { createActivityWatches } from './activity-watches.js'
 import { observeLifecycle } from './lifecycle.js'
 import { createQuestions } from './questions.js'
+import { isTopLevelOrigin } from './session-origin.js'
 import { createSessionWatches } from './session-watches.js'
 import {
   PAGE_BUDGET, addressOf, callSignal, cursorFor, fingerprint, isFingerprint, nativeError,
@@ -106,7 +107,7 @@ function pendingConfirmation(state) {
 function directoryRows(items) {
   // DSH surfaces subagent children through their parent's catalog and side
   // conversations through the source Session; neither is a top-level row.
-  return items.filter(row => row.origin !== 'subagent' && row.origin !== 'side')
+  return items.filter(row => isTopLevelOrigin(row.origin))
 }
 
 export function createSessions(ctx, {

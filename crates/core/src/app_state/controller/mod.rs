@@ -27,6 +27,7 @@ use crate::app_state::error::{AppError, AppResult, ErrorCode};
 use crate::app_state::observer::{
     AppEvent, AppEventReceiver, AppObserver, ObserverHub, SubscriptionHandle,
 };
+use crate::app_state::scope::AccountScope;
 use crate::app_state::policy::{
     effective_idle_delivery, effective_running_delivery, resolve_delivery, CapabilityProjection,
 };
@@ -560,6 +561,18 @@ impl Shared {
     fn identity_scope(&self) -> ScopeToken {
         let state = self.state.lock().expect("app state");
         state.identity_scope()
+    }
+
+    /// Capture a result token scoped to the current identity and Cloud account.
+    fn host_scope(&self) -> ScopeToken {
+        let state = self.state.lock().expect("app state");
+        state.scope(AccountScope::Same)
+    }
+
+    /// True when `token` is still accepted by the current identity and account.
+    fn scope_accepts(&self, token: &ScopeToken) -> bool {
+        let state = self.state.lock().expect("app state");
+        state.scope_accepts(token)
     }
 
     /// Apply one asynchronous result after validating its scope token.

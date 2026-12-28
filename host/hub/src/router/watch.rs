@@ -133,24 +133,34 @@ impl Hub {
         public_session: &PublicSessionId,
         wait_for_permit: bool,
     ) -> HubResult<WatchHandle> {
-        let WatchTarget {
-            binding,
-            grant,
-            instance,
-            session,
-        } = self.watch_target(device, public_session)?;
-        let authority = binding.authority.as_str().to_owned();
-        let attached = self.registry.fence(
-            &binding.authority,
-            &instance.public_id,
-            &instance.incarnation,
-            instance.visibility_generation,
-        )?;
-        let watch_permit = if wait_for_permit {
+        let (target, attached, watch_permit) = if wait_for_permit {
             let mut attempts = 0u8;
             loop {
-                match self.isolation.begin_watch(&instance.public_id) {
-                    Ok(permit) => break permit,
+                let target = self.watch_target(device, public_session)?;
+                let _ = self.registry.fence(
+                    &target.binding.authority,
+                    &target.instance.public_id,
+                    &target.instance.incarnation,
+                    target.instance.visibility_generation,
+                )?;
+                match self.isolation.begin_watch(&target.instance.public_id) {
+                    Ok(permit) => {
+                        // Revalidate target, grant, and fence after acquiring the
+                        // permit so any revocation, uncheck, or incarnation/generation
+                        // change during the wait is rejected before starting a native
+                        // watch on the adapter.
+                        let refreshed = self.watch_target(device, public_session)?;
+                        if refreshed.instance.public_id != target.instance.public_id {
+                            return Err(HubError::StaleTarget);
+                        }
+                        let attached = self.registry.fence(
+                            &refreshed.binding.authority,
+                            &refreshed.instance.public_id,
+                            &refreshed.instance.incarnation,
+                            refreshed.instance.visibility_generation,
+                        )?;
+                        break (refreshed, attached, permit);
+                    }
                     Err(HubError::Busy) if attempts < 100 => {
                         attempts += 1;
                         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -159,8 +169,23 @@ impl Hub {
                 }
             }
         } else {
-            self.isolation.begin_watch(&instance.public_id)?
+            let target = self.watch_target(device, public_session)?;
+            let attached = self.registry.fence(
+                &target.binding.authority,
+                &target.instance.public_id,
+                &target.instance.incarnation,
+                target.instance.visibility_generation,
+            )?;
+            let permit = self.isolation.begin_watch(&target.instance.public_id)?;
+            (target, attached, permit)
         };
+        let WatchTarget {
+            binding,
+            grant,
+            instance,
+            session,
+        } = target;
+        let authority = binding.authority.as_str().to_owned();
         let native = NativeSessionId(session.native_id.clone());
         let stream = attached
             .connection

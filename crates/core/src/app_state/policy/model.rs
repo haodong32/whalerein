@@ -281,8 +281,12 @@ fn finish_invitation(
     }
     let expires_at_unix_ms = match expiry.map(String::as_str).filter(|value| !value.is_empty()) {
         Some(raw) => {
-            let seconds: f64 = raw.parse().map_err(|_| PairingFailure::Malformed)?;
-            Some((seconds * 1000.0) as i64)
+            let seconds: i64 = raw.parse().map_err(|_| PairingFailure::Malformed)?;
+            Some(
+                seconds
+                    .checked_mul(1000)
+                    .ok_or(PairingFailure::Malformed)?,
+            )
         }
         None => None,
     };

@@ -332,6 +332,18 @@ fn pairing_failure_from_wire_keeps_the_legacy_ios_classification() {
 }
 
 #[test]
+fn legacy_invitation_invalid_failure_is_classified_as_malformed() {
+    // A live pairing attempt that the strict wire parser rejects publishes the
+    // shared Core error token `invitation_invalid` alongside the typed
+    // `Malformed` failure. Older projections only carried the legacy token, so
+    // reading it must not degrade an invalid invitation to an internal error.
+    assert_eq!(
+        PairingFailure::from_wire("invitation_invalid"),
+        PairingFailure::Malformed
+    );
+}
+
+#[test]
 fn pairing_failure_classifies_every_error_code() {
     // Total mapping: every `ErrorCode` variant must classify without a panic.
     let codes = [

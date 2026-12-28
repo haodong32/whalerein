@@ -15451,3 +15451,68 @@ async fn revoking_all_account_sessions_drops_the_push_projection() {
     );
     assert!(!shell(&controller).push.registration_ready);
 }
+
+#[tokio::test]
+async fn cloud_account_switch_drops_in_flight_create_session_row_and_state() {
+    let account = crate::app_state::scenario::scenario_cloud_account();
+    let mut backend = BarrierBackend::new();
+    backend.shell_first = Some(cloud_shell_status(account.clone()));
+    *backend.cloud_account.lock().expect("cloud account") = Some(account);
+    let backend = Arc::new(backend);
+    let controller = Arc::new(AppController::new(backend.clone()));
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("cloud shell");
+
+    let controller_create = Arc::clone(&controller);
+    let create_task = tokio::spawn(async move {
+        controller_create
+            .dispatch(AppAction::CreateSession {
+                host_id: "host-cloud".into(),
+                request: crate::app_state::snapshot::SessionCreateRequest {
+                    cwd: Some("/tmp/old-account".into()),
+                    workspace_id: None,
+                    agent_preset: None,
+                    preferred_session_id: None,
+                    instance_id: None,
+                },
+            })
+            .await
+    });
+
+    backend.create_entered.notified().await;
+
+    // Switch Cloud account (sign out advances cloud_account_generation).
+    controller
+        .dispatch(AppAction::CloudSignOut)
+        .await
+        .expect("cloud sign out");
+
+    backend.create_release.notify_one();
+    create_task
+        .await
+        .expect("join create")
+        .expect("create finishes");
+
+    let sessions = controller.snapshot(StoreScope::SessionList);
+    let StoreSnapshot::SessionList(list) = sessions else {
+        panic!("expected SessionList snapshot");
+    };
+    assert!(
+        !list
+            .rows
+            .iter()
+            .any(|row| row.session_id == "created-on-host-cloud"),
+        "a create started before a Cloud account change must not insert a row into the new account"
+    );
+    let management = controller.snapshot(StoreScope::SessionManagement);
+    let StoreSnapshot::SessionManagement(mgmt) = management else {
+        panic!("expected SessionManagement snapshot");
+    };
+    assert_ne!(
+        mgmt.create.session_id.as_deref(),
+        Some("created-on-host-cloud"),
+        "a create started before a Cloud account change must not apply to the new account"
+    );
+}

@@ -158,6 +158,9 @@ impl AppController {
                 .await;
             return false;
         }
+        if !self.shared.scope_accepts(token) {
+            return false;
+        }
         let _ = self
             .shared
             .backend
@@ -194,7 +197,7 @@ impl AppController {
 
     pub(super) async fn load_model_catalog(&self) -> AppResult<()> {
         let session = self.session()?;
-        let token = self.shared.identity_scope();
+        let token = self.shared.host_scope();
         // The active path keeps its existing no-hydration semantics; it still
         // resolves the authoritative Agent so a cold-start catalog write is
         // keyed to the right per-Agent cache entry.
@@ -263,7 +266,7 @@ impl AppController {
     }
 
     pub(super) async fn load_session_model(&self, session: &SessionRef) -> AppResult<()> {
-        let token = self.shared.identity_scope();
+        let token = self.shared.host_scope();
         // Bind the active/inspection target and its fence before the Agent
         // resolver (which may await a slow GetSession). A later load for another
         // session can then take ownership of the inspection projection and
@@ -341,7 +344,7 @@ impl AppController {
 
     pub(super) async fn load_session_details(&self, session: &SessionRef) -> AppResult<()> {
         let (token, generation) = self.shared.mutate_mut(|state| {
-            let token = state.identity_scope();
+            let token = state.scope(AccountScope::Same);
             (token, state.session_management.begin_details(session))
         });
         match self
@@ -371,7 +374,7 @@ impl AppController {
 
     pub(super) async fn load_session_agents(&self, host_id: &str) -> AppResult<()> {
         let (token, generation) = self.shared.mutate_mut(|state| {
-            let token = state.identity_scope();
+            let token = state.scope(AccountScope::Same);
             (token, state.session_management.begin_agents(host_id))
         });
         match self.shared.backend.load_session_agents(host_id).await {
@@ -398,7 +401,7 @@ impl AppController {
 
     pub(super) async fn load_session_create_agents(&self, host_id: &str) -> AppResult<()> {
         let (token, generation) = self.shared.mutate_mut(|state| {
-            let token = state.identity_scope();
+            let token = state.scope(AccountScope::Same);
             (token, state.session_management.begin_agents(host_id))
         });
         match self
@@ -430,7 +433,7 @@ impl AppController {
 
     pub(super) async fn load_session_create_support(&self, host_id: &str) -> AppResult<()> {
         let (token, generation) = self.shared.mutate_mut(|state| {
-            let token = state.identity_scope();
+            let token = state.scope(AccountScope::Same);
             (
                 token,
                 state.session_management.begin_create_support(host_id),
@@ -463,7 +466,7 @@ impl AppController {
         instance_id: Option<&str>,
     ) -> AppResult<()> {
         let Some((token, generation)) = self.shared.mutate_mut(|state| {
-            let token = state.identity_scope();
+            let token = state.scope(AccountScope::Same);
             if state.session_management.has_active_session() {
                 return None;
             }
@@ -500,7 +503,7 @@ impl AppController {
     }
 
     pub(super) async fn load_session_model_catalog(&self, session: &SessionRef) -> AppResult<()> {
-        let token = self.shared.identity_scope();
+        let token = self.shared.host_scope();
         // Bind target/fence before resolving the Agent for the same reason as
         // load_session_model: a slow GetSession for X must not replay a target
         // switch over a newer inspection for Z.
@@ -632,7 +635,7 @@ impl AppController {
                 }
                 return (None, active);
             }
-            let token = state.identity_scope();
+            let token = state.scope(AccountScope::Same);
             let selection_generation = if active {
                 state.session_management.begin_selection(&choice, true)
             } else {
@@ -753,7 +756,7 @@ impl AppController {
         let preferred_agent = request.instance_id.clone();
         let created_cwd = request.cwd.clone();
         let (token, generation) = self.shared.mutate_mut(|state| {
-            let token = state.identity_scope();
+            let token = state.scope(AccountScope::Same);
             (token, state.session_management.begin_create(host_id))
         });
         let input = CreateSessionInput {
@@ -772,7 +775,14 @@ impl AppController {
                 let applied = self
                     .shared
                     .commit(&token, |state| {
-                        state.session_management.apply_create(generation, &handle)
+                        state.session_management.apply_create(generation, &handle);
+                        insert_created_row_in_state(
+                            state,
+                            host_id,
+                            &handle,
+                            preferred_agent.as_deref(),
+                            created_cwd.clone(),
+                        );
                     })
                     .is_some();
                 if applied {
@@ -790,12 +800,6 @@ impl AppController {
                         )
                         .await;
                     }
-                    self.insert_created_row(
-                        host_id,
-                        &handle,
-                        preferred_agent.as_deref(),
-                        created_cwd,
-                    );
                 }
                 Ok(())
             }
@@ -818,7 +822,7 @@ impl AppController {
 
     pub(super) async fn fork_session_at(&self, session: &SessionRef) -> AppResult<()> {
         let (token, generation) = self.shared.mutate_mut(|state| {
-            let token = state.identity_scope();
+            let token = state.scope(AccountScope::Same);
             // A fork mutates the target session; it does not change what the
             // user is inspecting. Keep the management scope on the open or
             // attached session and retain the confirmed child independently.
@@ -848,13 +852,14 @@ impl AppController {
                                 state
                                     .session_management
                                     .apply_fork_child(generation, detail);
+                            } else {
+                                insert_forked_row_in_state(state, &session.host_id, session);
                             }
                         }
                         applied
                     })
                     .unwrap_or(false);
                 if applied && inline_child.is_none() {
-                    self.insert_forked_row(&session.host_id, session);
                     self.load_fork_child(&token, &session.host_id, generation)
                         .await;
                 }
@@ -919,6 +924,9 @@ impl AppController {
         agent_id: &str,
         cwd: &str,
     ) {
+        if !self.shared.scope_accepts(token) {
+            return;
+        }
         let _ = self
             .shared
             .backend
@@ -930,110 +938,94 @@ impl AppController {
                 .apply_create_preference(host_id, Some((agent_id, cwd)));
         });
     }
+}
 
-    /// Insert the row a confirmed create returned, without a list refresh.
-    fn insert_created_row(
-        &self,
-        host_id: &str,
-        handle: &CommandHandle,
-        preferred_agent: Option<&str>,
-        cwd: Option<String>,
-    ) {
-        let Some(receipt) = confirmed_create_receipt(handle) else {
-            return;
-        };
-        let now = crate::util::now_unix_ms();
-        let (agent_id, agent) = self.shared.update(|state| {
-            let agent_id = state.session_list.resolve_agent_id(preferred_agent);
-            let agent = agent_id
-                .as_deref()
-                .and_then(|id| state.session_list.agent(id).cloned());
-            (agent_id, agent)
-        });
-        let summary = crate::api::SessionSummary {
-            session_id: receipt.session_id.clone(),
-            title: String::new(),
-            cwd: cwd.unwrap_or_default(),
-            created_at_unix_ms: now,
-            updated_at_unix_ms: now,
-            running: false,
-            agent_available: agent.as_ref().is_none_or(|agent| agent.is_online),
-            blank: true,
-            parent_session_id: String::new(),
-            origin: String::new(),
-            history_cursor: String::new(),
-            source_capabilities: None,
-            queued_prompts: 0,
-            archived: false,
-            instance_id: agent_id.unwrap_or_default(),
-            needs_confirmation: false,
-        };
-        self.shared.update(|state| {
-            state
-                .session_list
-                .insert_created(host_id, &summary, agent.as_ref());
-        });
-    }
+/// Insert the row a confirmed create returned, without a list refresh.
+fn insert_created_row_in_state(
+    state: &mut AppState,
+    host_id: &str,
+    handle: &CommandHandle,
+    preferred_agent: Option<&str>,
+    cwd: Option<String>,
+) {
+    let Some(receipt) = confirmed_create_receipt(handle) else {
+        return;
+    };
+    let now = crate::util::now_unix_ms();
+    let agent_id = state.session_list.resolve_agent_id(preferred_agent);
+    let agent = agent_id
+        .as_deref()
+        .and_then(|id| state.session_list.agent(id).cloned());
+    let summary = crate::api::SessionSummary {
+        session_id: receipt.session_id.clone(),
+        title: String::new(),
+        cwd: cwd.unwrap_or_default(),
+        created_at_unix_ms: now,
+        updated_at_unix_ms: now,
+        running: false,
+        agent_available: agent.as_ref().is_none_or(|agent| agent.is_online),
+        blank: true,
+        parent_session_id: String::new(),
+        origin: String::new(),
+        history_cursor: String::new(),
+        source_capabilities: None,
+        queued_prompts: 0,
+        archived: false,
+        instance_id: agent_id.unwrap_or_default(),
+        needs_confirmation: false,
+    };
+    state
+        .session_list
+        .insert_created(host_id, &summary, agent.as_ref());
+}
 
-    /// Insert the confirmed fork child from the receipt plus the parent row.
-    ///
-    /// The follow-up details read replaces this provisional row when the source
-    /// can describe the child.
-    fn insert_forked_row(&self, host_id: &str, parent: &SessionRef) {
-        let (child_id, parent_row) = {
-            let state = self.shared.state.lock().expect("app state");
-            (
-                state.session_management.snapshot().fork.child_session_id,
-                state
-                    .session_list
-                    .row(&parent.host_id, &parent.session_id)
-                    .cloned(),
-            )
-        };
-        let Some(child_id) = child_id else {
-            return;
-        };
-        let now = crate::util::now_unix_ms();
-        let (instance_id, agent) = self.shared.update(|state| {
-            let instance_id = parent_row
-                .as_ref()
-                .map(|row| row.instance_id.clone())
-                .filter(|id| !id.is_empty())
-                .or_else(|| state.session_list.resolve_agent_id(None))
-                .unwrap_or_default();
-            let agent = state.session_list.agent(&instance_id).cloned();
-            (instance_id, agent)
-        });
-        let summary = crate::api::SessionSummary {
-            session_id: child_id,
-            title: parent_row
-                .as_ref()
-                .map(|row| row.title.clone())
-                .unwrap_or_default(),
-            cwd: parent_row
-                .as_ref()
-                .map(|row| row.cwd.clone())
-                .unwrap_or_default(),
-            created_at_unix_ms: now,
-            updated_at_unix_ms: now,
-            running: false,
-            agent_available: parent_row.as_ref().is_none_or(|row| row.agent_available),
-            blank: false,
-            parent_session_id: parent.session_id.clone(),
-            origin: "fork".to_owned(),
-            history_cursor: String::new(),
-            source_capabilities: None,
-            queued_prompts: 0,
-            archived: false,
-            instance_id,
-            needs_confirmation: false,
-        };
-        self.shared.update(|state| {
-            state
-                .session_list
-                .insert_created(host_id, &summary, agent.as_ref());
-        });
-    }
+/// Insert the confirmed fork child from the receipt plus the parent row.
+///
+/// The follow-up details read replaces this provisional row when the source
+/// can describe the child.
+fn insert_forked_row_in_state(state: &mut AppState, host_id: &str, parent: &SessionRef) {
+    let Some(child_id) = state.session_management.snapshot().fork.child_session_id else {
+        return;
+    };
+    let parent_row = state
+        .session_list
+        .row(&parent.host_id, &parent.session_id)
+        .cloned();
+    let now = crate::util::now_unix_ms();
+    let instance_id = parent_row
+        .as_ref()
+        .map(|row| row.instance_id.clone())
+        .filter(|id| !id.is_empty())
+        .or_else(|| state.session_list.resolve_agent_id(None))
+        .unwrap_or_default();
+    let agent = state.session_list.agent(&instance_id).cloned();
+    let summary = crate::api::SessionSummary {
+        session_id: child_id,
+        title: parent_row
+            .as_ref()
+            .map(|row| row.title.clone())
+            .unwrap_or_default(),
+        cwd: parent_row
+            .as_ref()
+            .map(|row| row.cwd.clone())
+            .unwrap_or_default(),
+        created_at_unix_ms: now,
+        updated_at_unix_ms: now,
+        running: false,
+        agent_available: parent_row.as_ref().is_none_or(|row| row.agent_available),
+        blank: false,
+        parent_session_id: parent.session_id.clone(),
+        origin: "fork".to_owned(),
+        history_cursor: String::new(),
+        source_capabilities: None,
+        queued_prompts: 0,
+        archived: false,
+        instance_id,
+        needs_confirmation: false,
+    };
+    state
+        .session_list
+        .insert_created(host_id, &summary, agent.as_ref());
 }
 
 /// The lifecycle receipt of a create whose Session identity was confirmed.

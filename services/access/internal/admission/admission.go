@@ -266,6 +266,12 @@ func (s *Service) Reconcile(ctx context.Context) error {
 		if s.metrics != nil {
 			s.metrics.AdmissionReconcileErrors.Inc()
 		}
+		// Fail closed: drop warm active cache entries so a revoked grant or
+		// disabled Host cannot remain authorized for the cache TTL.
+		s.mu.Lock()
+		s.reconcileEpoch++
+		s.mu.Unlock()
+		s.cache.InvalidateAll()
 		return fmt.Errorf("admission: reconcile: %w", err)
 	}
 	active := make(map[Key]Grant, len(items))
@@ -320,6 +326,12 @@ func (s *Service) ReconcileHost(ctx context.Context, hostID string) error {
 		if s.metrics != nil {
 			s.metrics.AdmissionReconcileErrors.Inc()
 		}
+		// Fail closed: drop warm active cache entries so a revoked grant or
+		// disabled Host cannot remain authorized for the cache TTL.
+		s.mu.Lock()
+		s.reconcileEpoch++
+		s.mu.Unlock()
+		s.cache.InvalidateAll()
 		return fmt.Errorf("admission: reconcile host: %w", err)
 	}
 	hostGrants := make(map[Key]Grant)

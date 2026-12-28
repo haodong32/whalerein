@@ -66,6 +66,18 @@ type RelayConfig struct {
 	Masker         *diagnostics.Masker
 }
 
+type readyWorkKey struct {
+	hostID string
+	kind   string
+}
+
+type readyWorkItem struct {
+	timeout time.Duration
+	run     func(context.Context)
+}
+
+const maxReadyPending = 1024
+
 type relayState struct {
 	transport      config.TransportEffective
 	publishTimeout time.Duration
@@ -85,6 +97,8 @@ type relayState struct {
 	readyWorkMu     sync.Mutex
 	readyWorkClosed bool
 	readyWorkSlots  chan struct{}
+	readyPending    map[readyWorkKey]readyWorkItem
+	readyQueue      []readyWorkKey
 	readyWork       sync.WaitGroup
 }
 
@@ -101,6 +115,7 @@ func newRelayState(logger *slog.Logger) *relayState {
 		transient:      map[string]chan *whalereinv1.HostResult{},
 		advertised:     map[string]string{},
 		readyWorkSlots: make(chan struct{}, maxReadyWorkSlots),
+		readyPending:   map[readyWorkKey]readyWorkItem{},
 	}
 }
 
@@ -168,6 +183,8 @@ func (s *Server) ShutdownRelay() {
 	s.SetConnectionObserver(nil)
 	s.relay.readyWorkMu.Lock()
 	s.relay.readyWorkClosed = true
+	clear(s.relay.readyPending)
+	s.relay.readyQueue = nil
 	s.relay.readyWorkMu.Unlock()
 	s.relay.readyWork.Wait()
 }
@@ -404,7 +421,7 @@ func (s *Server) handleHostReady(result *whalereinv1.HostResult, source uint64) 
 	if handler == nil {
 		return
 	}
-	if !s.startReadinessWork(60*time.Second, func(ctx context.Context) {
+	if !s.startReadinessWork(readyWorkKey{hostID: hostID, kind: "ready"}, 60*time.Second, func(ctx context.Context) {
 		if source != 0 {
 			current, ok := s.registry.HostConnection(hostID)
 			if !ok || current.ID != source {
@@ -471,7 +488,7 @@ func (s *Server) publishAccessReady(hostID string, advertisement *whalereinv1.Re
 			delete(s.relay.advertised, hostID)
 		}
 	}
-	if !s.startReadinessWork(10*time.Second, func(ctx context.Context) {
+	if !s.startReadinessWork(readyWorkKey{hostID: hostID, kind: "advertise"}, 10*time.Second, func(ctx context.Context) {
 		if err := s.PublishRequest(ctx, hostID, request); err != nil {
 			forget()
 			s.relay.metrics.TransportRejected(transportCodeOf(err), 0, 0)
@@ -484,25 +501,62 @@ func (s *Server) publishAccessReady(hostID string, advertisement *whalereinv1.Re
 	}
 }
 
-func (s *Server) startReadinessWork(timeout time.Duration, run func(context.Context)) bool {
+func (s *Server) startReadinessWork(key readyWorkKey, timeout time.Duration, run func(context.Context)) bool {
 	s.relay.readyWorkMu.Lock()
 	defer s.relay.readyWorkMu.Unlock()
 	parent := s.baseContext()
 	if s.relay.readyWorkClosed || parent.Err() != nil {
 		return false
 	}
+	item := readyWorkItem{timeout: timeout, run: run}
 	select {
 	case s.relay.readyWorkSlots <- struct{}{}:
+		s.relay.readyWork.Go(func() {
+			defer func() { <-s.relay.readyWorkSlots }()
+			s.runReadinessWorker(item)
+		})
+		return true
 	default:
-		return false
+		if _, exists := s.relay.readyPending[key]; exists {
+			s.relay.readyPending[key] = item
+			return true
+		}
+		if len(s.relay.readyPending) >= maxReadyPending {
+			return false
+		}
+		s.relay.readyPending[key] = item
+		s.relay.readyQueue = append(s.relay.readyQueue, key)
+		return true
 	}
-	s.relay.readyWork.Go(func() {
-		defer func() { <-s.relay.readyWorkSlots }()
-		ctx, cancel := context.WithTimeout(parent, timeout)
-		defer cancel()
-		run(ctx)
-	})
-	return true
+}
+
+func (s *Server) runReadinessWorker(first readyWorkItem) {
+	current := first
+	for {
+		parent := s.baseContext()
+		if parent.Err() == nil {
+			ctx, cancel := context.WithTimeout(parent, current.timeout)
+			current.run(ctx)
+			cancel()
+		}
+		s.relay.readyWorkMu.Lock()
+		if s.relay.readyWorkClosed || len(s.relay.readyQueue) == 0 {
+			s.relay.readyWorkMu.Unlock()
+			return
+		}
+		nextKey := s.relay.readyQueue[0]
+		s.relay.readyQueue = s.relay.readyQueue[1:]
+		nextItem, ok := s.relay.readyPending[nextKey]
+		delete(s.relay.readyPending, nextKey)
+		if len(s.relay.readyQueue) == 0 {
+			s.relay.readyQueue = nil
+		}
+		s.relay.readyWorkMu.Unlock()
+		if !ok {
+			continue
+		}
+		current = nextItem
+	}
 }
 
 func (s *Server) handleEvent(hostID string, payload []byte) {

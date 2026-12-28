@@ -1738,3 +1738,75 @@ async fn activity_stream_monitors_many_sessions_with_zero_per_session_watches() 
 
     assert_eq!(watch_calls.load(Ordering::SeqCst), 0);
 }
+
+/// A source that advertises question batches is counted by its answerable
+/// batches, matching the Core phase order. An unanswerable (reply-queued or
+/// ownerless) batch must not fabricate `awaiting_question` just because the
+/// legacy flattened question inventory still lists its items.
+#[tokio::test]
+async fn unanswerable_question_batch_does_not_raise_an_alert() {
+    use crate::question::NativeQuestionPhase;
+
+    let (hub, router, _device, mut outbox) = fixture_with_outbox().await;
+    let session = crate::NativeSessionId("native-batch".into());
+    let mut flat = question_named("batch-question", 60_000);
+    flat.session = session.clone();
+    let mut inventory = question_batch_fixture()
+        .question_inventory
+        .expect("batch inventory");
+    let batch = &mut inventory.batches[0];
+    batch.answerable = false;
+    batch.phase = NativeQuestionPhase::ReplyQueued;
+    let mut source = question_batch_fixture().with_runtime_phase("running");
+    source.question_inventory.as_mut().expect("batch inventory").batches.clear();
+    let adapter = attach_spec(&hub, source).await;
+
+    router.enable_session_alerts_with(fast_config(Duration::from_millis(50)));
+    wait_for_background_watch(&adapter, "batch").await;
+    expect_no_alert(&mut outbox, Duration::from_millis(60)).await;
+
+    assert!(adapter.set_questions("batch", vec![flat.clone()]));
+    assert!(adapter.set_question_inventory("batch", Some(inventory)));
+    adapter.emit(
+        "batch",
+        crate::SourceEvent::QuestionRequested(flat),
+    );
+    expect_no_alert(&mut outbox, Duration::from_millis(150)).await;
+}
+
+/// One multi-question answerable batch is one pending attention item, not one
+/// per flattened question. This is the count the Live Activity shows.
+#[tokio::test]
+async fn multi_question_batch_counts_as_one_pending_item() {
+    let (hub, router, _device, mut outbox) = fixture_with_outbox().await;
+    let session = crate::NativeSessionId("native-batch".into());
+    let mut flat = Vec::new();
+    for index in 0..3 {
+        let mut question = question_named(&format!("batch-question-{index}"), 60_000);
+        question.session = session.clone();
+        flat.push(question);
+    }
+    let inventory = question_batch_fixture()
+        .question_inventory
+        .expect("batch inventory");
+    let mut source = question_batch_fixture().with_runtime_phase("running");
+    source.question_inventory.as_mut().expect("batch inventory").batches.clear();
+    let adapter = attach_spec(&hub, source).await;
+
+    router.enable_session_alerts_with(fast_config(Duration::from_millis(50)));
+    wait_for_background_watch(&adapter, "batch").await;
+    expect_no_alert(&mut outbox, Duration::from_millis(60)).await;
+
+    assert!(adapter.set_questions("batch", flat.clone()));
+    assert!(adapter.set_question_inventory("batch", Some(inventory)));
+    adapter.emit(
+        "batch",
+        crate::SourceEvent::QuestionRequested(flat[0].clone()),
+    );
+    let awaiting = next_alert(&mut outbox).await;
+    assert_eq!(awaiting.phase, 3, "awaiting_question");
+    assert_eq!(
+        awaiting.pending_count, 1,
+        "one answerable batch with three questions is one pending item"
+    );
+}

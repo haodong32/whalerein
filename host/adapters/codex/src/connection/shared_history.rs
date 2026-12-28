@@ -331,7 +331,9 @@ pub(super) async fn watch(
                 })
                 .await;
         }
-        sender.closed().await;
+        // Drop the sender after the terminal reset so the consumer observes the
+        // end of the stream. Waiting for the receiver to close instead kept a
+        // watch (and its Hub permit) alive after the native RPC was gone.
     });
     Ok(WatchStream {
         baseline: Some(baseline),

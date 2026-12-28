@@ -736,8 +736,14 @@ func (s *Store) applySQLiteMigration(ctx context.Context, name, raw string, chec
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if _, err := tx.Exec(ctx, body); err != nil {
-		return fmt.Errorf("apply migration %s: %w", name, err)
+	repaired, err := applyLegacyPartialSQLiteMigration(ctx, tx, name, body)
+	if err != nil {
+		return fmt.Errorf("repair legacy migration %s: %w", name, err)
+	}
+	if !repaired {
+		if _, err := tx.Exec(ctx, body); err != nil {
+			return fmt.Errorf("apply migration %s: %w", name, err)
+		}
 	}
 	if err := recordSQLiteMigration(ctx, tx, name, checksum); err != nil {
 		return err

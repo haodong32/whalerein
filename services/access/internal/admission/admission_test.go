@@ -655,3 +655,53 @@ func TestReconcileHostRestoresSameKeyReEnrollmentAndDeniesKeyRotation(t *testing
 		t.Fatalf("unrelated host-b must remain allowed: allowed=%v err=%v", allowed, err)
 	}
 }
+
+func TestReconcileAndReconcileHostFailClosedOnStoreError(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		run  func(*Service) error
+	}{
+		{
+			name: "Reconcile",
+			run:  func(s *Service) error { return s.Reconcile(context.Background()) },
+		},
+		{
+			name: "ReconcileHost",
+			run:  func(s *Service) error { return s.ReconcileHost(context.Background(), "host-a") },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := newFakeStore()
+			source.put("host-a", "device-1", true, 1)
+			service := newService(t, source, Config{TTL: time.Hour})
+
+			// Warm hot cache with an active grant.
+			if allowed, err := service.Authorize(context.Background(), "host-a", "device-1"); err != nil || !allowed {
+				t.Fatalf("warm authorize: allowed=%v err=%v", allowed, err)
+			}
+			if allowed, known := service.Check("host-a", "device-1"); !allowed || !known {
+				t.Fatalf("warm check: allowed=%v known=%v", allowed, known)
+			}
+
+			// Host is disabled durably, but listing grants fails transiently.
+			source.put("host-a", "device-1", false, 1)
+			source.mu.Lock()
+			source.listErr = errors.New("sqlite busy")
+			source.mu.Unlock()
+
+			if err := tc.run(service); err == nil {
+				t.Fatalf("%s expected error on list failure", tc.name)
+			}
+
+			// Fail-closed: warm cache must have been invalidated so Check does
+			// not keep authorizing the revoked Host from cache.
+			if allowed, known := service.Check("host-a", "device-1"); allowed && known {
+				t.Fatalf("%s left stale active cache entry after store error", tc.name)
+			}
+			// Authoritative lookup sees the durable inactive row and denies.
+			if allowed, err := service.Authorize(context.Background(), "host-a", "device-1"); err != nil || allowed {
+				t.Fatalf("%s post-error authorize: allowed=%v err=%v, want false/nil", tc.name, allowed, err)
+			}
+		})
+	}
+}

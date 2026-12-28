@@ -151,6 +151,38 @@ func advanceHostReadyAndAdmission(ctx context.Context, hostID string, advance ho
 	return nil
 }
 
+// reconcileHostWithRetry retries transient admission reconcile failures during
+// one-shot Host re-enrollment so non-expiring denies are not left stuck when
+// storage returns a brief busy error.
+func reconcileHostWithRetry(ctx context.Context, admission hostAdmissionReconciler, hostID string, attempts int, baseDelay time.Duration) error {
+	if admission == nil {
+		return nil
+	}
+	if attempts < 1 {
+		attempts = 1
+	}
+	var err error
+	for attempt := 0; attempt < attempts; attempt++ {
+		if err = admission.ReconcileHost(ctx, hostID); err == nil {
+			return nil
+		}
+		if attempt+1 >= attempts {
+			break
+		}
+		delay := baseDelay << attempt
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
+	}
+	return err
+}
+
 // blockSetReadiness reports readiness until the block enforcement worker has
 // completed its first reconcile.
 func blockSetReadiness(ready func() bool) func(context.Context) error {

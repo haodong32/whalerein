@@ -104,7 +104,10 @@ def suggest(root: Path, paths: list[str]) -> dict:
         if any(path in spec.paths for path in paths):
             add(f"./repo test {leaf}", "an integration case in this leaf changed")
     notes = []
-    if paths and not projects:
+    platform_owned = any(
+        path.startswith(("apps/ios/", "apps/android/", "host/desktop/ui/")) for path in paths
+    )
+    if paths and not projects and not platform_owned:
         notes.append("No registered project is affected; review links and run git diff --check.")
     if any(path.startswith("apps/ios/") for path in paths):
         notes.append(

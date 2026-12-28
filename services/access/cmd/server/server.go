@@ -343,7 +343,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		enrollmentService.SetOnHostEnrolled(func(hostID string) {
 			reconcileFailed := false
 			if admissionService != nil {
-				if err := admissionService.ReconcileHost(context.Background(), hostID); err != nil {
+				if err := reconcileHostWithRetry(context.Background(), admissionService, hostID, 3, 50*time.Millisecond); err != nil {
 					reconcileFailed = true
 					logger.Warn("host enrollment admission reconcile failed; dropping host device connections",
 						"host", masker.Host(hostID), "error", err.Error())
@@ -368,7 +368,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 			Auth:       authService,
 			Store:      db,
 			Enrollment: enrollmentService,
-			Presence:   standalonePresence{server: wsServer, admission: admissionService},
+			Presence:   standalonePresence{server: wsServer, admission: admissionService, logger: logger, masker: masker},
 			Devices:    authService,
 			Logger:     logger,
 		})
