@@ -659,10 +659,9 @@ the private Host state directory.
   or terminal alert; dropped keepalives are not counted as dropped transitions.
   Cloud still never alerts for `running` and Access coalesces it per pair, so
   the remaining exposure is a keepalive lost between two ticks, which just
-  delays the next refresh by one interval. [WIRE](../../proto/v1/WIRE.md) still
-  describes `running` as transition-only; the protocol document records the
-  keepalive with the next wire revision, because the signal shape, phase enum
-  and `relay_version` are unchanged and only the emission cadence differs.
+  delays the next refresh by one interval. [WIRE](../../proto/v1/WIRE.md)
+  records the same keepalive: the signal shape, phase enum and
+  `relay_version` are unchanged, so only the emission cadence differs.
 - **Session-alert transport residual.** A signal refused by a full or closing
   control outbox is retained by the monitor (bounded at 64) and a signal already
   queued in a recycled outbox is carried by the transport (bounded at 512), both
