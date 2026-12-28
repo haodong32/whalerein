@@ -88,7 +88,11 @@ Core assembles that complete inventory: it resolves the Agent ID or exact name
 (falling back to the cached catalog when the Host is offline), drains every page
 of the Host's opaque cursor, restarts a traversal whose cursor the Host
 invalidated as `snapshot_required`, and refuses a repeated cursor. The CLI
-forwards the filters and renders the projected list.
+forwards the Agent, search and archive filters to Core, applies the
+`--active`/`--attention` state filters and `--cwd` to the aggregated inventory
+locally, then renders the projected list. The inventory request has no
+workspace selector, so `--cwd` is a client-side exact filter (with the trailing
+separator normalization described above) rather than a Host-side one.
 
 Every session command resolves its `<SESSION_ID>` positional once, through one
 selector policy. `-` reads `WHALEREIN_SESSION`, an exact id already in the local
