@@ -26,8 +26,8 @@ use crate::app_state::snapshot::{
 use crate::app_state::stores::op_fence::{OpFence, OpToken};
 use crate::app_state::timeline::{
     apply_preview, has_committed_overlap, has_committed_tool, insert_committed, is_optimistic,
-    is_suppressed_internal_notice, item_from_message, merge_tail_history, optimistic_user_item,
-    prepend_history, reconcile_optimistic, replace_history, text_of, EmptyReplacement,
+    item_from_message, merge_tail_history, optimistic_user_item, prepend_history,
+    reconcile_optimistic, replace_history, text_of, EmptyReplacement,
 };
 
 /// One submission from this client, identified before the Host answers.
@@ -1540,10 +1540,7 @@ impl ConversationStore {
                     // page that overlaps the already-loaded online window. Merge
                     // at the tail instead of evicting the loaded prefix and
                     // active turn behind "Load earlier".
-                    let page_oldest = incoming
-                        .iter()
-                        .find(|item| !is_suppressed_internal_notice(item))
-                        .map(|item| item.item_id.clone());
+                    let page_oldest = incoming.first().map(|item| item.item_id.clone());
                     merge_tail_history(&mut self.timeline, incoming);
                     let merged_oldest = self
                         .timeline

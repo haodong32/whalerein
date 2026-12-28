@@ -190,24 +190,17 @@ pub fn message_from_event(event: &WireSessionEvent) -> Option<HistoryMessage> {
     Projection::default().messages(event).into_iter().next()
 }
 
-fn context_label(source_kind: &str) -> Option<&'static str> {
+/// Fixed safe labels for non-human `user/message` events that represent
+/// user-facing conversation milestones. All other declared `source.kind`
+/// values are model-internal context injections (instructions, catalogs,
+/// snapshots, reminders, plugin context) and are dropped silently.
+fn user_facing_context_label(source_kind: &str) -> Option<&'static str> {
     Some(match source_kind {
-        "runtime-context" | "time-context" => "Runtime context updated",
-        "skill-invocation" => "Skill catalog updated",
-        "system-prompt" => "System prompt context updated",
-        "model-selection" => "Model selection context updated",
-        "tool-registry" => "Tool catalog updated",
-        "action-cards" => "Action cards updated",
-        "working-directory" => "Working directory context updated",
-        "user-approval" => "Approval context updated",
         "agent-message" => "Agent context updated",
         "subagent-settled" => "Subagent context updated",
         "plan-mode" => "Plan mode context updated",
         "schedule" => "Schedule context updated",
-        "ptc-mode" => "Tool execution mode context updated",
         "compact-checkpoint" => "Compaction checkpoint updated",
-        "cordis-host-runner" => "Host runner context updated",
-        "user-question-reply" => "Question reply context updated",
         "team-message" => "Team context updated",
         "goal" => "Goal context updated",
         "session-reference" => "Session reference context updated",
@@ -225,31 +218,49 @@ pub(crate) fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
                 .get("source")
                 .and_then(|source| source.get("kind"))
                 .and_then(Value::as_str)
-                .unwrap_or_default();
-            if source_kind != "user" {
-                // Injected context is model-visible but not authored by the
-                // human. Expose only a fixed safe label, never its body.
-                let label = context_label(source_kind);
-                return Some(HistoryMessage {
-                    origin_attempt: None,
-                    authored_at_unix_ms: event.created_at_unix_ms.max(0),
-                    message_id: format!("context-{}", event.seq),
-                    role: "notice".into(),
-                    blocks: vec![whalerein_hub::HistoryBlock::Notice(
-                        whalerein_hub::NoticeContent {
-                            category: if label.is_some() {
-                                whalerein_hub::NoticeCategory::Context
-                            } else {
-                                whalerein_hub::NoticeCategory::Omission
+                .filter(|kind| !kind.is_empty());
+            match source_kind {
+                Some("user") => {}
+                Some(kind) => {
+                    // Model-visible context injections are never authored by
+                    // the human. Project only explicit user-facing milestones
+                    // with a fixed safe label; drop internal/plugin context
+                    // injections silently so unknown DSH producers never emit
+                    // omission notices in the conversation stream.
+                    let label = user_facing_context_label(kind)?;
+                    return Some(HistoryMessage {
+                        origin_attempt: None,
+                        authored_at_unix_ms: event.created_at_unix_ms.max(0),
+                        message_id: format!("context-{}", event.seq),
+                        role: "notice".into(),
+                        blocks: vec![whalerein_hub::HistoryBlock::Notice(
+                            whalerein_hub::NoticeContent {
+                                category: whalerein_hub::NoticeCategory::Context,
+                                state: whalerein_hub::NoticeState::Completed,
+                                summary: Some(label.to_string()),
                             },
-                            state: whalerein_hub::NoticeState::Completed,
-                            summary: Some(
-                                label.unwrap_or("Source context is unavailable").to_string(),
-                            ),
-                        },
-                    )],
-                    text: String::new(),
-                });
+                        )],
+                        text: String::new(),
+                    });
+                }
+                None => {
+                    // A user/message without declared source authorship cannot
+                    // be trusted as human text.
+                    return Some(HistoryMessage {
+                        origin_attempt: None,
+                        authored_at_unix_ms: event.created_at_unix_ms.max(0),
+                        message_id: format!("context-{}", event.seq),
+                        role: "notice".into(),
+                        blocks: vec![whalerein_hub::HistoryBlock::Notice(
+                            whalerein_hub::NoticeContent {
+                                category: whalerein_hub::NoticeCategory::Omission,
+                                state: whalerein_hub::NoticeState::Completed,
+                                summary: Some("Source context is unavailable".to_string()),
+                            },
+                        )],
+                        text: String::new(),
+                    });
+                }
             }
             let native_id = data.get("id")?.as_str()?.to_string();
             let id = data
@@ -1116,23 +1127,31 @@ mod tests {
         assert_eq!(human.text, "hello");
         assert_eq!(human.message_id, "request-1");
 
-        let injected = event(
-            "user/message",
-            serde_json::json!({
-                "id": "m2",
-                "role": "user",
-                "source": {"kind": "system-inject"},
-                "content": [{"type": "text", "text": "secret context"}],
-            }),
-        );
-        let notice = message_from_event(&injected).expect("context notice");
-        assert_eq!(notice.role, "notice");
-        assert!(matches!(
-            &notice.blocks[0],
-            whalerein_hub::HistoryBlock::Notice(notice)
-                if notice.category == whalerein_hub::NoticeCategory::Omission
-        ));
-        assert!(!notice.text.contains("secret context"));
+        // Declared non-user internal/plugin context injections are dropped
+        // silently rather than surfaced as omission notices.
+        for kind in [
+            "system-inject",
+            "runtime-context",
+            "time-context",
+            "skill-catalog",
+            "agent-instructions",
+            "todo-reminder",
+            "tool-registry",
+        ] {
+            let injected = event(
+                "user/message",
+                serde_json::json!({
+                    "id": "m2",
+                    "role": "user",
+                    "source": {"kind": kind},
+                    "content": [{"type": "text", "text": "secret context"}],
+                }),
+            );
+            assert!(
+                message_from_event(&injected).is_none(),
+                "internal source kind {kind} should be dropped silently"
+            );
+        }
 
         let unknown_author = event(
             "user/message",
@@ -2187,8 +2206,8 @@ mod projection_tests {
             "user/message",
             serde_json::json!({
                 "id": "ctx-1",
-                "source": {"kind": "tool-registry"},
-                "content": [{"type": "text", "text": "private catalog"}]
+                "source": {"kind": "plan-mode"},
+                "content": [{"type": "text", "text": "private plan body"}]
             }),
         ))
         .expect("context");
@@ -2196,7 +2215,7 @@ mod projection_tests {
             &message.blocks[0],
             whalerein_hub::HistoryBlock::Notice(notice)
                 if notice.category == whalerein_hub::NoticeCategory::Context
-                    && notice.summary.as_deref() == Some("Tool catalog updated")
+                    && notice.summary.as_deref() == Some("Plan mode context updated")
         ));
         assert!(!message.text.contains("private"));
     }

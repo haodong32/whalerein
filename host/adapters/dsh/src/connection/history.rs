@@ -259,12 +259,20 @@ fn byte_budget_for(max_bytes: usize) -> usize {
 
 /// True when `events` begins on a clean turn boundary so the oldest aggregated
 /// assistant turn in `events` is not missing earlier tool calls from an older
-/// raw batch.
+/// raw batch. Internal context injections (`user/message` with
+/// `source.kind != "user"`) can occur mid-turn and are not turn boundaries.
 fn starts_on_turn_boundary(events: &[WireSessionEvent]) -> bool {
     let Some(first) = events.first() else {
         return true;
     };
-    matches!(first.kind.as_str(), "turn/start" | "user/message")
+    first.kind == "turn/start"
+        || (first.kind == "user/message"
+            && first
+                .data
+                .get("source")
+                .and_then(|source| source.get("kind"))
+                .and_then(Value::as_str)
+                == Some("user"))
 }
 
 /// Rough encoded-byte estimate for one projected history message so
@@ -837,5 +845,33 @@ mod tests {
         assert_eq!(page[0].message.message_id, "newest");
         let cursor = ProjectedCursor::decode(&next.0).unwrap().unwrap();
         assert_eq!((cursor.head, cursor.before, cursor.emitted), (5, 2, 0));
+    }
+
+    #[test]
+    fn starts_on_turn_boundary_ignores_internal_context_user_messages() {
+        let make = |kind: &str, data: Value| WireSessionEvent {
+            seq: 1,
+            kind: kind.into(),
+            created_at_unix_ms: 0,
+            data,
+        };
+        assert!(starts_on_turn_boundary(&[]));
+        assert!(starts_on_turn_boundary(&[make("turn/start", json!({}))]));
+        assert!(starts_on_turn_boundary(&[make(
+            "user/message",
+            json!({"source": {"kind": "user"}}),
+        )]));
+        assert!(!starts_on_turn_boundary(&[make(
+            "user/message",
+            json!({"source": {"kind": "todo-reminder"}}),
+        )]));
+        assert!(!starts_on_turn_boundary(&[make(
+            "user/message",
+            json!({"source": {"kind": "runtime-context"}}),
+        )]));
+        assert!(!starts_on_turn_boundary(&[make(
+            "assistant/message",
+            json!({}),
+        )]));
     }
 }

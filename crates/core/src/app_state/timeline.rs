@@ -395,50 +395,11 @@ fn annotate_turn_durations(items: &mut [TimelineItem]) {
     }
 }
 
-/// Internal source context refreshes (`runtime-context`, `time-context`,
-/// `working-directory`, `skill-invocation`) are model-visible injections rather
-/// than user-meaningful conversation milestones. Other Context notices are
-/// user-facing (for example Codex warnings or DSH goal/plan/team changes) and
-/// stay visible together with compaction checkpoints and all non-context
-/// notices (retry, error, omission).
-pub(crate) fn is_suppressed_internal_notice(item: &TimelineItem) -> bool {
-    if item.role != ItemRole::Notice || item.blocks.is_empty() {
-        return false;
-    }
-    item.blocks.iter().all(|block| match &block.payload {
-        BlockPayload::Notice {
-            category, summary, ..
-        } => {
-            let is_context = category.eq_ignore_ascii_case("context")
-                || category.eq_ignore_ascii_case("NOTICE_CATEGORY_CONTEXT");
-            is_context && summary.as_deref().is_some_and(is_internal_context_refresh)
-        }
-        _ => false,
-    })
-}
-
-/// Summaries the DSH adapter assigns to internal model-context refresh
-/// injections. Keep this list narrow: warnings and user-facing context
-/// milestones share `NoticeCategory::Context`.
-fn is_internal_context_refresh(summary: &str) -> bool {
-    matches!(
-        summary.trim().to_ascii_lowercase().as_str(),
-        "runtime context updated"
-            | "time context updated"
-            | "working directory context updated"
-            | "skill catalog updated"
-            | "skill invocation context updated"
-    )
-}
-
 /// Insert a committed item, deduplicating by message id.
 ///
 /// Returns `true` when the item was newly inserted, `false` when an existing
 /// item was replaced in place.
 pub(crate) fn insert_committed(items: &mut Vec<TimelineItem>, item: TimelineItem) -> bool {
-    if is_suppressed_internal_notice(&item) {
-        return false;
-    }
     if let Some(existing) = items.iter_mut().find(|entry| entry.item_id == item.item_id) {
         *existing = TimelineItem {
             client_id: existing.client_id.clone().filter(|id| item.item_id != *id),
@@ -503,8 +464,8 @@ pub(crate) fn reconcile_optimistic(
 /// A replacement page carries no cut/watermark, so committed live items that
 /// raced with the page cannot be distinguished from stale rows. Authority is
 /// therefore explicit: only an authoritative online complete empty replacement
-/// clears the committed window; a cache, partial or suppressed-only empty page
-/// preserves the existing window.
+/// clears the committed window; a cache or partial empty page preserves the
+/// existing window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EmptyReplacement {
     /// An authoritative online complete replacement: an empty page clears the
@@ -521,20 +482,13 @@ pub(crate) enum EmptyReplacement {
 /// absent from the page: a page is a bounded window, not an instruction to
 /// forget messages received at or after its cut. An empty replacement clears
 /// the committed range only when the caller supplies
-/// [`EmptyReplacement::Authoritative`] and the raw page was actually empty; a
-/// page whose only rows were suppressed internal notices is not an empty
-/// authoritative page.
+/// [`EmptyReplacement::Authoritative`].
 pub(crate) fn replace_history(
     items: &mut Vec<TimelineItem>,
     incoming: Vec<TimelineItem>,
     empty: EmptyReplacement,
 ) {
-    let raw_empty = incoming.is_empty();
-    let incoming: Vec<TimelineItem> = incoming
-        .into_iter()
-        .filter(|item| !is_suppressed_internal_notice(item))
-        .collect();
-    let preserve_newer = !raw_empty || empty == EmptyReplacement::PreserveCommitted;
+    let preserve_newer = !incoming.is_empty() || empty == EmptyReplacement::PreserveCommitted;
     let cutoff = incoming
         .iter()
         .map(|item| item.authored_at_unix_ms)
@@ -568,10 +522,6 @@ pub(crate) fn replace_history(
 /// preserved intact so reconnects or mid-turn refreshes never evict the current
 /// turn or previously loaded history behind "Load earlier".
 pub(crate) fn merge_tail_history(items: &mut Vec<TimelineItem>, incoming: Vec<TimelineItem>) {
-    let incoming: Vec<TimelineItem> = incoming
-        .into_iter()
-        .filter(|item| !is_suppressed_internal_notice(item))
-        .collect();
     if incoming.is_empty() {
         return;
     }
@@ -617,11 +567,8 @@ pub(crate) fn merge_tail_history(items: &mut Vec<TimelineItem>, incoming: Vec<Ti
 /// Return true when `incoming` shares at least one committed `item_id` with
 /// `existing`, proving continuity for a tail merge.
 pub(crate) fn has_committed_overlap(existing: &[TimelineItem], incoming: &[TimelineItem]) -> bool {
-    let incoming_ids: std::collections::HashSet<&str> = incoming
-        .iter()
-        .filter(|item| !is_suppressed_internal_notice(item))
-        .map(|item| item.item_id.as_str())
-        .collect();
+    let incoming_ids: std::collections::HashSet<&str> =
+        incoming.iter().map(|item| item.item_id.as_str()).collect();
     if incoming_ids.is_empty() {
         return false;
     }
@@ -634,10 +581,7 @@ pub(crate) fn has_committed_overlap(existing: &[TimelineItem], incoming: &[Timel
 pub(crate) fn prepend_history(items: &mut Vec<TimelineItem>, incoming: Vec<TimelineItem>) {
     let mut older: Vec<TimelineItem> = incoming
         .into_iter()
-        .filter(|item| {
-            !is_suppressed_internal_notice(item)
-                && !items.iter().any(|entry| entry.item_id == item.item_id)
-        })
+        .filter(|item| !items.iter().any(|entry| entry.item_id == item.item_id))
         .collect();
     older.append(items);
     *items = older;
@@ -1144,44 +1088,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["old", "local-1"],
             "a cache or partial empty page must not clear committed rows"
-        );
-    }
-
-    #[test]
-    fn suppressed_only_history_replacement_preserves_the_window() {
-        let mut items = vec![committed("old", "old", 10)];
-        let suppressed = TimelineItem {
-            item_id: "n-time".into(),
-            role: ItemRole::Notice,
-            state: ItemState::Committed,
-            blocks: vec![TimelineBlock {
-                block_id: "n-time:b".into(),
-                streaming: false,
-                payload: BlockPayload::Notice {
-                    category: "context".into(),
-                    state: "completed".into(),
-                    summary: Some("Runtime context updated".into()),
-                },
-            }],
-            authored_at_unix_ms: 20,
-            attempt_id: None,
-            client_id: None,
-            operation_id: None,
-            turn_duration_ms: None,
-            is_work_only: false,
-        };
-        replace_history(
-            &mut items,
-            vec![suppressed],
-            EmptyReplacement::Authoritative,
-        );
-        assert_eq!(
-            items
-                .iter()
-                .map(|item| item.item_id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["old"],
-            "a page whose only rows were suppressed must not be treated as an empty authoritative page"
         );
     }
 
@@ -1845,7 +1751,7 @@ mod tests {
     }
 
     #[test]
-    fn internal_context_notices_are_suppressed_while_compaction_and_retry_survive() {
+    fn context_and_retry_notices_remain_visible_in_timeline() {
         let make_notice = |id: &str, category: &str, summary: &str, ts: i64| TimelineItem {
             item_id: id.into(),
             role: ItemRole::Notice,
@@ -1868,74 +1774,6 @@ mod tests {
         };
 
         let mut items = Vec::new();
-        assert!(!insert_committed(
-            &mut items,
-            make_notice(
-                "n-runtime",
-                "NOTICE_CATEGORY_CONTEXT",
-                "Runtime context updated",
-                10
-            )
-        ));
-        assert!(insert_committed(
-            &mut items,
-            make_notice("n-compact", "context", "Compaction checkpoint updated", 20)
-        ));
-        assert!(insert_committed(
-            &mut items,
-            make_notice("n-retry", "retry", "Retrying request", 30)
-        ));
-        assert_eq!(items.len(), 2);
-
-        replace_history(
-            &mut items,
-            vec![
-                make_notice("n-time", "context", "Runtime context updated", 5),
-                make_notice("n-compact", "context", "Compaction checkpoint updated", 20),
-            ],
-            EmptyReplacement::PreserveCommitted,
-        );
-        assert!(!items.iter().any(|item| item.item_id == "n-time"));
-        assert!(items.iter().any(|item| item.item_id == "n-compact"));
-
-        prepend_history(
-            &mut items,
-            vec![
-                make_notice("n-cwd", "context", "Working directory context updated", 1),
-                make_notice("n-old-retry", "retry", "Retrying request", 2),
-            ],
-        );
-        assert!(!items.iter().any(|item| item.item_id == "n-cwd"));
-        assert!(items.iter().any(|item| item.item_id == "n-old-retry"));
-    }
-
-    #[test]
-    fn user_facing_context_notices_survive_alongside_internal_refreshes() {
-        let make_notice = |id: &str, category: &str, summary: &str, ts: i64| TimelineItem {
-            item_id: id.into(),
-            role: ItemRole::Notice,
-            state: ItemState::Committed,
-            blocks: vec![TimelineBlock {
-                block_id: format!("{id}:b"),
-                streaming: false,
-                payload: BlockPayload::Notice {
-                    category: category.into(),
-                    state: "completed".into(),
-                    summary: Some(summary.into()),
-                },
-            }],
-            authored_at_unix_ms: ts,
-            attempt_id: None,
-            client_id: None,
-            operation_id: None,
-            turn_duration_ms: None,
-            is_work_only: false,
-        };
-
-        let mut items = Vec::new();
-        // The Codex adapter reports warnings as Context notices; DSH exposes
-        // goal/plan/team state changes as labeled Context notices. Neither is
-        // an internal refresh injection, so both must remain visible.
         assert!(insert_committed(
             &mut items,
             make_notice("n-warning", "NOTICE_CATEGORY_CONTEXT", "Codex warning", 10)
@@ -1949,35 +1787,28 @@ mod tests {
                 20
             )
         ));
-        // Documented internal refresh injections stay suppressed.
-        assert!(!insert_committed(
+        assert!(insert_committed(
             &mut items,
-            make_notice(
-                "n-skill",
-                "NOTICE_CATEGORY_CONTEXT",
-                "Skill catalog updated",
-                30
-            )
+            make_notice("n-retry", "retry", "Retrying request", 30)
         ));
-        assert!(items.iter().any(|item| item.item_id == "n-warning"));
-        assert!(items.iter().any(|item| item.item_id == "n-goal"));
-        assert!(!items.iter().any(|item| item.item_id == "n-skill"));
+        assert_eq!(items.len(), 3);
 
         replace_history(
             &mut items,
             vec![
                 make_notice("n-warning", "NOTICE_CATEGORY_CONTEXT", "Codex warning", 10),
-                make_notice(
-                    "n-time",
-                    "NOTICE_CATEGORY_CONTEXT",
-                    "Runtime context updated",
-                    15,
-                ),
+                make_notice("n-compact", "context", "Compaction checkpoint updated", 20),
             ],
             EmptyReplacement::PreserveCommitted,
         );
         assert!(items.iter().any(|item| item.item_id == "n-warning"));
-        assert!(!items.iter().any(|item| item.item_id == "n-time"));
+        assert!(items.iter().any(|item| item.item_id == "n-compact"));
+
+        prepend_history(
+            &mut items,
+            vec![make_notice("n-old-retry", "retry", "Retrying request", 2)],
+        );
+        assert!(items.iter().any(|item| item.item_id == "n-old-retry"));
     }
 
     #[test]

@@ -623,7 +623,7 @@ async fn serve_client(socket: impl AsyncRead + AsyncWrite + Unpin, hello: Value)
             "session.history" if params["session_id"] == "projected-history" => {
                 let all = [
                     json!({"type":"user/message","seq":1,"data":{"id":"m1","source":{"kind":"user"},"content":[{"type":"text","text":"fixture"}]}}),
-                    json!({"type":"user/message","seq":2,"data":{"source":{"kind":"time-context"}}}),
+                    json!({"type":"user/message","seq":2,"data":{"source":{"kind":"plan-mode"}}}),
                     json!({"type":"assistant/message","seq":3,"data":{"message":{"id":"m3","content":[{"type":"text","text":"fixture"}]}}}),
                 ];
                 let before = params["before_seq"].as_i64().unwrap_or(4);
