@@ -2,9 +2,10 @@
 //!
 //! The CLI resolves one `<SESSION_ID>` positional exactly once, before
 //! dispatch. This module owns the pure parts of that resolution: the explicit
-//! `-` placeholder for `WHALEREIN_SESSION`, the exact-local fast path, and the
-//! matching rules for one bounded page of recent Host sessions. Cache and Host
-//! access stay in `run`.
+//! `-` placeholder for `WHALEREIN_SESSION`, the `@latest` placeholder for the
+//! most recent session, the exact-local fast path, and the matching rules for
+//! one bounded page of recent Host sessions. It also owns the pure `session
+//! list --cwd` filter. Cache and Host access stay in `run`.
 //!
 //! Session ids are opaque Host values; the client never invents a format for
 //! them. An id that exactly matches the local inventory is already
@@ -17,6 +18,8 @@
 
 use std::time::Duration;
 
+use whalerein_core::api::{SessionList, SessionSummary};
+
 use crate::output::sanitize_field;
 
 /// Environment variable read when the positional is the `-` placeholder.
@@ -24,6 +27,12 @@ pub(crate) const SESSION_ENV: &str = "WHALEREIN_SESSION";
 
 /// Explicit placeholder that reads the session id from [`SESSION_ENV`].
 pub(crate) const SESSION_ENV_PLACEHOLDER: &str = "-";
+
+/// Explicit placeholder that resolves to the most recent Host session.
+///
+/// It is a local selector only: it is never forwarded to the Host as a session
+/// id, and an empty or unreadable recent page is a local `not_found`.
+pub(crate) const SESSION_LATEST_PLACEHOLDER: &str = "@latest";
 
 /// Recent-session page size requested for one session-argument lookup.
 ///
@@ -216,6 +225,72 @@ fn bounded(value: &str, max_chars: usize) -> String {
     bounded
 }
 
+/// Normalize one working directory for the `session list --cwd` exact match.
+///
+/// The Host reports absolute working directories. A trailing separator names
+/// the same directory, so both the filter and every row are trimmed the same
+/// way before comparison. The filesystem root keeps its single `/` instead of
+/// collapsing to an empty value, and a blank value never matches a row.
+fn normalize_cwd(value: &str) -> &str {
+    let trimmed = value.trim();
+    let stripped = trimmed.trim_end_matches('/');
+    if stripped.is_empty() && trimmed.starts_with('/') {
+        "/"
+    } else {
+        stripped
+    }
+}
+
+/// Filter one aggregated session inventory to a single working directory.
+///
+/// `session list` applies this before its display cap, so `--limit` counts
+/// matching sessions rather than truncating first. An absent or blank value
+/// keeps every row, matching the Host's unfiltered listing.
+pub(crate) fn filter_sessions_by_cwd(list: &mut SessionList, cwd: Option<&str>) {
+    let Some(cwd) = cwd.map(str::trim).filter(|cwd| !cwd.is_empty()) else {
+        return;
+    };
+    let wanted = normalize_cwd(cwd);
+    list.sessions
+        .retain(|session| normalize_cwd(&session.cwd) == wanted);
+}
+
+/// Choose the session `@latest` resolves to from one bounded recent page.
+///
+/// Non-archived sessions are preferred over archived ones, which keeps the
+/// placeholder aligned with the default `session list` visibility even when a
+/// peer answers an archived-hidden request with archived rows. Within the
+/// preferred set the most recently updated session wins; equal timestamps fall
+/// back to the smallest session id, so the choice is deterministic.
+pub(crate) fn select_latest_from_page(sessions: &[SessionSummary]) -> Option<&str> {
+    let newest = |archived: bool| {
+        sessions
+            .iter()
+            .filter(move |session| session.archived == archived)
+            .min_by(|left, right| {
+                right
+                    .updated_at_unix_ms
+                    .cmp(&left.updated_at_unix_ms)
+                    .then_with(|| left.session_id.cmp(&right.session_id))
+            })
+    };
+    newest(false)
+        .or_else(|| newest(true))
+        .map(|session| session.session_id.as_str())
+}
+
+/// Local `not_found` message for an `@latest` placeholder that cannot resolve.
+///
+/// The page is either empty or unreadable; the message names the placeholder
+/// and the Host, and points at the listing command that makes the selection
+/// explicit. It never claims the literal value reached the Host.
+pub(crate) fn latest_unresolved_message(host_id: &str) -> String {
+    let host = sanitize_field(host_id);
+    format!(
+        "session id \"{SESSION_LATEST_PLACEHOLDER}\" has no recent session to resolve on host \"{host}\"; run `whalerein session list --host {host}` and pass the session id you want"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -367,5 +442,132 @@ mod tests {
         assert_eq!(bounded("abcdef", 3), "abc…");
         assert_eq!(bounded("abc", 3), "abc");
         assert_eq!(bounded("", 3), "");
+    }
+
+    fn summary(session_id: &str, updated_at_unix_ms: i64, archived: bool) -> SessionSummary {
+        SessionSummary {
+            session_id: session_id.into(),
+            title: String::new(),
+            cwd: "/work".into(),
+            created_at_unix_ms: 0,
+            updated_at_unix_ms,
+            running: false,
+            agent_available: true,
+            blank: false,
+            parent_session_id: String::new(),
+            origin: String::new(),
+            history_cursor: String::new(),
+            source_capabilities: None,
+            queued_prompts: 0,
+            archived,
+            instance_id: String::new(),
+            needs_confirmation: false,
+        }
+    }
+
+    fn list(sessions: Vec<SessionSummary>) -> SessionList {
+        SessionList {
+            sessions,
+            source: "remote".into(),
+            complete: true,
+            next_cursor: None,
+            archived_count: 0,
+            workspaces: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn latest_prefers_the_newest_non_archived_session() {
+        let sessions = [
+            summary("archived-newest", 300, true),
+            summary("session-new", 200, false),
+            summary("session-old", 100, false),
+        ];
+        assert_eq!(
+            select_latest_from_page(&sessions),
+            Some("session-new"),
+            "the newest archived session must not win over a visible one"
+        );
+    }
+
+    #[test]
+    fn latest_breaks_ties_by_session_id_and_falls_back_to_archived() {
+        let tied = [
+            summary("session-b", 200, false),
+            summary("session-a", 200, false),
+        ];
+        assert_eq!(select_latest_from_page(&tied), Some("session-a"));
+
+        // Archived rows still resolve when the page has no visible session.
+        let archived_only = [
+            summary("archived-old", 100, true),
+            summary("archived-new", 200, true),
+        ];
+        assert_eq!(
+            select_latest_from_page(&archived_only),
+            Some("archived-new")
+        );
+        assert_eq!(select_latest_from_page(&[]), None);
+    }
+
+    #[test]
+    fn cwd_filter_trims_trailing_slashes_and_keeps_the_root() {
+        let mut sessions = list(vec![
+            SessionSummary {
+                session_id: "one".into(),
+                cwd: "/work/project".into(),
+                ..summary("one", 3, false)
+            },
+            SessionSummary {
+                session_id: "two".into(),
+                cwd: "/work/project/".into(),
+                ..summary("two", 2, false)
+            },
+            SessionSummary {
+                session_id: "nested".into(),
+                cwd: "/work/project/sub".into(),
+                ..summary("nested", 1, false)
+            },
+        ]);
+        filter_sessions_by_cwd(&mut sessions, Some(" /work/project/ "));
+        assert_eq!(
+            sessions
+                .sessions
+                .iter()
+                .map(|session| session.session_id.as_str())
+                .collect::<Vec<_>>(),
+            ["one", "two"]
+        );
+
+        let mut root = list(vec![
+            SessionSummary {
+                session_id: "root".into(),
+                cwd: "/".into(),
+                ..summary("root", 1, false)
+            },
+            SessionSummary {
+                session_id: "deep".into(),
+                cwd: "/work".into(),
+                ..summary("deep", 2, false)
+            },
+        ]);
+        filter_sessions_by_cwd(&mut root, Some("/"));
+        assert_eq!(root.sessions.len(), 1);
+        assert_eq!(root.sessions[0].session_id, "root");
+
+        // An absent or blank filter keeps the whole inventory.
+        let mut unfiltered = list(vec![summary("any", 1, false)]);
+        filter_sessions_by_cwd(&mut unfiltered, None);
+        filter_sessions_by_cwd(&mut unfiltered, Some("   "));
+        assert_eq!(unfiltered.sessions.len(), 1);
+    }
+
+    #[test]
+    fn latest_unresolved_message_names_the_placeholder_and_sanitizes_the_host() {
+        let message = latest_unresolved_message("host\u{1b}[31m");
+        assert!(message.contains(SESSION_LATEST_PLACEHOLDER), "{message}");
+        assert!(message.contains("no recent session"), "{message}");
+        assert!(message.contains("whalerein session list"), "{message}");
+        assert!(!message.contains('\u{1b}'), "{message:?}");
     }
 }

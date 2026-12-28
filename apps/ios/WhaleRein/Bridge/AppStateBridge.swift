@@ -45,6 +45,11 @@ struct PendingSessionFocus: Equatable, Sendable {
     enum Target: Equatable, Sendable {
         case approval(String? = nil)
         case question(String? = nil)
+        /// Open whichever actionable approval or question batch the target
+        /// conversation loads first (approvals win, then questions). Used by the
+        /// conversation "next review" capsule, which knows a session needs the
+        /// user but not which item kind is pending.
+        case anyPending
     }
 
     let hostId: String
@@ -214,6 +219,22 @@ final class AppStateBridge {
         )
     }
 
+    /// Queue an explicit focus target. The "next review" capsule uses this to
+    /// ask for the first actionable approval or question of the target session.
+    func setPendingSessionFocus(
+        hostId: String,
+        sessionId: String,
+        target: PendingSessionFocus.Target
+    ) {
+        pendingSessionFocusNonce &+= 1
+        pendingSessionFocus = PendingSessionFocus(
+            hostId: hostId,
+            sessionId: sessionId,
+            target: target,
+            nonce: pendingSessionFocusNonce
+        )
+    }
+
     func clearPendingSessionFocus() {
         pendingSessionFocus = nil
     }
@@ -243,6 +264,11 @@ final class AppStateBridge {
                 return conversation.approvalsLoaded
             case .question:
                 return conversation.questions.freshness != .loading
+            case .anyPending:
+                // Wait for both pending-input reads: an approval that has not
+                // loaded yet must not make the cue look settled.
+                return conversation.approvalsLoaded
+                    && conversation.questions.freshness != .loading
             }
         }
     }
@@ -266,6 +292,12 @@ final class AppStateBridge {
                     && (requestedID == nil || batch.batchId == requestedID)
             }
             if !hasMatch { pendingSessionFocus = nil }
+        case .anyPending:
+            let hasApproval = conversation.approvals.contains { $0.actionable }
+            let hasQuestion = conversation.questions.batches.contains { batch in
+                batch.answerable && !batch.contentUnavailable
+            }
+            if !hasApproval && !hasQuestion { pendingSessionFocus = nil }
         }
     }
 

@@ -412,4 +412,32 @@ struct RootPresentationTests {
             ) == .restoring
         )
     }
+
+    // MARK: - Next review
+
+    @Test("the next-review capsule switches session and queues any-pending focus")
+    func nextReviewCapsuleOpensAttentionSession() async throws {
+        let (runtime, directory) = try makePatrolRuntime()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let bridge = try #require(runtime.bridge)
+        let hostId = try #require(bridge.shell?.hosts.first?.hostId)
+        await bridge.loadSessions(hostId: hostId)
+        let row = try #require(
+            bridge.sessionRows.first { $0.sessionId != bridge.openSessionId }
+        )
+        let target = AttentionSessionTarget(
+            session: SessionRef(hostId: hostId, sessionId: row.sessionId),
+            title: row.title
+        )
+
+        RootFlowPresentation(app: runtime).openAttentionSession(target)
+
+        #expect(runtime.conversation?.hostId == hostId)
+        #expect(runtime.conversation?.sessionId == row.sessionId)
+        #expect(runtime.conversation?.title == row.title)
+        #expect(bridge.pendingSessionFocus?.hostId == hostId)
+        #expect(bridge.pendingSessionFocus?.sessionId == row.sessionId)
+        #expect(bridge.pendingSessionFocus?.target == .anyPending)
+        #expect((bridge.pendingSessionFocus?.nonce ?? 0) > 0)
+    }
 }

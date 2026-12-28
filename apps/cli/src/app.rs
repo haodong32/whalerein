@@ -930,6 +930,101 @@ mod tests {
         assert_eq!(host["access_origin"], "https://access.standalone.test/");
     }
 
+    /// The next-attention projection reaches CLI consumers verbatim. Agent
+    /// tooling reads the same envelope mobile renders, so a shell joining the
+    /// session list itself would be the only place the two could disagree.
+    #[tokio::test]
+    async fn app_json_projection_carries_the_next_attention_session() {
+        let session = |session_id: &str, title: &str, updated: i64, needs_confirmation: bool| {
+            json!({
+                "session_id": session_id,
+                "title": title,
+                "cwd": "/work/whalerein",
+                "created_at_unix_ms": updated - 1_000,
+                "updated_at_unix_ms": updated,
+                "running": false,
+                "agent_available": true,
+                "blank": false,
+                "parent_session_id": "",
+                "origin": "native",
+                "history_cursor": "",
+                "queued_prompts": 0,
+                "archived": false,
+                "instance_id": "agent-1",
+                "needs_confirmation": needs_confirmation,
+            })
+        };
+        let fixture = json!({
+            "host_id": "host-fixture",
+            "active_session": "session-idle",
+            "sessions": [
+                session("session-idle", "Release checklist", 2_000, false),
+                session("session-other", "Investigate flake", 1_500, true),
+            ],
+            "conversation": [],
+        })
+        .to_string();
+        let controller = AppController::for_fixture(&fixture).expect("fixture controller");
+        controller
+            .dispatch(AppAction::OpenConversation {
+                session: SessionRef::new("host-fixture", "session-idle"),
+            })
+            .await
+            .expect("open the idle session");
+
+        let mut output = Vec::new();
+        let outcome = execute(
+            &controller,
+            "host-fixture",
+            &AppCommand::Snapshot {
+                store: AppStore::Conversation,
+            },
+            &command(),
+            true,
+            &mut output,
+        )
+        .await;
+        assert_eq!(outcome.exit, 0);
+        let data = outcome.data.expect("data");
+        // A store-scoped snapshot carries its fields directly under `state`.
+        let conversation = &data["snapshot"]["state"];
+        assert_eq!(conversation["session"]["session_id"], "session-idle");
+        assert_eq!(
+            conversation["next_attention_session"]["session"]["session_id"], "session-other",
+            "the other waiting session of the active Host must reach the envelope"
+        );
+        assert_eq!(
+            conversation["next_attention_session"]["title"], "Investigate flake",
+            "the target carries its title so a shell never joins the list"
+        );
+
+        // Without an open conversation there is no target, and the key is
+        // omitted rather than serialized as a null the consumer must special-case.
+        controller
+            .dispatch(AppAction::CloseConversation)
+            .await
+            .expect("close the conversation");
+        let mut output = Vec::new();
+        let outcome = execute(
+            &controller,
+            "host-fixture",
+            &AppCommand::Snapshot {
+                store: AppStore::Conversation,
+            },
+            &command(),
+            true,
+            &mut output,
+        )
+        .await;
+        let data = outcome.data.expect("data");
+        assert!(
+            data["snapshot"]["state"]
+                .get("next_attention_session")
+                .is_none(),
+            "the projection is omitted when no conversation is open"
+        );
+    }
+
     /// A Cloud host row keeps the pinned `fingerprint` but has no Standalone
     /// origin; Core omits the `None` field instead of serializing `null`, and
     /// the CLI projection must preserve that shape rather than invent one.

@@ -347,3 +347,111 @@ async fn app_open_with_host_preserves_resolved_host_id() {
     assert_eq!(session["host_id"], "host-1", "{opened:?}");
     assert_eq!(session["session_id"], "session-beta", "{opened:?}");
 }
+
+fn session_row_at(
+    id: &str,
+    cwd: &str,
+    updated_at_unix_ms: i64,
+    archived: bool,
+) -> whalerein_proto::SessionSummary {
+    whalerein_proto::SessionSummary {
+        cwd: cwd.into(),
+        updated_at_unix_ms,
+        archived,
+        ..session_row(id, id)
+    }
+}
+
+#[tokio::test]
+async fn latest_placeholder_resolves_the_newest_visible_session() {
+    let f = Fixture::paired().await;
+    seed(
+        &f,
+        vec![
+            session_row_at("session-archived-newest", "/work", 300, true),
+            session_row_at("session-newest", "/work", 200, false),
+            session_row_at("session-older", "/work", 100, false),
+        ],
+    );
+    reset_list_calls(&f);
+
+    let latest = f.run(&["session", "show", "@latest"]).await;
+    assert_eq!(latest.exit, 0, "{latest:?}");
+    assert_eq!(target_session(&latest), "session-newest");
+    assert_eq!(list_calls(&f), 1, "`@latest` reads exactly one recent page");
+}
+
+#[tokio::test]
+async fn latest_placeholder_falls_back_to_archived_rows() {
+    let f = Fixture::paired().await;
+    seed(
+        &f,
+        vec![
+            session_row_at("archived-new", "/work", 200, true),
+            session_row_at("archived-old", "/work", 100, true),
+        ],
+    );
+    reset_list_calls(&f);
+
+    let latest = f.run(&["session", "show", "@latest"]).await;
+    assert_eq!(latest.exit, 0, "{latest:?}");
+    assert_eq!(target_session(&latest), "archived-new");
+}
+
+#[tokio::test]
+async fn latest_placeholder_on_an_empty_page_is_a_local_not_found() {
+    let f = Fixture::paired().await;
+    seed(&f, Vec::new());
+    reset_list_calls(&f);
+
+    let missing = f.run(&["session", "show", "@latest"]).await;
+    assert_eq!(missing.exit, 3, "{missing:?}");
+    let value = missing.to_json();
+    assert_eq!(value["error"]["code"], "not_found");
+    let message = error_message(&missing);
+    assert!(message.contains("@latest"), "{message}");
+    assert!(message.contains("no recent session"), "{message}");
+    // The fake Host answers a metadata read for any id it is asked about, so a
+    // forwarded literal would exit 0. Exit 3 proves `@latest` never left the
+    // CLI, and exactly one recent page was read to make the decision.
+    assert_eq!(list_calls(&f), 1);
+}
+
+#[tokio::test]
+async fn latest_placeholder_on_an_unreadable_page_is_a_local_not_found() {
+    let f = Fixture::paired().await;
+    seed(&f, vec![session_row("session-1", "One")]);
+    f.access.host.lock().unwrap().wrong_payload = true;
+
+    let missing = f.run(&["session", "show", "@latest"]).await;
+    assert_eq!(missing.exit, 3, "{missing:?}");
+    assert_eq!(missing.to_json()["error"]["code"], "not_found");
+}
+
+#[tokio::test]
+async fn session_list_cwd_filters_before_the_display_limit() {
+    let f = Fixture::paired().await;
+    seed(
+        &f,
+        vec![
+            session_row_at("session-other", "/other", 300, false),
+            session_row_at("session-cwd-new", "/work/project", 200, false),
+            session_row_at("session-cwd-old", "/work/project/", 100, false),
+        ],
+    );
+
+    // The trailing slash normalizes to the same directory and the filter runs
+    // before `--limit`, so a truncate-first implementation would return the
+    // unrelated newest row instead.
+    let listed = f
+        .run(&["session", "list", "--cwd", "/work/project/", "--limit", "1"])
+        .await;
+    assert_eq!(listed.exit, 0, "{listed:?}");
+    let value = listed.to_json();
+    assert_eq!(value["data"]["total"], 2);
+    assert_eq!(value["data"]["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        value["data"]["sessions"][0]["session_id"],
+        "session-cwd-new"
+    );
+}

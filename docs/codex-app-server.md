@@ -82,10 +82,11 @@ describe content and tool outcomes, not the turn outcome. See
 [DSH adapter turn outcomes](architecture/dsh-plugin.md#turn-outcomes) for the
 parallel DSH mapping.
 
-## Item mapping (supported subset)
+## Item mapping
 
-`protocol::NativeItem` tags items by their native `type`. The current mapping is
-a **supported subset**:
+`protocol::NativeItem` tags items by their native `type`. Every `ThreadItem`
+variant of the pinned schema is recognized; the table records the projection
+each one gets:
 
 | Native item | Host projection |
 | --- | --- |
@@ -95,19 +96,35 @@ a **supported subset**:
 | `fileChange` | `TOOL` `ToolActivity` (`name="fileChange"`) scoped by item id; summary shows the first changed path (plus `(+N)` when multiple), result lists bounded changed paths and kinds without dumping raw diffs, and `status` follows `commandExecution` |
 | `mcpToolCall` | `TOOL` `ToolActivity` (`name="mcp:<server>/<tool>"`) scoped by item id; summary uses the allowlisted argument summarizer, result carries bounded error or text output, and `status` maps `completed`→succeeded, `failed`→failed, `inProgress`/unknown→unknown |
 | `webSearch` | `TOOL` `ToolActivity` (`name="webSearch"`) scoped by item id; `query` is summarized, `item/started` emits preparation, and `item/completed`/history map to succeeded |
+| `dynamicToolCall` | `TOOL` `ToolActivity` (`dynamic:<namespace>.<tool>`, or `dynamic:<tool>` without a namespace) scoped by item id; the summary uses the same allowlisted argument summarizer as MCP tools, text `contentItems` become the result and image outputs are dropped; `status` maps `completed`→succeeded, `failed`→failed, `inProgress`/unknown→unknown |
+| `collabAgentToolCall` | `TOOL` `ToolActivity` (`collab:<tool>`: `spawnAgent`, `sendInput`, `resumeAgent`, `wait`, `closeAgent`) scoped by item id; the summary names the tool and its target count, the result counts target-agent states, and the prompt, model and thread ids are never projected; `status` maps like `commandExecution` |
+| `imageView` | `TOOL` `ToolActivity` (`name="imageView"`) scoped by item id; the summary is the sanitized image path, never bytes |
+| `imageGeneration` | `TOOL` `ToolActivity` (`name="imageGeneration"`) scoped by item id; the summary is the sanitized saved path (or `generated image`), the inline result payload and the revised prompt are not projected; the status string maps `completed`→succeeded, `failed`→failed, otherwise unknown |
 | `reasoning` | `ASSISTANT` reasoning block when the summary is non-empty |
 | `plan` | `ASSISTANT` text message |
+| `enteredReviewMode` / `exitedReviewMode` | `NOTICE` row (category `context`, state `completed`) carrying a one-line summary of the review selection |
+| `contextCompaction` | `NOTICE` row (category `compaction`, state `completed`) with the `Context compacted` summary |
+| `hookPrompt` | parsed so the item keeps its identity for deduplication, but **not projected**: the fragments are developer/system prompt plumbing, not user-visible conversation content |
 | anything else | dropped (`NativeItem::Other`) |
 
 Consequences that callers must know:
 
-- Codex documents additional item types — `collabToolCall`, `dynamicToolCall`,
-  `imageView`, and review/compaction items — and the adapter does **not** parse
-  or project them yet. Their content never reaches history or live updates, and
-  `seen_items` deduplication only tracks mapped items with an id.
-  `SourceFeatures.tool_activity = true` describes the mapped tool items
-  (`commandExecution`, `fileChange`, `mcpToolCall`, `webSearch`); it is not a
-  promise that every documented Codex item type is rendered.
+- Every `ThreadItem` variant of the pinned 0.130.0 schema is recognized: the
+  16 variants generated on 2026-12-28 with
+  `codex app-server generate-json-schema --experimental` are
+  `userMessage`, `hookPrompt`, `agentMessage`, `plan`, `reasoning`,
+  `commandExecution`, `fileChange`, `mcpToolCall`, `dynamicToolCall`,
+  `collabAgentToolCall`, `webSearch`, `imageView`, `imageGeneration`,
+  `enteredReviewMode`, `exitedReviewMode` and `contextCompaction`. A tag outside
+  that set (a future Codex release) still parses as `NativeItem::Other` and is
+  dropped without failing the turn.
+- `SourceFeatures.tool_activity = true` describes the mapped tool items
+  (`commandExecution`, `fileChange`, `mcpToolCall`, `webSearch`,
+  `dynamicToolCall`, `collabAgentToolCall`, `imageView`, `imageGeneration`).
+- Content that is deliberately not projected: user-message image/skill/mention
+  inputs, dynamic-tool image output items, `hookPrompt` fragments, and the
+  collab prompt/model/thread ids. These are prompt plumbing or payloads with no
+  bounded Host representation, not rendering gaps.
 
 ## History, cursors and watch
 
@@ -147,7 +164,12 @@ Consequences that callers must know:
 - Read-write history, state and watch treat "thread removed" as a definite
   `NotFound`; "not materialized" remains an empty-history case.
 - `create_session` maps a classified `thread/start` rejection to a definite
-  `Rejected(code)`; only wording with no rejection class stays uncertain.
+  `Rejected(code)`; only wording with no rejection class stays uncertain. Its
+  entry guard rejects unsupported request shapes before the transport: a
+  read-only source, `preferred_session`, and `workspace` all return
+  `Unsupported`. `thread/start` accepts only `cwd` and has no workspace id, so
+  Hub's `CreateSession.workspace_id` is rejected explicitly at the adapter
+  boundary instead of being silently ignored (resolved CODEX-R3).
 - Transport loss before a frame enters the writer queue (`FailureKind::NotSent`)
   is a definite rejection for mutations; queued-but-unanswered requests and
   deadlines stay uncertain. Message replies (`write_resolution`) that were not
@@ -180,13 +202,11 @@ cargo test -p whalerein-hub-codex
 
 ## Known gaps and follow-ups
 
-- **Remaining item types (CODEX-R1).** `collabToolCall`, `dynamicToolCall`,
-  `imageView`, and review/compaction items remain dropped (`fileChange`,
-  `mcpToolCall`, and `webSearch` are now mapped into bounded `ToolActivity`).
-- **`workspace` on create (CODEX-R3).** `CreateRequest.workspace` is not mapped
-  or rejected on `thread/start`; Hub's `CreateSession.workspace_id` can therefore
-  be silently ignored for Codex. Needs a product decision: reject as
-  unsupported or map to `thread/start.cwd`.
+- **Item types (CODEX-R1, resolved).** Every `ThreadItem` variant of the pinned
+  0.130.0 schema is now mapped or deliberately unprojected; see
+  [Item mapping](#item-mapping). `hookPrompt` stays parsed but
+  unprojected on purpose, and `NativeItem::Other` remains the forward-compatible
+  drop path for tags added by a later Codex release.
 - **Non-history `NotFound` (CODEX-R4).** `list_sessions`, `models`/`catalog` and
   `loaded_unindexed_sessions` still map native `NotFound` through
   `rpc_reject_to_error` to `Protocol`; reachability is narrow (a vanished thread

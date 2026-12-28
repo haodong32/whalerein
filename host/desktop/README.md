@@ -94,6 +94,10 @@ those in unit or browser tests. See
   banner appears.
 - **Reopen routing.** Reopening the app while a pairing claim waits routes to
   the Pairing window; otherwise it opens Settings.
+- **Persistent Refresh agents.** The Agent section of the tray menu always ends
+  with an enabled **Refresh agents** row, in both the inline list (up to four
+  Agents) and the submenu form. It reuses the `refresh` menu event, so the
+  empty and populated menus share one discovery action.
 - **Menu-bar status indicator & logs shortcut.** On macOS, the menu-bar title
   stays empty while healthy or unconfigured (signed-out Cloud or unbound
   Standalone); it shows the pending Standalone pairing claim count while claims

@@ -1785,12 +1785,17 @@ async fn a_host_internal_watch_start_failure_preserves_the_channel_and_escalates
         .await
         .unwrap();
 
-    // Wait for two failed watch_session attempts under exponential backoff.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
-    while access.host.lock().unwrap().query_attempts < initial_queries + 2 {
+    // Wait for two failed watch_session attempts and the escalation each one
+    // records. The attempt counter moves as a new watch starts, while the
+    // reconnect counter moves when the failure settles, so a loaded runner can
+    // see the second attempt before its escalation is observable.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while access.host.lock().unwrap().query_attempts < initial_queries + 2
+        || core.runtime.reconnect_count("host-1") < 2
+    {
         assert!(
             tokio::time::Instant::now() < deadline,
-            "watch_session did not retry after host internal failure"
+            "watch_session did not retry and escalate after host internal failure"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -1814,7 +1819,7 @@ async fn a_host_internal_watch_start_failure_preserves_the_channel_and_escalates
     // Once the transient Host error clears, the existing channel attaches and
     // clears the backoff counter.
     access.host.lock().unwrap().watch_start_error = None;
-    let attached = tokio::time::timeout(Duration::from_secs(6), async {
+    let attached = tokio::time::timeout(Duration::from_secs(30), async {
         while let Some(event) = observation.next_event().await {
             if matches!(
                 event.payload,

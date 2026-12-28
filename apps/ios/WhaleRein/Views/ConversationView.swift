@@ -162,12 +162,21 @@ struct ConversationView: View {
                     scrollToBottomTrigger: bridge.scrollToBottomNonce + jumpNonce,
                     bottomContentInset: showsComposer ? composerHeight : 0,
                     isNearBottom: $transcriptNearBottom, hasUnreadBelow: $hasUnreadBelow,
-                    onInitialLayoutReady: markTranscriptReady
+                    onInitialLayoutReady: markTranscriptReady,
+                    onReuseInComposer: reuseInComposer
                 )
                 if !transcriptReady { loadingIndicator }
             }
             .onChange(of: "\(hostId)/\(sessionId)") { _, _ in transcriptReady = false }
         }
+    }
+
+    /// "Edit in Composer" on a user message: seed the draft, persist it through
+    /// Core's debounced save, and focus the input. Draft ownership stays in Core.
+    private func reuseInComposer(_ text: String) {
+        bridge.draftText = text
+        bridge.saveDraftDebounced()
+        composerFocused = true
     }
 
     private func markTranscriptReady() {

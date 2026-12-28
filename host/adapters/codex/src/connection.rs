@@ -1374,7 +1374,10 @@ impl crate::AgentConnection for CodexConnection {
         &self,
         request: whalerein_hub::CreateRequest,
     ) -> Result<whalerein_hub::CreatedSession, AdapterError> {
-        if self.config.read_only || request.preferred_session.is_some() {
+        if self.config.read_only
+            || request.preferred_session.is_some()
+            || request.workspace.is_some()
+        {
             return Err(AdapterError::Unsupported);
         }
         let mut params = json!({});
@@ -2309,6 +2312,97 @@ fn item_to_message(item: &NativeItem) -> Option<HistoryMessage> {
                 text,
             })
         }
+        NativeItem::DynamicToolCall {
+            id,
+            namespace,
+            tool,
+            status,
+            arguments,
+            content_items,
+            ..
+        } => {
+            let name = dynamic_tool_name(namespace.as_deref(), tool);
+            let summary = whalerein_hub::summarize_tool_arguments(&name, Some(arguments));
+            let text = dynamic_tool_result_text(content_items.as_deref());
+            let result = if text.is_empty() {
+                Vec::new()
+            } else {
+                vec![whalerein_hub::ToolResultPart::Text { text: text.clone() }]
+            };
+            Some(tool_message(
+                id,
+                name,
+                summary,
+                result,
+                dynamic_tool_outcome(*status),
+                text,
+            ))
+        }
+        NativeItem::CollabAgentToolCall {
+            id,
+            tool,
+            status,
+            receiver_thread_ids,
+            agents_states,
+            ..
+        } => {
+            let name = collab_tool_name(*tool);
+            let summary = collab_tool_summary(*tool, receiver_thread_ids.len());
+            let text = collab_agents_result_text(agents_states);
+            let result = if text.is_empty() {
+                Vec::new()
+            } else {
+                vec![whalerein_hub::ToolResultPart::Text { text: text.clone() }]
+            };
+            Some(tool_message(
+                id,
+                name.to_string(),
+                summary,
+                result,
+                collab_tool_outcome(*status),
+                text,
+            ))
+        }
+        NativeItem::ImageView { id, path } => Some(tool_message(
+            id,
+            "imageView".into(),
+            image_path_summary(path),
+            Vec::new(),
+            whalerein_hub::ToolOutcome::Succeeded,
+            String::new(),
+        )),
+        NativeItem::ImageGeneration {
+            id,
+            status,
+            saved_path,
+            ..
+        } => Some(tool_message(
+            id,
+            "imageGeneration".into(),
+            image_generation_summary(saved_path.as_deref()),
+            Vec::new(),
+            image_generation_outcome(status),
+            String::new(),
+        )),
+        NativeItem::EnteredReviewMode { id, review } => Some(notice_message(
+            id,
+            whalerein_hub::NoticeCategory::Context,
+            review_mode_summary("Review mode entered", review),
+        )),
+        NativeItem::ExitedReviewMode { id, review } => Some(notice_message(
+            id,
+            whalerein_hub::NoticeCategory::Context,
+            review_mode_summary("Review mode exited", review),
+        )),
+        NativeItem::ContextCompaction { id } => Some(notice_message(
+            id,
+            whalerein_hub::NoticeCategory::Compaction,
+            "Context compacted".to_string(),
+        )),
+        // Hook-injected prompt fragments are developer/system prompt plumbing
+        // rather than user-visible conversation content, so the item keeps its
+        // identity for deduplication but is not projected.
+        NativeItem::HookPrompt { .. } => None,
         NativeItem::Other => None,
     }
 }
@@ -2371,6 +2465,37 @@ fn tool_started_activity(item: &NativeItem) -> Option<(&str, whalerein_hub::Tool
             id.as_str(),
             "webSearch".to_string(),
             whalerein_hub::summarize_tool_arguments("webSearch", Some(&json!({ "query": query }))),
+        ),
+        NativeItem::DynamicToolCall {
+            id,
+            namespace,
+            tool,
+            arguments,
+            ..
+        } => {
+            let name = dynamic_tool_name(namespace.as_deref(), tool);
+            let summary = whalerein_hub::summarize_tool_arguments(&name, Some(arguments));
+            (id.as_str(), name, summary)
+        }
+        NativeItem::CollabAgentToolCall {
+            id,
+            tool,
+            receiver_thread_ids,
+            ..
+        } => (
+            id.as_str(),
+            collab_tool_name(*tool).to_string(),
+            collab_tool_summary(*tool, receiver_thread_ids.len()),
+        ),
+        NativeItem::ImageView { id, path } => (
+            id.as_str(),
+            "imageView".to_string(),
+            image_path_summary(path),
+        ),
+        NativeItem::ImageGeneration { id, saved_path, .. } => (
+            id.as_str(),
+            "imageGeneration".to_string(),
+            image_generation_summary(saved_path.as_deref()),
         ),
         _ => return None,
     };
@@ -2474,6 +2599,211 @@ fn mcp_result_text(error: Option<&Value>, result: Option<&Value>) -> String {
         }
     }
     bound_tool_text(&result.to_string(), MAX_RESULT_BYTES)
+}
+
+/// One tool-activity history row. `text` is the row fallback so a client with
+/// no rich-block support still renders a plain result.
+fn tool_message(
+    id: &str,
+    name: String,
+    summary: Option<String>,
+    result: Vec<whalerein_hub::ToolResultPart>,
+    outcome: whalerein_hub::ToolOutcome,
+    text: String,
+) -> HistoryMessage {
+    HistoryMessage {
+        origin_attempt: None,
+        authored_at_unix_ms: 0,
+        message_id: id.to_string(),
+        role: "tool".into(),
+        blocks: vec![whalerein_hub::HistoryBlock::ToolActivity(
+            whalerein_hub::ToolActivity {
+                call_id: id.to_string(),
+                name,
+                summary,
+                progress: None,
+                stages: vec![
+                    whalerein_hub::ToolStage::Execution,
+                    whalerein_hub::ToolStage::Settlement,
+                ],
+                result,
+                outcome,
+                failure_code: None,
+                questions: Vec::new(),
+            },
+        )],
+        text,
+    }
+}
+
+/// One typed notice row (review mode, context compaction).
+fn notice_message(
+    id: &str,
+    category: whalerein_hub::NoticeCategory,
+    summary: String,
+) -> HistoryMessage {
+    HistoryMessage {
+        origin_attempt: None,
+        authored_at_unix_ms: 0,
+        message_id: id.to_string(),
+        role: "notice".into(),
+        blocks: vec![whalerein_hub::HistoryBlock::Notice(
+            whalerein_hub::NoticeContent {
+                category,
+                state: whalerein_hub::NoticeState::Completed,
+                summary: Some(summary.clone()),
+            },
+        )],
+        text: summary,
+    }
+}
+
+/// Wire-shaped tool name for a dynamic tool call.
+fn dynamic_tool_name(namespace: Option<&str>, tool: &str) -> String {
+    let tool = tool.trim();
+    let namespace = namespace.map(str::trim).filter(|value| !value.is_empty());
+    match (namespace, tool.is_empty()) {
+        (Some(namespace), false) => format!("dynamic:{namespace}.{tool}"),
+        (Some(namespace), true) => format!("dynamic:{namespace}"),
+        (None, false) => format!("dynamic:{tool}"),
+        (None, true) => "dynamicToolCall".to_string(),
+    }
+}
+
+/// Text-only projection of a dynamic tool call's output items.
+///
+/// Image outputs are not projected: the adapter has no attachment pipeline for
+/// them and their URL can be arbitrarily large.
+fn dynamic_tool_result_text(items: Option<&[crate::protocol::DynamicToolOutputItem]>) -> String {
+    const MAX_RESULT_BYTES: usize = 8 * 1024;
+    let Some(items) = items else {
+        return String::new();
+    };
+    let parts: Vec<&str> = items
+        .iter()
+        .filter_map(|item| match item {
+            crate::protocol::DynamicToolOutputItem::InputText { text } => Some(text.trim()),
+            _ => None,
+        })
+        .filter(|text| !text.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return String::new();
+    }
+    bound_tool_text(&parts.join("\n"), MAX_RESULT_BYTES)
+}
+
+fn dynamic_tool_outcome(
+    status: crate::protocol::DynamicToolCallStatus,
+) -> whalerein_hub::ToolOutcome {
+    use crate::protocol::DynamicToolCallStatus;
+    use whalerein_hub::ToolOutcome;
+    match status {
+        DynamicToolCallStatus::Completed => ToolOutcome::Succeeded,
+        DynamicToolCallStatus::Failed => ToolOutcome::Failed,
+        DynamicToolCallStatus::InProgress | DynamicToolCallStatus::Other => ToolOutcome::Unknown,
+    }
+}
+
+fn collab_tool_name(tool: crate::protocol::CollabAgentTool) -> &'static str {
+    use crate::protocol::CollabAgentTool;
+    match tool {
+        CollabAgentTool::SpawnAgent => "collab:spawnAgent",
+        CollabAgentTool::SendInput => "collab:sendInput",
+        CollabAgentTool::ResumeAgent => "collab:resumeAgent",
+        CollabAgentTool::Wait => "collab:wait",
+        CollabAgentTool::CloseAgent => "collab:closeAgent",
+        CollabAgentTool::Other => "collab:other",
+    }
+}
+
+/// Structural summary of a collaboration call. The prompt, model and thread ids
+/// are deliberately not projected: the row only states which tool ran and how
+/// many target agents it addressed.
+fn collab_tool_summary(tool: crate::protocol::CollabAgentTool, receivers: usize) -> Option<String> {
+    let name = collab_tool_name(tool);
+    if receivers == 0 {
+        return Some(name.to_string());
+    }
+    let unit = if receivers == 1 { "agent" } else { "agents" };
+    Some(format!("{name} · {receivers} {unit}"))
+}
+
+/// Counts of the target agents' last known states, in a fixed order so the row
+/// is stable across runs. Thread ids and agent messages are never projected.
+fn collab_agents_result_text(
+    states: &HashMap<String, crate::protocol::CollabAgentState>,
+) -> String {
+    use crate::protocol::CollabAgentStatus;
+    const MAX_RESULT_BYTES: usize = 4 * 1024;
+    if states.is_empty() {
+        return String::new();
+    }
+    let order = [
+        (CollabAgentStatus::PendingInit, "pendingInit"),
+        (CollabAgentStatus::Running, "running"),
+        (CollabAgentStatus::Interrupted, "interrupted"),
+        (CollabAgentStatus::Completed, "completed"),
+        (CollabAgentStatus::Errored, "errored"),
+        (CollabAgentStatus::Shutdown, "shutdown"),
+        (CollabAgentStatus::NotFound, "notFound"),
+        (CollabAgentStatus::Other, "unknown"),
+    ];
+    let parts: Vec<String> = order
+        .iter()
+        .filter_map(|(wanted, label)| {
+            let count = states
+                .values()
+                .filter(|state| state.status == *wanted)
+                .count();
+            (count > 0).then(|| format!("{label} {count}"))
+        })
+        .collect();
+    bound_tool_text(&format!("agents: {}", parts.join(", ")), MAX_RESULT_BYTES)
+}
+
+fn collab_tool_outcome(
+    status: crate::protocol::CollabAgentToolCallStatus,
+) -> whalerein_hub::ToolOutcome {
+    use crate::protocol::CollabAgentToolCallStatus;
+    use whalerein_hub::ToolOutcome;
+    match status {
+        CollabAgentToolCallStatus::Completed => ToolOutcome::Succeeded,
+        CollabAgentToolCallStatus::Failed => ToolOutcome::Failed,
+        CollabAgentToolCallStatus::InProgress | CollabAgentToolCallStatus::Other => {
+            ToolOutcome::Unknown
+        }
+    }
+}
+
+/// Sanitized, single-line summary of the image path an `imageView` inspected.
+fn image_path_summary(path: &str) -> Option<String> {
+    whalerein_hub::summarize_tool_arguments("fileChange", Some(&json!({ "path": path })))
+}
+
+/// Summary of a generated image. Only the saved path is projected; the inline
+/// result payload and the revised prompt are not.
+fn image_generation_summary(saved_path: Option<&str>) -> Option<String> {
+    saved_path
+        .and_then(image_path_summary)
+        .or_else(|| Some("generated image".to_string()))
+}
+
+fn image_generation_outcome(status: &str) -> whalerein_hub::ToolOutcome {
+    use whalerein_hub::ToolOutcome;
+    match status.trim() {
+        "completed" => ToolOutcome::Succeeded,
+        "failed" => ToolOutcome::Failed,
+        _ => ToolOutcome::Unknown,
+    }
+}
+
+/// Single-line notice summary for an entered/exited review-mode item.
+fn review_mode_summary(prefix: &str, review: &str) -> String {
+    match review.lines().map(str::trim).find(|line| !line.is_empty()) {
+        Some(detail) => bound_tool_text(&format!("{prefix}: {detail}"), 512),
+        None => prefix.to_string(),
+    }
 }
 
 fn bound_tool_text(text: &str, max_bytes: usize) -> String {
@@ -2759,6 +3089,237 @@ mod tests {
         assert!(item_to_message(&reasoning).is_none());
         assert!(item_to_message(&NativeItem::Other).is_none());
         assert_eq!(item_id("x").id(), Some("x"));
+    }
+
+    #[test]
+    fn item_mapping_covers_the_remaining_0_130_item_types() {
+        use crate::protocol::{
+            CollabAgentState, CollabAgentStatus, CollabAgentTool, CollabAgentToolCallStatus,
+            DynamicToolCallStatus, DynamicToolOutputItem,
+        };
+
+        let dynamic = NativeItem::DynamicToolCall {
+            id: "d1".into(),
+            namespace: Some("workspace".into()),
+            tool: "read".into(),
+            status: DynamicToolCallStatus::Completed,
+            arguments: json!({ "path": "src/main.rs", "body": "not allowlisted" }),
+            content_items: Some(vec![
+                DynamicToolOutputItem::InputText {
+                    text: "file body".into(),
+                },
+                DynamicToolOutputItem::InputImage {
+                    image_url: "data:image/png;base64,AAAA".into(),
+                },
+            ]),
+            duration_ms: Some(12),
+            success: Some(true),
+        };
+        let message = item_to_message(&dynamic).unwrap();
+        assert_eq!(message.role, "tool");
+        assert_eq!(message.text, "file body");
+        match &message.blocks[0] {
+            whalerein_hub::HistoryBlock::ToolActivity(activity) => {
+                assert_eq!(activity.name, "dynamic:workspace.read");
+                assert_eq!(
+                    activity.summary.as_deref(),
+                    Some("src/main.rs"),
+                    "dynamic tool arguments use the shared allowlisted summarizer"
+                );
+                assert_eq!(activity.outcome, whalerein_hub::ToolOutcome::Succeeded);
+                assert_eq!(
+                    activity.result,
+                    vec![whalerein_hub::ToolResultPart::Text {
+                        text: "file body".into()
+                    }],
+                    "only text output items are projected"
+                );
+            }
+            other => panic!("expected tool activity, got {other:?}"),
+        }
+        let started = tool_started_activity(&dynamic).expect("dynamic tool start");
+        assert_eq!(started.0, "d1");
+        assert_eq!(started.1.name, "dynamic:workspace.read");
+        assert_eq!(
+            started.1.stages,
+            vec![whalerein_hub::ToolStage::Preparation]
+        );
+
+        let failed_dynamic = NativeItem::DynamicToolCall {
+            id: "d2".into(),
+            namespace: None,
+            tool: "lookup".into(),
+            status: DynamicToolCallStatus::Failed,
+            arguments: json!({ "name": "lookup" }),
+            content_items: Some(vec![DynamicToolOutputItem::InputImage {
+                image_url: "data:image/png;base64,AAAA".into(),
+            }]),
+            duration_ms: None,
+            success: None,
+        };
+        let failed = item_to_message(&failed_dynamic).unwrap();
+        assert_eq!(failed.text, "");
+        assert!(matches!(
+            &failed.blocks[0],
+            whalerein_hub::HistoryBlock::ToolActivity(activity)
+                if activity.name == "dynamic:lookup"
+                    && activity.outcome == whalerein_hub::ToolOutcome::Failed
+                    && activity.result.is_empty()
+        ));
+
+        let mut states = HashMap::new();
+        states.insert(
+            "t1".to_string(),
+            CollabAgentState {
+                status: CollabAgentStatus::Completed,
+                message: Some("done".into()),
+            },
+        );
+        states.insert(
+            "t2".to_string(),
+            CollabAgentState {
+                status: CollabAgentStatus::Running,
+                message: None,
+            },
+        );
+        let collab = NativeItem::CollabAgentToolCall {
+            id: "cb1".into(),
+            tool: CollabAgentTool::SpawnAgent,
+            status: CollabAgentToolCallStatus::Completed,
+            sender_thread_id: "t0".into(),
+            receiver_thread_ids: vec!["t1".into(), "t2".into()],
+            agents_states: states.clone(),
+            model: Some("gpt-5".into()),
+            prompt: Some("do the thing".into()),
+        };
+        let message = item_to_message(&collab).unwrap();
+        assert_eq!(message.role, "tool");
+        assert_eq!(message.text, "agents: running 1, completed 1");
+        match &message.blocks[0] {
+            whalerein_hub::HistoryBlock::ToolActivity(activity) => {
+                assert_eq!(activity.name, "collab:spawnAgent");
+                assert_eq!(
+                    activity.summary.as_deref(),
+                    Some("collab:spawnAgent · 2 agents"),
+                    "the collaboration summary is structural, never the prompt"
+                );
+                assert_eq!(activity.outcome, whalerein_hub::ToolOutcome::Succeeded);
+                let detail = match &activity.result[0] {
+                    whalerein_hub::ToolResultPart::Text { text } => text,
+                    other => panic!("expected text result, got {other:?}"),
+                };
+                assert!(
+                    !detail.contains("t1") && !detail.contains("done"),
+                    "agent thread ids and messages must not be projected: {detail}"
+                );
+            }
+            other => panic!("expected tool activity, got {other:?}"),
+        }
+        let started = tool_started_activity(&collab).expect("collab tool start");
+        assert_eq!(started.1.name, "collab:spawnAgent");
+
+        let image_view = NativeItem::ImageView {
+            id: "iv1".into(),
+            path: "/tmp/shot.png".into(),
+        };
+        let message = item_to_message(&image_view).unwrap();
+        assert_eq!(message.text, "");
+        assert!(matches!(
+            &message.blocks[0],
+            whalerein_hub::HistoryBlock::ToolActivity(activity)
+                if activity.name == "imageView"
+                    && activity.summary.as_deref() == Some("/tmp/shot.png")
+                    && activity.outcome == whalerein_hub::ToolOutcome::Succeeded
+        ));
+        assert_eq!(
+            tool_started_activity(&image_view)
+                .expect("image view start")
+                .1
+                .name,
+            "imageView"
+        );
+
+        let generated = NativeItem::ImageGeneration {
+            id: "ig1".into(),
+            status: "completed".into(),
+            result: "data:image/png;base64,AAAA".into(),
+            revised_prompt: Some("a cat".into()),
+            saved_path: Some("/tmp/generated.png".into()),
+        };
+        let message = item_to_message(&generated).unwrap();
+        assert_eq!(message.text, "");
+        match &message.blocks[0] {
+            whalerein_hub::HistoryBlock::ToolActivity(activity) => {
+                assert_eq!(activity.name, "imageGeneration");
+                assert_eq!(activity.summary.as_deref(), Some("/tmp/generated.png"));
+                assert_eq!(activity.outcome, whalerein_hub::ToolOutcome::Succeeded);
+                assert!(
+                    activity.result.is_empty(),
+                    "the inline image payload is never projected"
+                );
+            }
+            other => panic!("expected tool activity, got {other:?}"),
+        }
+        let failed_generation = NativeItem::ImageGeneration {
+            id: "ig2".into(),
+            status: "failed".into(),
+            result: String::new(),
+            revised_prompt: None,
+            saved_path: None,
+        };
+        let message = item_to_message(&failed_generation).unwrap();
+        assert!(matches!(
+            &message.blocks[0],
+            whalerein_hub::HistoryBlock::ToolActivity(activity)
+                if activity.summary.as_deref() == Some("generated image")
+                    && activity.outcome == whalerein_hub::ToolOutcome::Failed
+        ));
+
+        let entered = NativeItem::EnteredReviewMode {
+            id: "rv1".into(),
+            review: "\n  Review the working tree\nsecond line".into(),
+        };
+        let message = item_to_message(&entered).unwrap();
+        assert_eq!(message.role, "notice");
+        assert_eq!(message.text, "Review mode entered: Review the working tree");
+        assert!(matches!(
+            &message.blocks[0],
+            whalerein_hub::HistoryBlock::Notice(notice)
+                if notice.category == whalerein_hub::NoticeCategory::Context
+                    && notice.state == whalerein_hub::NoticeState::Completed
+                    && notice.summary.as_deref()
+                        == Some("Review mode entered: Review the working tree")
+        ));
+        assert!(tool_started_activity(&entered).is_none());
+
+        let exited = NativeItem::ExitedReviewMode {
+            id: "rv2".into(),
+            review: String::new(),
+        };
+        assert_eq!(item_to_message(&exited).unwrap().text, "Review mode exited");
+
+        let compaction = NativeItem::ContextCompaction { id: "cc1".into() };
+        let message = item_to_message(&compaction).unwrap();
+        assert!(matches!(
+            &message.blocks[0],
+            whalerein_hub::HistoryBlock::Notice(notice)
+                if notice.category == whalerein_hub::NoticeCategory::Compaction
+                    && notice.summary.as_deref() == Some("Context compacted")
+        ));
+
+        let hook = NativeItem::HookPrompt {
+            id: "hp1".into(),
+            fragments: vec![crate::protocol::HookPromptFragment {
+                hook_run_id: "h1".into(),
+                text: "injected".into(),
+            }],
+        };
+        assert!(
+            item_to_message(&hook).is_none(),
+            "hook prompt plumbing is parsed but not projected"
+        );
+        assert_eq!(hook.id(), Some("hp1"));
+        assert!(tool_started_activity(&NativeItem::Other).is_none());
     }
 
     #[test]
@@ -3136,6 +3697,31 @@ mod tests {
         let frame = frames.recv().await.unwrap();
         assert_eq!(frame["id"], serde_json::json!("r"));
         assert_eq!(frame["result"]["decision"], serde_json::json!("decline"));
+    }
+
+    #[tokio::test]
+    async fn create_session_rejects_a_workspace_id_without_sending_a_request() {
+        let (sender, mut frames) = mpsc::unbounded_channel();
+        let (_inbound, receiver) = mpsc::unbounded_channel();
+        let connection = test_connection(
+            Box::new(CollectingWriter { sender }),
+            Box::new(ChannelReader { receiver }),
+        );
+        let error = connection
+            .create_session(whalerein_hub::CreateRequest {
+                request_id: "create-workspace".into(),
+                preferred_session: None,
+                cwd: Some("/tmp/project".into()),
+                workspace: Some("workspace-1".into()),
+                preset: None,
+            })
+            .await
+            .expect_err("thread/start has no workspace id, so the create must be refused");
+        assert!(matches!(error, AdapterError::Unsupported));
+        assert!(
+            frames.try_recv().is_err(),
+            "an unsupported create request must be rejected before it reaches the transport"
+        );
     }
 
     #[test]

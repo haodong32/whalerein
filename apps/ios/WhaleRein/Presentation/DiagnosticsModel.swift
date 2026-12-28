@@ -62,6 +62,14 @@ final class DiagnosticsModel {
     private let fileManager: FileManager
     /// App-owned staging directory for the protected temporary copy.
     private let stagingDirectory: URL
+    #if DEBUG
+    /// Test seam: replaces the bridge capture wholesale so a render can hold
+    /// the initial `.loading` frame (or inject a fixed capture) without a live
+    /// Core bridge. Release compiles it out; production always takes the
+    /// bridge path below.
+    @ObservationIgnored
+    var captureOverride: (@MainActor (_ refresh: Bool) async throws -> DiagnosticsCapture)?
+    #endif
 
     private static let fileNamePrefix = "WhaleRein-diagnostics-"
     /// A staged report older than this cannot belong to an active share.
@@ -118,27 +126,53 @@ final class DiagnosticsModel {
         let generation = state.captureGeneration
         capture = nil
         localHosts = [:]
+        #if DEBUG
+        if let captureOverride {
+            let fresh: DiagnosticsCapture
+            do {
+                fresh = try await captureOverride(refresh)
+            } catch {
+                // A held snapshot load is cancelled when the sheet goes away.
+                // Cancellation publishes neither a loaded frame nor a stale
+                // failure, so the captured loading state is never overwritten.
+                guard !Task.isCancelled else { return }
+                publishFailure(error, generation: generation)
+                return
+            }
+            await publish(fresh, generation: generation)
+            return
+        }
+        #endif
         do {
             guard let bridge else { throw ShellError(.unavailable) }
             let fresh = try await bridge.diagnosticsCapture(refresh: refresh, appVersion: appVersion)
-            guard generation == state.captureGeneration else { return }
-            capture = fresh
-            // The report is inspectable immediately; local decoration resolves
-            // separately and never delays or alters the captured bytes.
-            state = DiagnosticsReduce.reduce(state, .loadSucceeded)
-            let decoration = Self.uniqueLocalHosts(
-                await bridge.diagnosticsLocalHosts(for: fresh),
-                for: fresh.summary.hosts.map(\.label)
-            )
-            guard generation == state.captureGeneration else { return }
-            localHosts = decoration
+            await publish(fresh, generation: generation)
         } catch {
-            guard generation == state.captureGeneration else { return }
-            let code = error.coreErrorCode
-            capture = nil
-            localHosts = [:]
-            state = DiagnosticsReduce.reduce(state, .loadFailed(code))
+            publishFailure(error, generation: generation)
         }
+    }
+
+    /// Publishes a fresh capture and its local decoration. The report is
+    /// inspectable immediately; decoration resolves separately and never
+    /// delays or alters the captured bytes.
+    private func publish(_ fresh: DiagnosticsCapture, generation: Int) async {
+        guard generation == state.captureGeneration else { return }
+        capture = fresh
+        state = DiagnosticsReduce.reduce(state, .loadSucceeded)
+        let decoration = Self.uniqueLocalHosts(
+            await bridge?.diagnosticsLocalHosts(for: fresh) ?? [],
+            for: fresh.summary.hosts.map(\.label)
+        )
+        guard generation == state.captureGeneration else { return }
+        localHosts = decoration
+    }
+
+    private func publishFailure(_ error: Error, generation: Int) {
+        guard generation == state.captureGeneration else { return }
+        let code = error.coreErrorCode
+        capture = nil
+        localHosts = [:]
+        state = DiagnosticsReduce.reduce(state, .loadFailed(code))
     }
 
     // MARK: - Local decoration

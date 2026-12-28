@@ -91,6 +91,37 @@ struct RootSessionPaneView: View {
 
     @ToolbarContentBuilder
     private var conversationToolbar: some ToolbarContent {
+        if let attention = nextAttentionSession {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    actions.openAttentionSession(attention)
+                } label: {
+                    // Labelled capsule when the navigation bar has room; the
+                    // bell badge alone in compact width. `ViewThatFits` decides
+                    // from the proposed width, so a long conversation title can
+                    // never truncate the label or push the item into overflow.
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "bell.badge.fill")
+                            Text(L10n.conversationAttentionNeedsReview.key)
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
+                        Image(systemName: "bell.badge.fill")
+                    }
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(Color.orange.opacity(0.15), in: Capsule())
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text(L10n.conversationAttentionNeedsReview.key))
+                .accessibilityHint(Text(verbatim: attention.title))
+                .accessibilityIdentifier("conversation.nextReview")
+            }
+        }
         if let hostId = actions.createTargetHostId, app.bridge?.canCreateSession(hostId: hostId) == true {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
@@ -102,6 +133,13 @@ struct RootSessionPaneView: View {
                 .accessibilityIdentifier("conversation.create")
             }
         }
+    }
+
+    /// Another session of the active Host that Core projects as waiting on the
+    /// user. Read only from the open conversation snapshot: the timeline screen
+    /// never joins the session list for it.
+    private var nextAttentionSession: AttentionSessionTarget? {
+        app.bridge?.conversation?.nextAttentionSession
     }
 
     @ViewBuilder

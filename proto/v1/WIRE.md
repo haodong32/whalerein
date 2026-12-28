@@ -265,19 +265,25 @@ independent of any Device watch and publishes a `SessionAlertSignal` on every
 key transition (phase change): `awaiting_approval`, `awaiting_question`,
 `completed` and `failed` are sent immediately, including the transition that
 withdraws a pending alert after a desktop user resolves the approval or
-question while the session derives a non-idle phase. `running` is
-transition-only: a continuous turn emits one `running` signal (there is no
-periodic heartbeat), and entering `running` again within 15 seconds of the last
-`running` emission is coalesced, except a withdrawal after an attention phase,
-which is always sent. An idle session with no observed turn has no derived
-phase. The phase enum has no idle or withdrawn value, so resolving or expiring
-an attention alert in that state, or removing/unsharing the session, emits no
-withdrawal signal; a remote card then remains until another transition or the
-Cloud binding expiry. When a prior terminal phase was observed for that session,
-resolving or expiring an attention alert instead re-derives the stored terminal
-and emits it again with a fresh `event_id`, which Cloud can treat as another
-completion or failure event; suppressing that re-emission is part of the idle /
-withdrawn phase decision. The signal carries only `host_id` (equal to the
+question while the session derives a non-idle phase. `running` is emitted on a
+phase change and then kept fresh by a low-frequency keepalive: while the derived
+phase stays `running` with no pending attention, the Host re-emits the same
+phase every 25 minutes, below the device Live Activity stale window, carrying a
+fresh `event_id`, the next per-session sequence and `pending_count = 0`.
+Entering `running` again within 15 seconds of the last `running` emission is
+coalesced, except a withdrawal after an attention phase, which is always sent.
+A keepalive is best effort and never retained: one refused by a full or closing
+control outbox, or one with a real transition retained ahead of it, is dropped
+rather than queued, and it is not counted as a dropped transition. An idle
+session with no observed turn has no derived phase. The phase enum has no idle
+or withdrawn value, so resolving or expiring an attention alert in that state,
+or removing/unsharing the session, emits no withdrawal signal; a remote card
+then remains until another transition or the Cloud binding expiry. When a prior
+terminal phase was observed for that session, resolving or expiring an
+attention alert instead re-derives the stored terminal and emits it again with
+a fresh `event_id`, which Cloud can treat as another completion or failure
+event; suppressing that re-emission is part of the idle / withdrawn phase
+decision. The signal carries only `host_id` (equal to the
 publishing Host's verified identity), the phase enum, pending count, a
 timestamp, `relay_version = 6`, and two opaque 32-lowercase-hex ids: `route_key`
 (deterministic, shared with the client Core) and `event_id` (idempotent per
@@ -307,8 +313,9 @@ and attention phases are latest-state signals and coalesce per pair (a
 `running` after an attention phase is the withdrawal and replaces the pending
 attention), while a pending terminal transition is retained ahead of any newer
 state and a newer terminal appends behind it. Attention and terminal signals are
-retried at most once on a 5xx or timeout; a 4xx is definitive; `running` is
-attempted once. The queue is volatile: on shutdown, the in-flight request
+retried at most once on a 5xx or timeout; a 4xx is definitive; `running`,
+including a keepalive, is attempted once. The queue is volatile: on shutdown,
+the in-flight request
 ends (completed or cancelled) and still-pending signals are counted as dropped,
 never attempted.
 

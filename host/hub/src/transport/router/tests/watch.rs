@@ -1602,11 +1602,10 @@ async fn permit_wait_revalidates_target_after_uncheck_and_does_not_open_watch() 
     hub.set_checked(&agent_id, false).expect("uncheck instance");
     drop(first_watch);
 
-    let err = waiter
-        .await
-        .expect("join waiter")
-        .err()
-        .expect("waiter must reject after instance is unchecked");
+    let err = match waiter.await.expect("join waiter") {
+        Ok(_) => panic!("waiter must reject after instance is unchecked"),
+        Err(error) => error,
+    };
     assert!(
         matches!(
             err,

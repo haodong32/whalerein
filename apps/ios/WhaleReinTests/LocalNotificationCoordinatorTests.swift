@@ -261,6 +261,17 @@ final class LocalNotificationCoordinatorTests: XCTestCase {
         // wildcard `.question(nil)` skips them to focus the first openable batch.
         XCTAssertEqual(PendingInputSlotView.matchingIndex(for: .question(nil), in: mixedQuestions), 1)
         XCTAssertNil(PendingInputSlotView.matchingIndex(for: .question("batch-unavailable"), in: mixedQuestions))
+
+        // The next-review capsule only knows the session needs the user:
+        // approvals win, then the first answerable question.
+        XCTAssertEqual(PendingInputSlotView.matchingIndex(for: .anyPending, in: items), 0)
+        XCTAssertEqual(PendingInputSlotView.matchingIndex(for: .anyPending, in: [.question(question)]), 0)
+        XCTAssertEqual(PendingInputSlotView.matchingIndex(for: .anyPending, in: mixedQuestions), 1)
+        XCTAssertNil(PendingInputSlotView.matchingIndex(for: .anyPending, in: []))
+        XCTAssertNil(
+            PendingInputSlotView.matchingIndex(for: .anyPending, in: [.question(unavailableQuestion)]),
+            "an unavailable batch is not actionable, so there is nothing to open"
+        )
         XCTAssertEqual(
             DeepLinkRoute.liveActivityURL(hostId: "h1", sessionId: "s1", phase: .awaitingApproval),
             DeepLinkRoute(target: .session(hostId: "h1", sessionId: "s1", focus: .approval)).url
