@@ -211,7 +211,7 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm --dir host/desktop/ui build
       - name: Check, build and test selected projects
-        if: ${{ !contains(matrix.projects, 'cli') }}
+        if: matrix.kind != 'rust'
         env:
           PROJECTS: ${{ toJSON(matrix.projects) }}
         run: uv run --project tools/repo python -m repo.ci run --projects "$PROJECTS"
@@ -224,12 +224,13 @@ jobs:
           cache-dependency-path: go.sum
 
       - name: Check, build and test selected projects with an isolated Secret Service
-        if: contains(matrix.projects, 'cli')
+        if: matrix.kind == 'rust'
         env:
           PROJECTS: ${{ toJSON(matrix.projects) }}
+          CLI_ACCEPTANCE: ${{ contains(matrix.projects, 'cli') }}
         run: |
           sudo apt-get install --yes dbus-daemon dbus-bin gnome-keyring
-          PYTHONPATH=tests/integration uv run --project tools/repo python - "$PROJECTS" <<'PYTHON'
+          PYTHONPATH=tests/integration uv run --project tools/repo python - "$PROJECTS" "$CLI_ACCEPTANCE" <<'PYTHON'
           import os
           import subprocess
           import sys
@@ -238,6 +239,7 @@ jobs:
 
           from client_environment import isolated_keyring
 
+          cli_acceptance = sys.argv[2] == "true"
           with tempfile.TemporaryDirectory() as directory:
               with isolated_keyring(Path(directory)) as keyring:
                   result = subprocess.run(
@@ -245,7 +247,7 @@ jobs:
                       env={**os.environ, **keyring},
                       check=False,
                   )
-                  if result.returncode == 0:
+                  if result.returncode == 0 and cli_acceptance:
                       result = subprocess.run(
                           ["go", "test", "-tags", "acceptance", "./tests/acceptance",
                            "-run", "^TestCLIDoctorDegradedEnvironment$", "-count=1", "-v"],
