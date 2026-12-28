@@ -518,7 +518,7 @@ service for tests.
     `switcher.close`, `session.sidebar` or `host.row.<hostId>` identifiers.
   - Conversation, composer and pending input: `conversation.jumpToBottom`,
     `conversation.restoring`, `conversation.placeholder`, `conversation.connecting`,
-    `conversation.empty`,
+    `conversation.empty`, `conversation.nextReview`,
     `conversation.error`, `conversation.retry`,
     `conversation.history.loadOlder`, `conversation.history.retry`,
     `conversation.history.windowCapped`, `conversation.upgradeRequired`,
@@ -526,6 +526,8 @@ service for tests.
     `message.turnFooter`, `message.workDisclosure`, `tool.<callId>`,
     `queue.header`, `queue.edit.<itemId>`, `approval.<approvalId>`,
     `approval.allow.<approvalId>`, `approval.deny.<approvalId>`,
+    `approval.copy.reviewAction.<approvalId>`,
+    `approval.copy.reviewTarget.<approvalId>`,
     `question.submit.<batchId>`, `composer.input`, `composer.send`,
     `composer.stop`, `composer.model`, `composer.error`, `connection.status`,
     `create.directory.<title>`, `create.customPath`, `create.submit`,
@@ -696,28 +698,26 @@ other simulators such as iPhone 17e (`0CFAE2E6`), which is a device/render
 constraint rather than a UI regression. `assertSnapshotAlert` captures the
 alert's labels and buttons but not its Liquid-Glass card, so dense Settings
 content can show the copy over the rows behind it (production is unaffected);
-`assertSnapshotSheet` does not model full sheet chrome. On the Golden baseline,
-the 2026-12-26 full verify reports **307 cases / 306 comparisons, 298 passed /
-9 known failures**: `diagnostics/idle-loading` embeds the live Core revision,
-`pending-queue-edit` expands its medium sheet during capture, and 7
-composer-area goldens predate `#187` (`composer-options` active-models-efforts
-dark and largefont, four conversation screens and
-`session-create/agent-selection`). These are not re-recorded during a
-regression-freeze run; they need a separate golden-refresh pass after a pinned
-Core-revision seam and a stable sheet capture exist. During the same patrol,
-after visual review, 11 stale baselines caused by `#191` (the 8 `07-settings`
-screens that gained the Notifications & Live Activity row, the `sign-out-cloud`
-confirmation background and the two `state-gallery` frames that lacked device
-chrome) were re-recorded and now pass, and the
-`notification-permission-prompt/default__iphone_light_largefont` baseline for
-the accessibility-size prompt was added. Three more goldens were added:
-`live-activity-island-expanded-content/awaiting-approval__iphone_light_largefont.png`,
-`notification-permission-prompt/default-ax5__iphone_light_largefont.png` (AX5 is
-pinned by a fixture-level `dynamicTypeSize` override with an `-ax5` state
-suffix because the shared `largefont` variant is AX3) and
-`notification-settings/system-permission-denied__iphone_light_largefont.png`;
-the compact `largefont` goldens were re-recorded at the AX1 clamp. All reviewed
-re-records and new goldens pass.
+`assertSnapshotSheet` does not model full sheet chrome. The baselines were
+re-recorded on 2026-12-28 on this host's iOS 27.3 (build 24C64) / Xcode 27.3
+(27C47) toolchain; the previous PNGs predated that runtime. Visual review of a
+sample of the refreshed frames against their generated `.diff.png` images
+(root, onboarding, sessions, conversation, composer, rich content and
+settings) shows the drift is text antialiasing, Liquid-Glass material and
+dark-mode background-gradient rendering — no screen, sheet or component moved
+or changed layout. The full verify after the refresh reports **310 cases, 309
+passed / 1 failed**: the only failure is `diagnostics/idle-loading`, whose
+fixture renders with `settle: .none` and so races the diagnostics sheet's
+asynchronous load — a full-plan run can capture the "Loading" spinner instead
+of the loaded frame. Its refreshed baseline passed one full verify and two
+isolated `--only Bucket07DiagnosticsSnapshots` verifies but flaked to the
+spinner in two other full verifies, so no single PNG is stable for that frame;
+that baseline was reverted and stays unrefreshed until a pre-load seam pins it.
+`pending-queue-edit` expands its medium sheet during capture, but its refreshed
+baseline is the expanded frame and passed both full verifies. The record
+rewrote 80 baselines: 79 stay in the tree, the reverted `idle-loading` PNG does
+not, and every other baseline is byte-identical. `diagnostics/loaded` remains a
+documented gap for the same live-revision reason and is not snapshotted.
 
 References live under
 `apps/ios/WhaleReinSnapshotTests/__Snapshots__/<bucket>/<kind>/<component>/<state>__<variant>.png`

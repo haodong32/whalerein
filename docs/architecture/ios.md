@@ -476,6 +476,15 @@ target is iOS-only (`SUPPORTS_MACCATALYST: NO`) and embedded with
   route key (metadata missing on this device) or names a Host outside the
   current instance closes any open conversation to the session list instead of
   opening a foreign session.
+  The conversation navigation bar reuses that focus channel: while Core
+  projects `ConversationSnapshot.next_attention_session` (another session of
+  the active Host waiting on the user), a `bell.badge.fill` capsule opens the
+  target session and queues `PendingSessionFocus.Target.anyPending`, so the same
+  slot opens the first actionable approval, or the first answerable question
+  when no approval is pending. The capsule label collapses to the badge alone
+  when the compact navigation bar has no room beside the create button; the
+  accessibility label keeps the action readable and the target title becomes
+  the hint.
 - The runtime keeps the App Group metadata index warm for the Notification
   Service Extension: when `(sessionList?.revision, shell?.revision)` changes,
   `syncSessionMetadata` mirrors every row of the current session-list projection
