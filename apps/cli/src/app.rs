@@ -990,8 +990,7 @@ mod tests {
         let conversation = &data["snapshot"]["state"];
         assert_eq!(conversation["session"]["session_id"], "session-idle");
         assert_eq!(
-            conversation["next_attention_session"]["session"]["session_id"],
-            "session-other",
+            conversation["next_attention_session"]["session"]["session_id"], "session-other",
             "the other waiting session of the active Host must reach the envelope"
         );
         assert_eq!(
