@@ -94,7 +94,6 @@ pub struct SourceView {
     /// Registry checked (sharing) flag.
     pub remote_enabled: bool,
     pub can_toggle: bool,
-    pub read_only: bool,
     /// Short next step or reason; never internal discovery vocabulary.
     pub detail: Option<String>,
     pub capabilities: Vec<String>,
@@ -240,6 +239,20 @@ pub(crate) fn build_views_with(
                     }),
                 }
             }
+            // A restartable Agent (its adapter owns a child process) whose
+            // connection was released is still switchable: the owner can turn
+            // it back on and the adapter starts the runtime again on demand.
+            Some(source)
+                if !connected
+                    && source.can_start
+                    && source.candidate.install == InstallState::Installed =>
+            {
+                products.candidate_state(
+                    &instance.product_key,
+                    &source.candidate.install,
+                    source.candidate.live,
+                )
+            }
             _ => registered_state(connected, instance.checked),
         };
         rows.push(SourceView {
@@ -253,7 +266,6 @@ pub(crate) fn build_views_with(
             status: state.status.as_str().to_string(),
             remote_enabled: state.remote_enabled,
             can_toggle: state.can_toggle,
-            read_only: matching.is_some_and(|source| products.is_read_only(source)),
             detail: products.detail_for(&state, matching),
             capabilities: instance.capabilities.clone(),
             app_server: None,
@@ -289,7 +301,6 @@ pub(crate) fn build_views_with(
             status: state.status.as_str().to_string(),
             remote_enabled: false,
             can_toggle: state.can_toggle,
-            read_only: products.is_read_only(source),
             detail: products.detail_for(&state, Some(source)),
             capabilities: Vec::new(),
             app_server: None,
@@ -366,7 +377,6 @@ pub(crate) fn mark_needs_restart(
             remote_enabled: false,
             can_toggle: false,
             detail: Some(detail.to_string()),
-            read_only: false,
             capabilities: Vec::new(),
             app_server: None,
         });

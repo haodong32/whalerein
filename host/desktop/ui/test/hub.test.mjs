@@ -507,16 +507,18 @@ test('Pairing window asks for a self-hosted server before minting an invitation'
   assert.equal((await calls(page, 'pairing_status')).length, 0);
 });
 
-test('AC-19 Codex setup expands inline and supplies copyable commands', async (t) => {
-  const page = await windowTest(t, { scenario: 'codex-setup' });
-  await button(page, 'Connect Codex').click();
-  await expect(page.getByText('Open Codex with the shared App Server.')).toBeVisible();
-  await expect(page.getByRole('alertdialog')).toHaveCount(0);
-  await page.getByText('Manual setup commands', { exact: true }).click();
-  await button(page, 'Copy Codex CLI command').click();
-  assert.match(await page.evaluate(() => navigator.clipboard.readText()), /codex --remote/);
-  await button(page, 'Close setup').click();
-  await expect(button(page, 'Copy Codex CLI command')).toHaveCount(0);
+test('AC-19 Codex appears as a standard agent row with a remote-control switch', async (t) => {
+  const page = await windowTest(t, { scenario: 'codex-local' });
+  const row = page.locator('li.agent[data-agent-id="codex-local"]');
+  await expect(row).toBeVisible();
+  const toggle = row.getByRole('switch', { name: 'Remote control for Codex · Local' });
+  await expect(toggle).toBeVisible();
+  await expect(toggle).not.toBeChecked();
+  await expect(row.getByRole('button', { name: 'Connect Codex' })).toHaveCount(0);
+  await expect(page.getByText('Connect Codex')).toHaveCount(0);
+  await toggle.click();
+  await waitForCall(page, 'set_source_remote_enabled', { id: 'codex-local', enabled: true });
+  await expect(toggle).toBeChecked();
 });
 
 test('AC-24 Agent context menu copies the existing Agent ID without enabling Forget', async (t) => {
@@ -627,88 +629,6 @@ test('Agent sharing preserves keyboard focus when discovery identity becomes a p
   await expect(page.locator('li.agent[data-agent-id="codex_restored"]')).toBeVisible();
   await expect(toggle).toBeChecked();
   await expect(toggle).toBeFocused();
-});
-
-for (const [client, action] of [
-  ['desktop', 'Restart Codex Desktop'],
-  ['cli', 'Open Codex CLI']
-]) {
-  test(`Codex ${client} action confirms before restarting or sharing`, async (t) => {
-    const page = await windowTest(t, { scenario: 'codex-setup' });
-    await button(page, 'Connect Codex').click();
-    await page.evaluate(() => window.__whaleReinHubMock.setNativeConfirmation(false));
-    await button(page, action).click();
-    await expect.poll(async () => (await calls(page, 'confirm_native')).length).toEqual(1);
-    assert.equal((await calls(page, 'restart_codex_client')).length, 0);
-    await page.evaluate(() => window.__whaleReinHubMock.setNativeConfirmation(true));
-    await button(page, action).click();
-    await waitForCall(page, 'restart_codex_client', { id: 'codex-local', client });
-    await expect(
-      page.getByRole('switch', { name: 'Share sessions for Codex · Local' })
-    ).toBeChecked();
-  });
-}
-
-test('Closing Codex setup does not launch or share when a socket appears later', async (t) => {
-  const page = await windowTest(t, { scenario: 'codex-setup' });
-  await button(page, 'Connect Codex').click();
-  await button(page, 'Close setup').click();
-  await page.evaluate(() => window.__whaleReinHubMock.setCodexSocketReady());
-  await expect(page.getByText('Available', { exact: true })).toBeVisible();
-  assert.equal((await calls(page, 'restart_codex_client')).length, 0);
-  await expect(page.getByRole('switch', { name: 'Share sessions for Codex · Local' })).toHaveCount(
-    0
-  );
-  await button(page, 'Connect Codex').click();
-  await expect(
-    page.getByRole('switch', { name: 'Share sessions for Codex · Local' })
-  ).toBeChecked();
-});
-
-test('Closing Codex setup while a connect is in flight does not reopen it', async (t) => {
-  const page = await windowTest(t, { scenario: 'codex-setup' });
-  await button(page, 'Connect Codex').click();
-  await expect(page.getByText('Open Codex with the shared App Server.')).toBeVisible();
-  await page.evaluate(() => window.__whaleReinHubMock.holdNextCodexConnect());
-  await button(page, 'Connect Codex').click();
-  await expect.poll(async () => (await calls(page, 'connect_codex')).length).toBe(2);
-  await button(page, 'Close setup').click();
-  await expect(page.getByText('Open Codex with the shared App Server.')).toHaveCount(0);
-  await page.evaluate(() => window.__whaleReinHubMock.releaseCodexConnect());
-  // The response settles after the click; a disabled Connect Codex means the
-  // in-flight command has finished handling.
-  await expect(button(page, 'Connect Codex')).toBeEnabled();
-  await expect(page.getByText('Open Codex with the shared App Server.')).toHaveCount(0);
-  await expect(page.getByRole('button', { name: 'Copy Codex CLI command' })).toHaveCount(0);
-});
-
-test('Closing Codex setup during a restart does not leave a waiting session', async (t) => {
-  const page = await windowTest(t, { scenario: 'codex-setup' });
-  await button(page, 'Connect Codex').click();
-  await expect(page.getByText('Open Codex with the shared App Server.')).toBeVisible();
-  await page.evaluate(() => window.__whaleReinHubMock.holdNextCodexRestart());
-  await button(page, 'Restart Codex Desktop').click();
-  await expect.poll(async () => (await calls(page, 'restart_codex_client')).length).toBe(1);
-  await button(page, 'Close setup').click();
-  await expect(page.getByText('Open Codex with the shared App Server.')).toHaveCount(0);
-  await page.evaluate(() => window.__whaleReinHubMock.releaseCodexRestart());
-  // The restart finishes after setup was closed. Reopening setup while the
-  // socket is not yet discoverable must show instructions, not a waiting state
-  // inherited from the closed restart, and must not auto-connect when the
-  // socket later appears.
-  await expect(button(page, 'Connect Codex')).toBeEnabled();
-  await page.evaluate(() => window.__whaleReinHubMock.setCodexSocketReady(false));
-  await button(page, 'Connect Codex').click();
-  await expect(page.getByText('Open Codex with the shared App Server.')).toBeVisible();
-  await expect(page.getByText('Waiting for Codex App Server…')).toHaveCount(0);
-  const connects = (await calls(page, 'connect_codex')).length;
-  await page.evaluate(() => window.__whaleReinHubMock.setCodexSocketReady());
-  await expect(page.getByText('Available', { exact: true })).toBeVisible({ timeout: 5000 });
-  await page.waitForTimeout(300);
-  assert.equal((await calls(page, 'connect_codex')).length, connects);
-  await expect(page.getByRole('switch', { name: 'Share sessions for Codex · Local' })).toHaveCount(
-    0
-  );
 });
 
 test('Retrying a failed DSH App Server repair clears the previous error', async (t) => {
@@ -1404,7 +1324,6 @@ test('Native Hub bridge projects wire snapshots and keeps RPC identities intact'
       sign_in_status: { state: 'waiting', url: 'https://example.invalid/login' },
       list_sources: [null, {}, source],
       apply_dsh_app_server: { sources: [source], restartRequired: true },
-      connect_codex: { state: 'connected', sources: [source] },
       set_source_remote_enabled: [source],
       begin_standalone_pairing: { invitation: 'fixture id', expiresAtUnixMs: 42 },
       pairing_status: { state: 'waiting' },
@@ -1425,12 +1344,9 @@ test('Native Hub bridge projects wire snapshots and keeps RPC identities intact'
       }
     };
     const { bridge } = await import(moduleUrl);
-    const selected = [];
-    await bridge.onConnectCodex((payload) => selected.push(payload));
     let refreshes = 0;
     await bridge.onStateChanged(() => refreshes++);
-    for (const payload of [null, '', 'x'.repeat(257), 'source-1']) listeners[0]({ payload });
-    listeners[1]({});
+    listeners[0]({});
 
     const snapshot = await bridge.runtimeSnapshot();
     const owner = await bridge.ownerSnapshot();
@@ -1442,7 +1358,6 @@ test('Native Hub bridge projects wire snapshots and keeps RPC identities intact'
     const zeroPortSignIn = await bridge.signInStatus();
     const sources = await bridge.listSources();
     const setup = await bridge.applyDshAppServer('source-1');
-    const codex = await bridge.connectCodex('source-1');
     const shared = await bridge.setSourceRemoteEnabled('source-1', true);
     const invitation = await bridge.beginStandalonePairing();
     const pairing = await bridge.pairingStatus();
@@ -1459,7 +1374,6 @@ test('Native Hub bridge projects wire snapshots and keeps RPC identities intact'
     const exported = await bridge.exportDiagnostics();
     await bridge.openLogsFolder();
     await bridge.openExternalUrl('https://example.invalid/');
-    await bridge.restartCodexClient('source-1', 'cli');
     await bridge.cancelStandalonePairing();
     await bridge.openPairingWindow();
     await bridge.closeWindow();
@@ -1473,13 +1387,11 @@ test('Native Hub bridge projects wire snapshots and keeps RPC identities intact'
       zeroPortSignIn,
       sources,
       setup,
-      codex,
       shared,
       invitation,
       pairing,
       confirmed,
       exported,
-      selected,
       refreshes,
       invocations
     };
@@ -1525,15 +1437,13 @@ test('Native Hub bridge projects wire snapshots and keeps RPC identities intact'
     ['ready']
   );
   assert.deepEqual(result.setup, { sources: result.sources, restartRequired: true });
-  assert.deepEqual(result.codex, { state: 'connected', sources: result.sources });
   assert.deepEqual(result.shared, result.sources);
   assert.equal(result.invitation.invitation, 'fixtureid');
   assert.equal(result.pairing.state, 'waiting');
   assert.equal(result.confirmed, true);
   assert.equal(result.exported, true);
-  assert.deepEqual(result.selected, ['source-1']);
   assert.equal(result.refreshes, 1);
-  assert.deepEqual(result.invocations.slice(-17), [
+  assert.deepEqual(result.invocations.slice(-16), [
     ['disconnect_device', { deviceId: 'device-1' }],
     ['revoke_device', { deviceId: 'device-1' }],
     ['decide_pairing', { claimId: 'claim-1', approve: true }],
@@ -1547,7 +1457,6 @@ test('Native Hub bridge projects wire snapshots and keeps RPC identities intact'
     ['export_diagnostics', {}],
     ['open_logs_folder', {}],
     ['open_external_url', { url: 'https://example.invalid/' }],
-    ['restart_codex_client', { id: 'source-1', client: 'cli' }],
     ['cancel_standalone_pairing', {}],
     ['open_pairing_window', {}],
     ['close_window', { label: 'settings' }]

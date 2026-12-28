@@ -16,8 +16,10 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// App Server release this adapter was verified against.
-pub const PINNED_VERSION: &str = "0.130.0";
+/// Oldest App Server release this adapter is verified against. Newer releases
+/// are accepted because the protocol surface is capability-probed and the
+/// connector only sends verbs present in the verified schema.
+pub const MIN_SUPPORTED_VERSION: &str = "0.130.0";
 
 /// Product lookup key. Presentation/registration only.
 pub const PRODUCT_KEY: &str = "codex";
@@ -871,6 +873,16 @@ pub(crate) fn reject_code_for(message: &str) -> crate::RejectCode {
         || message.contains("expectedturnid")
     {
         RejectCode::StaleTarget
+    } else if message.contains("already has an active turn")
+        || message.contains("turn in progress")
+        || message.contains("turn already active")
+        || message.contains("while another turn")
+        || message.contains("active turn is not finished")
+    {
+        // A write raced the thread's existing turn. The App Server rejects the
+        // second turn instead of queueing it; surface that as Busy so callers
+        // can wait for the running turn or fork the session.
+        RejectCode::Busy
     } else if message.contains("already resolved") {
         RejectCode::Conflict
     } else if message.contains("no rollout found")
@@ -1084,6 +1096,9 @@ mod tests {
             ("unsupported model", crate::RejectCode::InvalidRequest),
             ("unknown model", crate::RejectCode::InvalidRequest),
             ("server busy", crate::RejectCode::Busy),
+            ("turn already active", crate::RejectCode::Busy),
+            ("thread already has an active turn", crate::RejectCode::Busy),
+            ("turn in progress", crate::RejectCode::Busy),
             ("write conflict", crate::RejectCode::Conflict),
             ("something else", crate::RejectCode::Internal),
         ];

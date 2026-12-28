@@ -1,12 +1,12 @@
 //! Registration, incarnation and endpoint identity.
 //!
-//! A durable registration binds a product to a proven data root and endpoint
-//! fingerprint. An incarnation is a separate, fresh runtime fact. Public
-//! identifiers never contain these values; they stay adapter-private.
+//! A durable registration binds a product to a proven Codex home and endpoint
+//! fingerprint. An incarnation is a separate, fresh runtime fact: every lazy
+//! App Server launch is a new incarnation. Public identifiers never contain
+//! these values; they stay adapter-private.
 
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::protocol::PRODUCT_KEY;
@@ -25,10 +25,12 @@ pub(crate) fn sha256_hex(parts: &[&str]) -> String {
 
 /// Stable registration key over the data root and endpoint fingerprint. This is
 /// a product-local key used for enrollment lookups, never a public identifier.
-pub(crate) fn registration_key(descriptor: &str, data_root: &Path) -> String {
-    let root = data_root
-        .canonicalize()
-        .unwrap_or_else(|_| data_root.to_path_buf());
+pub(crate) fn registration_key(descriptor: &str, codex_home: &Path) -> String {
+    // Use the same ancestor-based normalization as `agent_key`: a profile that
+    // does not exist yet (first login pending) must keep one registration, and
+    // macOS `/var` -> `/private/var` canonicalization must not change it once
+    // `codex login` creates the directory.
+    let root = normalized_profile_path(codex_home).unwrap_or_else(|| codex_home.to_path_buf());
     sha256_hex(&[
         REGISTRATION_DOMAIN,
         PRODUCT_KEY,
@@ -37,33 +39,52 @@ pub(crate) fn registration_key(descriptor: &str, data_root: &Path) -> String {
     ])
 }
 
-/// Identify the configured Codex profile independently of the App Server's
-/// endpoint. A configured absolute root identifies the profile even before
-/// the server creates it; attachment still verifies the root with the server.
+/// Identify the configured Codex profile independently of the App Server
+/// endpoint.
+///
+/// The home directory may not exist yet: a user can install Codex without ever
+/// signing in, and the Hub must still show one stable profile row instead of an
+/// unstable identity. A missing tail is resolved against its nearest existing
+/// ancestor, so the key survives the first `codex login` creating the directory.
 pub(crate) fn agent_key(root: &Path) -> Option<String> {
-    if !root.is_absolute()
-        || root.parent().is_none()
-        || root
-            .components()
-            .any(|part| part == std::path::Component::ParentDir)
-    {
-        return None;
-    }
-    let canonical = match root.canonicalize() {
-        Ok(path) if path.is_dir() => path,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let ancestor = root.ancestors().find(|path| path.is_dir())?;
-            ancestor
-                .canonicalize()
-                .ok()?
-                .join(root.strip_prefix(ancestor).ok()?)
-        }
-        _ => return None,
-    };
+    let canonical = normalized_profile_path(root)?;
     Some(sha256_hex(&[
         "whalerein/codex/profile/v1",
         canonical.to_str()?,
     ]))
+}
+
+/// Canonical form of a profile home that may not exist yet.
+///
+/// A missing tail is resolved against its nearest existing ancestor, so the
+/// key survives the first `codex login` creating the directory and macOS
+/// `/var` vs `/private/var` canonicalization. A relative path, a parent
+/// traversal or a non-directory target is not a usable profile.
+fn normalized_profile_path(root: &Path) -> Option<PathBuf> {
+    if !root.is_absolute() || root.parent().is_none() {
+        return None;
+    }
+    match root.canonicalize() {
+        Ok(path) if path.is_dir() => Some(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // A missing tail is resolved against its nearest existing ancestor,
+            // but an unresolved `..` would make the lexical result ambiguous.
+            if root
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+            {
+                return None;
+            }
+            let ancestor = root.ancestors().find(|path| path.is_dir())?;
+            Some(
+                ancestor
+                    .canonicalize()
+                    .ok()?
+                    .join(root.strip_prefix(ancestor).ok()?),
+            )
+        }
+        _ => None,
+    }
 }
 
 /// Endpoint fingerprint used to deduplicate discovery candidates.
@@ -71,20 +92,9 @@ pub(crate) fn endpoint_fingerprint(descriptor: &str) -> String {
     sha256_hex(&["whalerein/codex/endpoint/v1", descriptor])
 }
 
-/// Contents of the managed runtime provenance file. We write this ourselves at
-/// launch, so a later reconnect can prove that the socket belongs to the data
-/// root we enrolled and can distinguish a restart through a fresh nonce.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct ManagedProvenance {
-    pub registration: String,
-    pub incarnation_nonce: String,
-    pub pid: u32,
-    pub socket: String,
-    pub codex_home: String,
-    pub created_at_unix_ms: i64,
-}
-
-pub(crate) fn managed_incarnation(registration: &str, nonce: &str) -> String {
+/// Fresh incarnation for a lazy stdio App Server. The nonce makes every launch
+/// distinguishable, so the Hub treats a restarted child as a new runtime.
+pub(crate) fn local_incarnation(registration: &str, nonce: &str) -> String {
     sha256_hex(&[INCARNATION_DOMAIN, registration, nonce])
 }
 
@@ -92,7 +102,8 @@ pub(crate) fn managed_incarnation(registration: &str, nonce: &str) -> String {
 /// socket the socket inode/mtime is part of the evidence, so a server that
 /// rebinds a new socket is a new incarnation. A TCP endpoint has no portable
 /// process identity: the server's own user agent and reported home are used and
-/// a restart is not distinguishable (recorded limitation).
+/// a restart is not distinguishable (recorded limitation). An external stdio
+/// child uses [`local_incarnation`] because this adapter owns its fresh process.
 pub(crate) fn external_incarnation(
     registration: &str,
     descriptor: &str,
@@ -149,8 +160,8 @@ fn current_uid() -> u32 {
 }
 
 /// True when the path is owned by the current user and grants no group/other
-/// access. A managed endpoint or data root that fails this check is ambiguous
-/// ownership and must not be adopted.
+/// access. An external endpoint that fails this check is ambiguous ownership
+/// and must not be adopted.
 #[cfg(unix)]
 pub(crate) fn is_user_private(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -165,103 +176,37 @@ pub(crate) fn is_user_private(path: &Path) -> bool {
     std::fs::metadata(path).is_ok()
 }
 
-#[cfg(unix)]
-pub(crate) fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    std::fs::create_dir_all(path)?;
-    let metadata = std::fs::metadata(path)?;
-    if !metadata.is_dir() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::NotADirectory,
-            "managed path is not a directory",
-        ));
-    }
-    if metadata.uid() != current_uid() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "managed directory is owned by another user",
-        ));
-    }
-    if metadata.mode() & 0o077 != 0 {
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-pub(crate) fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(path)
-}
-
-pub(crate) fn write_provenance(path: &Path, provenance: &ManagedProvenance) -> std::io::Result<()> {
-    let bytes = serde_json::to_vec_pretty(provenance)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    let temporary = path.with_extension("tmp");
-    std::fs::write(&temporary, &bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))?;
-    }
-    std::fs::rename(&temporary, path)?;
-    Ok(())
-}
-
-pub(crate) fn read_provenance(path: &Path) -> Option<ManagedProvenance> {
-    let bytes = std::fs::read(path).ok()?;
-    serde_json::from_slice(&bytes).ok()
-}
-
-#[cfg(unix)]
-pub(crate) fn process_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
-}
-
-#[cfg(not(unix))]
-pub(crate) fn process_alive(pid: u32) -> bool {
-    pid != 0
-}
-
-pub(crate) fn managed_run_dir(data_root: &Path) -> PathBuf {
-    data_root.join("run")
-}
-
-pub(crate) fn managed_socket_path(data_root: &Path) -> PathBuf {
-    managed_run_dir(data_root).join("app-server.sock")
-}
-
-pub(crate) fn managed_provenance_path(data_root: &Path) -> PathBuf {
-    managed_run_dir(data_root).join("instance.json")
-}
-
-pub(crate) fn managed_log_path(data_root: &Path) -> PathBuf {
-    managed_run_dir(data_root).join("app-server.log")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn codex_agent_key_is_stable_across_transport_reconnect_and_requires_profile_evidence() {
+    fn codex_agent_key_is_stable_across_first_login_and_requires_profile_evidence() {
         let dir = tempfile::tempdir().unwrap();
         let profile = dir.path().join("profile");
-        let before_launch = agent_key(&profile).unwrap();
+        let before_login = agent_key(&profile).unwrap();
+        let registration_before_login = registration_key("local-stdio", &profile);
         assert_eq!(agent_key(Path::new("")), None);
         assert_eq!(agent_key(Path::new("ambiguous-relative-profile")), None);
         std::fs::create_dir(&profile).unwrap();
-        assert_eq!(agent_key(&profile).as_deref(), Some(before_launch.as_str()));
-        assert_ne!(agent_key(dir.path()), Some(before_launch));
+        assert_eq!(
+            agent_key(&profile).as_deref(),
+            Some(before_login.as_str()),
+            "creating ~/.codex on first login must not change the profile identity"
+        );
+        assert_eq!(
+            registration_key("local-stdio", &profile),
+            registration_before_login,
+            "creating ~/.codex on first login must not change the endpoint registration"
+        );
+        assert_ne!(agent_key(dir.path()), Some(before_login));
     }
 
     #[test]
     fn registration_is_stable_for_the_same_root_and_endpoint() {
         let root = Path::new("/tmp/whalerein-codex-registration");
-        let first = registration_key("unix:/tmp/sock", root);
-        let second = registration_key("unix:/tmp/sock", root);
+        let first = registration_key("local-stdio", root);
+        let second = registration_key("local-stdio", root);
         assert_eq!(first, second);
         assert_ne!(first, registration_key("unix:/tmp/other", root));
         assert_eq!(first.len(), 64);
@@ -269,11 +214,11 @@ mod tests {
 
     #[test]
     fn incarnation_changes_with_the_runtime_nonce() {
-        let registration = registration_key("unix:/tmp/sock", Path::new("/tmp/root"));
-        let first = managed_incarnation(&registration, "one");
-        let second = managed_incarnation(&registration, "two");
+        let registration = registration_key("local-stdio", Path::new("/tmp/root"));
+        let first = local_incarnation(&registration, "one");
+        let second = local_incarnation(&registration, "two");
         assert_ne!(first, second);
-        assert_eq!(first, managed_incarnation(&registration, "one"));
+        assert_eq!(first, local_incarnation(&registration, "one"));
     }
 
     #[test]
@@ -297,38 +242,6 @@ mod tests {
     }
 
     #[test]
-    fn provenance_round_trips() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("instance.json");
-        let provenance = ManagedProvenance {
-            registration: "r".into(),
-            incarnation_nonce: "n".into(),
-            pid: 42,
-            socket: "s".into(),
-            codex_home: "h".into(),
-            created_at_unix_ms: 7,
-        };
-        write_provenance(&path, &provenance).unwrap();
-        let read = read_provenance(&path).unwrap();
-        assert_eq!(read.registration, "r");
-        assert_eq!(read.pid, 42);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn private_directory_enforcement_rejects_group_access() {
-        use std::os::unix::fs::PermissionsExt;
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("managed");
-        ensure_private_dir(&path).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        ensure_private_dir(&path).unwrap();
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o700);
-        assert!(is_user_private(&path));
-    }
-
-    #[test]
     fn nonce_is_fresh() {
         assert_ne!(new_nonce(), new_nonce());
     }
@@ -344,13 +257,6 @@ mod tests {
         assert_eq!(identity.split(':').count(), 4);
     }
 
-    #[test]
-    fn process_liveness_uses_the_signal_zero_probe() {
-        assert!(!process_alive(0));
-        assert!(process_alive(std::process::id()));
-        assert!(!process_alive(4_000_000));
-    }
-
     #[cfg(unix)]
     #[test]
     fn user_private_checks_reject_missing_and_shared_paths() {
@@ -363,52 +269,6 @@ mod tests {
         assert!(!is_user_private(&shared));
         std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(is_user_private(&shared));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn private_directory_creation_rejects_regular_files() {
-        let directory = tempfile::tempdir().unwrap();
-        let file = directory.path().join("not-a-directory");
-        std::fs::write(&file, b"x").unwrap();
-        assert!(ensure_private_dir(&file).is_err());
-    }
-
-    #[test]
-    fn provenance_helpers_tolerate_missing_and_corrupt_files() {
-        let directory = tempfile::tempdir().unwrap();
-        let missing = directory.path().join("missing").join("instance.json");
-        assert!(read_provenance(&missing).is_none());
-        let provenance = ManagedProvenance {
-            registration: "r".into(),
-            incarnation_nonce: "n".into(),
-            pid: 1,
-            socket: "s".into(),
-            codex_home: "h".into(),
-            created_at_unix_ms: 1,
-        };
-        assert!(write_provenance(&missing, &provenance).is_err());
-        let corrupt = directory.path().join("instance.json");
-        std::fs::write(&corrupt, b"{not json").unwrap();
-        assert!(read_provenance(&corrupt).is_none());
-    }
-
-    #[test]
-    fn managed_paths_are_scoped_to_the_data_root() {
-        let root = Path::new("/tmp/whalerein-managed-root");
-        assert_eq!(managed_run_dir(root), root.join("run"));
-        assert_eq!(
-            managed_socket_path(root),
-            root.join("run").join("app-server.sock")
-        );
-        assert_eq!(
-            managed_provenance_path(root),
-            root.join("run").join("instance.json")
-        );
-        assert_eq!(
-            managed_log_path(root),
-            root.join("run").join("app-server.log")
-        );
     }
 
     #[test]

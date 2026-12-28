@@ -149,21 +149,24 @@ pub(crate) struct StdioTransport {
 }
 
 /// Spawn `codex app-server --listen stdio://` and expose its stdio as a
-/// transport. `data_root` becomes `CODEX_HOME`, keeping the store private.
+/// transport. `codex_home` becomes `CODEX_HOME`, so the child serves the
+/// user's own profile. The returned child is owned by the caller and
+/// [`crate::connection::CodexConnection`] keeps it with `kill_on_drop(true)`:
+/// detaching the connection always reaps the process.
 pub(crate) fn spawn_stdio(
     binary: &Path,
-    data_root: &Path,
+    codex_home: &Path,
 ) -> Result<StdioTransport, TransportError> {
     let mut command = tokio::process::Command::new(binary);
     command
         .arg("app-server")
         .arg("--listen")
         .arg("stdio://")
-        .env("CODEX_HOME", data_root)
+        .env("CODEX_HOME", codex_home)
+        .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    detach_tokio(&mut command);
     let mut child = command
         .spawn()
         .map_err(|error| TransportError::Io(error.to_string()))?;
@@ -310,76 +313,6 @@ pub(crate) async fn connect_tcp(url: &str) -> Result<TransportParts, TransportEr
         .map_err(|error| TransportError::Io(error.to_string()))?;
     connect_websocket(Box::new(stream)).await
 }
-
-// ---------------------------------------------------------------------------
-// Managed process launch.
-// ---------------------------------------------------------------------------
-
-/// Create a detached `codex app-server --listen unix://PATH` process whose
-/// lifetime is independent of the Hub. The caller keeps the handle until the
-/// handshake proves the endpoint belongs to this data root, then disarms it.
-pub(crate) fn spawn_unix_app_server(
-    binary: &Path,
-    socket: &Path,
-    data_root: &Path,
-    log_file: &Path,
-) -> Result<std::process::Child, TransportError> {
-    let log = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_file)
-        .ok()
-        .map(Stdio::from)
-        .unwrap_or_else(Stdio::null);
-    let mut command = std::process::Command::new(binary);
-    command
-        .arg("app-server")
-        .arg("--listen")
-        .arg(format!("unix://{}", socket.display()))
-        .env("CODEX_HOME", data_root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(log);
-    detach(&mut command);
-    command
-        .spawn()
-        .map_err(|error| TransportError::Io(error.to_string()))
-}
-
-#[cfg(unix)]
-fn detach(command: &mut std::process::Command) {
-    use std::os::unix::process::CommandExt;
-    // Put the managed server in its own session so it survives Hub exit and
-    // updater replacement. `pre_exec` runs after fork and before exec.
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-}
-
-#[cfg(not(unix))]
-fn detach(_command: &mut std::process::Command) {}
-
-#[cfg(unix)]
-fn detach_tokio(command: &mut tokio::process::Command) {
-    use std::os::unix::process::CommandExt;
-    let standard = command.as_std_mut();
-    unsafe {
-        standard.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-}
-
-#[cfg(not(unix))]
-fn detach_tokio(_command: &mut tokio::process::Command) {}
 
 #[cfg(test)]
 mod tests {
@@ -739,24 +672,31 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn unix_app_server_spawn_uses_the_log_file_when_available() {
+    async fn dropping_the_stdio_transport_reaps_the_child() {
         use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::tempdir().unwrap();
         let binary = directory.path().join("fake-codex");
         std::fs::write(&binary, b"#!/bin/sh\nsleep 30\n").unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let socket = directory.path().join("server.sock");
-        let log = directory.path().join("server.log");
-
-        let mut child = spawn_unix_app_server(&binary, &socket, directory.path(), &log).unwrap();
-        let _ = child.kill();
-        let _ = child.wait();
-
-        // A log path whose parent cannot be created falls back to a null sink.
-        let unavailable = directory.path().join("missing").join("server.log");
-        let mut child =
-            spawn_unix_app_server(&binary, &socket, directory.path(), &unavailable).unwrap();
-        let _ = child.kill();
-        let _ = child.wait();
+        let pid_path = directory.path().join("pid");
+        std::fs::write(
+            &binary,
+            format!("#!/bin/sh\necho $$ > {}\nsleep 30\n", pid_path.display()),
+        )
+        .unwrap();
+        let transport = spawn_stdio(&binary, directory.path()).unwrap();
+        let pid = transport.child.id().expect("child pid");
+        drop(transport);
+        // `kill_on_drop(true)` must terminate the child instead of orphaning it.
+        let mut gone = false;
+        for _ in 0..100 {
+            let alive = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
+            if !alive {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(gone, "dropping the transport left process {pid} running");
     }
 }

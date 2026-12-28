@@ -347,24 +347,26 @@ describe('hub-01-settings', () => {
     );
   });
 
-  test('source-row/codex-setup-expanded', async (t) => {
+  test('source-row/codex-off', async (t) => {
     await withWindow(
       t,
-      { route: '/settings', width: 520, height: 580, scenario: 'codex-setup' },
+      { route: '/settings', width: 520, height: 580, scenario: 'codex-local' },
       async (page) => {
         const row = page.locator('li.agent[data-agent-id="codex-local"]');
         await expect(row).toBeVisible();
-        await row.getByRole('button', { name: 'Connect Codex' }).click();
-        await expect(row.locator('#codex-setup')).toBeVisible();
+        await expect(
+          row.getByRole('switch', { name: 'Remote control for Codex · Local' })
+        ).toBeVisible();
+        await expect(row.getByRole('button', { name: 'Connect Codex' })).toHaveCount(0);
         await harness.assertSnapshot({
           page,
           locator: row,
           bucket: 'hub-01-settings',
           kind: 'component',
           component: 'source-row',
-          state: 'codex-setup-expanded',
+          state: 'codex-off',
           variant: 'desktop_light',
-          testName: 'hub-01-settings/source-row/codex-setup-expanded'
+          testName: 'hub-01-settings/source-row/codex-off'
         });
       }
     );

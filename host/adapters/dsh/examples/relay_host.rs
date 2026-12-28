@@ -611,7 +611,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let fixture_store = "agent-identity-fixture";
         let codex = Arc::new(CodexAdapter::new(CodexAdapterConfig {
             binary: Some(fixture.into()),
-            data_root: Some(data_root.clone()),
+            codex_home: Some(data_root.clone()),
             externals: vec![ExternalEndpoint {
                 descriptor: descriptor.clone(),
                 data_root,

@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use whalerein_hub::{DiscoveredSource, InstallState, StoreKind};
+use whalerein_hub::{DiscoveredSource, InstallState};
 
 use crate::commands::{SourceState, SourceStatus, SourceView};
 
@@ -30,15 +30,6 @@ fn off_state() -> SourceState {
         remote_enabled: false,
         can_toggle: true,
         detail: None,
-    }
-}
-
-fn not_running_state() -> SourceState {
-    SourceState {
-        status: SourceStatus::NotRunning,
-        remote_enabled: false,
-        can_toggle: false,
-        detail: Some("Start this agent first."),
     }
 }
 
@@ -63,10 +54,6 @@ pub(crate) trait ProductExtension: Send + Sync {
 
     fn owner_row_id(&self, source: &DiscoveredSource) -> String {
         source.candidate.registration_key.clone()
-    }
-
-    fn is_read_only(&self, _source: &DiscoveredSource) -> bool {
-        false
     }
 
     fn detail_override(&self, _state: &SourceState, _source: &DiscoveredSource) -> Option<String> {
@@ -222,43 +209,44 @@ impl ProductExtension for DshProduct {
 
 struct CodexProduct;
 
+/// Shown when Codex is installed but its home directory has not been created
+/// yet, i.e. the user has never signed in. The Hub never reads credentials;
+/// the missing directory is the only signal it needs.
+const CODEX_LOGIN_DETAIL: &str = "Sign in to Codex before turning on remote control: run `codex login` in a terminal or sign in to Codex Desktop.";
+
 #[async_trait]
 impl ProductExtension for CodexProduct {
     fn product_key(&self) -> &'static str {
         "codex"
     }
 
-    fn setup_menu(&self) -> (&'static str, &'static str) {
-        ("connect", "Connect…")
-    }
-
-    fn candidate_state(&self, install: &InstallState, live: bool) -> SourceState {
+    fn candidate_state(&self, install: &InstallState, _live: bool) -> SourceState {
         match install {
-            InstallState::Installed if live => off_state(),
-            InstallState::Installed => not_running_state(),
+            // The adapter lazily starts `codex app-server` on demand, so an
+            // installed Codex is always a plain switch: `off` until the owner
+            // turns it on, exactly like every other product.
+            InstallState::Installed => off_state(),
             InstallState::NotInstalled | InstallState::Unsupported => SourceState {
                 status: SourceStatus::NeedsSetup,
                 remote_enabled: false,
                 can_toggle: false,
                 detail: Some("Install a compatible Codex App Server to set up this agent."),
             },
-            _ => unsupported_state("This Codex installation is not supported."),
+            InstallState::InstalledWithoutPlugin => {
+                unsupported_state("This Codex installation is not supported.")
+            }
         }
     }
 
-    fn is_read_only(&self, source: &DiscoveredSource) -> bool {
-        matches!(
-            source.candidate.store,
-            StoreKind::Shared { opt_in: true, .. }
-        )
-    }
-
-    fn detail_override(&self, state: &SourceState, source: &DiscoveredSource) -> Option<String> {
-        if state.status == SourceStatus::NotRunning && self.is_read_only(source) {
-            Some("Select Connect Codex to set up a shared App Server.".into())
-        } else {
-            None
+    fn detail_override(&self, _state: &SourceState, source: &DiscoveredSource) -> Option<String> {
+        if source.candidate.install != InstallState::Installed {
+            return None;
         }
+        let locator = source.candidate.locator.as_deref()?;
+        if std::path::Path::new(locator).is_dir() {
+            return None;
+        }
+        Some(CODEX_LOGIN_DETAIL.to_string())
     }
 }
 
@@ -320,12 +308,6 @@ impl ProductRegistry {
         }
     }
 
-    pub(crate) fn is_read_only(&self, source: &DiscoveredSource) -> bool {
-        self.extensions
-            .get(source.product_key.as_str())
-            .is_some_and(|ext| ext.is_read_only(source))
-    }
-
     pub(crate) fn detail_for(
         &self,
         state: &SourceState,
@@ -358,7 +340,7 @@ impl Default for ProductRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use whalerein_hub::{AgentCandidate, EndpointRef};
+    use whalerein_hub::{AgentCandidate, EndpointRef, StoreKind};
 
     fn source(
         product: &str,
@@ -401,7 +383,6 @@ mod tests {
             status: "off".to_string(),
             remote_enabled: false,
             can_toggle: false,
-            read_only: false,
             detail: None,
             capabilities: Vec::new(),
             app_server: None,
@@ -455,43 +436,56 @@ mod tests {
         assert_eq!(dsh.owner_row_id(&candidate), "dsh-profile:dsh-agent");
         candidate.candidate.agent_key.clear();
         assert_eq!(dsh.owner_row_id(&candidate), "dsh-registration");
-        assert!(!dsh.is_read_only(&candidate));
         assert!(dsh.detail_override(&off_state(), &candidate).is_none());
     }
 
     #[test]
-    fn codex_states_and_read_only_shared_profiles() {
+    fn codex_is_a_plain_toggle_with_a_login_hint() {
         let codex = CodexProduct;
         assert_eq!(codex.product_key(), "codex");
-        assert_eq!(codex.setup_menu(), ("connect", "Connect…"));
-        let isolated = source("codex", StoreKind::Isolated, InstallState::Installed, true);
-        let shared = source(
-            "codex",
-            StoreKind::Shared {
-                store_id: "store".to_string(),
-                opt_in: true,
-            },
-            InstallState::Installed,
-            false,
-        );
-        assert!(!codex.is_read_only(&isolated));
-        assert!(codex.is_read_only(&shared));
+        // Codex uses the default setup menu; there is no connect flow anymore.
+        assert_eq!(codex.setup_menu(), ("share", "Install plugin…"));
 
-        let running = codex.candidate_state(&InstallState::Installed, true);
-        assert_eq!(running.status, SourceStatus::Off);
-        assert!(running.can_toggle);
+        // An installed Codex is a standard switch whether or not the adapter
+        // already holds a live App Server connection.
+        for live in [true, false] {
+            let state = codex.candidate_state(&InstallState::Installed, live);
+            assert_eq!(state.status, SourceStatus::Off, "live: {live}");
+            assert!(state.can_toggle, "live: {live}");
+            assert!(!state.remote_enabled);
+            assert_eq!(state.detail, None);
+        }
+
+        // A missing Codex home means the user never signed in. The hint points
+        // at `codex login` without ever reading credential files.
+        let home = tempfile::tempdir().unwrap();
+        let installed = source("codex", StoreKind::Isolated, InstallState::Installed, false);
         let dormant = codex.candidate_state(&InstallState::Installed, false);
-        assert_eq!(dormant.status, SourceStatus::NotRunning);
+        assert_eq!(codex.detail_override(&dormant, &installed), None);
+
+        let mut missing = installed.clone();
+        missing.candidate.locator = Some(home.path().join("missing-home").to_string_lossy().into());
         assert_eq!(
-            codex.detail_override(&dormant, &shared).as_deref(),
-            Some("Select Connect Codex to set up a shared App Server.")
+            codex.detail_override(&dormant, &missing).as_deref(),
+            Some(CODEX_LOGIN_DETAIL)
         );
-        assert_eq!(codex.detail_override(&dormant, &isolated), None);
-        assert_eq!(codex.detail_override(&running, &shared), None);
+
+        let mut initialized = installed.clone();
+        initialized.candidate.locator = Some(home.path().to_string_lossy().into());
+        assert_eq!(codex.detail_override(&dormant, &initialized), None);
+
+        let mut not_installed = missing.clone();
+        not_installed.candidate.install = InstallState::Unsupported;
+        assert_eq!(codex.detail_override(&dormant, &not_installed), None);
+
         for install in [InstallState::NotInstalled, InstallState::Unsupported] {
             let state = codex.candidate_state(&install, false);
             assert_eq!(state.status, SourceStatus::NeedsSetup);
             assert!(!state.can_toggle);
+            assert_eq!(
+                state.detail,
+                Some("Install a compatible Codex App Server to set up this agent.")
+            );
         }
         let plugin_missing = codex.candidate_state(&InstallState::InstalledWithoutPlugin, true);
         assert_eq!(plugin_missing.status, SourceStatus::Unsupported);
@@ -500,7 +494,6 @@ mod tests {
             Some("This Codex installation is not supported.")
         );
         assert!(!codex.requires_live_discovery());
-        assert!(!codex.is_read_only(&isolated));
     }
 
     #[test]
@@ -515,8 +508,6 @@ mod tests {
         assert!(!registry.requires_live_discovery("missing"));
         assert_eq!(registry.owner_row_id(&codex), "codex-registration");
         assert_eq!(registry.owner_row_id(&unknown), "other-registration");
-        assert!(!registry.is_read_only(&codex));
-        assert!(!registry.is_read_only(&unknown));
         assert_eq!(
             registry
                 .candidate_state("missing", &InstallState::Installed, true)
@@ -538,18 +529,11 @@ mod tests {
             registry.detail_for(&state, Some(&codex)),
             Some("Start this agent first.".to_string())
         );
-        let shared = source(
-            "codex",
-            StoreKind::Shared {
-                store_id: "store".to_string(),
-                opt_in: true,
-            },
-            InstallState::Installed,
-            false,
-        );
+        let mut missing_home = source("codex", StoreKind::Isolated, InstallState::Installed, false);
+        missing_home.candidate.locator = Some("/definitely/missing/codex-home".to_string());
         assert_eq!(
-            registry.detail_for(&state, Some(&shared)),
-            Some("Select Connect Codex to set up a shared App Server.".to_string())
+            registry.detail_for(&state, Some(&missing_home)),
+            Some(CODEX_LOGIN_DETAIL.to_string())
         );
         assert_eq!(
             registry.detail_for(&state, Some(&unknown)),
@@ -620,7 +604,7 @@ mod tests {
 #[cfg(test)]
 mod default_extension_tests {
     use super::*;
-    use whalerein_hub::{AgentCandidate, EndpointRef};
+    use whalerein_hub::{AgentCandidate, EndpointRef, StoreKind};
 
     struct Minimal;
 
@@ -665,7 +649,6 @@ mod default_extension_tests {
         let source = source();
         assert_eq!(extension.setup_menu(), ("share", "Install plugin…"));
         assert_eq!(extension.owner_row_id(&source), "registration");
-        assert!(!extension.is_read_only(&source));
         assert!(extension.detail_override(&off_state(), &source).is_none());
         assert!(extension.restart_detail().contains("Quit and reopen"));
         assert!(!extension.requires_live_discovery());

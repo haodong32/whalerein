@@ -4,7 +4,7 @@
 //! the Hub service and every independent agent process untouched.
 
 use tauri::image::Image;
-use tauri::{AppHandle, Emitter, Manager, Runtime, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Manager, Runtime, WebviewUrl, WebviewWindowBuilder};
 
 #[cfg(feature = "preview")]
 const WINDOW_ICON: &[u8] = include_bytes!("../icons/preview/128x128@2x.png");
@@ -54,23 +54,6 @@ impl WindowKind {
 
 pub fn open<R: Runtime>(app: &AppHandle<R>, kind: WindowKind) -> Result<(), String> {
     open_route(app, kind, kind.hash())
-}
-
-pub(crate) fn open_codex_setup<R: Runtime>(app: &AppHandle<R>, id: &str) -> Result<(), String> {
-    if let Some(window) = app.get_webview_window(WindowKind::Settings.label()) {
-        open(app, WindowKind::Settings)?;
-        return window
-            .emit("hub-connect-codex", id)
-            .map_err(|error| error.to_string());
-    }
-    let mut encoded = tauri::Url::parse("https://localhost/").expect("static URL is valid");
-    encoded.query_pairs_mut().append_pair("connectCodex", id);
-    let route = format!(
-        "{}?{}",
-        WindowKind::Settings.hash(),
-        encoded.query().unwrap_or_default()
-    );
-    open_route(app, WindowKind::Settings, &route)
 }
 
 fn open_route<R: Runtime>(app: &AppHandle<R>, kind: WindowKind, route: &str) -> Result<(), String> {
@@ -174,19 +157,5 @@ mod mock_window_tests {
         // a stale menu command is harmless.
         close(&handle, "advanced").expect("close again");
         close(&handle, "never-opened").expect("close unknown");
-    }
-
-    #[test]
-    fn codex_setup_forwarding_prefers_the_open_settings_window() {
-        let app = MockApp::new();
-        let handle = app.handle();
-        open(&handle, WindowKind::Settings).expect("settings window");
-        open_codex_setup(&handle, "public-codex").expect("forwarded request");
-
-        // Without a settings window the same request opens one on the setup route.
-        let fresh = MockApp::new();
-        let handle = fresh.handle();
-        open_codex_setup(&handle, "public-codex").expect("setup window");
-        assert!(handle.get_webview_window("settings").is_some());
     }
 }

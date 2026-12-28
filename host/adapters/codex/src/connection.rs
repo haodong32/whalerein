@@ -67,7 +67,6 @@ const TOOL_START_CURSOR_PREFIX: &str = "tool-start:";
 
 pub(crate) struct ConnectionConfig {
     pub approval_ttl: Duration,
-    pub read_only: bool,
 }
 
 pub(crate) struct ScopeEvidence {
@@ -109,6 +108,10 @@ pub(crate) struct CodexConnection {
     scope: ScopeEvidence,
     models: Mutex<Option<Vec<ModelOption>>>,
     config: ConnectionConfig,
+    /// Child process this connection owns for a lazily started `stdio://`
+    /// App Server. `spawn_stdio` sets `kill_on_drop(true)`, so dropping the
+    /// connection reaps the process and no orphan or stale socket survives.
+    _child: Option<tokio::process::Child>,
 }
 
 impl Drop for CodexConnection {
@@ -129,6 +132,7 @@ impl CodexConnection {
         scope: ScopeEvidence,
         config: ConnectionConfig,
         _init: InitializeResult,
+        child: Option<tokio::process::Child>,
     ) -> Arc<Self> {
         let (events, _) = broadcast::channel::<SourceEvent>(512);
         let state = Arc::new(State {
@@ -148,6 +152,7 @@ impl CodexConnection {
             scope,
             models: Mutex::new(None),
             config,
+            _child: child,
         });
 
         let handler = Arc::downgrade(&connection);
@@ -184,14 +189,6 @@ impl CodexConnection {
             let Some(connection) = connection.upgrade() else {
                 break;
             };
-            if connection.config.read_only {
-                // The pinned server broadcasts server-initiated approval and
-                // input requests to every connected client. A local read-only
-                // observer must not race the owner's read-write client with a
-                // fabricated rejection; leave the request pending so the owner
-                // can answer it (or the turn ends and the server resolves it).
-                continue;
-            }
             match request.method.as_str() {
                 crate::protocol::server_request::COMMAND_EXECUTION_APPROVAL => {
                     match serde_json::from_value::<CommandApprovalParams>(request.params) {
@@ -539,7 +536,12 @@ impl CodexConnection {
                 if let Ok(params) =
                     serde_json::from_value::<ItemNotificationParams>(notification.params)
                 {
-                    self.emit_item(&params.thread_id, &params.item).await;
+                    self.emit_item(
+                        &params.thread_id,
+                        &params.item,
+                        Some(params.turn_id.as_str()),
+                    )
+                    .await;
                 }
             }
             notification::AGENT_MESSAGE_DELTA | notification::LEGACY_AGENT_MESSAGE_DELTA => {
@@ -667,7 +669,7 @@ impl CodexConnection {
         });
     }
 
-    async fn emit_item(&self, thread: &str, item: &NativeItem) {
+    async fn emit_item(&self, thread: &str, item: &NativeItem, turn: Option<&str>) {
         let mut seen = self.state.seen_items.lock().await;
         let Some(id) = item.id() else {
             return;
@@ -676,7 +678,14 @@ impl CodexConnection {
             return;
         }
         drop(seen);
-        if let Some(message) = item_to_message(item) {
+        if let Some(mut message) = item_to_message(item) {
+            // An assistant message committed by `item/completed` belongs to the
+            // exact live attempt that produced it. Core settles a streaming
+            // bubble by this `origin_attempt`, so a committed message never
+            // leaves a duplicate preview or a flicker behind.
+            if message.role == "assistant" {
+                message.origin_attempt = turn.filter(|turn| !turn.is_empty()).map(str::to_owned);
+            }
             let cursor = shared_history::item_cursor(&message);
             self.publish(SourceEvent::HistoryBatch {
                 session: NativeSessionId(thread.to_string()),
@@ -689,7 +698,7 @@ impl CodexConnection {
 
     async fn emit_turn_items(&self, thread: &str, turn: &crate::protocol::NativeTurn) {
         for item in &turn.items {
-            self.emit_item(thread, item).await;
+            self.emit_item(thread, item, Some(turn.id.as_str())).await;
         }
     }
 
@@ -1111,12 +1120,10 @@ impl crate::AgentConnection for CodexConnection {
         cut: Option<HistoryCursor>,
         limit: usize,
     ) -> Result<HistoryPage, AdapterError> {
-        if self.config.read_only {
-            // A read-only session never owns the writer's history position;
-            // always take the shared-history snapshot path.
-            return shared_history::history(&self.rpc, session, cursor.as_ref(), cut, limit).await;
-        }
-        self.ensure_thread(&session.0).await?;
+        // Reading inventory history never resumes the thread: `thread/resume`
+        // loads (and advertises) the thread as this client's own writer, which
+        // would race a Codex Desktop or CLI session over the same profile.
+        // `thread/turns/list` reads persisted turns without taking it over.
         let limit = if limit == 0 {
             DEFAULT_HISTORY_LIMIT
         } else {
@@ -1136,9 +1143,6 @@ impl crate::AgentConnection for CodexConnection {
     }
 
     async fn read_state(&self, session: &NativeSessionId) -> Result<RuntimeState, AdapterError> {
-        if self.config.read_only {
-            return Err(AdapterError::Unsupported);
-        }
         self.ensure_thread(&session.0).await?;
         let threads = self.state.threads.lock().await;
         let meta = threads.get(&session.0);
@@ -1168,9 +1172,6 @@ impl crate::AgentConnection for CodexConnection {
             .contains(&crate::types::OperationKind::Watch)
         {
             return Err(AdapterError::Unsupported);
-        }
-        if self.config.read_only {
-            return shared_history::watch(Arc::clone(&self.rpc), session.clone(), interests).await;
         }
         let mut receiver = self.state.events.subscribe();
         // Load the thread for live notifications (a listed thread may be
@@ -1246,7 +1247,6 @@ impl crate::AgentConnection for CodexConnection {
         if !self
             .capabilities
             .contains(&crate::types::OperationKind::Watch)
-            || self.config.read_only
         {
             return Err(AdapterError::Unsupported);
         }
@@ -1374,11 +1374,18 @@ impl crate::AgentConnection for CodexConnection {
         &self,
         request: whalerein_hub::CreateRequest,
     ) -> Result<whalerein_hub::CreatedSession, AdapterError> {
-        if self.config.read_only
-            || request.preferred_session.is_some()
-            || request.workspace.is_some()
-        {
+        if request.preferred_session.is_some() {
             return Err(AdapterError::Unsupported);
+        }
+        // CODEX-R3: the pinned schema can place a new thread at `cwd` but has
+        // no workspace concept. A non-empty client `workspace` is rejected
+        // explicitly instead of being silently dropped.
+        if request
+            .workspace
+            .as_deref()
+            .is_some_and(|workspace| !workspace.trim().is_empty())
+        {
+            return Err(AdapterError::Rejected(RejectCode::Unsupported));
         }
         let mut params = json!({});
         if let Some(cwd) = request.cwd {
@@ -1495,9 +1502,6 @@ impl crate::AgentConnection for CodexConnection {
         answers: &[whalerein_hub::question::BatchAnswerItem],
         _cancel: Option<tokio::sync::oneshot::Receiver<()>>,
     ) -> Result<ExecutionOutcome, AdapterError> {
-        if self.config.read_only {
-            return Err(AdapterError::Unsupported);
-        }
         match self
             .state
             .questions
@@ -1532,9 +1536,6 @@ impl crate::AgentConnection for CodexConnection {
         &self,
         batch: &whalerein_hub::question::NativeQuestionBatch,
     ) -> Result<ExecutionOutcome, AdapterError> {
-        if self.config.read_only {
-            return Err(AdapterError::Unsupported);
-        }
         match self
             .state
             .questions
@@ -1571,9 +1572,6 @@ impl crate::AgentConnection for CodexConnection {
     }
 
     async fn execute(&self, command: NativeCommand) -> Result<ExecutionOutcome, AdapterError> {
-        if self.config.read_only {
-            return Err(AdapterError::Unsupported);
-        }
         match command {
             NativeCommand::Send {
                 request_id,
@@ -1625,6 +1623,19 @@ impl crate::AgentConnection for CodexConnection {
                         }),
                     ),
                 };
+                // A stdio App Server starts fresh, so a session discovered by
+                // inventory is not loaded yet. Writes resume it on demand;
+                // reads never do. A missing thread is a definite pre-dispatch
+                // rejection rather than an uncertain native outcome.
+                if let Some(outcome) = self.prepare_write(&session.0).await? {
+                    return Ok(outcome);
+                }
+                if method_name == method::TURN_START && self.turn_is_active(&session.0).await {
+                    return Ok(rejected(
+                        RejectCode::Busy,
+                        "this session already has an active turn; wait for it to finish or start a new session",
+                    ));
+                }
                 let result = self.rpc.request(method_name, params).await;
                 let result = match result {
                     Ok(result) => result,
@@ -1658,6 +1669,9 @@ impl crate::AgentConnection for CodexConnection {
                 }
             }
             NativeCommand::Interrupt { session, turn } => {
+                if let Some(outcome) = self.prepare_write(&session.0).await? {
+                    return Ok(outcome);
+                }
                 let turn = match turn {
                     Some(turn) => Some(turn),
                     None => {
@@ -1738,6 +1752,9 @@ impl crate::AgentConnection for CodexConnection {
                         RejectCode::Unsupported,
                         "app-server 0.130.0 forks at the persisted head only",
                     ));
+                }
+                if let Some(outcome) = self.prepare_write(&session.0).await? {
+                    return Ok(outcome);
                 }
                 let params = json!({"threadId": session.0, "excludeTurns": false});
                 let result = self.rpc.request(method::THREAD_FORK, params).await;
@@ -1824,6 +1841,9 @@ impl crate::AgentConnection for CodexConnection {
                         RejectCode::InvalidRequest,
                         format!("model {model} is not in the advertised catalog"),
                     ));
+                }
+                if let Some(outcome) = self.prepare_write(&session.0).await? {
+                    return Ok(outcome);
                 }
                 let result = self
                     .rpc
@@ -1942,6 +1962,52 @@ impl crate::AgentConnection for CodexConnection {
 }
 
 impl CodexConnection {
+    /// Load the thread a write targets before dispatching it.
+    ///
+    /// A fresh `stdio://` App Server does not know sessions that only exist in
+    /// the persisted store, so `turn/start` and `thread/fork` would fail with
+    /// "not loaded". `thread/resume` is the protocol-level way to load one.
+    /// Any failure here happens before the mutation is dispatched, so it is a
+    /// definite rejection (`Ok(Some(..))`) rather than an uncertain native
+    /// outcome: the turn/interrupt/fork/selection frame never left the adapter.
+    /// `thread/resume` itself is a load, not a durable mutation, so reporting it
+    /// as a rejection cannot hide a native side effect.
+    async fn prepare_write(&self, session: &str) -> Result<Option<ExecutionOutcome>, AdapterError> {
+        match self.ensure_thread(session).await {
+            Ok(()) => Ok(None),
+            Err(AdapterError::Rejected(code)) => Ok(Some(rejected(
+                code,
+                "this session is no longer available; refresh the session list",
+            ))),
+            Err(AdapterError::Unsupported) => Ok(Some(rejected(
+                RejectCode::Unsupported,
+                "this session cannot be loaded for a write",
+            ))),
+            Err(error) => Ok(Some(rejected(
+                RejectCode::Internal,
+                format!(
+                    "the session could not be loaded before the command was dispatched: {error}"
+                ),
+            ))),
+        }
+    }
+
+    /// Whether the cached thread phase proves an active turn.
+    ///
+    /// The App Server owns the authoritative conflict; this check avoids
+    /// dispatching a second `turn/start` at a thread another turn is using and
+    /// maps the resulting protocol rejection to `Busy`.
+    async fn turn_is_active(&self, session: &str) -> bool {
+        self.state
+            .threads
+            .lock()
+            .await
+            .get(session)
+            .is_some_and(|meta| {
+                meta.active_turn.is_some() || meta.status == "active" || meta.summary.running
+            })
+    }
+
     /// Resolve the exact active native turn when no live notification or local
     /// turn start populated the connection-local cache.
     ///
@@ -2010,8 +2076,9 @@ impl CodexConnection {
         }
     }
 
-    /// Scan committed messages newest-first for a read-write thread, falling
-    /// back to `thread/read` when `thread/turns/list` requires experimentalApi.
+    /// Scan committed messages newest-first without resuming the thread,
+    /// falling back to `thread/read` when `thread/turns/list` requires
+    /// `experimentalApi`.
     async fn scan_read_write(
         &self,
         session: &NativeSessionId,
@@ -2019,15 +2086,11 @@ impl CodexConnection {
     ) -> Result<(), AdapterError> {
         let mut turn_cursor: Option<String> = None;
         loop {
-            let mut params = json!({
-                "threadId": session.0,
-                "limit": MAX_HISTORY_LIMIT as u32,
-                "itemsView": "full",
-                "sortDirection": "desc",
-            });
-            if let Some(cursor) = &turn_cursor {
-                params["cursor"] = json!(cursor);
-            }
+            let params = shared_history::turns_page(
+                &session.0,
+                MAX_HISTORY_LIMIT as u32,
+                turn_cursor.as_deref(),
+            );
             let result = self
                 .rpc
                 .request(method::THREAD_TURNS_LIST, params)
@@ -2037,14 +2100,13 @@ impl CodexConnection {
                 Ok(value) => {
                     let page: TurnsListResult = serde_json::from_value(value)
                         .map_err(|error| AdapterError::Protocol(error.to_string()))?;
-                    for turn in page.data.iter().filter(|turn| turn.status != "inProgress") {
-                        for item in turn.items.iter().rev() {
-                            if let Some(message) = item_to_message(item) {
-                                if !visit(message) {
-                                    return Ok(());
-                                }
-                            }
-                        }
+                    let mut stopped = false;
+                    shared_history::visit_turns(page.data, |message| {
+                        stopped = !visit(message);
+                        !stopped
+                    });
+                    if stopped {
+                        return Ok(());
                     }
                     let Some(next) = page.next_cursor else {
                         return Ok(());
@@ -2087,21 +2149,14 @@ impl CodexConnection {
         };
         let read: ThreadReadResult = serde_json::from_value(value)
             .map_err(|error| AdapterError::Protocol(error.to_string()))?;
-        for turn in read
-            .thread
-            .turns
-            .iter()
-            .rev()
-            .filter(|turn| turn.status != "inProgress")
-        {
-            for item in turn.items.iter().rev() {
-                if let Some(message) = item_to_message(item) {
-                    if !visit(message) {
-                        return Ok(());
-                    }
-                }
-            }
-        }
+        // `thread/read` returns turns oldest-first; walk them newest-first so
+        // the window sees the same order as the paged verb.
+        let mut stopped = false;
+        shared_history::visit_turns(read.thread.turns.into_iter().rev(), |message| {
+            stopped = !visit(message);
+            !stopped
+        });
+        let _ = stopped;
         Ok(())
     }
 }
@@ -3615,7 +3670,6 @@ mod tests {
             },
             ConnectionConfig {
                 approval_ttl: Duration::from_secs(60),
-                read_only: false,
             },
             InitializeResult {
                 codex_home: "/tmp".into(),
@@ -3623,6 +3677,7 @@ mod tests {
                 platform_family: "unix".into(),
                 platform_os: "macos".into(),
             },
+            None,
         )
     }
 
@@ -3634,6 +3689,9 @@ mod tests {
             Box::new(CollectingWriter { sender }),
             Box::new(ChannelReader { receiver }),
         );
+        // The interrupt's write preflight resumes the thread first; answer that
+        // resume so the interrupt itself is the frame under test.
+        cached_thread(&connection, "s1", "idle", true, None).await;
         let responder = tokio::spawn(async move {
             while let Some(frame) = frames.recv().await {
                 // A malformed success envelope: `id` with neither `result` nor
@@ -3697,31 +3755,6 @@ mod tests {
         let frame = frames.recv().await.unwrap();
         assert_eq!(frame["id"], serde_json::json!("r"));
         assert_eq!(frame["result"]["decision"], serde_json::json!("decline"));
-    }
-
-    #[tokio::test]
-    async fn create_session_rejects_a_workspace_id_without_sending_a_request() {
-        let (sender, mut frames) = mpsc::unbounded_channel();
-        let (_inbound, receiver) = mpsc::unbounded_channel();
-        let connection = test_connection(
-            Box::new(CollectingWriter { sender }),
-            Box::new(ChannelReader { receiver }),
-        );
-        let error = connection
-            .create_session(whalerein_hub::CreateRequest {
-                request_id: "create-workspace".into(),
-                preferred_session: None,
-                cwd: Some("/tmp/project".into()),
-                workspace: Some("workspace-1".into()),
-                preset: None,
-            })
-            .await
-            .expect_err("thread/start has no workspace id, so the create must be refused");
-        assert!(matches!(error, AdapterError::Unsupported));
-        assert!(
-            frames.try_recv().is_err(),
-            "an unsupported create request must be rejected before it reaches the transport"
-        );
     }
 
     #[test]
@@ -4013,7 +4046,6 @@ mod tests {
             },
             ConnectionConfig {
                 approval_ttl: Duration::from_secs(60),
-                read_only: false,
             },
             InitializeResult {
                 codex_home: "/tmp".into(),
@@ -4021,6 +4053,7 @@ mod tests {
                 platform_family: "unix".into(),
                 platform_os: "macos".into(),
             },
+            None,
         );
         assert!(!connection.is_closed());
         let mut rx = connection
@@ -4065,5 +4098,203 @@ mod tests {
         connection.rpc.close();
         assert!(connection.is_closed());
         assert_eq!(rx.recv().await, None);
+    }
+
+    async fn cached_thread(
+        connection: &Arc<CodexConnection>,
+        id: &str,
+        status: &str,
+        resumed: bool,
+        active_turn: Option<&str>,
+    ) {
+        let mut threads = connection.state.threads.lock().await;
+        let mut summary = summary(id);
+        summary.running = status == "active";
+        threads.insert(
+            id.into(),
+            ThreadMeta {
+                summary,
+                indexed: true,
+                status: status.into(),
+                active_turn: active_turn.map(str::to_owned),
+                model: None,
+                effort: None,
+                resumed,
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn create_session_rejects_workspace_and_preferred_session_without_dispatch() {
+        let (sender, mut frames) = mpsc::unbounded_channel();
+        let (inbound, receiver) = mpsc::unbounded_channel();
+        let connection = test_connection(
+            Box::new(CollectingWriter { sender }),
+            Box::new(ChannelReader { receiver }),
+        );
+        let request = whalerein_hub::CreateRequest {
+            request_id: "create".into(),
+            preferred_session: None,
+            cwd: Some("/tmp/project".into()),
+            workspace: Some("workspace-1".into()),
+            preset: None,
+        };
+        assert!(matches!(
+            connection.create_session(request).await,
+            Err(AdapterError::Rejected(RejectCode::Unsupported))
+        ));
+        assert!(
+            frames.try_recv().is_err(),
+            "workspace rejection must not dispatch"
+        );
+
+        let preferred = whalerein_hub::CreateRequest {
+            request_id: "create".into(),
+            preferred_session: Some(NativeSessionId("thread".into())),
+            cwd: None,
+            workspace: None,
+            preset: None,
+        };
+        assert!(matches!(
+            connection.create_session(preferred).await,
+            Err(AdapterError::Unsupported)
+        ));
+
+        // An empty workspace is absence, not a request to place the thread.
+        let blank = whalerein_hub::CreateRequest {
+            request_id: "create".into(),
+            preferred_session: None,
+            cwd: None,
+            workspace: Some("  ".into()),
+            preset: None,
+        };
+        let create = tokio::spawn({
+            let connection = Arc::clone(&connection);
+            async move { connection.create_session(blank).await }
+        });
+        let frame = frames.recv().await.expect("thread/start frame");
+        assert_eq!(frame["method"], method::THREAD_START);
+        assert!(frame["params"].get("cwd").is_none());
+        inbound
+            .send(json!({
+                "id": frame["id"],
+                "result": {"thread": {"id": "thread-created", "preview": "hello"}},
+            }))
+            .unwrap();
+        let created = create.await.unwrap().expect("created session");
+        assert_eq!(created.native_id.0, "thread-created");
+        assert_eq!(created.title, "hello");
+    }
+
+    #[tokio::test]
+    async fn send_resumes_the_thread_before_dispatching() {
+        let (sender, mut frames) = mpsc::unbounded_channel();
+        let connection = test_connection(
+            Box::new(CollectingWriter { sender }),
+            Box::new(PendingReader),
+        );
+        let send = tokio::spawn({
+            let connection = Arc::clone(&connection);
+            async move {
+                connection
+                    .execute(NativeCommand::Send {
+                        request_id: "send-1".into(),
+                        session: NativeSessionId("thread".into()),
+                        input: TurnInput::Text("hello".into()),
+                    })
+                    .await
+            }
+        });
+        let resume = frames.recv().await.expect("resume frame");
+        assert_eq!(resume["method"], method::THREAD_RESUME);
+        assert_eq!(resume["params"]["threadId"], "thread");
+        assert_eq!(resume["params"]["excludeTurns"], true);
+        // The resume never completes; the bounded request timeout is a
+        // pre-dispatch failure, so the send is a definite rejection rather than
+        // an uncertain native outcome.
+        assert!(matches!(
+            send.await.unwrap().unwrap(),
+            ExecutionOutcome::Rejected {
+                code: RejectCode::Internal,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn send_rejects_a_thread_with_an_active_turn_without_dispatching() {
+        let (sender, mut frames) = mpsc::unbounded_channel();
+        let connection = test_connection(
+            Box::new(CollectingWriter { sender }),
+            Box::new(PendingReader),
+        );
+        cached_thread(&connection, "thread", "active", true, Some("turn-1")).await;
+        let outcome = connection
+            .execute(NativeCommand::Send {
+                request_id: "send-1".into(),
+                session: NativeSessionId("thread".into()),
+                input: TurnInput::Text("hello".into()),
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                ExecutionOutcome::Rejected {
+                    code: RejectCode::Busy,
+                    ..
+                }
+            ),
+            "an active turn must reject the send as Busy: {outcome:?}"
+        );
+        assert!(frames.try_recv().is_err(), "a busy send must not dispatch");
+    }
+
+    #[tokio::test]
+    async fn committed_agent_messages_carry_the_live_attempt() {
+        let connection = test_connection(Box::new(FailingWriter), Box::new(PendingReader));
+        let mut events = connection.state.events.subscribe();
+        connection
+            .on_notification(crate::rpc::Notification {
+                method: notification::ITEM_COMPLETED.into(),
+                params: json!({
+                    "threadId": "thread",
+                    "turnId": "turn-9",
+                    "item": {"type": "agentMessage", "id": "agent-1", "text": "final"},
+                }),
+            })
+            .await;
+        let mut committed = None;
+        while let Ok(event) = events.try_recv() {
+            if let SourceEvent::HistoryBatch { messages, .. } = event {
+                committed = messages.into_iter().next();
+            }
+        }
+        let committed = committed.expect("committed agent message");
+        assert_eq!(committed.role, "assistant");
+        assert_eq!(committed.origin_attempt.as_deref(), Some("turn-9"));
+
+        // A user message is not a live attempt and stays unassociated.
+        connection
+            .on_notification(crate::rpc::Notification {
+                method: notification::ITEM_COMPLETED.into(),
+                params: json!({
+                    "threadId": "thread",
+                    "turnId": "turn-9",
+                    "item": {
+                        "type": "userMessage",
+                        "id": "user-1",
+                        "content": [{"type": "text", "text": "hi"}],
+                    },
+                }),
+            })
+            .await;
+        let mut user = None;
+        while let Ok(event) = events.try_recv() {
+            if let SourceEvent::HistoryBatch { messages, .. } = event {
+                user = messages.into_iter().next();
+            }
+        }
+        assert_eq!(user.expect("user message").origin_attempt, None);
     }
 }

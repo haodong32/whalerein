@@ -199,7 +199,6 @@ export interface SourceControl {
   status: SourceControlStatus | null;
   remoteEnabled: boolean;
   canToggle: boolean;
-  readOnly?: boolean;
   detail: string | null;
   agentId: string | null;
   profile: string | null;
@@ -260,19 +259,6 @@ export interface PairingStatus {
   detail: string | null;
 }
 
-export type CodexClient = 'cli' | 'desktop';
-
-export type CodexConnection =
-  | { state: 'connected'; sources: SourceControl[] }
-  | {
-      state: 'setup';
-      running: boolean;
-      automatic: boolean;
-      cliCommand: string;
-      desktopCommand: string | null;
-      serverCommand: string | null;
-    };
-
 /**
  * Window-facing Hub operations. Keep the native and fixture bridges on this
  * contract so a browser scenario exercises the same calls as the tray window.
@@ -299,7 +285,6 @@ export interface HubBridge {
   signInStatus(): Promise<SignInView>;
   signOutCloud(): Promise<void>;
   confirmNative(title: string, message: string): Promise<boolean>;
-  onConnectCodex(connect: (id: string) => void): Promise<() => void>;
   onStateChanged(refresh: () => void): Promise<() => void>;
   openAdvancedWindow(): Promise<void>;
   exportDiagnostics(): Promise<boolean>;
@@ -307,8 +292,6 @@ export interface HubBridge {
   openExternalUrl(url: string): Promise<void>;
   listSources(): Promise<SourceControl[]>;
   applyDshAppServer(id: string): Promise<DshAppServerSetup>;
-  connectCodex(id: string): Promise<CodexConnection>;
-  restartCodexClient(id: string, client: CodexClient): Promise<void>;
   setSourceRemoteEnabled(id: string, enabled: boolean): Promise<SourceControl[]>;
   beginStandalonePairing(): Promise<PairingInfo>;
   cancelStandalonePairing(): Promise<void>;

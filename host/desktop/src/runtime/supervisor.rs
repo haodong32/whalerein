@@ -14,7 +14,7 @@ use tokio::sync::{watch, Notify};
 use tokio::task::{AbortHandle, JoinSet};
 use whalerein_hub::observe::metrics::HubMetrics;
 use whalerein_hub::observe::{Diagnostics, ErrorLayer};
-use whalerein_hub::{CatalogInstance, Hub, InstallState, OperationKind};
+use whalerein_hub::{CatalogInstance, DiscoveredSource, Hub, InstallState, OperationKind};
 
 const TICK: Duration = Duration::from_secs(2);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
@@ -183,14 +183,20 @@ async fn reconcile(
 ) -> Option<Vec<CatalogInstance>> {
     let discovered = hub.discover().await.ok()?;
     let catalog = hub.owner_catalog().ok()?;
+    let checked: HashSet<&str> = catalog
+        .iter()
+        .filter(|instance| instance.checked)
+        .map(|instance| instance.public_id.as_str())
+        .collect();
 
     let mut candidates: HashMap<String, Vec<_>> = HashMap::new();
     for source in &discovered {
-        if !source.candidate.live || source.candidate.install != InstallState::Installed {
-            continue;
-        }
-        if let Some(agent_id) = hub.agent_for_source(source) {
-            candidates.entry(agent_id).or_default().push(source);
+        let agent_id = hub.agent_for_source(source);
+        if reconcile_candidate(source, agent_id.as_deref(), &checked) {
+            // `reconcile_candidate` only passes when the Agent id is present.
+            if let Some(agent_id) = agent_id {
+                candidates.entry(agent_id).or_default().push(source);
+            }
         }
     }
 
@@ -247,9 +253,95 @@ async fn reconcile(
     Some(catalog)
 }
 
+/// Whether discovery offers a source the supervisor may attach.
+///
+/// A source that is already live is always reconciled so a newly discovered
+/// running Agent registers itself. A source whose adapter owns a managed
+/// runtime (`can_start`) is reconciled only while the owner has enabled it:
+/// the supervisor must never lazily start a child process for an Agent the
+/// owner did not turn on, but it must re-attach a checked Agent after a Hub
+/// restart or after its child exited.
+fn reconcile_candidate(
+    source: &DiscoveredSource,
+    agent_id: Option<&str>,
+    checked: &HashSet<&str>,
+) -> bool {
+    if source.candidate.install != InstallState::Installed {
+        return false;
+    }
+    source.candidate.live || (source.can_start && agent_id.is_some_and(|id| checked.contains(id)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn discovered(live: bool, can_start: bool, install: InstallState) -> DiscoveredSource {
+        DiscoveredSource {
+            product_key: "synthetic".to_string(),
+            can_start,
+            candidate: whalerein_hub::AgentCandidate {
+                product: "synthetic".to_string(),
+                agent_key: "agent-a".to_string(),
+                profile: "web".to_string(),
+                locator: None,
+                display_hint: "Synthetic".to_string(),
+                instance_id: None,
+                registration_key: "registration-a".to_string(),
+                label: "Synthetic · web".to_string(),
+                endpoint: whalerein_hub::EndpointRef {
+                    fingerprint: "fingerprint-a".to_string(),
+                    descriptor: String::new(),
+                },
+                store: whalerein_hub::StoreKind::Isolated,
+                install,
+                live,
+            },
+        }
+    }
+
+    #[test]
+    fn reconcile_candidates_require_liveness_or_a_checked_startable_agent() {
+        let checked: HashSet<&str> = ["public-a"].into_iter().collect();
+        let unchecked: HashSet<&str> = HashSet::new();
+
+        // A live source registers itself even before the owner enables it.
+        assert!(reconcile_candidate(
+            &discovered(true, false, InstallState::Installed),
+            Some("public-a"),
+            &unchecked
+        ));
+
+        // A managed runtime is never lazily started for an unchecked Agent.
+        assert!(!reconcile_candidate(
+            &discovered(false, true, InstallState::Installed),
+            Some("public-a"),
+            &unchecked
+        ));
+        assert!(!reconcile_candidate(
+            &discovered(false, true, InstallState::Installed),
+            None,
+            &checked
+        ));
+        // A checked Agent is re-attached after a Hub restart or child exit.
+        assert!(reconcile_candidate(
+            &discovered(false, true, InstallState::Installed),
+            Some("public-a"),
+            &checked
+        ));
+
+        // Passive sources and non-installed candidates never qualify.
+        assert!(!reconcile_candidate(
+            &discovered(false, false, InstallState::Installed),
+            Some("public-a"),
+            &checked
+        ));
+        assert!(!reconcile_candidate(
+            &discovered(true, true, InstallState::NotInstalled),
+            Some("public-a"),
+            &checked
+        ));
+    }
 
     #[tokio::test]
     async fn shared_agent_inventory_populates_and_refreshes_without_a_client_query() {
@@ -435,5 +527,104 @@ mod reporter_tests {
             "{}",
             metrics.render_prometheus()
         );
+    }
+
+    /// Synthetic adapter reporting a non-live candidate whose runtime the
+    /// adapter itself starts on attach, counting those attaches.
+    struct CountingStartAdapter {
+        inner: Arc<SyntheticAdapter>,
+        attach_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CountingStartAdapter {
+        fn attach_calls(&self) -> usize {
+            self.attach_calls.load(std::sync::atomic::Ordering::Acquire)
+        }
+    }
+
+    #[async_trait]
+    impl AgentAdapter for CountingStartAdapter {
+        fn product_key(&self) -> &'static str {
+            "synthetic"
+        }
+
+        async fn discover(&self) -> Result<Vec<AgentCandidate>, AdapterError> {
+            let mut candidates = self.inner.discover().await?;
+            for candidate in &mut candidates {
+                // The runtime starts on attach, never during discovery.
+                candidate.live = false;
+            }
+            Ok(candidates)
+        }
+
+        fn can_start(&self, _candidate: &AgentCandidate) -> bool {
+            true
+        }
+
+        async fn attach(
+            &self,
+            candidate: &AgentCandidate,
+        ) -> Result<AttachedInstance, AdapterError> {
+            self.attach_calls
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            self.inner.attach(candidate).await
+        }
+    }
+
+    #[tokio::test]
+    async fn supervisor_starts_a_restartable_agent_only_while_it_is_checked() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let hub = Hub::open(HubConfig::new(directory.path())).expect("open hub");
+        hub.set_authority(
+            AuthorityId::standalone("supervisor-start-test").expect("authority"),
+            ServiceMode::Standalone,
+        )
+        .expect("authority");
+        let adapter = Arc::new(CountingStartAdapter {
+            inner: Arc::new(SyntheticAdapter::new(vec![SyntheticInstanceSpec::new(
+                "reg-a",
+                "Instance A",
+                "fp-a",
+                StoreKind::Isolated,
+            )])),
+            attach_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        hub.register_adapter(adapter.clone()).expect("adapter");
+        let source = hub.discover().await.expect("discovery").remove(0);
+        assert!(!source.candidate.live);
+        assert!(source.can_start);
+
+        // Register the Agent once, then release the live incarnation so the
+        // supervisor has to decide whether to start it again.
+        let registered = hub.attach(&source).await.expect("first attach");
+        hub.set_checked(&registered.public_id, false)
+            .expect("unchecked");
+        hub.mark_offline(&registered.public_id).expect("offline");
+        assert!(!hub.has_source_incarnation(&registered.public_id, &source));
+
+        let diagnostics = Arc::new(Diagnostics::new());
+        let metrics = Arc::new(HubMetrics::new());
+        let mut backoff = std::collections::HashMap::new();
+        let mut misses = std::collections::HashMap::new();
+        let calls_before = adapter.attach_calls();
+
+        // Unchecked: reconcile must not spawn a child process.
+        let _ = super::reconcile(&hub, &diagnostics, &metrics, &mut backoff, &mut misses).await;
+        assert_eq!(
+            adapter.attach_calls(),
+            calls_before,
+            "an unchecked restartable Agent must not be started"
+        );
+
+        // Checked: a Hub restart (or a child exit) re-attaches it.
+        hub.set_checked(&registered.public_id, true)
+            .expect("checked");
+        let _ = super::reconcile(&hub, &diagnostics, &metrics, &mut backoff, &mut misses).await;
+        assert_eq!(
+            adapter.attach_calls(),
+            calls_before + 1,
+            "a checked restartable Agent must be re-attached"
+        );
+        assert!(hub.has_source_incarnation(&registered.public_id, &source));
     }
 }

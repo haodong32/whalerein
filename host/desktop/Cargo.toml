@@ -53,9 +53,7 @@ tauri-plugin-notification = "2"
 tauri-plugin-single-instance = "2"
 tokio = { workspace = true, features = ["macros", "process", "rt", "sync", "time"] }
 
-
+# macOS-only: `gui_path` captures the login-shell PATH into an unlinked temp
+# file while hydrating `PATH` for a Finder/launchd-launched app.
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2 = { version = "0.6", default-features = false, features = ["std"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSRunningApplication"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSString", "NSURL"] }
 tempfile = { workspace = true }

@@ -248,50 +248,42 @@ the Settings error state (an interactive launch opens Settings while autostart
 stays in the tray). Recovery choices are documented in the
 [Hub application README](../../host/desktop/README.md#damaged-state-and-startup-errors).
 
-Hub discovers and connects to existing Agent endpoints. Enabling sharing
-does not launch Agent instances. The selected DSH profile owns its lifecycle,
-including loading the App Server at startup.
+Hub discovers Agent profiles, but enabling sharing does not launch every Agent
+instance. The selected DSH profile owns its lifecycle, including loading its
+App Server at startup; enabling a DSH Agent only attaches to the endpoint the
+profile already exposes.
 
-### Shared local Codex App Server
+### Local Codex App Server
 
-Hub discovers the current Codex profile's private Unix socket without checking
-which client is installed or running. By default it checks
-`~/.codex/app-server-control/app-server-control.sock` (or the equivalent
-under `CODEX_HOME`). `WHALEREIN_CODEX_SOCKET` selects an absolute custom
-socket for Hub. The previous `WHALEREIN_CODEX_DESKTOP_SOCKET` setting remains
-a fallback. App Server must report the same local Codex profile on
-initialization. Existing Agent IDs and display names remain durable.
+Codex has no shared daemon requirement. Hub uses the user's own profile
+(`$CODEX_HOME`, falling back to `$HOME/.codex`) and, when the owner turns the
+Codex switch on, lazily starts its own private
+`codex app-server --listen stdio://` child with that home. The child belongs to
+the Hub connection (`kill_on_drop`): turning the switch off releases the live
+connection and reaps the process, a child that exits makes the connection
+closed and the runtime supervisor attaches a fresh one for an enabled Agent,
+and quitting Hub leaves no child behind. Nothing is started before the switch
+is enabled.
 
-In Hub Settings, **Connect Codex** checks the socket and shares the source
-if it is already available. For the standard socket on macOS, inline
-setup offers an owner-triggered Desktop restart or a new Codex CLI terminal.
-The confirmed action prepares the daemon with Codex's idempotent native
-command. Desktop receives a normal quit request before reopening with the
-shared endpoint. An existing terminal CLI must be closed by the owner.
-Hub connects and shares only after the requested socket is available.
-For custom sockets, the inline setup provides manual commands.
+Hub Settings shows Codex exactly like DSH: a normal remote-control switch with
+no setup wizard. A missing or too-old `codex` binary reports the install state;
+a profile that exists but is not signed in reports a prompt to run
+`codex login` or sign in to Codex Desktop. Existing Agent IDs and display names
+remain durable because the profile identity is derived from the Codex home,
+which is stable across the first login.
 
-Start App Server independently of Hub, then open whichever Codex client you
-normally use. Both clients can use the same private socket:
+Reads never resume a thread: session inventory and history use
+`thread/list`/`thread/read`/`thread/turns/list`, so the child never takes over a
+thread Codex Desktop or the Codex CLI is using over the same profile. Writes
+(send, interrupt, model selection, fork) resume the thread on demand and rely
+on the protocol's own busy rejection instead of inspecting private rollout
+files. Approvals and questions on this private child were triggered by Hub
+turns, so the Hub answers them without cross-client ownership filtering.
 
-- **Codex CLI:** point the terminal client at the profile's socket.
-
-  ```sh
-  socket="${CODEX_HOME:-$HOME/.codex}/app-server-control/app-server-control.sock"
-  codex --remote "unix://$socket"
-  ```
-- **Codex Desktop on macOS:** after quitting all existing Desktop processes,
-  use the experimental socket override:
-
-  ```sh
-  socket="$HOME/.codex/app-server-control/app-server-control.sock"
-  open --env "CODEX_APP_SERVER_WS_URL=ws+unix://${socket}:/rpc" '/Applications/ChatGPT.app'
-  ```
-
-Background discovery never launches the server or either client. A missing
-or unreachable socket leaves the source offline. Owner sharing grants paired devices access to
-history and live observation. Turn submission, control, and approvals remain
-with the native clients.
+An explicitly configured external `unix:`, `ws://` or `stdio:` App Server
+remains an advanced owner configuration with its account pin and user-private
+socket checks. See the [Codex App Server adapter](../codex-app-server.md) for
+the protocol surface, settlement ordering and known gaps.
 
 ## Relay transport
 
