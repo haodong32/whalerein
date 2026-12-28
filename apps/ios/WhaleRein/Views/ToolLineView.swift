@@ -200,7 +200,9 @@ struct ToolLine: View {
 
     static func isQuestionTool(name: String, hasPromptQuestions: Bool) -> Bool {
         let lower = name.lowercased()
-        if lower.hasPrefix("mcp:") && !hasPromptQuestions {
+        if (lower.hasPrefix("mcp:") || lower.hasPrefix("dynamic:") || lower.hasPrefix("collab:"))
+            && !hasPromptQuestions
+        {
             return false
         }
         return lower.contains("question") || lower.contains("ask_user")
@@ -242,6 +244,8 @@ struct ToolLine: View {
 
     static func semanticIconName(for name: String) -> String {
         let lower = name.lowercased()
+        if lower.hasPrefix("collab:") { return "person.2" }
+        if lower == "imageview" || lower == "imagegeneration" { return "photo" }
         if lower.contains("bash") || lower.contains("command") || lower.contains("shell") || lower.contains("exec") || lower.contains("terminal") {
             return "terminal"
         }
