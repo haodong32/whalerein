@@ -847,7 +847,14 @@ impl Core {
         if self.connections.running(host_id).is_none()
             && self.instance.as_ref().is_some_and(|i| i.cloud.is_some())
         {
-            let _ = self.refresh_cloud_host_route(host_id).await;
+            // The data plane never waits for the control plane. A persisted
+            // profile with a dialable route connects immediately and lets the
+            // background directory reconciliation (`reconcile_directory_routes`)
+            // correct it; only a profile with no route at all needs a
+            // synchronous Central lookup before its first dial.
+            if !self.has_cached_access_route() {
+                let _ = self.refresh_cloud_host_route(host_id).await;
+            }
             let core = self.clone();
             tokio::spawn(async move {
                 let _ = core.probe_and_report_node_quality(false).await;
@@ -855,6 +862,18 @@ impl Core {
         }
         let regional = self.cloud_transport().await?;
         self.host_connection_with(host_id, regional).await
+    }
+
+    /// Whether the persisted profile can dial Access without a Central lookup.
+    ///
+    /// An explicit WebSocket endpoint or any persisted Access origin is a route
+    /// to dial. Only a fresh Cloud profile that has not learned its Access
+    /// origin yet must ask the directory synchronously before connecting.
+    fn has_cached_access_route(&self) -> bool {
+        let Some(config) = self.current_config() else {
+            return false;
+        };
+        self.ws_override().is_some() || config.ws_url.is_some() || !config.access_url.is_empty()
     }
 
     /// Open the connection with the already-resolved regional authority.

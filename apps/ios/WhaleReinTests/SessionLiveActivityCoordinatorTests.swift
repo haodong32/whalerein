@@ -362,12 +362,15 @@ final class SessionLiveActivityCoordinatorTests: XCTestCase {
         XCTAssertTrue(activeIds.isEmpty)
     }
 
-    func testClearedProjectionEndsTrackedActivityGracefully() async throws {
+    func testClearedProjectionEndsTrackedActivityImmediately() async throws {
         await coordinator.apply(projection: running(), hidesTitleOnLockScreen: false)
         await coordinator.apply(projection: nil, hidesTitleOnLockScreen: false)
 
         let end = try XCTUnwrap(provider.ends.last)
-        XCTAssertFalse(end.immediate)
+        XCTAssertTrue(
+            end.immediate,
+            "clearing projection must not leave a running card in a 5-minute dismissal window"
+        )
         XCTAssertNil(coordinator.currentSessionKey)
     }
 
@@ -910,6 +913,129 @@ final class SessionLiveActivityCoordinatorTests: XCTestCase {
         XCTAssertFalse(text.contains(token))
         XCTAssertFalse(text.contains("feedface"))
         XCTAssertFalse(text.contains("0123456789abcdef0123456789abcdef"))
+    }
+
+    func testAdoptsExistingSystemActivityAndClearsDuplicates() async {
+        let proj = running()
+        provider.seedSystemActivity(LiveActivityRecord(
+            id: "stale-orphan",
+            hostId: proj.session.hostId,
+            sessionId: proj.session.sessionId,
+            routeKey: proj.routeKey,
+            hidesTitleOnLockScreen: false,
+            isActive: true,
+            contentState: SessionActivityContentState(
+                phase: .running,
+                pendingCount: 0,
+                updatedAt: 100
+            )
+        ))
+        provider.seedSystemActivity(LiveActivityRecord(
+            id: "push-to-start-card",
+            hostId: proj.session.hostId,
+            sessionId: proj.session.sessionId,
+            routeKey: proj.routeKey,
+            hidesTitleOnLockScreen: false,
+            isActive: true,
+            contentState: SessionActivityContentState(
+                phase: .running,
+                pendingCount: 0,
+                updatedAt: 200
+            )
+        ))
+
+        await coordinator.apply(
+            projection: proj,
+            hidesTitleOnLockScreen: false,
+            remotePushEligible: true
+        )
+
+        XCTAssertTrue(
+            provider.startRequests.isEmpty,
+            "must adopt the existing OS card instead of starting a duplicate"
+        )
+        XCTAssertEqual(provider.ends.map(\.id), ["stale-orphan"])
+        XCTAssertEqual(provider.ends.first?.dismissal, .immediate)
+        let activeIds = await provider.activeActivityIds()
+        XCTAssertEqual(activeIds, ["push-to-start-card"])
+    }
+
+    func testTerminalProjectionEndsAdoptedSystemActivityWithoutStartingNewCard() async {
+        let completed = NotificationTestSupport.projection(phase: .completed)
+        provider.seedSystemActivity(LiveActivityRecord(
+            id: "surviving-card",
+            hostId: completed.session.hostId,
+            sessionId: completed.session.sessionId,
+            routeKey: completed.routeKey,
+            hidesTitleOnLockScreen: false,
+            isActive: true,
+            contentState: SessionActivityContentState(
+                phase: .running,
+                pendingCount: 0,
+                updatedAt: 100
+            )
+        ))
+
+        await coordinator.apply(projection: completed, hidesTitleOnLockScreen: false)
+
+        XCTAssertTrue(provider.startRequests.isEmpty)
+        XCTAssertEqual(provider.ends.map(\.id), ["surviving-card"])
+        XCTAssertEqual(provider.ends.first?.state?.phase, .completed)
+    }
+
+    func testTerminalElapsedFormatterFreezesCompletedAndFailedDurations() {
+        let start = Date(timeIntervalSince1970: 1_000)
+        XCTAssertNil(
+            SessionActivityElapsedFormatter.frozenText(
+                phase: .running,
+                startedAt: start,
+                updatedAtUnixSeconds: 1_062
+            )
+        )
+        XCTAssertEqual(
+            SessionActivityElapsedFormatter.frozenText(
+                phase: .completed,
+                startedAt: start,
+                updatedAtUnixSeconds: 1_062
+            ),
+            "1:02"
+        )
+        XCTAssertEqual(
+            SessionActivityElapsedFormatter.frozenText(
+                phase: .failed,
+                startedAt: start,
+                updatedAtUnixSeconds: 1_000 + 3_665
+            ),
+            "1:01:05"
+        )
+    }
+
+    func testForegroundSwipeAwayDoesNotBlockNextSessionOrNewActivation() async {
+        await coordinator.apply(projection: running(sessionId: "s1", startedAtUnixMs: 1_000), hidesTitleOnLockScreen: false)
+        XCTAssertEqual(provider.startRequests.count, 1)
+
+        // User swipes away the card while app stays in foreground.
+        provider.simulateSystemDismissAll()
+
+        // Same activation must stay dismissed.
+        await coordinator.apply(projection: running(sessionId: "s1", startedAtUnixMs: 1_000), hidesTitleOnLockScreen: false)
+        XCTAssertEqual(provider.startRequests.count, 1)
+
+        // Switching to a different running session starts immediately without needing a second projection.
+        await coordinator.apply(projection: running(sessionId: "s2", startedAtUnixMs: 2_000), hidesTitleOnLockScreen: false)
+        XCTAssertEqual(provider.startRequests.count, 2)
+        XCTAssertEqual(provider.startRequests.last?.sessionId, "s2")
+    }
+
+    func testNewActivationForSameSessionReplacesOldCardWithFreshStartTime() async {
+        await coordinator.apply(projection: running(sessionId: "s1", startedAtUnixMs: 1_000), hidesTitleOnLockScreen: false)
+        XCTAssertEqual(provider.startRequests.count, 1)
+
+        // Reconnect skipped the previous turn's terminal phase and landed on a fresh turn.
+        await coordinator.apply(projection: running(sessionId: "s1", startedAtUnixMs: 5_000), hidesTitleOnLockScreen: false)
+        XCTAssertEqual(provider.ends.map(\.id), ["activity-1"])
+        XCTAssertEqual(provider.ends.first?.dismissal, .immediate)
+        XCTAssertEqual(provider.startRequests.count, 2)
     }
 
     private func waitUntil(

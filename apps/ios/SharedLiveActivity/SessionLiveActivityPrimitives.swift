@@ -80,6 +80,27 @@ struct SessionActivityElapsedText: View {
     }
 }
 
+/// Formats frozen elapsed durations for terminal Live Activity phases
+/// (`completed` / `failed`) so the timer stops instead of counting upward
+/// through the Lock Screen dismissal window.
+enum SessionActivityElapsedFormatter {
+    static func frozenText(
+        phase: SessionActivityPhaseValue,
+        startedAt: Date,
+        updatedAtUnixSeconds: TimeInterval
+    ) -> String? {
+        guard phase == .completed || phase == .failed else { return nil }
+        let seconds = max(0, Int((updatedAtUnixSeconds - startedAt.timeIntervalSince1970).rounded()))
+        let hours = seconds / 3600
+        let minutes = (seconds % 3600) / 60
+        let remainingSeconds = seconds % 60
+        if hours > 0 {
+            return String(format: "%d:%02d:%02d", hours, minutes, remainingSeconds)
+        }
+        return String(format: "%d:%02d", minutes, remainingSeconds)
+    }
+}
+
 /// Hairline native accent bar at the bottom of the card: gives visual weight
 /// and phase recognition without introducing web-style boxed borders.
 struct SessionActivityAccentTrack: View {

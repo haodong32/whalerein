@@ -158,6 +158,57 @@ async fn offline_cache_search_without_matches_is_empty_not_a_transport_error() {
     assert!(!empty.complete);
 }
 
+// SESS-03c
+//
+// The public projection keeps the documented CLI cache fallback, but the
+// app-state list path reads strictly: it has already painted the cached rows
+// itself and needs the real failure. A synthetic `source: "cache"` success set
+// `showing_cached` with no error, which the list policy read as a permanent
+// "connecting" state; a filtered fallback could also paint zero rows while the
+// cache still held sessions.
+#[tokio::test]
+async fn a_strict_page_read_reports_the_host_failure_that_the_cli_projection_still_caches() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let client = paired(&access, &dir).await;
+    assert_eq!(client.sessions("host-1").await.unwrap().sessions.len(), 1);
+    access.host.lock().unwrap().host_online = false;
+
+    let error = client
+        .sessions_page_remote(&crate::api::SessionListRequest::first_page("host-1"))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, CoreError::HostOffline), "{error:?}");
+    assert_eq!(error.code(), "host_offline");
+
+    // The public (CLI) projection is unchanged.
+    let cached = client.sessions("host-1").await.unwrap();
+    assert_eq!(cached.source, "cache");
+    assert!(!cached.complete);
+    assert_eq!(cached.sessions[0].session_id, "session-1");
+}
+
+// SESS-03d
+//
+// End to end through the live app-state backend: the controller sees the Host
+// failure, which is what lets the session list keep its cached rows in
+// `Content` while reporting the refresh error instead of stalling forever.
+#[tokio::test]
+async fn the_live_session_page_read_surfaces_a_host_failure() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let client = paired(&access, &dir).await;
+    assert_eq!(client.sessions("host-1").await.unwrap().sessions.len(), 1);
+    access.host.lock().unwrap().host_online = false;
+
+    let backend = crate::app_state::live_backend(Arc::new(client));
+    let error = backend
+        .load_session_page(&crate::api::SessionListRequest::first_page("host-1"))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, CoreError::HostOffline), "{error:?}");
+}
+
 // SESS-04
 #[tokio::test]
 async fn a_remote_session_list_replaces_removed_entries_in_the_cache() {

@@ -718,6 +718,14 @@ pub struct ShellSnapshot {
     /// snapshot never raises the same reminder twice. Bounded to 32 entries.
     #[serde(default)]
     pub session_alerts: Vec<super::SessionAlertEvent>,
+    /// Single focused session activity projected across the whole shell.
+    ///
+    /// Unlike `ConversationSnapshot.activity`, this projection survives closing
+    /// the conversation and continues tracking the active session from the
+    /// session list until it reaches a terminal phase, another active session
+    /// takes focus, or the owning Host/identity is cleared.
+    #[serde(default)]
+    pub active_activity: Option<super::ActivityProjection>,
 }
 
 /// One journaled operation projected for recovery.

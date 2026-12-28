@@ -7,7 +7,7 @@
 //! stable while one turn moves between `running` and its attention phases.
 
 use crate::app_state::snapshot::{
-    ActivityProjection, SessionActivityPhase, SessionAlertEvent, SessionRef,
+    ActivityProjection, SessionActivityPhase, SessionAlertEvent, SessionRef, SessionStatus,
 };
 use crate::app_state::stores::conversation::ActivityInputs;
 use crate::app_state::stores::AppState;
@@ -78,6 +78,11 @@ pub(crate) struct ActivityTracker {
     started_at_unix_ms: i64,
     updated_at_unix_ms: i64,
     pending_count: u32,
+    /// `SessionListStore::data_generation()` observed when the tracked session
+    /// was last reconciled. Closing the conversation ignores stale session-list
+    /// rows (and local UI bumps like `begin_load`/filters) until authoritative
+    /// backend row data lands.
+    session_list_data_generation: u64,
     /// Monotone sequence that keeps alert event ids unique per identity.
     next_event_sequence: u64,
 }
@@ -91,6 +96,7 @@ impl ActivityTracker {
         self.started_at_unix_ms = 0;
         self.updated_at_unix_ms = 0;
         self.pending_count = 0;
+        self.session_list_data_generation = 0;
     }
 
     /// Drop the focus when its Host was removed from this identity.
@@ -119,17 +125,133 @@ impl AppState {
     /// so a read-only shell observes the same projection a transition would
     /// publish.
     pub(crate) fn reconcile_activity(&mut self, now_unix_ms: i64) {
-        let Some(session) = self.conversation.session().cloned() else {
-            self.activity.clear_focus();
+        let open_inputs = self.conversation.session().cloned().and_then(|session| {
+            self.conversation
+                .activity_inputs()
+                .map(|inputs| (session, inputs))
+        });
+
+        let Some((session, inputs)) = open_inputs else {
             self.conversation.set_activity(None);
+            self.reconcile_tracked_from_session_list(now_unix_ms);
             return;
         };
-        let Some(inputs) = self.conversation.activity_inputs() else {
-            self.activity.clear_focus();
-            self.conversation.set_activity(None);
+
+        let conv_projection = self.project_activity(&session, inputs, now_unix_ms);
+        self.conversation
+            .set_activity(Some(conv_projection.clone()));
+
+        let keep_running_tracked = self.activity.session.as_ref().is_some_and(|tracked| {
+            tracked != &session
+                && self
+                    .activity
+                    .phase
+                    .is_some_and(|phase| !phase.is_terminal())
+                && inputs.phase.is_terminal()
+        });
+        if keep_running_tracked {
+            self.reconcile_tracked_from_session_list(now_unix_ms);
+            return;
+        }
+
+        self.commit_tracked_activity(
+            session,
+            inputs,
+            conv_projection,
+            self.session_list.data_generation(),
+            now_unix_ms,
+        );
+    }
+
+    /// Continue tracking the previously focused session after the conversation
+    /// closes (or while viewing a different, already-terminal conversation),
+    /// deriving updates from fresh authoritative `session_list` updates.
+    fn reconcile_tracked_from_session_list(&mut self, now_unix_ms: i64) {
+        let Some(tracked) = self.activity.session.clone() else {
+            self.shell.set_active_activity(None);
             return;
         };
-        let projection = self.project_activity(&session, inputs, now_unix_ms);
+        if self.shell.host(&tracked.host_id).is_none() {
+            self.activity.clear_focus();
+            self.shell.set_active_activity(None);
+            return;
+        }
+
+        let current_list_gen = self.session_list.data_generation();
+        let previous_phase = self.activity.phase;
+        let list_updated = current_list_gen > self.activity.session_list_data_generation;
+
+        let Some(row) = self.session_list.row(&tracked.host_id, &tracked.session_id) else {
+            if self.shell.active_activity().is_none() {
+                self.activity.clear_focus();
+            }
+            return;
+        };
+
+        if row.archived {
+            self.activity.clear_focus();
+            self.shell.set_active_activity(None);
+            return;
+        }
+
+        let derived_inputs = match row.status {
+            SessionStatus::NeedsConfirmation => Some(ActivityInputs {
+                phase: if previous_phase == Some(SessionActivityPhase::AwaitingQuestion) {
+                    SessionActivityPhase::AwaitingQuestion
+                } else {
+                    SessionActivityPhase::AwaitingApproval
+                },
+                pending_count: self.activity.pending_count.max(1),
+            }),
+            SessionStatus::Running => Some(ActivityInputs {
+                phase: SessionActivityPhase::Running,
+                pending_count: 0,
+            }),
+            SessionStatus::Queued | SessionStatus::Unread | SessionStatus::Idle => {
+                if row.running {
+                    Some(ActivityInputs {
+                        phase: SessionActivityPhase::Running,
+                        pending_count: 0,
+                    })
+                } else if list_updated {
+                    match previous_phase {
+                        Some(phase) if phase.is_terminal() => Some(ActivityInputs {
+                            phase,
+                            pending_count: 0,
+                        }),
+                        Some(_) => Some(ActivityInputs {
+                            phase: SessionActivityPhase::Completed,
+                            pending_count: 0,
+                        }),
+                        None => None,
+                    }
+                } else {
+                    previous_phase.map(|phase| ActivityInputs {
+                        phase,
+                        pending_count: self.activity.pending_count,
+                    })
+                }
+            }
+        };
+
+        let Some(inputs) = derived_inputs else {
+            self.activity.clear_focus();
+            self.shell.set_active_activity(None);
+            return;
+        };
+
+        let projection = self.project_activity(&tracked, inputs, now_unix_ms);
+        self.commit_tracked_activity(tracked, inputs, projection, current_list_gen, now_unix_ms);
+    }
+
+    fn commit_tracked_activity(
+        &mut self,
+        session: SessionRef,
+        inputs: ActivityInputs,
+        projection: ActivityProjection,
+        session_list_data_generation: u64,
+        now_unix_ms: i64,
+    ) {
         let started_at_unix_ms = projection.started_at_unix_ms;
         let updated_at_unix_ms = projection.updated_at_unix_ms;
         let same_session = self.activity.session.as_ref() == Some(&session);
@@ -139,12 +261,13 @@ impl AppState {
         {
             self.push_session_alert(&projection, now_unix_ms);
         }
-        self.conversation.set_activity(Some(projection));
+        self.shell.set_active_activity(Some(projection));
         self.activity.session = Some(session);
         self.activity.phase = Some(inputs.phase);
         self.activity.started_at_unix_ms = started_at_unix_ms;
         self.activity.updated_at_unix_ms = updated_at_unix_ms;
         self.activity.pending_count = inputs.pending_count;
+        self.activity.session_list_data_generation = session_list_data_generation;
     }
 
     /// Build the projection for one session and phase input, resolving display
@@ -704,6 +827,7 @@ mod tests {
             started_at_unix_ms: 1,
             updated_at_unix_ms: 2,
             pending_count: 3,
+            session_list_data_generation: 4,
             next_event_sequence: 9,
         };
         tracker.clear_focus();
@@ -712,6 +836,7 @@ mod tests {
         assert_eq!(tracker.started_at_unix_ms, 0);
         assert_eq!(tracker.updated_at_unix_ms, 0);
         assert_eq!(tracker.pending_count, 0);
+        assert_eq!(tracker.session_list_data_generation, 0);
         assert_eq!(tracker.next_event_sequence, 9);
         tracker.reset();
         assert_eq!(tracker.next_event_sequence, 0);
@@ -725,11 +850,121 @@ mod tests {
             started_at_unix_ms: 1,
             updated_at_unix_ms: 1,
             pending_count: 0,
+            session_list_data_generation: 0,
             next_event_sequence: 0,
         };
         tracker.clear_hosts(&["other".to_owned()]);
         assert!(tracker.session.is_some());
         tracker.clear_hosts(&["host".to_owned()]);
         assert!(tracker.session.is_none());
+    }
+
+    #[test]
+    fn active_activity_survives_conversation_close_and_completes_from_session_list() {
+        let mut state = seeded();
+        state.reconcile_activity(100);
+        assert_eq!(
+            state.shell.active_activity().expect("shell activity").phase,
+            SessionActivityPhase::Running
+        );
+
+        // Closing the conversation clears `conversation.activity`, but keeps
+        // tracking the running session without raising a false alert while
+        // the session list has not updated yet.
+        state.conversation.close();
+        state.reconcile_activity(200);
+        assert!(state.conversation.activity().is_none());
+        let carried = state
+            .shell
+            .active_activity()
+            .expect("carried shell activity");
+        assert_eq!(carried.phase, SessionActivityPhase::Running);
+        assert_eq!(carried.started_at_unix_ms, 100);
+        assert!(state.shell.session_alerts().is_empty());
+
+        // Local UI bumps (such as starting a refresh via `begin_load`) must
+        // not falsely mark the running session as completed before backend
+        // data actually arrives.
+        let load = state.session_list.begin_load("host-1");
+        state.reconcile_activity(250);
+        assert_eq!(
+            state
+                .shell
+                .active_activity()
+                .expect("still running while loading")
+                .phase,
+            SessionActivityPhase::Running
+        );
+        assert!(state.shell.session_alerts().is_empty());
+
+        // A fresh session-list page showing the session is no longer running
+        // transitions `active_activity` to Completed and raises one alert.
+        state.session_list.apply_page(
+            load,
+            "host-1",
+            &SessionList {
+                sessions: vec![summary("session-1", "Release checklist", "/work/whalerein")],
+                source: "remote".to_owned(),
+                complete: true,
+                next_cursor: None,
+                archived_count: 0,
+                workspaces: Vec::new(),
+            },
+            &std::collections::HashMap::new(),
+            &[],
+            false,
+        );
+        state.reconcile_activity(300);
+        let finished = state
+            .shell
+            .active_activity()
+            .expect("completed shell activity");
+        assert_eq!(finished.phase, SessionActivityPhase::Completed);
+        assert_eq!(finished.started_at_unix_ms, 100);
+        assert_eq!(finished.updated_at_unix_ms, 300);
+        assert_eq!(state.shell.session_alerts().len(), 1);
+        assert_eq!(
+            state.shell.session_alerts()[0].phase,
+            SessionActivityPhase::Completed
+        );
+    }
+
+    #[test]
+    fn opening_an_already_finished_session_does_not_clobber_running_shell_activity() {
+        let mut state = seeded();
+        state.reconcile_activity(100);
+        assert_eq!(
+            state
+                .shell
+                .active_activity()
+                .expect("running")
+                .session
+                .session_id,
+            "session-1"
+        );
+
+        let other = SessionRef::new("host-1", "session-2");
+        state.conversation.open(&other);
+        state.conversation.apply_capabilities(None, false);
+        state
+            .conversation
+            .seed_last_turn_phase(Some(SessionActivityPhase::Completed));
+        state.conversation.mark_ready();
+        state.reconcile_activity(200);
+
+        // Conversation projection shows session-2, while shell active_activity
+        // keeps tracking running session-1.
+        assert_eq!(
+            state
+                .conversation
+                .activity()
+                .expect("conv activity")
+                .session
+                .session_id,
+            "session-2"
+        );
+        let shell_activity = state.shell.active_activity().expect("shell activity");
+        assert_eq!(shell_activity.session.session_id, "session-1");
+        assert_eq!(shell_activity.phase, SessionActivityPhase::Running);
     }
 }

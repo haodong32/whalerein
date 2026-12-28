@@ -398,10 +398,11 @@ impl AppController {
             .register_bootstrap_branch(generation, control, false, None);
 
         // Phase 2, data plane: never awaits the control plane. The Host list is
-        // the Phase-1 cache list; route reconciliation still happens inside the
-        // connect path (`Core::host_connection` refreshes a not-running Host's
-        // route before it opens the channel and disconnects a migrated Host), so
-        // no separate controller hook is needed.
+        // the Phase-1 cache list, and the connect path dials the persisted route
+        // immediately instead of fetching it first; the control branch's
+        // directory read is what reconciles a migrated route (retire the stale
+        // handle and redial the new node), so no separate controller hook is
+        // needed.
         let shared = Arc::clone(&self.shared);
         let controller = self.clone();
         let data_scope = scope;
@@ -472,12 +473,6 @@ impl AppController {
         }));
     }
 
-    /// Foreground re-entry.
-    ///
-    /// Publishes nothing and blocks on nothing: it reads the Host list from the
-    /// current snapshot, then restarts Host monitoring and reloads the current
-    /// Host's sessions in the background. Safe when no monitor is running (it
-    /// simply starts one) and when the shell has no Hosts (it is a no-op).
     /// Publish one desired push registration and reconcile the projection.
     pub(super) async fn set_push_registration(
         &self,
@@ -543,38 +538,41 @@ impl AppController {
         }
     }
 
+    /// Foreground re-entry.
+    ///
+    /// Publishes nothing and blocks on nothing: it reads the Host list from the
+    /// current snapshot, then restarts monitoring for the active Host only and
+    /// reloads its sessions in the background. Safe when no monitor is running
+    /// (it simply starts one) and when the shell has no Hosts (it is a no-op).
+    /// The durable push outbox retry also runs in the background so a slow push
+    /// gateway can never delay the data plane.
     pub(super) async fn resume(&self) -> AppResult<()> {
-        let (hosts, target, signed_out_cloud, scope) = {
+        let (target, signed_out_cloud, scope) = {
             let state = self.shared.state.lock().expect("app state");
             let snapshot = state.shell.snapshot();
-            let hosts: Vec<String> = snapshot
+            let known_hosts: Vec<&str> = snapshot
                 .hosts
                 .iter()
-                .map(|host| host.host_id.clone())
+                .map(|host| host.host_id.as_str())
                 .collect();
             let target = snapshot
                 .default_host
                 .clone()
-                .filter(|host| hosts.contains(host))
+                .filter(|host| known_hosts.contains(&host.as_str()))
                 .or_else(|| {
                     snapshot
                         .active_host
                         .clone()
-                        .filter(|host| hosts.contains(host))
+                        .filter(|host| known_hosts.contains(&host.as_str()))
                 })
-                .or_else(|| hosts.first().cloned());
+                .or_else(|| snapshot.hosts.first().map(|host| host.host_id.clone()));
             // A Cloud shell with no retained session has nothing to resume; a
             // foreground entry during the cold-start race must not start a
             // connect the control plane will not authorize.
             let signed_out_cloud = snapshot.service == "whalerein_cloud"
                 && snapshot.cloud.account.is_none()
                 && snapshot.cloud.current_session_id.is_none();
-            (
-                hosts,
-                target,
-                signed_out_cloud,
-                state.scope(AccountScope::Same),
-            )
+            (target, signed_out_cloud, state.scope(AccountScope::Same))
         };
         if signed_out_cloud || target.is_none() {
             return Ok(());
@@ -600,12 +598,19 @@ impl AppController {
             if !shared.resume_is_current(generation) {
                 return;
             }
-            // A durable push-registration sync retries on foreground re-entry.
-            let _ = controller.retry_push_registration().await;
+            // A durable push-registration sync retries on foreground re-entry,
+            // but only in the background: the push journal is control-plane
+            // state and the data plane must never wait on it (same contract as
+            // `network_restored`).
+            let push_controller = controller.clone();
+            tokio::spawn(async move { push_controller.retry_push_registration().await });
             if !shared.resume_is_current(generation) {
                 return;
             }
-            if let Err(error) = controller.start_host_monitor(hosts).await {
+            // Monitor only the Host this resume activates, matching Bootstrap's
+            // data plane. Monitoring every known Host opened an empty
+            // WebSocket to hosted-but-offline Hosts on every foreground entry.
+            if let Err(error) = controller.start_host_monitor(vec![target.clone()]).await {
                 shared.apply_background_access_failure(&scope, &error);
                 return;
             }

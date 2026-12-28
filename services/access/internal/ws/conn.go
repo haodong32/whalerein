@@ -224,6 +224,13 @@ func (c *Conn) run() {
 	if transition && !expired {
 		c.server.registry.publishPresence(c.principal, true)
 	}
+	// A bound Device learns the Host's current presence immediately instead of
+	// inferring liveness from its own Access subscription. The snapshot is
+	// ordered against concurrent Host connect/disconnect transitions by the
+	// registry's presence sequencer.
+	if c.principal.Kind == KindDevice && c.principal.HostID != "" {
+		c.server.registry.sendHostPresenceSnapshot(c)
+	}
 	c.socket.SetReadLimit(int64(c.server.config.MaxFrame))
 	go c.writeLoop()
 	go c.pingLoop()

@@ -496,6 +496,11 @@ final class LocalNotificationCoordinatorTests: XCTestCase {
             ["remote-b"],
             "opening one session clears its remote copy without touching other sessions"
         )
+        XCTAssertEqual(
+            center.badges.last,
+            1,
+            "opening session A must preserve badge count for unread remote session B"
+        )
     }
 
     // MARK: - Redaction

@@ -86,6 +86,23 @@ final class NotificationSettingsModel {
         /// Runtime reaction to a preference write: re-apply the Live Activity
         /// and clear or cancel delivery for the new state.
         var onChange: @MainActor () -> Void
+        var clock: @MainActor () -> Date = Date.init
+    }
+
+    /// Progressive backoff cooldown after each dismissal of the automatic
+    /// notification permission prompt ("Not Now" or swipe-down):
+    /// 24h -> 3 days -> 7 days -> 30 days.
+    static let permissionPromptBackoffIntervals: [TimeInterval] = [
+        24 * 3600,
+        3 * 24 * 3600,
+        7 * 24 * 3600,
+        30 * 24 * 3600,
+    ]
+
+    static func permissionPromptBackoffInterval(forDismissCount count: Int) -> TimeInterval {
+        guard !permissionPromptBackoffIntervals.isEmpty else { return 24 * 3600 }
+        let index = min(max(count - 1, 0), permissionPromptBackoffIntervals.count - 1)
+        return permissionPromptBackoffIntervals[index]
     }
 
     private(set) var state: NotificationSettingsState
@@ -131,23 +148,44 @@ final class NotificationSettingsModel {
         let authorization = await dependencies.authorizationStatus()
         let liveActivitiesEnabled = await dependencies.liveActivitiesSystemEnabled()
         let liveActivitiesSupported = await dependencies.liveActivitiesSupported()
-        state.authorization = Self.authorizationState(from: authorization)
+        let mappedAuthorization = Self.authorizationState(from: authorization)
+        state.authorization = mappedAuthorization
+        if mappedAuthorization != .notDetermined {
+            if !dependencies.preferences.hasRequestedAuthorization {
+                dependencies.preferences.hasRequestedAuthorization = true
+            }
+            showsPermissionPrompt = false
+        }
         state.liveActivitySystem = Self.liveActivitySystemState(
             supported: liveActivitiesSupported,
             enabled: liveActivitiesEnabled
         )
     }
 
-    func dismissPermissionPrompt() {
+    func dismissPermissionPrompt(recordBackoff: Bool = true) {
+        let wasShowing = showsPermissionPrompt
         showsPermissionPrompt = false
+        guard wasShowing,
+              recordBackoff,
+              !dependencies.preferences.hasRequestedAuthorization
+        else { return }
+        let nextCount = dependencies.preferences.permissionPromptDismissCount + 1
+        dependencies.preferences.permissionPromptDismissCount = nextCount
+        let cooldown = Self.permissionPromptBackoffInterval(forDismissCount: nextCount)
+        dependencies.preferences.permissionPromptNextEligibleAt =
+            dependencies.clock().timeIntervalSince1970 + cooldown
     }
 
     /// Called when the user acts on a session (sends an instruction) before the
-    /// OS was ever asked: the prompt may be offered without a cold-launch nag.
+    /// OS was ever asked: the prompt may be offered without a cold-launch nag,
+    /// subject to progressive backoff after each dismissal.
     func offerPermissionPromptIfNeeded() {
         guard dependencies.preferences.alertsEnabled,
-              !dependencies.preferences.hasRequestedAuthorization
+              !dependencies.preferences.hasRequestedAuthorization,
+              state.authorization == .notDetermined
         else { return }
+        let now = dependencies.clock().timeIntervalSince1970
+        guard now >= dependencies.preferences.permissionPromptNextEligibleAt else { return }
         showsPermissionPrompt = true
     }
 
@@ -171,7 +209,9 @@ final class NotificationSettingsModel {
 
     private func setAlertsEnabled(_ enabled: Bool) {
         dependencies.preferences.alertsEnabled = enabled
-        if enabled, !dependencies.preferences.hasRequestedAuthorization {
+        if enabled,
+           !dependencies.preferences.hasRequestedAuthorization,
+           state.authorization == .notDetermined {
             showsPermissionPrompt = true
         } else if !enabled {
             showsPermissionPrompt = false
@@ -200,6 +240,7 @@ final class NotificationSettingsModel {
     }
 
     private func requestAuthorization() {
+        showsPermissionPrompt = false
         Task { @MainActor [weak self] in
             guard let self else { return }
             _ = await self.dependencies.requestAuthorization()
