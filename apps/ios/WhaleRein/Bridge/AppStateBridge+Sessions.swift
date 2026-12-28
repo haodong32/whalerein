@@ -453,10 +453,19 @@ extension AppStateBridge {
 
     /// Core keeps a cached list in `.content` when a refresh fails. The error
     /// still has to be visible beside that list, with retry, rather than being
-    /// hidden behind the success state.
+    /// hidden behind the success state — except when the header badge already
+    /// presents `hostOffline(cached: true)`, where a second inline "Host
+    /// offline" banner would duplicate the same state and flash on fast-fail
+    /// refreshes.
     nonisolated static func inlineSessionListError(_ snapshot: SessionListSnapshot?) -> AppError? {
-        guard let snapshot, snapshot.displayState == .content else { return nil }
-        return snapshot.error
+        guard let snapshot, snapshot.displayState == .content, let error = snapshot.error else {
+            return nil
+        }
+        if error.code == .hostOffline,
+           case .hostOffline(cached: true) = snapshot.connectionPresentation {
+            return nil
+        }
+        return error
     }
 
     /// Core retains the previous Host's rows until the new Host-scoped load

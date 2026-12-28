@@ -212,17 +212,34 @@ final class SystemLifecycleCoordinator {
                 runtime.lastNetworkPathSignature = desired
                 continue
             }
-            guard desired != "unsatisfied",
-                  !runtime.isRevoked,
+            guard !runtime.isRevoked,
                   runtime.isPaired,
                   let bridge = runtime.bridge else {
                 runtime.lastNetworkPathSignature = desired
                 continue
             }
+            if desired == "unsatisfied" {
+                // Airplane mode or total signal loss: immediately move an open
+                // conversation to `.reconnecting` instead of showing a stale
+                // live badge until the next heartbeat timeout. Returning to a
+                // satisfied path dispatches `.networkRestored`, which resumes it.
+                if runtime.conversation != nil {
+                    await bridge.pauseConversation()
+                }
+                runtime.lastNetworkPathSignature = desired
+                continue
+            }
+            // `.networkRestored` wakes any backoff sleep, probes live sockets
+            // with an immediate ping (3s pong budget), and resumes any paused
+            // conversation — without tearing down a healthy WebSocket or
+            // opening empty connections to offline sibling Hosts.
             bridge.dispatchIgnoringFailure(.networkRestored)
-            let hostIds = bridge.hosts.map(\.hostId)
-            if !hostIds.isEmpty {
-                bridge.startHostMonitor(hostIds: hostIds)
+            if !bridge.isHostMonitorActive,
+               let activeHostId = runtime.selectedHostId
+                ?? bridge.shell?.activeHost
+                ?? bridge.shell?.defaultHost
+                ?? bridge.hosts.first?.hostId {
+                bridge.startHostMonitor(hostIds: [activeHostId])
             }
             if runtime.conversation != nil {
                 #if DEBUG

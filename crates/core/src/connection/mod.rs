@@ -1065,7 +1065,9 @@ impl HostConnection {
             input.token,
             input.diagnostics,
         );
-        client = client.with_recycle(recycle_rx);
+        client = client
+            .with_recycle(recycle_rx)
+            .with_connectivity_wake(input.runtime.subscribe_connectivity(&input.host_id));
         if let Some(session) = input.cloud_session {
             client = client.with_cloud_session(session);
         }
@@ -1129,6 +1131,8 @@ impl HostConnection {
                             owner.project_connection_state();
                         }
                         WsConnectionEvent::HostPresence { online } => {
+                            let was_connected =
+                                owner.snapshot().state == ConnectionState::Connected;
                             owner.note_hub_presence(online);
                             // A presence frame never overrides a requested
                             // reconnect, an explicit stop or a revocation; only
@@ -1138,6 +1142,19 @@ impl HostConnection {
                                 ConnectionState::Connected | ConnectionState::Offline
                             ) {
                                 owner.project_connection_state();
+                            }
+                            // Interrupt active conversation/live subscribers
+                            // immediately when the Hub goes offline so an open
+                            // conversation does not stay stuck in `live` until
+                            // a watch timeout, and clear the cached Noise
+                            // channel generation so a restarted Hub gets a
+                            // fresh handshake on the first try when presence
+                            // recovers. The relay socket itself stays open.
+                            if !online {
+                                owner.channel_generation.store(0, Ordering::SeqCst);
+                                if was_connected {
+                                    owner.interrupt_subscribers(|| CoreError::HostOffline);
+                                }
                             }
                         }
                         WsConnectionEvent::Disconnected => {

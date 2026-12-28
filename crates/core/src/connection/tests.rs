@@ -679,6 +679,11 @@ struct PresenceRelay {
 impl PresenceRelay {
     #[allow(clippy::result_large_err)]
     async fn start() -> Self {
+        Self::start_with_host_online(None).await
+    }
+
+    #[allow(clippy::result_large_err)]
+    async fn start_with_host_online(initial_host_online: Option<bool>) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -720,6 +725,14 @@ impl PresenceRelay {
                                     crate::access::ws::WS_SUBPROTOCOL,
                                 ),
                             );
+                            if let Some(online) = initial_host_online {
+                                response.headers_mut().insert(
+                                    "x-whalerein-host-online",
+                                    tokio_tungstenite::tungstenite::http::HeaderValue::from_static(
+                                        if online { "1" } else { "0" },
+                                    ),
+                                );
+                            }
                             Ok::<Response, ErrorResponse>(response)
                         },
                     )
@@ -949,4 +962,193 @@ async fn a_refused_lifecycle_transition_never_publishes_a_live_snapshot() {
     // The terminal epilogue still tells observers the handle is over.
     connection.publish_end_state(ConnectionState::Offline);
     assert_eq!(connection.snapshot().state, ConnectionState::Offline);
+}
+
+#[tokio::test]
+async fn upgrade_offline_host_header_projects_offline_without_flashing_connected() {
+    let relay = PresenceRelay::start_with_host_online(Some(false)).await;
+    let mut settings = WsSettings::parse(&relay.url).expect("settings");
+    settings.ping_interval = Duration::from_secs(60);
+
+    let (global, mut rx) = broadcast::channel(32);
+    let runtime = Arc::new(Runtime::new());
+    let connection = HostConnection::start(
+        ConnectionInput {
+            host_id: "host-1".into(),
+            device_id: "device-1".into(),
+            settings,
+            token: "token".into(),
+            permit_refresh: None,
+            permit_expires_at: None,
+            route_refresh: None,
+            cloud_session: None,
+            runtime: runtime.clone(),
+            diagnostics: Arc::default(),
+            queue_bytes: 64 * 1024,
+        },
+        global,
+    );
+
+    let mut observed = Vec::new();
+    let reached_offline = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let snapshot = rx.recv().await.expect("connection snapshot");
+            observed.push(snapshot.state);
+            if snapshot.state == ConnectionState::Offline {
+                assert!(
+                    snapshot.code.is_none(),
+                    "offline Hub presence must stay non-terminal: {:?}",
+                    snapshot.code
+                );
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(
+        reached_offline.is_ok(),
+        "never reached Offline: {observed:?}"
+    );
+    assert!(
+        !observed.contains(&ConnectionState::Connected),
+        "an offline Hub header must transition Connecting -> Offline without flashing Connected: {observed:?}"
+    );
+    assert!(connection.is_running());
+
+    // wait_ready fails fast with HostOffline instead of waiting for a timeout.
+    let error = tokio::time::timeout(
+        Duration::from_secs(2),
+        connection.wait_ready(&Cancellation::new()),
+    )
+    .await
+    .expect("wait_ready must fail fast")
+    .expect_err("offline Hub is not ready");
+    assert!(matches!(error, CoreError::HostOffline), "got {error:?}");
+
+    // When the Hub comes online, the same relay generation recovers cleanly.
+    relay.publish_presence("host-1", true, true);
+    wait_for_state(&connection, ConnectionState::Connected).await;
+    assert_eq!(relay.connections(), 1);
+}
+
+#[tokio::test]
+async fn host_presence_offline_interrupts_active_subscribers() {
+    let (connection, relay) = presence_connection().await;
+    connection
+        .channel_generation
+        .store(connection.generation(), Ordering::SeqCst);
+    assert_eq!(connection.channel_generation(), connection.generation());
+    let (parts, _guard) = connection.subscribe();
+
+    relay.publish_presence("host-1", false, true);
+    wait_for_state(&connection, ConnectionState::Offline).await;
+    // Wait briefly if presence projection landed just before interrupt_subscribers.
+    let interrupted = tokio::time::timeout(Duration::from_secs(2), async {
+        while !parts.interrupted.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(
+        interrupted.is_ok(),
+        "offline presence must interrupt active subscribers immediately"
+    );
+    let error = parts.error.lock().expect("subscriber error").take();
+    assert!(
+        matches!(error, Some(CoreError::HostOffline)),
+        "expected HostOffline interruption, got {error:?}"
+    );
+    assert_eq!(
+        connection.channel_generation(),
+        0,
+        "offline presence must invalidate the cached Noise channel generation before Hub restart"
+    );
+    assert_eq!(
+        relay.connections(),
+        1,
+        "interrupting subscribers must not recycle the relay WebSocket"
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::result_large_err)]
+async fn connectivity_wake_probes_half_open_socket_and_reconnects() {
+    use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let url = format!(
+        "ws://{}{}",
+        listener.local_addr().expect("addr"),
+        whalerein_endpoint::WS_PATH
+    );
+    let connections = Arc::new(AtomicU64::new(0));
+    let shared_connections = connections.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            shared_connections.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let socket = tokio_tungstenite::accept_hdr_async(
+                    stream,
+                    |_request: &Request, mut response: Response| {
+                        response.headers_mut().insert(
+                            "sec-websocket-protocol",
+                            tokio_tungstenite::tungstenite::http::HeaderValue::from_static(
+                                crate::access::ws::WS_SUBPROTOCOL,
+                            ),
+                        );
+                        Ok::<Response, ErrorResponse>(response)
+                    },
+                )
+                .await;
+                let Ok(_socket) = socket else { return };
+                // Simulate a half-open TCP link: keep the socket open without
+                // polling `next()` (which would auto-reply to Ping with Pong).
+                std::future::pending::<()>().await;
+            });
+        }
+    });
+
+    let mut settings = WsSettings::parse(&url).expect("settings");
+    // Normal keepalive would wait 60s/180s; the connectivity wake must force a
+    // fast probe and reconnect within a few seconds.
+    settings.ping_interval = Duration::from_secs(60);
+    let (global, _) = broadcast::channel(16);
+    let runtime = Arc::new(Runtime::new());
+    let connection = HostConnection::start(
+        ConnectionInput {
+            host_id: "host-1".into(),
+            device_id: "device-1".into(),
+            settings,
+            token: "token".into(),
+            permit_refresh: None,
+            permit_expires_at: None,
+            route_refresh: None,
+            cloud_session: None,
+            runtime: runtime.clone(),
+            diagnostics: Arc::default(),
+            queue_bytes: 64 * 1024,
+        },
+        global,
+    );
+    wait_for_state(&connection, ConnectionState::Connected).await;
+    assert_eq!(connections.load(Ordering::SeqCst), 1);
+
+    let started = tokio::time::Instant::now();
+    runtime.reset_reconnect("host-1");
+    let reconnected = tokio::time::timeout(Duration::from_secs(8), async {
+        while connections.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await;
+    assert!(
+        reconnected.is_ok(),
+        "connectivity wake must detect the silent socket and reconnect well before the 60s ping interval"
+    );
+    assert!(started.elapsed() < Duration::from_secs(8));
 }

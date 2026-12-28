@@ -3988,3 +3988,92 @@ async fn a_cross_session_approval_in_the_observation_is_a_security_error() {
     assert_eq!(error.code(), "security_error", "{error}");
     peer.abort();
 }
+
+#[tokio::test]
+async fn host_offline_during_observation_keeps_runtime_offline_until_presence_recovers() {
+    let (_dir, core, _access, listener) = setup(false).await;
+    let key = core.session_key("session-1").await.unwrap();
+    let (offline_tx, offline_rx) = tokio::sync::oneshot::channel::<()>();
+    let (online_tx, online_rx) = tokio::sync::oneshot::channel::<()>();
+    let peer = tokio::spawn(async move {
+        let mut stream = subscribe(&listener).await;
+        let _ = offline_rx.await;
+        crate::api::test_support::deliver(
+            &mut stream,
+            "presence/host-1",
+            Vec::new(),
+            vec![0],
+            false,
+            0,
+        )
+        .await;
+        let _ = online_rx.await;
+        crate::api::test_support::deliver(
+            &mut stream,
+            "presence/host-1",
+            Vec::new(),
+            vec![1],
+            false,
+            0,
+        )
+        .await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+
+    let packet_bytes = whalerein_proto::default_transport_profile_values().packet_bytes;
+    let mut observation = core
+        .observe_session(
+            &key,
+            ObservationInterests::paged_conversation(30, packet_bytes),
+            Cancellation::new(),
+        )
+        .await
+        .unwrap();
+
+    // Wait until the observation is live on the relay connection.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while core.runtime.state("host-1") != ConnectionState::Connected {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("observation should reach Connected");
+
+    // Hub goes offline while the conversation is open.
+    let _ = offline_tx.send(());
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if matches!(
+                *observation.shared.last.lock().unwrap(),
+                Some(CoreError::HostOffline)
+            ) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("observation must immediately catch CoreError::HostOffline");
+
+    // Give the observation retry loop a moment to enter backoff; runtime state
+    // must stay `Offline` (never clobbered back to `Reconnecting`).
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        core.runtime.state("host-1"),
+        ConnectionState::Offline,
+        "observation retry loop must not overwrite Offline with Reconnecting"
+    );
+
+    // Hub returns online; presence transitions runtime back to Connected.
+    let _ = online_tx.send(());
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while core.runtime.state("host-1") != ConnectionState::Connected {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("presence recovery must restore Connected");
+
+    observation.close().await;
+    peer.abort();
+}
