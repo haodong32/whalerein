@@ -20,7 +20,7 @@ use whalerein_core::api::{
     SecretStore, SessionEventPayload, SessionInventoryRequest, SessionKey, SessionList,
     SessionListRequest, SessionModel, WaitReason,
 };
-use whalerein_core::conversation::ViewUpdate;
+use whalerein_core::conversation::{ApprovalState, RunPhase, ViewUpdate};
 use whalerein_core::history::{HistoryPageRequest, MessageReference};
 use whalerein_core::{Core, CoreError};
 
@@ -248,6 +248,24 @@ async fn resolve_session_target(
     let input = session_target::resolve_input(argument, environment.as_deref())
         .map_err(SessionResolveError::from_input)?;
     let host = core.resolve_operation_host(cli.host.as_deref()).await?;
+    if input == session_target::SESSION_LATEST_PLACEHOLDER {
+        // `@latest` is a local selector, never a Host session id. It resolves
+        // against exactly one bounded recent page; an empty or unreadable page
+        // is an explicit local `not_found` instead of forwarding the literal
+        // placeholder to the Host.
+        let page = read_recent_page(core, &host, deadline).await;
+        if let Some(latest) = page
+            .as_ref()
+            .and_then(|page| session_target::select_latest_from_page(&page.sessions))
+        {
+            return Ok(core.operation_session_key(Some(&host), latest).await?);
+        }
+        return Err(SessionResolveError::Local {
+            code: "not_found",
+            message: session_target::latest_unresolved_message(&host),
+            exit: 3,
+        });
+    }
     let known: Vec<String> = core
         .cached_sessions(&host)
         .unwrap_or_default()
@@ -1346,6 +1364,7 @@ async fn dispatch(
             search,
             active,
             attention,
+            cwd,
             limit,
         } => {
             // Core owns the listing policy: Agent resolution, page bounds,
@@ -1367,6 +1386,9 @@ async fn dispatch(
                     .retain(|session| session.title.to_lowercase().contains(&search));
             }
             filter_sessions_by_state(&mut list, *active, *attention);
+            // The working-directory filter runs before the display cap so a
+            // `--limit` counts matching sessions instead of truncating first.
+            session_target::filter_sessions_by_cwd(&mut list, cwd.as_deref());
             let total = list.sessions.len();
             if let Some(limit) = limit.or_else(|| (!*all && !cli.json).then_some(20)) {
                 list.sessions.truncate(limit as usize);
@@ -1668,7 +1690,9 @@ async fn dispatch(
                 Err(error) => Err(error),
             }
         }
-        Command::Tail { once, .. } => {
+        Command::Tail {
+            once, until_idle, ..
+        } => {
             let key = resolved_key(key)?;
             // Resolution already ran inside the same budget, so tail gets only
             // what is left of the original deadline.
@@ -1679,6 +1703,7 @@ async fn dispatch(
                 cli,
                 key,
                 *once,
+                *until_idle,
                 timeout,
                 output,
                 #[cfg(any(test, feature = "bench"))]
@@ -2839,6 +2864,37 @@ fn cli_request_outcome(result: &Result<CliOutcome, CoreError>) -> CommandOutcome
     }
 }
 
+/// Why `session watch --until-idle` should stop for one delivered event.
+///
+/// The decision reads Core's normalized fields directly, so the command uses
+/// the same vocabulary as `session wait`: pending user input wins over an idle
+/// phase, a question batch stops only when it is answerable, and an initial
+/// attach whose approval query is still in flight never looks idle. Any other
+/// event keeps watching.
+fn until_idle_stop_reason(payload: &SessionEventPayload) -> Option<&'static str> {
+    match payload {
+        SessionEventPayload::Conversation(ViewUpdate::State(state)) => {
+            if state
+                .approvals
+                .iter()
+                .any(|approval| approval.state == ApprovalState::Pending)
+            {
+                Some("awaiting_approval")
+            } else if state.run_phase == RunPhase::Idle && state.approvals_loaded {
+                Some("idle")
+            } else {
+                None
+            }
+        }
+        SessionEventPayload::Questions(view) => view
+            .batches
+            .iter()
+            .any(|batch| batch.answerable)
+            .then_some("awaiting_question"),
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn tail(
     core: &Core,
@@ -2846,6 +2902,7 @@ async fn tail(
     cli: &Execution,
     key: &SessionKey,
     once: bool,
+    until_idle: bool,
     timeout: Option<Duration>,
     output: &mut (impl std::io::Write + Send),
     #[cfg(any(test, feature = "bench"))] bench: &BenchContext,
@@ -2857,11 +2914,19 @@ async fn tail(
     let mut visible = false;
     let mut closed = false;
     let mut stopped = false;
+    let mut stop_reason: Option<&'static str> = None;
     let mut write_error: Option<std::io::Error> = None;
     let mut attached = false;
     let mut emitted = 0u64;
-    // Keep the live stream independent of a full history replay.
-    let interests = ObservationInterests::conversation().with_recent_history(100, 256 * 1024);
+    // Keep the live stream independent of a full history replay. `--until-idle`
+    // also subscribes to the question facet, because an answerable question is a
+    // stop condition alongside Core's normalized run state; the default watch
+    // subscription stays conversation-only.
+    let interests = if until_idle {
+        ObservationInterests::both().with_recent_history(100, 256 * 1024)
+    } else {
+        ObservationInterests::conversation().with_recent_history(100, 256 * 1024)
+    };
     let mut observation = core
         .observe_session(key, interests, Cancellation::new())
         .await?;
@@ -2876,7 +2941,16 @@ async fn tail(
             let delivery = event.delivery;
             #[cfg(any(test, feature = "bench"))]
             let preview_range = event.preview_range;
+            let stop_after = until_idle
+                .then(|| until_idle_stop_reason(&event.payload))
+                .flatten();
             let SessionEventPayload::Conversation(update) = event.payload else {
+                if let Some(reason) = stop_after {
+                    stopped = true;
+                    stop_reason = Some(reason);
+                    observation.close().await;
+                    break;
+                }
                 continue;
             };
             if !attached && matches!(update, ViewUpdate::State(_)) {
@@ -2895,44 +2969,51 @@ async fn tail(
             }
             let text = render_tail_event(json_output, &mut renderer, key, &update, show_reasoning);
             visible |= is_tail_output(&update, show_reasoning);
-            if text.is_empty() {
-                continue;
-            }
-            // The success stamp is taken only after `write_all` and its flush
-            // succeed. A partial or failed write carries no success stamp.
-            #[cfg(any(test, feature = "bench"))]
-            let (written, bytes) = crate::stream::write_all_counted(output, text.as_bytes());
-            #[cfg(any(test, feature = "bench"))]
-            stamps.stamp(
-                delivery,
-                preview_range.as_ref(),
-                bytes,
-                crate::bench::outcome_for(&written, bytes, text.len()),
-            );
-            #[cfg(not(any(test, feature = "bench")))]
-            let written = crate::stream::write_all(output, text.as_bytes());
-            match written {
-                Ok(()) => {
-                    if once && visible {
+            if !text.is_empty() {
+                // The success stamp is taken only after `write_all` and its flush
+                // succeed. A partial or failed write carries no success stamp.
+                #[cfg(any(test, feature = "bench"))]
+                let (written, bytes) = crate::stream::write_all_counted(output, text.as_bytes());
+                #[cfg(any(test, feature = "bench"))]
+                stamps.stamp(
+                    delivery,
+                    preview_range.as_ref(),
+                    bytes,
+                    crate::bench::outcome_for(&written, bytes, text.len()),
+                );
+                #[cfg(not(any(test, feature = "bench")))]
+                let written = crate::stream::write_all(output, text.as_bytes());
+                match written {
+                    Ok(()) => {
+                        if once && visible {
+                            stopped = true;
+                            observation.close().await;
+                            break;
+                        }
+                    }
+                    Err(crate::stream::WriteFailure::Closed) => {
+                        // The consumer closed the pipe (`tail | head -1`): stop the
+                        // stream cleanly instead of panicking on the next write.
+                        closed = true;
+                        stopped = true;
+                        observation.close().await;
+                        break;
+                    }
+                    Err(crate::stream::WriteFailure::Failed(error)) => {
+                        write_error = Some(error);
                         stopped = true;
                         observation.close().await;
                         break;
                     }
                 }
-                Err(crate::stream::WriteFailure::Closed) => {
-                    // The consumer closed the pipe (`tail | head -1`): stop the
-                    // stream cleanly instead of panicking on the next write.
-                    closed = true;
-                    stopped = true;
-                    observation.close().await;
-                    break;
-                }
-                Err(crate::stream::WriteFailure::Failed(error)) => {
-                    write_error = Some(error);
-                    stopped = true;
-                    observation.close().await;
-                    break;
-                }
+            }
+            // The event that proves the stop condition is still rendered above,
+            // so the human stream ends with the state or question it matched.
+            if let Some(reason) = stop_after {
+                stopped = true;
+                stop_reason = Some(reason);
+                observation.close().await;
+                break;
             }
         }
     };
@@ -2987,11 +3068,24 @@ async fn tail(
     if once && !visible {
         return Err(CoreError::Timeout);
     }
-    Ok(CliOutcome::success(
-        command,
-        json!({ "session_id": session, "events": emitted }),
-        String::new(),
-    ))
+    if until_idle && !finished && stop_reason.is_none() {
+        // `--timeout` fired before Core reported a stop condition; the
+        // observation itself is still a clean streaming stop. A stop condition
+        // already proven before the deadline is not overwritten by the race.
+        stop_reason = Some("timeout");
+    }
+    if let Some(reason) = stop_reason {
+        if !json_output {
+            let _ = crate::stream::to_stderr(
+                format!("Session {}: {reason}\n", sanitize_field(session)).as_bytes(),
+            );
+        }
+    }
+    let mut data = json!({ "session_id": session, "events": emitted });
+    if let Some(reason) = stop_reason {
+        data["stop_reason"] = json!(reason);
+    }
+    Ok(CliOutcome::success(command, data, String::new()))
 }
 
 async fn doctor(

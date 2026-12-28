@@ -6,6 +6,7 @@ fn unsupported_watch_points_to_history_on_the_same_host() {
     let command = Command::Tail {
         session: "session-1".into(),
         once: false,
+        until_idle: false,
         timeout: None,
     };
     let target = SessionKey::new("host-1", "session-1").unwrap();

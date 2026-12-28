@@ -45,8 +45,10 @@ whalerein session list            # recent sessions across the selected Host
 whalerein session list --active   # running or awaiting-confirmation sessions
 whalerein session list --attention # sessions awaiting approval or a question
 whalerein session list --agent "Agent name" --search release --limit 10
+whalerein session list --cwd /work/project  # one exact working directory
 whalerein session list --all      # include archived sessions
 whalerein session create --agent <agent-id>   # when several are eligible
+whalerein session watch @latest --until-idle  # wait for the newest session to settle
 whalerein session history <session-id>
 whalerein session send <session-id> "Hello"
 whalerein session send <session-id> --file prompt.txt
@@ -100,6 +102,10 @@ whalerein session send - "Hello"
 
 # A unique id prefix is expanded against the Host's recent sessions.
 whalerein session show 3f9c
+
+# `@latest` resolves to the newest session on the selected Host.
+whalerein session watch @latest
+whalerein session send @latest "Continue"
 ```
 
 `completion` writes the script to stdout and exits `0`. `--json` is rejected
@@ -119,6 +125,10 @@ selected Host, before the command runs:
 - a unique case-insensitive prefix expands to the full id;
 - several prefix matches exit `2` with `invalid_argument` and name up to five
   sanitized short-id/title candidates;
+- `@latest` selects the newest session on that page, preferring non-archived
+  rows and breaking equal timestamps by session id; an empty or unreadable page
+  is a local `not_found` (exit `3`), so the literal `@latest` never reaches the
+  Host;
 - no match forwards the literal argument to the Host, so an older full id that
   is not on the recent page still works; only the Host then decides `not_found`
   (exit `3`).
@@ -166,6 +176,15 @@ never to `session create --session-id`.
   messages as `[committed: …]`. A snapshot can contain the same text as its
   earlier preview. A shared local Codex App Server supports saved history and
   live observation for sessions driven by either Codex CLI or Desktop.
+  `session watch --until-idle` instead exits `0` once Core reports an idle run
+  phase or pending user input, with the reason (`idle`, `awaiting_approval` or
+  `awaiting_question`) as `data.stop_reason` in JSON and on stderr in human
+  mode. It waits for the initial approval read, so a task that already finished
+  does not hang the command; `--timeout` still wins and reports `timeout`.
+  `--once` and `--until-idle` cannot be combined.
+- `session list --cwd PATH` shows only one exact working directory. A trailing
+  `/` is ignored and the filter runs before `--limit`, so the limit counts
+  matching sessions.
 - `session history <id>` reads one bounded committed-history page, newest first,
   without creating a watch lease or changing the cache. Messages are
   chronological inside the page. `--continuation <token>` walks toward older
