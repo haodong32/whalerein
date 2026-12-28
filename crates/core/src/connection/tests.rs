@@ -679,6 +679,11 @@ struct PresenceRelay {
 impl PresenceRelay {
     #[allow(clippy::result_large_err)]
     async fn start() -> Self {
+        Self::start_with_host_online(None).await
+    }
+
+    #[allow(clippy::result_large_err)]
+    async fn start_with_host_online(initial_host_online: Option<bool>) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -720,6 +725,14 @@ impl PresenceRelay {
                                     crate::access::ws::WS_SUBPROTOCOL,
                                 ),
                             );
+                            if let Some(online) = initial_host_online {
+                                response.headers_mut().insert(
+                                    "x-whalerein-host-online",
+                                    tokio_tungstenite::tungstenite::http::HeaderValue::from_static(
+                                        if online { "1" } else { "0" },
+                                    ),
+                                );
+                            }
                             Ok::<Response, ErrorResponse>(response)
                         },
                     )
@@ -949,4 +962,71 @@ async fn a_refused_lifecycle_transition_never_publishes_a_live_snapshot() {
     // The terminal epilogue still tells observers the handle is over.
     connection.publish_end_state(ConnectionState::Offline);
     assert_eq!(connection.snapshot().state, ConnectionState::Offline);
+}
+
+#[tokio::test]
+async fn upgrade_offline_host_header_projects_offline_without_flashing_connected() {
+    let relay = PresenceRelay::start_with_host_online(Some(false)).await;
+    let mut settings = WsSettings::parse(&relay.url).expect("settings");
+    settings.ping_interval = Duration::from_secs(60);
+
+    let (global, mut rx) = broadcast::channel(32);
+    let runtime = Arc::new(Runtime::new());
+    let connection = HostConnection::start(
+        ConnectionInput {
+            host_id: "host-1".into(),
+            device_id: "device-1".into(),
+            settings,
+            token: "token".into(),
+            permit_refresh: None,
+            permit_expires_at: None,
+            route_refresh: None,
+            cloud_session: None,
+            runtime: runtime.clone(),
+            diagnostics: Arc::default(),
+            queue_bytes: 64 * 1024,
+        },
+        global,
+    );
+
+    let mut observed = Vec::new();
+    let reached_offline = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let snapshot = rx.recv().await.expect("connection snapshot");
+            observed.push(snapshot.state);
+            if snapshot.state == ConnectionState::Offline {
+                assert!(
+                    snapshot.code.is_none(),
+                    "offline Hub presence must stay non-terminal: {:?}",
+                    snapshot.code
+                );
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(
+        reached_offline.is_ok(),
+        "never reached Offline: {observed:?}"
+    );
+    assert!(
+        !observed.contains(&ConnectionState::Connected),
+        "an offline Hub header must transition Connecting -> Offline without flashing Connected: {observed:?}"
+    );
+    assert!(connection.is_running());
+
+    // wait_ready fails fast with HostOffline instead of waiting for a timeout.
+    let error = tokio::time::timeout(
+        Duration::from_secs(2),
+        connection.wait_ready(&Cancellation::new()),
+    )
+    .await
+    .expect("wait_ready must fail fast")
+    .expect_err("offline Hub is not ready");
+    assert!(matches!(error, CoreError::HostOffline), "got {error:?}");
+
+    // When the Hub comes online, the same relay generation recovers cleanly.
+    relay.publish_presence("host-1", true, true);
+    wait_for_state(&connection, ConnectionState::Connected).await;
+    assert_eq!(relay.connections(), 1);
 }
