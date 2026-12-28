@@ -3,7 +3,6 @@ import { listen } from '@tauri-apps/api/event';
 
 import type { HubBridge } from './bridge.types';
 import {
-  projectCodexConnection,
   projectDiagnosticsEndpoint,
   projectEnrollResult,
   projectEnrollUriInfo,
@@ -83,12 +82,6 @@ export function createTauriBridge(): HubBridge {
     async confirmNative(title, message) {
       return invoke<boolean>('confirm_native', { title, message });
     },
-    async onConnectCodex(connect) {
-      return listen<string>('hub-connect-codex', ({ payload }) => {
-        if (typeof payload === 'string' && payload.length > 0 && payload.length <= 256)
-          connect(payload);
-      });
-    },
     async onStateChanged(refresh) {
       return listen(HUB_STATE_CHANGED, refresh);
     },
@@ -113,12 +106,6 @@ export function createTauriBridge(): HubBridge {
         sources: projectSourceControls(result.sources),
         restartRequired: result.restartRequired === true
       };
-    },
-    async connectCodex(id) {
-      return projectCodexConnection(await invoke<unknown>('connect_codex', { id }));
-    },
-    async restartCodexClient(id, client) {
-      await invoke('restart_codex_client', { id, client });
     },
     async setSourceRemoteEnabled(id, enabled) {
       return projectSourceControls(

@@ -17,7 +17,6 @@
     error = '',
     onToggle,
     onAppServerAction,
-    onConnectCodex,
     children
   }: {
     agent: Agent;
@@ -28,7 +27,6 @@
     error?: string;
     onToggle: (agent: Agent, enabled: boolean) => void;
     onAppServerAction: (agent: Agent) => void;
-    onConnectCodex: (agent: Agent) => void;
     children?: Snippet;
   } = $props();
 
@@ -63,9 +61,6 @@
   let incarnation = $state<AgentIncarnation | null>(null);
   let detailsRequest = 0;
 
-  const accessSummary = $derived(
-    agent.readOnly ? 'Read & live watch' : 'Sessions · Approvals · Live watch'
-  );
   const endpointLabel = $derived(incarnation?.endpoint || agent.profile || 'Local endpoint');
   const runtimeMeta = $derived.by(() => {
     if (loadingDetails) return 'Loading runtime details…';
@@ -135,9 +130,7 @@
               />
             </svg>
           </span>
-          <small aria-live="polite">
-            {status}{agent.readOnly && agent.status === 'ready' && !paused ? ' · Read & watch' : ''}
-          </small>
+          <small aria-live="polite">{status}</small>
         </span>
       </button>
       {#if pluginAction}
@@ -152,26 +145,12 @@
         </Button>
       {:else}
         <div class="row-actions">
-          {#if agent.readOnly && (!agent.remoteEnabled || agent.status !== 'ready') && !['conflict', 'identityUnstable'].includes(agent.status)}
-            <Button
-              size="sm"
-              variant="secondary"
-              disabled={busy || paused}
-              onclick={() => onConnectCodex(agent)}
-            >
-              Connect Codex
-            </Button>
-          {/if}
-          {#if !agent.readOnly || agent.remoteEnabled}
-            <Switch
-              checked={agent.remoteEnabled}
-              disabled={switchDisabled}
-              onCheckedChange={(enabled) => onToggle(agent, enabled)}
-              aria-label={agent.readOnly
-                ? `Share sessions for ${agent.label}`
-                : `Remote control for ${agent.label}`}
-            />
-          {/if}
+          <Switch
+            checked={agent.remoteEnabled}
+            disabled={switchDisabled}
+            onCheckedChange={(enabled) => onToggle(agent, enabled)}
+            aria-label={`Remote control for ${agent.label}`}
+          />
         </div>
       {/if}
     </ContextMenu.Trigger>
@@ -231,7 +210,7 @@
         </div>
         <div class="detail-row">
           <span class="detail-key">Access</span>
-          <span class="detail-val">{accessSummary}</span>
+          <span class="detail-val">Sessions · Approvals · Live watch</span>
         </div>
         <div class="detail-footer">
           <span class="detail-meta mono">{runtimeMeta}</span>

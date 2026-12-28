@@ -77,6 +77,26 @@ struct RootFlowPresentation {
         app.presentation.management = .details(hostId: hostId, sessionId: sessionId)
     }
 
+    // MARK: - Next review
+
+    /// Jump to the other session Core projects as waiting on the user, then ask
+    /// the conversation's pending-input slot to open its first actionable
+    /// approval or question. Both facts come from the same conversation
+    /// snapshot; the shell only routes.
+    func openAttentionSession(_ target: AttentionSessionTarget) {
+        guard app.isPaired, !app.isAccessBlocked else { return }
+        app.openConversation(
+            hostId: target.session.hostId,
+            sessionId: target.session.sessionId,
+            title: target.title
+        )
+        app.bridge?.setPendingSessionFocus(
+            hostId: target.session.hostId,
+            sessionId: target.session.sessionId,
+            target: .anyPending
+        )
+    }
+
     func openSettings() {
         app.router.present(.settings)
     }

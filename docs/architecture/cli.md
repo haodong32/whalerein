@@ -66,19 +66,47 @@ name. For create and model-catalog reads, an omitted selector uses the sole
 eligible Agent and multiple eligible Agents produce `selection_required`
 (exit 2); `session model set` binds a selection to the session's owning Agent
 and uses `--agent` only to fence that owner.
+`session create --cwd PATH` starts the session in a working directory, while
+`--workspace ID` selects a shared workspace instead; the two flags are mutually
+exclusive. A workspace is an Agent concept: the DSH adapter forwards it, and the
+Codex adapter rejects the request as `unsupported` because `thread/start`
+accepts only a `cwd`. `--preset NAME` selects an Agent preset, and
+`--session-id ID` asks the Host to reuse that existing public session; an Agent
+that cannot reuse it returns a new session instead.
 `session list` aggregates the authorized Host inventory by default and
 filters by Agent when requested. A complete filtered response replaces only
 that Agent's cached summaries. Fallback applies the same filter. Mutually
 exclusive `--active` (running or awaiting confirmation) and `--attention`
 (awaiting confirmation) flags filter the aggregated rows locally before the
-display cap is applied. Human output defaults to the 20 most recent matches and
-marks incomplete or cached results. JSON is complete by default and supports an
-explicit `--limit`.
+display cap is applied. `--cwd PATH` keeps one exact working directory before
+that cap as well, so `--limit` counts matching sessions instead of truncating
+first; both the filter and every row are compared after trimming a trailing
+separator, while the root path `/` is preserved. Human output defaults to the
+20 most recent matches and marks incomplete or cached results. JSON is complete
+by default and supports an explicit `--limit`.
 Core assembles that complete inventory: it resolves the Agent ID or exact name
 (falling back to the cached catalog when the Host is offline), drains every page
 of the Host's opaque cursor, restarts a traversal whose cursor the Host
 invalidated as `snapshot_required`, and refuses a repeated cursor. The CLI
-forwards the filters and renders the projected list.
+forwards the Agent, search and archive filters to Core, applies the
+`--active`/`--attention` state filters and `--cwd` to the aggregated inventory
+locally, then renders the projected list. The inventory request has no
+workspace selector, so `--cwd` is a client-side exact filter (with the trailing
+separator normalization described above) rather than a Host-side one.
+
+Every session command resolves its `<SESSION_ID>` positional once, through one
+selector policy. `-` reads `WHALEREIN_SESSION`, an exact id already in the local
+inventory or a canonical UUID resolves with no extra request, a unique
+case-insensitive prefix expands against exactly one bounded recent page, and
+`@latest` selects the newest non-archived session on that same page. The page
+read asks for visible sessions only, so the selector's archived fallback
+applies only when a Host answers with archived rows despite the archive filter.
+`@latest` is a local selector: an empty or unreadable page is a local
+`not_found` (exit 3), and the literal placeholder is never forwarded to the
+Host. Prefix expansion skips the page when the command's own `--timeout` leaves
+one second or less, so a short observation window is not spent on resolution;
+`@latest` still reads within whatever budget remains, because it cannot be
+forwarded.
 
 `doctor` captures one immutable, redacted document. When an authorized Host
 resolves, it consumes that Host's canonical `RuntimeSnapshot` through one
@@ -129,6 +157,20 @@ and a confirmed send reply. Human output labels the block; JSON preserves the
 satisfy `session watch --once`; Core reports answer and reasoning preview
 prefixes separately, so a hidden prefix never offsets visible text. This is a
 presentation policy only and never changes authorization.
+
+`session watch --until-idle` turns the same stream into a bounded wait. It
+subscribes to Core's conversation and question facets plus the bounded recent
+history window (the default watch subscription stays conversation-only) and
+exits `0` when a delivered normalized state reports pending approval
+(`stop_reason: "awaiting_approval"`), an answerable question batch
+(`"awaiting_question"`), or an idle run phase once both the initial approval
+query (`approvals_loaded`) and initial question snapshot (`freshness != Loading`)
+have settled (`"idle"`). Waiting for both initial reads keeps an in-flight
+approval or question read from looking idle while still exiting immediately on a
+fast task that finished before the watch started. An explicit `--timeout` still
+wins and reports `"timeout"`. JSON keeps the streamed events and adds
+`data.stop_reason` to the final envelope; human mode writes the stop vocabulary
+to stderr. `--once` and `--until-idle` are mutually exclusive.
 
 Human tool-result text is bounded (8 KiB per result) with an explicit hidden-byte
 marker; a global `--full` disables the cap for human output. JSON always carries

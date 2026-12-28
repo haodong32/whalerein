@@ -161,6 +161,13 @@ A Source delivery ID can associate the receipt with a committed user row
 whose canonical message ID differs. The association works with either
 arrival order and is scoped to the selected session.
 
+A user row's context menu copies the message, selects its text, or seeds the
+Core-owned draft: the shell writes `AppStateBridge.draftText`, calls the
+debounced save and focuses the composer, and never owns draft state itself.
+The approval detail sheet gives the review action and target rows the same
+one-tap copy through the shared `CopyFeedback` state that every other copy
+control uses.
+
 Core bounds the resident transcript window (1,000 items or 4 MiB of block
 text). Older pages stop loading once the window is full; the snapshot reports
 `window_capped` so the header explains the stop instead of offering an action
@@ -476,6 +483,15 @@ target is iOS-only (`SUPPORTS_MACCATALYST: NO`) and embedded with
   route key (metadata missing on this device) or names a Host outside the
   current instance closes any open conversation to the session list instead of
   opening a foreign session.
+  The conversation navigation bar reuses that focus channel: while Core
+  projects `ConversationSnapshot.next_attention_session` (another session of
+  the active Host waiting on the user), a `bell.badge.fill` capsule opens the
+  target session and queues `PendingSessionFocus.Target.anyPending`, so the same
+  slot opens the first actionable approval, or the first answerable question
+  when no approval is pending. The capsule label collapses to the badge alone
+  when the compact navigation bar has no room beside the create button; the
+  accessibility label keeps the action readable and the target title becomes
+  the hint.
 - The runtime keeps the App Group metadata index warm for the Notification
   Service Extension: when `(sessionList?.revision, shell?.revision)` changes,
   `syncSessionMetadata` mirrors every row of the current session-list projection

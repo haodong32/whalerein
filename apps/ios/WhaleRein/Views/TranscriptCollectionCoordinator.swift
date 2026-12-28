@@ -50,6 +50,7 @@ extension TranscriptCollectionView {
         private var sessionId: String
         private var reasoningVisible = false
         private var wrapCodeLines = false
+        private var onReuseInComposer: ((String) -> Void)?
         private let isNearBottomBinding: Binding<Bool>
         private let hasUnreadBelowBinding: Binding<Bool>
 
@@ -100,13 +101,15 @@ extension TranscriptCollectionView {
             sessionId: String,
             isNearBottom: Binding<Bool>,
             hasUnreadBelow: Binding<Bool>,
-            onInitialLayoutReady: (() -> Void)? = nil
+            onInitialLayoutReady: (() -> Void)? = nil,
+            onReuseInComposer: ((String) -> Void)? = nil
         ) {
             self.bridge = bridge
             self.hostId = hostId
             self.sessionId = sessionId
             self.isNearBottomBinding = isNearBottom
             self.hasUnreadBelowBinding = hasUnreadBelow
+            self.onReuseInComposer = onReuseInComposer
             super.init()
             self.scroll.onInitialLayoutReady = onInitialLayoutReady
         }
@@ -138,6 +141,7 @@ extension TranscriptCollectionView {
                 let wrapCodeLines = self.wrapCodeLines
                 let hostId = self.hostId
                 let sessionId = self.sessionId
+                let onReuseInComposer = self.onReuseInComposer
                 cell.contentConfiguration = UIHostingConfiguration {
                     MessageRowView(
                         bridge: bridge,
@@ -156,7 +160,8 @@ extension TranscriptCollectionView {
                         },
                         onInlineLayoutToggle: { [weak self] in
                             self?.handleInlineLayoutToggle()
-                        }
+                        },
+                        onReuseInComposer: onReuseInComposer
                     )
                     .id(row.item.id)
                     .transaction { $0.animation = nil }
@@ -215,7 +220,8 @@ extension TranscriptCollectionView {
             hostId: String,
             sessionId: String,
             scrollToBottomTrigger: Int,
-            onInitialLayoutReady: (() -> Void)? = nil
+            onInitialLayoutReady: (() -> Void)? = nil,
+            onReuseInComposer: ((String) -> Void)? = nil
         ) {
             guard collectionView != nil, let dataSource else { return }
 
@@ -226,6 +232,7 @@ extension TranscriptCollectionView {
             self.bridge = bridge
             self.reasoningVisible = reasoningVisible
             self.wrapCodeLines = wrapCodeLines
+            self.onReuseInComposer = onReuseInComposer
             self.hostId = hostId
             self.sessionId = sessionId
             if let onInitialLayoutReady {

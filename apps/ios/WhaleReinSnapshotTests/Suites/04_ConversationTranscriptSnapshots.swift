@@ -768,3 +768,45 @@ final class ConversationBucketScreenSnapshots: XCTestCase {
         )
     }
 }
+
+// MARK: - Next-review navigation capsule
+
+@MainActor
+final class ConversationBucketNextReviewSnapshots: XCTestCase {
+    /// Core projects another Host session waiting on the user; the conversation
+    /// toolbar renders the production workbench with the "Needs review" capsule
+    /// in the navigation bar.
+    func test_nextReviewCapsule() throws {
+        let runtime = try ConversationFixtures.attentionWorkbenchRuntime()
+        let target = try XCTUnwrap(
+            runtime.bridge?.conversation?.nextAttentionSession,
+            "the fixture must project another Host session awaiting the user"
+        )
+        XCTAssertEqual(target.title, ConversationFixtures.nextAttentionTitle)
+        XCTAssertEqual(target.session.hostId, ConversationFixtures.hostId)
+        XCTAssertEqual(target.session.sessionId, ConversationFixtures.nextAttentionSessionId)
+        assertSnapshotView(
+            RootSessionPaneView(runtime: runtime),
+            bucket: .conversation,
+            kind: .screen,
+            component: "conversation-next-review",
+            state: "attention-capsule",
+            settle: .async(seconds: 0.9)
+        )
+    }
+
+    /// The regular-width workbench keeps the labelled capsule next to the create
+    /// button in the detail navigation bar.
+    func test_nextReviewCapsuleIpad() throws {
+        let runtime = try ConversationFixtures.attentionWorkbenchRuntime()
+        assertSnapshotView(
+            RootSessionPaneView(runtime: runtime),
+            bucket: .conversation,
+            kind: .screen,
+            component: "conversation-next-review",
+            state: "attention-capsule",
+            variant: .ipad,
+            settle: .async(seconds: 0.9)
+        )
+    }
+}

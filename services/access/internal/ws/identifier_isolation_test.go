@@ -22,6 +22,12 @@ func TestOpaqueRequestIDsReachTheBoundDevice(t *testing.T) {
 	device := dial(t, url+"?host_id=h", "device-token")
 	waitConnections(t, server, 1)
 	ctx := context.Background()
+	// A bound Device receives the Host presence snapshot at registration before
+	// any published lane frame; consume that fact explicitly so this test reads
+	// the request lanes it publishes to.
+	if frame := readFrame(t, device, TypeDeliver); frame.Channel != HostPresenceChannel("h") {
+		t.Fatalf("first device delivery = %q, want the Host presence snapshot", frame.Channel)
+	}
 
 	for _, requestID := range []string{"req/1", "req+1", "req#1", "req*1"} {
 		if err := server.PublishHeartbeatAck(ctx, "h", "d", requestID); err != nil {

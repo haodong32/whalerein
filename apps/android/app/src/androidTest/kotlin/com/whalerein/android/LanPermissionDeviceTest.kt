@@ -2,7 +2,9 @@ package com.whalerein.android
 
 import android.Manifest
 import android.os.Build
+import android.content.pm.PackageManager
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.core.content.ContextCompat
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.whalerein.android.platform.lan.LanAwarePairingPort
@@ -26,10 +28,15 @@ import org.junit.runner.RunWith
 /**
  * Real platform permission behavior on API 37 for a LAN Standalone target.
  *
- * The test controls the runtime permission through UiAutomation, so it verifies
- * granted/denied/revoked states from the actual package manager rather than a
- * fake. Older emulators skip with an explicit reason because the permission does
- * not exist before API 37.
+ * The test drives the runtime permission through UiAutomation, so it verifies the
+ * denied and granted states against the actual package manager rather than a fake.
+ * Revocation cannot be asserted from inside the app: revoking
+ * `ACCESS_LOCAL_NETWORK` terminates the app process by platform design, so the
+ * post-revoke state is only observable in a fresh process. The gateway keeps a
+ * defensive `Revoked` transition for a denial observed after a grant in the same
+ * process, and the UI path for that state is covered by
+ * `StandaloneSetupViewModelTest`. Older emulators skip with an explicit reason
+ * because the permission does not exist before API 37.
  */
 @RunWith(AndroidJUnit4::class)
 class LanPermissionDeviceTest {
@@ -41,17 +48,21 @@ class LanPermissionDeviceTest {
     private val instance = InstanceId("instance-a")
 
     @Test
-    fun `AC-28_lan_permission_grant_deny_and_revoke_for_a_lan_target`() {
+    fun `AC-28_lan_permission_grant_and_deny_for_a_lan_target`() {
         assumeTrue(
             "ACCESS_LOCAL_NETWORK and its runtime prompt exist only on API 37+",
             Build.VERSION.SDK_INT >= 37,
         )
-        runCatching {
-            instrumentation.uiAutomation.revokeRuntimePermission(
-                packageName,
+        // Requires the fresh-install denial state. A granted runtime permission
+        // cannot be reset without terminating this process, so a rerun clears app
+        // data first (or skips here with an explicit reason).
+        assumeTrue(
+            "requires the fresh-install denial state; clear app data between local runs",
+            ContextCompat.checkSelfPermission(
+                instrumentation.targetContext,
                 Manifest.permission.ACCESS_LOCAL_NETWORK,
-            )
-        }
+            ) == PackageManager.PERMISSION_DENIED,
+        )
         val gateway = rule.activity.lanPermission
 
         assertEquals(LanPermissionState.Unknown, runBlocking { gateway.state() })
@@ -79,12 +90,9 @@ class LanPermissionDeviceTest {
         assertEquals(LanPermissionState.Granted, runBlocking { gateway.state() })
         assertEquals(LanPermissionState.Granted, runBlocking { gateway.request() })
 
-        // Revocation is observable after the user previously answered.
-        instrumentation.uiAutomation.revokeRuntimePermission(
-            packageName,
-            Manifest.permission.ACCESS_LOCAL_NETWORK,
-        )
-        assertEquals(LanPermissionState.Revoked, runBlocking { gateway.state() })
+        // No in-process revoke: the platform kills this process when the
+        // permission is revoked, so the `Revoked` transition is not observable
+        // here. See the class KDoc for the coverage that replaces it.
     }
 
     @Test

@@ -428,7 +428,10 @@ temporary directory.
    rows for short or accessibility-size transcripts, plain-text streaming
    preview, native Markdown for committed assistant text (AttributedString inline + fenced code parser),
    typed tool/notice/question/approval rows, copy confirmation, approval card
-   with Allow Once/Reject bound to version+digest, composer with draft,
+   with Allow Once/Reject bound to version+digest, user-message context actions
+   (copy, Edit in Composer, select text), approval detail rows with one-tap copy
+   of the review action and target, a next-review capsule in the toolbar while
+   another session of the Host waits on the user, composer with draft,
    capability-aware Send/Steer/Queue, Stop and uncertain/pending status,
    jump-to-latest while scrolled up, and a cached/offline banner when the open
    session came from cached sessions.
@@ -518,7 +521,7 @@ service for tests.
     `switcher.close`, `session.sidebar` or `host.row.<hostId>` identifiers.
   - Conversation, composer and pending input: `conversation.jumpToBottom`,
     `conversation.restoring`, `conversation.placeholder`, `conversation.connecting`,
-    `conversation.empty`,
+    `conversation.empty`, `conversation.nextReview`,
     `conversation.error`, `conversation.retry`,
     `conversation.history.loadOlder`, `conversation.history.retry`,
     `conversation.history.windowCapped`, `conversation.upgradeRequired`,
@@ -526,6 +529,8 @@ service for tests.
     `message.turnFooter`, `message.workDisclosure`, `tool.<callId>`,
     `queue.header`, `queue.edit.<itemId>`, `approval.<approvalId>`,
     `approval.allow.<approvalId>`, `approval.deny.<approvalId>`,
+    `approval.copy.reviewAction.<approvalId>`,
+    `approval.copy.reviewTarget.<approvalId>`,
     `question.submit.<batchId>`, `composer.input`, `composer.send`,
     `composer.stop`, `composer.model`, `composer.error`, `connection.status`,
     `create.directory.<title>`, `create.customPath`, `create.submit`,
@@ -696,28 +701,34 @@ other simulators such as iPhone 17e (`0CFAE2E6`), which is a device/render
 constraint rather than a UI regression. `assertSnapshotAlert` captures the
 alert's labels and buttons but not its Liquid-Glass card, so dense Settings
 content can show the copy over the rows behind it (production is unaffected);
-`assertSnapshotSheet` does not model full sheet chrome. On the Golden baseline,
-the 2026-12-26 full verify reports **307 cases / 306 comparisons, 298 passed /
-9 known failures**: `diagnostics/idle-loading` embeds the live Core revision,
-`pending-queue-edit` expands its medium sheet during capture, and 7
-composer-area goldens predate `#187` (`composer-options` active-models-efforts
-dark and largefont, four conversation screens and
-`session-create/agent-selection`). These are not re-recorded during a
-regression-freeze run; they need a separate golden-refresh pass after a pinned
-Core-revision seam and a stable sheet capture exist. During the same patrol,
-after visual review, 11 stale baselines caused by `#191` (the 8 `07-settings`
-screens that gained the Notifications & Live Activity row, the `sign-out-cloud`
-confirmation background and the two `state-gallery` frames that lacked device
-chrome) were re-recorded and now pass, and the
-`notification-permission-prompt/default__iphone_light_largefont` baseline for
-the accessibility-size prompt was added. Three more goldens were added:
-`live-activity-island-expanded-content/awaiting-approval__iphone_light_largefont.png`,
-`notification-permission-prompt/default-ax5__iphone_light_largefont.png` (AX5 is
-pinned by a fixture-level `dynamicTypeSize` override with an `-ax5` state
-suffix because the shared `largefont` variant is AX3) and
-`notification-settings/system-permission-denied__iphone_light_largefont.png`;
-the compact `largefont` goldens were re-recorded at the AX1 clamp. All reviewed
-re-records and new goldens pass.
+`assertSnapshotSheet` does not model full sheet chrome. The baselines were
+re-recorded on 2026-12-28 on this host's iOS 27.3 (build 24C64) / Xcode 27.3
+(27C47) toolchain; the previous PNGs predated that runtime. Visual review of a
+sample of the refreshed frames against their generated `.diff.png` images
+(root, onboarding, sessions, conversation, composer, rich content and
+settings) shows the drift is text antialiasing, Liquid-Glass material and
+dark-mode background-gradient rendering — no screen, sheet or component moved
+or changed layout. The full verify reports **311 cases, 311 passed** in two
+consecutive runs (the 310 earlier cases plus the new `diagnostics/loaded`
+frame); the isolated `--only Bucket07DiagnosticsSnapshots` suite also passed
+twice (3/3). Both capture-bearing diagnostics frames are pinned by the same
+Debug-only `DiagnosticsModel.captureOverride` seam, which compiles out of
+Release so the production bridge path is unchanged:
+`SettingsBucketFixtures.diagnosticsLoadingModel()` starts the sheet's load and
+holds it open, so the committed `idle-loading` PNG is the "Loading" spinner
+frame every run instead of racing the asynchronous capture, and
+`SettingsBucketFixtures.diagnosticsLoadedModel()` injects a fixed synthetic
+capture — fixed capture time, fixed app/Core/protocol versions, one synthetic
+Host label and no retained failure — so the `loaded` PNG renders the summary,
+facts and Host row without Core's generated `source:<fingerprint>` revision or
+any real Host fact.
+`pending-queue-edit` expands its medium sheet during capture, but its refreshed
+baseline is the expanded frame and passed both full verifies. The refresh
+record rewrote 80 baselines: the 79 toolchain-refreshed PNGs plus the
+re-recorded, now-stable `idle-loading` frame; the bucket's `diagnostics/failed`
+re-recorded byte-identical and no baseline outside `07-settings` changed. A
+follow-up record added only the `diagnostics/loaded` baseline and left every
+other PNG unchanged, so the diagnostics sheet is now fully snapshotted.
 
 References live under
 `apps/ios/WhaleReinSnapshotTests/__Snapshots__/<bucket>/<kind>/<component>/<state>__<variant>.png`

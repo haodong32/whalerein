@@ -102,6 +102,10 @@ passing its native ID to the adapter. DSH decides whether the existing
 session is eligible for reuse and can return a new session instead. An
 adapter without preferred-ID support rejects that request before creating
 anything. The transport wire rules are in [Wire contract](../../proto/v1/WIRE.md).
+Codex has no workspace selector on `thread/start`, so a `CreateSession`
+carrying `workspace_id` is rejected as `unsupported` at the adapter boundary
+rather than silently ignored or reinterpreted as a `cwd`; see the
+[Codex App Server adapter](../codex-app-server.md).
 `SelectSessionModel.instance_id`, when present, must name the Agent that owns
 the session: a checked but different Agent is a scope denial, while an unknown
 or unchecked Agent is unavailable. A matching or absent selector keeps the
@@ -233,6 +237,9 @@ per claim, pruned when the claim is no longer waiting) and shared-Agent faults
 (`conflict` or `identityUnstable` after a 2.5 s debounce, once per episode,
 re-armed after recovery or unshare). A reopen while a pairing claim waits routes
 to the Pairing window. Notification permission denial is cached for the run.
+The Agent section of the tray menu always ends with **Refresh agents**, in both
+the inline list (up to four Agents) and the submenu form, so discovery can be
+re-run from the tray regardless of how many Agents are currently known.
 See the [Hub application README](../../host/desktop/README.md#tray-behavior).
 
 Damaged identity or state files are preserved rather than silently regenerated;
@@ -241,50 +248,42 @@ the Settings error state (an interactive launch opens Settings while autostart
 stays in the tray). Recovery choices are documented in the
 [Hub application README](../../host/desktop/README.md#damaged-state-and-startup-errors).
 
-Hub discovers and connects to existing Agent endpoints. Enabling sharing
-does not launch Agent instances. The selected DSH profile owns its lifecycle,
-including loading the App Server at startup.
+Hub discovers Agent profiles, but enabling sharing does not launch every Agent
+instance. The selected DSH profile owns its lifecycle, including loading its
+App Server at startup; enabling a DSH Agent only attaches to the endpoint the
+profile already exposes.
 
-### Shared local Codex App Server
+### Local Codex App Server
 
-Hub discovers the current Codex profile's private Unix socket without checking
-which client is installed or running. By default it checks
-`~/.codex/app-server-control/app-server-control.sock` (or the equivalent
-under `CODEX_HOME`). `WHALEREIN_CODEX_SOCKET` selects an absolute custom
-socket for Hub. The previous `WHALEREIN_CODEX_DESKTOP_SOCKET` setting remains
-a fallback. App Server must report the same local Codex profile on
-initialization. Existing Agent IDs and display names remain durable.
+Codex has no shared daemon requirement. Hub uses the user's own profile
+(`$CODEX_HOME`, falling back to `$HOME/.codex`) and, when the owner turns the
+Codex switch on, lazily starts its own private
+`codex app-server --listen stdio://` child with that home. The child belongs to
+the Hub connection (`kill_on_drop`): turning the switch off releases the live
+connection and reaps the process, a child that exits makes the connection
+closed and the runtime supervisor attaches a fresh one for an enabled Agent,
+and quitting Hub leaves no child behind. Nothing is started before the switch
+is enabled.
 
-In Hub Settings, **Connect Codex** checks the socket and shares the source
-if it is already available. For the standard socket on macOS, inline
-setup offers an owner-triggered Desktop restart or a new Codex CLI terminal.
-The confirmed action prepares the daemon with Codex's idempotent native
-command. Desktop receives a normal quit request before reopening with the
-shared endpoint. An existing terminal CLI must be closed by the owner.
-Hub connects and shares only after the requested socket is available.
-For custom sockets, the inline setup provides manual commands.
+Hub Settings shows Codex exactly like DSH: a normal remote-control switch with
+no setup wizard. A missing or too-old `codex` binary reports the install state;
+a profile that exists but is not signed in reports a prompt to run
+`codex login` or sign in to Codex Desktop. Existing Agent IDs and display names
+remain durable because the profile identity is derived from the Codex home,
+which is stable across the first login.
 
-Start App Server independently of Hub, then open whichever Codex client you
-normally use. Both clients can use the same private socket:
+Reads never resume a thread: session inventory and history use
+`thread/list`/`thread/read`/`thread/turns/list`, so the child never takes over a
+thread Codex Desktop or the Codex CLI is using over the same profile. Writes
+(send, interrupt, model selection, fork) resume the thread on demand and rely
+on the protocol's own busy rejection instead of inspecting private rollout
+files. Approvals and questions on this private child were triggered by Hub
+turns, so the Hub answers them without cross-client ownership filtering.
 
-- **Codex CLI:** point the terminal client at the profile's socket.
-
-  ```sh
-  socket="${CODEX_HOME:-$HOME/.codex}/app-server-control/app-server-control.sock"
-  codex --remote "unix://$socket"
-  ```
-- **Codex Desktop on macOS:** after quitting all existing Desktop processes,
-  use the experimental socket override:
-
-  ```sh
-  socket="$HOME/.codex/app-server-control/app-server-control.sock"
-  open --env "CODEX_APP_SERVER_WS_URL=ws+unix://${socket}:/rpc" '/Applications/ChatGPT.app'
-  ```
-
-Background discovery never launches the server or either client. A missing
-or unreachable socket leaves the source offline. Owner sharing grants paired devices access to
-history and live observation. Turn submission, control, and approvals remain
-with the native clients.
+An explicitly configured external `unix:`, `ws://` or `stdio:` App Server
+remains an advanced owner configuration with its account pin and user-private
+socket checks. See the [Codex App Server adapter](../codex-app-server.md) for
+the protocol surface, settlement ordering and known gaps.
 
 ## Relay transport
 
@@ -344,9 +343,10 @@ new enrollment code, and the legacy field is dropped when the profile is saved.
 ## Session activity alerts
 
 The Hub derives one desensitized session phase independently of any Device
-watch and publishes a `SessionAlertSignal` to Access on every phase change (see
-WIRE). Detection is enabled only when the Cloud relay is composed; a Standalone
-Host opens no background adapter watches. While Access is disconnected the
+watch and publishes a `SessionAlertSignal` to Access on every phase change, plus
+a low-frequency `running` keepalive while a turn keeps running (see WIRE).
+Detection is enabled only when the Cloud relay is composed; a Standalone Host
+opens no background adapter watches. While Access is disconnected the
 monitor releases its adapter watches, and on reconnect it opens a fresh silent
 baseline rather than replaying transitions that happened during the outage.
 
@@ -372,11 +372,15 @@ per-attempt settlements are not turn outcomes. See [DSH adapter turn
 outcomes](dsh-plugin.md#turn-outcomes) and [Codex App
 Server](../codex-app-server.md).
 
-`running` is transition-only (one signal per phase change; no periodic
-heartbeat) and a fresh transition into `running` within 15 seconds of the last
-one is coalesced; a `running` signal after an attention phase is the
-desktop-resolved withdrawal and bypasses that window. Attention and terminal
-transitions are published immediately. `pending_count` counts unexpired
+`running` is emitted on a phase change and then refreshed by a low-frequency
+keepalive: while the derived phase stays `running` with no pending attention,
+the monitor re-emits the same phase every 25 minutes (below the one-hour Live
+Activity stale window) from its existing 1 s tick, with a fresh `event_id` and
+the next per-session sequence, and without any extra adapter read. A fresh
+transition into `running` within 15 seconds of the last one is coalesced; a
+`running` signal after an attention phase is the desktop-resolved withdrawal
+and bypasses that window. Attention and terminal transitions are published
+immediately. `pending_count` counts unexpired
 approvals and, when the adapter supports question batches, answerable batches
 whose content fits within `QUESTION_DETAIL_BYTES` (matching Core's
 `ConversationStore`); legacy adapters without batch support fall back to
@@ -397,6 +401,11 @@ pending is carried rather than written to the connection being recycled. A
 transition observed while no outbox is installed (the transport is already
 disconnected) is not replayed; on reconnect the retained and carried
 transitions are delivered first, then fresh watches install a silent baseline.
+Rather than enter either buffer, a `running` keepalive is best effort: it is
+dropped when no outbox is installed, when a real transition is already retained
+ahead of it, or when the outbox refuses it, because a stale keepalive has no
+value and must never displace an approval or terminal alert. A dropped keepalive
+is not counted as a dropped transition.
 While a retained transition waits, later transitions queue behind it so
 per-session order is preserved. The retained-alert flush and a watch task's
 direct enqueue share one queue lock across the remove→non-blocking-enqueue
@@ -631,15 +640,20 @@ the private Host state directory.
   safe Host-side terminal marker) is a cross-slice design follow-up. The DSH
   and Codex adapters emit the authoritative turn-level `Ended`, but delivery
   of that frame is best effort, so this remains a known loss mode.
-- **`running` has no heartbeat.** Because `running` is emitted only on a phase
-  change, a continuous turn longer than the one-hour Live Activity stale window
-  gets no heartbeat; Cloud's 15 s update throttle and stale deadline assume
-  repeated running updates (`Phase.Alerts()` excludes `running` and the sender
-  calls it the Live Activity heartbeat). A 15 s Hub heartbeat would be safe on
-  the Cloud side (Cloud throttles at 15 s and never alerts for `running`; Access
-  coalesces `running` per pair), but WIRE currently specifies transition-only,
-  so adding it is a WIRE + Hub owner decision. Otherwise document and accept the
-  stale hint.
+- **`running` keepalives are 25 minutes and best effort.** A continuous turn
+  changes phase once, so the monitor now re-emits the announced `running` phase
+  every 25 minutes from its own 1 s tick; that stays below the one-hour Live
+  Activity stale window while Cloud's 15 s update throttle keeps the fan-out
+  bounded. The interval is `SessionAlertConfig.running_heartbeat` and zero
+  disables it. A keepalive is never retained: when the transport is gone, a real
+  transition is retained ahead of it, or the control outbox refuses it, the
+  keepalive is dropped rather than replayed, so it cannot crowd out an approval
+  or terminal alert; dropped keepalives are not counted as dropped transitions.
+  Cloud still never alerts for `running` and Access coalesces it per pair, so
+  the remaining exposure is a keepalive lost between two ticks, which just
+  delays the next refresh by one interval. [WIRE](../../proto/v1/WIRE.md)
+  records the same keepalive: the signal shape, phase enum and
+  `relay_version` are unchanged, so only the emission cadence differs.
 - **Session-alert transport residual.** A signal refused by a full or closing
   control outbox is retained by the monitor (bounded at 64) and a signal already
   queued in a recycled outbox is carried by the transport (bounded at 512), both
@@ -703,12 +717,14 @@ the private Host state directory.
   visible promptly. That steady-state adapter cost is a deliberate product/ops
   trade-off; a slower pending cadence or bounded backoff can be layered on
   without changing transition semantics.
-- **Codex advertises `tool_activity` for a subset.** The adapter sets
-  `SourceFeatures.tool_activity = true` while mapping only
-  `commandExecution`; `fileChange`, `mcpToolCall`, `webSearch` and other
-  documented Codex item types are dropped from history and live updates. See
-  [Codex App Server adapter](../codex-app-server.md#item-mapping-supported-subset)
-  for the pinned item shapes and the follow-up.
+- **Codex `tool_activity` covers the mapped tool items.** The adapter sets
+  `SourceFeatures.tool_activity = true` for `commandExecution`, `fileChange`,
+  `mcpToolCall`, `webSearch`, `dynamicToolCall`, `collabAgentToolCall`,
+  `imageView` and `imageGeneration`. Review-mode and context-compaction items
+  project as notices, and `hookPrompt` fragments plus dynamic-tool image
+  outputs are deliberately unprojected prompt plumbing. See
+  [Codex App Server adapter](../codex-app-server.md#item-mapping)
+  for the pinned item shapes.
 - **Remote alerts are Cloud-only.** Standalone Hosts have no official push
   channel; session-alert detection and owner push registration run only against
   a Cloud account.

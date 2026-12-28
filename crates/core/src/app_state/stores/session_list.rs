@@ -25,6 +25,10 @@ use crate::app_state::stores::op_fence::{OpFence, OpToken};
 #[derive(Default)]
 pub(crate) struct SessionListStore {
     revision: u64,
+    /// Monotone counter incremented only when authoritative backend row data
+    /// lands (`apply_page`, `sync_live_status`, `upsert_row`), independent of
+    /// local UI transitions like `begin_load` or filter/search edits.
+    data_generation: u64,
     load: OpFence,
     more: OpFence,
     host_id: String,
@@ -63,6 +67,10 @@ pub(crate) struct SessionListStore {
 impl SessionListStore {
     pub(crate) fn revision(&self) -> u64 {
         self.revision
+    }
+
+    pub(crate) fn data_generation(&self) -> u64 {
+        self.data_generation
     }
 
     fn bump(&mut self) {
@@ -220,6 +228,13 @@ impl SessionListStore {
         self.inventory
             .get(session_id)
             .filter(|row| row.host_id == host_id)
+    }
+
+    /// Iterate every row this store has observed for the active Host,
+    /// independent of the current search, Agent/workspace and archived
+    /// filters and of the loaded page window.
+    pub(crate) fn inventory_rows(&self) -> impl Iterator<Item = &SessionRow> + '_ {
+        self.inventory.values()
     }
 
     /// Resolve one row exactly as the session switcher currently shows it.
@@ -500,6 +515,7 @@ impl SessionListStore {
         } else {
             SessionListDisplayState::Content
         };
+        self.data_generation += 1;
         self.bump();
     }
 
@@ -635,6 +651,7 @@ impl SessionListStore {
             })
             .unwrap_or(false);
         if changed {
+            self.data_generation += 1;
             self.bump();
         }
     }
@@ -650,6 +667,7 @@ impl SessionListStore {
         } else {
             SessionListDisplayState::Content
         };
+        self.data_generation += 1;
         self.bump();
     }
 
@@ -832,6 +850,7 @@ impl SessionListStore {
         }
         let window = self.rows.clone();
         self.remember_rows(&window);
+        self.data_generation += 1;
         self.bump();
     }
 
@@ -928,6 +947,7 @@ fn decorate_rows(
 mod tests {
     use super::*;
     use crate::api::{SessionList, SessionSummary};
+    use crate::app_state::error::ErrorCode;
     use crate::app_state::snapshot::SessionStatus;
 
     fn summary(id: &str, cwd: &str, updated: i64, archived: bool) -> SessionSummary {
@@ -1274,6 +1294,102 @@ mod tests {
         assert_eq!(snapshot.display_state, SessionListDisplayState::Content);
         assert!(snapshot.showing_cached);
         assert_eq!(snapshot.rows.len(), 1);
+    }
+
+    /// The list window's iron rule: under one Host, a reload (and a reload whose
+    /// page fails) never clears rows that are already displayed and never leaves
+    /// `Content`. Only an authoritative successful page may replace the window.
+    #[test]
+    fn a_same_host_reload_and_its_failure_never_blank_the_window() {
+        let mut store = SessionListStore::default();
+        let first = store.begin_load("host");
+        store.apply_page(
+            first,
+            "host",
+            &list(vec![summary("live-1", "/w", 10, false)], "remote", true),
+            &HashMap::new(),
+            &[agent("agent", "DSH", true)],
+            false,
+        );
+        assert_eq!(
+            store.snapshot().display_state,
+            SessionListDisplayState::Content
+        );
+
+        // A same-Host reload (background reconcile, foreground resume, pull to
+        // refresh) starts while the live rows are displayed: it must not flash
+        // `Loading` or drop them.
+        let reload = store.begin_load("host");
+        let reloading = store.snapshot();
+        assert_eq!(
+            reloading.display_state,
+            SessionListDisplayState::Content,
+            "a same-Host reload must keep the displayed window in Content"
+        );
+        assert_eq!(reloading.rows.len(), 1);
+        assert!(reloading.error.is_none());
+
+        // The cached overlay painted under that reload cannot regress the live
+        // rows or claim the window is cache-backed.
+        store.apply_cached(
+            reload,
+            "host",
+            &[summary("stale-1", "/w", 1, false)],
+            &HashMap::new(),
+            &[],
+        );
+        let overlaid = store.snapshot();
+        assert_eq!(overlaid.rows.len(), 1);
+        assert_eq!(overlaid.rows[0].session_id, "live-1");
+        assert_eq!(overlaid.display_state, SessionListDisplayState::Content);
+        assert!(!overlaid.showing_cached);
+
+        // The reload's page then fails. The rows stay, the window stays
+        // Content, and the failure is reported beside them instead of a fake
+        // cache success that would leave `showing_cached` set with no error (the
+        // permanent "connecting" state) or blank the window on the next apply.
+        store.fail(reload, AppError::from_code("host_offline"));
+        let failed = store.snapshot();
+        assert_eq!(
+            failed.display_state,
+            SessionListDisplayState::Content,
+            "a failed same-Host reload must not blank the window"
+        );
+        assert_eq!(failed.rows.len(), 1);
+        assert_eq!(failed.rows[0].session_id, "live-1");
+        assert_eq!(
+            failed.error.as_ref().map(|error| error.code),
+            Some(ErrorCode::HostOffline)
+        );
+        assert!(
+            !failed.showing_cached,
+            "live rows stay live rows even while the refresh error is shown"
+        );
+        assert!(
+            store.needs_reconcile(),
+            "a reported failure makes the next connectivity recovery reconcile"
+        );
+
+        // An authoritative successful page still replaces the window.
+        let replaced = store.begin_load("host");
+        store.apply_page(
+            replaced,
+            "host",
+            &list(vec![summary("live-2", "/w", 20, false)], "remote", true),
+            &HashMap::new(),
+            &[],
+            false,
+        );
+        let replaced = store.snapshot();
+        assert_eq!(
+            replaced
+                .rows
+                .iter()
+                .map(|row| row.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["live-2"]
+        );
+        assert!(replaced.error.is_none());
     }
 
     #[test]
@@ -2004,5 +2120,45 @@ mod tests {
             "a row waiting for confirmation belongs to the pinned active section"
         );
         assert_eq!(snapshot.rows[0].session_id, "b");
+    }
+
+    #[test]
+    fn the_next_attention_session_ignores_the_active_list_filter() {
+        let mut store = SessionListStore::default();
+        let token = store.begin_load("host");
+        let mut pending = summary("pending", "/work/beta", 20, false);
+        pending.needs_confirmation = true;
+        store.apply_page(
+            token,
+            "host",
+            &list(
+                vec![summary("current", "/work/alpha", 10, false), pending],
+                "remote",
+                true,
+            ),
+            &HashMap::new(),
+            &[agent("agent-1", "DSH", true)],
+            false,
+        );
+        let current = crate::app_state::snapshot::SessionRef::new("host", "current");
+        let select = |store: &SessionListStore| {
+            crate::app_state::policy::select_next_attention_session(
+                &current,
+                store.inventory_rows(),
+            )
+            .map(|target| target.session.session_id)
+        };
+        assert_eq!(select(&store).as_deref(), Some("pending"));
+
+        // A search and an Agent filter empty the visible page, but the
+        // Host-scoped inventory keeps naming the pending session.
+        store.set_query("no matching session");
+        assert!(store.snapshot().rows.is_empty());
+        assert_eq!(select(&store).as_deref(), Some("pending"));
+
+        store.set_query("");
+        store.set_agent_filter(Some("agent-2"));
+        assert!(store.snapshot().rows.is_empty());
+        assert_eq!(select(&store).as_deref(), Some("pending"));
     }
 }

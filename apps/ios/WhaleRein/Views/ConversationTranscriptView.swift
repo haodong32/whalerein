@@ -16,6 +16,7 @@ struct ConversationTranscriptView: View {
     @Binding var isNearBottom: Bool
     @Binding var hasUnreadBelow: Bool
     var onInitialLayoutReady: (() -> Void)? = nil
+    var onReuseInComposer: ((String) -> Void)? = nil
 
     var body: some View {
         TranscriptCollectionView(
@@ -28,7 +29,8 @@ struct ConversationTranscriptView: View {
             bottomContentInset: bottomContentInset,
             isNearBottom: $isNearBottom,
             hasUnreadBelow: $hasUnreadBelow,
-            onInitialLayoutReady: onInitialLayoutReady
+            onInitialLayoutReady: onInitialLayoutReady,
+            onReuseInComposer: onReuseInComposer
         )
         // Edge-to-edge frame enables iOS 26 soft scroll-edge effects behind
         // the navigation bar and floating composer. Ignoring both `.container`

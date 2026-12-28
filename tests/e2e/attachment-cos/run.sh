@@ -406,6 +406,8 @@ if [ "$E2E_DRY_RUN" = 1 ]; then
     grep -q "retention: $CFG_RETENTION" "$WORK_DIR/access.yaml" || die "rendered config has the wrong retention"
     grep -q "upload_timeout: $CFG_UPLOAD_TIMEOUT" "$WORK_DIR/access.yaml" || die "rendered config has the wrong upload timeout"
     grep -q "max_object_bytes: $CFG_MAX_OBJECT" "$WORK_DIR/access.yaml" || die "rendered config has the wrong object limit"
+    grep -q "envelope_bytes: $CFG_MAX_OBJECT" "$WORK_DIR/access.yaml" || die "rendered config has the wrong transport envelope"
+    grep -q "reserved_bytes: $((2 * CFG_MAX_OBJECT))" "$WORK_DIR/access.yaml" || die "rendered config has the wrong reserved budget"
     grep -Fq '  client_reference:' "$WORK_DIR/access.yaml" || die "rendered config does not enable client_reference"
     grep -Fq '    key: "${WHALEREIN_CLIENT_REF_KEY:-}"' "$WORK_DIR/access.yaml" || die "rendered config does not bind WHALEREIN_CLIENT_REF_KEY"
     grep -Fq '    window: monthly' "$WORK_DIR/access.yaml" || die "rendered config has the wrong client reference window"

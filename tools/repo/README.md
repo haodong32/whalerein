@@ -17,7 +17,7 @@ without executing a task.
 | Command | Behavior |
 |---|---|
 | `projects` | List registered IDs, paths, languages and supported operations. |
-| `plan [--base REF]` | Read-only. List files changed since the merge base with `REF` (default `main`, plus uncommitted and untracked files) and suggest affected projects, iteration commands, final coverage commands and integration targets (`proto`, `storage`, `transport`, `chain`, `native-dsh`, or the leaf owning a changed integration case) with a reason each. Integration hints are candidates, not requirements: iterate with `--only TEXT` and follow [testing policy](../../docs/testing.md#choose-checks-for-a-change). Use `--json` for machine output. |
+| `plan [--base REF]` | Read-only. List files changed since the merge base with `REF` (default `main`, plus uncommitted and untracked files) and suggest affected projects, iteration commands, final coverage commands and integration targets (`protocol`, `transport`, `chain`, `native-dsh`, or the leaf owning a changed integration case) with a reason each. Integration hints are candidates, not requirements: iterate with `--only TEXT` and follow [testing policy](../../docs/testing.md#choose-checks-for-a-change). Use `--json` for machine output. |
 | `doctor [TARGET]` | Probe basic tools or prerequisites for a target. `doctor --matrix` reports which `test` targets this machine can run and which tools block the rest. |
 | `fmt [TARGET]` | Write formatting changes. |
 | `check [TARGET]` | Check formatting and run static analysis without modifying source. |
@@ -188,8 +188,7 @@ scheduled main-branch cache baseline. Reports are uploaded as
 `integration-<run-id>-<attempt>` Artifacts.
 
 Every run reclaims unused preinstalled images and SDKs on its disposable
-GitHub-hosted Linux VM and requires 24 GiB free before image building. The
-storage helper rejects local, self-hosted and non-Linux environments.
+GitHub-hosted Linux VM and requires 24 GiB free before image building.
 The runner preserves observed execution facts when a run fails.
 
 Inspect its content fingerprint locally:
@@ -415,7 +414,7 @@ RECORD_SNAPSHOTS=1 ./repo test ios-snapshot --only ConnectionStatusSnapshots
 ```
 
 `protocol` is an alias for `protocol-vectors`. `integration` runs
-`protocol-vectors`, `storage`, `transport`, `chain`, and `native-dsh`. The iOS targets require a native macOS host. Use
+`protocol-vectors`, `transport`, `chain`, and `native-dsh`. The iOS targets require a native macOS host. Use
 `ios-unit`, `ios-ui`, and `ios-integration` for whole plans, or `ios-ui-smoke`
 for the CI smoke selection. Bare test selects registered unit targets only.
 

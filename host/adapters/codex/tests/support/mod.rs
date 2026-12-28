@@ -1,11 +1,15 @@
-//! In-process fake Codex App Server used by the connector's integration tests.
+//! Fake Codex App Server used by the connector's integration tests.
 //!
-//! It speaks the same JSON-RPC framing as `codex app-server` over a temporary
-//! Unix socket (WebSocket text frames) and models the subset of the pinned
-//! 0.130.0 schema that the adapter exercises: initialize, threads, turns,
-//! items, models, native approvals and native user-input questions. It can
-//! broadcast a server request to several clients, hold a turn open, and be
-//! restarted against the same store.
+//! One [`FakeDispatcher`] models the subset of the pinned 0.130.0 schema that
+//! the adapter exercises: initialize, accounts, threads, turns, items, models,
+//! native approvals and native user-input questions. Two transports share it:
+//!
+//! - [`FakeServer`]: an in-process server over a temporary Unix socket
+//!   (WebSocket text frames). It can broadcast a server request to several
+//!   clients, hold a turn open, and be restarted against the same store.
+//! - [`fake_local_binary`]: a shell wrapper that re-executes an ignored test as
+//!   a newline-delimited-JSON App Server on stdin/stdout, for the adapter's
+//!   default lazy `stdio://` launch path.
 
 #![allow(dead_code)]
 
@@ -353,6 +357,12 @@ impl FakeStore {
         self.log.lock().await.clone()
     }
 
+    /// Forget the method log so an assertion can name an exact request
+    /// sequence for one command.
+    pub async fn clear_log(&self) {
+        self.log.lock().await.clear();
+    }
+
     fn rollout_path(&self, id: &str) -> String {
         self.home
             .join("sessions")
@@ -384,7 +394,7 @@ impl FakeStore {
     }
 }
 
-struct Client {
+pub(crate) struct Client {
     id: u64,
     tx: mpsc::UnboundedSender<Value>,
 }
@@ -453,7 +463,6 @@ impl FakeServer {
         let accept_store = Arc::clone(&store);
         let accept_clients = Arc::clone(&clients);
         let accept_pending = Arc::clone(&pending);
-        let accept_next_id = Arc::clone(&next_server_id);
         let accept_shutdown = Arc::clone(&shutdown);
         let accept_next_client = Arc::clone(&next_client);
         let accept_task = tokio::spawn(async move {
@@ -469,7 +478,6 @@ impl FakeServer {
                             Arc::clone(&accept_store),
                             Arc::clone(&accept_clients),
                             Arc::clone(&accept_pending),
-                            Arc::clone(&accept_next_id),
                             Arc::clone(&accept_shutdown),
                         ));
                     }
@@ -704,7 +712,8 @@ impl FakeServer {
 
     /// Finish an in-progress turn with a committed assistant message.
     pub async fn complete_turn(&self, thread: &str, turn_id: &str, text: &str) {
-        complete_turn_inner(&self.store, &self.clients, thread, turn_id, text).await;
+        let sink = FrameSink::Clients(Arc::clone(&self.clients));
+        complete_turn_inner(&self.store, &sink, thread, turn_id, text).await;
     }
 
     /// Resolve a pending native request without a client answer (for example a
@@ -732,7 +741,6 @@ async fn spawn_client(
     store: Arc<FakeStore>,
     clients: Arc<Mutex<Vec<Client>>>,
     pending: Arc<Mutex<HashMap<i64, PendingServerRequest>>>,
-    next_server_id: Arc<AtomicI64>,
     shutdown: Arc<Notify>,
 ) {
     let Ok(websocket) = accept_async(stream).await else {
@@ -740,7 +748,6 @@ async fn spawn_client(
     };
     let (mut sink, mut source) = websocket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
-    let experimental = Arc::new(AtomicBool::new(false));
     clients.lock().await.push(Client { id: client_id, tx });
 
     let writer_shutdown = Arc::clone(&shutdown);
@@ -767,12 +774,12 @@ async fn spawn_client(
     });
 
     let handler = FakeHandler {
-        store,
-        clients: Arc::clone(&clients),
+        dispatcher: FakeDispatcher {
+            store,
+            sink: FrameSink::Clients(Arc::clone(&clients)),
+            experimental: AtomicBool::new(false),
+        },
         pending: Arc::clone(&pending),
-        next_server_id: Arc::clone(&next_server_id),
-        experimental: Arc::clone(&experimental),
-        client_id,
     };
     while let Some(Ok(message)) = source.next().await {
         let text = match message {
@@ -785,7 +792,6 @@ async fn spawn_client(
             continue;
         };
         if let Some(response) = handler.handle(value).await {
-            eprintln!("FAKE response ready for client {client_id}");
             if let Some(client) = clients
                 .lock()
                 .await
@@ -793,9 +799,6 @@ async fn spawn_client(
                 .find(|client| client.id == client_id)
             {
                 let _ = client.tx.send(response);
-                eprintln!("FAKE response queued for client {client_id}");
-            } else {
-                eprintln!("FAKE client {client_id} not found");
             }
         }
     }
@@ -803,13 +806,72 @@ async fn spawn_client(
     writer.abort();
 }
 
-struct FakeHandler {
+/// Outbound frame sink shared by the in-process WebSocket fake and the
+/// re-executed stdio fake. Both servers use one dispatcher; only the sink and
+/// the server-initiated-request handling differ.
+#[derive(Clone)]
+pub(crate) enum FrameSink {
+    /// Broadcast to every connected WebSocket client (the pinned server
+    /// broadcasts notifications to all of its clients).
+    Clients(Arc<Mutex<Vec<Client>>>),
+    /// NDJSON frames drained by a blocking writer thread in the stdio entry
+    /// test. `Sender` is not `Sync`, so the mutex makes the sink shareable
+    /// across the auto-complete task.
+    Stdout(Arc<std::sync::Mutex<std::sync::mpsc::Sender<Value>>>),
+}
+
+impl FrameSink {
+    pub async fn send(&self, value: Value) {
+        match self {
+            Self::Clients(clients) => {
+                let clients = clients.lock().await;
+                for client in clients.iter() {
+                    let _ = client.tx.send(value.clone());
+                }
+            }
+            Self::Stdout(sender) => {
+                let _ = sender
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .send(value);
+            }
+        }
+    }
+}
+
+/// Transport-agnostic request dispatcher: the WebSocket fake and the stdio
+/// fake share this exact request and notification behavior.
+pub(crate) struct FakeDispatcher {
     store: Arc<FakeStore>,
-    clients: Arc<Mutex<Vec<Client>>>,
+    sink: FrameSink,
+    experimental: AtomicBool,
+}
+
+impl FakeDispatcher {
+    pub fn new(store: Arc<FakeStore>, sink: FrameSink) -> Self {
+        Self {
+            store,
+            sink,
+            experimental: AtomicBool::new(false),
+        }
+    }
+
+    /// Send one frame to every connected client (one stdio stream).
+    pub async fn send_frame(&self, value: Value) {
+        self.sink.send(value).await;
+    }
+
+    async fn broadcast(&self, value: Value) {
+        self.sink.send(value).await;
+    }
+}
+
+/// Per-WebSocket-client wrapper that additionally routes responses to
+/// server-initiated requests (approvals/questions), which only the external
+/// harness exercises.
+struct FakeHandler {
+    dispatcher: FakeDispatcher,
     pending: Arc<Mutex<HashMap<i64, PendingServerRequest>>>,
-    next_server_id: Arc<AtomicI64>,
-    experimental: Arc<AtomicBool>,
-    client_id: u64,
 }
 
 impl FakeHandler {
@@ -834,30 +896,28 @@ impl FakeHandler {
                             })
                             .unwrap_or(Value::Null),
                     );
-                    let resolved = json!({
-                        "method": "serverRequest/resolved",
-                        "params": {"requestId": id, "threadId": pending.thread},
-                    });
-                    let clients = self.clients.lock().await;
-                    for client in clients.iter() {
-                        let _ = client.tx.send(resolved.clone());
-                    }
+                    self.dispatcher
+                        .broadcast(json!({
+                            "method": "serverRequest/resolved",
+                            "params": {"requestId": id, "threadId": pending.thread},
+                        }))
+                        .await;
                 }
             }
             return None;
         }
         let method = method.unwrap().to_string();
         let params = value.get("params").cloned().unwrap_or(Value::Null);
-        eprintln!("FAKE <- {method} id={id:?}");
-        let result = self.call(&method, params).await?;
+        let result = self.dispatcher.call(&method, params).await?;
         let id = id?;
-        eprintln!("FAKE -> {method} id={id:?} ok={}", result.is_ok());
         Some(match result {
             Ok(result) => json!({"id": id, "result": result}),
             Err((code, message)) => json!({"id": id, "error": {"code": code, "message": message}}),
         })
     }
+}
 
+impl FakeDispatcher {
     async fn call(&self, method: &str, params: Value) -> Option<Result<Value, (i64, String)>> {
         self.store.log(method).await;
         if let Some(overridden) = self.store.next_override(method).await {
@@ -1213,14 +1273,14 @@ impl FakeHandler {
                 .await;
                 if self.store.auto_complete.load(Ordering::SeqCst) {
                     let store = Arc::clone(&self.store);
-                    let clients = Arc::clone(&self.clients);
+                    let sink = self.sink.clone();
                     let thread = thread_id.to_string();
                     let turn = turn_id.clone();
                     tokio::spawn(async move {
                         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                         complete_turn_inner(
                             &store,
-                            &clients,
+                            &sink,
                             &thread,
                             &turn,
                             &format!("reply {turn}"),
@@ -1304,40 +1364,11 @@ impl FakeHandler {
             other => Err((-32601, format!("unsupported method {other}"))),
         }
     }
-
-    async fn broadcast(&self, value: Value) {
-        let clients = self.clients.lock().await;
-        for client in clients.iter() {
-            let _ = client.tx.send(value.clone());
-        }
-    }
-
-    /// Broadcast an arbitrary notification frame to every connected client.
-    pub async fn notify(&self, value: Value) {
-        self.broadcast(value).await;
-    }
-
-    /// Send a server-initiated request with caller supplied params and capture
-    /// whatever response the client writes.
-    pub async fn request_raw(&self, method: &str, params: Value) -> ServerCall {
-        let id = self.next_server_id.fetch_add(1, Ordering::SeqCst);
-        let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(
-            id,
-            PendingServerRequest {
-                sender: tx,
-                thread: String::new(),
-            },
-        );
-        self.broadcast(json!({"id": id, "method": method, "params": params}))
-            .await;
-        ServerCall { id, receiver: rx }
-    }
 }
 
 async fn complete_turn_inner(
     store: &Arc<FakeStore>,
-    clients: &Arc<Mutex<Vec<Client>>>,
+    sink: &FrameSink,
     thread: &str,
     turn_id: &str,
     text: &str,
@@ -1359,28 +1390,26 @@ async fn complete_turn_inner(
         entry.updated_at = now_seconds();
         turn.clone()
     };
-    let clients = clients.lock().await;
-    let send = |value: Value| {
-        for client in clients.iter() {
-            let _ = client.tx.send(value.clone());
-        }
-    };
-    send(json!({
+    sink.send(json!({
         "method": "item/agentMessage/delta",
         "params": {"threadId": thread, "turnId": turn_id, "itemId": agent_item["id"], "delta": "streaming "},
-    }));
-    send(json!({
+    }))
+    .await;
+    sink.send(json!({
         "method": "item/completed",
         "params": {"threadId": thread, "turnId": turn_id, "item": agent_item, "completedAtMs": now_millis()},
-    }));
-    send(json!({
+    }))
+    .await;
+    sink.send(json!({
         "method": "turn/completed",
         "params": {"threadId": thread, "turn": completed_turn.to_value(true)},
-    }));
-    send(json!({
+    }))
+    .await;
+    sink.send(json!({
         "method": "thread/status/changed",
         "params": {"threadId": thread, "status": {"type": "idle"}},
-    }));
+    }))
+    .await;
 }
 
 fn required_str(params: &Value, field: &str) -> Result<String, (i64, String)> {
@@ -1511,10 +1540,13 @@ pub fn external_adapter_with_timeout(
     home: PathBuf,
     request_timeout: Duration,
 ) -> CodexAdapter {
-    let managed_root = tempfile::tempdir().unwrap().keep();
+    // The local profile stays inert: discovery is pointed at a binary that
+    // never reports a supported release, and at a throwaway home so a real
+    // `codex` on PATH is never launched by these tests.
+    let local_home = tempfile::tempdir().unwrap().keep();
     CodexAdapter::new(CodexAdapterConfig {
         binary: Some(binary.to_path_buf()),
-        data_root: Some(managed_root),
+        codex_home: Some(local_home),
         label: "Fake Codex".into(),
         externals: vec![ExternalEndpoint {
             label: "Fake Codex".into(),
@@ -1626,32 +1658,8 @@ where
 }
 
 // ---------------------------------------------------------------------------
-// Managed and stdio fixture binaries.
+// Local stdio and external stdio fixture binaries.
 // ---------------------------------------------------------------------------
-
-/// Knobs baked into a fake managed App Server wrapper script.
-#[derive(Clone)]
-pub struct FakeManagedOptions {
-    /// Version printed for `app-server --version`.
-    pub probe_version: String,
-    /// Home reported at initialize; defaults to `CODEX_HOME`.
-    pub reported_home: Option<PathBuf>,
-    /// Version embedded in the reported user agent.
-    pub server_version: String,
-    /// Account email reported by `account/read`; `None` reports no account.
-    pub account_email: Option<String>,
-}
-
-impl Default for FakeManagedOptions {
-    fn default() -> Self {
-        Self {
-            probe_version: "0.130.0".into(),
-            reported_home: None,
-            server_version: "0.130.0".into(),
-            account_email: Some("fixture@example.com".into()),
-        }
-    }
-}
 
 fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
@@ -1666,39 +1674,90 @@ fn write_executable(path: &Path, body: &str) {
     }
 }
 
-/// A fake `codex` binary that reports the optioned version and, when launched as
-/// an App Server, re-executes this test binary's `fake_managed_server_entry`
-/// test as an in-process fake server on the requested Unix socket.
-pub fn fake_managed_binary(
-    directory: &Path,
-    socket: &Path,
-    options: &FakeManagedOptions,
-) -> PathBuf {
-    let path = directory.join("fake-codex-managed");
+/// A script that only answers `codex --version`. Enough for discovery tests
+/// that need deterministic Installed/Unsupported/NotInstalled states without
+/// launching an App Server.
+#[cfg(unix)]
+pub fn fake_version_binary(directory: &Path, release: &str) -> PathBuf {
+    let path = directory.join("fake-codex-version");
+    let body = format!(
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  printf '%s\\n' {}\n  exit 0\nfi\nexit 1\n",
+        shell_quote(&format!("codex-cli {release}"))
+    );
+    write_executable(&path, &body);
+    path
+}
+
+/// Knobs baked into the fake local `codex` wrapper script.
+#[cfg(unix)]
+#[derive(Clone)]
+pub struct FakeLocalOptions {
+    /// Release printed for `codex --version` (drives the install probe).
+    pub probe_version: String,
+    /// Release embedded in the `initialize` user agent.
+    pub server_version: String,
+    /// Home reported at `initialize`; defaults to the inherited `CODEX_HOME`.
+    pub reported_home: Option<PathBuf>,
+    /// Account email reported by `account/read`; `None` reports no account and
+    /// therefore an unauthenticated profile.
+    pub account_email: Option<String>,
+    /// Account kind reported by `account/read`.
+    pub account_kind: String,
+}
+
+#[cfg(unix)]
+impl Default for FakeLocalOptions {
+    fn default() -> Self {
+        Self {
+            probe_version: "0.130.0".into(),
+            server_version: "0.130.0".into(),
+            reported_home: None,
+            account_email: Some("fixture@example.com".into()),
+            account_kind: "chatgpt".into(),
+        }
+    }
+}
+
+/// Paths owned by a re-executed local stdio fake.
+#[cfg(unix)]
+pub struct FakeLocal {
+    pub binary: PathBuf,
+    /// Written by the wrapper script with the App Server child's PID before it
+    /// `exec`s the entry test, so a test can prove the process was reaped.
+    pub pid_file: PathBuf,
+}
+
+/// A fake `codex` binary for the default lazy local profile.
+///
+/// - `--version` prints the optioned probe release.
+/// - `app-server --listen stdio://` records its PID and re-executes this test
+///   binary's ignored `fake_local_server_entry` test, which speaks
+///   newline-delimited JSON on the App Server pipe. Knobs travel through the
+///   `WHALEREIN_FAKE_*` environment variables.
+pub fn fake_local_binary(directory: &Path, options: &FakeLocalOptions) -> FakeLocal {
+    let binary = directory.join("fake-codex-local");
+    let pid_file = directory.join("fake-local.pid");
+    let log_file = directory.join("fake-local.log");
     let test_binary = std::env::current_exe().unwrap();
-    let mut body = String::new();
-    body.push_str("#!/bin/sh\n");
+    let mut body = String::from("#!/bin/sh\n");
     body.push_str("if [ \"$1\" = \"--version\" ]; then\n");
     body.push_str(&format!(
         "  printf '%s\\n' {}\n  exit 0\nfi\n",
-        shell_quote(&options.probe_version)
+        shell_quote(&format!("codex-cli {}", options.probe_version))
     ));
     body.push_str("if [ \"$1\" = \"app-server\" ]; then\n");
-    body.push_str("  export WHALEREIN_FAKE_MODE=unix\n");
     body.push_str(&format!(
-        "  export WHALEREIN_FAKE_SOCKET={}\n",
-        shell_quote(&socket.to_string_lossy())
+        "  echo $$ > {}\n",
+        shell_quote(&pid_file.to_string_lossy())
     ));
     body.push_str(&format!(
         "  export WHALEREIN_FAKE_VERSION={}\n",
         shell_quote(&options.server_version)
     ));
-    if let Some(home) = &options.reported_home {
-        body.push_str(&format!(
-            "  export WHALEREIN_FAKE_HOME={}\n",
-            shell_quote(&home.to_string_lossy())
-        ));
-    }
+    body.push_str(&format!(
+        "  export WHALEREIN_FAKE_ACCOUNT_KIND={}\n",
+        shell_quote(&options.account_kind)
+    ));
     match &options.account_email {
         Some(email) => body.push_str(&format!(
             "  export WHALEREIN_FAKE_ACCOUNT_EMAIL={}\n",
@@ -1706,13 +1765,138 @@ pub fn fake_managed_binary(
         )),
         None => body.push_str("  export WHALEREIN_FAKE_ACCOUNT_EMAIL=\n"),
     }
+    if let Some(home) = &options.reported_home {
+        body.push_str(&format!(
+            "  export WHALEREIN_FAKE_HOME={}\n",
+            shell_quote(&home.to_string_lossy())
+        ));
+    } else {
+        // Default: report the `CODEX_HOME` the adapter launched the child with,
+        // which is the configured home it verifies against.
+        body.push_str("  export WHALEREIN_FAKE_HOME=\"$CODEX_HOME\"\n");
+    }
     body.push_str(&format!(
-        "  exec {} --ignored --exact fake_managed_server_entry\n",
-        shell_quote(&test_binary.to_string_lossy())
+        "  export WHALEREIN_FAKE_PID_FILE={}\n",
+        shell_quote(&pid_file.to_string_lossy())
+    ));
+    // libtest prints its own progress on stdout. Duplicate the App Server pipe
+    // onto fd 3 and send the harness output to a log file so the NDJSON stream
+    // the adapter reads on stdout stays clean.
+    body.push_str("  exec 3>&1\n");
+    body.push_str(&format!(
+        "  exec {} --ignored --exact support::fake_local_server_entry >/dev/null 2>>{}\n",
+        shell_quote(&test_binary.to_string_lossy()),
+        shell_quote(&log_file.to_string_lossy())
     ));
     body.push_str("fi\nexit 1\n");
-    write_executable(&path, &body);
-    path
+    write_executable(&binary, &body);
+    FakeLocal { binary, pid_file }
+}
+
+/// Re-executed by [`fake_local_binary`] as the lazily started App Server.
+///
+/// It shares [`FakeDispatcher`] with the in-process WebSocket fake, so the
+/// request behavior is identical. What it does not implement is the
+/// server-initiated approval/question request stream: local-profile tests use
+/// only the local lifecycle (attach, list, session creation), and the external
+/// harness covers approvals and questions.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "re-executed by fake_local_binary; not a standalone test"]
+async fn fake_local_server_entry() {
+    use std::io::{BufRead, Write};
+    use std::os::fd::FromRawFd;
+
+    // The wrapper script exports this; a plain `--ignored` run must not touch
+    // the inherited file descriptors.
+    let Some(_pid_file) = std::env::var_os("WHALEREIN_FAKE_PID_FILE") else {
+        return;
+    };
+    let home = std::env::var_os("WHALEREIN_FAKE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
+        .expect("the fake local server needs a Codex home");
+    let mut store = FakeStore::new(home);
+    {
+        let store = Arc::get_mut(&mut store).expect("sole owner");
+        if let Ok(version) = std::env::var("WHALEREIN_FAKE_VERSION") {
+            if !version.is_empty() {
+                store.server_version = version;
+            }
+        }
+        if let Ok(kind) = std::env::var("WHALEREIN_FAKE_ACCOUNT_KIND") {
+            if !kind.is_empty() {
+                store.account_kind = kind;
+            }
+        }
+        store.account_email = std::env::var("WHALEREIN_FAKE_ACCOUNT_EMAIL")
+            .ok()
+            .filter(|email| !email.is_empty());
+    }
+
+    // fd 3 is a duplicate of the App Server pipe (see `fake_local_binary`).
+    let output = unsafe { std::fs::File::from_raw_fd(3) };
+    let (out_tx, out_rx) = std::sync::mpsc::channel::<Value>();
+    std::thread::spawn(move || {
+        let mut out = std::io::BufWriter::new(output);
+        for value in out_rx {
+            if writeln!(out, "{value}").is_err() || out.flush().is_err() {
+                break;
+            }
+        }
+    });
+    let dispatcher = FakeDispatcher::new(
+        store,
+        FrameSink::Stdout(Arc::new(std::sync::Mutex::new(out_tx))),
+    );
+
+    // stdin is a blocking pipe; read it on a dedicated thread and feed the
+    // async dispatcher.
+    let (in_tx, mut in_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let Ok(value) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            if in_tx.send(value).is_err() {
+                break;
+            }
+        }
+    });
+
+    while let Some(value) = in_rx.recv().await {
+        let id = value.get("id").cloned();
+        let Some(method) = value
+            .get("method")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        else {
+            // Response to a server-initiated request; the local profile never
+            // sends those, so there is nothing to route.
+            continue;
+        };
+        if id.is_none() {
+            // Client notification (`initialized`): no reply is expected, but it
+            // still has to reach the dispatcher for `initialized` handling.
+            let _ = dispatcher.call(&method, Value::Null).await;
+            continue;
+        }
+        let params = value.get("params").cloned().unwrap_or(Value::Null);
+        let Some(result) = dispatcher.call(&method, params).await else {
+            continue;
+        };
+        let id = id.expect("checked above");
+        let response = match result {
+            Ok(result) => json!({"id": id, "result": result}),
+            Err((code, message)) => json!({"id": id, "error": {"code": code, "message": message}}),
+        };
+        dispatcher.send_frame(response).await;
+    }
 }
 
 /// A fake stdio App Server that answers initialize and account/read. Request

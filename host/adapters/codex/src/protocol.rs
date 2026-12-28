@@ -11,11 +11,15 @@
 //! for completeness and are not consumed by this adapter yet.
 #![allow(dead_code)]
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// App Server release this adapter was verified against.
-pub const PINNED_VERSION: &str = "0.130.0";
+/// Oldest App Server release this adapter is verified against. Newer releases
+/// are accepted because the protocol surface is capability-probed and the
+/// connector only sends verbs present in the verified schema.
+pub const MIN_SUPPORTED_VERSION: &str = "0.130.0";
 
 /// Product lookup key. Presentation/registration only.
 pub const PRODUCT_KEY: &str = "codex";
@@ -251,6 +255,100 @@ pub(crate) enum McpToolCallStatus {
     Other,
 }
 
+/// Lifecycle state reported on a `dynamicToolCall` item.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum DynamicToolCallStatus {
+    #[default]
+    InProgress,
+    Completed,
+    Failed,
+    #[serde(other)]
+    Other,
+}
+
+/// Lifecycle state reported on a `collabAgentToolCall` item.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum CollabAgentToolCallStatus {
+    #[default]
+    InProgress,
+    Completed,
+    Failed,
+    #[serde(other)]
+    Other,
+}
+
+/// Collaboration tool named by a `collabAgentToolCall` item.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum CollabAgentTool {
+    SpawnAgent,
+    SendInput,
+    ResumeAgent,
+    Wait,
+    CloseAgent,
+    #[default]
+    #[serde(other)]
+    Other,
+}
+
+/// Last known state of one target agent inside a collaboration tool call.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CollabAgentState {
+    #[serde(default)]
+    pub status: CollabAgentStatus,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+/// Lifecycle state of one collaboration target agent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum CollabAgentStatus {
+    PendingInit,
+    Running,
+    Interrupted,
+    Completed,
+    Errored,
+    Shutdown,
+    NotFound,
+    #[default]
+    #[serde(other)]
+    Other,
+}
+
+/// One output content item of a dynamic tool call.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub(crate) enum DynamicToolOutputItem {
+    InputText {
+        #[serde(default)]
+        text: String,
+    },
+    InputImage {
+        #[serde(default)]
+        image_url: String,
+    },
+    #[serde(other)]
+    Other,
+}
+
+/// One hook-injected prompt fragment of a `hookPrompt` item.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HookPromptFragment {
+    #[serde(default)]
+    pub hook_run_id: String,
+    #[serde(default)]
+    pub text: String,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct FileChangeEntry {
@@ -271,7 +369,11 @@ impl FileChangeEntry {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub(crate) enum NativeItem {
     UserMessage {
         id: String,
@@ -329,6 +431,83 @@ pub(crate) enum NativeItem {
         #[serde(default)]
         text: String,
     },
+    /// A tool registered dynamically for this thread. The call is projected as
+    /// a tool row; the raw argument object is never printed.
+    DynamicToolCall {
+        id: String,
+        #[serde(default)]
+        namespace: Option<String>,
+        #[serde(default)]
+        tool: String,
+        #[serde(default)]
+        status: DynamicToolCallStatus,
+        #[serde(default)]
+        arguments: Value,
+        #[serde(default)]
+        content_items: Option<Vec<DynamicToolOutputItem>>,
+        #[serde(default)]
+        duration_ms: Option<i64>,
+        #[serde(default)]
+        success: Option<bool>,
+    },
+    /// A collaboration tool call that spawns or drives other agent threads.
+    CollabAgentToolCall {
+        id: String,
+        #[serde(default)]
+        tool: CollabAgentTool,
+        #[serde(default)]
+        status: CollabAgentToolCallStatus,
+        #[serde(default)]
+        sender_thread_id: String,
+        #[serde(default)]
+        receiver_thread_ids: Vec<String>,
+        #[serde(default)]
+        agents_states: HashMap<String, CollabAgentState>,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        prompt: Option<String>,
+    },
+    /// An image the thread inspected. Only the path is projected, never bytes.
+    ImageView {
+        id: String,
+        #[serde(default)]
+        path: String,
+    },
+    /// A generated image. Only the saved path summary is projected.
+    ImageGeneration {
+        id: String,
+        #[serde(default)]
+        status: String,
+        #[serde(default)]
+        result: String,
+        #[serde(default)]
+        revised_prompt: Option<String>,
+        #[serde(default)]
+        saved_path: Option<String>,
+    },
+    /// The thread entered review mode for the given review selection.
+    EnteredReviewMode {
+        id: String,
+        #[serde(default)]
+        review: String,
+    },
+    /// The thread left review mode.
+    ExitedReviewMode {
+        id: String,
+        #[serde(default)]
+        review: String,
+    },
+    /// The thread compacted its context window.
+    ContextCompaction { id: String },
+    /// Hook-injected prompt fragments. Parsed so the item keeps an identity, but
+    /// intentionally not projected: these are developer/system prompt plumbing,
+    /// not user-visible conversation content.
+    HookPrompt {
+        id: String,
+        #[serde(default)]
+        fragments: Vec<HookPromptFragment>,
+    },
     #[serde(other)]
     Other,
 }
@@ -343,7 +522,15 @@ impl NativeItem {
             | Self::McpToolCall { id, .. }
             | Self::WebSearch { id, .. }
             | Self::Reasoning { id, .. }
-            | Self::Plan { id, .. } => Some(id),
+            | Self::Plan { id, .. }
+            | Self::DynamicToolCall { id, .. }
+            | Self::CollabAgentToolCall { id, .. }
+            | Self::ImageView { id, .. }
+            | Self::ImageGeneration { id, .. }
+            | Self::EnteredReviewMode { id, .. }
+            | Self::ExitedReviewMode { id, .. }
+            | Self::ContextCompaction { id }
+            | Self::HookPrompt { id, .. } => Some(id),
             Self::Other => None,
         }
     }
@@ -686,6 +873,16 @@ pub(crate) fn reject_code_for(message: &str) -> crate::RejectCode {
         || message.contains("expectedturnid")
     {
         RejectCode::StaleTarget
+    } else if message.contains("already has an active turn")
+        || message.contains("turn in progress")
+        || message.contains("turn already active")
+        || message.contains("while another turn")
+        || message.contains("active turn is not finished")
+    {
+        // A write raced the thread's existing turn. The App Server rejects the
+        // second turn instead of queueing it; surface that as Busy so callers
+        // can wait for the running turn or fork the session.
+        RejectCode::Busy
     } else if message.contains("already resolved") {
         RejectCode::Conflict
     } else if message.contains("no rollout found")
@@ -899,6 +1096,9 @@ mod tests {
             ("unsupported model", crate::RejectCode::InvalidRequest),
             ("unknown model", crate::RejectCode::InvalidRequest),
             ("server busy", crate::RejectCode::Busy),
+            ("turn already active", crate::RejectCode::Busy),
+            ("thread already has an active turn", crate::RejectCode::Busy),
+            ("turn in progress", crate::RejectCode::Busy),
             ("write conflict", crate::RejectCode::Conflict),
             ("something else", crate::RejectCode::Internal),
         ];
@@ -1003,5 +1203,160 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(web.id(), Some("w1"));
+    }
+
+    /// Every remaining `ThreadItem` variant of the pinned 0.130.0 schema parses
+    /// from its documented shape. Shapes follow
+    /// `codex_app_server_protocol.v2.schemas.json` for `codex-cli 0.130.0`.
+    #[test]
+    fn codex_0_130_remaining_item_types_deserialize() {
+        // The wire schema spells struct-variant fields in camelCase, so the
+        // enum must rename its fields as well as its variants. This pins the
+        // `aggregatedOutput` field that the tool row renders as command output.
+        let command: NativeItem = serde_json::from_value(json!({
+            "type": "commandExecution",
+            "id": "c9",
+            "command": "ls",
+            "aggregatedOutput": "files",
+            "exitCode": 0
+        }))
+        .unwrap();
+        let NativeItem::CommandExecution {
+            aggregated_output, ..
+        } = &command
+        else {
+            panic!("expected commandExecution");
+        };
+        assert_eq!(
+            aggregated_output.as_deref(),
+            Some("files"),
+            "camelCase wire fields map onto the Rust field names"
+        );
+
+        let dynamic: NativeItem = serde_json::from_value(json!({
+            "type": "dynamicToolCall",
+            "id": "d1",
+            "namespace": "workspace",
+            "tool": "read",
+            "status": "completed",
+            "arguments": {"path": "src/main.rs"},
+            "contentItems": [
+                {"type": "inputText", "text": "ok"},
+                {"type": "inputImage", "imageUrl": "data:image/png;base64,AAAA"}
+            ],
+            "durationMs": 12,
+            "success": true
+        }))
+        .unwrap();
+        let NativeItem::DynamicToolCall {
+            namespace,
+            tool,
+            status,
+            content_items,
+            ..
+        } = &dynamic
+        else {
+            panic!("expected dynamicToolCall");
+        };
+        assert_eq!(namespace.as_deref(), Some("workspace"));
+        assert_eq!(tool, "read");
+        assert_eq!(*status, DynamicToolCallStatus::Completed);
+        assert_eq!(content_items.as_ref().map(Vec::len), Some(2));
+        assert_eq!(dynamic.id(), Some("d1"));
+
+        let collab: NativeItem = serde_json::from_value(json!({
+            "type": "collabAgentToolCall",
+            "id": "cb1",
+            "tool": "spawnAgent",
+            "status": "completed",
+            "senderThreadId": "t0",
+            "receiverThreadIds": ["t1", "t2"],
+            "agentsStates": {
+                "t1": {"status": "completed", "message": null},
+                "t2": {"status": "running"}
+            },
+            "model": "gpt-5",
+            "prompt": "do the thing"
+        }))
+        .unwrap();
+        let NativeItem::CollabAgentToolCall {
+            tool,
+            status,
+            receiver_thread_ids,
+            agents_states,
+            ..
+        } = &collab
+        else {
+            panic!("expected collabAgentToolCall");
+        };
+        assert_eq!(*tool, CollabAgentTool::SpawnAgent);
+        assert_eq!(*status, CollabAgentToolCallStatus::Completed);
+        assert_eq!(receiver_thread_ids.len(), 2);
+        assert_eq!(
+            agents_states.get("t2").map(|state| state.status),
+            Some(CollabAgentStatus::Running)
+        );
+
+        let image_view: NativeItem = serde_json::from_value(json!({
+            "type": "imageView",
+            "id": "iv1",
+            "path": "/tmp/shot.png"
+        }))
+        .unwrap();
+        assert!(matches!(
+            &image_view,
+            NativeItem::ImageView { path, .. } if path == "/tmp/shot.png"
+        ));
+        let image_generation: NativeItem = serde_json::from_value(json!({
+            "type": "imageGeneration",
+            "id": "ig1",
+            "status": "completed",
+            "result": "data:image/png;base64,AAAA",
+            "savedPath": "/tmp/generated.png",
+            "revisedPrompt": "a cat"
+        }))
+        .unwrap();
+        assert!(matches!(
+            &image_generation,
+            NativeItem::ImageGeneration { saved_path, .. }
+                if saved_path.as_deref() == Some("/tmp/generated.png")
+        ));
+        let entered: NativeItem = serde_json::from_value(json!({
+            "type": "enteredReviewMode",
+            "id": "rv1",
+            "review": "Review the working tree"
+        }))
+        .unwrap();
+        assert!(matches!(
+            &entered,
+            NativeItem::EnteredReviewMode { review, .. } if review == "Review the working tree"
+        ));
+        let exited: NativeItem = serde_json::from_value(json!({
+            "type": "exitedReviewMode",
+            "id": "rv2",
+            "review": "Review the working tree"
+        }))
+        .unwrap();
+        assert!(matches!(exited, NativeItem::ExitedReviewMode { .. }));
+        let compaction: NativeItem =
+            serde_json::from_value(json!({"type": "contextCompaction", "id": "cc1"})).unwrap();
+        assert!(matches!(compaction, NativeItem::ContextCompaction { .. }));
+        let hook: NativeItem = serde_json::from_value(json!({
+            "type": "hookPrompt",
+            "id": "hp1",
+            "fragments": [{"hookRunId": "h1", "text": "injected"}]
+        }))
+        .unwrap();
+        assert!(matches!(
+            &hook,
+            NativeItem::HookPrompt { fragments, .. }
+                if fragments.len() == 1 && fragments[0].text == "injected"
+        ));
+
+        // Unknown tags still parse as `Other` so a future Codex item never
+        // breaks the read of the rest of the turn.
+        let unknown: NativeItem =
+            serde_json::from_value(json!({"type": "someFutureItem", "id": "x"})).unwrap();
+        assert!(matches!(unknown, NativeItem::Other));
     }
 }

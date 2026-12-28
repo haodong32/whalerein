@@ -375,8 +375,9 @@ async fn transport_loss_before_send_is_a_definite_failure_and_never_sends() {
     server.disconnect_all().await;
     wait_for_dead_transport(&connection).await;
 
-    // The request never entered the writer queue, so no turn can have started:
-    // the outcome is a definite failure, not an uncertain "may have been sent".
+    // The pre-dispatch `thread/resume` never entered the writer queue and is a
+    // load, not a durable mutation: the adapter reports a definite rejection
+    // instead of an uncertain "may have been sent".
     let outcome = connection
         .execute(NativeCommand::Send {
             request_id: "req-not-sent".into(),
@@ -384,16 +385,14 @@ async fn transport_loss_before_send_is_a_definite_failure_and_never_sends() {
             input: TurnInput::Text("must not be sent".into()),
         })
         .await
-        .unwrap();
+        .expect("a pre-dispatch load failure must be a definite outcome");
+    let ExecutionOutcome::Rejected { code, detail } = outcome else {
+        panic!("a send that never reached the transport must be a definite rejection: {outcome:?}");
+    };
+    assert_eq!(code, RejectCode::Internal);
     assert!(
-        matches!(
-            outcome,
-            ExecutionOutcome::Rejected {
-                code: RejectCode::Internal,
-                ..
-            }
-        ),
-        "a send that never reached the transport must be a definite failure: {outcome:?}"
+        detail.contains("could not be loaded before the command was dispatched"),
+        "the rejection must name the pre-dispatch load failure: {detail}"
     );
     let turn_starts = store
         .log_entries()

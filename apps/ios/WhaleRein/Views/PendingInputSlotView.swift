@@ -78,6 +78,21 @@ struct PendingInputSlotView: View {
                 guard !batch.contentUnavailable else { return false }
                 return requestedID == nil || batch.batchId == requestedID
             }
+        case .anyPending:
+            // The "next review" capsule only knows the session needs the user,
+            // not which kind is pending. Approvals win over questions; each
+            // branch is checked explicitly instead of defaulting to index 0 so a
+            // question-only conversation still opens its first answerable batch.
+            if let approvalIndex = items.firstIndex(where: { item in
+                if case .approval = item { return true }
+                return false
+            }) {
+                return approvalIndex
+            }
+            return items.firstIndex { item in
+                guard case let .question(batch) = item else { return false }
+                return !batch.contentUnavailable
+            }
         }
     }
 

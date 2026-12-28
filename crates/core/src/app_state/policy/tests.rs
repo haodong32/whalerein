@@ -1,9 +1,9 @@
 use super::model::effective_effort;
 use super::session_list::{
     common_parent_path, display_name, project_agent_chips, project_project_sections,
-    project_recent_workspaces, resolve_create_seed, session_connection_presentation,
-    session_list_empty_reason, AGENT_CHIP_ALL_ID, PROJECTS_ALL_SECTION_ID,
-    PROJECTS_OTHER_SECTION_ID, RECENT_WORKSPACE_LIMIT,
+    project_recent_workspaces, resolve_create_seed, select_next_attention_session,
+    session_connection_presentation, session_list_empty_reason, AGENT_CHIP_ALL_ID,
+    PROJECTS_ALL_SECTION_ID, PROJECTS_OTHER_SECTION_ID, RECENT_WORKSPACE_LIMIT,
 };
 use super::*;
 use crate::api::{
@@ -12,8 +12,8 @@ use crate::api::{
 };
 use crate::app_state::snapshot::PairingFailure;
 use crate::app_state::snapshot::{
-    HostConnectionState, HostRow, SessionListAgentSummary, SessionListEmptyReason, SessionRow,
-    SessionStatus, WorkspaceSummaryView,
+    HostConnectionState, HostRow, SessionListAgentSummary, SessionListEmptyReason, SessionRef,
+    SessionRow, SessionStatus, WorkspaceSummaryView,
 };
 
 fn capabilities(modes: &[&str], _running: bool) -> SessionCapabilities {
@@ -159,6 +159,68 @@ fn row(id: &str, cwd: &str, updated: i64, archived: bool) -> SessionRow {
         status: SessionStatus::Idle,
         pinned: false,
     }
+}
+
+fn confirming(id: &str, updated: i64) -> SessionRow {
+    let mut row = row(id, "/work", updated, false);
+    row.status = SessionStatus::NeedsConfirmation;
+    row.pinned = true;
+    row
+}
+
+#[test]
+fn select_next_attention_session_returns_none_for_an_empty_inventory() {
+    let current = SessionRef::new("host", "current");
+    let inventory: Vec<SessionRow> = Vec::new();
+    assert_eq!(
+        select_next_attention_session(&current, inventory.iter()),
+        None
+    );
+}
+
+#[test]
+fn select_next_attention_session_skips_the_current_session() {
+    let current = SessionRef::new("host", "current");
+    let only_current = confirming("current", 10);
+    assert_eq!(
+        select_next_attention_session(&current, std::iter::once(&only_current)),
+        None,
+        "the open session is never its own next attention target"
+    );
+
+    // The exclusion is pair-scoped: a row with the same session id on another
+    // Host is a different session and still qualifies.
+    let mut other_host = confirming("current", 20);
+    other_host.host_id = "other-host".into();
+    let selected = select_next_attention_session(&current, std::iter::once(&other_host))
+        .expect("another Host's session is not the current session");
+    assert_eq!(selected.session, SessionRef::new("other-host", "current"));
+}
+
+#[test]
+fn select_next_attention_session_prefers_the_most_recently_updated_pending_row() {
+    let current = SessionRef::new("host", "current");
+    let older = confirming("older", 100);
+    let newer = confirming("newer", 300);
+    // A row updated more recently but not waiting for the user never wins.
+    let idle = row("idle", "/work", 900, false);
+    let selected = select_next_attention_session(&current, [&older, &newer, &idle].into_iter())
+        .expect("a pending row");
+    assert_eq!(selected.session, SessionRef::new("host", "newer"));
+    assert_eq!(selected.title, "title newer");
+}
+
+#[test]
+fn select_next_attention_session_breaks_updated_ties_by_session_id() {
+    let current = SessionRef::new("host", "current");
+    let zed = confirming("zed", 200);
+    let alpha = confirming("alpha", 200);
+    let selected =
+        select_next_attention_session(&current, [&zed, &alpha].into_iter()).expect("a pending row");
+    assert_eq!(
+        selected.session.session_id, "alpha",
+        "equal update times break on ascending session id"
+    );
 }
 
 #[test]

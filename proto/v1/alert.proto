@@ -7,11 +7,12 @@ option go_package = "github.com/whalerein/whalerein/proto/v1/bindings/go;whalere
 // ---------------------------------------------------------------------------
 // Desensitized session alert signals
 //
-// The Host derives one activity phase per managed session and publishes
-// transition-only signals to Access so a remote device can raise an APNs
-// alert without any plaintext content. The signal never carries a title,
-// prompt, message body, tool name, path or token: only the phase enum,
-// pending count, timestamps and opaque identifiers.
+// The Host derives one activity phase per managed session and publishes a phase
+// signal on each transition, refreshed by a low-frequency `running` keepalive,
+// to Access so a remote device can raise an APNs alert without any plaintext
+// content. The signal never carries a title, prompt, message body, tool name,
+// path or token: only the phase enum, pending count, timestamps and opaque
+// identifiers.
 // ---------------------------------------------------------------------------
 
 // One desensitized session activity phase. The derivation order is fixed and

@@ -507,6 +507,26 @@ final class Composer05ApprovalCardSnapshots: XCTestCase {
         )
     }
 
+    /// The detail sheet presents the production sheet content over the pinned
+    /// pending-input card; the action and target rows each carry a copy button.
+    func test_approvalSheet_detail() throws {
+        let bridge = try ComposerSnapshotFixtures.idleBridge(
+            approval: ComposerSnapshotFixtures.approval()
+        )
+        let item = try approval(bridge)
+        assertSnapshotSheet(
+            background: ComposerSnapshotFixtures.surface(
+                PendingInputSlotView(bridge: bridge),
+                padding: 12
+            ),
+            sheet: ApprovalCardView(bridge: bridge, approval: item).approvalSheet,
+            detent: .large,
+            bucket: .composerControls,
+            component: "approval-sheet",
+            state: "detail"
+        )
+    }
+
     /// No distinct target or action means no second summary line: the collapsed
     /// card stays at the pre-change height.
     func test_approval_pendingWithoutSecondaryDetail() throws {

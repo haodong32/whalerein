@@ -4,10 +4,10 @@ use std::collections::HashSet;
 
 use crate::api::SessionSummary;
 use crate::app_state::snapshot::{
-    HostConnectionState, HostRow, RecentWorkspacesView, SessionAgentChipView,
-    SessionConnectionPresentation, SessionListAgentSummary, SessionListDisplayState,
-    SessionListEmptyReason, SessionProjectSectionView, SessionRow, SessionStatus,
-    WorkspaceSummaryView,
+    AttentionSessionTarget, HostConnectionState, HostRow, RecentWorkspacesView,
+    SessionAgentChipView, SessionConnectionPresentation, SessionListAgentSummary,
+    SessionListDisplayState, SessionListEmptyReason, SessionProjectSectionView, SessionRef,
+    SessionRow, SessionStatus, WorkspaceSummaryView,
 };
 
 /// Stable id of the synthetic "All Agents" filter chip.
@@ -133,6 +133,36 @@ pub(crate) fn sort_session_rows(rows: &mut [SessionRow]) {
             .then_with(|| right.updated_at_unix_ms.cmp(&left.updated_at_unix_ms))
             .then_with(|| left.session_id.cmp(&right.session_id))
     });
+}
+
+/// The one session the user should open next while another turn waits on them.
+///
+/// Scans the Host-scoped inventory without applying the switcher's search,
+/// Agent/workspace or archived filters, so a filtered list can never hide the
+/// session that needs attention. The current open session is excluded, only
+/// `NeedsConfirmation` rows qualify, and ordering is deterministic: most
+/// recently updated first, then the smaller `session_id`. `None` means the open
+/// session is the only one waiting on the user.
+pub(crate) fn select_next_attention_session<'a>(
+    current: &SessionRef,
+    inventory: impl Iterator<Item = &'a SessionRow>,
+) -> Option<AttentionSessionTarget> {
+    inventory
+        .filter(|row| {
+            row.status == SessionStatus::NeedsConfirmation
+                && (row.host_id.as_str(), row.session_id.as_str())
+                    != (current.host_id.as_str(), current.session_id.as_str())
+        })
+        .min_by(|left, right| {
+            right
+                .updated_at_unix_ms
+                .cmp(&left.updated_at_unix_ms)
+                .then_with(|| left.session_id.cmp(&right.session_id))
+        })
+        .map(|row| AttentionSessionTarget {
+            session: SessionRef::new(row.host_id.clone(), row.session_id.clone()),
+            title: row.title.clone(),
+        })
 }
 
 /// Multi-Agent filter chips in display order.

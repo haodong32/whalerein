@@ -557,6 +557,18 @@ pub struct QuotaState {
     pub retry_at_unix_ms: Option<u64>,
 }
 
+/// Another session of the active Host that currently waits for the user.
+///
+/// Projected by Core from the Host-scoped session inventory so the timeline
+/// screen never joins the session list itself: the shell renders this as a
+/// "next session needs you" affordance and opens `session` on tap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct AttentionSessionTarget {
+    pub session: SessionRef,
+    pub title: String,
+}
+
 /// Conversation snapshot rendered by the timeline screen.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
@@ -636,4 +648,14 @@ pub struct ConversationSnapshot {
     /// idle and never ran a turn (historical idle).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<super::ActivityProjection>,
+    /// Another session of the active Host whose turn waits for user
+    /// confirmation (a pending approval or question batch).
+    ///
+    /// Resolved from the Host-scoped, unfiltered session inventory, ordered by
+    /// most recently updated. `None` when the open session is the only one
+    /// needing confirmation. The projection reflects the inventory already
+    /// loaded for the current Host; there is no background polling while the
+    /// conversation page stays open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_attention_session: Option<AttentionSessionTarget>,
 }

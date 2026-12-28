@@ -1371,12 +1371,8 @@ fn register_builtin_adapters<R: tauri::Runtime>(
 ) -> Option<Arc<whalerein_hub_dsh::DshAdapter>> {
     let state_dir = hub.config().state_dir.clone();
 
-    let codex = whalerein_hub_codex::CodexAdapter::new(whalerein_hub_codex::CodexAdapterConfig {
-        data_root: Some(state_dir.join("codex")),
-        label: "Codex".to_string(),
-        ..Default::default()
-    })
-    .with_local_profile();
+    let codex =
+        whalerein_hub_codex::CodexAdapter::new(whalerein_hub_codex::CodexAdapterConfig::default());
     let _ = hub.register_adapter(Arc::new(codex));
 
     let bundle_dir = dsh_bundle_dir(app).unwrap_or_else(|| state_dir.join("dsh-app-server"));

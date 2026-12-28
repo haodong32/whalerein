@@ -128,7 +128,8 @@ final class LocalNotificationCoordinator {
         // Remote APNs copies never enter `postedIdentifiersByRoute`; match the
         // delivered inventory so a visit clears its own remote copy without
         // touching notifications for other sessions.
-        let remoteIdentifiers = await dependencies.center.deliveredNotifications()
+        let delivered = await dependencies.center.deliveredNotifications()
+        let remoteIdentifiers = delivered
             .filter { $0.routeKey == routeKey }
             .map(\.identifier)
         for identifier in remoteIdentifiers where !identifiers.contains(identifier) {
@@ -139,7 +140,21 @@ final class LocalNotificationCoordinator {
             dependencies.center.removeDelivered(identifiers: identifiers)
         }
         attentionRouteKeys.remove(routeKey)
-        await updateBadge()
+        // Remote notifications for other sessions never enter `attentionRouteKeys`;
+        // keep their distinct attention route count reflected in the badge
+        // instead of zeroing out or counting terminal completion alerts.
+        let remainingRemoteAttentionRoutes = Set(
+            delivered
+                .filter { notification in
+                    notification.routeKey != routeKey
+                        && !postedIdentifiersByRoute.keys.contains(notification.routeKey)
+                        && Self.countsTowardBadge(phaseWireValue: notification.phase)
+                }
+                .map(\.routeKey)
+        )
+        await dependencies.center.setBadge(
+            attentionRouteKeys.union(remainingRemoteAttentionRoutes).count
+        )
         log("notifications.cleared", routeKey: routeKey, fields: ["outcome": "session_opened"])
     }
 
@@ -298,6 +313,12 @@ final class LocalNotificationCoordinator {
 
     static func needsAttention(_ phase: SessionActivityPhase) -> Bool {
         phase == .awaitingApproval || phase == .awaitingQuestion
+    }
+
+    static func countsTowardBadge(phaseWireValue: String?) -> Bool {
+        guard let phaseWireValue else { return true }
+        return phaseWireValue == SessionActivityPhaseValue.awaitingApproval.rawValue
+            || phaseWireValue == SessionActivityPhaseValue.awaitingQuestion.rawValue
     }
 
     static func phaseWireValue(_ phase: SessionActivityPhase) -> String {

@@ -326,6 +326,9 @@ enum SessionArgs {
         /// Show only sessions waiting for approval or a question answer.
         #[arg(long)]
         attention: bool,
+        /// Filter to one exact working directory (a trailing slash is ignored).
+        #[arg(long, value_name = "PATH")]
+        cwd: Option<String>,
         /// Maximum number of matching sessions to show.
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
         limit: Option<u32>,
@@ -455,6 +458,9 @@ enum SessionArgs {
         /// Exit after the first visible output (text or committed message).
         #[arg(long)]
         once: bool,
+        /// Exit when Core reports an idle run phase or pending user input.
+        #[arg(long, conflicts_with = "once")]
+        until_idle: bool,
         /// Stop after this many seconds (decimals allowed, must be non-zero).
         /// `--once` defaults to 15 seconds.
         #[arg(long, value_name = "SECONDS")]
@@ -524,6 +530,7 @@ impl SessionArgs {
                 search,
                 active,
                 attention,
+                cwd,
                 limit,
             } => (
                 Command::Sessions {
@@ -533,6 +540,7 @@ impl SessionArgs {
                     search,
                     active,
                     attention,
+                    cwd,
                     limit,
                 },
                 host,
@@ -623,12 +631,14 @@ impl SessionArgs {
             Self::Watch {
                 session,
                 once,
+                until_idle,
                 timeout,
                 host,
             } => (
                 Command::Tail {
                     session,
                     once,
+                    until_idle,
                     timeout,
                 },
                 host,
@@ -1175,6 +1185,7 @@ pub enum Command {
         search: Option<String>,
         active: bool,
         attention: bool,
+        cwd: Option<String>,
         limit: Option<u32>,
     },
 
@@ -1217,6 +1228,8 @@ pub enum Command {
         session: String,
         /// Exit after the first visible output (text or committed message).
         once: bool,
+        /// Exit when Core reports an idle run phase or pending user input.
+        until_idle: bool,
         /// Stop after this many seconds (decimals allowed, must be non-zero).
         /// `--once` defaults to 15 seconds.
         timeout: Option<String>,
@@ -2131,5 +2144,53 @@ mod coverage_tests {
             Cli::try_parse_from(["whalerein", "session", "list", "--active", "--attention"])
                 .is_err()
         );
+
+        // `--cwd` is forwarded to the display filter, not to the Host query.
+        let (cwd_cmd, _) = Cli::try_parse_from([
+            "whalerein",
+            "session",
+            "list",
+            "--cwd",
+            "/work/project/",
+            "--limit",
+            "3",
+        ])
+        .unwrap()
+        .into_command();
+        let Command::Sessions { cwd, limit, .. } = cwd_cmd else {
+            panic!("session list did not map onto Command::Sessions");
+        };
+        assert_eq!(cwd.as_deref(), Some("/work/project/"));
+        assert_eq!(limit, Some(3));
+    }
+
+    #[test]
+    fn session_watch_until_idle_parses_and_conflicts_with_once() {
+        let (command, host) =
+            Cli::try_parse_from(["whalerein", "session", "watch", "session-1", "--until-idle"])
+                .unwrap()
+                .into_command();
+        assert!(host.is_none());
+        assert!(matches!(
+            command,
+            Command::Tail {
+                once: false,
+                until_idle: true,
+                timeout: None,
+                ..
+            }
+        ));
+
+        // `--once` promises the first visible output; `--until-idle` waits for a
+        // session condition. Both in one command have no single meaning.
+        assert!(Cli::try_parse_from([
+            "whalerein",
+            "session",
+            "watch",
+            "session-1",
+            "--once",
+            "--until-idle",
+        ])
+        .is_err());
     }
 }

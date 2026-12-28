@@ -9,21 +9,24 @@
 // also re-records in seconds with `--only <Class>`. Views are value-driven:
 // models are constructed directly and their public seams
 // (`requestConfirmation`, `perform`, `apply`, `load`, `share`,
-// `logExportOverride`) are used to reach the state before rendering. The fixed
-// `SnapshotFixtures.buildInfo` is injected by `Fixtures_07Settings.swift` so
-// developer pages never show the per-build generated metadata.
+// `logExportOverride`, `captureOverride`) are used to reach the state before
+// rendering. The fixed `SnapshotFixtures.buildInfo` is injected by
+// `Fixtures_07Settings.swift` so developer pages never show the per-build
+// generated metadata.
 //
 // Known gaps are listed in the bucket report: the compile-time DevTools entry
 // (Debug always includes it), the confirmation alert card material (the
 // dangerous-action goldens present a real `UIAlertController` through
 // `assertSnapshotAlert`, which captures its labels and buttons but not the
 // Liquid-Glass card; the live `.alert` modifiers remain the source of truth),
-// the diagnostics live `core_revision` (both `idle-loading` and `loaded` render
-// the capture's `source:<fingerprint>`, which changes with every Core source
-// edit; see `Bucket07DiagnosticsSnapshots`), the settings-service switching
-// spinner, the expanded diagnostics report disclosure, and the state-gallery
-// search text (private `@State`; filtered projection is covered by a preview
-// built from the same catalog and filter predicate).
+// the post-export diagnostics status line (both capture-bearing frames,
+// `idle-loading` and `loaded`, are pinned by the model's Debug
+// `captureOverride` seam, so neither depends on Core's generated
+// `source:<fingerprint>` revision; see `Bucket07DiagnosticsSnapshots`), the
+// settings-service switching spinner, the expanded diagnostics report
+// disclosure, and the state-gallery search text (private `@State`; filtered
+// projection is covered by a preview built from the same catalog and filter
+// predicate).
 
 import SwiftUI
 import XCTest
@@ -419,13 +422,16 @@ final class Bucket07DiagnosticsSnapshots: XCTestCase {
         SnapshotBuildInfo07.install()
     }
 
+    /// The sheet's own `.task` starts the load; the Debug model seam holds the
+    /// capture open so the spinner frame is deterministic instead of racing
+    /// the asynchronous Core capture.
     func test_idleLoading() throws {
         let bridge = try SettingsBucketFixtures.scenarioBridge()
         let settings = SettingsBucketFixtures.settingsModel(bridge: bridge)
         assertSnapshotSheet(
             background: SettingsBucketFixtures.supportScreen(settings: settings, bridge: bridge),
             sheet: SettingsBucketFixtures.diagnosticsScreen(
-                model: SettingsBucketFixtures.diagnosticsModel(bridge: bridge)
+                model: SettingsBucketFixtures.diagnosticsLoadingModel()
             ),
             detent: .large,
             bucket: .settings,
@@ -450,15 +456,38 @@ final class Bucket07DiagnosticsSnapshots: XCTestCase {
         )
     }
 
-    // Both the `idle-loading` and `loaded` frames render the capture's live
-    // `core_revision` (`source:<fingerprint> core:…`), whose fingerprint
-    // changes with every Core source edit. The `idle-loading` baseline
-    // therefore drifts whenever Core changes; the `loaded` frame is a
-    // documented gap and is not snapshotted until an app-level seam can inject
-    // the core version.
-    // The export-completed status line is cleared by `DiagnosticsView`'s own
-    // `.task` (`clearTerminalShareFeedback`) before the offscreen render, and
-    // the system share sheet is not part of the rendering layer, so the
+    /// The loaded frame renders the capture's summary, version facts and Host
+    /// rows, none of which can come from a live bridge here: the Debug
+    /// `DiagnosticsModel.captureOverride` seam in
+    /// `SettingsBucketFixtures.diagnosticsLoadedModel()` replaces the bridge
+    /// capture wholesale with one fixed synthetic capture, so the baseline
+    /// never embeds Core's generated `source:<fingerprint>` revision or a real
+    /// Host fact. The model is loaded before the sheet renders, matching
+    /// `test_failed`; the sheet's own `.task` then sees `.loaded` and no-ops.
+    func test_loaded() async throws {
+        let bridge = try SettingsBucketFixtures.scenarioBridge()
+        let settings = SettingsBucketFixtures.settingsModel(bridge: bridge)
+        assertSnapshotSheet(
+            background: SettingsBucketFixtures.supportScreen(settings: settings, bridge: bridge),
+            sheet: SettingsBucketFixtures.diagnosticsScreen(
+                model: await SettingsBucketFixtures.diagnosticsLoadedModel()
+            ),
+            detent: .large,
+            bucket: .settings,
+            component: "diagnostics",
+            state: "loaded"
+        )
+    }
+
+    // Both capture-bearing frames are pinned by the Debug
+    // `DiagnosticsModel.captureOverride` seam rather than by Core:
+    // `SettingsBucketFixtures.diagnosticsLoadingModel()` holds the initial load
+    // in `.loading`, and `diagnosticsLoadedModel()` injects the fixed capture,
+    // so neither baseline depends on Core's live `source:<fingerprint>`
+    // revision. The seam compiles out of Release. The export-completed status
+    // line is cleared by `DiagnosticsView`'s own `.task`
+    // (`clearTerminalShareFeedback`) before the offscreen render, and the
+    // system share sheet is not part of the rendering layer, so the
     // post-export diagnostics frame is a documented gap. Log export states are
     // covered on the support page (`settings-support/export-*`).
 }

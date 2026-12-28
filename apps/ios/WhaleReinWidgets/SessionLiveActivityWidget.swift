@@ -77,6 +77,11 @@ private enum SessionLiveActivityPresentation {
         // without a refresh: the card must say so instead of presenting the
         // old phase as current.
         let staleLabel = context.isStale ? String(localized: "staleHint") : nil
+        let staticElapsedText = SessionActivityElapsedFormatter.frozenText(
+            phase: state.phase,
+            startedAt: attributes.startedAt,
+            updatedAtUnixSeconds: state.updatedAt
+        )
         return SessionActivityDisplayModel(
             phase: state.phase,
             title: attributes.title,
@@ -87,7 +92,7 @@ private enum SessionLiveActivityPresentation {
             pendingLabel: pendingLabel,
             startedAt: attributes.startedAt,
             hidesTitleOnLockScreen: attributes.hidesTitleOnLockScreen,
-            staticElapsedText: nil,
+            staticElapsedText: staticElapsedText,
             staleLabel: staleLabel
         )
     }

@@ -18,10 +18,10 @@ use crate::app_state::policy::CapabilityProjection;
 use crate::app_state::snapshot::{
     ActivityProjection, AppCommandStatus, AppCommandView, AppDeliveryChoice, AppQuestionBatchView,
     AppQuestionFreshness, AppQuestionItemView, AppQuestionOptionView, AppQuestionsView,
-    ApprovalItem, AttachmentSummary, BlockPayload, ComposerCapabilities, ConversationAvailability,
-    ConversationSnapshot, HistoryView, ItemRole, ItemState, LivePreview, LoadStatus, PreviewKind,
-    QueueItemAction, QueueItemView, QueueView, QuotaState, SessionActivityPhase, SessionRef,
-    TimelineItem, WaitPhase, WaitView, WatchView,
+    ApprovalItem, AttachmentSummary, AttentionSessionTarget, BlockPayload, ComposerCapabilities,
+    ConversationAvailability, ConversationSnapshot, HistoryView, ItemRole, ItemState, LivePreview,
+    LoadStatus, PreviewKind, QueueItemAction, QueueItemView, QueueView, QuotaState,
+    SessionActivityPhase, SessionRef, TimelineItem, WaitPhase, WaitView, WatchView,
 };
 use crate::app_state::stores::op_fence::{OpFence, OpToken};
 use crate::app_state::timeline::{
@@ -175,6 +175,8 @@ pub(crate) struct ConversationDisplay {
     pub workspace_name: Option<String>,
     /// True when the Host exposes more than one Agent.
     pub is_multi_agent: bool,
+    /// Another session of the active Host waiting for user confirmation.
+    pub next_attention_session: Option<AttentionSessionTarget>,
 }
 
 /// The session's executing turn, as far as this client can attribute it.
@@ -620,6 +622,7 @@ impl ConversationStore {
             watch: self.watch.clone(),
             wait: self.wait.clone(),
             activity: self.activity.clone(),
+            next_attention_session: self.display.next_attention_session.clone(),
         }
     }
 

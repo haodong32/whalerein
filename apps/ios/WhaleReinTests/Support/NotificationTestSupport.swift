@@ -79,9 +79,11 @@ final class SpyNotificationCenter: NotificationCenterProviding {
             ) else {
                 return nil
             }
+            let route = NotificationRoute(userInfo: request.content.userInfo)
             return DeliveredNotification(
                 identifier: request.identifier,
-                routeKey: routeKey
+                routeKey: routeKey,
+                phase: route?.phase
             )
         }
     }
@@ -142,6 +144,7 @@ final class FakeLiveActivityProvider: LiveActivityProviding {
     private(set) var endAllStaleDates: [Date] = []
 
     private var activeIds: [String] = []
+    private var records: [LiveActivityRecord] = []
     private var sequence = 0
     private var startArrivals = 0
     private var startArrivalWaiters: [CheckedContinuation<Void, Never>] = []
@@ -170,6 +173,15 @@ final class FakeLiveActivityProvider: LiveActivityProviding {
         }
         let id = "activity-\(sequence)"
         activeIds.append(id)
+        records.append(LiveActivityRecord(
+            id: id,
+            hostId: request.hostId,
+            sessionId: request.sessionId,
+            routeKey: request.routeKey,
+            hidesTitleOnLockScreen: request.hidesTitleOnLockScreen,
+            isActive: true,
+            contentState: request.contentState
+        ))
         return .started(
             activityId: id,
             remoteUpdatesActive: remoteUpdatesActiveOnStart ?? request.remotePushEligible
@@ -182,6 +194,9 @@ final class FakeLiveActivityProvider: LiveActivityProviding {
         staleDate: Date
     ) async {
         updates.append(Update(id: activityId, state: state, staleDate: staleDate))
+        if let idx = records.firstIndex(where: { $0.id == activityId }) {
+            records[idx].contentState = state
+        }
     }
 
     func end(
@@ -194,6 +209,7 @@ final class FakeLiveActivityProvider: LiveActivityProviding {
             End(id: activityId, state: state, dismissal: dismissal, staleDate: staleDate)
         )
         activeIds.removeAll { $0 == activityId }
+        records.removeAll { $0.id == activityId }
         // Mirror the real provider: an ended activity can no longer publish tokens.
         pushTokenHandlers.removeValue(forKey: activityId)
     }
@@ -202,6 +218,7 @@ final class FakeLiveActivityProvider: LiveActivityProviding {
         endAllCalls.append(immediate)
         endAllStaleDates.append(staleDate)
         activeIds.removeAll()
+        records.removeAll()
         pushTokenHandlers.removeAll()
     }
 
@@ -218,6 +235,19 @@ final class FakeLiveActivityProvider: LiveActivityProviding {
             await withCheckedContinuation { activeIdsReleaseWaiters.append($0) }
         }
         return snapshot
+    }
+
+    func currentActivities() async -> [LiveActivityRecord] {
+        records
+    }
+
+    /// Seeds a pre-existing OS activity (for example one surviving a relaunch
+    /// or started remotely via iOS 18 push-to-start).
+    func seedSystemActivity(_ record: LiveActivityRecord) {
+        records.append(record)
+        if record.isActive, !activeIds.contains(record.id) {
+            activeIds.append(record.id)
+        }
     }
 
     /// Suspends until a gated `start` has recorded its request and reached the
@@ -292,6 +322,7 @@ final class FakeLiveActivityProvider: LiveActivityProviding {
     /// Simulates the user dismissing the activity in the system UI.
     func simulateSystemDismissAll() {
         activeIds.removeAll()
+        records.removeAll()
     }
 }
 

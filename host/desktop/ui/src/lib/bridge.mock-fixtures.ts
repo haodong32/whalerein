@@ -48,7 +48,7 @@ export type Scenario =
   | 'network-error'
   | 'discovered'
   | 'identity-unstable'
-  | 'codex-setup'
+  | 'codex-local'
   | 'dsh-app-server-conflict';
 
 export const SCENARIOS = new Set<Scenario>([
@@ -88,7 +88,7 @@ export const SCENARIOS = new Set<Scenario>([
   'network-error',
   'discovered',
   'identity-unstable',
-  'codex-setup',
+  'codex-local',
   'dsh-app-server-conflict'
 ]);
 
@@ -114,7 +114,6 @@ interface MockAgent {
   remoteEnabled: boolean;
   canToggle: boolean;
   detail: string | null;
-  readOnly?: boolean;
   lastError?: RecentError | null;
   appServer?: DshAppServerHealth;
   /** Snapshot-only rows exercise the merge without a matching control. */
@@ -381,17 +380,16 @@ export function demoAgents(scenario: Scenario): MockAgent[] {
       }
     ];
   }
-  if (scenario === 'codex-setup') {
+  if (scenario === 'codex-local') {
     return [
       {
         id: 'codex-local',
         product: 'codex',
         label: 'Codex · Local',
-        status: 'notRunning',
+        status: 'off',
         runtime: null,
         remoteEnabled: false,
-        canToggle: false,
-        readOnly: true,
+        canToggle: true,
         detail: null
       }
     ];

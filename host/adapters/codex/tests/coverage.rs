@@ -1,5 +1,6 @@
 //! Focused connector coverage: native approvals/questions, model selection,
-//! forks, error mapping and the managed/external attach lifecycles.
+//! forks, error mapping, read/write layering, live text and the local/external
+//! attach lifecycles.
 //!
 //! Every fixture is an in-process fake App Server or a local temp-dir script;
 //! no test contacts a real Codex build or the network.
@@ -15,8 +16,8 @@ use std::time::Duration;
 
 use support::*;
 use whalerein_hub::types::{
-    Decision, ExecutionOutcome, HistoryCursor, Interests, NativeCommand, NativeSessionId,
-    NativeTurnId, QuestionAnswer, RejectCode, SourceEvent, StoreKind, TurnInput,
+    Decision, ExecutionOutcome, HistoryCursor, Interests, LiveUpdate, NativeCommand,
+    NativeSessionId, NativeTurnId, QuestionAnswer, RejectCode, SourceEvent, StoreKind, TurnInput,
 };
 use whalerein_hub_codex::{
     AgentAdapter, AgentConnection, CodexAdapter, CodexAdapterConfig, ExternalEndpoint,
@@ -26,28 +27,19 @@ fn session(id: &str) -> NativeSessionId {
     NativeSessionId(id.into())
 }
 
-/// Re-executed inside a spawned managed fixture process. It serves the fake
-/// App Server until the test kills it or the watchdog expires.
-#[tokio::test]
-#[ignore]
-async fn fake_managed_server_entry() {
-    let socket = PathBuf::from(std::env::var("WHALEREIN_FAKE_SOCKET").expect("fake socket"));
-    let home = std::env::var("WHALEREIN_FAKE_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(std::env::var("CODEX_HOME").expect("codex home")));
-    let mut store = FakeStore::new(home);
-    {
-        let store = Arc::get_mut(&mut store).expect("sole owner");
-        if let Ok(version) = std::env::var("WHALEREIN_FAKE_VERSION") {
-            store.server_version = version;
-        }
-        store.account_email = std::env::var("WHALEREIN_FAKE_ACCOUNT_EMAIL")
-            .ok()
-            .filter(|email| !email.is_empty());
-    }
-    let server = FakeServer::start_at(store, socket).await;
-    tokio::time::sleep(Duration::from_secs(25)).await;
-    drop(server);
+fn position(log: &[String], method: &str) -> Option<usize> {
+    log.iter().position(|entry| entry == method)
+}
+
+fn assert_order(log: &[String], before: &str, after: &str) {
+    let before_index =
+        position(log, before).unwrap_or_else(|| panic!("{before} was not sent: {log:?}"));
+    let after_index =
+        position(log, after).unwrap_or_else(|| panic!("{after} was not sent: {log:?}"));
+    assert!(
+        before_index < after_index,
+        "{before} must precede {after}: {log:?}"
+    );
 }
 
 async fn external_harness(
@@ -233,18 +225,21 @@ async fn set_model_checks_effort_catalog_and_native_acknowledgement() {
 async fn set_model_reports_native_mismatch_and_rejection() {
     let directory = tempfile::tempdir().unwrap();
     let (store, _server, _adapter, connection) = external_harness(directory.path()).await;
-    let target = session("s1");
+    let target = session(&store.seed_thread("/tmp/project", "seed").await);
     // Warm the catalog cache.
     let _ = connection.models(&target).await.unwrap();
 
+    // The first resumed response loads the thread for the write; a second
+    // `thread/resume` carries the selection and reports the native model.
+    let native_model = serde_json::json!({
+        "thread": {"id": target.0, "preview": "", "updatedAt": 0},
+        "model": "model-a",
+    });
     store
-        .override_method(
-            "thread/resume",
-            Override::Result(serde_json::json!({
-                "thread": {"id": "s1", "preview": "", "updatedAt": 0},
-                "model": "model-a",
-            })),
-        )
+        .override_method("thread/resume", Override::Result(native_model.clone()))
+        .await;
+    store
+        .override_method("thread/resume", Override::Result(native_model))
         .await;
     let mismatch = connection
         .execute(NativeCommand::SetModel {
@@ -334,6 +329,17 @@ async fn fork_rejects_boundaries_and_parent_identity() {
         }
     ));
 
+    // A missing thread is only reached for a write after the loading resume;
+    // let that load succeed so the native fork rejection is what surfaces.
+    store
+        .override_method(
+            "thread/resume",
+            Override::Result(serde_json::json!({
+                "thread": {"id": "missing", "preview": "", "updatedAt": 0},
+                "model": "model-a",
+            })),
+        )
+        .await;
     store
         .override_method(
             "thread/fork",
@@ -437,8 +443,7 @@ async fn queue_and_attachment_verbs_are_rejected_as_unsupported() {
 async fn malformed_turn_payloads_are_protocol_errors() {
     let directory = tempfile::tempdir().unwrap();
     let (store, _server, _adapter, connection) = external_harness(directory.path()).await;
-    let target = session("s1");
-    store.seed_thread("/tmp/project", "seed").await;
+    let target = session(&store.seed_thread("/tmp/project", "seed").await);
 
     store
         .override_method(
@@ -483,51 +488,69 @@ async fn malformed_turn_payloads_are_protocol_errors() {
 }
 
 #[tokio::test]
-async fn transport_loss_before_dispatch_rejects_interrupt_and_fork() {
+async fn transport_loss_before_dispatch_rejects_interrupt_fork_and_set_model() {
     let directory = tempfile::tempdir().unwrap();
     let (store, server, _adapter, connection) = external_harness(directory.path()).await;
     let target = session(&store.seed_thread("/tmp/project", "seed").await);
+    // Warm the model catalog while the transport is alive so SetModel reaches
+    // the pre-dispatch session load instead of failing its catalog preflight.
+    let _ = connection.models(&target).await.unwrap();
     server.disconnect_all().await;
     wait_for_dead_transport(&connection).await;
 
-    // Neither frame entered the writer queue, so the Hub can safely report a
-    // definite failure instead of journaling an uncertain mutation.
+    // Neither mutation frame entered the writer queue: the failing pre-dispatch
+    // load is not a durable mutation, so both are definite rejections.
     let interrupt = connection
         .execute(NativeCommand::Interrupt {
             session: target.clone(),
             turn: Some(NativeTurnId("turn-1".into())),
         })
         .await
-        .unwrap();
+        .expect("a pre-dispatch load failure must be a definite outcome");
+    let ExecutionOutcome::Rejected { code, detail } = interrupt else {
+        panic!("an interrupt whose resume never reached the transport must be a definite rejection: {interrupt:?}");
+    };
+    assert_eq!(code, RejectCode::Internal);
     assert!(
-        matches!(
-            interrupt,
-            ExecutionOutcome::Rejected {
-                code: RejectCode::Internal,
-                ..
-            }
-        ),
-        "an interrupt that was never sent must be a definite failure: {interrupt:?}"
+        detail.contains("could not be loaded before the command was dispatched"),
+        "{detail}"
     );
 
     let fork = connection
         .execute(NativeCommand::Fork {
-            session: target,
+            session: target.clone(),
             from_turn: None,
         })
         .await
-        .unwrap();
+        .expect("a pre-dispatch load failure must be a definite outcome");
+    let ExecutionOutcome::Rejected { code, detail } = fork else {
+        panic!("a fork whose resume never reached the transport must be a definite rejection: {fork:?}");
+    };
+    assert_eq!(code, RejectCode::Internal);
     assert!(
-        matches!(
-            fork,
-            ExecutionOutcome::Rejected {
-                code: RejectCode::Internal,
-                ..
-            }
-        ),
-        "a fork that was never sent must be a definite failure: {fork:?}"
+        detail.contains("could not be loaded before the command was dispatched"),
+        "{detail}"
     );
+
+    let selection = connection
+        .execute(NativeCommand::SetModel {
+            session: target,
+            model: "model-b".into(),
+            effort: None,
+        })
+        .await
+        .expect("a pre-dispatch load failure must be a definite outcome");
+    let ExecutionOutcome::Rejected { code, detail } = selection else {
+        panic!("a model selection whose resume never reached the transport must be a definite rejection: {selection:?}");
+    };
+    assert_eq!(code, RejectCode::Internal);
+    assert!(
+        detail.contains("could not be loaded before the command was dispatched"),
+        "{detail}"
+    );
+
     let log = store.log_entries().await;
+    assert!(!log.iter().any(|entry| entry == "thread/resume"));
     assert!(!log.iter().any(|entry| entry == "turn/interrupt"));
     assert!(!log.iter().any(|entry| entry == "thread/fork"));
 }
@@ -672,10 +695,10 @@ fn external_adapter_with_ttl(
     binary: &Path,
     approval_ttl: Duration,
 ) -> CodexAdapter {
-    let managed_root = tempfile::tempdir().unwrap().keep();
+    let local_home = tempfile::tempdir().unwrap().keep();
     CodexAdapter::new(CodexAdapterConfig {
         binary: Some(binary.to_path_buf()),
-        data_root: Some(managed_root),
+        codex_home: Some(local_home),
         label: "Fake Codex".into(),
         externals: vec![ExternalEndpoint {
             label: "Fake Codex".into(),
@@ -1306,6 +1329,450 @@ async fn create_session_rejects_empty_ids_and_native_failures() {
 }
 
 // ---------------------------------------------------------------------------
+// Create, read/write layering and busy turns.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn create_session_rejects_workspace_and_preferred_session_without_dispatch() {
+    let directory = tempfile::tempdir().unwrap();
+    let (store, _server, _adapter, connection) = external_harness(directory.path()).await;
+    store.clear_log().await;
+
+    // The pinned schema has no workspace concept: a non-empty workspace is
+    // rejected before any native call instead of being silently dropped.
+    let workspace = connection
+        .create_session(whalerein_hub::CreateRequest {
+            request_id: "create-workspace".into(),
+            preferred_session: None,
+            cwd: Some("/tmp/project".into()),
+            workspace: Some("ws-1".into()),
+            preset: None,
+        })
+        .await;
+    assert!(matches!(
+        workspace,
+        Err(whalerein_hub_codex::AdapterError::Rejected(
+            RejectCode::Unsupported
+        ))
+    ));
+    assert!(
+        !store
+            .log_entries()
+            .await
+            .iter()
+            .any(|entry| entry == "thread/start"),
+        "a rejected workspace must not dispatch a thread/start"
+    );
+
+    let preferred = connection
+        .create_session(whalerein_hub::CreateRequest {
+            request_id: "create-preferred".into(),
+            preferred_session: Some(session("thr-existing")),
+            cwd: None,
+            workspace: None,
+            preset: None,
+        })
+        .await;
+    assert!(matches!(
+        preferred,
+        Err(whalerein_hub_codex::AdapterError::Unsupported)
+    ));
+    assert!(
+        !store
+            .log_entries()
+            .await
+            .iter()
+            .any(|entry| entry == "thread/start"),
+        "a preferred session must not dispatch a thread/start"
+    );
+
+    // A blank workspace counts as absent, and the cwd is forwarded as
+    // thread/start.cwd.
+    let created = connection
+        .create_session(whalerein_hub::CreateRequest {
+            request_id: "create-cwd".into(),
+            preferred_session: None,
+            cwd: Some("/work/project".into()),
+            workspace: Some("   ".into()),
+            preset: None,
+        })
+        .await
+        .expect("a blank workspace is treated as absent");
+    let thread = store
+        .thread(&created.native_id.0)
+        .await
+        .expect("the created thread exists");
+    assert_eq!(thread.cwd, "/work/project");
+    assert!(store
+        .log_entries()
+        .await
+        .iter()
+        .any(|entry| entry == "thread/start"));
+}
+
+#[tokio::test]
+async fn reads_never_resume_but_writes_resume_before_dispatching() {
+    let directory = tempfile::tempdir().unwrap();
+    let (store, server, adapter, connection) = external_harness(directory.path()).await;
+    let thread = store.seed_thread("/tmp/project", "seed").await;
+    let target = session(&thread);
+
+    // Inventory and committed history are pure reads: neither may take the
+    // thread over with `thread/resume`, which would race another Codex client.
+    connection.list_sessions(None).await.unwrap();
+    connection.read_history(&target, None, 50).await.unwrap();
+    let reads = store.log_entries().await;
+    assert!(reads.iter().any(|entry| entry == "thread/turns/list"));
+    assert!(
+        !reads.iter().any(|entry| entry == "thread/resume"),
+        "listing and reading history must never resume the thread: {reads:?}"
+    );
+
+    // Send loads the thread, then dispatches turn/start.
+    store.clear_log().await;
+    let sent = connection
+        .execute(NativeCommand::Send {
+            request_id: "layered-send".into(),
+            session: target.clone(),
+            input: TurnInput::Text("hello".into()),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(sent, ExecutionOutcome::Confirmed(_)));
+    assert_order(&store.log_entries().await, "thread/resume", "turn/start");
+
+    // Interrupt on a fresh connection must load the thread first.
+    let interrupt_connection = attach_connection(&adapter, &server.socket).await;
+    store.clear_log().await;
+    let _ = interrupt_connection
+        .execute(NativeCommand::Interrupt {
+            session: target.clone(),
+            turn: Some(NativeTurnId("turn-x".into())),
+        })
+        .await
+        .unwrap();
+    assert_order(
+        &store.log_entries().await,
+        "thread/resume",
+        "turn/interrupt",
+    );
+
+    // SetModel reads the catalog, loads the thread, then applies the selection
+    // with a second selection-bearing thread/resume.
+    let model_connection = attach_connection(&adapter, &server.socket).await;
+    store.clear_log().await;
+    let selected = model_connection
+        .execute(NativeCommand::SetModel {
+            session: target.clone(),
+            model: "model-b".into(),
+            effort: None,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        selected,
+        ExecutionOutcome::Confirmed(receipt) if receipt.native_receipt == "model-b"
+    ));
+    let log = store.log_entries().await;
+    let resumes: Vec<usize> = log
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.as_str() == "thread/resume")
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(
+        resumes.len(),
+        2,
+        "ensure_thread resume plus the selection resume: {log:?}"
+    );
+    let catalog = position(&log, "model/list").expect("catalog read");
+    assert!(
+        catalog < resumes[0],
+        "the catalog read precedes the resume: {log:?}"
+    );
+
+    // Fork loads the thread, then dispatches thread/fork.
+    let fork_connection = attach_connection(&adapter, &server.socket).await;
+    store.clear_log().await;
+    let forked = fork_connection
+        .execute(NativeCommand::Fork {
+            session: target,
+            from_turn: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(forked, ExecutionOutcome::Confirmed(_)),
+        "{forked:?}"
+    );
+    assert_order(&store.log_entries().await, "thread/resume", "thread/fork");
+}
+
+#[tokio::test]
+async fn send_reports_busy_while_the_cached_thread_has_an_active_turn() {
+    use std::sync::atomic::Ordering;
+
+    let directory = tempfile::tempdir().unwrap();
+    let (store, _server, _adapter, connection) = external_harness(directory.path()).await;
+    store.auto_complete.store(false, Ordering::SeqCst);
+    let thread = store.seed_thread("/tmp/project", "seed").await;
+    let target = session(&thread);
+
+    let first = connection
+        .execute(NativeCommand::Send {
+            request_id: "busy-1".into(),
+            session: target.clone(),
+            input: TurnInput::Text("first".into()),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(first, ExecutionOutcome::Confirmed(_)), "{first:?}");
+
+    let second = connection
+        .execute(NativeCommand::Send {
+            request_id: "busy-2".into(),
+            session: target,
+            input: TurnInput::Text("second".into()),
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            second,
+            ExecutionOutcome::Rejected {
+                code: RejectCode::Busy,
+                ..
+            }
+        ),
+        "a second turn on a running thread must report Busy: {second:?}"
+    );
+    assert_eq!(
+        store
+            .log_entries()
+            .await
+            .iter()
+            .filter(|entry| *entry == "turn/start")
+            .count(),
+        1,
+        "the busy send must not dispatch a second turn/start"
+    );
+    let active = store
+        .thread(&thread)
+        .await
+        .unwrap()
+        .turns
+        .iter()
+        .filter(|turn| turn.status == "inProgress")
+        .count();
+    assert_eq!(active, 1);
+}
+
+#[tokio::test]
+async fn a_native_already_active_turn_rejection_maps_to_busy() {
+    use std::sync::atomic::Ordering;
+
+    let directory = tempfile::tempdir().unwrap();
+    let (store, _server, _adapter, connection) = external_harness(directory.path()).await;
+    let thread = store.seed_thread("/tmp/project", "seed").await;
+
+    // Simulate the resume -> turn/start race: the persisted store already owns
+    // a turn while the resume snapshot this connection observes reports an idle
+    // thread, so only the server's "turn already active" wording can classify
+    // the outcome.
+    {
+        let mut threads = store.threads.lock().await;
+        let entry = threads
+            .iter_mut()
+            .find(|entry| entry.id == thread)
+            .expect("seeded thread");
+        entry.active_turn = Some("turn-raced".into());
+        entry.status = "idle".into();
+    }
+    store.reject_second_turn.store(true, Ordering::SeqCst);
+
+    let outcome = connection
+        .execute(NativeCommand::Send {
+            request_id: "busy-native".into(),
+            session: session(&thread),
+            input: TurnInput::Text("raced".into()),
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            outcome,
+            ExecutionOutcome::Rejected {
+                code: RejectCode::Busy,
+                ..
+            }
+        ),
+        "native 'turn already active' must map to Busy: {outcome:?}"
+    );
+    let stored = store.thread(&thread).await.expect("thread");
+    assert_eq!(
+        stored.turns.len(),
+        1,
+        "a rejected second turn/start must not create a turn"
+    );
+    assert_eq!(stored.active_turn.as_deref(), Some("turn-raced"));
+    assert_eq!(
+        store
+            .log_entries()
+            .await
+            .iter()
+            .filter(|entry| *entry == "turn/start")
+            .count(),
+        1,
+        "the rejected turn/start is attempted exactly once"
+    );
+}
+
+#[tokio::test]
+async fn live_text_delta_settles_into_exactly_one_committed_message() {
+    let directory = tempfile::tempdir().unwrap();
+    let (store, _server, _adapter, connection) = external_harness(directory.path()).await;
+    let thread = store.seed_thread("/tmp/project", "seed").await;
+    let target = session(&thread);
+    let mut watch = connection
+        .watch(
+            &target,
+            Interests {
+                conversation: true,
+                questions: false,
+                approvals: false,
+            },
+        )
+        .await
+        .expect("open conversation watch");
+
+    let outcome = connection
+        .execute(NativeCommand::Send {
+            request_id: "live-text".into(),
+            session: target.clone(),
+            input: TurnInput::Text("hello live".into()),
+        })
+        .await
+        .unwrap();
+    let ExecutionOutcome::Confirmed(receipt) = outcome else {
+        panic!("send was rejected: {outcome:?}");
+    };
+    let turn_id = receipt.native_receipt;
+
+    // Collect through the authoritative end of the run.
+    let mut events = Vec::new();
+    for _ in 0..100 {
+        let event = tokio::time::timeout(Duration::from_secs(3), watch.events.recv())
+            .await
+            .expect("live event timed out")
+            .expect("watch stream closed");
+        let finished = matches!(
+            &event,
+            SourceEvent::RunPhaseChanged { session, running: false } if *session == target
+        );
+        events.push(event);
+        if finished {
+            break;
+        }
+    }
+
+    let delta = events
+        .iter()
+        .find_map(|event| match event {
+            SourceEvent::Live {
+                session,
+                attempt,
+                update: LiveUpdate::Delta { block_id, text, .. },
+            } if *session == target => Some((attempt.clone(), block_id.clone(), text.clone())),
+            _ => None,
+        })
+        .expect("a provisional text delta");
+    assert_eq!(delta.0, turn_id, "the delta names the accepted turn");
+    assert_eq!(delta.2, "streaming ");
+    let block_id = delta.1;
+
+    // The committed assistant message carries the live attempt exactly once,
+    // keyed by the same item id as the streamed block.
+    let committed: Vec<_> = events
+        .iter()
+        .flat_map(|event| match event {
+            SourceEvent::HistoryBatch {
+                session, messages, ..
+            } if *session == target => messages
+                .iter()
+                .filter(|message| message.role == "assistant" && message.message_id == block_id)
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        })
+        .collect();
+    assert_eq!(
+        committed.len(),
+        1,
+        "the committed assistant message must be published exactly once: {events:?}"
+    );
+    let message = committed[0];
+    assert_eq!(message.origin_attempt.as_deref(), Some(turn_id.as_str()));
+    assert_eq!(message.text, format!("reply {turn_id}"));
+
+    // Ignoring unrelated SessionUpserted / earlier lifecycle events, the
+    // relevant order is delta, committed message, ended, run phase closed.
+    let relevant: Vec<&SourceEvent> = events
+        .iter()
+        .filter(|event| match event {
+            SourceEvent::Live {
+                session,
+                update: LiveUpdate::Delta { .. },
+                ..
+            } => *session == target,
+            SourceEvent::Live {
+                session,
+                update: LiveUpdate::Ended { .. },
+                ..
+            } => *session == target,
+            SourceEvent::RunPhaseChanged {
+                session,
+                running: false,
+            } => *session == target,
+            SourceEvent::HistoryBatch {
+                session, messages, ..
+            } => {
+                *session == target
+                    && messages.iter().any(|message| {
+                        message.role == "assistant" && message.message_id == block_id
+                    })
+            }
+            _ => false,
+        })
+        .collect();
+    assert_eq!(
+        relevant.len(),
+        4,
+        "delta, one committed message, ended, then run phase closed: {events:?}"
+    );
+    assert!(matches!(
+        relevant[0],
+        SourceEvent::Live {
+            update: LiveUpdate::Delta { .. },
+            ..
+        }
+    ));
+    assert!(matches!(relevant[1], SourceEvent::HistoryBatch { .. }));
+    assert!(matches!(
+        relevant[2],
+        SourceEvent::Live {
+            update: LiveUpdate::Ended {
+                committed: true,
+                ..
+            },
+            ..
+        }
+    ));
+    assert!(matches!(
+        relevant[3],
+        SourceEvent::RunPhaseChanged { running: false, .. }
+    ));
+}
+
+// ---------------------------------------------------------------------------
 // Notifications.
 // ---------------------------------------------------------------------------
 
@@ -1844,7 +2311,7 @@ async fn fork_in_shared_store_marks_forked_session_verified_target() {
     let binary = fake_binary(directory.path());
     let adapter = CodexAdapter::new(CodexAdapterConfig {
         binary: Some(binary),
-        data_root: Some(directory.path().join("managed-root")),
+        codex_home: Some(directory.path().join("local-home")),
         label: "Shared Codex".into(),
         externals: vec![ExternalEndpoint {
             label: "Shared Codex".into(),
@@ -2052,44 +2519,6 @@ async fn a_thread_removed_after_listing_is_not_found_on_state_history_and_watch(
     );
 }
 
-// ---------------------------------------------------------------------------
-// Managed lifecycle.
-// ---------------------------------------------------------------------------
-
-fn managed_adapter(
-    directory: &Path,
-    options: &FakeManagedOptions,
-) -> (CodexAdapter, PathBuf, PathBuf) {
-    let root = directory.join("managed-home");
-    // Prepare the private root before discovery so its canonical registration
-    // is stable (the production adapter creates it lazily on first attach).
-    std::fs::create_dir_all(&root).unwrap();
-    let root = root.canonicalize().unwrap();
-    let socket = root.join("run").join("app-server.sock");
-    let binary = fake_managed_binary(directory, &socket, options);
-    let adapter = CodexAdapter::new(CodexAdapterConfig {
-        binary: Some(binary),
-        data_root: Some(root.clone()),
-        label: "Managed Codex".into(),
-        externals: Vec::new(),
-        allow_unverified_version: false,
-        request_timeout: Duration::from_secs(3),
-        approval_ttl: Duration::from_secs(60),
-        launch_timeout: Duration::from_secs(10),
-    });
-    (adapter, root, socket)
-}
-
-async fn managed_candidate(adapter: &CodexAdapter) -> whalerein_hub_codex::AgentCandidate {
-    adapter
-        .discover()
-        .await
-        .unwrap()
-        .into_iter()
-        .next()
-        .expect("managed candidate")
-}
-
 async fn attach_error(
     adapter: &CodexAdapter,
     candidate: &whalerein_hub_codex::AgentCandidate,
@@ -2100,405 +2529,9 @@ async fn attach_error(
     }
 }
 
-fn write_instance_provenance(root: &Path, registration: &str, pid: u32, socket: &Path) {
-    let run = root.join("run");
-    std::fs::create_dir_all(&run).unwrap();
-    let provenance = serde_json::json!({
-        "registration": registration,
-        "incarnation_nonce": "nonce",
-        "pid": pid,
-        "socket": socket.to_string_lossy(),
-        "codex_home": root.to_string_lossy(),
-        "created_at_unix_ms": 1,
-    });
-    std::fs::write(
-        run.join("instance.json"),
-        serde_json::to_vec(&provenance).unwrap(),
-    )
-    .unwrap();
-}
-
-fn kill_fixture(root: &Path) {
-    let path = root.join("run").join("instance.json");
-    let Ok(bytes) = std::fs::read(&path) else {
-        return;
-    };
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return;
-    };
-    let Some(pid) = value["pid"].as_u64() else {
-        return;
-    };
-    let _ = std::process::Command::new("kill")
-        .arg(pid.to_string())
-        .status();
-}
-
-#[tokio::test]
-async fn managed_attach_launches_reuses_and_reports_an_isolated_store() {
-    let directory = tempfile::tempdir().unwrap();
-    let (adapter, root, socket) = managed_adapter(directory.path(), &FakeManagedOptions::default());
-    let candidate = adapter
-        .discover()
-        .await
-        .unwrap()
-        .into_iter()
-        .next()
-        .unwrap();
-    assert_eq!(
-        candidate.install,
-        whalerein_hub_codex::InstallState::Installed
-    );
-    assert_eq!(candidate.store, StoreKind::Isolated);
-    assert!(!candidate.live);
-    assert_eq!(candidate.label, "Managed Codex");
-
-    let attached = adapter.attach(&candidate).await.unwrap();
-    assert_eq!(attached.identity.store, StoreKind::Isolated);
-    assert_eq!(attached.identity.product_key, "codex");
-    assert_eq!(attached.identity.registration, candidate.registration_key);
-    assert!(attached
-        .capabilities
-        .contains(&whalerein_hub::types::OperationKind::Send));
-    assert!(socket.exists());
-
-    let created = attached
-        .connection
-        .create_session(whalerein_hub::CreateRequest {
-            request_id: "managed-create".into(),
-            preferred_session: None,
-            cwd: Some("/tmp/project".into()),
-            workspace: None,
-            preset: None,
-        })
-        .await
-        .unwrap();
-    let page = attached.connection.list_sessions(None).await.unwrap();
-    let summary = page
-        .sessions
-        .iter()
-        .find(|summary| summary.native_id == created.native_id)
-        .expect("created session listed");
-    assert!(summary.scope.proved_membership);
-    assert!(summary.verified_target);
-    assert!(summary.scope.evidence.contains("isolated data root"));
-
-    // A second attach adopts the live managed server through its provenance.
-    let again = adapter.attach(&candidate).await.unwrap();
-    assert_eq!(again.identity.registration, candidate.registration_key);
-    assert_eq!(again.identity.incarnation, attached.identity.incarnation);
-    kill_fixture(&root);
-}
-
-#[tokio::test]
-async fn managed_attach_requires_an_installed_pinned_release() {
-    let directory = tempfile::tempdir().unwrap();
-    let options = FakeManagedOptions {
-        probe_version: "0.129.0".into(),
-        ..FakeManagedOptions::default()
-    };
-    let (adapter, _root, _socket) = managed_adapter(directory.path(), &options);
-    let candidate = adapter
-        .discover()
-        .await
-        .unwrap()
-        .into_iter()
-        .next()
-        .unwrap();
-    assert_eq!(
-        candidate.install,
-        whalerein_hub_codex::InstallState::Unsupported
-    );
-    let error = attach_error(&adapter, &candidate).await;
-    assert!(
-        format!("{error}").contains("Codex App Server 0.130.0 is required"),
-        "{error}"
-    );
-
-    let missing = directory.path().join("missing-codex");
-    let adapter = CodexAdapter::new(CodexAdapterConfig {
-        binary: Some(missing),
-        data_root: Some(directory.path().join("other-managed")),
-        ..CodexAdapterConfig::default()
-    });
-    let candidate = adapter
-        .discover()
-        .await
-        .unwrap()
-        .into_iter()
-        .next()
-        .unwrap();
-    assert_eq!(
-        candidate.install,
-        whalerein_hub_codex::InstallState::NotInstalled
-    );
-    assert!(adapter.attach(&candidate).await.is_err());
-}
-
-#[tokio::test]
-async fn managed_candidate_registration_and_store_must_match() {
-    let directory = tempfile::tempdir().unwrap();
-    let (adapter, _root, _socket) =
-        managed_adapter(directory.path(), &FakeManagedOptions::default());
-    let candidate = managed_candidate(&adapter).await;
-
-    let mut wrong_registration = candidate.clone();
-    wrong_registration.registration_key = "not-the-managed-registration".into();
-    let error = attach_error(&adapter, &wrong_registration).await;
-    assert!(format!("{error}").contains("registration"));
-
-    let mut wrong_store = candidate.clone();
-    wrong_store.store = StoreKind::Shared {
-        store_id: "elsewhere".into(),
-        opt_in: false,
-    };
-    let error = attach_error(&adapter, &wrong_store).await;
-    assert!(format!("{error}").contains("isolated store"));
-}
-
-#[tokio::test]
-async fn managed_attach_rejects_unusable_directories() {
-    let directory = tempfile::tempdir().unwrap();
-    let binary = fake_managed_binary(
-        directory.path(),
-        &directory.path().join("sock"),
-        &FakeManagedOptions::default(),
-    );
-
-    let file_root = directory.path().join("not-a-directory");
-    std::fs::write(&file_root, b"x").unwrap();
-    let adapter = CodexAdapter::new(CodexAdapterConfig {
-        binary: Some(binary.clone()),
-        data_root: Some(file_root),
-        launch_timeout: Duration::from_secs(1),
-        ..CodexAdapterConfig::default()
-    });
-    let candidate = managed_candidate(&adapter).await;
-    let error = attach_error(&adapter, &candidate).await;
-    assert!(
-        format!("{error}").contains("data root is not usable"),
-        "{error}"
-    );
-
-    let blocked_run = directory.path().join("blocked-home");
-    std::fs::create_dir_all(&blocked_run).unwrap();
-    std::fs::write(blocked_run.join("run"), b"x").unwrap();
-    let adapter = CodexAdapter::new(CodexAdapterConfig {
-        binary: Some(binary),
-        data_root: Some(blocked_run),
-        launch_timeout: Duration::from_secs(1),
-        ..CodexAdapterConfig::default()
-    });
-    let candidate = managed_candidate(&adapter).await;
-    let error = attach_error(&adapter, &candidate).await;
-    assert!(
-        format!("{error}").contains("run directory is not usable"),
-        "{error}"
-    );
-}
-
-#[tokio::test]
-async fn managed_socket_ownership_and_provenance_are_checked() {
-    let directory = tempfile::tempdir().unwrap();
-    let (adapter, root, socket) = managed_adapter(directory.path(), &FakeManagedOptions::default());
-    let candidate = managed_candidate(&adapter).await;
-    std::fs::create_dir_all(root.join("run")).unwrap();
-
-    // A socket readable by group/other is ambiguous ownership.
-    std::fs::write(&socket, b"x").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o666)).unwrap();
-    }
-    let error = attach_error(&adapter, &candidate).await;
-    assert!(format!("{error}").contains("not user-private"), "{error}");
-
-    // A private socket without provenance cannot be adopted.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
-    let error = attach_error(&adapter, &candidate).await;
-    assert!(
-        format!("{error}").contains("without ownership provenance"),
-        "{error}"
-    );
-
-    // Provenance that names another registration is refused.
-    write_instance_provenance(&root, "some-other-registration", 1, &socket);
-    let error = attach_error(&adapter, &candidate).await;
-    assert!(
-        format!("{error}").contains("different registration"),
-        "{error}"
-    );
-    std::fs::remove_file(&socket).unwrap();
-
-    // A live process recorded without its endpoint is refused.
-    write_instance_provenance(
-        &root,
-        &candidate.registration_key,
-        std::process::id(),
-        &socket,
-    );
-    let error = attach_error(&adapter, &candidate).await;
-    assert!(
-        format!("{error}").contains("endpoint is missing"),
-        "{error}"
-    );
-
-    // A dead owner is replaced.
-    write_instance_provenance(&root, &candidate.registration_key, 4_000_000, &socket);
-    let attached = adapter.attach(&candidate).await.unwrap();
-    assert_eq!(attached.identity.registration, candidate.registration_key);
-    kill_fixture(&root);
-}
-
-#[tokio::test]
-async fn managed_attach_replaces_a_dead_socket_owner() {
-    let directory = tempfile::tempdir().unwrap();
-    let (adapter, root, socket) = managed_adapter(directory.path(), &FakeManagedOptions::default());
-    let candidate = managed_candidate(&adapter).await;
-    std::fs::create_dir_all(root.join("run")).unwrap();
-    std::fs::write(&socket, b"x").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
-    write_instance_provenance(&root, &candidate.registration_key, 4_000_000, &socket);
-    let attached = adapter.attach(&candidate).await.unwrap();
-    assert_eq!(attached.identity.store, StoreKind::Isolated);
-    kill_fixture(&root);
-}
-
-#[tokio::test]
-async fn managed_home_and_version_mismatches_are_refused() {
-    let directory = tempfile::tempdir().unwrap();
-    let options = FakeManagedOptions {
-        reported_home: Some(directory.path().join("other-home")),
-        ..FakeManagedOptions::default()
-    };
-    let (adapter, root, _socket) = managed_adapter(directory.path(), &options);
-    let candidate = adapter
-        .discover()
-        .await
-        .unwrap()
-        .into_iter()
-        .next()
-        .unwrap();
-    let error = attach_error(&adapter, &candidate).await;
-    assert!(format!("{error}").contains("Codex home"), "{error}");
-
-    let options = FakeManagedOptions {
-        server_version: "0.129.0".into(),
-        ..FakeManagedOptions::default()
-    };
-    let (adapter, _root, _socket) = managed_adapter(directory.path(), &options);
-    let candidate = adapter
-        .discover()
-        .await
-        .unwrap()
-        .into_iter()
-        .next()
-        .unwrap();
-    let error = attach_error(&adapter, &candidate).await;
-    assert!(format!("{error}").contains("not the pinned"), "{error}");
-    // The launch guard removed any process this attach started.
-    let _ = root;
-}
-
-#[tokio::test]
-async fn managed_attach_can_relax_the_version_gate() {
-    let directory = tempfile::tempdir().unwrap();
-    let options = FakeManagedOptions {
-        server_version: "0.129.0".into(),
-        ..FakeManagedOptions::default()
-    };
-    let root = directory.path().join("relaxed-home");
-    std::fs::create_dir_all(&root).unwrap();
-    let socket = root.join("run").join("app-server.sock");
-    let binary = fake_managed_binary(directory.path(), &socket, &options);
-    let relaxed = CodexAdapter::new(CodexAdapterConfig {
-        binary: Some(binary),
-        data_root: Some(root.clone()),
-        allow_unverified_version: true,
-        launch_timeout: Duration::from_secs(10),
-        request_timeout: Duration::from_secs(3),
-        ..CodexAdapterConfig::default()
-    });
-    let candidate = relaxed
-        .discover()
-        .await
-        .unwrap()
-        .into_iter()
-        .next()
-        .unwrap();
-    let attached = relaxed.attach(&candidate).await.unwrap();
-    assert_eq!(attached.identity.registration, candidate.registration_key);
-    kill_fixture(&root);
-}
-
-#[tokio::test]
-async fn managed_launch_failures_are_reported() {
-    use std::os::unix::fs::PermissionsExt;
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path().join("managed-home");
-    let socket = root.join("run").join("app-server.sock");
-    let binary = directory.path().join("broken-codex");
-    std::fs::write(
-        &binary,
-        b"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'codex-cli 0.130.0'; exit 0; fi\nexit 1\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let adapter = CodexAdapter::new(CodexAdapterConfig {
-        binary: Some(binary),
-        data_root: Some(root.clone()),
-        launch_timeout: Duration::from_millis(300),
-        ..CodexAdapterConfig::default()
-    });
-    let candidate = adapter
-        .discover()
-        .await
-        .unwrap()
-        .into_iter()
-        .next()
-        .unwrap();
-    let error = attach_error(&adapter, &candidate).await;
-    assert!(
-        format!("{error}").contains("did not accept connections"),
-        "{error}"
-    );
-    assert!(!socket.exists());
-
-    // A binary that survives discovery but disappears before launch is caught.
-    let vanishing = directory.path().join("vanishing-codex");
-    std::fs::write(
-        &vanishing,
-        b"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  if [ -f \"$0.once\" ]; then rm -f \"$0\"; else touch \"$0.once\"; fi\n  echo 'codex-cli 0.130.0'\n  exit 0\nfi\nexit 1\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&vanishing, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let adapter = CodexAdapter::new(CodexAdapterConfig {
-        binary: Some(vanishing),
-        data_root: Some(directory.path().join("vanishing-home")),
-        ..CodexAdapterConfig::default()
-    });
-    let candidate = adapter
-        .discover()
-        .await
-        .unwrap()
-        .into_iter()
-        .next()
-        .unwrap();
-    let error = attach_error(&adapter, &candidate).await;
-    assert!(
-        format!("{error}").contains("could not launch Codex"),
-        "{error}"
-    );
-}
+// ---------------------------------------------------------------------------
+// Endpoint attach errors.
+// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn unsupported_endpoint_descriptors_are_rejected() {
@@ -2531,13 +2564,13 @@ async fn unsupported_endpoint_descriptors_are_rejected() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn discovery_reports_managed_and_external_candidates() {
+async fn discovery_reports_the_local_profile_and_configured_externals() {
     use std::os::unix::fs::PermissionsExt;
     let directory = tempfile::tempdir().unwrap();
     let store = FakeStore::new(directory.path().join("codex-home"));
-    let binary = fake_binary(directory.path());
-    let managed_root = directory.path().join("managed-home");
-    std::fs::create_dir_all(&managed_root).unwrap();
+    let binary = fake_version_binary(directory.path(), "0.130.0");
+    let local_home = directory.path().join("local-home");
+    std::fs::create_dir_all(&local_home).unwrap();
 
     let unix_socket = directory.path().join("live.sock");
     let _unix_listener = tokio::net::UnixListener::bind(&unix_socket).unwrap();
@@ -2560,8 +2593,8 @@ async fn discovery_reports_managed_and_external_candidates() {
     };
     let adapter = CodexAdapter::new(CodexAdapterConfig {
         binary: Some(binary),
-        data_root: Some(managed_root),
-        label: "Managed".into(),
+        codex_home: Some(local_home),
+        label: "Local Codex".into(),
         externals: vec![
             external(
                 "unix",
@@ -2588,12 +2621,15 @@ async fn discovery_reports_managed_and_external_candidates() {
     });
     let candidates = adapter.discover().await.unwrap();
     assert_eq!(candidates.len(), 4);
-    assert_eq!(candidates[0].store, StoreKind::Isolated);
-    assert!(!candidates[0].live);
-    assert_eq!(
-        candidates[0].install,
-        whalerein_hub_codex::InstallState::Unsupported
-    );
+    let local = &candidates[0];
+    assert_eq!(local.label, "Local Codex · Local");
+    assert_eq!(local.profile, "local");
+    assert_eq!(local.endpoint.descriptor, "local-stdio");
+    assert_eq!(local.store, StoreKind::Isolated);
+    assert_eq!(local.install, whalerein_hub_codex::InstallState::Installed);
+    assert!(!local.live, "the local child starts only when attached");
+    assert!(!local.agent_key.is_empty());
+    assert!(adapter.can_start(local));
 
     let unix = candidates
         .iter()
@@ -2608,16 +2644,22 @@ async fn discovery_reports_managed_and_external_candidates() {
         }
     );
     assert_eq!(unix.install, whalerein_hub_codex::InstallState::Installed);
+    assert!(
+        !adapter.can_start(unix),
+        "an external endpoint is never lazily started"
+    );
     let ws = candidates
         .iter()
         .find(|candidate| candidate.label == "ws")
         .unwrap();
     assert!(ws.live);
+    assert!(!adapter.can_start(ws));
     let stdio = candidates
         .iter()
         .find(|candidate| candidate.label == "stdio")
         .unwrap();
     assert!(stdio.live);
+    assert!(!adapter.can_start(stdio));
     assert!(candidates.iter().all(|candidate| candidate.label != "bad"));
     let _ = tcp_listener;
 }
@@ -2695,7 +2737,7 @@ fn stdio_adapter(
     let home = directory.join("stdio-home");
     CodexAdapter::new(CodexAdapterConfig {
         binary: Some(fake_binary(directory)),
-        data_root: Some(directory.join("managed-stdio")),
+        codex_home: Some(directory.join("local-stdio-home")),
         label: "Stdio".into(),
         externals: vec![ExternalEndpoint {
             label: "Stdio endpoint".into(),
@@ -2817,7 +2859,10 @@ async fn external_stdio_version_gate_can_be_relaxed() {
         Ok(_) => panic!("old release must be rejected"),
         Err(error) => error,
     };
-    assert!(format!("{error}").contains("not the pinned"), "{error}");
+    assert!(
+        format!("{error}").contains("older than the minimum supported"),
+        "{error}"
+    );
 
     let relaxed = stdio_adapter(directory.path(), binary, None, true);
     assert!(attach_stdio(&relaxed).await.is_ok());
@@ -2943,11 +2988,14 @@ async fn external_version_mismatch_is_rejected_unless_relaxed() {
         })
         .unwrap();
     let error = attach_error(&strict, &candidate).await;
-    assert!(format!("{error}").contains("not the pinned"), "{error}");
+    assert!(
+        format!("{error}").contains("older than the minimum supported"),
+        "{error}"
+    );
 
     let relaxed = CodexAdapter::new(CodexAdapterConfig {
         binary: Some(binary),
-        data_root: Some(directory.path().join("managed")),
+        codex_home: Some(directory.path().join("local")),
         label: "Fake Codex".into(),
         externals: vec![ExternalEndpoint {
             label: "Fake Codex".into(),
@@ -3003,7 +3051,7 @@ async fn external_unverifiable_release_is_rejected_without_an_opt_in() {
         .unwrap();
     let error = attach_error(&adapter, &candidate).await;
     assert!(
-        format!("{error}").contains("pinned"),
+        format!("{error}").contains("minimum"),
         "an unverifiable external release must not attach without an opt-in: {error}"
     );
 }

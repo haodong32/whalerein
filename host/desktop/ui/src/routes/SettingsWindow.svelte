@@ -5,8 +5,6 @@
     bridge,
     safeDetail,
     type CloudEnvironment,
-    type CodexClient,
-    type CodexConnection,
     type OwnerSnapshot,
     type RuntimeSnapshot,
     type ServiceSettings,
@@ -20,7 +18,7 @@
   import StandaloneEnrollModal from '../components/StandaloneEnrollModal.svelte';
   import StandaloneServerSection from '../components/StandaloneServerSection.svelte';
   import StatusBar from '../components/StatusBar.svelte';
-  import { copyText, liveDeviceImpact } from '../lib/desktop';
+  import { liveDeviceImpact } from '../lib/desktop';
 
   let snapshot = $state<RuntimeSnapshot | null>(null);
   let settings = $state<ServiceSettings | null>(null);
@@ -34,14 +32,6 @@
   let pendingSourceId = $state<string | null>(null);
   let sourceErrors = $state<Record<string, string>>({});
   let enrollOpen = $state(false);
-  let codexSetup = $state<{
-    id: string;
-    plan: Extract<CodexConnection, { state: 'setup' }>;
-  } | null>(null);
-  let codexWaiting = $state(false);
-  // Identifies the current setup flow so a close cancels in-flight connect and
-  // restart completions instead of letting them reopen or re-arm the flow.
-  let codexSession = 0;
   let revision = 0;
   let agentRevision = 0;
   let destroyed = false;
@@ -109,16 +99,6 @@
         if (runtime.status === 'fulfilled') snapshot = runtime.value;
         if (sources.status === 'fulfilled') {
           controls = sources.value;
-          if (
-            codexWaiting &&
-            codexSetup &&
-            controls.some(
-              (source) =>
-                source.id === codexSetup?.id &&
-                (source.status === 'off' || source.status === 'ready')
-            )
-          )
-            void connectCodex(codexSetup.id);
         }
         // Surface an initial/background read failure without replacing the
         // account and standalone shell that loaded independently. A successful
@@ -224,68 +204,6 @@
     }
   }
 
-  async function connectCodex(id: string) {
-    if (pendingSourceId) return;
-    const session = ++codexSession;
-    agentRevision += 1;
-    pendingSourceId = id;
-    try {
-      const result = await bridge.connectCodex(id);
-      if (session !== codexSession) return;
-      if (result.state === 'connected') {
-        controls = result.sources;
-        codexSetup = null;
-        codexWaiting = false;
-        toast.success('Codex connected and sharing');
-      } else {
-        codexSetup = { id, plan: result };
-        if (!codexWaiting) {
-          await tick();
-          document.getElementById('codex-setup')?.focus();
-        }
-      }
-    } catch (cause) {
-      if (session !== codexSession) return;
-      codexWaiting = false;
-      toast.error(safeDetail(cause));
-    } finally {
-      pendingSourceId = null;
-    }
-  }
-
-  function closeCodexSetup() {
-    codexSession += 1;
-    codexSetup = null;
-    codexWaiting = false;
-  }
-
-  async function startCodex(client: CodexClient) {
-    const setup = codexSetup;
-    if (!setup || pendingSourceId) return;
-    const session = codexSession;
-    pendingSourceId = setup.id;
-    try {
-      if (
-        await bridge.confirmNative(
-          client === 'desktop' ? 'Restart Codex Desktop?' : 'Open Codex CLI?',
-          client === 'desktop'
-            ? 'The desktop app will close briefly and reopen using the shared App Server.'
-            : 'A terminal will open with the shared App Server.'
-        )
-      ) {
-        if (session !== codexSession) return;
-        await bridge.restartCodexClient(setup.id, client);
-        if (session !== codexSession) return;
-        codexWaiting = true;
-      }
-    } catch (cause) {
-      if (session === codexSession) toast.error(safeDetail(cause));
-    } finally {
-      pendingSourceId = null;
-      if (codexWaiting && session === codexSession) void refresh();
-    }
-  }
-
   async function toggleSource(agent: Agent, enabled: boolean) {
     if (pendingSourceId || refreshing) return;
     agentRevision += 1;
@@ -325,7 +243,6 @@
 
   onMount(() => {
     let unsubscribe: (() => void) | undefined;
-    let stopConnect: (() => void) | undefined;
     void bridge
       .onStateChanged(refresh)
       .then((stop) => {
@@ -333,24 +250,13 @@
         else unsubscribe = stop;
       })
       .catch(() => {});
-    void bridge
-      .onConnectCodex(connectCodex)
-      .then((stop) => {
-        if (destroyed) stop();
-        else stopConnect = stop;
-      })
-      .catch(() => {});
-    void refresh().then(() => {
-      const id = new URLSearchParams(location.hash.split('?')[1]).get('connectCodex');
-      if (id && !destroyed) void connectCodex(id);
-    });
+    void refresh();
     // Presence and transport status can change while no local command is running.
     const timer = setInterval(() => void refresh(), 2000);
     return () => {
       destroyed = true;
       clearInterval(timer);
       unsubscribe?.();
-      stopConnect?.();
     };
   });
 </script>
@@ -450,58 +356,7 @@
                 error={sourceErrors[agent.id]}
                 onToggle={toggleSource}
                 onAppServerAction={applyAppServer}
-                onConnectCodex={(item) => connectCodex(item.id)}
-              >
-                {#if codexSetup?.id === agent.id}
-                  <div class="codex-setup" id="codex-setup" tabindex="-1">
-                    {#if codexWaiting}
-                      <p role="status">Waiting for Codex App Server…</p>
-                    {:else}
-                      <p>Open Codex with the shared App Server.</p>
-                    {/if}
-                    {#if codexSetup.plan.automatic}
-                      <div class="row-actions">
-                        {#if codexSetup.plan.desktopCommand}
-                          <Button
-                            size="sm"
-                            variant="secondary"
-                            disabled={pendingSourceId !== null}
-                            onclick={() => startCodex('desktop')}
-                          >
-                            Restart Codex Desktop
-                          </Button>
-                        {/if}
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          disabled={pendingSourceId !== null}
-                          onclick={() => startCodex('cli')}
-                        >
-                          Open Codex CLI
-                        </Button>
-                      </div>
-                    {/if}
-                    <details open={!codexSetup.plan.automatic}>
-                      <summary>Manual setup commands</summary>
-                      {#each [['Start App Server', codexSetup.plan.serverCommand], ['Codex CLI', codexSetup.plan.cliCommand], ['Codex Desktop', codexSetup.plan.desktopCommand]] as [label, command] (label)}
-                        {#if command}
-                          <p>{label}</p>
-                          <code>{command}</code>
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            aria-label={`Copy ${label} command`}
-                            onclick={() => copyText(command, 'Command')}
-                          >
-                            Copy
-                          </Button>
-                        {/if}
-                      {/each}
-                    </details>
-                    <Button size="sm" variant="ghost" onclick={closeCodexSetup}>Close setup</Button>
-                  </div>
-                {/if}
-              </SourceRow>
+              />
             {/each}
           </ul>
         {/if}

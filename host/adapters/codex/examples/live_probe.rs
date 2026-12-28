@@ -1,7 +1,8 @@
-//! Read-only probe of a real Codex App Server.
+//! Live probe of a real Codex App Server through the default lazy stdio start.
 //!
-//! Usage: `cargo run -p whalerein-hub-codex --example live_probe -- <codex> <state-dir>`
-//! The state directory is used as an isolated `CODEX_HOME`.
+//! Usage: `cargo run -p whalerein-hub-codex --example live_probe -- <codex> <codex-home>`
+//! The home directory is used as `CODEX_HOME`; the process starts on attach and
+//! stops when the example exits.
 
 use whalerein_hub::adapter::AgentAdapter;
 use whalerein_hub_codex::{CodexAdapter, CodexAdapterConfig};
@@ -10,10 +11,10 @@ use whalerein_hub_codex::{CodexAdapter, CodexAdapterConfig};
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let binary = args.next().ok_or("missing codex binary")?;
-    let state = args.next().ok_or("missing state directory")?;
+    let home = args.next().ok_or("missing codex home")?;
     let adapter = CodexAdapter::new(CodexAdapterConfig {
         binary: Some(binary.into()),
-        data_root: Some(state.into()),
+        codex_home: Some(home.into()),
         ..Default::default()
     });
     let candidates = adapter.discover().await?;

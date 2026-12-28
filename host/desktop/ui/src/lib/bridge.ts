@@ -16,9 +16,7 @@ export type {
   OwnerSnapshot,
   AgentIncarnation,
   PairingInfo,
-  PairingStatus,
-  CodexClient,
-  CodexConnection
+  PairingStatus
 } from './bridge.types';
 
 declare global {

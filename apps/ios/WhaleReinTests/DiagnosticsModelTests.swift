@@ -175,4 +175,57 @@ struct DiagnosticsModelTests {
         #expect(model.errorKey == nil)
         #expect(model.state.share == .none)
     }
+
+    @Test("a held load keeps the loading frame and publishes nothing when cancelled")
+    func heldLoadStaysLoadingWhenCancelled() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DiagnosticsModelTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = DiagnosticsModel(bridge: nil, stagingDirectory: directory)
+        var started = false
+        model.captureOverride = { _ in
+            started = true
+            try await Task.sleep(for: .seconds(60))
+            throw ShellError(.internal)
+        }
+
+        let load = Task { await model.load() }
+        while !started {
+            await Task.yield()
+        }
+        #expect(model.state.load == .loading)
+
+        // The snapshot sheet tears the held load down; a cancelled override
+        // must leave the loading frame in place instead of publishing a late
+        // loaded frame or a stale failure over it.
+        load.cancel()
+        await load.value
+
+        #expect(model.state.load == .loading)
+        #expect(model.capture == nil)
+        #expect(model.errorKey == nil)
+    }
+
+    @Test("an injected capture loads without a Core bridge and receives the refresh flag")
+    func injectedCaptureLoadsWithoutBridge() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DiagnosticsModelTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = DiagnosticsModel(bridge: nil, stagingDirectory: directory)
+        let fixed = capture(localHostRefs: [:])
+        var refreshFlags: [Bool] = []
+        model.captureOverride = { refresh in
+            refreshFlags.append(refresh)
+            return fixed
+        }
+
+        await model.load()
+        #expect(model.state.load == .loaded)
+        #expect(model.capture?.appVersion == "test")
+        #expect(model.localHosts.isEmpty)
+        #expect(model.canShare)
+
+        await model.refresh()
+        #expect(refreshFlags == [false, true])
+    }
 }

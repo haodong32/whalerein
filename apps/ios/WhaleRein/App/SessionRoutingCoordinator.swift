@@ -40,8 +40,14 @@ final class SessionRoutingCoordinator {
             && runtime.bridge?.openHostId == hostId
             && runtime.bridge?.openSessionId == sessionId
             && runtime.bridge?.conversation?.status != .failed
+        let previousHostId = runtime.selectedHostId
         runtime.conversation = next
         runtime.applySelectedHost(hostId)
+        if !runtime.scene.defersObservationStart,
+           previousHostId != nil,
+           previousHostId != hostId {
+            runtime.bridge?.startHostMonitor(hostIds: [hostId])
+        }
         runtime.isOfflineCached = (runtime.bridge?.sessionList?.showingCached ?? false)
             && runtime.bridge?.sessionHostId == hostId
         runtime.dismissOwnedSheets()
@@ -78,6 +84,25 @@ final class SessionRoutingCoordinator {
     func refreshSwitcher() async {
         guard !runtime.isRevoked else { return }
         let generation = runtime.activationGeneration
+        // Fast path: the switch surface already knows an authorized Host, so a
+        // pull-to-refresh spends its measured round trip on the data plane (one
+        // WebSocket page read) instead of waiting for the shell/directory
+        // control plane first. The control-plane refresh still runs, but in the
+        // background: on a high-latency Access route the serial order was the
+        // multi-second part of the spinner, not the page read itself.
+        if !runtime.isBootstrapInFlight, runtime.isPaired, !runtime.isAccessBlocked,
+           currentSwitcherHostId() != nil {
+            refreshShellInBackground(generation: generation)
+            runtime.resolvePendingDeepLink()
+            guard generation == runtime.activationGeneration else { return }
+            if let hostId = currentSwitcherHostId() {
+                runtime.applySelectedHost(hostId)
+                closeConversationIfHostRemoved()
+                await runtime.shellLaunch.loadSessionsForRuntime(hostId: hostId)
+            }
+            await finishSwitcherRefresh(generation: generation)
+            return
+        }
         await runtime.bridge?.loadHosts()
         guard generation == runtime.activationGeneration, let bridge = runtime.bridge else { return }
         if let access = bridge.shell?.access {
@@ -94,6 +119,24 @@ final class SessionRoutingCoordinator {
         }
         guard !runtime.isBootstrapInFlight else { return }
         runtime.resolvePendingDeepLink()
+        let hostId = currentSwitcherHostId()
+        runtime.applySelectedHost(hostId)
+        closeConversationIfHostRemoved()
+        guard let hostId else {
+            runtime.rootState = .empty(.noHosts)
+            return
+        }
+        await runtime.shellLaunch.loadSessionsForRuntime(hostId: hostId)
+        await finishSwitcherRefresh(generation: generation)
+    }
+
+    /// The Host the switcher should target under the current published shell
+    /// projection, using Core's precedence: landing override, remembered
+    /// selection, default Host, first online Host, first Host. `nil` means the
+    /// projection does not authorize any Host yet, so the caller must refresh it
+    /// before choosing one.
+    private func currentSwitcherHostId() -> String? {
+        guard let bridge = runtime.bridge else { return nil }
         let hosts = bridge.hosts
         let selected = runtime.selectedHostId.flatMap { id in
             hosts.contains(where: { $0.hostId == id }) ? id : nil
@@ -101,24 +144,57 @@ final class SessionRoutingCoordinator {
         let defaultHost = bridge.shell?.defaultHost.flatMap { id in
             hosts.contains(where: { $0.hostId == id }) ? id : nil
         }
-        let hostId = bridge.shell?.landing.pairedActiveHostId
+        return bridge.shell?.landing.pairedActiveHostId
             .flatMap { id in hosts.contains(where: { $0.hostId == id }) ? id : nil }
             ?? selected
             ?? defaultHost
             ?? hosts.first(where: \.online)?.hostId
             ?? hosts.first?.hostId
-        runtime.applySelectedHost(hostId)
-        if let active = runtime.conversation,
-           !hosts.contains(where: { $0.hostId == active.hostId }) {
-            runtime.closeConversation()
-            runtime.rootState = hosts.isEmpty ? .empty(.noHosts) : .ready
+    }
+
+    /// Refresh the shell/directory control plane off the pull-to-refresh path.
+    ///
+    /// The refresh still publishes through Core exactly like the awaited path;
+    /// it only stops holding the user's spinner. The activation generation fences
+    /// every projection so a load started before an instance switch or a device
+    /// reset cannot publish into the next activation.
+    private func refreshShellInBackground(generation: UInt64) {
+        guard let bridge = runtime.bridge else { return }
+        Task { [weak self, runtime] in
+            await bridge.loadHosts()
+            guard let self, generation == runtime.activationGeneration else { return }
+            if let access = bridge.shell?.access {
+                runtime.applyCoreAccess(access)
+            }
+            guard !runtime.isAccessBlocked else { return }
+            runtime.refreshPairedState()
+            if !runtime.isPaired {
+                runtime.closeConversation()
+                if runtime.router.presented == .settings {
+                    runtime.router.dismiss()
+                }
+                return
+            }
+            closeConversationIfHostRemoved()
         }
-        guard let hostId else {
-            runtime.rootState = .empty(.noHosts)
-            return
-        }
-        await runtime.shellLaunch.loadSessionsForRuntime(hostId: hostId)
-        guard generation == runtime.activationGeneration else { return }
+    }
+
+    /// Close the open conversation when the authoritative Host projection no
+    /// longer contains its Host, and land on the correct empty root.
+    private func closeConversationIfHostRemoved() {
+        guard let bridge = runtime.bridge else { return }
+        guard let active = runtime.conversation,
+              !bridge.hosts.contains(where: { $0.hostId == active.hostId })
+        else { return }
+        runtime.closeConversation()
+        runtime.rootState = bridge.hosts.isEmpty ? .empty(.noHosts) : .ready
+    }
+
+    /// Publish the post-refresh projections once the switcher's data load has
+    /// settled: Core's access/Paired state, the root state, and the cached-list
+    /// flag. Every mutation is fenced by the activation generation.
+    private func finishSwitcherRefresh(generation: UInt64) async {
+        guard generation == runtime.activationGeneration, let bridge = runtime.bridge else { return }
         if let access = bridge.shell?.access {
             runtime.applyCoreAccess(access)
         }
@@ -147,6 +223,12 @@ final class SessionRoutingCoordinator {
               (runtime.bridge?.hosts ?? []).contains(where: { $0.hostId == hostId })
         else { return }
         runtime.applySelectedHost(hostId)
+        // Bootstrap and Resume monitor only the active Host; switching Hosts
+        // must move the monitor to the newly selected Host so its live presence
+        // and auto-reconcile work immediately.
+        if !runtime.scene.defersObservationStart {
+            runtime.bridge?.startHostMonitor(hostIds: [hostId])
+        }
         await runtime.shellLaunch.loadSessionsForRuntime(hostId: hostId)
         guard generation == runtime.activationGeneration, let bridge = runtime.bridge else { return }
         if let access = bridge.shell?.access {

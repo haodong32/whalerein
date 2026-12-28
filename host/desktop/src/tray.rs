@@ -260,7 +260,7 @@ fn agent_entries(sources: &[SourceView], allow_sharing: bool) -> Vec<AgentEntry>
             },
         ];
     }
-    sources
+    let mut entries: Vec<AgentEntry> = sources
         .iter()
         .map(|source| {
             let name = source.label.as_str();
@@ -296,7 +296,15 @@ fn agent_entries(sources: &[SourceView], allow_sharing: bool) -> Vec<AgentEntry>
                 }
             }
         })
-        .collect()
+        .collect();
+    // Refresh must stay reachable in both inline and submenu layouts; without
+    // this row it disappeared from the tray as soon as one agent was found.
+    entries.push(AgentEntry::Item {
+        id: "refresh".to_owned(),
+        label: "Refresh agents".to_owned(),
+        enabled: true,
+    });
+    entries
 }
 
 fn should_inline_agents(sources: &[SourceView]) -> bool {
@@ -669,7 +677,6 @@ async fn act<R: tauri::Runtime>(
                 "share" | "unshare" => {
                     state.toggle_owner_agent(target, action == "share").await?;
                 }
-                "connect" => windows::open_codex_setup(app, target)?,
                 "disconnect" => state.disconnect_owner_device(target)?,
                 "revoke" => {
                     let active = state
@@ -836,11 +843,23 @@ mod tests {
             status: status.to_owned(),
             remote_enabled,
             can_toggle: true,
-            read_only: false,
             detail: None,
             capabilities: Vec::new(),
             app_server: None,
         }
+    }
+
+    /// Indexes of every "Refresh agents" row, so a duplicated or missing row
+    /// fails loudly instead of matching the first occurrence only.
+    fn refresh_row_indexes(entries: &[AgentEntry]) -> Vec<usize> {
+        entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| match entry {
+                AgentEntry::Item { id, .. } if id == "refresh" => Some(index),
+                _ => None,
+            })
+            .collect()
     }
 
     #[test]
@@ -861,7 +880,76 @@ mod tests {
                 },
             ]
         );
+        assert_eq!(refresh_row_indexes(&entries), vec![1]);
         assert!(should_inline_agents(&[]));
+    }
+
+    #[test]
+    fn one_agent_keeps_its_row_then_appends_a_single_refresh_row() {
+        let source = sample_source("only", "dsh", "ready", true);
+        let entries = agent_entries(std::slice::from_ref(&source), true);
+        assert_eq!(
+            entries,
+            vec![
+                AgentEntry::Check {
+                    id: "unshare:only".to_owned(),
+                    label: "dsh · only".to_owned(),
+                    enabled: true,
+                    checked: true,
+                },
+                AgentEntry::Item {
+                    id: "refresh".to_owned(),
+                    label: "Refresh agents".to_owned(),
+                    enabled: true,
+                },
+            ],
+            "discovering one agent must not drop the refresh row"
+        );
+        assert_eq!(refresh_row_indexes(&entries), vec![1]);
+        assert!(should_inline_agents(std::slice::from_ref(&source)));
+    }
+
+    #[test]
+    fn five_agents_keep_their_rows_then_append_a_single_refresh_row() {
+        let sources: Vec<_> = (0..4)
+            .map(|i| sample_source(&format!("p{i}"), "dsh", "ready", true))
+            .chain(std::iter::once(sample_source(
+                "p4",
+                "codex",
+                "needsSetup",
+                false,
+            )))
+            .collect();
+        let expected_agents: Vec<AgentEntry> = (0..4)
+            .map(|i| AgentEntry::Check {
+                id: format!("unshare:p{i}"),
+                label: format!("dsh · p{i}"),
+                enabled: true,
+                checked: true,
+            })
+            .chain(std::iter::once(AgentEntry::Item {
+                id: "share:p4".to_owned(),
+                label: "codex · p4 · Install plugin…".to_owned(),
+                enabled: true,
+            }))
+            .collect();
+        let entries = agent_entries(&sources, true);
+        assert_eq!(
+            &entries[..sources.len()],
+            expected_agents.as_slice(),
+            "agent rows keep their ids, labels, enabled and checked flags"
+        );
+        assert_eq!(
+            entries.last(),
+            Some(&AgentEntry::Item {
+                id: "refresh".to_owned(),
+                label: "Refresh agents".to_owned(),
+                enabled: true,
+            }),
+            "the submenu branch must also end with the refresh row"
+        );
+        assert_eq!(refresh_row_indexes(&entries), vec![sources.len()]);
+        assert!(!should_inline_agents(&sources));
     }
 
     #[test]
@@ -886,7 +974,7 @@ mod tests {
         assert!(matches!(
             &entries[4],
             AgentEntry::Item { id, label, enabled: true }
-            if id == "connect:p4" && label.ends_with("Connect…")
+            if id == "share:p4" && label.ends_with("Install plugin…")
         ));
     }
 }
@@ -910,7 +998,6 @@ mod harness_tests {
             status: status.to_owned(),
             remote_enabled,
             can_toggle: true,
-            read_only: false,
             detail: None,
             capabilities: Vec::new(),
             app_server: None,
@@ -1055,8 +1142,8 @@ mod harness_tests {
         assert_eq!(
             entries[2],
             AgentEntry::Item {
-                id: "connect:setup".to_string(),
-                label: "codex · setup · Connect…".to_string(),
+                id: "share:setup".to_string(),
+                label: "codex · setup · Install plugin…".to_string(),
                 enabled: true,
             }
         );
@@ -1135,7 +1222,7 @@ mod harness_tests {
     }
 
     #[tokio::test]
-    async fn tray_actions_refresh_ignore_unknown_ids_and_open_codex_setup() {
+    async fn tray_actions_refresh_ignore_unknown_ids_and_open_no_windows() {
         let (app, _runtime) = standalone_app().await;
         let state = app.state();
         act(&app.handle(), state.clone(), "refresh").await.unwrap();
@@ -1145,10 +1232,14 @@ mod harness_tests {
         act(&app.handle(), state.clone(), "unknown:target")
             .await
             .unwrap();
+        // The removed Codex connect action is just an unknown action now:
+        // it must be ignored without opening any window.
         act(&app.handle(), state.clone(), "connect:public-codex")
             .await
             .unwrap();
-        assert!(app.handle().get_webview_window("settings").is_some());
+        assert!(app.handle().get_webview_window("settings").is_none());
+        assert!(app.handle().get_webview_window("pairing").is_none());
+        assert!(app.handle().get_webview_window("advanced").is_none());
         // Without a relay the owner view is unavailable, and the action says so.
         let error = act(&app.handle(), state.clone(), "disconnect:missing")
             .await
@@ -1251,12 +1342,49 @@ mod harness_tests {
         setup.can_toggle = false;
         assert_eq!(
             agent_entries(&[setup], true),
-            vec![AgentEntry::Item {
-                id: "share:setup".to_string(),
-                label: "dsh · setup · Install plugin…".to_string(),
-                enabled: false,
-            }]
+            vec![
+                AgentEntry::Item {
+                    id: "share:setup".to_string(),
+                    label: "dsh · setup · Install plugin…".to_string(),
+                    enabled: false,
+                },
+                AgentEntry::Item {
+                    id: "refresh".to_string(),
+                    label: "Refresh agents".to_string(),
+                    enabled: true,
+                },
+            ]
         );
+    }
+
+    #[tokio::test]
+    async fn refresh_agents_row_id_is_the_one_the_event_dispatcher_handles() {
+        // The planner and `act` must agree on a single id: unknown ids are a
+        // silent no-op, so a renamed row would stop refreshing without failing.
+        let source = sample_source("refresh-target", "dsh", "ready", true);
+        let entries = agent_entries(std::slice::from_ref(&source), true);
+        let refresh = entries
+            .iter()
+            .find(|entry| {
+                matches!(entry, AgentEntry::Item { label, .. } if label == "Refresh agents")
+            })
+            .expect("refresh row");
+        let AgentEntry::Item { id, label, enabled } = refresh else {
+            unreachable!("the row was matched as an item above");
+        };
+        assert_eq!(
+            (id.as_str(), label.as_str(), *enabled),
+            ("refresh", "Refresh agents", true)
+        );
+
+        // Without the Hub runtime the refresh handler surfaces the startup
+        // error, while the unknown-id branch ignores the event. That
+        // difference is what proves the row reaches the refresh handler.
+        let app = crate::test_support::MockApp::new();
+        assert!(act(&app.handle(), app.state(), id).await.is_err());
+        assert!(act(&app.handle(), app.state(), "not-an-action")
+            .await
+            .is_ok());
     }
 
     #[tokio::test]
@@ -1419,7 +1547,6 @@ mod menu_plan_tests {
             status: status.to_string(),
             remote_enabled: remote,
             can_toggle: true,
-            read_only: false,
             detail: None,
             capabilities: Vec::new(),
             app_server: None,
@@ -1443,6 +1570,58 @@ mod menu_plan_tests {
             devices: Vec::new(),
             requests: Vec::new(),
         }
+    }
+
+    /// Indexes of every "Refresh agents" row in a flattened plan, at any depth.
+    fn refresh_rows(lines: &[String]) -> Vec<usize> {
+        lines
+            .iter()
+            .enumerate()
+            .filter_map(|(index, line)| {
+                (line.trim_start() == "item refresh | Refresh agents | true").then_some(index)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn empty_sources_keep_the_placeholder_then_one_refresh_row() {
+        let state = view();
+        let lines = plan_lines(&menu_plan(&state), 0);
+        let header = lines
+            .iter()
+            .position(|line| line == "item agents-header | Agents | false")
+            .expect("inline agents header");
+        assert_eq!(
+            lines[header + 1..header + 4],
+            [
+                "item agents-empty | No local agents found | false",
+                "item refresh | Refresh agents | true",
+                "separator",
+            ]
+        );
+        assert_eq!(refresh_rows(&lines), vec![header + 2]);
+        assert!(!lines.iter().any(|line| line == "submenu Agents | true"));
+    }
+
+    #[test]
+    fn one_agent_stays_inline_and_ends_with_one_refresh_row() {
+        let mut state = view();
+        state.sources = vec![source("a", "dsh", "ready", true)];
+        let lines = plan_lines(&menu_plan(&state), 0);
+        let header = lines
+            .iter()
+            .position(|line| line == "item agents-header | Agents | false")
+            .expect("inline agents header");
+        assert_eq!(
+            lines[header + 1..header + 4],
+            [
+                "check unshare:a | dsh · a | false | true",
+                "item refresh | Refresh agents | true",
+                "separator",
+            ]
+        );
+        assert_eq!(refresh_rows(&lines), vec![header + 2]);
+        assert!(!lines.iter().any(|line| line == "submenu Agents | true"));
     }
 
     #[test]
@@ -1608,11 +1787,19 @@ mod menu_plan_tests {
             [
                 "  check unshare:a | dsh · a | false | true",
                 "  check share:b | dsh · b | false | false",
-                "  item connect:c | codex · c · Connect… | true",
+                "  item share:c | codex · c · Install plugin… | false",
                 "  check share:d | dsh · d | false | false",
                 "  check share:e | other · e | false | false",
             ]
         );
+        // Five agents exceed `INLINE_AGENT_LIMIT`, so the refresh row is the
+        // last child of the submenu rather than a top-level row.
+        assert_eq!(lines[agents + 6], "  item refresh | Refresh agents | true");
+        assert_eq!(lines[agents + 7], "submenu Devices (0) | false");
+        assert_eq!(refresh_rows(&lines), vec![agents + 6]);
+        assert!(!lines
+            .iter()
+            .any(|line| line == "item agents-header | Agents | false"));
         assert!(lines
             .iter()
             .any(|line| line == "submenu Devices (0) | false"));
@@ -1705,7 +1892,7 @@ mod menu_plan_tests {
             [
                 "item warning:conflict | dsh · conflict (profile conflict) | false",
                 "item warning:unstable | dsh · unstable (profile identity unavailable) | false",
-                "item connect:setup | codex · setup · Connect… | false",
+                "item share:setup | codex · setup · Install plugin… | false",
             ]
         );
     }

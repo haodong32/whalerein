@@ -115,6 +115,7 @@ fn a_store_snapshot_reports_its_revision_and_scope() {
             watch: WatchView::default(),
             wait: WaitView::default(),
             activity: None,
+            next_attention_session: None,
         },
         session_management: SessionManagementSnapshot::default(),
         attachments: AttachmentsSnapshot::default(),
@@ -211,6 +212,29 @@ fn snapshot_json_keeps_the_store_tag_and_state() {
     assert_eq!(value["store"], "shell");
     assert_eq!(value["state"]["revision"], 2);
     assert_eq!(value["state"]["auth"], "paired");
+}
+
+#[test]
+fn next_attention_session_serializes_only_when_present() {
+    let mut snapshot = ConversationSnapshot::default();
+    let value = serde_json::to_value(&snapshot).expect("json");
+    assert!(
+        value.get("next_attention_session").is_none(),
+        "an absent projection must omit the field: {value}"
+    );
+
+    snapshot.next_attention_session = Some(AttentionSessionTarget {
+        session: SessionRef::new("host", "session"),
+        title: "Investigate flake".into(),
+    });
+    let value = serde_json::to_value(&snapshot).expect("json");
+    assert_eq!(
+        value["next_attention_session"],
+        serde_json::json!({
+            "session": {"host_id": "host", "session_id": "session"},
+            "title": "Investigate flake",
+        })
+    );
 }
 
 #[test]

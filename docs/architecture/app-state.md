@@ -157,13 +157,22 @@ workspace filter and requests page one in one transition, so a filtered cold
 start issues a single page query instead of loading an unfiltered page and
 reloading it.
 
+The app-state list paints cached rows itself and then reads the authoritative
+page through Core's strict one-page remote read. A reload, and a reload whose
+page fails, keeps the displayed rows and `Content` while surfacing the error
+beside them; only an authoritative successful page replaces the window. The
+public `sessions_page` projection keeps its documented CLI offline-cache
+fallback, which app-state deliberately does not use because a synthetic cache
+success would leave `showing_cached` set without an error and could trap the
+list in a permanent "connecting" state.
+
 ## Stores
 
 | Store | Owns | Snapshot highlights |
 | --- | --- | --- |
 | `ShellStore` | Auth/pairing, Hosts, active Host, landing state, recovery signals, retained operations, Cloud account, remote push journal projection, pending activity reminders | `AuthState`, `ShellLandingState` (including Core's active Host and the Policy A landing session), `HostRow[]`, `RecoverySignal[]`, retained/pending operations, `CloudSnapshot`, `PairingSnapshot`, `PushSnapshot`, `SessionAlertEvent[]` |
 | `SessionListStore` | Host-scoped inventory, sort, filter, workspace grouping | sorted `SessionRow[]`, `WorkspaceGroupView[]`, cached/archived flags |
-| `ConversationStore` | History + live merge, optimistic sends, queue, approvals, questions, the instance-level running-delivery preference, the page's cross-store display fields, the open session's activity phase | `generation` for the open lifecycle, `TimelineItem[]`, `LivePreview`, composer/delivery (including the effective running/idle modes), resolved `title`/`workspace_name`/`is_multi_agent`/`can_fork`, `QueueView`, `ApprovalItem[]`, `QuestionsView`, `activity: ActivityProjection?` |
+| `ConversationStore` | History + live merge, optimistic sends, queue, approvals, questions, the instance-level running-delivery preference, the page's cross-store display fields, the open session's activity phase | `generation` for the open lifecycle, `TimelineItem[]`, `LivePreview`, composer/delivery (including the effective running/idle modes), resolved `title`/`workspace_name`/`is_multi_agent`/`can_fork`, `next_attention_session: AttentionSessionTarget?`, `QueueView`, `ApprovalItem[]`, `QuestionsView`, `activity: ActivityProjection?` |
 | `SessionManagementStore` | Active catalog/model, session-keyed inspection (display/details/model), Agents, create/fork/select, retained mutation outcome | `ModelCatalogView`, `ModelPickerView`, `EffectiveModelView`, `inspection` display/details/model projection, session detail/Agents, mutation states, `retained_mutation` |
 | `AttachmentStore` | Verified downloads, export outcome and described metadata | `AttachmentTransfer[]` with progress and verified result, attachment descriptors |
 | `DiagnosticsStore` | Redacted capture and export | exact document text/bytes, the structured summary projected from the same captured facts, Host report, capture id, sizes, export path |
@@ -242,6 +251,23 @@ directory, instance/parent identity, status and timestamps. Both projections
 are reconciled once per transition like the connection badge, and the store
 granularity is unchanged: each page store still publishes only its own
 snapshot.
+
+The timeline snapshot also names the next session that needs the user.
+`ConversationSnapshot.next_attention_session` is
+`Some(AttentionSessionTarget { session, title })` while another session of the
+active Host sits in `NeedsConfirmation` (its turn waits on a pending approval or
+question batch), and `None` when the open session is the only one waiting.
+Core selects it from the Host-scoped unfiltered `SessionListStore` inventory, so
+the switcher's search, Agent/workspace and archived filters can never hide the
+session that needs attention, and the result is deterministic: the most
+recently updated row wins and ties break on ascending `session_id`. The
+projection rides the same once-per-transition `ConversationDisplay` choke
+point as the other display joins, and `set_display` bumps the conversation
+revision only when the value actually changes, so unrelated transitions do not
+republish the timeline. Known boundary, stated honestly: this reflects only the
+current Host's already-loaded inventory. Core does not poll in the background
+while the conversation page stays open, so a session that starts waiting after
+the inventory was loaded appears once a later transition refreshes it.
 
 ## Timeline display markers
 

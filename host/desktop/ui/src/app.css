@@ -313,39 +313,6 @@ body {
   color: var(--wr-text);
 }
 
-.codex-setup {
-  margin: 0 0 12px;
-  padding: 10px 12px;
-  border-radius: 10px;
-  background: var(--hub-recessed);
-  box-shadow: var(--hub-recessed-shadow);
-  overflow-wrap: anywhere;
-}
-
-.codex-setup p {
-  margin: 0 0 6px;
-}
-
-.codex-setup code {
-  display: block;
-  margin: 4px 0 6px;
-  padding: 6px 8px;
-  border-radius: 6px;
-  background: var(--hub-micro-fill);
-  font-family: var(--hub-mono);
-  font-size: 11px;
-}
-
-.codex-setup details {
-  margin-block: 8px;
-}
-
-.codex-setup summary {
-  color: var(--wr-text-muted);
-  font-size: 12px;
-  cursor: pointer;
-}
-
 .hub-window--pairing .wr-card {
   padding: 14px;
   border: 1px solid var(--hub-rim);

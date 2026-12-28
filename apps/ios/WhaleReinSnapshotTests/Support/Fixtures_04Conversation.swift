@@ -29,6 +29,13 @@ enum ConversationFixtures {
     }
 
     static let sessionTitle = "Golden snapshot review"
+    /// Another session of the same Host that needs user confirmation.
+    static let nextAttentionSessionId = "session-conversation-attention"
+    static let nextAttentionTitle = "Investigate flake"
+    /// Navigation title of the open conversation in the capsule snapshot. Kept
+    /// short so the compact iPhone navigation bar fits the capsule next to the
+    /// create button instead of collapsing both into the overflow menu.
+    static let attentionSessionTitle = "Release checklist"
 
     // MARK: - Bridges
 
@@ -42,7 +49,8 @@ enum ConversationFixtures {
         pagedHistory: Bool = false,
         shortHistory: Bool = false,
         historyRevoked: Bool = false,
-        emptyConversation: Bool = false
+        emptyConversation: Bool = false,
+        nextAttentionTitle: String? = nil
     ) throws -> AppStateBridge {
         var spec: [String: Any] = [
             "host_id": hostId,
@@ -55,6 +63,19 @@ enum ConversationFixtures {
             "short_history": shortHistory,
             "session_history_revoked": historyRevoked,
         ]
+        if let nextAttentionTitle {
+            // A second Host-scoped session waiting on the user is what Core
+            // projects as `nextAttentionSession`; the open session is excluded.
+            spec["sessions"] = [
+                sessionSummary(sessionId: sessionId, title: attentionSessionTitle, updatedMs: fixedUnixMs),
+                sessionSummary(
+                    sessionId: nextAttentionSessionId,
+                    title: nextAttentionTitle,
+                    updatedMs: fixedUnixMs - 60_000,
+                    needsConfirmation: true
+                ),
+            ]
+        }
         if emptyConversation {
             // An unset active session must not leak a stale seed; keep the
             // conversation array empty in that case.
@@ -108,6 +129,55 @@ enum ConversationFixtures {
                 ],
             ],
         ]
+    }
+
+    /// One Host session row for the fixture spec. Only the identity, title,
+    /// timestamps and confirmation flag matter to the projections under test.
+    static func sessionSummary(
+        sessionId: String,
+        title: String,
+        updatedMs: Int64,
+        needsConfirmation: Bool = false
+    ) -> [String: Any] {
+        [
+            "session_id": sessionId,
+            "title": title,
+            "cwd": "/work/whalerein",
+            "created_at_unix_ms": updatedMs - 1_000,
+            "updated_at_unix_ms": updatedMs,
+            "running": false,
+            "agent_available": true,
+            "blank": false,
+            "parent_session_id": "",
+            "origin": "native",
+            "history_cursor": "",
+            "queued_prompts": 0,
+            "archived": false,
+            "instance_id": "agent-1",
+            "needs_confirmation": needsConfirmation,
+        ]
+    }
+
+    // MARK: - Next-review workbench
+
+    /// Runtime shell for the conversation navigation-bar snapshot. The thin
+    /// root shell wraps the fixture bridge with its conversation already
+    /// selected, so `RootSessionPaneView` renders the production workbench and
+    /// the toolbar capsule without running a launch restore.
+    static func attentionWorkbenchRuntime() throws -> AppRuntime {
+        let bridge = try makeBridge(
+            messages: transcriptMessages(),
+            nextAttentionTitle: nextAttentionTitle
+        )
+        let runtime = RootBucketFixtures.runtime(bridge: bridge)
+        runtime.rootState = .ready
+        runtime.didFinishLaunchRestore = true
+        runtime.conversation = AppRuntime.ActiveConversation(
+            hostId: hostId,
+            sessionId: sessionId,
+            title: attentionSessionTitle
+        )
+        return runtime
     }
 
     // MARK: - Timeline item builders

@@ -183,7 +183,7 @@ mod source_view_tests {
         );
         assert_eq!(
             candidate_state("codex", &InstallState::Installed, false).status,
-            SourceStatus::NotRunning
+            SourceStatus::Off
         );
         assert_eq!(
             candidate_state("codex", &InstallState::NotInstalled, false).status,
@@ -194,12 +194,13 @@ mod source_view_tests {
             SourceStatus::Unsupported
         );
 
-        // Only ready / off / needsSetup may be toggled.
+        // Only ready / off / needsSetup may be toggled. An installed Codex is
+        // always a plain switch: its adapter starts the runtime on demand.
         assert!(dsh_idle.can_toggle);
+        assert!(candidate_state("codex", &InstallState::Installed, false).can_toggle);
         for state in [
             dsh_restart,
             dsh_unsupported,
-            candidate_state("codex", &InstallState::Installed, false),
             candidate_state("codex", &InstallState::NotInstalled, false),
             candidate_state("other", &InstallState::Installed, true),
         ] {
@@ -212,13 +213,16 @@ mod source_view_tests {
     }
 
     #[test]
-    fn a_dormant_codex_cannot_be_started_by_the_owner() {
+    fn a_dormant_codex_is_a_plain_switchable_row() {
         let mut source = discovered("codex", "Codex", InstallState::Installed, false);
-        assert!(!build_views(&[source.clone()], &[], |_| None)[0].can_toggle);
+        let views = build_views(&[source.clone()], &[], |_| None);
+        assert_eq!(views[0].status, "off");
+        assert!(views[0].can_toggle);
+        assert!(!views[0].remote_enabled);
         source.can_start = true;
         let views = build_views(&[source], &[], |_| None);
-        assert!(!views[0].can_toggle);
-        assert_eq!(views[0].status, "notRunning");
+        assert_eq!(views[0].status, "off");
+        assert!(views[0].can_toggle);
         assert!(!views[0].remote_enabled);
     }
 
@@ -489,7 +493,7 @@ mod command_tests {
     }
 
     #[tokio::test]
-    async fn read_only_commands_project_the_runtime() {
+    async fn native_commands_project_the_runtime() {
         let (app, _runtime) = crate::test_support::standalone_app().await;
         let state = app.state();
         let snapshot = super::runtime_snapshot(state.clone()).expect("snapshot");
@@ -1712,28 +1716,6 @@ mod command_tests {
     }
 
     #[tokio::test]
-    async fn codex_commands_explain_missing_profiles() {
-        let (app, _runtime) = crate::test_support::standalone_app().await;
-        let state = app.state();
-        let error = super::connect_codex(state.clone(), "missing".to_string())
-            .await
-            .map(|_| ())
-            .expect_err("missing Codex profile");
-        assert_eq!(
-            error.message,
-            "This Codex profile is no longer available. Refresh agents and try again."
-        );
-        let error = super::restart_codex_client(
-            state.clone(),
-            "missing".to_string(),
-            crate::codex_setup::Client::Cli,
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(error.message, "This Codex profile is no longer available.");
-    }
-
-    #[tokio::test]
     async fn dsh_setup_reports_unavailable_profiles() {
         let (app, _runtime) = crate::test_support::standalone_app().await;
         let state = app.state();
@@ -1799,7 +1781,7 @@ mod command_tests {
     }
 
     #[test]
-    fn build_views_marks_unstable_identity_conflicts_and_read_only_rows() {
+    fn build_views_marks_unstable_identity_conflicts_and_switchable_rows() {
         let mut unstable = discovered("dsh", "DSH · web · :3080", InstallState::Installed, true);
         unstable.candidate.agent_key.clear();
         let rows = build_views(&[unstable], &[], |_| None);
@@ -1819,24 +1801,25 @@ mod command_tests {
         assert!(rows[0].conflict);
         assert_eq!(rows[0].status, "ready");
 
-        // A shared opt-in Codex profile is read-only; when it is down the tray
-        // explains how to connect it instead of offering a dead switch.
-        let mut shared = discovered("codex", label, InstallState::Installed, false);
-        shared.candidate.store = whalerein_hub::StoreKind::Shared {
-            store_id: "store".to_string(),
-            opt_in: true,
-        };
+        // A restartable Codex registration whose child was reaped stays a
+        // plain switch, so the owner can turn it back on.
+        let mut restartable = discovered("codex", label, InstallState::Installed, false);
+        restartable.can_start = true;
         let offline = catalog_instance("public-codex", "codex", label, false, false);
-        let rows = build_views(&[shared.clone()], &[offline], |_| {
-            Some("public-codex".into())
-        });
+        let rows = build_views(&[restartable], &[offline], |_| Some("public-codex".into()));
         assert_eq!(rows.len(), 1);
-        assert!(rows[0].read_only);
+        assert_eq!(rows[0].status, "off");
+        assert!(rows[0].can_toggle);
+        assert!(!rows[0].remote_enabled);
+
+        // A passive registration (the adapter cannot start it) keeps the
+        // existing "start this agent first" projection.
+        let passive = discovered("dsh", label, InstallState::Installed, false);
+        let offline = catalog_instance("public-dsh", "dsh", label, false, false);
+        let rows = build_views(&[passive], &[offline], |_| Some("public-dsh".into()));
         assert_eq!(rows[0].status, "notRunning");
-        assert_eq!(
-            rows[0].detail.as_deref(),
-            Some("Select Connect Codex to set up a shared App Server.")
-        );
+        assert!(!rows[0].can_toggle);
+        assert_eq!(rows[0].detail.as_deref(), Some("Start this agent first."));
     }
 
     #[tokio::test]
@@ -1896,6 +1879,7 @@ mod command_tests {
         store: whalerein_hub::StoreKind,
         install: InstallState,
         attachable: bool,
+        can_start: bool,
     }
 
     struct FixtureConnection {
@@ -1962,6 +1946,10 @@ mod command_tests {
     impl whalerein_hub::AgentAdapter for FixtureAdapter {
         fn product_key(&self) -> &'static str {
             self.product
+        }
+
+        fn can_start(&self, _candidate: &whalerein_hub::AgentCandidate) -> bool {
+            self.can_start
         }
 
         async fn discover(
@@ -2033,6 +2021,7 @@ mod command_tests {
             descriptor,
             InstallState::Installed,
             false,
+            false,
         );
     }
 
@@ -2045,6 +2034,7 @@ mod command_tests {
         descriptor: &str,
         install: InstallState,
         attachable: bool,
+        can_start: bool,
     ) {
         state
             .hub()
@@ -2060,75 +2050,9 @@ mod command_tests {
                 },
                 install,
                 attachable,
+                can_start,
             }))
             .unwrap();
-    }
-
-    #[tokio::test]
-    async fn connect_codex_builds_instructions_for_a_dormant_profile() {
-        let (app, _runtime) = crate::test_support::standalone_app().await;
-        let state = app.state();
-        let profile = tempfile::tempdir().unwrap();
-        register_fixture(
-            state.inner(),
-            "codex",
-            false,
-            Some(profile.path().to_path_buf()),
-            "unix:/tmp/custom-codex.sock",
-        );
-        let view = super::connect_codex(state.clone(), "codex-registration".to_string())
-            .await
-            .expect("setup instructions");
-        let super::CodexConnectionView::Setup { instructions } = view else {
-            panic!("a dormant profile returns setup instructions");
-        };
-        assert!(!instructions.automatic);
-        assert!(instructions
-            .server_command
-            .as_deref()
-            .unwrap_or_default()
-            .contains("unix:///tmp/custom-codex.sock"));
-        assert!(instructions.cli_command.contains("--remote"));
-
-        // The restart command rejects a custom socket before launching anything.
-        assert!(super::restart_codex_client(
-            state.clone(),
-            "codex-registration".to_string(),
-            crate::codex_setup::Client::Cli,
-        )
-        .await
-        .is_err());
-    }
-
-    #[tokio::test]
-    async fn connect_codex_explains_missing_profile_paths() {
-        let (app, _runtime) = crate::test_support::standalone_app().await;
-        let state = app.state();
-        register_fixture(state.inner(), "codex", false, None, "unix:/tmp/codex.sock");
-        let error = super::connect_codex(state.clone(), "codex-registration".to_string())
-            .await
-            .map(|_| ())
-            .expect_err("profile without a locator");
-        assert_eq!(error.message, "The Codex profile is unavailable.");
-
-        let (app, _runtime) = crate::test_support::standalone_app().await;
-        let state = app.state();
-        let profile = tempfile::tempdir().unwrap();
-        register_fixture(
-            state.inner(),
-            "codex",
-            false,
-            Some(profile.path().to_path_buf()),
-            "tcp:127.0.0.1:9999",
-        );
-        let error = super::connect_codex(state.clone(), "codex-registration".to_string())
-            .await
-            .map(|_| ())
-            .expect_err("profile without a socket");
-        assert_eq!(
-            error.message,
-            "Hub needs a local App Server socket to connect Codex."
-        );
     }
 
     #[tokio::test]
@@ -2224,38 +2148,6 @@ mod command_tests {
     }
 
     #[tokio::test]
-    async fn connecting_a_live_codex_profile_attaches_and_shares_it() {
-        let (app, _runtime) = crate::test_support::enrolled_standalone_app().await;
-        let state = app.state();
-        register_install_fixture(
-            state.inner(),
-            "codex",
-            true,
-            None,
-            "unix:/tmp/codex.sock",
-            InstallState::Installed,
-            true,
-        );
-        let view = super::connect_codex(state.clone(), "codex-registration".to_string())
-            .await
-            .expect("connected view");
-        let super::CodexConnectionView::Connected { sources } = view else {
-            panic!("a live profile connects instead of showing setup");
-        };
-        assert_eq!(sources.len(), 1);
-        assert_eq!(sources[0].product, "codex");
-        assert!(sources[0].read_only);
-        assert!(sources[0].remote_enabled);
-        assert!(state
-            .hub()
-            .unwrap()
-            .owner_catalog()
-            .unwrap()
-            .iter()
-            .any(|instance| instance.checked));
-    }
-
-    #[tokio::test]
     async fn enabling_a_live_dsh_profile_attaches_it_after_setup() {
         let (app, _runtime) = crate::test_support::enrolled_standalone_app().await;
         let state = app.state();
@@ -2267,6 +2159,7 @@ mod command_tests {
             "dsh:endpoint",
             InstallState::Installed,
             true,
+            false,
         );
         super::list_sources(state.clone())
             .await
@@ -2296,6 +2189,7 @@ mod command_tests {
             "dsh:endpoint",
             InstallState::InstalledWithoutPlugin,
             true,
+            false,
         );
         super::list_sources(state.clone())
             .await
@@ -2326,6 +2220,7 @@ mod command_tests {
             "unix:/tmp/codex.sock",
             InstallState::Installed,
             true,
+            false,
         );
         super::list_sources(state.clone())
             .await
@@ -2355,19 +2250,12 @@ mod command_tests {
     }
 
     #[tokio::test]
-    async fn discovered_source_finders_match_ids_and_read_only_profiles() {
+    async fn discovered_source_finders_match_ids() {
         let (app, _runtime) = crate::test_support::standalone_app().await;
         let state = app.state();
         let hub = state.hub().unwrap();
-        register_fixture(state.inner(), "codex", false, None, "unix:/tmp/codex.sock");
         register_fixture(state.inner(), "dsh", false, None, "dsh:endpoint");
         let discovered = hub.discover().await.unwrap();
-
-        let codex = codex_source(state.products(), &hub, &discovered, "codex-registration")
-            .expect("codex source");
-        assert_eq!(codex.product_key, "codex");
-        assert!(codex_source(state.products(), &hub, &discovered, "missing").is_none());
-        assert!(codex_source(state.products(), &hub, &discovered, "dsh-registration").is_none());
 
         let dsh =
             dsh_source(&hub, discovered.clone(), "dsh-profile:dsh-agent").expect("dsh source");
@@ -2484,5 +2372,154 @@ mod command_tests {
             .expect("enable_source must discover unregistered candidate by source_owner_id");
         assert_eq!(rows.len(), 1);
         assert!(rows[0].remote_enabled);
+    }
+
+    #[tokio::test]
+    async fn enabling_a_startable_codex_profile_starts_and_shares_it() {
+        let (app, _runtime) = crate::test_support::enrolled_standalone_app().await;
+        let state = app.state();
+        let home = tempfile::tempdir().unwrap();
+        register_install_fixture(
+            state.inner(),
+            "codex",
+            false,
+            Some(home.path().to_path_buf()),
+            "local-stdio",
+            InstallState::Installed,
+            true,
+            true,
+        );
+
+        let rows = super::enable_source(state.inner(), "codex-registration")
+            .await
+            .expect("a source whose adapter can start the runtime may be enabled");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].product, "codex");
+        assert!(rows[0].remote_enabled);
+
+        let hub = state.hub().unwrap();
+        let public_id = hub.owner_catalog().unwrap()[0].public_id.clone();
+        let source = hub.discover().await.unwrap().remove(0);
+        assert!(
+            hub.has_source_incarnation(&public_id, &source),
+            "enable must attach the lazily started runtime"
+        );
+    }
+
+    #[tokio::test]
+    async fn disabling_a_startable_source_releases_its_live_incarnation() {
+        let (app, _runtime) = crate::test_support::enrolled_standalone_app().await;
+        let state = app.state();
+        let home = tempfile::tempdir().unwrap();
+        register_install_fixture(
+            state.inner(),
+            "codex",
+            false,
+            Some(home.path().to_path_buf()),
+            "local-stdio",
+            InstallState::Installed,
+            true,
+            true,
+        );
+        let rows = super::enable_source(state.inner(), "codex-registration")
+            .await
+            .expect("enable startable source");
+        assert!(rows[0].remote_enabled);
+
+        let hub = state.hub().unwrap();
+        let public_id = hub.owner_catalog().unwrap()[0].public_id.clone();
+        let source = hub.discover().await.unwrap().remove(0);
+        assert!(hub.has_source_incarnation(&public_id, &source));
+
+        // Cold cache: disable must rediscover the owner row by public id.
+        state
+            .discovery
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        let rows = super::disable_source(state.inner(), &public_id)
+            .await
+            .expect("disable startable source");
+        assert!(rows.iter().all(|row| !row.remote_enabled));
+        assert_eq!(rows[0].id, public_id);
+        assert_eq!(rows[0].status, "off");
+        assert!(
+            rows[0].can_toggle,
+            "the owner can switch a released Codex runtime back on"
+        );
+        assert!(
+            !hub.has_source_incarnation(&public_id, &source),
+            "disabling a restartable source must drop the live incarnation"
+        );
+        assert_eq!(
+            hub.owner_catalog().unwrap()[0].availability,
+            whalerein_hub::Availability::Offline
+        );
+        // An unknown id is already off and must stay idempotent.
+        super::disable_source(state.inner(), "missing-source")
+            .await
+            .expect("disabling an unknown id is idempotent");
+    }
+
+    #[tokio::test]
+    async fn disabling_a_passive_source_keeps_its_live_connection() {
+        let (app, _runtime) = crate::test_support::enrolled_standalone_app().await;
+        let state = app.state();
+        register_install_fixture(
+            state.inner(),
+            "codex",
+            true,
+            None,
+            "unix:/tmp/codex.sock",
+            InstallState::Installed,
+            true,
+            false,
+        );
+        let rows = super::enable_source(state.inner(), "codex-registration")
+            .await
+            .expect("enable live passive source");
+        assert!(rows[0].remote_enabled);
+
+        let hub = state.hub().unwrap();
+        let public_id = hub.owner_catalog().unwrap()[0].public_id.clone();
+        let source = hub.discover().await.unwrap().remove(0);
+        assert!(hub.has_source_incarnation(&public_id, &source));
+
+        let rows = super::disable_source(state.inner(), &public_id)
+            .await
+            .expect("disable passive source");
+        assert!(rows.iter().all(|row| !row.remote_enabled));
+        assert!(
+            hub.has_source_incarnation(&public_id, &source),
+            "a non-restartable source keeps its connection when sharing is turned off"
+        );
+    }
+
+    #[test]
+    fn codex_login_hint_appears_for_a_missing_locator_directory() {
+        let root = tempfile::tempdir().unwrap();
+
+        let mut missing = discovered("codex", "Codex", InstallState::Installed, false);
+        missing.candidate.locator = Some(
+            root.path()
+                .join("uninitialized-codex-home")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let rows = build_views(&[missing], &[], |_| None);
+        assert_eq!(rows[0].status, "off");
+        assert!(rows[0].can_toggle);
+        assert_eq!(
+            rows[0].detail.as_deref(),
+            Some(
+                "Sign in to Codex before turning on remote control: run `codex login` in a terminal or sign in to Codex Desktop."
+            )
+        );
+
+        // An initialized Codex home needs no login hint.
+        let mut initialized = discovered("codex", "Codex", InstallState::Installed, false);
+        initialized.candidate.locator = Some(root.path().to_string_lossy().into_owned());
+        let rows = build_views(&[initialized], &[], |_| None);
+        assert_eq!(rows[0].detail, None);
     }
 }

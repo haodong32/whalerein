@@ -3439,6 +3439,23 @@
         }
       }
     },
+    "conversation.message.reuse" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Edit in Composer"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "填入输入框"
+          }
+        }
+      }
+    },
     "conversation.message.resend" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -3826,6 +3843,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "滚动"
+          }
+        }
+      }
+    },
+    "conversation.attention.needsReview" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Needs review"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "待确认"
           }
         }
       }

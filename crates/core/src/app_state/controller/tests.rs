@@ -2,9 +2,9 @@ use super::*;
 use crate::app_state::backend::CoreBackend;
 use crate::app_state::scenario::{scenario_attempt, ScenarioBackend};
 use crate::app_state::snapshot::{
-    AccessState, AppExportOutcome, ConversationSnapshot, CreateSessionView, ItemRole, ItemState,
-    LoadStatus, MutationStatus, PairingFailure, QueueItemAction, QuotaState, SessionStatus,
-    ShellSnapshot, TransferState,
+    AccessState, AppExportOutcome, AttentionSessionTarget, ConversationSnapshot, CreateSessionView,
+    ItemRole, ItemState, LoadStatus, MutationStatus, PairingFailure, QueueItemAction, QuotaState,
+    SessionStatus, ShellSnapshot, TransferState,
 };
 use crate::conversation::{RunPhase, SessionState, ViewUpdate};
 use std::time::Duration;
@@ -533,6 +533,104 @@ async fn opening_a_filtered_out_session_still_uses_its_inventory_row() {
         shell(&controller).last_session.expect("last session").title,
         "Migrate the transcript"
     );
+}
+
+#[tokio::test]
+async fn conversation_snapshot_projects_the_next_attention_session() {
+    let mut scenario =
+        crate::app_state::scenario::scenario_by_id("conversation.idle-ready").expect("scenario");
+    for session in &mut scenario.sessions {
+        if session.session_id == "session-other" {
+            session.needs_confirmation = true;
+        }
+    }
+    let backend = Arc::new(ScenarioBackend::new(scenario.clone()));
+    let controller = AppController::with_parts(
+        backend,
+        Arc::new(FixedClock::new(scenario.now_unix_ms)),
+        Some("conversation.idle-ready".to_owned()),
+    );
+    controller.seed(&scenario);
+    let session_a = SessionRef::new("host-local", "session-idle");
+    let session_b = SessionRef::new("host-local", "session-other");
+    let pending_b = Some(AttentionSessionTarget {
+        session: session_b.clone(),
+        title: "Investigate flake".to_owned(),
+    });
+
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session_a.clone(),
+        })
+        .await
+        .expect("open a");
+    wait_until(&controller, |controller| {
+        let open = conversation(controller);
+        !open.approvals.is_empty() && !open.questions.batches.is_empty()
+    })
+    .await;
+
+    // The open session's own confirmation is excluded; the other pending
+    // session of the same Host is named with its title.
+    assert_eq!(
+        conversation(&controller).next_attention_session,
+        pending_b,
+        "the next attention target must point at the other pending session"
+    );
+
+    // Resolving the open session's own approvals and questions leaves the
+    // other session's confirmation untouched, so the target stays.
+    controller
+        .dispatch(AppAction::Approve {
+            approval_id: "approval-1".to_owned(),
+        })
+        .await
+        .expect("approve");
+    controller
+        .dispatch(AppAction::AnswerQuestions {
+            batch_id: "batch-1".to_owned(),
+            answers: vec![QuestionAnswerInput {
+                id: "q1".to_owned(),
+                selected: vec!["Yes".to_owned()],
+                custom: None,
+            }],
+        })
+        .await
+        .expect("answer");
+    assert_eq!(conversation(&controller).next_attention_session, pending_b);
+
+    // Switching to that session makes it the open one; with no other session
+    // waiting on the user the projection clears.
+    controller
+        .dispatch(AppAction::OpenConversation { session: session_b })
+        .await
+        .expect("open b");
+    assert_eq!(conversation(&controller).next_attention_session, None);
+}
+
+#[tokio::test]
+async fn conversation_snapshot_has_no_next_attention_session_without_another_pending_session() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    controller
+        .dispatch(AppAction::CloseConversation)
+        .await
+        .expect("close");
+    assert_eq!(conversation(&controller).next_attention_session, None);
+
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: SessionRef::new("host-local", "session-idle"),
+        })
+        .await
+        .expect("open");
+    wait_until(&controller, |controller| {
+        !conversation(controller).approvals.is_empty()
+    })
+    .await;
+
+    // Only the open session itself needs confirmation; the other seeded
+    // session is idle, so the projection stays absent.
+    assert_eq!(conversation(&controller).next_attention_session, None);
 }
 
 #[tokio::test]
@@ -6050,6 +6148,8 @@ struct BarrierBackend {
     reset_reconnect_error: Option<&'static str>,
     /// Number of `start_host_monitor` calls.
     start_monitor_calls: std::sync::atomic::AtomicUsize,
+    /// Host ids passed to each `start_host_monitor` call, in call order.
+    monitored_host_ids: std::sync::Mutex<Vec<Vec<String>>>,
     /// Hold `start_host_monitor` before it resolves so a test can order the
     /// data branch's failure commit against the control branch's shell load.
     monitor_entered: Option<Arc<tokio::sync::Notify>>,
@@ -6212,6 +6312,7 @@ impl BarrierBackend {
             reset_reconnect_hosts: std::sync::Mutex::new(Vec::new()),
             reset_reconnect_error: None,
             start_monitor_calls: std::sync::atomic::AtomicUsize::new(0),
+            monitored_host_ids: std::sync::Mutex::new(Vec::new()),
             monitor_entered: None,
             monitor_release: None,
             start_monitor_revoked: false,
@@ -6402,13 +6503,17 @@ impl CoreBackend for BarrierBackend {
 
     fn start_host_monitor(
         &self,
-        _host_ids: Vec<String>,
+        host_ids: Vec<String>,
     ) -> crate::app_state::backend::BoxFuture<
         '_,
         crate::api::CoreResult<crate::app_state::backend::HostMonitorSubscription>,
     > {
         self.start_monitor_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.monitored_host_ids
+            .lock()
+            .expect("monitored host ids")
+            .push(host_ids);
         let (connections, changes) = tokio::sync::mpsc::channel(16);
         let (catalog, catalog_changes) = tokio::sync::mpsc::channel(16);
         *self.host_monitor.lock().expect("host monitor channels") = Some(HostMonitorChannels {
@@ -14502,6 +14607,61 @@ async fn resume_restarts_the_monitor_and_reloads_the_current_host() {
     );
 }
 
+// A foreground resume is the data plane, so it monitors only the Host it
+// activates — the same contract as Bootstrap. Monitoring every known Host used
+// to open an empty WebSocket to every hosted-but-offline Host on each
+// foreground entry.
+#[tokio::test]
+async fn resume_monitors_only_the_active_host() {
+    let mut backend = BarrierBackend::new();
+    backend.sessions = Some(cached_page("session-1", "/work"));
+    let backend = Arc::new(backend);
+    let controller = AppController::new(Arc::clone(&backend) as Arc<dyn CoreBackend>);
+    controller.update_state(|state| {
+        state.shell.apply(crate::app_state::backend::ShellStatus {
+            paired: true,
+            signed_in: true,
+            default_host: Some("host-local".into()),
+            hosts: vec![cached_host("host-local"), cached_host("host-away")],
+            ..crate::app_state::backend::ShellStatus::default()
+        });
+    });
+
+    controller
+        .dispatch(AppAction::Resume)
+        .await
+        .expect("resume");
+    wait_until(&controller, |controller| {
+        !all(controller).session_list.rows.is_empty()
+    })
+    .await;
+
+    assert_eq!(
+        backend
+            .monitored_host_ids
+            .lock()
+            .expect("monitored host ids")
+            .as_slice(),
+        &[vec!["host-local".to_owned()]],
+        "a resume must monitor only the Host it activates"
+    );
+    // The offline Host is never touched by the resume data plane.
+    assert_eq!(
+        backend
+            .reset_reconnect_hosts
+            .lock()
+            .expect("reset reconnect hosts")
+            .as_slice(),
+        &["host-local".to_owned()]
+    );
+    assert_eq!(
+        backend
+            .session_page_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+}
+
 #[tokio::test]
 async fn network_restored_resets_every_known_host_and_is_idempotent() {
     let backend = Arc::new(BarrierBackend::new());
@@ -15082,6 +15242,69 @@ async fn resume_does_not_reattach_a_conversation_paused_for_another_host() {
         conversation(&controller).session.as_ref(),
         Some(&session),
         "the paused conversation keeps its identity"
+    );
+}
+
+#[tokio::test]
+async fn resume_reattaches_the_user_selected_active_host_over_default_host() {
+    let shell = crate::app_state::backend::ShellStatus {
+        paired: true,
+        default_host: Some("host-a".into()),
+        hosts: vec![cached_host("host-a"), cached_host("host-b")],
+        ..crate::app_state::backend::ShellStatus::default()
+    };
+    let (controller, backend, session) =
+        paused_conversation_controller(shell, "host-b", "session-b");
+    // User switches away from default_host ("host-a") to "host-b", opens a
+    // conversation there, backgrounds the app, and returns to the foreground.
+    controller
+        .dispatch(AppAction::SetActiveHost {
+            host_id: Some("host-b".into()),
+        })
+        .await
+        .expect("select host-b");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open");
+    wait_until(&controller, |_| {
+        backend
+            .observe_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 1
+    })
+    .await;
+    controller
+        .dispatch(AppAction::PauseConversation)
+        .await
+        .expect("pause");
+
+    controller
+        .dispatch(AppAction::Resume)
+        .await
+        .expect("resume");
+    wait_until(&controller, |_| {
+        backend
+            .observe_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 2
+    })
+    .await;
+    assert_eq!(
+        backend
+            .monitored_host_ids
+            .lock()
+            .expect("monitored host ids")
+            .as_slice(),
+        &[vec!["host-b".to_owned()]],
+        "resume must monitor the user's active Host instead of reverting to default_host"
+    );
+    assert_eq!(
+        all(&controller).session_list.host_id,
+        "host-b",
+        "resume must reload the active Host's session list"
     );
 }
 

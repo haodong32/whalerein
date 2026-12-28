@@ -7,16 +7,21 @@
 //! id, and detach without disturbing it.
 //!
 //! ```text
-//! Connecting -> Connected (WebSocket connected and host channels subscribed)
+//! Connecting -> Connected (relay subscribed, Hub online or presence unknown)
+//! Connected <-> Offline (relay stays subscribed; Hub presence flips, no code)
 //! Connected -> Reconnecting (WebSocket dropped) -> Connecting ...
 //! any -> Offline { code } (terminal: TLS, credentials, revocation)
 //! ```
 //!
-//! `Connected` requires the relay to acknowledge the control and live
-//! channel subscriptions; reaching HTTPS alone never counts.
+//! `Connected` requires the relay to acknowledge the control and live channel
+//! subscriptions; reaching HTTPS alone never counts. Relay readiness and Hub
+//! presence are tracked as two internal facts and projected onto the existing
+//! public [`ConnectionState`]: a subscribed relay with an offline Hub is a
+//! non-terminal `Offline` (no `code`) whose WebSocket, ping and reauth loops
+//! stay alive until presence recovers.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -405,6 +410,37 @@ impl NoticeWaiters {
     }
 }
 
+/// Hub presence as last reported on the per-Host Access presence channel.
+///
+/// This is the authority for "is the Hub running", independent of the relay
+/// subscription state. `Unknown` is the conservative default: an Access node
+/// that predates the presence feed never reports one, and relay reachability is
+/// then the only signal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HubPresence {
+    Unknown,
+    Online,
+    Offline,
+}
+
+impl HubPresence {
+    fn as_u8(self) -> u8 {
+        match self {
+            Self::Unknown => 0,
+            Self::Online => 1,
+            Self::Offline => 2,
+        }
+    }
+
+    fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::Online,
+            2 => Self::Offline,
+            _ => Self::Unknown,
+        }
+    }
+}
+
 /// The live device connection. Cheap to clone and shared by every holder.
 pub(crate) struct HostConnection {
     host_id: String,
@@ -436,6 +472,13 @@ pub(crate) struct HostConnection {
     /// Serializes "is this still the current connected generation?" with the
     /// transition that advances the generation on reconnect.
     recycle_gate: Mutex<()>,
+    /// The relay acknowledged its subscriptions. False while connecting,
+    /// reconnecting, stopped or terminated.
+    relay_ready: AtomicBool,
+    /// Hub presence last reported on Access `presence/{host_id}`. Encoded as a
+    /// [`HubPresence`] discriminant so a presence frame and the reconnect path
+    /// never need one lock.
+    hub_presence: AtomicU8,
 }
 
 impl HostConnection {
@@ -474,6 +517,8 @@ impl HostConnection {
             diagnostics: input.diagnostics.clone(),
             recycle_tx,
             recycle_gate: Mutex::new(()),
+            relay_ready: AtomicBool::new(false),
+            hub_presence: AtomicU8::new(HubPresence::Unknown.as_u8()),
         });
         connection.set_state(ConnectionState::Connecting);
         let owner = Arc::downgrade(&connection);
@@ -509,6 +554,12 @@ impl HostConnection {
     /// Wait for a ready request lane, bounded by `deadline`. A stopped or
     /// terminal connection fails fast; a reconnect waits for the next
     /// subscribed generation instead of using the retired lane.
+    ///
+    /// A relay-subscribed connection whose Hub is offline keeps its request
+    /// lane: the lane is served by Access, which owns the durable receipt/state
+    /// rows and keeps accepting submissions, retrying them to the Hub later. An
+    /// already-published command must therefore keep polling through a Hub
+    /// outage instead of failing as if the transport were gone.
     pub(crate) async fn wait_request_lane(
         &self,
         deadline: tokio::time::Instant,
@@ -517,7 +568,9 @@ impl HostConnection {
         loop {
             let snapshot = changes.borrow_and_update().clone();
             let state = snapshot.state;
-            if state == ConnectionState::Connected {
+            if state == ConnectionState::Connected
+                || (state == ConnectionState::Offline && snapshot.code.is_none())
+            {
                 if let Some(lane) = self.request_lane.get().filter(RequestLaneClient::is_ready) {
                     return Ok(lane);
                 }
@@ -696,9 +749,65 @@ impl HostConnection {
         let _ = self.global.send(next);
     }
 
+    /// Publish one lifecycle transition the runtime accepted.
+    ///
+    /// The runtime transition table is authoritative: a refused transition (an
+    /// explicit stop or a revocation) is never published as if it happened, so
+    /// the watch snapshot cannot disagree with the runtime.
     fn set_state(&self, state: ConnectionState) {
+        if self.runtime.set_state(&self.host_id, state).is_err() {
+            return;
+        }
+        self.update(ConnectionSnapshot::new(&self.host_id, state));
+    }
+
+    /// Publish a state that ends this handle for observers even when the runtime
+    /// already holds a terminal state (a revocation keeps `Revoked`): a stopped
+    /// connection must never keep presenting itself as live.
+    fn publish_end_state(&self, state: ConnectionState) {
         let _ = self.runtime.set_state(&self.host_id, state);
         self.update(ConnectionSnapshot::new(&self.host_id, state));
+    }
+
+    fn hub_presence(&self) -> HubPresence {
+        HubPresence::from_u8(self.hub_presence.load(Ordering::SeqCst))
+    }
+
+    fn note_hub_presence(&self, online: bool) {
+        let presence = if online {
+            HubPresence::Online
+        } else {
+            HubPresence::Offline
+        };
+        self.hub_presence.store(presence.as_u8(), Ordering::SeqCst);
+    }
+
+    /// Forget both internal facts. Called when the WebSocket session ends so the
+    /// next generation starts from `Unknown` instead of inheriting the previous
+    /// Hub's presence.
+    fn reset_connection_facts(&self) {
+        self.relay_ready.store(false, Ordering::SeqCst);
+        self.hub_presence
+            .store(HubPresence::Unknown.as_u8(), Ordering::SeqCst);
+    }
+
+    /// Project the two internal facts onto the public [`ConnectionState`],
+    /// without any FFI change.
+    ///
+    /// Relay ready plus Hub offline projects a non-terminal `Offline` with no
+    /// `code`; relay ready plus Hub online (or `Unknown` on an older Access
+    /// node) projects `Connected`. Before the relay subscribes the existing
+    /// `Connecting`/`Reconnecting` state stands.
+    fn project_connection_state(&self) {
+        if !self.relay_ready.load(Ordering::SeqCst) {
+            return;
+        }
+        let projected = if self.hub_presence() == HubPresence::Offline {
+            ConnectionState::Offline
+        } else {
+            ConnectionState::Connected
+        };
+        self.set_state(projected);
     }
 
     /// Wait for the transport to become usable. A terminal state fails with
@@ -709,6 +818,12 @@ impl HostConnection {
             let snapshot = changes.borrow_and_update().clone();
             match snapshot.state {
                 ConnectionState::Connected => return Ok(()),
+                // A projected `Offline` without a terminal code is the Hub being
+                // down while the relay stays subscribed: fail fast with the Hub
+                // outcome instead of waiting out the caller's deadline.
+                ConnectionState::Offline if snapshot.code.is_none() => {
+                    return Err(CoreError::HostOffline);
+                }
                 ConnectionState::Offline | ConnectionState::Disconnected => {
                     return Err(terminal_error(snapshot.code.as_deref()));
                 }
@@ -887,7 +1002,12 @@ impl HostConnection {
     /// report can never retire a newer session.
     fn recycle_for(&self, generation: u64, reason: &'static str) {
         let _gate = self.recycle_gate.lock().expect("recycle gate");
-        if self.generation() != generation || self.snapshot().state != ConnectionState::Connected {
+        if self.generation() != generation
+            || self.snapshot().state != ConnectionState::Connected
+            // Hub presence offline is not a relay defect: the WebSocket, ping
+            // and reauth loops stay healthy and wait for presence to recover.
+            || self.hub_presence() == HubPresence::Offline
+        {
             return;
         }
         self.set_state(ConnectionState::Reconnecting);
@@ -915,7 +1035,8 @@ impl HostConnection {
         self.interrupt_subscribers(|| {
             CoreError::Unavailable("the host connection was stopped".into())
         });
-        self.set_state(ConnectionState::Disconnected);
+        self.reset_connection_facts();
+        self.publish_end_state(ConnectionState::Disconnected);
         self.running.store(false, Ordering::SeqCst);
     }
 
@@ -944,7 +1065,9 @@ impl HostConnection {
             input.token,
             input.diagnostics,
         );
-        client = client.with_recycle(recycle_rx);
+        client = client
+            .with_recycle(recycle_rx)
+            .with_connectivity_wake(input.runtime.subscribe_connectivity(&input.host_id));
         if let Some(session) = input.cloud_session {
             client = client.with_cloud_session(session);
         }
@@ -1004,13 +1127,42 @@ impl HostConnection {
                         }
                         WsConnectionEvent::Subscribed { .. } => {
                             owner.notices.reconnected();
-                            owner.set_state(ConnectionState::Connected);
+                            owner.relay_ready.store(true, Ordering::SeqCst);
+                            owner.project_connection_state();
+                        }
+                        WsConnectionEvent::HostPresence { online } => {
+                            let was_connected =
+                                owner.snapshot().state == ConnectionState::Connected;
+                            owner.note_hub_presence(online);
+                            // A presence frame never overrides a requested
+                            // reconnect, an explicit stop or a revocation; only
+                            // a relay-ready projection moves Connected/Offline.
+                            if matches!(
+                                owner.snapshot().state,
+                                ConnectionState::Connected | ConnectionState::Offline
+                            ) {
+                                owner.project_connection_state();
+                            }
+                            // Interrupt active conversation/live subscribers
+                            // immediately when the Hub goes offline so an open
+                            // conversation does not stay stuck in `live` until
+                            // a watch timeout, and clear the cached Noise
+                            // channel generation so a restarted Hub gets a
+                            // fresh handshake on the first try when presence
+                            // recovers. The relay socket itself stays open.
+                            if !online {
+                                owner.channel_generation.store(0, Ordering::SeqCst);
+                                if was_connected {
+                                    owner.interrupt_subscribers(|| CoreError::HostOffline);
+                                }
+                            }
                         }
                         WsConnectionEvent::Disconnected => {
                             owner.publisher.clear();
                             owner.interrupt_subscribers(|| {
                                 CoreError::Unavailable("device connection was interrupted".into())
                             });
+                            owner.reset_connection_facts();
                             owner.set_state(ConnectionState::Reconnecting);
                             if let Some(refresh) = route_refresh.as_ref() {
                                 const DEBOUNCE_MS: u64 = 10_000;
@@ -1055,12 +1207,14 @@ impl HostConnection {
                         owner.interrupt_subscribers(|| {
                             CoreError::Unavailable("the host connection closed".into())
                         });
-                        owner.set_state(ConnectionState::Offline);
+                        owner.reset_connection_facts();
+                        owner.publish_end_state(ConnectionState::Offline);
                     }
                     Err(error) => {
                         let error = CoreError::from(error);
                         let code = error.code();
                         owner.interrupt_subscribers(|| terminal_error(Some(code)));
+                        owner.reset_connection_facts();
                         let _ = owner
                             .runtime
                             .set_state(&owner.host_id, ConnectionState::Offline);

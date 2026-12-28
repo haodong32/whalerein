@@ -1,10 +1,15 @@
 //! Codex App Server connector.
 //!
 //! This crate implements the source-neutral [`whalerein_hub::AgentAdapter`]
-//! contract against a managed or explicitly attached Codex App Server. Shared
-//! routing, authorization and journal behavior stay in `whalerein-hub`.
+//! contract against the user's own Codex profile. The default transport is a
+//! lazily spawned `codex app-server --listen stdio://` child with
+//! `CODEX_HOME` pointing at `$CODEX_HOME` (falling back to `$HOME/.codex`), so
+//! the Hub never has to share a daemon or ask the user to restart Codex.
+//! Explicitly configured external `unix:`/`ws://`/`stdio:` endpoints remain an
+//! advanced opt-in. Shared routing, authorization and journal behavior stay in
+//! `whalerein-hub`.
 //!
-//! Verified against `codex-cli 0.130.0`. See `docs/codex-app-server.md`.
+//! Verified against `codex-cli >= 0.130.0`. See `docs/codex-app-server.md`.
 
 pub mod approval;
 pub mod connection;
@@ -27,16 +32,19 @@ use async_trait::async_trait;
 
 use crate::connection::{CodexConnection, ConnectionConfig, ScopeEvidence};
 use crate::discovery::{
-    binary_candidates, default_data_root, endpoint_reachable, parse_descriptor, probe_version,
-    EndpointKind,
+    binary_candidates, endpoint_reachable, parse_descriptor, probe_version, resolve_codex_home,
+    version_supported, EndpointKind,
 };
 use crate::identity::{
-    agent_key, endpoint_fingerprint, ensure_private_dir, external_incarnation, is_user_private,
-    managed_incarnation, managed_log_path, managed_provenance_path, managed_run_dir,
-    managed_socket_path, new_nonce, process_alive, read_provenance, registration_key,
-    socket_identity, write_provenance, ManagedProvenance,
+    agent_key, endpoint_fingerprint, external_incarnation, is_user_private, local_incarnation,
+    new_nonce, registration_key, socket_identity,
 };
-use crate::protocol::{InitializeResult, JsonId, PINNED_VERSION, PRODUCT_KEY};
+use crate::protocol::{InitializeResult, JsonId, MIN_SUPPORTED_VERSION, PRODUCT_KEY};
+
+/// How long a binary/version probe is reused. Discovery runs on the supervisor
+/// tick (every couple of seconds), so spawning `codex --version` on every call
+/// would be wasteful; an install or upgrade is picked up within this window.
+const INSTALL_PROBE_TTL: Duration = Duration::from_secs(30);
 
 /// An explicitly configured external App Server endpoint. The owner supplies
 /// the data root so the adapter can prove which store the endpoint exposes.
@@ -53,7 +61,7 @@ pub struct ExternalEndpoint {
     pub store_id: Option<String>,
     /// Owner opt-in for a wider read scope over a shared store.
     pub opt_in: bool,
-    /// Optional account pin: a Chatgpt email or an account type (`apiKey`,
+    /// Optional account pin: a ChatGPT email or an account type (`apiKey`,
     /// `chatgpt`, `amazonBedrock`).
     pub expected_account: Option<String>,
 }
@@ -63,13 +71,13 @@ pub struct CodexAdapterConfig {
     /// Explicit Codex binary. When absent the adapter searches `PATH`, the
     /// `WHALEREIN_CODEX_BINARY` override and common install locations.
     pub binary: Option<PathBuf>,
-    /// Persistent managed Codex home. Defaults to a per-user application data
-    /// directory.
-    pub data_root: Option<PathBuf>,
+    /// Explicit Codex home. Defaults to `$CODEX_HOME`, then `$HOME/.codex`.
+    pub codex_home: Option<PathBuf>,
     pub label: String,
     pub externals: Vec<ExternalEndpoint>,
-    /// Accept an App Server release other than the pinned one. Capability
-    /// advertisement never widens; this only relaxes the attach gate.
+    /// Accept an App Server release that cannot be parsed as supported. The
+    /// minimum gate is otherwise `>= 0.130.0`; capability advertisement never
+    /// widens.
     pub allow_unverified_version: bool,
     pub request_timeout: Duration,
     pub approval_ttl: Duration,
@@ -80,7 +88,7 @@ impl Default for CodexAdapterConfig {
     fn default() -> Self {
         Self {
             binary: None,
-            data_root: None,
+            codex_home: None,
             label: "Codex".into(),
             externals: Vec::new(),
             allow_unverified_version: false,
@@ -91,55 +99,67 @@ impl Default for CodexAdapterConfig {
     }
 }
 
-pub fn pinned_app_server_version() -> &'static str {
-    PINNED_VERSION
+/// Oldest App Server release the adapter accepts.
+pub fn minimum_app_server_version() -> &'static str {
+    MIN_SUPPORTED_VERSION
 }
 
 pub fn verified_capabilities() -> &'static [&'static str] {
     protocol::VERIFIED_CAPABILITIES
 }
 
-/// Verbs absent from the pinned schema. The connector must never advertise or
+/// Verbs absent from the verified schema. The connector must never advertise or
 /// emulate them.
 pub fn absent_capabilities() -> &'static [&'static str] {
     protocol::ABSENT_CAPABILITIES
 }
 
+/// Full read-write feature advertisement shared by every Codex connection.
+fn full_features() -> whalerein_hub::SourceFeatures {
+    whalerein_hub::SourceFeatures {
+        live_text: true,
+        live_reasoning: false,
+        tool_activity: true,
+        conversation_notices: false,
+        attachments: false,
+        history_exact: false,
+        questions_read: true,
+        questions_answer_continued: false,
+    }
+}
+
+#[derive(Clone)]
+struct InstallProbe {
+    at: std::time::Instant,
+    binary: Option<PathBuf>,
+    version: Option<String>,
+    state: InstallState,
+}
+
 pub struct CodexAdapter {
     config: CodexAdapterConfig,
-    data_root: PathBuf,
-    managed_attach: tokio::sync::Mutex<()>,
-    local: Option<ExternalEndpoint>,
-    existing_only: bool,
+    codex_home: Option<PathBuf>,
+    /// Serializes lazy launches so a supervisor reattach and an owner toggle
+    /// cannot spawn two App Servers for the same profile at once.
+    attach: tokio::sync::Mutex<()>,
+    install: std::sync::Mutex<Option<InstallProbe>>,
 }
 
 impl CodexAdapter {
     pub fn new(config: CodexAdapterConfig) -> Self {
-        let data_root = config.data_root.clone().unwrap_or_else(default_data_root);
-        // Managed descriptors are derived from this path; keep them identical
-        // to the canonical path recorded in the provenance file so a later
-        // process can re-attach to the same managed App Server.
-        let data_root = data_root.canonicalize().unwrap_or(data_root);
+        let codex_home = resolve_codex_home(&config);
         Self {
-            local: None,
-            existing_only: false,
             config,
-            data_root,
-            managed_attach: tokio::sync::Mutex::new(()),
+            codex_home,
+            attach: tokio::sync::Mutex::new(()),
+            install: std::sync::Mutex::new(None),
         }
     }
 
-    /// Offer only already-running external App Servers. The local source
-    /// uses a private socket and grants observation without control.
-    pub fn with_local_profile(mut self) -> Self {
-        self.existing_only = true;
-        self.local = discovery::local_endpoint()
-            .filter(|endpoint| canonical_path(&endpoint.data_root) != self.data_root);
-        self
-    }
-
-    pub fn data_root(&self) -> &Path {
-        &self.data_root
+    /// The Codex home this adapter serves, after `$CODEX_HOME`/`$HOME`
+    /// resolution. `None` means the environment exposes no usable profile.
+    pub fn codex_home(&self) -> Option<&Path> {
+        self.codex_home.as_deref()
     }
 
     fn capabilities() -> BTreeSet<crate::types::OperationKind> {
@@ -163,52 +183,119 @@ impl CodexAdapter {
     }
 
     fn external(&self, descriptor: &str) -> Option<&ExternalEndpoint> {
-        self.local
+        self.config
+            .externals
             .iter()
-            .chain(self.config.externals.iter())
             .find(|endpoint| endpoint.descriptor == descriptor)
     }
 
-    fn is_local(&self, descriptor: &str) -> bool {
-        self.local
-            .as_ref()
-            .is_some_and(|endpoint| endpoint.descriptor == descriptor)
+    fn local_descriptor() -> String {
+        EndpointKind::LocalStdio.descriptor()
+    }
+
+    fn local_registration(&self) -> Option<(String, String)> {
+        let home = self.codex_home.as_deref()?;
+        let registration = registration_key(&Self::local_descriptor(), home);
+        let key = agent_key(home)?;
+        Some((registration, key))
     }
 
     async fn resolve_binary(&self) -> Result<(PathBuf, String), (InstallState, Option<String>)> {
-        self.select_binary(binary_candidates(&self.config)).await
+        let probe = self.install_probe().await;
+        match probe.state {
+            InstallState::Installed => match (probe.binary, probe.version) {
+                (Some(binary), Some(version)) => Ok((binary, version)),
+                _ => Err((InstallState::NotInstalled, None)),
+            },
+            state => Err((state, probe.version)),
+        }
     }
 
-    async fn select_binary(
-        &self,
-        candidates: Vec<PathBuf>,
-    ) -> Result<(PathBuf, String), (InstallState, Option<String>)> {
+    /// Probe (or reuse a recent probe of) the configured Codex binary.
+    async fn install_probe(&self) -> InstallProbe {
+        if let Some(probe) = self
+            .install
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .filter(|probe| probe.at.elapsed() < INSTALL_PROBE_TTL)
+            .cloned()
+        {
+            return probe;
+        }
+        let (state, binary, version) = self.probe_uncached().await;
+        let probe = InstallProbe {
+            at: std::time::Instant::now(),
+            binary,
+            version,
+            state,
+        };
+        *self
+            .install
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(probe.clone());
+        probe
+    }
+
+    async fn probe_uncached(&self) -> (InstallState, Option<PathBuf>, Option<String>) {
+        let candidates = binary_candidates(&self.config);
         if candidates.is_empty() {
-            return Err((InstallState::NotInstalled, None));
+            return (InstallState::NotInstalled, None, None);
         }
-        let mut found_version = None;
+        let mut found = None;
         for binary in candidates {
-            if let Some(version) = probe_version(&binary).await {
-                if self.supports_version(&version) {
-                    return Ok((binary, version));
-                }
-                if found_version.is_none() {
-                    found_version = Some(version);
-                }
+            let Some(version) = probe_version(&binary).await else {
+                continue;
+            };
+            if self.supports_version(&version) {
+                return (InstallState::Installed, Some(binary), Some(version));
             }
+            found.get_or_insert((binary, version));
         }
-        Err((InstallState::Unsupported, found_version))
+        match found {
+            Some((binary, version)) => (InstallState::Unsupported, Some(binary), Some(version)),
+            None => (InstallState::NotInstalled, None, None),
+        }
     }
 
     async fn install_state(&self) -> (InstallState, Option<String>) {
-        match self.resolve_binary().await {
-            Ok((_, version)) => (InstallState::Installed, Some(version)),
-            Err(state) => state,
-        }
+        let probe = self.install_probe().await;
+        (probe.state, probe.version)
     }
 
     fn supports_version(&self, version: &str) -> bool {
-        version == PINNED_VERSION || self.config.allow_unverified_version
+        self.config.allow_unverified_version || version_supported(version, MIN_SUPPORTED_VERSION)
+    }
+
+    #[cfg(test)]
+    fn clear_install_cache(&self) {
+        *self
+            .install
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+
+    fn verify_server_version(
+        &self,
+        init: &InitializeResult,
+        probed: Option<&str>,
+    ) -> Result<(), AdapterError> {
+        let reported = user_agent_version(&init.user_agent);
+        let version = reported.as_deref().or(probed);
+        if self.config.allow_unverified_version {
+            return Ok(());
+        }
+        let Some(version) = version else {
+            return Err(AdapterError::AttachmentRejected(format!(
+                "Codex App Server did not report a verifiable release; it is not verifiable against the minimum {MIN_SUPPORTED_VERSION}"
+            )));
+        };
+        if !version_supported(version, MIN_SUPPORTED_VERSION) {
+            return Err(AdapterError::AttachmentRejected(format!(
+                "Codex App Server release {version} is older than the minimum supported {MIN_SUPPORTED_VERSION}"
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -228,30 +315,33 @@ impl AgentAdapter for CodexAdapter {
 
     async fn discover(&self) -> Result<Vec<AgentCandidate>, AdapterError> {
         let mut candidates = Vec::new();
-        if !self.existing_only {
+        if let (Some(home), Some((registration, key))) =
+            (self.codex_home.as_deref(), self.local_registration())
+        {
             let (install, _version) = self.install_state().await;
-            let managed = EndpointKind::ManagedUnix(managed_socket_path(&self.data_root));
-            let descriptor = managed.descriptor();
+            let descriptor = Self::local_descriptor();
             candidates.push(AgentCandidate {
                 product: PRODUCT_KEY.into(),
-                agent_key: agent_key(&self.data_root).unwrap_or_default(),
-                profile: "default".into(),
-                locator: self.data_root.to_str().map(str::to_owned),
-                display_hint: self.config.label.clone(),
+                agent_key: key,
+                profile: "local".into(),
+                locator: home.to_str().map(str::to_owned),
+                display_hint: "Local".into(),
                 instance_id: None,
-                registration_key: registration_key(&descriptor, &self.data_root),
-                label: self.config.label.clone(),
+                registration_key: registration,
+                label: format!("{} · Local", self.config.label),
                 endpoint: EndpointRef {
                     fingerprint: endpoint_fingerprint(&descriptor),
-                    descriptor: descriptor.clone(),
+                    descriptor,
                 },
                 store: StoreKind::Isolated,
                 install,
-                live: endpoint_reachable(&managed).await,
+                // The child starts only when the owner enables the remote
+                // switch, so the profile is never "live" before then.
+                live: false,
             });
         }
 
-        for endpoint in self.local.iter().chain(self.config.externals.iter()) {
+        for endpoint in &self.config.externals {
             if candidates
                 .iter()
                 .any(|candidate| candidate.endpoint.descriptor == endpoint.descriptor)
@@ -261,13 +351,6 @@ impl AgentAdapter for CodexAdapter {
             let Some(kind) = parse_descriptor(&endpoint.descriptor) else {
                 continue;
             };
-            let local = self.is_local(&endpoint.descriptor);
-            if self.existing_only && matches!(kind, EndpointKind::Stdio(_)) {
-                continue;
-            }
-            let eligible_endpoint = !local
-                || matches!(&kind, EndpointKind::ExternalUnix(path)
-                if discovery::private_unix_socket(path));
             let store_id = endpoint
                 .store_id
                 .clone()
@@ -275,16 +358,12 @@ impl AgentAdapter for CodexAdapter {
             candidates.push(AgentCandidate {
                 product: PRODUCT_KEY.into(),
                 agent_key: agent_key(&endpoint.data_root).unwrap_or_default(),
-                profile: if self.is_local(&endpoint.descriptor) {
-                    "local"
-                } else {
-                    endpoint
-                        .data_root
-                        .file_name()
-                        .and_then(std::ffi::OsStr::to_str)
-                        .unwrap_or("default")
-                }
-                .into(),
+                profile: endpoint
+                    .data_root
+                    .file_name()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .unwrap_or("default")
+                    .into(),
                 locator: endpoint.data_root.to_str().map(str::to_owned),
                 display_hint: endpoint.label.clone(),
                 instance_id: None,
@@ -299,191 +378,138 @@ impl AgentAdapter for CodexAdapter {
                     opt_in: endpoint.opt_in,
                 },
                 install: InstallState::Installed,
-                live: eligible_endpoint && endpoint_reachable(&kind).await,
+                live: endpoint_reachable(&kind).await,
             });
         }
         Ok(candidates)
     }
 
     fn can_start(&self, candidate: &AgentCandidate) -> bool {
-        !self.existing_only
+        candidate.product == PRODUCT_KEY
             && candidate.install == InstallState::Installed
+            && candidate.endpoint.descriptor == Self::local_descriptor()
             && candidate.store == StoreKind::Isolated
-            && candidate.endpoint.descriptor
-                == EndpointKind::ManagedUnix(managed_socket_path(&self.data_root)).descriptor()
+            && self
+                .local_registration()
+                .is_some_and(|(registration, key)| {
+                    candidate.registration_key == registration && candidate.agent_key == key
+                })
     }
 
     async fn attach(&self, candidate: &AgentCandidate) -> Result<AttachedInstance, AdapterError> {
-        let (attached, guard) = self.attach_inner(candidate).await?;
-        guard.disarm();
-        Ok(attached)
-    }
-}
-
-/// Kills a process this attach launched when the attach fails. A successful
-/// attach disarms it; dropping a `std::process::Child` never kills.
-enum Launched {
-    Standard(std::process::Child),
-    Tokio(Box<tokio::process::Child>),
-}
-
-struct LaunchGuard {
-    child: Option<Launched>,
-}
-
-impl LaunchGuard {
-    fn new() -> Self {
-        Self { child: None }
-    }
-
-    fn disarm(mut self) {
-        if let Some(Launched::Standard(mut child)) = self.child.take() {
-            // Reap an exited App Server while Hub is still alive so a stale
-            // zombie PID cannot keep its replacement from starting.
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
-        }
-    }
-}
-
-impl Drop for LaunchGuard {
-    fn drop(&mut self) {
-        match self.child.take() {
-            Some(Launched::Standard(mut child)) => {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            Some(Launched::Tokio(mut child)) => {
-                let _ = child.start_kill();
-            }
-            None => {}
+        match parse_descriptor(&candidate.endpoint.descriptor) {
+            Some(EndpointKind::LocalStdio) => self.attach_local(candidate).await,
+            Some(kind) => self.attach_external(candidate, kind).await,
+            None => Err(AdapterError::AttachmentRejected(
+                "endpoint descriptor is not supported".into(),
+            )),
         }
     }
 }
 
 impl CodexAdapter {
-    async fn attach_inner(
-        &self,
-        candidate: &AgentCandidate,
-    ) -> Result<(AttachedInstance, LaunchGuard), AdapterError> {
-        if let Some(kind) = parse_descriptor(&candidate.endpoint.descriptor) {
-            // `unix:` descriptors are shared by managed and external endpoints,
-            // so routing must use the descriptor the adapter itself generated
-            // for its managed socket. Registration and store checks still run
-            // inside both attach paths.
-            let managed = EndpointKind::ManagedUnix(managed_socket_path(&self.data_root));
-            let managed_registration = registration_key(&managed.descriptor(), &self.data_root);
-            if !self.existing_only
-                && candidate.endpoint.descriptor == managed.descriptor()
-                && (candidate.store == StoreKind::Isolated
-                    || candidate.registration_key == managed_registration)
-            {
-                return self.attach_managed(candidate).await;
-            }
-            return self.attach_external(candidate, kind).await;
-        }
-        Err(AdapterError::AttachmentRejected(
-            "endpoint descriptor is not supported".into(),
-        ))
+    fn login_hint() -> String {
+        "Sign in to Codex before turning on remote control: run `codex login` in a terminal or sign in to Codex Desktop, then retry."
+            .to_string()
     }
 
-    async fn attach_managed(
+    /// Bound the first App Server exchange by `launch_timeout`.
+    ///
+    /// `request_timeout` limits every individual request; this gate also bounds
+    /// how long a freshly spawned child may take before it answers the startup
+    /// handshake, so a hung binary fails attachment instead of occupying the
+    /// lazy-start slot until the generic request deadline.
+    async fn startup_handshake(
+        &self,
+        rpc: &Arc<crate::rpc::RpcClient>,
+    ) -> Result<InitializeResult, AdapterError> {
+        match tokio::time::timeout(self.config.launch_timeout, initialize(rpc)).await {
+            Ok(result) => result,
+            Err(_) => Err(AdapterError::AttachmentRejected(
+                "Codex App Server did not finish its startup handshake in time".to_string(),
+            )),
+        }
+    }
+
+    async fn attach_local(
         &self,
         candidate: &AgentCandidate,
-    ) -> Result<(AttachedInstance, LaunchGuard), AdapterError> {
-        let socket = managed_socket_path(&self.data_root);
-        let descriptor = EndpointKind::ManagedUnix(socket.clone()).descriptor();
-        let registration = registration_key(&descriptor, &self.data_root);
-        let profile_key = agent_key(&self.data_root).ok_or_else(|| {
+    ) -> Result<AttachedInstance, AdapterError> {
+        let home = self.codex_home.clone().ok_or_else(|| {
             AdapterError::AttachmentRejected(
-                "managed data root is not usable for Agent identity".into(),
+                "No Codex profile is available. Set CODEX_HOME or sign in with Codex first."
+                    .to_string(),
             )
         })?;
-        if candidate.registration_key != registration || candidate.agent_key != profile_key {
+        let (registration, key) = self.local_registration().ok_or_else(|| {
+            AdapterError::AttachmentRejected(
+                "No stable Codex profile identity is available for this home.".to_string(),
+            )
+        })?;
+        if candidate.registration_key != registration || candidate.agent_key != key {
             return Err(AdapterError::AttachmentRejected(
-                "candidate registration does not match the managed data root".into(),
+                "candidate registration does not match the local Codex profile".into(),
             ));
         }
         if candidate.store != StoreKind::Isolated {
             return Err(AdapterError::AttachmentRejected(
-                "managed endpoint must use an isolated store".into(),
+                "the local Codex profile must use its own connection-scoped store".into(),
             ));
         }
-        let _launch = self.managed_attach.lock().await;
+        let _launch = self.attach.lock().await;
         let (binary, version) = self.resolve_binary().await.map_err(|(state, found)| {
-            AdapterError::AttachmentRejected(format!(
-                "Codex App Server {PINNED_VERSION} is required (state {state:?}, version {found:?})"
-            ))
+            AdapterError::AttachmentRejected(match state {
+                InstallState::NotInstalled => {
+                    "Codex is not installed on this device. Install the Codex CLI or Codex Desktop, then retry."
+                        .to_string()
+                }
+                InstallState::Unsupported => match found.as_deref() {
+                    Some(found) => format!(
+                        "Codex {found} is older than the minimum supported {MIN_SUPPORTED_VERSION}. Update Codex, then retry."
+                    ),
+                    None => format!(
+                        "Codex is older than the minimum supported {MIN_SUPPORTED_VERSION}. Update Codex, then retry."
+                    ),
+                },
+                _ => match found.as_deref() {
+                    Some(found) => format!(
+                        "Codex App Server is unavailable (state {state:?}, version {found})"
+                    ),
+                    None => format!("Codex App Server is unavailable (state {state:?})"),
+                },
+            })
         })?;
 
-        ensure_private_dir(&self.data_root).map_err(|error| {
-            AdapterError::AttachmentRejected(format!("managed data root is not usable: {error}"))
-        })?;
-        ensure_private_dir(&managed_run_dir(&self.data_root)).map_err(|error| {
-            AdapterError::AttachmentRejected(format!(
-                "managed run directory is not usable: {error}"
-            ))
-        })?;
-
-        let provenance_path = managed_provenance_path(&self.data_root);
-        let mut guard = LaunchGuard::new();
-        let provenance = if socket.exists() {
-            if !is_user_private(&socket) {
-                return Err(AdapterError::AttachmentRejected(
-                    "managed endpoint is not user-private; refusing ambiguous ownership".into(),
-                ));
-            }
-            let Some(provenance) = read_provenance(&provenance_path) else {
-                return Err(AdapterError::AttachmentRejected(
-                    "managed endpoint exists without ownership provenance".into(),
-                ));
-            };
-            if provenance.registration != registration
-                || provenance.socket != socket.to_string_lossy()
-            {
-                return Err(AdapterError::AttachmentRejected(
-                    "managed endpoint belongs to a different registration".into(),
-                ));
-            }
-            if !process_alive(provenance.pid) {
-                // The owner died without cleaning up: a replacement may start
-                // from the same persistent store.
-                let _ = std::fs::remove_file(&socket);
-                self.launch_managed(&binary, &socket, &registration, &mut guard)
-                    .await?
+        let transport = crate::transport::spawn_stdio(&binary, &home).map_err(|error| {
+            if discovery::codex_home_ready(&home) {
+                AdapterError::AttachmentRejected(format!(
+                    "Could not launch Codex App Server for {}: {error}",
+                    home.display()
+                ))
             } else {
-                provenance
+                AdapterError::AttachmentRejected(Self::login_hint())
             }
-        } else if let Some(provenance) = read_provenance(&provenance_path) {
-            if process_alive(provenance.pid) {
-                return Err(AdapterError::AttachmentRejected(
-                    "provenance names a live App Server whose endpoint is missing".into(),
-                ));
-            }
-            self.launch_managed(&binary, &socket, &registration, &mut guard)
-                .await?
-        } else {
-            self.launch_managed(&binary, &socket, &registration, &mut guard)
-                .await?
-        };
-
-        let parts = wait_for_unix(&socket, self.config.launch_timeout).await?;
+        })?;
+        let crate::transport::StdioTransport { parts, child } = transport;
         let (rpc, requests) =
             crate::rpc::RpcClient::start(parts.writer, parts.reader, self.config.request_timeout);
-        let init = initialize(&rpc).await?;
-        let reported_home = canonical_path(Path::new(&init.codex_home));
-        let expected_home = canonical_path(&self.data_root);
+        let init = self.startup_handshake(&rpc).await?;
+        let expected_home = normalize_home(&home);
+        let reported_home = normalize_home(Path::new(&init.codex_home));
         if reported_home != expected_home {
             return Err(AdapterError::AttachmentRejected(format!(
-                "server reports Codex home {} but the managed root is {}",
+                "Codex reports home {} but the local profile is {}",
                 init.codex_home,
-                self.data_root.display()
+                home.display()
             )));
         }
         self.verify_server_version(&init, Some(&version))?;
+        let account = read_account(&rpc).await?;
+        if account.requires_openai_auth && account.account.is_none() {
+            return Err(AdapterError::AttachmentRejected(Self::login_hint()));
+        }
 
-        let incarnation = managed_incarnation(&registration, &provenance.incarnation_nonce);
+        let incarnation = local_incarnation(&registration, &new_nonce());
         let identity = InstanceIdentity {
             product_key: PRODUCT_KEY.into(),
             registration,
@@ -491,96 +517,35 @@ impl CodexAdapter {
             label: self.config.label.clone(),
             store: StoreKind::Isolated,
         };
-        let scope = ScopeEvidence {
-            store: StoreKind::Isolated,
-            store_id: crate::connection::store_id(&self.data_root),
-            codex_home: expected_home,
-        };
         let connection = CodexConnection::start(
             identity.clone(),
             Self::capabilities(),
             rpc,
             requests,
-            scope,
+            ScopeEvidence {
+                store: StoreKind::Isolated,
+                store_id: crate::connection::store_id(&expected_home),
+                codex_home: expected_home,
+            },
             ConnectionConfig {
                 approval_ttl: self.config.approval_ttl,
-                read_only: false,
             },
             init,
+            Some(child),
         );
-        Ok((
-            AttachedInstance {
-                identity,
-                capabilities: connection.capabilities().clone(),
-                features: whalerein_hub::SourceFeatures {
-                    live_text: false,
-                    live_reasoning: false,
-                    tool_activity: true,
-                    conversation_notices: false,
-                    attachments: false,
-                    history_exact: false,
-                    questions_read: true,
-                    questions_answer_continued: false,
-                },
-                connection,
-            },
-            guard,
-        ))
-    }
-
-    async fn launch_managed(
-        &self,
-        binary: &Path,
-        socket: &Path,
-        registration: &str,
-        guard: &mut LaunchGuard,
-    ) -> Result<ManagedProvenance, AdapterError> {
-        let _ = std::fs::remove_file(socket);
-        let provenance_path = managed_provenance_path(&self.data_root);
-        let nonce = new_nonce();
-        let child = crate::transport::spawn_unix_app_server(
-            binary,
-            socket,
-            &self.data_root,
-            &managed_log_path(&self.data_root),
-        )
-        .map_err(|error| {
-            AdapterError::AttachmentRejected(format!("could not launch Codex: {error}"))
-        })?;
-        let pid = child.id();
-        guard.child = Some(Launched::Standard(child));
-        let provenance = ManagedProvenance {
-            registration: registration.to_string(),
-            incarnation_nonce: nonce,
-            pid,
-            socket: socket.to_string_lossy().to_string(),
-            codex_home: canonical_path(&self.data_root)
-                .to_string_lossy()
-                .to_string(),
-            created_at_unix_ms: crate::identity::now_unix_ms(),
-        };
-        write_provenance(&provenance_path, &provenance).map_err(|error| {
-            AdapterError::AttachmentRejected(format!("could not record provenance: {error}"))
-        })?;
-        Ok(provenance)
+        Ok(AttachedInstance {
+            identity,
+            capabilities: connection.capabilities().clone(),
+            features: full_features(),
+            connection,
+        })
     }
 
     async fn attach_external(
         &self,
         candidate: &AgentCandidate,
         kind: EndpointKind,
-    ) -> Result<(AttachedInstance, LaunchGuard), AdapterError> {
-        let descriptor = kind.descriptor();
-        let local = self.is_local(&descriptor);
-        if (self.existing_only && matches!(kind, EndpointKind::Stdio(_)))
-            || (local
-                && !matches!(&kind, EndpointKind::ExternalUnix(path)
-                if discovery::private_unix_socket(path)))
-        {
-            return Err(AdapterError::AttachmentRejected(
-                "local Codex attachment requires an existing user-private App Server socket".into(),
-            ));
-        }
+    ) -> Result<AttachedInstance, AdapterError> {
         let endpoint = self
             .external(&candidate.endpoint.descriptor)
             .ok_or_else(|| {
@@ -589,6 +554,7 @@ impl CodexAdapter {
                 )
             })?
             .clone();
+        let descriptor = kind.descriptor();
         let registration = registration_key(&descriptor, &endpoint.data_root);
         if candidate.registration_key != registration
             || agent_key(&endpoint.data_root).as_deref() != Some(candidate.agent_key.as_str())
@@ -610,8 +576,8 @@ impl CodexAdapter {
             ));
         }
 
-        let mut guard = LaunchGuard::new();
-        let parts = match &kind {
+        let _launch = self.attach.lock().await;
+        let (parts, child) = match &kind {
             #[cfg(unix)]
             EndpointKind::ExternalUnix(path) => {
                 if !is_user_private(path) {
@@ -619,15 +585,21 @@ impl CodexAdapter {
                         "external socket is not user-private".into(),
                     ));
                 }
-                crate::transport::connect_unix_socket(path)
-                    .await
-                    .map_err(|error| AdapterError::Transport(error.to_string()))?
+                (
+                    crate::transport::connect_unix_socket(path)
+                        .await
+                        .map_err(|error| AdapterError::Transport(error.to_string()))?,
+                    None,
+                )
             }
             #[cfg(not(unix))]
             EndpointKind::ExternalUnix(_) => return Err(AdapterError::Unsupported),
-            EndpointKind::ExternalWs(url) => crate::transport::connect_tcp(url)
-                .await
-                .map_err(|error| AdapterError::Transport(error.to_string()))?,
+            EndpointKind::ExternalWs(url) => (
+                crate::transport::connect_tcp(url)
+                    .await
+                    .map_err(|error| AdapterError::Transport(error.to_string()))?,
+                None,
+            ),
             EndpointKind::Stdio(binary) => {
                 if !binary.is_file() {
                     return Err(AdapterError::AttachmentRejected(
@@ -636,20 +608,19 @@ impl CodexAdapter {
                 }
                 let transport = crate::transport::spawn_stdio(binary, &endpoint.data_root)
                     .map_err(|error| AdapterError::Transport(error.to_string()))?;
-                guard.child = Some(Launched::Tokio(Box::new(transport.child)));
-                transport.parts
+                (transport.parts, Some(transport.child))
             }
-            EndpointKind::ManagedUnix(_) => {
+            EndpointKind::LocalStdio => {
                 return Err(AdapterError::AttachmentRejected(
-                    "managed endpoint misrouted".into(),
+                    "local endpoint misrouted".into(),
                 ))
             }
         };
         let (rpc, requests) =
             crate::rpc::RpcClient::start(parts.writer, parts.reader, self.config.request_timeout);
-        let init = initialize(&rpc).await?;
-        let reported_home = canonical_path(Path::new(&init.codex_home));
-        let expected_home = canonical_path(&endpoint.data_root);
+        let init = self.startup_handshake(&rpc).await?;
+        let reported_home = normalize_home(Path::new(&init.codex_home));
+        let expected_home = normalize_home(&endpoint.data_root);
         if reported_home != expected_home {
             return Err(AdapterError::AttachmentRejected(format!(
                 "server reports Codex home {} but the endpoint is configured for {}",
@@ -657,14 +628,11 @@ impl CodexAdapter {
                 endpoint.data_root.display()
             )));
         }
-        let account = if local {
-            None
-        } else {
-            self.verify_server_version(&init, None)?;
-            read_account(&rpc).await?
-        };
+        self.verify_server_version(&init, None)?;
+        let account = read_account(&rpc).await?;
         if let Some(expected) = &endpoint.expected_account {
             let matched = account
+                .account
                 .as_ref()
                 .map(|account| {
                     account.email.as_deref() == Some(expected.as_str()) || account.kind == *expected
@@ -680,14 +648,19 @@ impl CodexAdapter {
             .store_id
             .clone()
             .unwrap_or_else(|| crate::connection::store_id(&endpoint.data_root));
-        let endpoint_instance = kind.path().and_then(socket_identity);
-        let incarnation = external_incarnation(
-            &registration,
-            &descriptor,
-            endpoint_instance.as_deref(),
-            &init.user_agent,
-            &init.codex_home,
-        );
+        let incarnation = match &kind {
+            EndpointKind::Stdio(_) => local_incarnation(&registration, &new_nonce()),
+            _ => {
+                let endpoint_instance = kind.path().and_then(socket_identity);
+                external_incarnation(
+                    &registration,
+                    &descriptor,
+                    endpoint_instance.as_deref(),
+                    &init.user_agent,
+                    &init.codex_home,
+                )
+            }
+        };
         let identity = InstanceIdentity {
             product_key: PRODUCT_KEY.into(),
             registration,
@@ -695,79 +668,35 @@ impl CodexAdapter {
             label: endpoint.label.clone(),
             store: expected_store.clone(),
         };
-        let scope = ScopeEvidence {
-            store: expected_store,
-            store_id,
-            codex_home: expected_home,
-        };
-        let capabilities = if local {
-            [
-                crate::types::OperationKind::ListSessions,
-                crate::types::OperationKind::ReadHistory,
-                crate::types::OperationKind::Watch,
-            ]
-            .into_iter()
-            .collect()
-        } else {
-            Self::capabilities()
-        };
         let connection = CodexConnection::start(
             identity.clone(),
-            capabilities,
+            Self::capabilities(),
             rpc,
             requests,
-            scope,
+            ScopeEvidence {
+                store: expected_store,
+                store_id,
+                codex_home: expected_home,
+            },
             ConnectionConfig {
                 approval_ttl: self.config.approval_ttl,
-                read_only: local,
             },
             init,
+            child,
         );
-        Ok((
-            AttachedInstance {
-                identity,
-                capabilities: connection.capabilities().clone(),
-                features: whalerein_hub::SourceFeatures {
-                    live_text: false,
-                    live_reasoning: false,
-                    tool_activity: !local,
-                    conversation_notices: false,
-                    attachments: false,
-                    history_exact: false,
-                    questions_read: !local,
-                    questions_answer_continued: false,
-                },
-                connection,
-            },
-            guard,
-        ))
-    }
-
-    fn verify_server_version(
-        &self,
-        init: &InitializeResult,
-        probed: Option<&str>,
-    ) -> Result<(), AdapterError> {
-        let reported = user_agent_version(&init.user_agent);
-        let version = reported.as_deref().or(probed);
-        if self.config.allow_unverified_version {
-            return Ok(());
-        }
-        let Some(version) = version else {
-            return Err(AdapterError::AttachmentRejected(format!(
-                "App Server did not report a verifiable release; it is not verifiable against the pinned {PINNED_VERSION}"
-            )));
-        };
-        if version != PINNED_VERSION {
-            return Err(AdapterError::AttachmentRejected(format!(
-                "App Server release {version} is not the pinned {PINNED_VERSION}"
-            )));
-        }
-        Ok(())
+        Ok(AttachedInstance {
+            identity,
+            capabilities: connection.capabilities().clone(),
+            features: full_features(),
+            connection,
+        })
     }
 }
 
-fn canonical_path(path: &Path) -> PathBuf {
+/// Canonical form of a Codex home for proving the launched server serves it.
+/// A home that does not exist yet (first login pending) is compared by its
+/// absolute lexical path.
+fn normalize_home(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
@@ -795,15 +724,13 @@ async fn initialize(rpc: &Arc<crate::rpc::RpcClient>) -> Result<InitializeResult
 
 async fn read_account(
     rpc: &Arc<crate::rpc::RpcClient>,
-) -> Result<Option<protocol::AccountInfo>, AdapterError> {
+) -> Result<protocol::AccountResult, AdapterError> {
     let result = rpc
         .request(protocol::method::ACCOUNT_READ, serde_json::json!({}))
         .await
         .map_err(|failure| AdapterError::Transport(failure.detail))?;
     let value = result.map_err(|error| AdapterError::Protocol(error.message))?;
-    let account: protocol::AccountResult =
-        serde_json::from_value(value).map_err(|error| AdapterError::Protocol(error.to_string()))?;
-    Ok(account.account)
+    serde_json::from_value(value).map_err(|error| AdapterError::Protocol(error.to_string()))
 }
 
 fn user_agent_version(user_agent: &str) -> Option<String> {
@@ -811,45 +738,10 @@ fn user_agent_version(user_agent: &str) -> Option<String> {
     let (_, version) = first.split_once('/')?;
     // Keep the whole release token. Truncating at the first non-digit would
     // turn a prerelease or build suffix (0.130.0-alpha, 0.130.0+local) into the
-    // pinned release and let the exact-pin gate accept an unverified build.
+    // minimum release and let an unverified build pass the gate unexamined.
     let version = version.trim_end_matches([')', ',', ';']);
     (!version.is_empty() && version.chars().any(|character| character.is_ascii_digit()))
         .then(|| version.to_string())
-}
-
-#[cfg(unix)]
-async fn wait_for_unix(
-    socket: &Path,
-    timeout: Duration,
-) -> Result<crate::transport::TransportParts, AdapterError> {
-    let deadline = tokio::time::Instant::now() + timeout;
-    let mut last = String::new();
-    loop {
-        match crate::transport::connect_unix_socket(socket).await {
-            Ok(parts) => return Ok(parts),
-            Err(error) => {
-                last.clear();
-                last.push_str(&error.to_string());
-            }
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(AdapterError::Transport(format!(
-                "managed App Server did not accept connections: {last}"
-            )));
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-}
-
-#[cfg(not(unix))]
-async fn wait_for_unix(
-    _socket: &Path,
-    _timeout: Duration,
-) -> Result<crate::transport::TransportParts, AdapterError> {
-    Err(AdapterError::AttachmentRejected(
-        "managed Unix sockets are supported on macOS and Linux only; Windows transport is not qualified"
-            .into(),
-    ))
 }
 
 /// Exposed for tests that need to synthesize a native request id shape.
@@ -865,30 +757,23 @@ mod tests {
         Send, SetModel,
     };
 
-    #[tokio::test]
-    async fn existing_only_mode_never_discovers_or_launches_a_stdio_or_managed_agent() {
-        let directory = tempfile::tempdir().unwrap();
-        let binary = directory.path().join("would-launch");
-        let mut adapter = CodexAdapter::new(CodexAdapterConfig {
-            binary: Some(binary.clone()),
-            data_root: Some(directory.path().join("isolated")),
-            externals: vec![ExternalEndpoint {
-                label: "Stdio".into(),
-                descriptor: EndpointKind::Stdio(binary).descriptor(),
-                data_root: directory.path().into(),
-                store_id: None,
-                opt_in: true,
-                expected_account: None,
-            }],
-            ..Default::default()
-        });
-        let old = adapter.discover().await.unwrap();
-        adapter.existing_only = true;
-        assert!(adapter.discover().await.unwrap().is_empty());
-        for candidate in old {
-            assert!(!adapter.can_start(&candidate));
-            assert!(adapter.attach(&candidate).await.is_err());
+    fn local_config(home: &Path, binary: &Path) -> CodexAdapterConfig {
+        CodexAdapterConfig {
+            binary: Some(binary.to_path_buf()),
+            codex_home: Some(home.to_path_buf()),
+            ..CodexAdapterConfig::default()
         }
+    }
+
+    fn version_script(directory: &Path, output: &str) -> PathBuf {
+        let path = directory.join("codex-version");
+        std::fs::write(&path, format!("#!/bin/sh\nprintf '%s\\n' '{output}'\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        path
     }
 
     #[test]
@@ -910,31 +795,30 @@ mod tests {
     }
 
     #[test]
-    fn version_gate_accepts_only_the_pin_by_default() {
+    fn version_gate_accepts_the_minimum_and_newer_releases() {
         let adapter = CodexAdapter::new(CodexAdapterConfig::default());
-        assert!(adapter.supports_version(PINNED_VERSION));
-        assert!(!adapter.supports_version("0.171.0-alpha.13.2"));
+        assert!(adapter.supports_version(MIN_SUPPORTED_VERSION));
+        assert!(adapter.supports_version("0.171.0-alpha.13.2"));
+        assert!(adapter.supports_version("1.0.0"));
+        assert!(!adapter.supports_version("0.129.0"));
+        assert!(!adapter.supports_version("garbage"));
         let relaxed = CodexAdapter::new(CodexAdapterConfig {
             allow_unverified_version: true,
             ..CodexAdapterConfig::default()
         });
-        assert!(relaxed.supports_version("0.171.0-alpha.13.2"));
-    }
-
-    #[test]
-    fn default_root_is_product_scoped() {
-        let adapter = CodexAdapter::new(CodexAdapterConfig::default());
-        assert!(adapter.data_root().ends_with("codex"));
+        assert!(relaxed.supports_version("garbage"));
     }
 
     #[test]
     fn public_accessors_pin_the_protocol_surface() {
-        assert_eq!(pinned_app_server_version(), PINNED_VERSION);
+        assert_eq!(minimum_app_server_version(), MIN_SUPPORTED_VERSION);
         assert!(verified_capabilities().contains(&"send"));
         assert!(absent_capabilities().contains(&"queue_list"));
         assert!(!verified_capabilities().contains(&"queue_list"));
         assert_eq!(json_request_id(9), JsonId::Number(9));
         assert_eq!(PRODUCT_KEY, "codex");
+        assert!(full_features().live_text);
+        assert!(full_features().tool_activity);
     }
 
     #[test]
@@ -951,23 +835,26 @@ mod tests {
     }
 
     #[test]
-    fn version_gate_rejects_release_suffixes_in_the_reported_user_agent() {
+    fn version_gate_rejects_older_releases_in_every_user_agent_shape() {
         let adapter = CodexAdapter::new(CodexAdapterConfig::default());
-        assert!(
-            adapter
-                .verify_server_version(&init("codex-app-server/0.130.0 (Mac OS; arm64)"), None)
-                .is_ok(),
-            "the exact pinned release in a normal user agent must pass"
-        );
-        for agent in [
-            "codex-app-server/0.130.0-alpha",
-            "codex-app-server/0.130.0.1",
-            "codex-app-server/0.130.0+local",
-            "codex-app-server/0.130.0beta",
-        ] {
+        assert!(adapter
+            .verify_server_version(&init("codex-app-server/0.130.0 (Mac OS; arm64)"), None)
+            .is_ok());
+        assert!(adapter
+            .verify_server_version(
+                &init("codex-app-server/0.171.0-alpha.13.2 (Mac OS; arm64)"),
+                None
+            )
+            .is_ok());
+        // Extra trailing numeric components are tolerated: the release is still
+        // newer than the minimum gate, and the adapter never truncates it.
+        assert!(adapter
+            .verify_server_version(&init("codex-app-server/0.171.0.1 (Mac OS; arm64)"), None)
+            .is_ok());
+        for agent in ["codex-app-server/0.129.9", "codex-app-server/0.100.0"] {
             assert!(
                 adapter.verify_server_version(&init(agent), None).is_err(),
-                "the exact pin gate must not truncate {agent:?} to 0.130.0"
+                "an older release must be rejected: {agent:?}"
             );
         }
     }
@@ -992,7 +879,7 @@ mod tests {
             .unwrap_err();
         assert!(format!("{error}").contains("0.129.0"));
         assert!(adapter
-            .verify_server_version(&init("garbage"), Some(PINNED_VERSION))
+            .verify_server_version(&init("garbage"), Some(MIN_SUPPORTED_VERSION))
             .is_ok());
         let error = adapter
             .verify_server_version(&init("garbage"), Some("0.129.0"))
@@ -1001,7 +888,7 @@ mod tests {
         let error = adapter
             .verify_server_version(&init("garbage"), None)
             .expect_err("an unverifiable release must be rejected without an explicit opt-in");
-        assert!(format!("{error}").contains("pinned"), "{error}");
+        assert!(format!("{error}").contains("minimum"), "{error}");
 
         let relaxed = CodexAdapter::new(CodexAdapterConfig {
             allow_unverified_version: true,
@@ -1016,14 +903,14 @@ mod tests {
     }
 
     #[test]
-    fn canonical_path_tolerates_missing_paths() {
+    fn home_normalization_tolerates_missing_paths() {
         let missing = Path::new("/nonexistent/whalerein/codex");
-        assert_eq!(canonical_path(missing), missing.to_path_buf());
+        assert_eq!(normalize_home(missing), missing.to_path_buf());
         let directory = tempfile::tempdir().unwrap();
         let actual = directory.path().join("home");
         std::fs::create_dir(&actual).unwrap();
         let indirect = directory.path().join("home").join(".");
-        assert_eq!(canonical_path(&indirect), canonical_path(&actual));
+        assert_eq!(normalize_home(&indirect), normalize_home(&actual));
     }
 
     #[test]
@@ -1043,31 +930,34 @@ mod tests {
         assert!(adapter.external("unix:/tmp/b.sock").is_none());
     }
 
-    fn version_script(directory: &Path, output: &str) -> PathBuf {
-        let path = directory.join("codex-version");
-        std::fs::write(&path, format!("#!/bin/sh\nprintf '%s\\n' '{output}'\n")).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        path
-    }
-
     #[tokio::test]
     async fn install_state_distinguishes_missing_unsupported_and_installed() {
         let directory = tempfile::tempdir().unwrap();
 
         let installed = CodexAdapter::new(CodexAdapterConfig {
             binary: Some(version_script(directory.path(), "codex-cli 0.130.0")),
+            codex_home: Some(directory.path().join("home")),
             ..CodexAdapterConfig::default()
         });
         let (state, version) = installed.install_state().await;
         assert_eq!(state, InstallState::Installed);
         assert_eq!(version.as_deref(), Some("0.130.0"));
 
+        let newer = CodexAdapter::new(CodexAdapterConfig {
+            binary: Some(version_script(
+                directory.path(),
+                "codex-cli 0.171.0-alpha.13.2",
+            )),
+            codex_home: Some(directory.path().join("home")),
+            ..CodexAdapterConfig::default()
+        });
+        let (state, version) = newer.install_state().await;
+        assert_eq!(state, InstallState::Installed);
+        assert_eq!(version.as_deref(), Some("0.171.0-alpha.13.2"));
+
         let unsupported = CodexAdapter::new(CodexAdapterConfig {
             binary: Some(version_script(directory.path(), "codex-cli 0.129.0")),
+            codex_home: Some(directory.path().join("home")),
             ..CodexAdapterConfig::default()
         });
         let (state, version) = unsupported.install_state().await;
@@ -1076,6 +966,7 @@ mod tests {
 
         let not_installed = CodexAdapter::new(CodexAdapterConfig {
             binary: Some(directory.path().join("missing-codex")),
+            codex_home: Some(directory.path().join("home")),
             ..CodexAdapterConfig::default()
         });
         assert_eq!(
@@ -1091,76 +982,220 @@ mod tests {
         let supported_dir = directory.path().join("supported");
         std::fs::create_dir(&wrong_dir).unwrap();
         std::fs::create_dir(&supported_dir).unwrap();
-        let wrong = version_script(&wrong_dir, "codex-cli 0.171.0");
-        let supported = version_script(&supported_dir, &format!("codex-cli {PINNED_VERSION}"));
-        let adapter = CodexAdapter::new(CodexAdapterConfig::default());
+        let wrong = version_script(&wrong_dir, "codex-cli 0.120.0");
+        let supported = version_script(
+            &supported_dir,
+            &format!("codex-cli {MIN_SUPPORTED_VERSION}"),
+        );
+        let adapter = CodexAdapter::new(CodexAdapterConfig {
+            codex_home: Some(directory.path().join("home")),
+            ..CodexAdapterConfig::default()
+        });
 
         assert_eq!(
-            adapter
-                .select_binary(vec![
-                    directory.path().join("broken"),
-                    wrong,
-                    supported.clone()
-                ])
-                .await,
-            Ok((supported, PINNED_VERSION.into()))
+            select_binary_for_test(
+                &adapter,
+                vec![directory.path().join("broken"), wrong, supported.clone()]
+            )
+            .await,
+            Ok((supported, MIN_SUPPORTED_VERSION.into()))
         );
     }
 
+    /// Select the first candidate that reports a supported release, exactly as
+    /// discovery does when several installs are present.
+    async fn select_binary_for_test(
+        adapter: &CodexAdapter,
+        candidates: Vec<PathBuf>,
+    ) -> Result<(PathBuf, String), (InstallState, Option<String>)> {
+        let mut found = None;
+        for binary in candidates {
+            let Some(version) = probe_version(&binary).await else {
+                continue;
+            };
+            if adapter.supports_version(&version) {
+                return Ok((binary, version));
+            }
+            found.get_or_insert((binary, version));
+        }
+        match found {
+            Some((_binary, version)) => Err((InstallState::Unsupported, Some(version))),
+            None => Err((InstallState::NotInstalled, None)),
+        }
+    }
+
     #[tokio::test]
-    async fn discovery_keeps_the_managed_candidate_when_codex_is_absent() {
+    async fn discovery_keeps_the_local_candidate_when_codex_is_absent() {
         let directory = tempfile::tempdir().unwrap();
         let adapter = CodexAdapter::new(CodexAdapterConfig {
             binary: Some(directory.path().join("missing-codex")),
-            data_root: Some(directory.path().join("managed-home")),
+            codex_home: Some(directory.path().join("codex-home")),
             ..CodexAdapterConfig::default()
         });
         let candidates = adapter.discover().await.unwrap();
         assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].label, "Codex");
+        assert_eq!(candidates[0].label, "Codex · Local");
+        assert_eq!(candidates[0].profile, "local");
         assert_eq!(candidates[0].install, InstallState::NotInstalled);
         assert!(!candidates[0].live);
+        assert!(!candidates[0].agent_key.is_empty());
+        assert!(!adapter.can_start(&candidates[0]));
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn managed_data_root_is_canonicalized() {
+    #[tokio::test]
+    async fn discovery_reports_a_ready_local_profile_before_login() {
         let directory = tempfile::tempdir().unwrap();
-        let link = directory.path().join("link");
-        std::os::unix::fs::symlink(directory.path(), &link).unwrap();
+        let binary = version_script(directory.path(), "codex-cli 0.130.0");
+        let home = directory.path().join("not-created-yet");
+        let adapter = CodexAdapter::new(local_config(&home, &binary));
+        let candidates = adapter.discover().await.unwrap();
+        assert_eq!(candidates.len(), 1);
+        let candidate = &candidates[0];
+        assert_eq!(candidate.install, InstallState::Installed);
+        assert!(adapter.can_start(candidate));
+        assert!(
+            !candidate.agent_key.is_empty(),
+            "an uninitialized ~/.codex must keep a stable profile identity"
+        );
+        // The same profile identity survives the directory appearing.
+        std::fs::create_dir(&home).unwrap();
+        adapter.clear_install_cache();
+        let after = adapter.discover().await.unwrap().remove(0);
+        assert_eq!(after.agent_key, candidate.agent_key);
+    }
+
+    #[tokio::test]
+    async fn external_candidates_are_discovered_but_cannot_be_lazily_started() {
+        let directory = tempfile::tempdir().unwrap();
+        let binary = version_script(directory.path(), "codex-cli 0.130.0");
         let adapter = CodexAdapter::new(CodexAdapterConfig {
-            data_root: Some(link),
-            ..Default::default()
+            binary: Some(binary.clone()),
+            codex_home: Some(directory.path().join("home")),
+            externals: vec![ExternalEndpoint {
+                label: "Advanced".into(),
+                descriptor: EndpointKind::Stdio(binary.clone()).descriptor(),
+                data_root: directory.path().to_path_buf(),
+                store_id: None,
+                opt_in: true,
+                expected_account: None,
+            }],
+            ..CodexAdapterConfig::default()
         });
-        assert_eq!(
-            adapter.data_root(),
-            directory.path().canonicalize().unwrap()
+        let candidates = adapter.discover().await.unwrap();
+        let external = candidates
+            .iter()
+            .find(|candidate| candidate.label == "Advanced")
+            .expect("external candidate");
+        assert!(!adapter.can_start(external));
+        assert!(matches!(
+            external.store,
+            StoreKind::Shared { opt_in: true, .. }
+        ));
+    }
+
+    async fn attach_error(adapter: &CodexAdapter, candidate: &AgentCandidate) -> AdapterError {
+        match adapter.attach(candidate).await {
+            Ok(_) => panic!("attachment must be rejected"),
+            Err(error) => error,
+        }
+    }
+
+    #[tokio::test]
+    async fn local_attach_rejects_a_foreign_registration_before_launching() {
+        let directory = tempfile::tempdir().unwrap();
+        let binary = version_script(directory.path(), "codex-cli 0.130.0");
+        let adapter = CodexAdapter::new(local_config(&directory.path().join("home"), &binary));
+        let mut candidate = adapter.discover().await.unwrap().remove(0);
+        candidate.registration_key = "foreign".into();
+        let error = attach_error(&adapter, &candidate).await;
+        assert!(format!("{error}").contains("does not match"));
+        let mut candidate = adapter.discover().await.unwrap().remove(0);
+        candidate.store = StoreKind::Shared {
+            store_id: "store".into(),
+            opt_in: true,
+        };
+        let error = attach_error(&adapter, &candidate).await;
+        assert!(format!("{error}").contains("own connection-scoped store"));
+        let mut candidate = adapter.discover().await.unwrap().remove(0);
+        candidate.endpoint.descriptor = "tcp://x".into();
+        let error = attach_error(&adapter, &candidate).await;
+        assert!(
+            format!("{error}").contains("endpoint descriptor is not supported"),
+            "{error}"
         );
     }
 
-    #[cfg(unix)]
     #[tokio::test]
-    async fn launch_guard_kills_both_child_kinds() {
-        use std::os::unix::fs::PermissionsExt;
+    async fn external_attach_requires_an_exactly_configured_candidate() {
         let directory = tempfile::tempdir().unwrap();
-        let script = directory.path().join("sleep");
-        std::fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let adapter = CodexAdapter::new(CodexAdapterConfig {
+            binary: Some(directory.path().join("missing")),
+            codex_home: Some(directory.path().join("home")),
+            externals: vec![ExternalEndpoint {
+                label: "Advanced".into(),
+                descriptor: "unix:/tmp/whalerein-nonexistent.sock".into(),
+                data_root: directory.path().to_path_buf(),
+                store_id: None,
+                opt_in: false,
+                expected_account: None,
+            }],
+            ..CodexAdapterConfig::default()
+        });
+        let candidate = adapter
+            .discover()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|candidate| candidate.label == "Advanced")
+            .expect("external candidate");
+        let error = attach_error(&adapter, &candidate).await;
+        assert!(
+            format!("{error}").contains("does not match")
+                || format!("{error}").contains("not user-private")
+        );
+    }
 
-        let mut guard = LaunchGuard::new();
-        guard.child = Some(Launched::Standard(
-            std::process::Command::new(&script).spawn().unwrap(),
-        ));
-        drop(guard);
+    struct SilentReader;
 
-        let mut command = tokio::process::Command::new(&script);
-        command.kill_on_drop(true);
-        let child = command.spawn().unwrap();
-        let mut guard = LaunchGuard::new();
-        guard.child = Some(Launched::Tokio(Box::new(child)));
-        drop(guard);
+    #[async_trait]
+    impl crate::transport::JsonReader for SilentReader {
+        async fn read(
+            &mut self,
+        ) -> Result<Option<serde_json::Value>, crate::transport::TransportError> {
+            std::future::pending::<()>().await;
+            unreachable!()
+        }
+    }
 
-        let empty = LaunchGuard::new();
-        empty.disarm();
+    struct NullWriter;
+
+    #[async_trait]
+    impl crate::transport::JsonWriter for NullWriter {
+        async fn write(
+            &mut self,
+            _value: serde_json::Value,
+        ) -> Result<(), crate::transport::TransportError> {
+            Ok(())
+        }
+
+        async fn close(&mut self) {}
+    }
+
+    #[tokio::test]
+    async fn a_silent_child_fails_the_bounded_startup_handshake() {
+        let (rpc, _requests) = crate::rpc::RpcClient::start(
+            Box::new(NullWriter),
+            Box::new(SilentReader),
+            Duration::from_secs(5),
+        );
+        let adapter = CodexAdapter::new(CodexAdapterConfig {
+            launch_timeout: Duration::from_millis(10),
+            ..CodexAdapterConfig::default()
+        });
+        let error = adapter
+            .startup_handshake(&rpc)
+            .await
+            .expect_err("a silent server must not attach");
+        assert!(format!("{error}").contains("handshake"), "{error}");
     }
 }

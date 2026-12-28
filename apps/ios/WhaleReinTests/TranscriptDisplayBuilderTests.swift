@@ -838,15 +838,22 @@ struct TranscriptDisplayBuilderTests {
         #expect(WorkSummaryFormatter.label(toolCount: 0, durationText: nil) == L10n.conversationWorkingThought.string)
     }
 
-    @Test("ToolLine classifies Codex fileChange, webSearch, and MCP tool names accurately")
+    @Test("ToolLine classifies Codex, MCP, dynamic, and collab tool names accurately")
     func toolLineClassifiesCodexAndMcpToolNames() {
         #expect(ToolLine.semanticIconName(for: "fileChange") == "pencil.line")
         #expect(ToolLine.semanticIconName(for: "webSearch") == "magnifyingglass")
         #expect(ToolLine.semanticIconName(for: "read_file") == "doc.text")
         #expect(ToolLine.semanticIconName(for: "mcp:github/list_prs") == "wrench.and.screwdriver")
+        #expect(ToolLine.semanticIconName(for: "imageView") == "photo")
+        #expect(ToolLine.semanticIconName(for: "imageGeneration") == "photo")
+        #expect(ToolLine.semanticIconName(for: "collab:spawnAgent") == "person.2")
+        #expect(ToolLine.semanticIconName(for: "collab:wait") == "person.2")
 
         #expect(!ToolLine.isQuestionTool(name: "mcp:docs/ask_question", hasPromptQuestions: false))
         #expect(ToolLine.isQuestionTool(name: "mcp:docs/ask_question", hasPromptQuestions: true))
+        #expect(!ToolLine.isQuestionTool(name: "dynamic:docs.ask_question", hasPromptQuestions: false))
+        #expect(ToolLine.isQuestionTool(name: "dynamic:docs.ask_question", hasPromptQuestions: true))
+        #expect(!ToolLine.isQuestionTool(name: "collab:ask_question", hasPromptQuestions: false))
         #expect(ToolLine.isQuestionTool(name: "ask_user_question", hasPromptQuestions: false))
     }
 }

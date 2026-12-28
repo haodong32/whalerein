@@ -7,7 +7,6 @@ import type {
   ChannelState,
   CloudEnvironment,
   CloudState,
-  CodexConnection,
   DiagnosticsEndpoint,
   DshAppServerHealth,
   EnrollResult,
@@ -562,7 +561,6 @@ function projectSourceControl(raw: unknown): SourceControl | null {
       : null,
     remoteEnabled: value.remoteEnabled === true,
     canToggle: value.canToggle === true,
-    ...(value.readOnly === true ? { readOnly: true } : {}),
     detail: safeText(value.detail, 220) || null,
     agentId: wireId(value.agentId),
     profile: safeText(value.profile, 80) || null,
@@ -709,26 +707,5 @@ function projectDshAppServer(raw: unknown): DshAppServerHealth | null {
     runningVersion: safeText(value.runningVersion, 40) || null,
     detail: safeText(value.detail, 180) || null,
     repairable: value.repairable === true
-  };
-}
-
-export function projectCodexConnection(raw: unknown): CodexConnection {
-  const value = (raw ?? {}) as Record<string, unknown>;
-  if (value.state === 'connected' && Array.isArray(value.sources)) {
-    return { state: 'connected', sources: projectSourceControls(value.sources) };
-  }
-  const command = (input: unknown) =>
-    typeof input === 'string' && input.length <= 10000 && !/[\r\n]/.test(input) ? input : null;
-  const cliCommand = command(value.cliCommand);
-  if (value.state !== 'setup' || !cliCommand) {
-    throw new HubBridgeError('Codex setup could not be prepared.');
-  }
-  return {
-    state: 'setup',
-    running: value.running === true,
-    automatic: value.automatic === true,
-    cliCommand,
-    desktopCommand: command(value.desktopCommand),
-    serverCommand: command(value.serverCommand)
   };
 }

@@ -138,6 +138,9 @@ struct CloudFixture {
     reported_device_id: Option<String>,
     /// Account host directory advertises the current Access route for `host-1`.
     advertise_host_route: bool,
+    /// `GET /api/v1/client/hosts` requests served, so a test can prove the data
+    /// plane connected without a control-plane directory read.
+    directory_requests: u64,
     /// Client-key rotation attempts as (operation id, encoded public key).
     rotation_requests: Vec<(String, String)>,
     /// The committed rotation; a replay must carry the same id and key.
@@ -229,6 +232,7 @@ impl CloudFixture {
         match request.path.as_str() {
             "/api/v1/client/login/poll" | "/api/v1/client/me" => MockResponse::json(200, &active()),
             path if path.starts_with("/api/v1/client/hosts?") || path == "/api/v1/client/hosts" => {
+                self.directory_requests += 1;
                 if let Some(revoked_id) = self.revoked_directory_device_id.as_deref() {
                     if path.contains(&format!("deviceId={revoked_id}")) {
                         return MockResponse::json(
@@ -652,6 +656,7 @@ async fn cloud_session_connect_recovers_original_pairing_after_logout_and_route_
         removal_error: None,
         reported_device_id: None,
         advertise_host_route: false,
+        directory_requests: 0,
         rotation_requests: Vec::new(),
         rotation_committed: None,
         drop_rotation_response: false,
@@ -1144,6 +1149,7 @@ async fn cloud_core_for_revocation_test() -> (
         removal_error: None,
         reported_device_id: None,
         advertise_host_route: false,
+        directory_requests: 0,
         rotation_requests: Vec::new(),
         rotation_committed: None,
         drop_rotation_response: false,
@@ -1444,6 +1450,7 @@ async fn rotated_client_can_re_pair_its_hosts_after_rotation() {
         removal_error: None,
         reported_device_id: None,
         advertise_host_route: false,
+        directory_requests: 0,
         rotation_requests: Vec::new(),
         rotation_committed: None,
         drop_rotation_response: false,
@@ -2305,6 +2312,7 @@ async fn managed_ws_fixture() -> ManagedWsFixture {
         reported_device_id: None,
         // Advertise the Host route so Core adopts the relay's ws:// origin.
         advertise_host_route: true,
+        directory_requests: 0,
         rotation_requests: Vec::new(),
         rotation_committed: None,
         drop_rotation_response: false,
@@ -2384,6 +2392,11 @@ impl ManagedWsFixture {
 
     fn proof_posts(&self) -> usize {
         self.host.lock().unwrap().session_proof_posts
+    }
+
+    /// `GET /api/v1/client/hosts` requests served so far.
+    fn directory_requests(&self) -> u64 {
+        self.cloud.lock().unwrap().directory_requests
     }
 }
 
@@ -2826,6 +2839,199 @@ async fn route_refresh_replaces_running_connection_without_stranding_it() {
     assert!(
         core.connections.running("host-1").is_none(),
         "route refresh must not resurrect an explicitly disconnected Host"
+    );
+}
+
+/// One directory row for this profile's own Host.
+fn account_host(host_id: &str, route: crate::route::HostRoute) -> crate::api::AccountHost {
+    crate::api::AccountHost {
+        host_id: host_id.to_owned(),
+        display_name: "Fixture".into(),
+        agent_count: 0,
+        connected_clients: 0,
+        summary_observed_at_unix_ms: 0,
+        summary_stale: true,
+        enrolled: true,
+        online: true,
+        presence: String::new(),
+        observation: String::new(),
+        enrollment_state: String::new(),
+        pairing_eligible: false,
+        device_access: String::new(),
+        route: Some(route),
+    }
+}
+
+async fn wait_for_no_running_connection(core: &Core) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while core.connections.running("host-1").is_some() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "host-1 connection did not stop"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn host_connection_dials_a_cached_route_without_a_directory_fetch() {
+    let fixture = managed_ws_fixture().await;
+    let core = fixture.core.clone();
+    core.disconnect_host("host-1");
+    wait_for_no_running_connection(&core).await;
+    let baseline = fixture.directory_requests();
+
+    let connection = core
+        .host_connection("host-1")
+        .await
+        .expect("a cached route must dial immediately");
+    assert!(connection.is_running());
+    assert_eq!(
+        fixture.directory_requests(),
+        baseline,
+        "a cached route must not wait on GET /api/v1/client/hosts"
+    );
+}
+
+#[tokio::test]
+async fn host_connection_fetches_the_directory_only_when_no_route_is_cached() {
+    let fixture = managed_ws_fixture().await;
+    let core = fixture.core.clone();
+    core.disconnect_host("host-1");
+    wait_for_no_running_connection(&core).await;
+    // A fresh profile that has not learned its Access origin yet: nothing local
+    // can be dialed, so the first connection must resolve the directory.
+    {
+        let mut guard = core.config.write().expect("config lock");
+        let config = guard.as_mut().expect("paired profile");
+        config.access_url = String::new();
+        config.ws_url = None;
+    }
+    let baseline = fixture.directory_requests();
+
+    let connection = core
+        .host_connection("host-1")
+        .await
+        .expect("the directory route must be adopted");
+    assert!(connection.is_running());
+    assert_eq!(
+        fixture.directory_requests(),
+        baseline + 1,
+        "a profile without a local route resolves the directory once"
+    );
+    let config = core.require_config().expect("paired profile");
+    assert!(
+        !config.access_url.is_empty(),
+        "the fetch persists the route"
+    );
+    assert!(
+        config.ws_url.is_some(),
+        "the fetch persists the WS endpoint"
+    );
+}
+
+#[tokio::test]
+async fn reconcile_directory_routes_migrates_the_route_and_redials() {
+    let fixture = managed_ws_fixture().await;
+    let core = fixture.core.clone();
+    let old = core
+        .host_connection("host-1")
+        .await
+        .expect("initial connection");
+    assert!(old.is_running());
+    let old_ws = core.require_config().expect("config").ws_url;
+    // A reconnect was already backing off when the directory moved the Host.
+    core.runtime.next_reconnect_delay("host-1");
+
+    // A second relay becomes the Host's new Access node.
+    let replacement = FakeWs::start(fixture.host.clone()).await;
+    let route = crate::route::HostRoute {
+        node_id: "node-replacement".into(),
+        route_generation: 8,
+        state: "open".into(),
+        directory: "fresh".into(),
+        https_url: fixture
+            .cloud
+            .lock()
+            .unwrap()
+            .access_origin
+            .as_str()
+            .to_owned(),
+        ws_url: replacement.url(),
+        ..Default::default()
+    };
+    let hosts = vec![account_host("host-1", route)];
+
+    let migrated = core
+        .reconcile_directory_routes(&hosts)
+        .await
+        .expect("reconcile the directory route");
+    assert_eq!(migrated, vec!["host-1".to_owned()]);
+    assert!(
+        !old.is_running(),
+        "the stale handle must be stopped synchronously"
+    );
+    let config = core.require_config().expect("config");
+    assert_eq!(config.route_generation, 8);
+    assert_ne!(
+        config.ws_url, old_ws,
+        "the persisted route must follow the directory"
+    );
+    assert_eq!(
+        core.runtime.reconnect_count("host-1"),
+        0,
+        "a migrated route must not inherit the previous backoff"
+    );
+
+    // The spawned connection registers a fresh running handle on the new route.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(current) = core.connections.running("host-1") {
+            if !Arc::ptr_eq(&old, &current) {
+                assert!(current.is_running());
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the migrated route was never dialed"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn reconcile_directory_routes_ignores_an_unchanged_or_foreign_route() {
+    let fixture = managed_ws_fixture().await;
+    let core = fixture.core.clone();
+    let connection = core.host_connection("host-1").await.expect("connection");
+    assert!(connection.is_running());
+    let current = core.require_config().expect("config");
+    let unchanged = crate::route::HostRoute {
+        node_id: "node-fixture".into(),
+        route_generation: current.route_generation,
+        state: "open".into(),
+        directory: "fresh".into(),
+        https_url: current.access_url.clone(),
+        ws_url: current.ws_url.clone().unwrap_or_default(),
+        ..Default::default()
+    };
+
+    // The same route is not a migration, and another Host's row is never applied
+    // to this profile.
+    let hosts = vec![
+        account_host("host-1", unchanged),
+        account_host("foreign-host", crate::route::HostRoute::default()),
+    ];
+    assert!(core
+        .reconcile_directory_routes(&hosts)
+        .await
+        .expect("reconcile")
+        .is_empty());
+    assert!(connection.is_running());
+    assert_eq!(
+        core.require_config().expect("config").route_generation,
+        current.route_generation
     );
 }
 

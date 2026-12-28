@@ -46,24 +46,6 @@ pub(crate) fn dsh_source(
     })
 }
 
-/// Find the discovered Codex profile a connection action targets.
-pub(crate) fn codex_source(
-    products: &ProductRegistry,
-    hub: &whalerein_hub::Hub,
-    discovered: &[DiscoveredSource],
-    id: &str,
-) -> Option<DiscoveredSource> {
-    discovered
-        .iter()
-        .find(|source| {
-            source.product_key == "codex"
-                && products.is_read_only(source)
-                && (source_owner_id(source) == id
-                    || hub.agent_for_source(source).as_deref() == Some(id))
-        })
-        .cloned()
-}
-
 /// Flip one agent's remote-control switch.
 ///
 /// Enabling installs the DSH plugin when needed, registers the live agent and
@@ -79,90 +61,6 @@ pub async fn set_source_remote_enabled<R: tauri::Runtime>(
     let result = state.toggle_owner_agent(&id, enabled).await;
     notify_changed(&app);
     result
-}
-
-#[derive(Serialize)]
-#[serde(tag = "state", rename_all = "camelCase")]
-pub(crate) enum CodexConnectionView {
-    Connected {
-        sources: Vec<SourceView>,
-    },
-    Setup {
-        #[serde(flatten)]
-        instructions: crate::codex_setup::Instructions,
-    },
-}
-
-/// Owner-only setup action. Starting and restarting Codex stay with the
-/// selected client. This command connects and shares an existing socket.
-#[tauri::command]
-pub async fn connect_codex(
-    state: State<'_, AppState>,
-    id: String,
-) -> Result<CodexConnectionView, CommandError> {
-    let hub = state.hub()?;
-    let discovered = hub.discover().await?;
-    let source = codex_source(state.products(), &hub, &discovered, &id).ok_or_else(|| {
-        "This Codex profile is no longer available. Refresh agents and try again.".to_owned()
-    })?;
-    if source.candidate.live {
-        let source_id = source_owner_id(&source);
-        cache_sources(state.inner(), &discovered);
-        return enable_source(state.inner(), &source_id)
-            .await
-            .map(|sources| CodexConnectionView::Connected { sources });
-    }
-    let profile = source
-        .candidate
-        .locator
-        .as_deref()
-        .map(std::path::PathBuf::from)
-        .ok_or_else(|| "The Codex profile is unavailable.".to_owned())?;
-    let socket = source
-        .candidate
-        .endpoint
-        .descriptor
-        .strip_prefix("unix:")
-        .map(std::path::PathBuf::from)
-        .ok_or_else(|| "Hub needs a local App Server socket to connect Codex.".to_owned())?;
-    let instructions =
-        tokio::task::spawn_blocking(move || crate::codex_setup::instructions(&profile, &socket))
-            .await
-            .map_err(|_| "Codex setup could not be prepared.".to_owned())?;
-    Ok(CodexConnectionView::Setup { instructions })
-}
-
-/// The settings window calls this only after the owner confirms the launch.
-#[tauri::command]
-pub async fn restart_codex_client(
-    state: State<'_, AppState>,
-    id: String,
-    client: crate::codex_setup::Client,
-) -> Result<(), CommandError> {
-    static RESTART: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _restart = RESTART
-        .try_lock()
-        .map_err(|_| "Codex is already being opened.")?;
-    let hub = state.hub()?;
-    let discovered = hub.discover().await?;
-    let source = codex_source(state.products(), &hub, &discovered, &id)
-        .ok_or("This Codex profile is no longer available.")?;
-    let profile = source
-        .candidate
-        .locator
-        .as_deref()
-        .map(std::path::PathBuf::from)
-        .ok_or("The Codex profile is unavailable.")?;
-    let socket = source
-        .candidate
-        .endpoint
-        .descriptor
-        .strip_prefix("unix:")
-        .map(std::path::PathBuf::from)
-        .ok_or("Hub needs a local App Server socket to connect Codex.")?;
-    crate::codex_setup::restart(profile, socket, client)
-        .await
-        .map_err(CommandError::from)
 }
 
 pub(crate) async fn enable_source(
@@ -272,7 +170,10 @@ pub(crate) async fn enable_source(
             .as_ref()
             .is_none_or(|id| !hub.has_source_incarnation(id, source));
         if needs_attach {
-            if !source.candidate.live {
+            // A passive source must already be running, while a source whose
+            // adapter owns a managed runtime (Codex app-server) may be started
+            // lazily by the attach itself.
+            if !source.candidate.live && !source.can_start {
                 return Err("Connect this agent before enabling sharing.".into());
             }
             hub.attach(source).await?;
@@ -304,16 +205,37 @@ pub(crate) async fn disable_source(
     // service guard so a mode switch or sign-out cannot interleave.
     let ops = state.lock_service_ops().await;
     let _ = ensure_sharing_authority(state, &hub)?;
-    let candidate = cached_source(state, id);
+    let mut candidate = cached_source(state, id);
     let catalog = hub.owner_catalog()?;
-    if let Some(public_id) = registered_agent_id(
+    let public_id = registered_agent_id(
         &catalog,
         id,
         candidate
             .as_ref()
             .and_then(|source| hub.agent_for_source(source)),
-    ) {
-        hub.set_checked(&public_id, false)?;
+    );
+    if let Some(public_id) = public_id.as_ref() {
+        hub.set_checked(public_id, false)?;
+    }
+    // Clearing the switch is enough for a passive source: its connection is
+    // owned elsewhere. A restartable source (Codex app-server) owns a child
+    // process that only exists while the Hub holds the live incarnation, so
+    // release it after the checked flag is cleared. The supervisor will not
+    // start it again because the Agent is no longer checked.
+    if candidate.is_none() {
+        candidate = hub.discover().await.ok().and_then(|discovered| {
+            discovered.into_iter().find(|source| {
+                source_owner_id(source) == id || hub.agent_for_source(source).as_deref() == Some(id)
+            })
+        });
+    }
+    if let Some(source) = candidate.as_ref().filter(|source| source.can_start) {
+        if let Some(agent_id) = hub.agent_for_source(source) {
+            if hub.has_source_incarnation(&agent_id, source) {
+                // Idempotent for an Agent that was already released.
+                let _ = hub.mark_offline(&agent_id);
+            }
+        }
     }
     drop(ops);
     // An unknown or never-registered id is already off. Recompute anyway so

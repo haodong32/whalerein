@@ -224,6 +224,7 @@ async fn real_ws_reconnect_releases_the_alert_watch_and_rebaselines() {
         tick: Duration::from_millis(20),
         running_throttle: Duration::from_millis(50),
         query_timeout: Duration::from_millis(500),
+        ..Default::default()
     });
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

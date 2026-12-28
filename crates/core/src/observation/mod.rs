@@ -589,6 +589,7 @@ async fn run_owner(
             }
             Err(error) if !watch_fatal(&error) => {
                 let keep_channel = preserves_host_channel(&error);
+                let host_offline = matches!(error, CoreError::HostOffline);
                 if let Some(paged) = paged.as_mut() {
                     let mut sink = paged_sink(&core, &events, &key, &observation_id, generation);
                     paged.transport_unavailable(error.code(), &mut sink).await;
@@ -605,9 +606,16 @@ async fn run_owner(
                     // a later network restore or user retry will still wake.
                     connectivity.borrow_and_update();
                 } else {
-                    let _ = core
-                        .runtime
-                        .set_state(&key.host_id, ConnectionState::Reconnecting);
+                    // When the Host is offline (`CoreError::HostOffline`),
+                    // `HostConnection` already owns the authoritative `Offline`
+                    // state over the live relay socket — do not overwrite it
+                    // with `Reconnecting`. Still force a fresh Noise channel on
+                    // the next attempt once presence recovers.
+                    if !host_offline {
+                        let _ = core
+                            .runtime
+                            .set_state(&key.host_id, ConnectionState::Reconnecting);
+                    }
                     fresh = true;
                 }
                 tokio::select! {

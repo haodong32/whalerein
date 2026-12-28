@@ -881,7 +881,6 @@ mod tests {
             status: IDENTITY_UNSTABLE_STATUS.into(),
             remote_enabled: true,
             can_toggle: true,
-            read_only: false,
             detail: None,
             capabilities: Vec::new(),
             app_server: None,
