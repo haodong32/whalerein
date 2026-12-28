@@ -2,9 +2,9 @@ use super::*;
 use crate::app_state::backend::CoreBackend;
 use crate::app_state::scenario::{scenario_attempt, ScenarioBackend};
 use crate::app_state::snapshot::{
-    AccessState, AppExportOutcome, ConversationSnapshot, CreateSessionView, ItemRole, ItemState,
-    LoadStatus, MutationStatus, PairingFailure, QueueItemAction, QuotaState, SessionStatus,
-    ShellSnapshot, TransferState,
+    AccessState, AppExportOutcome, AttentionSessionTarget, ConversationSnapshot, CreateSessionView,
+    ItemRole, ItemState, LoadStatus, MutationStatus, PairingFailure, QueueItemAction, QuotaState,
+    SessionStatus, ShellSnapshot, TransferState,
 };
 use crate::conversation::{RunPhase, SessionState, ViewUpdate};
 use std::time::Duration;
@@ -533,6 +533,104 @@ async fn opening_a_filtered_out_session_still_uses_its_inventory_row() {
         shell(&controller).last_session.expect("last session").title,
         "Migrate the transcript"
     );
+}
+
+#[tokio::test]
+async fn conversation_snapshot_projects_the_next_attention_session() {
+    let mut scenario =
+        crate::app_state::scenario::scenario_by_id("conversation.idle-ready").expect("scenario");
+    for session in &mut scenario.sessions {
+        if session.session_id == "session-other" {
+            session.needs_confirmation = true;
+        }
+    }
+    let backend = Arc::new(ScenarioBackend::new(scenario.clone()));
+    let controller = AppController::with_parts(
+        backend,
+        Arc::new(FixedClock::new(scenario.now_unix_ms)),
+        Some("conversation.idle-ready".to_owned()),
+    );
+    controller.seed(&scenario);
+    let session_a = SessionRef::new("host-local", "session-idle");
+    let session_b = SessionRef::new("host-local", "session-other");
+    let pending_b = Some(AttentionSessionTarget {
+        session: session_b.clone(),
+        title: "Investigate flake".to_owned(),
+    });
+
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session_a.clone(),
+        })
+        .await
+        .expect("open a");
+    wait_until(&controller, |controller| {
+        let open = conversation(controller);
+        !open.approvals.is_empty() && !open.questions.batches.is_empty()
+    })
+    .await;
+
+    // The open session's own confirmation is excluded; the other pending
+    // session of the same Host is named with its title.
+    assert_eq!(
+        conversation(&controller).next_attention_session,
+        pending_b,
+        "the next attention target must point at the other pending session"
+    );
+
+    // Resolving the open session's own approvals and questions leaves the
+    // other session's confirmation untouched, so the target stays.
+    controller
+        .dispatch(AppAction::Approve {
+            approval_id: "approval-1".to_owned(),
+        })
+        .await
+        .expect("approve");
+    controller
+        .dispatch(AppAction::AnswerQuestions {
+            batch_id: "batch-1".to_owned(),
+            answers: vec![QuestionAnswerInput {
+                id: "q1".to_owned(),
+                selected: vec!["Yes".to_owned()],
+                custom: None,
+            }],
+        })
+        .await
+        .expect("answer");
+    assert_eq!(conversation(&controller).next_attention_session, pending_b);
+
+    // Switching to that session makes it the open one; with no other session
+    // waiting on the user the projection clears.
+    controller
+        .dispatch(AppAction::OpenConversation { session: session_b })
+        .await
+        .expect("open b");
+    assert_eq!(conversation(&controller).next_attention_session, None);
+}
+
+#[tokio::test]
+async fn conversation_snapshot_has_no_next_attention_session_without_another_pending_session() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    controller
+        .dispatch(AppAction::CloseConversation)
+        .await
+        .expect("close");
+    assert_eq!(conversation(&controller).next_attention_session, None);
+
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: SessionRef::new("host-local", "session-idle"),
+        })
+        .await
+        .expect("open");
+    wait_until(&controller, |controller| {
+        !conversation(controller).approvals.is_empty()
+    })
+    .await;
+
+    // Only the open session itself needs confirmation; the other seeded
+    // session is idle, so the projection stays absent.
+    assert_eq!(conversation(&controller).next_attention_session, None);
 }
 
 #[tokio::test]

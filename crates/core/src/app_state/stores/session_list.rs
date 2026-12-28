@@ -222,6 +222,13 @@ impl SessionListStore {
             .filter(|row| row.host_id == host_id)
     }
 
+    /// Iterate every row this store has observed for the active Host,
+    /// independent of the current search, Agent/workspace and archived
+    /// filters and of the loaded page window.
+    pub(crate) fn inventory_rows(&self) -> impl Iterator<Item = &SessionRow> + '_ {
+        self.inventory.values()
+    }
+
     /// Resolve one row exactly as the session switcher currently shows it.
     ///
     /// Applies the same Agent/workspace/query/archive filters as
@@ -2004,5 +2011,45 @@ mod tests {
             "a row waiting for confirmation belongs to the pinned active section"
         );
         assert_eq!(snapshot.rows[0].session_id, "b");
+    }
+
+    #[test]
+    fn the_next_attention_session_ignores_the_active_list_filter() {
+        let mut store = SessionListStore::default();
+        let token = store.begin_load("host");
+        let mut pending = summary("pending", "/work/beta", 20, false);
+        pending.needs_confirmation = true;
+        store.apply_page(
+            token,
+            "host",
+            &list(
+                vec![summary("current", "/work/alpha", 10, false), pending],
+                "remote",
+                true,
+            ),
+            &HashMap::new(),
+            &[agent("agent-1", "DSH", true)],
+            false,
+        );
+        let current = crate::app_state::snapshot::SessionRef::new("host", "current");
+        let select = |store: &SessionListStore| {
+            crate::app_state::policy::select_next_attention_session(
+                &current,
+                store.inventory_rows(),
+            )
+            .map(|target| target.session.session_id)
+        };
+        assert_eq!(select(&store).as_deref(), Some("pending"));
+
+        // A search and an Agent filter empty the visible page, but the
+        // Host-scoped inventory keeps naming the pending session.
+        store.set_query("no matching session");
+        assert!(store.snapshot().rows.is_empty());
+        assert_eq!(select(&store).as_deref(), Some("pending"));
+
+        store.set_query("");
+        store.set_agent_filter(Some("agent-2"));
+        assert!(store.snapshot().rows.is_empty());
+        assert_eq!(select(&store).as_deref(), Some("pending"));
     }
 }

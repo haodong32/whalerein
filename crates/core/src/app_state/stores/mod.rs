@@ -225,6 +225,7 @@ impl AppState {
     /// last-session title. The workspace folder and the Multi-Agent flag come
     /// from the same session list, so the timeline page renders one snapshot.
     pub(crate) fn reconcile_conversation_display(&mut self) {
+        use crate::app_state::policy::select_next_attention_session;
         use crate::app_state::stores::conversation::ConversationDisplay;
 
         let Some(session) = self.conversation.session().cloned() else {
@@ -262,6 +263,10 @@ impl AppState {
             title,
             workspace_name: visible.and_then(|row| row.workspace_name.clone()),
             is_multi_agent: self.session_list.is_multi_agent(),
+            next_attention_session: select_next_attention_session(
+                &session,
+                self.session_list.inventory_rows(),
+            ),
         };
         self.conversation.set_display(display);
     }
