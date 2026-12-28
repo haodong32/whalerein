@@ -171,15 +171,21 @@ impl CoreBackend for LiveCoreBackend {
     fn load_shell_with(&self, options: ShellLoadOptions) -> BoxFuture<'_, CoreResult<ShellStatus>> {
         Box::pin(async move {
             // A network-capable shell read is also a retry point for a pending
-            // push-registration journal: the authoritative pass is where the
-            // user expects the projection to converge. A local-only read must
-            // stay network-free before its first publish.
+            // push-registration journal, but the authoritative shell projection
+            // must not wait for that control-plane round trip: a foreground
+            // re-entry already pays one network RTT for the shell, and a slow
+            // push gateway must not delay the authoritative read. The retry is
+            // idempotent and best-effort (errors are ignored, exactly like
+            // `network_restored`), so it runs in the background. The journal
+            // stays pending until that retry settles, which means the `push`
+            // projection in this particular snapshot may lag by one apply; the
+            // next read or background reconcile publishes the converged state.
+            // A local-only read must stay network-free before its first publish.
             if options.verify_remote_account {
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(3),
-                    self.core.retry_push_registration(),
-                )
-                .await;
+                let core = Arc::clone(&self.core);
+                tokio::spawn(async move {
+                    let _ = core.retry_push_registration().await;
+                });
             }
             let report = self
                 .core
@@ -427,7 +433,12 @@ impl CoreBackend for LiveCoreBackend {
         request: &SessionListRequest,
     ) -> BoxFuture<'_, CoreResult<SessionList>> {
         let request = request.clone();
-        Box::pin(async move { self.core.sessions_page(&request).await })
+        // The app-state list owns its own cache-first paint (`apply_cached`)
+        // before this read, so it must see a real Host failure: the public
+        // `sessions_page` offline fallback would turn it into a synthetic
+        // `source: "cache"` success that keeps `showing_cached` set without an
+        // error, which the list policy read as a permanent "connecting" state.
+        Box::pin(async move { self.core.sessions_page_remote(&request).await })
     }
 
     fn cached_sessions(&self, host_id: &str) -> BoxFuture<'_, CoreResult<Vec<SessionSummary>>> {
@@ -1060,6 +1071,13 @@ impl CoreBackend for LiveCoreBackend {
     fn cloud_directory(&self) -> BoxFuture<'_, CoreResult<Vec<CloudDirectoryHostEntry>>> {
         Box::pin(async move {
             let hosts = self.core.account_hosts().await?;
+            // The directory is the authoritative route source, so this one read
+            // also reconciles the active profile's Access route: a Host that
+            // migrated nodes retires its stale WebSocket, resets its backoff and
+            // dials the new route in the background. This is a best-effort side
+            // effect of a successful directory read; a local config failure must
+            // not turn a valid directory answer into a failed read.
+            let _ = self.core.reconcile_directory_routes(&hosts).await;
             let names: Vec<(String, String)> = hosts
                 .iter()
                 .filter(|host| !host.display_name.trim().is_empty())

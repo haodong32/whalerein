@@ -43,7 +43,38 @@ impl Core {
     /// workspace summaries; Core forwards the opaque cursor unchanged and
     /// persists the returned page. Callers that need a complete inventory use
     /// [`Core::list_all_sessions`], which owns the drain policy.
+    ///
+    /// This public projection keeps the documented CLI contract: when the Host
+    /// cannot answer a first page, the cached filtered inventory is served with
+    /// `source: "cache"` instead of the transport error (see
+    /// `docs/architecture/cli.md`). State-machine callers that paint cached rows
+    /// themselves must use the crate-private `sessions_page_remote` so a real
+    /// failure surfaces instead of a synthetic cache success.
     pub async fn sessions_page(&self, request: &SessionListRequest) -> CoreResult<SessionList> {
+        match self.sessions_page_remote(request).await {
+            Err(error) if request.cursor.is_none() && session_inventory_unavailable(&error) => {
+                self.cached_session_inventory(request, error)
+            }
+            result => result,
+        }
+    }
+
+    /// Request exactly one page of the unified session list, with no offline
+    /// cache fallback.
+    ///
+    /// A Host that cannot answer a first page reports its transport failure.
+    /// The app-state session list uses this read because it has already painted
+    /// its cached rows ([`crate::app_state::stores::SessionListStore::apply_cached`])
+    /// and must keep that content while surfacing the refresh failure, instead
+    /// of showing a fake cache success whose `showing_cached` flag outlives the
+    /// error and can trap the list in a permanent "connecting" state.
+    ///
+    /// Scope authorization is enforced here (before any I/O) for both entry
+    /// points; its failures are never treated as a cache-fallback condition.
+    pub(crate) async fn sessions_page_remote(
+        &self,
+        request: &SessionListRequest,
+    ) -> CoreResult<SessionList> {
         self.ensure_authorized_host(&request.host_id)?;
         let host_id = request.host_id.as_str();
         let cursor = request
@@ -60,16 +91,11 @@ impl Core {
         if instance_id.is_some() {
             // A named Agent is a routed-source selector. A peer without the
             // routed contract cannot answer it; aggregate listing stays a base
-            // operation that every peer serves. An unreachable Host still
-            // serves its cached filtered inventory for a first page, matching
-            // the base listing fallback.
-            if let Err(error) = self.ensure_routing_version(&request.host_id).await {
-                return if cursor.is_none() && session_inventory_unavailable(&error) {
-                    self.cached_session_inventory(request, error)
-                } else {
-                    Err(error)
-                };
-            }
+            // operation that every peer serves. The public projection above
+            // still degrades an unreachable first page to its cached filtered
+            // inventory, matching the base listing fallback; this strict read
+            // reports the failure.
+            self.ensure_routing_version(&request.host_id).await?;
         }
         let query = request.query.trim();
         let cwd = request
@@ -157,9 +183,6 @@ impl Core {
                     )?;
                 }
                 Ok(page)
-            }
-            Err(error) if cursor.is_none() && session_inventory_unavailable(&error) => {
-                self.cached_session_inventory(request, error)
             }
             Err(error) => Err(error),
         }

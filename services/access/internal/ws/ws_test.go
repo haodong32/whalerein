@@ -887,13 +887,20 @@ func TestDeviceHandshakeAutoSubscribesBoundHostChannels(t *testing.T) {
 	if resp == nil || resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("status = %v, want 403", resp)
 	}
-	// Authorized host_id auto-subscribes all 7 fixed channels immediately without SUBSCRIBE frames,
-	// and bound Device presence transitions route directly to the Host without SUBSCRIBE frames.
+	// Authorized host_id auto-subscribes all fixed channels immediately without
+	// SUBSCRIBE frames, and bound Device presence transitions route directly to
+	// the Host without SUBSCRIBE frames.
 	server.SetHostDeviceGrants(fakeHostGrants{active: map[string]bool{"h/d": true}})
 	host := dial(t, wsURL, "host:h:host-credential")
 	waitConnections(t, server, 1)
 	conn := dial(t, wsURL+"?host_id=h", "device-token")
 	waitConnections(t, server, 2)
+	// A bound Device learns the Host's current presence at registration instead
+	// of inferring it from its own Access subscription.
+	snapshot := readFrame(t, conn, TypeDeliver)
+	if snapshot.Channel != HostPresenceChannel("h") || len(snapshot.Body) != 1 || snapshot.Body[0] != 1 {
+		t.Fatalf("host presence snapshot = %+v", snapshot)
+	}
 	server.Registry().publish(DeviceEventChannel("h", "d"), []byte("hello"), "", true, time.Time{})
 	delivered := readFrame(t, conn, TypeDeliver)
 	if delivered.Channel != DeviceEventChannel("h", "d") || string(delivered.Body) != "hello" {

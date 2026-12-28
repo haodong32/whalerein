@@ -43,6 +43,12 @@ type Config struct {
 
 // Defaults for the transport.
 const (
+	// HostOnlineHeader carries the bound Host's presence ("1" online, "0"
+	// offline) on the 101 Switching Protocols response for a bound Device
+	// handshake. Reading it from the upgrade response lets the client project
+	// an offline Hub before its first frame arrives, avoiding a transient
+	// "connected" flash between upgrade and the sequenced presence snapshot.
+	HostOnlineHeader                  = "X-WhaleRein-Host-Online"
 	DefaultPingInterval               = 20 * time.Second
 	DefaultIdleTimeout                = 60 * time.Second
 	DefaultMaxConnectionsPerIP        = 32
@@ -212,6 +218,17 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		s.releaseIP(remote)
 		http.Error(w, "too many connections for this principal", http.StatusTooManyRequests)
 		return
+	}
+	// Carry the bound Host's current presence on the 101 response so the client
+	// knows before reading its first frame whether the Hub is already offline.
+	// conn.run still pushes the sequenced presence snapshot after registration
+	// to close any transition that races the upgrade itself.
+	if principal.Kind == KindDevice && principal.HostID != "" {
+		if s.registry.HostOnline(principal.HostID) {
+			w.Header().Set(HostOnlineHeader, "1")
+		} else {
+			w.Header().Set(HostOnlineHeader, "0")
+		}
 	}
 	// Authentication is a bearer header, so a browser origin never grants
 	// authority and a permissive origin check is safe. Do not reuse this

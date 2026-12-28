@@ -62,11 +62,17 @@ impl ConnectionState {
             (self, next),
             (Self::Disconnected, Self::Connecting)
                 | (Self::Connecting, Self::Connected)
+                // A connection attempt that never subscribed still ends in a
+                // reconnect, not in a silent Connecting state.
+                | (Self::Connecting, Self::Reconnecting)
                 | (Self::Connected, Self::Reconnecting)
                 | (Self::Reconnecting, Self::Connecting)
                 | (Self::Reconnecting, Self::Connected)
                 | (Self::Offline, Self::Connecting)
                 | (Self::Offline, Self::Reconnecting)
+                // Hub presence can come back while the relay stayed subscribed:
+                // a projected Offline recovers to Connected without reconnecting.
+                | (Self::Offline, Self::Connected)
         )
     }
 }
@@ -578,7 +584,11 @@ mod tests {
         assert!(Connecting.can_transition(Connected));
         assert!(Connected.can_transition(Reconnecting));
         assert!(Reconnecting.can_transition(Connecting));
+        assert!(Connecting.can_transition(Reconnecting));
         assert!(Connected.can_transition(Offline));
+        // Hub presence recovery projects Offline back to Connected without
+        // tearing down the relay subscription.
+        assert!(Offline.can_transition(Connected));
         assert!(Connected.can_transition(Revoked));
         assert!(!Revoked.can_transition(Connecting));
         assert!(!Disconnected.can_transition(Connected));
@@ -589,12 +599,20 @@ mod tests {
     fn rejects_connection_state_transitions_outside_the_allowed_graph() {
         let runtime = Runtime::new();
         assert_eq!(runtime.state("h"), ConnectionState::Disconnected);
-        runtime.set_state("h", ConnectionState::Connecting).unwrap();
         assert!(matches!(
-            runtime.set_state("h", ConnectionState::Reconnecting),
+            runtime.set_state("h", ConnectionState::Connected),
             Err(CoreError::Internal(_))
         ));
+        runtime.set_state("h", ConnectionState::Connecting).unwrap();
+        // A connection attempt that never subscribed ends in a reconnect.
+        runtime
+            .set_state("h", ConnectionState::Reconnecting)
+            .unwrap();
         runtime.set_state("h", ConnectionState::Connected).unwrap();
+        assert!(matches!(
+            runtime.set_state("h", ConnectionState::Connecting),
+            Err(CoreError::Internal(_))
+        ));
         assert_eq!(runtime.state("h"), ConnectionState::Connected);
     }
 

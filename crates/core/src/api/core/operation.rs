@@ -811,38 +811,74 @@ impl Core {
         .await
     }
 
+    /// One status read with the requested remote checks.
+    ///
+    /// The `/api/v1/client/me` verification and the regional `/v1/hosts` probe
+    /// are independent, so they run concurrently and one read pays a single
+    /// network round trip instead of one per check. The probe gate is decided
+    /// from local state before either starts, and a verification that discovers
+    /// a revoked session discards the probed directory.
     pub(crate) async fn status_report(&self, options: StatusOptions) -> CoreResult<StatusReport> {
         let client = self.client_config();
-        let account_state = match client.service {
-            ClientService::Standalone => AccountState::NotApplicable,
-            ClientService::WhaleReinCloud if self.account_status()?.is_some() => {
-                let signed_out = if options.verify_remote_account {
-                    let remote = tokio::time::timeout(Duration::from_secs(5), async {
-                        self.account_client(false).await?.status().await
-                    })
-                    .await;
-                    matches!(remote, Ok(Err(CoreError::AuthenticationRequired)))
-                } else {
-                    // Verified trap: this `/client/me` call is the only Cloud
-                    // App-session revocation detector in `status()`. A caller
-                    // that skips it must not read the locally retained session
-                    // as proof of admission. The authoritative revocation
-                    // signal for that cache-first path is the `/client/hosts`
-                    // directory read, which maps 401 to
-                    // `AuthenticationRequired` after discarding the session
-                    // (`account/native.rs:1612-1637`) and which the
-                    // controller's Bootstrap performs. This path deliberately
-                    // adds no replacement detector of its own.
-                    false
-                };
-                if signed_out {
-                    self.runtime.disconnect_cloud_session();
-                    AccountState::SignedOut
-                } else {
-                    AccountState::SignedIn
-                }
+        // Whether there is a locally retained Cloud account whose remote
+        // admission can still be checked. Standalone profiles never read it.
+        let retained_cloud_account = matches!(client.service, ClientService::WhaleReinCloud)
+            && self.account_status()?.is_some();
+        // The two remote reads are independent, so decide the probe gate from
+        // local state and start both together. A `/client/me` 401 discovered by
+        // the verification discards the probed directory below, so the
+        // observable result matches the sequential read exactly: signed-out and
+        // revoked profiles report no directory. Starting them sequentially made
+        // one foreground status read pay two RTTs (~250ms each on staging).
+        let locally_signed_out =
+            matches!(client.service, ClientService::WhaleReinCloud) && !retained_cloud_account;
+        // Local admission evidence is read once for the probe gate and re-read
+        // for the projection below, so a revocation landing during the remote
+        // reads is still reported.
+        let local_revocation = self.local_revocation_state()?;
+        let probe_requested = options.probe_hosts
+            && !locally_signed_out
+            && !matches!(local_revocation, Some("revoked" | "revocation_pending"))
+            && self.is_paired();
+        let verify = async {
+            if !(options.verify_remote_account && retained_cloud_account) {
+                // Verified trap: this `/client/me` call is the only Cloud
+                // App-session revocation detector in `status()`. A caller that
+                // skips it must not read the locally retained session as proof
+                // of admission. The authoritative revocation signal for that
+                // cache-first path is the `/client/hosts` directory read, which
+                // maps 401 to `AuthenticationRequired` after discarding the
+                // session (`account/native.rs:1612-1637`) and which the
+                // controller's Bootstrap performs. This path deliberately adds
+                // no replacement detector of its own.
+                return false;
             }
-            ClientService::WhaleReinCloud => AccountState::SignedOut,
+            let remote = tokio::time::timeout(Duration::from_secs(5), async {
+                self.account_client(false).await?.status().await
+            })
+            .await;
+            matches!(remote, Ok(Err(CoreError::AuthenticationRequired)))
+        };
+        let probe = async {
+            if !probe_requested {
+                return None;
+            }
+            tokio::time::timeout(Duration::from_secs(5), self.probe_regional_hosts())
+                .await
+                .ok()
+        };
+        let (signed_out, probe_result) = tokio::join!(verify, probe);
+        let account_state = if matches!(client.service, ClientService::Standalone) {
+            AccountState::NotApplicable
+        } else if retained_cloud_account {
+            if signed_out {
+                self.runtime.disconnect_cloud_session();
+                AccountState::SignedOut
+            } else {
+                AccountState::SignedIn
+            }
+        } else {
+            AccountState::SignedOut
         };
         // A durable remote sign-out is retried only by a network-capable read.
         // A local read (cache-first Bootstrap Phase 1) must not perform network
@@ -875,10 +911,8 @@ impl Core {
                 DeviceAccess::Unavailable
             }
             _ => {
-                match tokio::time::timeout(Duration::from_secs(5), self.probe_regional_hosts())
-                    .await
-                {
-                    Ok(Ok(hosts)) => {
+                match probe_result {
+                    Some(Ok(hosts)) => {
                         let default_host_present = default_host
                             .as_ref()
                             .is_none_or(|target| hosts.iter().any(|host| host.host_id == *target));
@@ -891,7 +925,7 @@ impl Core {
                             DeviceAccess::Unavailable
                         }
                     }
-                    Ok(Err(error))
+                    Some(Err(error))
                         if matches!(account_state, AccountState::NotApplicable)
                             && (matches!(
                                 error,
@@ -1076,6 +1110,8 @@ mod tests {
     enum AccountSeed {
         /// A retained verified session whose `/client/me` check succeeds.
         SignedIn,
+        /// [`AccountSeed::SignedIn`] plus a pending push-registration journal.
+        SignedInWithPendingPush,
         /// No retained session and no durable sign-out.
         SignedOut,
         /// No retained session, plus one queued remote sign-out to retry.
@@ -1089,6 +1125,33 @@ mod tests {
         me: AtomicUsize,
         /// `POST /api/v1/client/sessions/{id}/revoke` retries.
         sign_out_retries: AtomicUsize,
+        /// Optional deterministic overlap proof for the concurrent status read.
+        overlap: OverlapProbe,
+        /// Optional hold on the push-registration `PUT`.
+        push: PushHold,
+    }
+
+    /// Two-party in-flight proof for the concurrent status read.
+    ///
+    /// When armed, the fixture's `/api/v1/client/me` handler refuses to answer
+    /// until the regional directory handler has already served a request. A
+    /// sequential status read can never satisfy that (it does not issue the
+    /// probe before `/client/me` answers), so the handler observes
+    /// `me_saw_hosts_in_flight == false` instead of waiting forever.
+    #[derive(Default)]
+    struct OverlapProbe {
+        armed: std::sync::atomic::AtomicBool,
+        me_saw_hosts_in_flight: std::sync::atomic::AtomicBool,
+    }
+
+    /// Deterministic hold on the push-registration `PUT`: while armed the
+    /// fixture keeps the round trip in flight until `release` is set, so a test
+    /// can prove a shell read does not wait for the push outbox.
+    #[derive(Default)]
+    struct PushHold {
+        armed: std::sync::atomic::AtomicBool,
+        entered: std::sync::atomic::AtomicBool,
+        release: std::sync::atomic::AtomicBool,
     }
 
     /// A paired Cloud profile whose account API is the only network surface
@@ -1111,9 +1174,31 @@ mod tests {
         let calls = Arc::new(AccountCalls::default());
         let me_counter = Arc::clone(&calls);
         let sign_out_counter = Arc::clone(&calls);
+        let overlap = Arc::clone(&calls);
+        let push_hold = Arc::clone(&calls);
+        let directory_state = Arc::clone(&access.host);
         let (account, ca_pem) = MockServer::start_tls(Arc::new(move |request: MockRequest| {
             if request.path == "/api/v1/client/me" {
                 me_counter.me.fetch_add(1, Ordering::SeqCst);
+                if overlap.overlap.armed.load(Ordering::SeqCst) {
+                    // Hold the verification until the regional probe has
+                    // started: both remote reads must be in flight before
+                    // either response is released.
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    loop {
+                        if directory_state.lock().expect("fake host").hosts_queries > 0 {
+                            overlap
+                                .overlap
+                                .me_saw_hosts_in_flight
+                                .store(true, Ordering::SeqCst);
+                            break;
+                        }
+                        if std::time::Instant::now() >= deadline {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                }
                 let origin = format!("https://{}", request.headers["host"]);
                 return MockResponse::json(
                     200,
@@ -1139,6 +1224,20 @@ mod tests {
                     .sign_out_retries
                     .fetch_add(1, Ordering::SeqCst);
                 return MockResponse::json(200, &json!({"state": "revoked"}));
+            }
+            if request.method == "PUT" && request.path.ends_with("/push-token") {
+                push_hold.push.entered.store(true, Ordering::SeqCst);
+                if push_hold.push.armed.load(Ordering::SeqCst) {
+                    // Hold the round trip open until the test releases it.
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    while !push_hold.push.release.load(Ordering::SeqCst) {
+                        if std::time::Instant::now() >= deadline {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                }
+                return MockResponse::empty(204);
             }
             MockResponse::empty(404)
         }))
@@ -1190,8 +1289,9 @@ mod tests {
                 id: "fixture-workspace".into(),
             },
         };
+        let account_scope = format!("{issuer}\nfixture-subject\nfixture-workspace");
         match seed {
-            AccountSeed::SignedIn => {
+            AccountSeed::SignedIn | AccountSeed::SignedInWithPendingPush => {
                 instance.bind_account(&signed_in.scope()).unwrap();
 
                 let access_origin = access.url().as_str().trim_end_matches('/').to_owned();
@@ -1208,7 +1308,7 @@ mod tests {
                         "renewAfter": now + 3600,
                     }),
                 );
-                let state = json!({
+                let mut state = json!({
                     "active": {
                         "id": "fixture-session-1",
                         "credential": "fixture-credential",
@@ -1233,6 +1333,28 @@ mod tests {
                     "attempt": null,
                     "logouts": [],
                 });
+                if matches!(seed, AccountSeed::SignedInWithPendingPush) {
+                    // A durable registration whose Cloud round trip has not
+                    // settled yet: the shell read must not wait for it.
+                    state["push"] = json!({
+                        "revision": 1,
+                        "registration": {
+                            "platform": "ios",
+                            "bundle_id": "com.whalerein.ios",
+                            "environment": "sandbox",
+                            // Synthetic lowercase-hex fixture; never a real token.
+                            "device_token": "aabbccdd",
+                            "preferences": {
+                                "alerts_enabled": true,
+                                "approvals_enabled": true,
+                                "completion_enabled": false,
+                                "live_activities_enabled": true,
+                            },
+                        },
+                        "registration_pending": true,
+                        "account_scope": account_scope,
+                    });
+                }
                 secrets
                     .save("cloud-app-session", &serde_json::to_vec(&state).unwrap())
                     .unwrap();
@@ -2101,6 +2223,36 @@ mod tests {
         );
     }
 
+    // The remote account verification and the regional directory probe are
+    // independent reads, so both must be in flight before either response is
+    // released: a foreground status read then pays one network RTT, not two.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_status_read_overlaps_the_account_verification_and_the_directory_probe() {
+        let (_directory, core, calls, access, _account) =
+            cloud_shell_fixture(AccountSeed::SignedIn).await;
+        calls.overlap.armed.store(true, Ordering::SeqCst);
+        let report = core.status_report(StatusOptions::default()).await.unwrap();
+        assert!(
+            calls.overlap.me_saw_hosts_in_flight.load(Ordering::SeqCst),
+            "the /v1/hosts probe must already be in flight while /client/me is still waiting"
+        );
+        assert_eq!(
+            calls.me.load(Ordering::SeqCst),
+            1,
+            "the overlap still performs exactly one verification"
+        );
+        assert_eq!(access.host.lock().unwrap().hosts_queries, 1);
+        assert_eq!(
+            report.probed_hosts.expect("probe result").len(),
+            1,
+            "the probed directory is still returned to the shell"
+        );
+        assert!(matches!(
+            report.status.account_state,
+            AccountState::SignedIn
+        ));
+    }
+
     // A skipped probe is reported exactly like an unavailable one and performs
     // no `/v1/hosts` read.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2287,6 +2439,54 @@ mod tests {
             1,
             "status() probes the directory exactly once"
         );
+    }
+
+    // The authoritative shell read is also a push-outbox retry point, but it
+    // must not wait for it: the retry runs in the background, so this snapshot
+    // can still project the pending journal and the next read sees it settled.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_authoritative_shell_load_does_not_wait_for_the_push_outbox() {
+        let (_directory, core, calls, _access, _account) =
+            cloud_shell_fixture(AccountSeed::SignedInWithPendingPush).await;
+        calls.push.armed.store(true, Ordering::SeqCst);
+        let core = Arc::new(core);
+        let backend = crate::app_state::live_backend(Arc::clone(&core));
+
+        let shell = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            backend.load_shell_with(Default::default()),
+        )
+        .await
+        .expect("the shell read must not await the push outbox")
+        .expect("authoritative shell load");
+        assert!(
+            calls.push.entered.load(Ordering::SeqCst),
+            "the push retry is already in flight in the background"
+        );
+        assert!(
+            shell.push.sync_pending,
+            "this snapshot may lag: the journal is still pending until the retry settles"
+        );
+        assert!(!shell.push.registration_ready);
+
+        // Releasing the round trip converges the journal; the next read sees it.
+        calls.push.release.store(true, Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let status = core
+                .push_registration_status()
+                .await
+                .expect("push projection");
+            if status.registration_ready {
+                assert!(!status.sync_pending);
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the background push retry never settled the journal"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
     }
 
     // A signed-out Cloud profile performs no network read at all: no

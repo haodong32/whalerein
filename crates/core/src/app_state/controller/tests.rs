@@ -6050,6 +6050,8 @@ struct BarrierBackend {
     reset_reconnect_error: Option<&'static str>,
     /// Number of `start_host_monitor` calls.
     start_monitor_calls: std::sync::atomic::AtomicUsize,
+    /// Host ids passed to each `start_host_monitor` call, in call order.
+    monitored_host_ids: std::sync::Mutex<Vec<Vec<String>>>,
     /// Hold `start_host_monitor` before it resolves so a test can order the
     /// data branch's failure commit against the control branch's shell load.
     monitor_entered: Option<Arc<tokio::sync::Notify>>,
@@ -6212,6 +6214,7 @@ impl BarrierBackend {
             reset_reconnect_hosts: std::sync::Mutex::new(Vec::new()),
             reset_reconnect_error: None,
             start_monitor_calls: std::sync::atomic::AtomicUsize::new(0),
+            monitored_host_ids: std::sync::Mutex::new(Vec::new()),
             monitor_entered: None,
             monitor_release: None,
             start_monitor_revoked: false,
@@ -6402,13 +6405,17 @@ impl CoreBackend for BarrierBackend {
 
     fn start_host_monitor(
         &self,
-        _host_ids: Vec<String>,
+        host_ids: Vec<String>,
     ) -> crate::app_state::backend::BoxFuture<
         '_,
         crate::api::CoreResult<crate::app_state::backend::HostMonitorSubscription>,
     > {
         self.start_monitor_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.monitored_host_ids
+            .lock()
+            .expect("monitored host ids")
+            .push(host_ids);
         let (connections, changes) = tokio::sync::mpsc::channel(16);
         let (catalog, catalog_changes) = tokio::sync::mpsc::channel(16);
         *self.host_monitor.lock().expect("host monitor channels") = Some(HostMonitorChannels {
@@ -14493,6 +14500,61 @@ async fn resume_restarts_the_monitor_and_reloads_the_current_host() {
             .start_monitor_calls
             .load(std::sync::atomic::Ordering::SeqCst),
         1
+    );
+    assert_eq!(
+        backend
+            .session_page_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+}
+
+// A foreground resume is the data plane, so it monitors only the Host it
+// activates — the same contract as Bootstrap. Monitoring every known Host used
+// to open an empty WebSocket to every hosted-but-offline Host on each
+// foreground entry.
+#[tokio::test]
+async fn resume_monitors_only_the_active_host() {
+    let mut backend = BarrierBackend::new();
+    backend.sessions = Some(cached_page("session-1", "/work"));
+    let backend = Arc::new(backend);
+    let controller = AppController::new(Arc::clone(&backend) as Arc<dyn CoreBackend>);
+    controller.update_state(|state| {
+        state.shell.apply(crate::app_state::backend::ShellStatus {
+            paired: true,
+            signed_in: true,
+            default_host: Some("host-local".into()),
+            hosts: vec![cached_host("host-local"), cached_host("host-away")],
+            ..crate::app_state::backend::ShellStatus::default()
+        });
+    });
+
+    controller
+        .dispatch(AppAction::Resume)
+        .await
+        .expect("resume");
+    wait_until(&controller, |controller| {
+        !all(controller).session_list.rows.is_empty()
+    })
+    .await;
+
+    assert_eq!(
+        backend
+            .monitored_host_ids
+            .lock()
+            .expect("monitored host ids")
+            .as_slice(),
+        &[vec!["host-local".to_owned()]],
+        "a resume must monitor only the Host it activates"
+    );
+    // The offline Host is never touched by the resume data plane.
+    assert_eq!(
+        backend
+            .reset_reconnect_hosts
+            .lock()
+            .expect("reset reconnect hosts")
+            .as_slice(),
+        &["host-local".to_owned()]
     );
     assert_eq!(
         backend

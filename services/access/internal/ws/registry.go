@@ -227,7 +227,52 @@ func deviceFixedChannels(hostID, deviceID string) []string {
 		DeviceStateChannel(hostID, deviceID),
 		DeviceHeartbeatAckChannel(hostID, deviceID),
 		"host/" + hostID + "/device/" + deviceID + "/live",
+		// The bound Host's presence feed lets a Device tell "my WebSocket to
+		// Access is up" (relay) from "the Hub itself is online" without a
+		// separate SUBSCRIBE round trip. Access still delivers the current
+		// state once at registration (sendHostPresenceSnapshot), so the
+		// subscription alone is never mistaken for a liveness claim.
+		HostPresenceChannel(hostID),
 	}
+}
+
+// sendHostPresenceSnapshot delivers the current Host presence state to one
+// just-registered bound Device connection. Access auto-subscribes the fixed
+// device channels at the handshake, but a subscription carries no state by
+// itself: without this snapshot the client would have to treat "subscribed"
+// as "Host online" until the next transition, which is exactly the two-hop
+// confusion this channel exists to remove.
+//
+// The snapshot is ordered through the Host's presence sequencer, the same one
+// connect/disconnect transitions use, so a concurrent Host transition can
+// never be overtaken by a stale snapshot. A duplicate state byte is harmless.
+func (r *Registry) sendHostPresenceSnapshot(conn *Conn) {
+	hostID := conn.principal.HostID
+	if hostID == "" {
+		return
+	}
+	principal := Principal{Kind: KindHost, HostID: hostID}
+	seq, key := r.acquirePresenceSeq(presenceKey(principal))
+	defer r.releasePresenceSeq(seq, key)
+
+	r.mu.RLock()
+	online := r.liveLocked(principal)
+	fence := r.fences[principalKey(conn.principal)]
+	r.mu.RUnlock()
+
+	body := []byte{0}
+	if online {
+		body = []byte{1}
+	}
+	conn.deliver(
+		fence,
+		HostPresenceChannel(hostID),
+		body,
+		"",
+		true,
+		time.Now().Add(30*time.Second),
+		0,
+	)
 }
 
 // onlineLocked reports whether the principal already had a presence-effective
