@@ -227,6 +227,22 @@ enum SettingsBucketFixtures {
         )
     }
 
+    /// A diagnostics model whose initial load is held open for the snapshot
+    /// window. `DiagnosticsView`'s own `.task` flips the model to `.loading`
+    /// and then awaits the capture; this Debug seam keeps that await pending
+    /// so the committed `idle-loading` golden is always the spinner frame
+    /// instead of racing the asynchronous Core capture. The sheet's teardown
+    /// cancels the sleep, so no task outlives the render.
+    @MainActor
+    static func diagnosticsLoadingModel() -> DiagnosticsModel {
+        let model = diagnosticsModel(bridge: nil)
+        model.captureOverride = { _ in
+            try await Task.sleep(for: .seconds(60))
+            throw ShellError(.unavailable)
+        }
+        return model
+    }
+
     static func cloudModel(
         bridge: AppStateBridge,
         account: CloudAccountProfile?,

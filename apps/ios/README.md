@@ -705,19 +705,22 @@ sample of the refreshed frames against their generated `.diff.png` images
 (root, onboarding, sessions, conversation, composer, rich content and
 settings) shows the drift is text antialiasing, Liquid-Glass material and
 dark-mode background-gradient rendering — no screen, sheet or component moved
-or changed layout. The full verify after the refresh reports **310 cases, 309
-passed / 1 failed**: the only failure is `diagnostics/idle-loading`, whose
-fixture renders with `settle: .none` and so races the diagnostics sheet's
-asynchronous load — a full-plan run can capture the "Loading" spinner instead
-of the loaded frame. Its refreshed baseline passed one full verify and two
-isolated `--only Bucket07DiagnosticsSnapshots` verifies but flaked to the
-spinner in two other full verifies, so no single PNG is stable for that frame;
-that baseline was reverted and stays unrefreshed until a pre-load seam pins it.
+or changed layout. The full verify reports **310 cases, 310 passed** in two
+consecutive runs; the isolated `--only Bucket07DiagnosticsSnapshots` suite also
+passed twice (2/2). `diagnostics/idle-loading` is pinned by a Debug-only
+`DiagnosticsModel.captureOverride` seam used by
+`SettingsBucketFixtures.diagnosticsLoadingModel()`: the sheet's own `.task`
+starts the load and the seam holds it open, so the committed PNG is the
+"Loading" spinner frame every run instead of racing the asynchronous capture.
+The seam compiles out of Release, so the production bridge path is unchanged.
 `pending-queue-edit` expands its medium sheet during capture, but its refreshed
-baseline is the expanded frame and passed both full verifies. The record
-rewrote 80 baselines: 79 stay in the tree, the reverted `idle-loading` PNG does
-not, and every other baseline is byte-identical. `diagnostics/loaded` remains a
-documented gap for the same live-revision reason and is not snapshotted.
+baseline is the expanded frame and passed both full verifies. The refresh
+record rewrote 80 baselines: the 79 toolchain-refreshed PNGs plus the
+re-recorded, now-stable `idle-loading` frame; the bucket's `diagnostics/failed`
+re-recorded byte-identical and no baseline outside `07-settings` changed.
+`diagnostics/loaded` remains a documented gap because it renders the capture's
+live `source:<fingerprint>` core revision and is not snapshotted until a
+Core-revision injection seam exists.
 
 References live under
 `apps/ios/WhaleReinSnapshotTests/__Snapshots__/<bucket>/<kind>/<component>/<state>__<variant>.png`
