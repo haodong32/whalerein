@@ -39,21 +39,27 @@ pub fn summarize_tool_arguments(name: &str, args: Option<&Value>) -> Option<Stri
             .get("pattern")
             .and_then(Value::as_str)
             .or_else(|| obj.get("query").and_then(Value::as_str)),
-        name if name == "mcptoolcall" || name.starts_with("mcp:") => [
-            "description",
-            "query",
-            "pattern",
-            "path",
-            "file_path",
-            "title",
-            "name",
-        ]
-        .into_iter()
-        .find_map(|key| {
-            obj.get(key)
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-        }),
+        name if name == "mcptoolcall"
+            || name.starts_with("mcp:")
+            || name == "dynamictoolcall"
+            || name.starts_with("dynamic:") =>
+        {
+            [
+                "description",
+                "query",
+                "pattern",
+                "path",
+                "file_path",
+                "title",
+                "name",
+            ]
+            .into_iter()
+            .find_map(|key| {
+                obj.get(key)
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+            })
+        }
         _ => None,
     }?;
     sanitize_single_line_summary(candidate)
@@ -166,6 +172,24 @@ mod tests {
             )
             .as_deref(),
             Some("tool_summary")
+        );
+        // Dynamic tools share the MCP allowlist so their arguments are
+        // summarized with the same bounded, keyed policy.
+        assert_eq!(
+            summarize_tool_arguments(
+                "dynamic:workspace.read",
+                Some(&serde_json::json!({ "path": "src/main.rs", "body": "not allowlisted" }))
+            )
+            .as_deref(),
+            Some("src/main.rs")
+        );
+        assert_eq!(
+            summarize_tool_arguments(
+                "dynamictoolcall",
+                Some(&serde_json::json!({ "name": "lookup", "payload": "not allowlisted" }))
+            )
+            .as_deref(),
+            Some("lookup")
         );
         assert_eq!(
             summarize_tool_arguments(

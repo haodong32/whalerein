@@ -725,12 +725,14 @@ the private Host state directory.
   visible promptly. That steady-state adapter cost is a deliberate product/ops
   trade-off; a slower pending cadence or bounded backoff can be layered on
   without changing transition semantics.
-- **Codex advertises `tool_activity` for a subset.** The adapter sets
-  `SourceFeatures.tool_activity = true` while mapping only
-  `commandExecution`; `fileChange`, `mcpToolCall`, `webSearch` and other
-  documented Codex item types are dropped from history and live updates. See
-  [Codex App Server adapter](../codex-app-server.md#item-mapping-supported-subset)
-  for the pinned item shapes and the follow-up.
+- **Codex `tool_activity` covers the mapped tool items.** The adapter sets
+  `SourceFeatures.tool_activity = true` for `commandExecution`, `fileChange`,
+  `mcpToolCall`, `webSearch`, `dynamicToolCall`, `collabAgentToolCall`,
+  `imageView` and `imageGeneration`. Review-mode and context-compaction items
+  project as notices, and `hookPrompt` fragments plus dynamic-tool image
+  outputs are deliberately unprojected prompt plumbing. See
+  [Codex App Server adapter](../codex-app-server.md#item-mapping)
+  for the pinned item shapes.
 - **Remote alerts are Cloud-only.** Standalone Hosts have no official push
   channel; session-alert detection and owner push registration run only against
   a Cloud account.
