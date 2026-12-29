@@ -190,7 +190,11 @@ struct SessionListStateSection: View {
 
     private var noEnabledAgentsState: some View {
         ContentUnavailableView {
-            Label(L10nKey.sessionsNoAgentsTitle.key, systemImage: "cpu")
+            Label {
+                Text(L10nKey.sessionsNoAgentsTitle.key)
+            } icon: {
+                WhaleReinMarkView(size: 48)
+            }
         } description: {
             Text(L10nKey.sessionsNoAgentsDetail.key)
         } actions: {
