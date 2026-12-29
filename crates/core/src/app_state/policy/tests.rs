@@ -1304,6 +1304,7 @@ fn create_agent(id: &str) -> SessionListAgentSummary {
         name: id.to_owned(),
         origin: Some("dsh".to_owned()),
         is_online: true,
+        availability: crate::app_state::snapshot::AgentAvailability::Online,
         needs_confirmation_count: 0,
     }
 }
@@ -1402,6 +1403,11 @@ fn agent_with(id: &str, online: bool, needs_confirmation: u32) -> SessionListAge
         name: id.to_uppercase(),
         origin: Some("dsh".to_owned()),
         is_online: online,
+        availability: if online {
+            crate::app_state::snapshot::AgentAvailability::Online
+        } else {
+            crate::app_state::snapshot::AgentAvailability::Offline
+        },
         needs_confirmation_count: needs_confirmation,
     }
 }
@@ -1738,8 +1744,9 @@ fn connection_presentation_table() {
         }
     );
 
-    // A reachable Host whose checked Agents are all offline names the only
-    // Agent, and stays anonymous when several are offline.
+    // A reachable Hub stays Healthy even when its Agents are offline; per-Agent
+    // availability is surfaced in the Agents status list instead of making the
+    // computer look disconnected.
     assert_eq!(
         session_connection_presentation(
             Some(&connected),
@@ -1748,8 +1755,8 @@ fn connection_presentation_table() {
             false,
             std::slice::from_ref(&offline),
         ),
-        Badge::AgentOffline {
-            name: Some("CODEX".to_owned())
+        Badge::Healthy {
+            agent_count: Some(0)
         }
     );
     assert_eq!(
@@ -1760,7 +1767,9 @@ fn connection_presentation_table() {
             false,
             &[offline.clone(), agent_with("other", false, 0)],
         ),
-        Badge::AgentOffline { name: None }
+        Badge::Healthy {
+            agent_count: Some(0)
+        }
     );
 
     // A loaded inventory with no Agent rows is a real, zero-Agent report.

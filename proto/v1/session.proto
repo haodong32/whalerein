@@ -488,8 +488,12 @@ enum SourceAvailability {
   SOURCE_AVAILABILITY_UNSPECIFIED = 0;
   SOURCE_ONLINE = 1;
   SOURCE_OFFLINE = 2;
-  // Reachable but the last inventory was incomplete or a fence advanced.
+  // Legacy: reachable with an incomplete directory backfill; treated as online.
   SOURCE_STALE = 3;
+  // Enabled but needs attention on the Host (for example a conflict or setup issue).
+  SOURCE_AVAILABILITY_UNAVAILABLE = 4;
+  // Registered on the Host but not enabled for remote control (metadata only).
+  SOURCE_AVAILABILITY_DISABLED = 5;
 }
 
 message SourceInstance {

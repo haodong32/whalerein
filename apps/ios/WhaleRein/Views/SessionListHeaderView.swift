@@ -11,12 +11,15 @@ import WhaleReinMobile
 /// header so those controls stay tight under the large navigation title.
 struct SessionListHeaderSection: View {
     let hasHost: Bool
+    let hostName: String?
     let hostPresentation: SessionConnectionPresentation
+    let agents: [SessionListAgentSummary]
     let chips: [SessionAgentChipView]
     let showsAgentChips: Bool
     let showsModePicker: Bool
     let viewMode: Binding<SessionListView.ViewMode>
     let onSelectAgent: (SessionAgentChipView) -> Void
+    @State private var showsAgentsSheet = false
 
     @ViewBuilder
     var body: some View {
@@ -39,18 +42,24 @@ struct SessionListHeaderSection: View {
         }
     }
 
-    /// Connection badge for the selected Host. The loaded list owns the
-    /// projected badge; while Core still lists another Host the caller passes
-    /// the opening state instead of guessing.
+    /// Connection badge for the selected Hub plus a compact Agents status pill.
     private var hostStatusStrip: some View {
         HStack(spacing: 8) {
             ConnectionStatusIndicator(presentation: hostPresentation, style: .full)
             Spacer(minLength: 0)
+            if !agents.isEmpty {
+                SessionAgentsSummaryPill(agents: agents) {
+                    showsAgentsSheet = true
+                }
+            }
         }
         .padding(.horizontal, 4)
         .padding(.vertical, 2)
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityIdentifier("sessions.hostStatus")
+        .sheet(isPresented: $showsAgentsSheet) {
+            HostAgentsSheetView(hostName: hostName, agents: agents)
+        }
     }
 
     private var modePicker: some View {
@@ -61,6 +70,76 @@ struct SessionListHeaderSection: View {
         .pickerStyle(.segmented)
         .labelsHidden()
         .accessibilityIdentifier("sessions.modePicker")
+    }
+}
+
+/// Compact Agents status summary pill on the right of the Hub status strip.
+private struct SessionAgentsSummaryPill: View {
+    let agents: [SessionListAgentSummary]
+    let onTap: () -> Void
+
+    var body: some View {
+        Button(action: onTap) {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 6, height: 6)
+                    .accessibilityHidden(true)
+                Text(verbatim: label)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(Color(.secondarySystemFill), in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("sessions.agentsPill")
+    }
+
+    private var enabledAgents: [SessionListAgentSummary] {
+        agents.filter { $0.availability != .disabled }
+    }
+
+    private var onlineCount: Int {
+        enabledAgents.filter(\.isOnline).count
+    }
+
+    private var hasUnavailable: Bool {
+        enabledAgents.contains { $0.availability == .unavailable }
+    }
+
+    private var dotColor: Color {
+        if hasUnavailable {
+            return .orange
+        }
+        if !enabledAgents.isEmpty && onlineCount == enabledAgents.count {
+            return .green
+        }
+        if onlineCount > 0 {
+            return .orange
+        }
+        return Color(.tertiaryLabel)
+    }
+
+    private var label: String {
+        if onlineCount == agents.count {
+            return String.localizedStringWithFormat(
+                NSLocalizedString(L10nKey.sessionsAgentsPillCount.rawValue, comment: ""),
+                Int64(agents.count)
+            )
+        }
+        return String.localizedStringWithFormat(
+            NSLocalizedString(L10nKey.sessionsAgentsPillReady.rawValue, comment: ""),
+            Int64(onlineCount),
+            Int64(agents.count)
+        )
     }
 }
 

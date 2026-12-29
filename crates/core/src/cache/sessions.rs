@@ -126,8 +126,20 @@ impl Cache {
             normalized.push(session);
         }
         let sealed = self.sealed_sessions(host_id, &normalized)?;
+        let host_baseline: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(seen_updated_at_unix_ms), 0)
+             FROM sessions
+             WHERE host_id = ?1 AND seen_updated_at_unix_ms > 0",
+            params![host_id],
+            |row| row.get(0),
+        )?;
         let now = crate::util::now_unix_ms();
         for (id, agent_id, body, session_updated_at) in sealed {
+            let initial_seen_at = if host_baseline > 0 && session_updated_at > host_baseline {
+                host_baseline
+            } else {
+                session_updated_at
+            };
             tx.execute(
                 "INSERT INTO sessions(host_id, session_id, summary, complete, source, updated_at_unix_ms, seen_updated_at_unix_ms, agent_id)
                  VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
@@ -144,7 +156,7 @@ impl Cache {
                     complete as i64,
                     source,
                     now,
-                    session_updated_at,
+                    initial_seen_at,
                     agent_id
                 ],
             )?;
@@ -240,6 +252,7 @@ impl Cache {
                 }
             }
         }
+        let host_baseline = previous_seen.values().copied().max().unwrap_or(0);
         let now = crate::util::now_unix_ms();
         for (id, agent_id, body, session_updated_at) in sealed {
             if !agent_id.is_empty()
@@ -252,11 +265,16 @@ impl Cache {
                     params![host_id, id],
                 )?;
             }
+            let initial_seen_at = if host_baseline > 0 && session_updated_at > host_baseline {
+                host_baseline
+            } else {
+                session_updated_at
+            };
             let seen_at = previous_seen
                 .get(&id)
                 .copied()
                 .filter(|seen| *seen > 0)
-                .unwrap_or(session_updated_at);
+                .unwrap_or(initial_seen_at);
             tx.execute(
                 "INSERT OR REPLACE INTO sessions(host_id, session_id, summary, complete, source, updated_at_unix_ms, seen_updated_at_unix_ms, agent_id)
                  VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",

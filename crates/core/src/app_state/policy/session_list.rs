@@ -176,19 +176,25 @@ pub(crate) fn project_agent_chips(
     agent_filter: Option<&str>,
     is_multi_agent: bool,
 ) -> Vec<SessionAgentChipView> {
-    if !is_multi_agent || agents.is_empty() {
+    let enabled: Vec<&SessionListAgentSummary> = agents
+        .iter()
+        .filter(|agent| {
+            agent.availability != crate::app_state::snapshot::AgentAvailability::Disabled
+        })
+        .collect();
+    if !is_multi_agent || enabled.is_empty() {
         return Vec::new();
     }
-    let mut chips = Vec::with_capacity(agents.len() + 1);
+    let mut chips = Vec::with_capacity(enabled.len() + 1);
     chips.push(SessionAgentChipView {
         id: AGENT_CHIP_ALL_ID.to_owned(),
         title: None,
-        is_online: agents.iter().any(|agent| agent.is_online),
+        is_online: enabled.iter().any(|agent| agent.is_online),
         needs_attention: false,
         is_selected: agent_filter.is_none(),
         is_all: true,
     });
-    chips.extend(agents.iter().map(|agent| SessionAgentChipView {
+    chips.extend(enabled.into_iter().map(|agent| SessionAgentChipView {
         id: agent.agent_id.clone(),
         title: Some(agent.name.clone()),
         is_online: agent.is_online,
@@ -383,15 +389,14 @@ pub(crate) fn session_connection_presentation(
     let inventory = inventory_loaded.then_some(agents);
     match reachability {
         HostReachability::Connected => {
+            // The session-list header badge reports Hub connectivity only.
+            // Per-Agent online/offline/unavailable/disabled states live in the
+            // Agents status list so an offline or disabled Agent never makes
+            // a connected computer look offline.
             let Some(agents) = inventory else {
                 return SessionConnectionPresentation::Healthy { agent_count: None };
             };
             let online = agents.iter().filter(|agent| agent.is_online).count() as u32;
-            if !agents.is_empty() && online == 0 {
-                return SessionConnectionPresentation::AgentOffline {
-                    name: (agents.len() == 1).then(|| agents[0].name.clone()),
-                };
-            }
             SessionConnectionPresentation::Healthy {
                 agent_count: Some(online),
             }

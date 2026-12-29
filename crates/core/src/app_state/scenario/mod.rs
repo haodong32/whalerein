@@ -143,6 +143,7 @@ impl AppController {
                         name: "DSH".to_owned(),
                         origin: Some("dsh".to_owned()),
                         is_online: true,
+                        availability: crate::app_state::snapshot::AgentAvailability::Online,
                         needs_confirmation_count: 0,
                     });
                 }

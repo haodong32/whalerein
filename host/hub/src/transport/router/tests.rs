@@ -10634,7 +10634,7 @@ async fn source_catalog_generation_advances_for_each_checked_set_and_incarnation
         router: &HostRouter,
         device: &mut Device,
         request_id: &str,
-    ) -> (u64, Vec<String>) {
+    ) -> (u64, Vec<whalerein_proto::SourceInstance>) {
         let response = query(
             router,
             device,
@@ -10649,15 +10649,16 @@ async fn source_catalog_generation_advances_for_each_checked_set_and_incarnation
         let response_payload::Payload::SourceCatalog(catalog) = response.payload.unwrap() else {
             panic!("expected a source catalog");
         };
-        (
-            catalog.visibility_generation,
-            catalog
-                .instances
-                .into_iter()
-                .map(|instance| instance.agent_id)
-                .collect(),
-        )
+        (catalog.visibility_generation, catalog.instances)
     }
+
+    let checked_ids = |instances: &[whalerein_proto::SourceInstance]| -> Vec<String> {
+        instances
+            .iter()
+            .filter(|instance| instance.checked)
+            .map(|instance| instance.agent_id.clone())
+            .collect()
+    };
 
     let (hub, router, mut device) = fixture().await;
     let adapter = Arc::new(SyntheticAdapter::new(vec![
@@ -10679,17 +10680,28 @@ async fn source_catalog_generation_advances_for_each_checked_set_and_incarnation
     establish(&router, &mut device).await;
 
     let (mut generation, instances) = catalog(&router, &mut device, "q-order-init").await;
-    assert_eq!(instances.len(), 2);
+    assert_eq!(checked_ids(&instances).len(), 2);
 
     // Advance A well past B's initial generation, then change B. A higher
     // sibling generation must not mask B's independent checked-set change.
+    // Disabled agents remain visible as metadata-only entries with zero sessions.
     hub.set_checked(&agent_a, false).unwrap();
     let (next, instances) = catalog(&router, &mut device, "q-order-a-off").await;
     assert!(
         next > generation,
         "unchecking A must advance the catalog generation: {generation} -> {next}"
     );
-    assert_eq!(instances, vec![agent_b.clone()]);
+    assert_eq!(checked_ids(&instances), vec![agent_b.clone()]);
+    let disabled_a = instances
+        .iter()
+        .find(|instance| instance.agent_id == agent_a)
+        .expect("disabled A metadata");
+    assert!(!disabled_a.checked);
+    assert_eq!(
+        disabled_a.availability,
+        whalerein_proto::SourceAvailability::Disabled as i32
+    );
+    assert_eq!(disabled_a.sessions, 0);
     generation = next;
 
     hub.set_checked(&agent_a, true).unwrap();
@@ -10698,7 +10710,7 @@ async fn source_catalog_generation_advances_for_each_checked_set_and_incarnation
         next > generation,
         "checking A must advance the catalog generation: {generation} -> {next}"
     );
-    assert_eq!(instances.len(), 2);
+    assert_eq!(checked_ids(&instances).len(), 2);
     generation = next;
 
     hub.set_checked(&agent_b, false).unwrap();
@@ -10707,7 +10719,7 @@ async fn source_catalog_generation_advances_for_each_checked_set_and_incarnation
         next > generation,
         "unchecking B must advance the catalog generation even when A is newer: {generation} -> {next}"
     );
-    assert_eq!(instances, vec![agent_a.clone()]);
+    assert_eq!(checked_ids(&instances), vec![agent_a.clone()]);
     generation = next;
 
     hub.set_checked(&agent_b, true).unwrap();

@@ -283,6 +283,7 @@ final class ShellLaunchCoordinator {
                hostId: host.hostId,
                lastSession: bridge.shell?.lastSession
            ) {
+            runtime.didBootstrap = true
             runtime.openConversation(
                 hostId: host.hostId,
                 sessionId: landed.sessionId,

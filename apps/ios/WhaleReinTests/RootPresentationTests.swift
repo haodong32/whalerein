@@ -299,6 +299,53 @@ struct RootPresentationTests {
         #expect(runtime.rootState == .ready)
     }
 
+    @Test("exiting a launch-opened session keeps it closed across subsequent bootstrap calls")
+    func exitingLaunchOpenedSessionDoesNotReopen() async throws {
+        let (runtime, directory) = try makePatrolRuntime()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await runtime.launchRestore()
+
+        #expect(runtime.conversation != nil)
+        #expect(runtime.didBootstrap)
+
+        runtime.closeConversation()
+        #expect(runtime.conversation == nil)
+
+        await runtime.bootstrapConversation()
+        #expect(
+            runtime.conversation == nil,
+            "closing a launch-opened session must not re-open it on a subsequent bootstrap"
+        )
+
+        let launchSource = try Self.appSource("App/ShellLaunchCoordinator.swift")
+        let landingStart = try #require(launchSource.range(of: "private func finishPairedLanding("))
+        let openCall = try #require(
+            launchSource.range(
+                of: "runtime.openConversation(",
+                range: landingStart.lowerBound..<launchSource.endIndex
+            )
+        )
+        let landingBlock = launchSource[landingStart.lowerBound..<openCall.upperBound]
+        #expect(
+            landingBlock.contains("runtime.didBootstrap = true"),
+            "Policy A launch landing must mark didBootstrap before opening the session"
+        )
+
+        let listSource = try Self.appSource("Views/SessionListView.swift")
+        let prepareStart = try #require(listSource.range(of: "private func prepare() async"))
+        let nextFunc = try #require(
+            listSource.range(
+                of: "private func loadCreateSupportIfNeeded(",
+                range: prepareStart.upperBound..<listSource.endIndex
+            )
+        )
+        let prepareBlock = listSource[prepareStart.lowerBound..<nextFunc.lowerBound]
+        #expect(
+            !prepareBlock.contains("selectedId ="),
+            "SessionListView.prepare() must not write selectedId asynchronously"
+        )
+    }
+
     @Test("the upgrade placeholder retry routes to the runtime recovery entry")
     func upgradePlaceholderRetryIsWired() throws {
         let source = try Self.appSource("Views/RootChromeViews.swift")

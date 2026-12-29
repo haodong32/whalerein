@@ -344,8 +344,12 @@ pub enum AgentAvailability {
     Unspecified,
     Online,
     Offline,
-    /// Reachable, but its last inventory was incomplete or a fence advanced.
+    /// Legacy: reachable, but its last inventory was incomplete or a fence advanced.
     Stale,
+    /// Enabled, but needs attention on the Host (conflict or setup issue).
+    Unavailable,
+    /// Registered on the Host, but not enabled for remote control.
+    Disabled,
 }
 
 impl AgentAvailability {
@@ -355,6 +359,8 @@ impl AgentAvailability {
             "online" => Self::Online,
             "offline" => Self::Offline,
             "stale" => Self::Stale,
+            "unavailable" => Self::Unavailable,
+            "disabled" => Self::Disabled,
             _ => Self::Unspecified,
         }
     }
@@ -366,6 +372,8 @@ impl AgentAvailability {
             Self::Online => "online",
             Self::Offline => "offline",
             Self::Stale => "stale",
+            Self::Unavailable => "unavailable",
+            Self::Disabled => "disabled",
         }
     }
 }
@@ -377,6 +385,8 @@ impl From<crate::api::SourceAvailability> for AgentAvailability {
             crate::api::SourceAvailability::Online => Self::Online,
             crate::api::SourceAvailability::Offline => Self::Offline,
             crate::api::SourceAvailability::Stale => Self::Stale,
+            crate::api::SourceAvailability::Unavailable => Self::Unavailable,
+            crate::api::SourceAvailability::Disabled => Self::Disabled,
         }
     }
 }

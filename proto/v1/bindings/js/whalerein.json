@@ -3408,7 +3408,9 @@
                 "SOURCE_AVAILABILITY_UNSPECIFIED": 0,
                 "SOURCE_ONLINE": 1,
                 "SOURCE_OFFLINE": 2,
-                "SOURCE_STALE": 3
+                "SOURCE_STALE": 3,
+                "SOURCE_AVAILABILITY_UNAVAILABLE": 4,
+                "SOURCE_AVAILABILITY_DISABLED": 5
               }
             },
             "SourceInstance": {

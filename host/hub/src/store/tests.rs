@@ -1901,3 +1901,69 @@ fn sessions_needing_confirmation_tracks_active_unresolved_approvals_and_question
         "expired approvals/questions must not report needs_confirmation: {pending:?}"
     );
 }
+
+#[test]
+fn record_session_activity_advances_updated_at_and_sync_never_regresses_it() {
+    let (_dir, store) = store();
+    let public_instance = instance(&store);
+    let generation = store
+        .set_instance_checked(authority(), &public_instance, true, now_unix_ms())
+        .expect("check");
+    let mut initial = session("native-unread");
+    initial.updated_at_unix_ms = 1_000;
+    initial.running = true;
+    store
+        .replace_instance_inventory(authority(), "reg-1", generation, "inc-1", &[initial])
+        .expect("initial sync");
+    let rows = store
+        .sessions_for_instance(authority(), "reg-1")
+        .expect("list");
+    let public_id = rows[0].public_id.clone();
+
+    // Completing a turn updates running=false and advances updated_at monotonically.
+    assert!(store
+        .record_session_activity(authority(), &public_id, false, Some(2_000))
+        .expect("record activity"));
+    let after_end = store
+        .sessions_for_instance(authority(), "reg-1")
+        .expect("list after end");
+    assert!(!after_end[0].running);
+    assert_eq!(after_end[0].updated_at_unix_ms, 2_000);
+
+    // A later adapter inventory crawl carrying an older updated_at must not
+    // regress the monotonic watermark back to the prompt timestamp.
+    let mut stale_crawl = session("native-unread");
+    stale_crawl.updated_at_unix_ms = 1_000;
+    stale_crawl.running = false;
+    store
+        .replace_instance_inventory(authority(), "reg-1", generation, "inc-1", &[stale_crawl])
+        .expect("stale sync");
+    let after_sync = store
+        .sessions_for_instance(authority(), "reg-1")
+        .expect("list after sync");
+    assert_eq!(after_sync[0].updated_at_unix_ms, 2_000);
+
+    // Background attention changes toggle needs_confirmation immediately and
+    // return false on a no-op write.
+    assert!(store
+        .set_session_needs_confirmation(authority(), &public_id, true)
+        .expect("set needs_confirmation true"));
+    assert!(!store
+        .set_session_needs_confirmation(authority(), &public_id, true)
+        .expect("noop needs_confirmation true"));
+    assert!(
+        store
+            .sessions_for_instance(authority(), "reg-1")
+            .expect("list after attention")[0]
+            .needs_confirmation
+    );
+    assert!(store
+        .set_session_needs_confirmation(authority(), &public_id, false)
+        .expect("clear needs_confirmation"));
+    assert!(
+        !store
+            .sessions_for_instance(authority(), "reg-1")
+            .expect("list after clear")[0]
+            .needs_confirmation
+    );
+}

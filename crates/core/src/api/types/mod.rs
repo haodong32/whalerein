@@ -597,8 +597,12 @@ pub enum SourceAvailability {
     Unspecified,
     Online,
     Offline,
-    /// Reachable, but its last inventory was incomplete or a fence advanced.
+    /// Legacy: reachable, but its last inventory was incomplete or a fence advanced.
     Stale,
+    /// Enabled, but needs attention on the Host (conflict or setup issue).
+    Unavailable,
+    /// Registered on the Host, but not enabled for remote control.
+    Disabled,
 }
 
 impl SourceAvailability {
@@ -608,6 +612,8 @@ impl SourceAvailability {
             Self::Online => "online",
             Self::Offline => "offline",
             Self::Stale => "stale",
+            Self::Unavailable => "unavailable",
+            Self::Disabled => "disabled",
         }
     }
 }
@@ -618,6 +624,8 @@ impl From<whalerein_proto::SourceAvailability> for SourceAvailability {
             whalerein_proto::SourceAvailability::SourceOnline => Self::Online,
             whalerein_proto::SourceAvailability::SourceOffline => Self::Offline,
             whalerein_proto::SourceAvailability::SourceStale => Self::Stale,
+            whalerein_proto::SourceAvailability::Unavailable => Self::Unavailable,
+            whalerein_proto::SourceAvailability::Disabled => Self::Disabled,
             whalerein_proto::SourceAvailability::Unspecified => Self::Unspecified,
         }
     }

@@ -77,7 +77,7 @@ extension ProjectSessionsView {
                 return .archivedOnly
             case .filtered:
                 return .filteredEmpty
-            case nil:
+            case .noEnabledAgents, nil:
                 return .projectEmpty
             }
         case .content:
@@ -93,6 +93,8 @@ extension ProjectSessionsView {
                 return .archivedOnly
             case .filtered:
                 return .filteredEmpty
+            case .noEnabledAgents:
+                return .projectEmpty
             case nil:
                 return filterActive ? .filteredEmpty : .content
             }

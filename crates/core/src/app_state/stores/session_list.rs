@@ -50,6 +50,7 @@ pub(crate) struct SessionListStore {
     shows_archived: bool,
     showing_cached: bool,
     complete: bool,
+    no_enabled_agents: bool,
     cursor: Option<String>,
     has_more: bool,
     loading_more: bool,
@@ -114,7 +115,13 @@ impl SessionListStore {
             &agents,
             suggested_seed,
         );
-        let is_multi_agent = agents.len() > 1;
+        let is_multi_agent = agents
+            .iter()
+            .filter(|agent| {
+                agent.availability != crate::app_state::snapshot::AgentAvailability::Disabled
+            })
+            .count()
+            > 1;
         SessionListSnapshot {
             revision: self.revision,
             host_id: self.host_id.clone(),
@@ -206,6 +213,9 @@ impl SessionListStore {
         match self.display_state {
             SessionListDisplayState::Loading | SessionListDisplayState::Failed => None,
             SessionListDisplayState::Content | SessionListDisplayState::Empty => {
+                if self.no_enabled_agents && visible_rows == 0 {
+                    return Some(SessionListEmptyReason::NoEnabledAgents);
+                }
                 session_list_empty_reason(
                     self.complete,
                     visible_rows,
@@ -257,7 +267,13 @@ impl SessionListStore {
 
     /// Whether the loaded list describes a Multi-Agent Host.
     pub(crate) fn is_multi_agent(&self) -> bool {
-        self.agents.len() > 1
+        self.agents
+            .iter()
+            .filter(|agent| {
+                agent.availability != crate::app_state::snapshot::AgentAvailability::Disabled
+            })
+            .count()
+            > 1
     }
 
     pub(crate) fn host_id(&self) -> &str {
@@ -334,6 +350,7 @@ impl SessionListStore {
             self.error = None;
             self.showing_cached = false;
             self.complete = false;
+            self.no_enabled_agents = false;
             self.cursor = None;
             self.has_more = false;
             self.workspaces.clear();
@@ -449,6 +466,7 @@ impl SessionListStore {
             return;
         }
         self.absorb_seen(persisted_seen);
+        let host_baseline = self.seen_at.values().copied().max().unwrap_or(0);
         if !agents.is_empty() {
             self.agents = agents.to_vec();
         }
@@ -456,13 +474,22 @@ impl SessionListStore {
             .sessions
             .iter()
             .map(|summary| {
-                // First time this store sees a session without a persisted
-                // watermark, baseline it to `updated_at_unix_ms` so cold start
-                // does not flood historical sessions as unread.
+                // First time this store sees a Host without a persisted
+                // watermark, baseline every row to `updated_at_unix_ms` so cold
+                // start does not flood historical sessions as unread. Once a
+                // Host baseline exists, a brand-new session newer than that
+                // baseline (created on desktop) starts unread at the baseline,
+                // while older paginated rows stay baselined to their own timestamp.
                 let seen_at = *self
                     .seen_at
                     .entry(summary.session_id.clone())
-                    .or_insert(summary.updated_at_unix_ms);
+                    .or_insert_with(|| {
+                        if host_baseline > 0 && summary.updated_at_unix_ms > host_baseline {
+                            host_baseline
+                        } else {
+                            summary.updated_at_unix_ms
+                        }
+                    });
                 SessionRow::from_summary(host_id, summary, seen_at)
             })
             .collect();
@@ -503,6 +530,7 @@ impl SessionListStore {
         self.cursor = list.next_cursor.clone();
         self.has_more = self.cursor.is_some();
         self.complete = list.complete;
+        self.no_enabled_agents = false;
         self.showing_cached = matches!(list.source.as_str(), "cache" | "mixed");
         self.loading_more = false;
         self.error = None;
@@ -538,6 +566,7 @@ impl SessionListStore {
         self.cwd_filter = None;
         self.showing_cached = false;
         self.complete = false;
+        self.no_enabled_agents = false;
         self.cursor = None;
         self.has_more = false;
         self.loading_more = false;
@@ -656,10 +685,56 @@ impl SessionListStore {
         }
     }
 
+    /// Update the Host's projected Agent catalog even when session paging fails
+    /// so the header Agents status pill stays aligned with the Hub.
+    pub(crate) fn apply_agents(
+        &mut self,
+        token: OpToken,
+        host_id: &str,
+        agents: &[SessionListAgentSummary],
+    ) {
+        if !self.load.accepts(token) || self.host_id != host_id {
+            return;
+        }
+        if self.agents != agents {
+            self.agents = agents.to_vec();
+            self.bump();
+        }
+    }
+
+    /// Record an authoritative empty state when the Hub is reachable but has no
+    /// enabled Agents (`list_sessions` returned `InstanceUnavailable` with no
+    /// Agent filter and `list_sources` reported zero enabled Agents).
+    pub(crate) fn apply_no_enabled_agents(
+        &mut self,
+        token: OpToken,
+        host_id: &str,
+        agents: &[SessionListAgentSummary],
+    ) {
+        if !self.load.accepts(token) || self.host_id != host_id {
+            return;
+        }
+        self.agents = agents.to_vec();
+        self.rows.clear();
+        self.workspaces.clear();
+        self.archived_count = 0;
+        self.cursor = None;
+        self.has_more = false;
+        self.complete = true;
+        self.no_enabled_agents = true;
+        self.showing_cached = false;
+        self.loading_more = false;
+        self.error = None;
+        self.display_state = SessionListDisplayState::Empty;
+        self.data_generation += 1;
+        self.bump();
+    }
+
     pub(crate) fn fail(&mut self, token: OpToken, error: AppError) {
         if !self.load.accepts(token) {
             return;
         }
+        self.no_enabled_agents = false;
         self.loading_more = false;
         self.error = Some(error);
         self.display_state = if self.rows.is_empty() {
@@ -896,18 +971,55 @@ impl SessionListStore {
     }
 }
 
-/// Project the checked source catalog into Agent switcher summaries.
+/// Project the Host source catalog into Agent status summaries.
+///
+/// `SourceAvailability::Stale` is normalized to `Online` because directory
+/// backfill completeness is independent of Agent reachability. Agents are
+/// ordered Online → Unavailable → Offline → Disabled, then by name.
 pub(crate) fn agent_summaries(agents: &[SourceInstance]) -> Vec<SessionListAgentSummary> {
-    agents
+    use crate::app_state::snapshot::AgentAvailability;
+
+    let mut projected: Vec<SessionListAgentSummary> = agents
         .iter()
-        .map(|agent| SessionListAgentSummary {
-            agent_id: agent.agent_id.clone(),
-            name: agent.name.clone(),
-            origin: (!agent.product.is_empty()).then(|| agent.product.clone()),
-            is_online: agent.availability == SourceAvailability::Online,
-            needs_confirmation_count: 0,
+        .map(|agent| {
+            let availability = if !agent.checked {
+                AgentAvailability::Disabled
+            } else if agent.conflict {
+                AgentAvailability::Unavailable
+            } else {
+                match agent.availability {
+                    SourceAvailability::Online | SourceAvailability::Stale => {
+                        AgentAvailability::Online
+                    }
+                    SourceAvailability::Offline => AgentAvailability::Offline,
+                    SourceAvailability::Unavailable => AgentAvailability::Unavailable,
+                    SourceAvailability::Disabled => AgentAvailability::Disabled,
+                    SourceAvailability::Unspecified => AgentAvailability::Unspecified,
+                }
+            };
+            SessionListAgentSummary {
+                agent_id: agent.agent_id.clone(),
+                name: agent.name.clone(),
+                origin: (!agent.product.is_empty()).then(|| agent.product.clone()),
+                is_online: availability == AgentAvailability::Online,
+                availability,
+                needs_confirmation_count: 0,
+            }
         })
-        .collect()
+        .collect();
+    projected.sort_by(|left, right| {
+        let rank = |status: AgentAvailability| match status {
+            AgentAvailability::Online | AgentAvailability::Stale => 0u8,
+            AgentAvailability::Unavailable => 1,
+            AgentAvailability::Offline | AgentAvailability::Unspecified => 2,
+            AgentAvailability::Disabled => 3,
+        };
+        rank(left.availability)
+            .cmp(&rank(right.availability))
+            .then_with(|| left.name.cmp(&right.name))
+            .then_with(|| left.agent_id.cmp(&right.agent_id))
+    });
+    projected
 }
 
 fn stamp_host_routing(row: &mut SessionRow, host_fingerprint: &str, host_label: &str) {
@@ -998,6 +1110,11 @@ mod tests {
             name: name.into(),
             origin: Some("dsh".into()),
             is_online: online,
+            availability: if online {
+                crate::app_state::snapshot::AgentAvailability::Online
+            } else {
+                crate::app_state::snapshot::AgentAvailability::Offline
+            },
             needs_confirmation_count: 0,
         }
     }
@@ -1542,6 +1659,7 @@ mod tests {
             name: "Codex".into(),
             origin: Some("codex".into()),
             is_online: true,
+            availability: crate::app_state::snapshot::AgentAvailability::Online,
             needs_confirmation_count: 0,
         };
         store.insert_created("host", &created, Some(&created_agent));
@@ -1712,6 +1830,7 @@ mod tests {
                     name: "Codex".into(),
                     origin: Some("codex".into()),
                     is_online: true,
+                    availability: crate::app_state::snapshot::AgentAvailability::Online,
                     needs_confirmation_count: 0,
                 },
                 SessionListAgentSummary {
@@ -1719,6 +1838,7 @@ mod tests {
                     name: "DSH".into(),
                     origin: Some("dsh".into()),
                     is_online: false,
+                    availability: crate::app_state::snapshot::AgentAvailability::Offline,
                     needs_confirmation_count: 0,
                 },
             ],
@@ -2159,5 +2279,135 @@ mod tests {
         store.set_agent_filter(Some("agent-2"));
         assert!(store.snapshot().rows.is_empty());
         assert_eq!(select(&store).as_deref(), Some("pending"));
+    }
+
+    #[test]
+    fn stale_catalog_agent_stays_online_in_session_list_projection() {
+        use crate::app_state::snapshot::AgentAvailability;
+
+        let source = |id: &str, availability: SourceAvailability, checked: bool, conflict: bool| {
+            SourceInstance {
+                agent_id: id.into(),
+                product: "dsh".into(),
+                name: format!("DSH · {id}"),
+                profile: id.into(),
+                status: availability.as_str().into(),
+                conflict,
+                sessions: if checked { 601 } else { 0 },
+                clients: 1,
+                last_seen_unix_ms: 100,
+                current_instance_id: None,
+                availability,
+                capabilities: crate::api::SessionCapabilities::default(),
+                checked,
+                store_scope: "isolated".into(),
+            }
+        };
+
+        let projected = agent_summaries(&[
+            source("disabled", SourceAvailability::Disabled, false, false),
+            source("offline", SourceAvailability::Offline, true, false),
+            source("unavailable", SourceAvailability::Unavailable, true, true),
+            source("stale", SourceAvailability::Stale, true, false),
+            source("online", SourceAvailability::Online, true, false),
+        ]);
+        // Ordered Online -> Unavailable -> Offline -> Disabled (alphabetical within tier).
+        assert_eq!(
+            projected
+                .iter()
+                .map(|a| (a.agent_id.as_str(), a.availability, a.is_online))
+                .collect::<Vec<_>>(),
+            vec![
+                ("online", AgentAvailability::Online, true),
+                ("stale", AgentAvailability::Online, true),
+                ("unavailable", AgentAvailability::Unavailable, false),
+                ("offline", AgentAvailability::Offline, false),
+                ("disabled", AgentAvailability::Disabled, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn no_enabled_agents_projects_empty_reason_and_preserves_disabled_catalog() {
+        use crate::app_state::snapshot::AgentAvailability;
+
+        let mut store = SessionListStore::default();
+        let token = store.begin_load("host-1");
+        let disabled = vec![SessionListAgentSummary {
+            agent_id: "dsh-web".into(),
+            name: "DSH · web".into(),
+            origin: Some("web".into()),
+            is_online: false,
+            availability: AgentAvailability::Disabled,
+            needs_confirmation_count: 0,
+        }];
+        store.apply_no_enabled_agents(token, "host-1", &disabled);
+        let snap = store.snapshot();
+        assert_eq!(snap.display_state, SessionListDisplayState::Empty);
+        assert_eq!(
+            snap.empty_reason,
+            Some(SessionListEmptyReason::NoEnabledAgents)
+        );
+        assert!(snap.error.is_none());
+        assert_eq!(snap.agents, disabled);
+
+        // A later failed load keeps any freshly projected Agents instead of dropping them.
+        let token2 = store.begin_load("host-1");
+        store.apply_agents(token2, "host-1", &disabled);
+        store.fail(token2, AppError::new(crate::app_state::ErrorCode::Timeout));
+        let failed = store.snapshot();
+        assert_eq!(failed.display_state, SessionListDisplayState::Failed);
+        assert_eq!(failed.empty_reason, None);
+        assert_eq!(failed.agents, disabled);
+    }
+
+    #[test]
+    fn new_desktop_session_after_baseline_is_unread_while_older_pages_stay_idle() {
+        let mut store = SessionListStore::default();
+        let token1 = store.begin_load("host-1");
+        let existing = summary("old-1", "/w", 1_000, false);
+        store.apply_page(
+            token1,
+            "host-1",
+            &list(vec![existing.clone()], "remote", true),
+            &HashMap::new(),
+            &[],
+            false,
+        );
+        // Cold start baselines existing sessions as Idle.
+        assert_eq!(store.snapshot().rows[0].status, SessionStatus::Idle);
+
+        // A brand-new session created on desktop (updated_at > host_baseline)
+        // arrives as Unread, while an older historical session stays Idle.
+        let token2 = store.begin_load("host-1");
+        let desktop_new = summary("desktop-new", "/w", 2_000, false);
+        let older_page = summary("older-page", "/w", 500, false);
+        store.apply_page(
+            token2,
+            "host-1",
+            &list(vec![desktop_new, existing, older_page], "remote", true),
+            &HashMap::new(),
+            &[],
+            false,
+        );
+        let statuses: HashMap<_, _> = store
+            .snapshot()
+            .rows
+            .into_iter()
+            .map(|row| (row.session_id, row.status))
+            .collect();
+        assert_eq!(statuses["desktop-new"], SessionStatus::Unread);
+        assert_eq!(statuses["old-1"], SessionStatus::Idle);
+        assert_eq!(statuses["older-page"], SessionStatus::Idle);
+
+        // Opening the new desktop session clears Unread.
+        store.mark_seen("host-1", "desktop-new", 2_000);
+        let after = store
+            .snapshot()
+            .rows
+            .into_iter()
+            .find(|row| row.session_id == "desktop-new")
+            .expect("desktop-new");
+        assert_eq!(after.status, SessionStatus::Idle);
     }
 }
