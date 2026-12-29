@@ -42,6 +42,9 @@ type Registry interface {
 	// DropHostScope stops deliveries for one revoked Host grant without closing
 	// the device's other Host scopes.
 	DropHostScope(match func(ws.Principal) bool, hostID string) int
+	// DropDeviceScope stops deliveries gated by one revoked Device (including
+	// Hosts subscribed to its presence lane) without closing unrelated Hosts.
+	DropDeviceScope(match func(ws.Principal) bool, deviceID string) int
 }
 
 // Enforcer applies revocation scopes and pairing policy in-process.
@@ -108,6 +111,16 @@ func (e *Enforcer) enforce(frozen store.RevocationScope, deviceWide, hostWide bo
 		}
 		return grants[i].DeviceID < grants[j].DeviceID
 	})
+	hostsByDevice := make(map[string]map[string]bool)
+	for _, grant := range grants {
+		if grant.HostID == "" || grant.DeviceID == "" {
+			continue
+		}
+		if hostsByDevice[grant.DeviceID] == nil {
+			hostsByDevice[grant.DeviceID] = make(map[string]bool)
+		}
+		hostsByDevice[grant.DeviceID][grant.HostID] = true
+	}
 	closed := map[ws.Ref]struct{}{}
 	if deviceWide {
 		// A Device-wide revocation closes every connection of that Device even
@@ -135,6 +148,17 @@ func (e *Enforcer) enforce(frozen store.RevocationScope, deviceWide, hostWide bo
 			}, ws.CloseRevoked, "device revoked") {
 				closed[ref] = struct{}{}
 			}
+			// The Device's connections are closed, but a Host that followed
+			// its presence lane or cached a publish allow for its data lanes
+			// must also lose that Device-gated scope without closing the Host
+			// connection for its other Devices.
+			hosts := hostsByDevice[deviceID]
+			e.registry.DropDeviceScope(func(p ws.Principal) bool {
+				if p.Kind == ws.KindDevice {
+					return p.DeviceID == deviceID
+				}
+				return p.Kind == ws.KindHost && hosts[p.HostID]
+			}, deviceID)
 		}
 		// The caller holds its own provisional device fence across the durable
 		// revocation. The enforcer's duplicate fence is only needed while its

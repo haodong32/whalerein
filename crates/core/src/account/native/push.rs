@@ -40,8 +40,9 @@ use crate::api::{
     PushPreferences, PushRegistrationInput, PushRegistrationProjection, PushRegistrationStatus,
 };
 use whalerein_cloud_account::push::{
-    valid_push_token, valid_route_key, LiveActivityRegistration as WireLiveActivity,
-    PushEnvironment as WireEnvironment, PushPlatform as WirePlatform, PushPreferences as WirePrefs,
+    valid_bundle_id, valid_push_token, valid_route_key,
+    LiveActivityRegistration as WireLiveActivity, PushEnvironment as WireEnvironment,
+    PushPlatform as WirePlatform, PushPreferences as WirePrefs,
     PushRegistration as WireRegistration,
 };
 
@@ -98,13 +99,7 @@ impl DesiredRegistration {
                 "device token is not lowercase hexadecimal".into(),
             ));
         }
-        if input.bundle_id.is_empty()
-            || input.bundle_id.len() > 255
-            || !input
-                .bundle_id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-        {
+        if !valid_bundle_id(&input.bundle_id) {
             return Err(CoreError::InvalidInput(
                 "bundle id is not a valid reverse-DNS identifier".into(),
             ));
@@ -1056,7 +1051,7 @@ mod tests {
 
     fn token(byte: &str) -> String {
         // Synthetic lowercase-hex fixture; never a real APNs token.
-        format!("{byte}{byte}{byte}{byte}")
+        byte.repeat(16)
     }
 
     fn push_input(device_token: &str) -> PushRegistrationInput {
@@ -1558,6 +1553,11 @@ mod tests {
         for input in [
             push_input("NOT-HEX"),
             push_input("abc"),
+            push_input(&"a".repeat(30)),
+            PushRegistrationInput {
+                push_to_start_token: Some("b".repeat(30)),
+                ..push_input(&token("bc"))
+            },
             PushRegistrationInput {
                 device_token: None,
                 ..push_input(&token("bc"))

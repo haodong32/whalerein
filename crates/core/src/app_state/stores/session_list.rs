@@ -679,7 +679,6 @@ impl SessionListStore {
         } else {
             SessionListDisplayState::Content
         };
-        self.data_generation += 1;
         self.bump();
     }
 

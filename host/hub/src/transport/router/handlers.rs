@@ -64,6 +64,7 @@ impl HostRouter {
             cloud_route: Mutex::new(None),
             route_challenge: crate::util::random_hex(16),
             outbox: Arc::new(Mutex::new(None)),
+            dispatcher: Arc::new(DevicePathDispatcher::new()),
             // Seed from wall-clock milliseconds so a restarted Host publishes
             // versions higher than the previous process's last broadcast; the
             // client dedupes with `version > seen` across reconnects and Host
@@ -681,11 +682,16 @@ impl HostRouter {
     /// Release every installed channel and watch for one Device. Called when
     /// Access reports the Device offline; the ready loop republishes
     /// `connected_clients` from the changed registry.
+    ///
+    /// The direct paths upgraded from that Device's Access connection are
+    /// anchored on it, so they are closed too; keeping one would let an offline
+    /// (possibly just revoked) Device continue receiving over a stale path.
     pub(crate) fn release_device(&self, device: &str) {
         if device.is_empty() {
             return;
         }
         self.channel_registry.revoke_devices(&[device.to_string()]);
+        self.dispatcher.evict_device(device);
     }
 
     pub(crate) fn presence_counts(&self) -> (u32, u32) {
@@ -796,6 +802,7 @@ impl HostRouter {
             sender,
             live: Arc::clone(&live),
             overflow,
+            direct: Some(Arc::downgrade(&self.dispatcher)),
             #[cfg(all(feature = "benchmark-trace", target_os = "linux"))]
             preview_trace: self
                 .preview_trace
@@ -816,11 +823,17 @@ impl HostRouter {
     /// connected gate permanently true after the first connection. Dropping
     /// the sender also closes the old queue so buffered signals cannot be
     /// mistaken for a live transport.
+    ///
+    /// The Access anchor that authenticated every direct path is gone with the
+    /// connection, so every registered direct path is closed and removed as
+    /// well; a replacement connection upgrades again once its anchor and
+    /// SIGMA-I session are established.
     fn detach_outbox(&self) {
         *self
             .outbox
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        self.dispatcher.evict_all();
     }
 
     /// Test seam: enqueue one session-alert signal on the serving connection's

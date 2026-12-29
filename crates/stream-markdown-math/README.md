@@ -45,15 +45,16 @@ engines' raw-code escapes are not part of the supported surface and degrade to
 `None`.
 
 - `\label` — labels only exist for numbering/anchors in full documents. Plain
-  identifier arguments (`[A-Za-z0-9:._+/-]`, at most 128 bytes) are dropped
-  before rendering because this renderer has no cross-reference machinery. Any
-  other label argument makes `render_math` return `None`.
+  identifier arguments (`[A-Za-z0-9:._+/,-]`, at most 128 bytes after trimming
+  surrounding whitespace) are dropped before rendering because this renderer
+  has no cross-reference machinery. Any other label argument makes
+  `render_math` return `None`.
 - Rasterization has a hard budget of 4,000,000 pixels (at most 16 MB of RGBA)
   and 8192 px per dimension; formulas whose laid-out extents exceed it degrade to
   `None` before `ratex-render` rasterizes, and the decoded PNG is checked against
   the same budget.
-- `scale` must be finite and positive; non-finite/non-positive values return
-  `None` before clamping.
+- `scale` and `font_size_pt` must be finite; `scale` must also be positive.
+  Invalid option values return `None` before clamping.
 - Any panic inside RaTeX (parse, layout, rasterize or PNG decode) is caught at
   the `render_math` boundary and turned into `None`.
 
@@ -71,6 +72,6 @@ cargo test -p stream-markdown-math    # same test suite from the crate directory
 ```
 
 Coverage is gated at ≥90% by `./repo test stream-markdown-math --coverage`.
-Regression tests live inline in `src/lib.rs` (scanner/normalizer units, cache and
-panic-boundary tests) and in `tests/math_rendering.rs` (public-API behavior,
+Regression tests live inline in `src/lib.rs` (raster, cache/LRU and
+panic-boundary units) and in `tests/math_rendering.rs` (public-API behavior,
 including malformed input, the bitmap budget, and bracket/typography cases).

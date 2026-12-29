@@ -199,6 +199,29 @@ func ParseChannel(channel string) (ParsedChannel, error) {
 	}, nil
 }
 
+// channelGrantScope reports the grant scope that gates one canonical channel.
+// Host request/presence channels are gated by their Host; Host-to-Device data
+// lanes are gated by both Host and Device; a Device presence lane is gated by
+// the Device's grant with its subscriber. Revocation cleanup and fixed-channel
+// subscriptions classify channels through this one function so a new builder
+// cannot silently escape scope teardown.
+func channelGrantScope(channel string) (hostID, deviceID string) {
+	parsed, err := parseChannel(channel)
+	if err != nil {
+		return "", ""
+	}
+	switch parsed.kind {
+	case channelHost, channelHostPresence:
+		return parsed.host, ""
+	case channelDevice:
+		return parsed.host, parsed.device
+	case channelDevicePresence:
+		return "", parsed.device
+	default:
+		return "", ""
+	}
+}
+
 // isDeviceOrigin reports the lanes a Device publishes and Access consumes.
 func isDeviceOrigin(verb string) bool {
 	return verb == verbQuery || verb == verbCommand || verb == verbRead || verb == verbHeartbeat
@@ -414,9 +437,9 @@ func isLiveChannel(channel string) bool { return strings.HasSuffix(channel, "/li
 func presenceChannels(principal Principal) []string {
 	switch principal.Kind {
 	case KindHost:
-		return []string{"presence/" + principal.HostID}
+		return []string{HostPresenceChannel(principal.HostID)}
 	case KindDevice:
-		return []string{"presence/device/" + principal.DeviceID}
+		return []string{DevicePresenceChannel(principal.DeviceID)}
 	default:
 		return nil
 	}

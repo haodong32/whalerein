@@ -239,11 +239,15 @@ pub(crate) fn build_views_with(
                     }),
                 }
             }
-            // A restartable Agent (its adapter owns a child process) whose
-            // connection was released is still switchable: the owner can turn
-            // it back on and the adapter starts the runtime again on demand.
+            // An unchecked restartable Agent (its adapter owns a child process)
+            // whose connection was released stays a plain switch the owner can
+            // turn on; the adapter starts the runtime again on demand. A checked
+            // one is registered-but-not-running instead: the registry still
+            // owns its sharing state, so the switch must show on and remain
+            // switchable off while the supervisor retries the attach.
             Some(source)
                 if !connected
+                    && !instance.checked
                     && source.can_start
                     && source.candidate.install == InstallState::Installed =>
             {

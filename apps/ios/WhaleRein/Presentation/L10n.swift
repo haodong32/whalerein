@@ -399,6 +399,7 @@ enum L10nKey: String, CaseIterable, Sendable {
     case modelTitle = "model.title"
     case modelChoose = "model.choose"
     case modelLoading = "model.loading"
+    case modelLoadFailed = "model.loadFailed"
     case modelOffline = "model.offline"
     case modelFallback = "model.fallback"
     case modelDefaultEffort = "model.defaultEffort"

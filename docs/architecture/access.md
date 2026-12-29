@@ -201,8 +201,8 @@ row commit in one transaction, so a failed statement or lost ledger write
 rolls the migration back and a restart replays it (the baseline schema's
 connection PRAGMAs run before that transaction because SQLite forbids changing
 `synchronous` inside one). Released migrations that an older node could have
-applied partially before recording the ledger (003 and 004) are recognised
-from the schema and completed idempotently, including 004's backfills, in the
+applied partially before recording the ledger (003, 004, 007 and 009) are recognised
+from the schema and completed idempotently, including the backfills, in the
 same transaction as the ledger row. A ledger entry for a migration this binary
 does not embed is refused with an upgrade-or-rebuild instruction; that check
 also enforces the unknown-newer-migration rule. Historical PostgreSQL
@@ -827,7 +827,11 @@ durable pending/enforced state and retries the same scoped operation until the
 WebSocket registry confirms the matching fence. The registry re-checks the receiving
 connection, target and current policy at final delivery, including queued
 bytes, so a superseded enrollment or grant cannot publish, subscribe, receive
-queued data or fetch protected objects afterward. Access closes only
+queued data or fetch protected objects afterward. A grant-scoped cleanup also
+drops the Device's auto-subscribed `presence/{host_id}` lane and any explicit
+Host-to-Device presence subscription; a device-wide revocation drops and fences
+every Host subscription gated by that Device without closing the Host for its
+other Devices. Access closes only
 connections that serve the revoked scope, and a delayed enforcement pass
 cannot affect a newer connection or grant under the same stable ID. Bytes
 already handed to transport may still arrive; no positive release decision is
@@ -921,7 +925,9 @@ credential with the same `401`, and never calls `EnsureHost` or accepts
 `host_provisioning_token`. `store.HostAuthorizationKey` additionally requires
 `disabled_at IS NULL`, which fails closed every Host-signed request path
 (invitations, grant revocation, readiness) after a revoke; managed rows leave
-the column `NULL`, so External behavior is unchanged. A WS reconnect after a
+the column `NULL`, and evicting a managed enrollment clears any pinned hybrid
+key so the removed enrollment cannot fall back to the Standalone key path; a
+returning Host re-pins on its next verified HostReady. A WS reconnect after a
 revoke is rejected at the handshake.
 
 Disabling a Standalone Host also makes its generation-0 device grants inactive:
@@ -1074,8 +1080,10 @@ newly re-paired grant stays active.
 
 - **Eviction leaves node-local grant rows in place (open question).** The
   eviction callback (`cmd/server/server.go` `OnEvictHosts`, implemented by
-  `cmd/server/eviction.go`) calls `EvictEnrollments`, which deletes only
-  `external_enrollments` and `external_operations`; `grant_authority` (the
+  `cmd/server/eviction.go`) calls `EvictEnrollments`, which deletes
+  `external_enrollments`, `external_operations` and the managed Host's pinned
+  hybrid authorization key while retaining the Host row for re-pinning;
+  `grant_authority` (the
   `grants` rows), `device_credentials` and `pairing_outcomes` survive. The
   callback then reconciles the in-memory admission cache (mirroring the admin
   Host-revoke path), so cached active grants for the evicted Host are

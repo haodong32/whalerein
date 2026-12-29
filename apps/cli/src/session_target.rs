@@ -227,15 +227,22 @@ fn bounded(value: &str, max_chars: usize) -> String {
 
 /// Normalize one working directory for the `session list --cwd` exact match.
 ///
-/// The Host reports absolute working directories. A trailing separator names
-/// the same directory, so both the filter and every row are trimmed the same
-/// way before comparison. The filesystem root keeps its single `/` instead of
-/// collapsing to an empty value, and a blank value never matches a row.
+/// The Host reports absolute working directories and may run on a platform
+/// other than the CLI. A trailing `/` or `\` names the same directory, so both
+/// the filter and every row are normalized the same way before comparison.
+/// Roots are preserved (`/` stays `/`; `C:\` and `C:/` both normalize to `C:`),
+/// while whitespace is part of the path: only a wholly blank filter means
+/// "unfiltered", and a blank row path never matches a root.
 fn normalize_cwd(value: &str) -> &str {
-    let trimmed = value.trim();
-    let stripped = trimmed.trim_end_matches('/');
-    if stripped.is_empty() && trimmed.starts_with('/') {
-        "/"
+    let stripped = value.trim_end_matches(['/', '\\']);
+    if stripped.is_empty() {
+        if value.is_empty() {
+            ""
+        } else if value.starts_with('/') {
+            "/"
+        } else {
+            "\\"
+        }
     } else {
         stripped
     }
@@ -247,7 +254,7 @@ fn normalize_cwd(value: &str) -> &str {
 /// matching sessions rather than truncating first. An absent or blank value
 /// keeps every row, matching the Host's unfiltered listing.
 pub(crate) fn filter_sessions_by_cwd(list: &mut SessionList, cwd: Option<&str>) {
-    let Some(cwd) = cwd.map(str::trim).filter(|cwd| !cwd.is_empty()) else {
+    let Some(cwd) = cwd.filter(|cwd| !cwd.trim().is_empty()) else {
         return;
     };
     let wanted = normalize_cwd(cwd);
@@ -529,7 +536,7 @@ mod tests {
                 ..summary("nested", 1, false)
             },
         ]);
-        filter_sessions_by_cwd(&mut sessions, Some(" /work/project/ "));
+        filter_sessions_by_cwd(&mut sessions, Some("/work/project/"));
         assert_eq!(
             sessions
                 .sessions
@@ -560,6 +567,103 @@ mod tests {
         filter_sessions_by_cwd(&mut unfiltered, None);
         filter_sessions_by_cwd(&mut unfiltered, Some("   "));
         assert_eq!(unfiltered.sessions.len(), 1);
+    }
+
+    #[test]
+    fn cwd_filter_handles_windows_separators_roots_and_significant_whitespace() {
+        let mut windows = list(vec![
+            SessionSummary {
+                session_id: "win-plain".into(),
+                cwd: r"C:\Users\me\project".into(),
+                ..summary("win-plain", 4, false)
+            },
+            SessionSummary {
+                session_id: "win-slash".into(),
+                cwd: r"C:\Users\me\project\".into(),
+                ..summary("win-slash", 3, false)
+            },
+            SessionSummary {
+                session_id: "win-nested".into(),
+                cwd: r"C:\Users\me\project\sub".into(),
+                ..summary("win-nested", 2, false)
+            },
+            SessionSummary {
+                session_id: "drive-root".into(),
+                cwd: r"C:\".into(),
+                ..summary("drive-root", 1, false)
+            },
+        ]);
+        filter_sessions_by_cwd(&mut windows, Some(r"C:\Users\me\project\"));
+        assert_eq!(
+            windows
+                .sessions
+                .iter()
+                .map(|session| session.session_id.as_str())
+                .collect::<Vec<_>>(),
+            ["win-plain", "win-slash"]
+        );
+
+        let mut drive_root = list(vec![
+            SessionSummary {
+                session_id: "drive".into(),
+                cwd: r"C:\".into(),
+                ..summary("drive", 2, false)
+            },
+            SessionSummary {
+                session_id: "drive-work".into(),
+                cwd: r"C:\work".into(),
+                ..summary("drive-work", 1, false)
+            },
+        ]);
+        filter_sessions_by_cwd(&mut drive_root, Some("C:/"));
+        assert_eq!(
+            drive_root
+                .sessions
+                .iter()
+                .map(|session| session.session_id.as_str())
+                .collect::<Vec<_>>(),
+            ["drive"]
+        );
+
+        let whitespace = || {
+            list(vec![
+                SessionSummary {
+                    session_id: "plain".into(),
+                    cwd: "/work/a".into(),
+                    ..summary("plain", 3, false)
+                },
+                SessionSummary {
+                    session_id: "trailing-space".into(),
+                    cwd: "/work/a ".into(),
+                    ..summary("trailing-space", 2, false)
+                },
+                SessionSummary {
+                    session_id: "leading-space".into(),
+                    cwd: " /work/a".into(),
+                    ..summary("leading-space", 1, false)
+                },
+            ])
+        };
+        let mut trailing = whitespace();
+        filter_sessions_by_cwd(&mut trailing, Some("/work/a "));
+        assert_eq!(
+            trailing
+                .sessions
+                .iter()
+                .map(|session| session.session_id.as_str())
+                .collect::<Vec<_>>(),
+            ["trailing-space"]
+        );
+        let mut leading = whitespace();
+        filter_sessions_by_cwd(&mut leading, Some(" /work/a"));
+        assert_eq!(
+            leading
+                .sessions
+                .iter()
+                .map(|session| session.session_id.as_str())
+                .collect::<Vec<_>>(),
+            ["leading-space"]
+        );
     }
 
     #[test]

@@ -161,6 +161,9 @@ impl HostRouter {
         let devices = [device_id.to_owned()];
         self.channel_registry.revoke_devices(&devices);
         self.waits.cancel_devices(&devices);
+        // A direct path is bound to this Device's Access anchor; disconnecting
+        // the Device closes every connection instance it registered.
+        self.dispatcher.evict_device(device_id);
     }
 
     pub fn revoke_device(&self, device_id: &str) -> HubResult<()> {

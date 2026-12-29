@@ -4082,3 +4082,49 @@ async fn host_offline_during_observation_keeps_runtime_offline_until_presence_re
     observation.close().await;
     peer.abort();
 }
+
+#[tokio::test]
+async fn host_offline_without_a_presence_feed_marks_runtime_reconnecting() {
+    let (_dir, core, access, listener) = setup(false).await;
+    let key = core.session_key("session-1").await.unwrap();
+    // Older Access nodes have no presence feed: the relay subscription stays
+    // Connected while the Host endpoint answers HostOffline.
+    access.host.lock().unwrap().host_online = false;
+    let peer = tokio::spawn(async move {
+        let _stream = subscribe(&listener).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+
+    let mut observation = core
+        .observe_session(
+            &key,
+            ObservationInterests::conversation(),
+            Cancellation::new(),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if matches!(
+                *observation.shared.last.lock().unwrap(),
+                Some(CoreError::HostOffline)
+            ) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("observation must observe HostOffline from the handshake");
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while core.runtime.state("host-1") != ConnectionState::Reconnecting {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("HostOffline without a presence projection must mark the runtime Reconnecting");
+
+    observation.close().await;
+    peer.abort();
+}

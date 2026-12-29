@@ -211,7 +211,7 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm --dir host/desktop/ui build
       - name: Check, build and test selected projects
-        if: ${{ !contains(matrix.projects, 'cli') }}
+        if: matrix.kind != 'rust'
         env:
           PROJECTS: ${{ toJSON(matrix.projects) }}
         run: uv run --project tools/repo python -m repo.ci run --projects "$PROJECTS"
@@ -224,12 +224,13 @@ jobs:
           cache-dependency-path: go.sum
 
       - name: Check, build and test selected projects with an isolated Secret Service
-        if: contains(matrix.projects, 'cli')
+        if: matrix.kind == 'rust'
         env:
           PROJECTS: ${{ toJSON(matrix.projects) }}
+          CLI_ACCEPTANCE: ${{ contains(matrix.projects, 'cli') }}
         run: |
           sudo apt-get install --yes dbus-daemon dbus-bin gnome-keyring
-          PYTHONPATH=tests/integration uv run --project tools/repo python - "$PROJECTS" <<'PYTHON'
+          PYTHONPATH=tests/integration uv run --project tools/repo python - "$PROJECTS" "$CLI_ACCEPTANCE" <<'PYTHON'
           import os
           import subprocess
           import sys
@@ -238,6 +239,7 @@ jobs:
 
           from client_environment import isolated_keyring
 
+          cli_acceptance = sys.argv[2] == "true"
           with tempfile.TemporaryDirectory() as directory:
               with isolated_keyring(Path(directory)) as keyring:
                   result = subprocess.run(
@@ -245,7 +247,7 @@ jobs:
                       env={**os.environ, **keyring},
                       check=False,
                   )
-                  if result.returncode == 0:
+                  if result.returncode == 0 and cli_acceptance:
                       result = subprocess.run(
                           ["go", "test", "-tags", "acceptance", "./tests/acceptance",
                            "-run", "^TestCLIDoctorDegradedEnvironment$", "-count=1", "-v"],
@@ -368,7 +370,10 @@ jobs:
     name: Android bridge JVM tests
     needs: changes
     if: needs.changes.outputs.android_matrix != '{"include":[]}'
-    runs-on: macos-26
+    # The suite is a Gradle JVM unit test, so it does not need a macOS
+    # runner. Keeping it on Linux avoids the hosted macOS capacity queue
+    # that periodically cancelled the job and failed the Full CI gate.
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - name: Check out source
@@ -389,11 +394,10 @@ jobs:
         run: rustup target add aarch64-linux-android x86_64-linux-android
 
       - name: Install protoc
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: 1
         run: |
-          brew install protobuf
-          protoc --version
+          bash tools/repo/protoc-linux.sh "$RUNNER_TEMP/protoc"
+          echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/protoc/bin/protoc" --version
 
       - name: Fetch Rust dependencies
         run: cargo fetch --locked
@@ -404,9 +408,9 @@ jobs:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: gradle-android-macos-26-${{ hashFiles('apps/android/gradle/wrapper/gradle-wrapper.properties', 'apps/android/gradle/libs.versions.toml', 'apps/android/**/build.gradle.kts') }}
+          key: gradle-android-linux-24.04-${{ hashFiles('apps/android/gradle/wrapper/gradle-wrapper.properties', 'apps/android/gradle/libs.versions.toml', 'apps/android/**/build.gradle.kts') }}
           restore-keys: |
-            gradle-android-macos-26-
+            gradle-android-linux-24.04-
 
       - name: Set up uv and Python
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3

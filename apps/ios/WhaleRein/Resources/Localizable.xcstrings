@@ -5735,6 +5735,23 @@
         }
       }
     },
+    "model.loadFailed" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Failed to load model"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "模型加载失败"
+          }
+        }
+      }
+    },
     "model.offline" : {
       "extractionState" : "manual",
       "localizations" : {

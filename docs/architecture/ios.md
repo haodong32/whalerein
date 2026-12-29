@@ -424,8 +424,9 @@ target is iOS-only (`SUPPORTS_MACCATALYST: NO`) and embedded with
 - `Platform/Notifications/LocalNotificationCoordinator` transports Core's alert
   events only: it applies the switches, suppresses a foreground notification for
   the session already on screen, posts a generic body (never transcript content)
-  with `threadIdentifier = route_key`, keeps the badge at 0/1 for attention
-  states, mirrors display labels into the metadata index, and clears delivered
+  with `threadIdentifier = route_key`, keeps the badge aligned with the count of
+  distinct unviewed attention routes, skips local badge writes while remote
+  delivery is active, mirrors display labels into the metadata index, and clears delivered
   notifications by route or identity. Remote APNs copies never enter its local
   identifier map, so clearing also matches the system's delivered inventory and
   a whole-identity reset removes every delivered notification the app owns.
@@ -435,16 +436,19 @@ target is iOS-only (`SUPPORTS_MACCATALYST: NO`) and embedded with
   one activation (apart from the two restarts that immutable attributes force: a
   non-terminal lock-screen privacy change and a local-only activity upgraded to
   remote updates), ends with the system dismissal window on a terminal phase,
+  adopts an on-screen OS activity after relaunch or push-to-start, and
   ends everything immediately when the switch is turned off or the identity goes
   away, and reconciles activities the user dismissed in the system UI. A session
-  whose projection is already terminal when focused starts no card (only a
-  tracked activation that reaches terminal ends with the dismissal window). A
+  whose projection is already terminal when focused starts no card; an existing
+  on-screen card (tracked or adopted from the OS inventory) ends with the
+  dismissal window only when its attributes already match the desired privacy. A
   user's system swipe-away is remembered per route and activation across later
   focus switches, so returning to that session does not resurrect the card until
   a new turn starts. A lock-screen privacy change ends the old-attributes card
   immediately; it re-requests under the new attributes only while the projection
-  is non-terminal, and a terminal or cleared projection is ended without a
-  replacement card. Every mutating entry point (`apply`, scene activation,
+  is non-terminal, and a terminal or cleared projection ends every old-attributes
+  OS-known card (including untracked/relaunch/push-to-start cards still in their
+  dismissal window) without a replacement card. Every mutating entry point (`apply`, scene activation,
   system-dismissal reconciliation, disable and identity reset) is serialized by
   a FIFO MainActor gate held across provider awaits, so an in-flight start
   cannot race a foreground replay, disable, identity reset or a stale dismissal

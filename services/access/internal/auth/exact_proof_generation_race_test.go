@@ -40,6 +40,9 @@ func (r *revocationRegistryRecorder) DropHostScope(_ func(ws.Principal) bool, ho
 	r.dropped = append(r.dropped, hostID)
 	return 0
 }
+func (r *revocationRegistryRecorder) DropDeviceScope(func(ws.Principal) bool, string) int {
+	return 0
+}
 
 // The exact-proof revocation path durably revokes generation G and then fences
 // the frozen scope without calling RevokeGrantGeneration again. A fresh pairing
