@@ -42,10 +42,8 @@ struct ComposerView: View {
         }
     }
     private var showsOfflinePlaceholder: Bool { isOffline }
-    private var isOnlineSynced: Bool {
-        conversation?.status == .ready
-            && conversation?.history.cached == false
-            && conversation?.availability == .live
+    private var canLoadSessionModel: Bool {
+        conversation?.availability == .live && conversation?.composer.canSelectModel == true
     }
     /// Core's projected delivery modes. The shell never re-derives them: Core
     /// applies the instance's running preference and the idle start rule.
@@ -141,8 +139,8 @@ struct ComposerView: View {
                 source: .active
             )
         }
-        .task(id: "\(hostId)/\(sessionId)/\(isOnlineSynced)") {
-            guard isOnlineSynced else { return }
+        .task(id: "\(hostId)/\(sessionId)/\(canLoadSessionModel)") {
+            guard canLoadSessionModel else { return }
             await bridge.loadSessionModel(hostId: hostId, sessionId: sessionId, includeCatalog: false)
         }
         .padding(.horizontal, 16)

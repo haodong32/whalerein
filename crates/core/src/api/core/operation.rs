@@ -1343,7 +1343,7 @@ mod tests {
                             "bundle_id": "com.whalerein.ios",
                             "environment": "sandbox",
                             // Synthetic lowercase-hex fixture; never a real token.
-                            "device_token": "aabbccdd",
+                            "device_token": "aabbccddaabbccddaabbccddaabbccdd",
                             "preferences": {
                                 "alerts_enabled": true,
                                 "approvals_enabled": true,
@@ -2452,8 +2452,11 @@ mod tests {
         let core = Arc::new(core);
         let backend = crate::app_state::live_backend(Arc::clone(&core));
 
+        // Deadline only guards a hang: the outbox stays blocked until this
+        // block releases it, so a read that waited would never return. Keep it
+        // generous so an instrumented coverage run is not mistaken for a wait.
         let shell = tokio::time::timeout(
-            std::time::Duration::from_secs(3),
+            std::time::Duration::from_secs(30),
             backend.load_shell_with(Default::default()),
         )
         .await
@@ -2471,7 +2474,7 @@ mod tests {
 
         // Releasing the round trip converges the journal; the next read sees it.
         calls.push.release.store(true, Ordering::SeqCst);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
             let status = core
                 .push_registration_status()

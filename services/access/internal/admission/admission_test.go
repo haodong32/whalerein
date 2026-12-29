@@ -22,6 +22,10 @@ type fakeStore struct {
 	entered map[Key]chan struct{}
 	err     error
 	listErr error
+	// Dataset-wide and host-scoped grant list calls. ReconcileHost must use the
+	// host-scoped query when the store supports it.
+	listCalls     int
+	hostListCalls int
 }
 
 func newFakeStore() *fakeStore {
@@ -95,12 +99,29 @@ func (f *fakeStore) AdmissionGrantFor(ctx context.Context, hostID, deviceID stri
 func (f *fakeStore) ListAdmissionGrants(ctx context.Context) ([]store.AdmissionGrant, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.listCalls++
 	if f.listErr != nil {
 		return nil, f.listErr
 	}
 	items := make([]store.AdmissionGrant, 0, len(f.grants))
 	for _, grant := range f.grants {
 		items = append(items, grant)
+	}
+	return items, nil
+}
+
+func (f *fakeStore) ListHostGrants(_ context.Context, hostID string) ([]store.AdmissionGrant, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.hostListCalls++
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	items := make([]store.AdmissionGrant, 0)
+	for key, grant := range f.grants {
+		if key.HostID == hostID {
+			items = append(items, grant)
+		}
 	}
 	return items, nil
 }
@@ -653,6 +674,24 @@ func TestReconcileHostRestoresSameKeyReEnrollmentAndDeniesKeyRotation(t *testing
 	// Unrelated host remains unaffected.
 	if allowed, err := service.Authorize(context.Background(), "host-b", "device-1"); err != nil || !allowed {
 		t.Fatalf("unrelated host-b must remain allowed: allowed=%v err=%v", allowed, err)
+	}
+}
+
+func TestReconcileHostUsesHostScopedGrantQuery(t *testing.T) {
+	source := newFakeStore()
+	source.put("host-a", "device-1", true, 1)
+	source.put("host-b", "device-2", true, 1)
+	service := newService(t, source, Config{})
+
+	if err := service.ReconcileHost(context.Background(), "host-a"); err != nil {
+		t.Fatalf("reconcile host: %v", err)
+	}
+	if source.hostListCalls != 1 || source.listCalls != 0 {
+		t.Fatalf("ReconcileHost grant queries = host:%d dataset:%d, want one host-scoped query only",
+			source.hostListCalls, source.listCalls)
+	}
+	if allowed, err := service.Authorize(context.Background(), "host-a", "device-1"); err != nil || !allowed {
+		t.Fatalf("host-a grant not loaded: allowed=%v err=%v", allowed, err)
 	}
 }
 

@@ -186,12 +186,14 @@ never to `session create --session-id`.
   phase or pending user input, with the reason (`idle`, `awaiting_approval` or
   `awaiting_question`) as `data.stop_reason` in JSON and on stderr in human
   mode. It waits for the initial approval and question reads to settle before
-  reporting `idle`, so a task that already finished does not hang the command
-  and a pending question is not misreported as `idle`; `--timeout` still wins
+  reporting `idle`; only an authoritative question facet (`Current`, or
+  `Unsupported` when the Host has no question capability) counts as settled, so
+  a stale or unavailable read never reports `idle` and a task that already
+  finished does not hang unless its question facet cannot be read. `--timeout` still wins
   and reports `timeout`. `--once` and `--until-idle` cannot be combined.
 - `session list --cwd PATH` shows only one exact working directory. A trailing
-  `/` is ignored and the filter runs before `--limit`, so the limit counts
-  matching sessions.
+  `/` or `\` is ignored, path whitespace is preserved, and the filter runs
+  before `--limit`, so the limit counts matching sessions.
 - `session history <id>` reads one bounded committed-history page, newest first,
   without creating a watch lease or changing the cache. Messages are
   chronological inside the page. `--continuation <token>` walks toward older

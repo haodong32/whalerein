@@ -1812,6 +1812,22 @@ mod command_tests {
         assert!(rows[0].can_toggle);
         assert!(!rows[0].remote_enabled);
 
+        // Once the owner has checked that same restartable Codex, an offline
+        // child is a registered-but-not-running agent, not an unchecked switch.
+        // Otherwise Settings and the tray offer to share it again and strand
+        // the persisted checked state behind a switch that tries to enable it.
+        let mut checked_restartable = discovered("codex", label, InstallState::Installed, false);
+        checked_restartable.can_start = true;
+        let offline_checked = catalog_instance("public-codex", "codex", label, false, true);
+        let rows = build_views(&[checked_restartable], &[offline_checked], |_| {
+            Some("public-codex".into())
+        });
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, "notRunning");
+        assert!(rows[0].can_toggle);
+        assert!(rows[0].remote_enabled);
+        assert_eq!(rows[0].detail.as_deref(), Some("Start this agent first."));
+
         // A passive registration (the adapter cannot start it) keeps the
         // existing "start this agent first" projection.
         let passive = discovered("dsh", label, InstallState::Installed, false);

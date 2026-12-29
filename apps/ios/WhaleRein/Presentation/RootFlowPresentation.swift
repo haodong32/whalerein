@@ -115,14 +115,23 @@ struct RootFlowPresentation {
     /// switcher search, project or archive filters cannot block navigation.
     func startFork(hostId: String, sessionId: String) {
         guard app.presentation.forkingSessionId == nil else { return }
+        app.presentation.forkPresentationToken &+= 1
+        let token = app.presentation.forkPresentationToken
         app.presentation.forkingSessionId = "\(hostId)/\(sessionId)"
-        Task { await runFork(hostId: hostId, sessionId: sessionId) }
+        Task {
+            await runFork(hostId: hostId, sessionId: sessionId, presentationToken: token)
+        }
     }
 
-    func runFork(hostId: String, sessionId: String) async {
+    func runFork(
+        hostId: String,
+        sessionId: String,
+        presentationToken: UInt64? = nil
+    ) async {
         let forkKey = "\(hostId)/\(sessionId)"
+        let token = presentationToken ?? app.presentation.forkPresentationToken
         guard let bridge = app.bridge else {
-            clearForkProgress(forkKey)
+            clearForkProgress(forkKey, token: token)
             return
         }
         let generation = app.activationGeneration
@@ -136,10 +145,11 @@ struct RootFlowPresentation {
               app.isPaired,
               !app.isAccessBlocked
         else {
-            clearForkProgress(forkKey)
+            clearForkProgress(forkKey, token: token)
             return
         }
-        clearForkProgress(forkKey)
+        let presentationCurrent = app.presentation.forkPresentationToken == token
+        clearForkProgress(forkKey, token: token)
 
         let fork = forkReceipt(bridge: bridge, sessionId: sessionId)
         // A scope change can clear the scoped fork receipt while Core retains
@@ -165,6 +175,27 @@ struct RootFlowPresentation {
                     title: childTitle
                 )
             )
+            return
+        }
+        // The fork surface was dismissed or superseded while the request was in
+        // flight (navigation, another fork, new-conversation sheet). A confirmed
+        // child may still be reported as a retained one-time notice; it must
+        // never force navigation or overwrite the newer surface with a failure.
+        guard presentationCurrent else {
+            let confirmedChild = (fork?.status == .confirmed ? fork?.childSessionId : nil)
+                ?? retainedChildId
+            if let childId = confirmedChild, !childId.isEmpty {
+                let childTitle = fork?.child?.title
+                    ?? childRow(bridge: bridge, hostId: hostId, sessionId: childId)?.title
+                    ?? ""
+                app.presentNotice(
+                    .sessionCreated(
+                        hostId: hostId,
+                        sessionId: childId,
+                        title: childTitle
+                    )
+                )
+            }
             return
         }
         switch fork?.status {
@@ -208,7 +239,8 @@ struct RootFlowPresentation {
         }
     }
 
-    private func clearForkProgress(_ forkKey: String) {
+    private func clearForkProgress(_ forkKey: String, token: UInt64) {
+        guard app.presentation.forkPresentationToken == token else { return }
         if app.presentation.forkingSessionId == forkKey {
             app.presentation.forkingSessionId = nil
         }

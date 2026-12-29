@@ -21,16 +21,22 @@ struct ComposerOptionsBar: View {
         management?.picker?.effective ?? management?.effectiveModel
     }
 
-    private var isBusy: Bool {
-        guard let management else { return false }
-        if management.selection.status == .submitting {
-            return true
-        }
-        return effective == nil
-            && (management.sessionModelStatus == .loading || management.catalogStatus == .loading)
+    private var badgeState: ModelBadgeState {
+        management?.modelBadgeState ?? .loading
     }
 
-    private var hasWarning: Bool {
+    private var isSubmitting: Bool {
+        management?.selection.status == .submitting
+    }
+
+    func isBusy(canSelect: Bool) -> Bool {
+        if isSubmitting {
+            return true
+        }
+        return effective == nil && canSelect && badgeState == .loading
+    }
+
+    func hasWarning(canSelect: Bool) -> Bool {
         guard let management else { return false }
         if management.selection.status == .failed || management.selection.status == .uncertain {
             return true
@@ -38,7 +44,7 @@ struct ComposerOptionsBar: View {
         if management.picker?.stale == true {
             return true
         }
-        return effective == nil && management.catalogError != nil
+        return effective == nil && canSelect && badgeState == .failed
     }
 
     @ViewBuilder
@@ -112,31 +118,38 @@ struct ComposerOptionsBar: View {
         .padding(.vertical, 2)
     }
 
-    private func titleText(canSelect: Bool) -> String {
+    func titleText(canSelect: Bool) -> String {
         if let name = effective?.modelName, !name.isEmpty {
             return name
         }
-        if isBusy {
-            return L10nKey.modelLoading.string
+        guard canSelect else {
+            return L10nKey.modelOffline.string
         }
-        return canSelect ? L10nKey.modelChoose.string : L10nKey.modelOffline.string
+        switch badgeState {
+        case .known, .unselected:
+            return L10nKey.modelChoose.string
+        case .loading:
+            return L10nKey.modelLoading.string
+        case .failed:
+            return L10nKey.modelLoadFailed.string
+        }
     }
 
     private func titleColor(canSelect: Bool) -> Color {
         if effective != nil {
             return .primary
         }
-        return canSelect || isBusy ? .secondary : Color(.tertiaryLabel)
+        return canSelect ? .secondary : Color(.tertiaryLabel)
     }
 
     @ViewBuilder
     private func leadingGlyph(canSelect: Bool) -> some View {
-        if isBusy {
+        if isBusy(canSelect: canSelect) {
             ProgressView()
                 .controlSize(.mini)
                 .frame(width: 12, height: 12)
                 .accessibilityHidden(true)
-        } else if hasWarning {
+        } else if hasWarning(canSelect: canSelect) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.system(size: 11))
                 .foregroundStyle(.orange)

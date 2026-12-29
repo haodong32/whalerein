@@ -240,6 +240,208 @@ final class SessionLiveActivityCoordinatorTests: XCTestCase {
         XCTAssertNil(coordinator.currentSessionKey)
     }
 
+    func testUntrackedTerminalProjectionWithPrivacyOnEndsOldTitleCardImmediately() async {
+        let completed = NotificationTestSupport.projection(phase: .completed)
+        provider.seedSystemActivity(LiveActivityRecord(
+            id: "old-title-card",
+            hostId: completed.session.hostId,
+            sessionId: completed.session.sessionId,
+            routeKey: completed.routeKey,
+            hidesTitleOnLockScreen: false,
+            isActive: true,
+            contentState: SessionActivityContentState(
+                phase: .running,
+                pendingCount: 0,
+                updatedAt: 100
+            )
+        ))
+
+        await coordinator.apply(projection: completed, hidesTitleOnLockScreen: true)
+
+        XCTAssertTrue(provider.startRequests.isEmpty)
+        XCTAssertEqual(provider.ends.map(\.id), ["old-title-card"])
+        XCTAssertEqual(
+            provider.ends.first?.dismissal,
+            .immediate,
+            "an untracked old-attributes card must not linger after terminal privacy change"
+        )
+    }
+
+    func testUntrackedDismissalWindowOldTitleCardEndsImmediatelyWhenPrivacyTurnsOn() async {
+        let completed = NotificationTestSupport.projection(phase: .completed)
+        provider.seedSystemActivity(LiveActivityRecord(
+            id: "lingering-old-title-card",
+            hostId: completed.session.hostId,
+            sessionId: completed.session.sessionId,
+            routeKey: completed.routeKey,
+            hidesTitleOnLockScreen: false,
+            isActive: false,
+            contentState: SessionActivityContentState(
+                phase: .completed,
+                pendingCount: 0,
+                updatedAt: 100
+            )
+        ))
+
+        await coordinator.apply(projection: nil, hidesTitleOnLockScreen: true)
+
+        XCTAssertEqual(provider.ends.map(\.id), ["lingering-old-title-card"])
+        XCTAssertEqual(
+            provider.ends.first?.dismissal,
+            .immediate,
+            "a cleared projection must purge an ended old-title card still in dismissal"
+        )
+    }
+
+    func testClearedProjectionWithPrivacyFlipKeepsAlreadyPrivateDismissalCard() async {
+        await coordinator.apply(projection: running(), hidesTitleOnLockScreen: false)
+        let completed = NotificationTestSupport.projection(phase: .completed)
+        provider.seedSystemActivity(LiveActivityRecord(
+            id: "already-private-card",
+            hostId: completed.session.hostId,
+            sessionId: completed.session.sessionId,
+            routeKey: completed.routeKey,
+            hidesTitleOnLockScreen: true,
+            isActive: false,
+            contentState: SessionActivityContentState(
+                phase: .completed,
+                pendingCount: 0,
+                updatedAt: 100
+            )
+        ))
+
+        await coordinator.apply(projection: nil, hidesTitleOnLockScreen: true)
+
+        XCTAssertEqual(
+            provider.ends.map(\.id),
+            ["activity-1"],
+            "only the tracked old-title card ends; an already-private card in its dismissal window stays"
+        )
+        XCTAssertEqual(provider.ends.first?.dismissal, .immediate)
+    }
+
+    func testTerminalProjectionWithPrivacyOnEndsInactiveOldTitleDismissalCard() async {
+        let completed = NotificationTestSupport.projection(phase: .completed)
+        provider.seedSystemActivity(LiveActivityRecord(
+            id: "inactive-old-title-card",
+            hostId: completed.session.hostId,
+            sessionId: completed.session.sessionId,
+            routeKey: completed.routeKey,
+            hidesTitleOnLockScreen: false,
+            isActive: false,
+            contentState: SessionActivityContentState(
+                phase: .completed,
+                pendingCount: 0,
+                updatedAt: 100
+            )
+        ))
+
+        await coordinator.apply(projection: completed, hidesTitleOnLockScreen: true)
+
+        XCTAssertTrue(provider.startRequests.isEmpty)
+        XCTAssertEqual(provider.ends.map(\.id), ["inactive-old-title-card"])
+        XCTAssertEqual(
+            provider.ends.first?.dismissal,
+            .immediate,
+            "terminal privacy change must purge an inactive old-title card still dismissing"
+        )
+    }
+
+    func testTerminalProjectionWithPrivacyOnKeepsInactiveHiddenTitleDismissalCard() async {
+        let completed = NotificationTestSupport.projection(phase: .completed)
+        provider.seedSystemActivity(LiveActivityRecord(
+            id: "inactive-private-card",
+            hostId: completed.session.hostId,
+            sessionId: completed.session.sessionId,
+            routeKey: completed.routeKey,
+            hidesTitleOnLockScreen: true,
+            isActive: false,
+            contentState: SessionActivityContentState(
+                phase: .completed,
+                pendingCount: 0,
+                updatedAt: 100
+            )
+        ))
+
+        await coordinator.apply(projection: completed, hidesTitleOnLockScreen: true)
+
+        XCTAssertTrue(provider.startRequests.isEmpty)
+        XCTAssertTrue(
+            provider.ends.isEmpty,
+            "an inactive card whose attributes already hide titles keeps its dismissal window"
+        )
+    }
+
+    func testClearedProjectionWithTrackedPrivateCardStillPurgesLingeringOldTitleCard() async {
+        await coordinator.apply(projection: running(), hidesTitleOnLockScreen: true)
+        let completed = NotificationTestSupport.projection(phase: .completed)
+        provider.seedSystemActivity(LiveActivityRecord(
+            id: "lingering-old-title-card",
+            hostId: completed.session.hostId,
+            sessionId: completed.session.sessionId,
+            routeKey: completed.routeKey,
+            hidesTitleOnLockScreen: false,
+            isActive: false,
+            contentState: SessionActivityContentState(
+                phase: .completed,
+                pendingCount: 0,
+                updatedAt: 100
+            )
+        ))
+
+        await coordinator.apply(projection: nil, hidesTitleOnLockScreen: true)
+
+        XCTAssertEqual(provider.ends.map(\.id), ["activity-1", "lingering-old-title-card"])
+        XCTAssertTrue(provider.ends.allSatisfy { $0.dismissal == .immediate })
+    }
+
+    func testTerminalProjectionWithPrivacyOnKeepsOnlyMatchingHiddenTitleCard() async {
+        let completed = NotificationTestSupport.projection(phase: .completed)
+        provider.seedSystemActivity(LiveActivityRecord(
+            id: "hidden-title-card",
+            hostId: completed.session.hostId,
+            sessionId: completed.session.sessionId,
+            routeKey: completed.routeKey,
+            hidesTitleOnLockScreen: true,
+            isActive: true,
+            contentState: SessionActivityContentState(
+                phase: .running,
+                pendingCount: 0,
+                updatedAt: 100
+            )
+        ))
+        provider.seedSystemActivity(LiveActivityRecord(
+            id: "old-title-card",
+            hostId: completed.session.hostId,
+            sessionId: completed.session.sessionId,
+            routeKey: completed.routeKey,
+            hidesTitleOnLockScreen: false,
+            isActive: true,
+            contentState: SessionActivityContentState(
+                phase: .running,
+                pendingCount: 0,
+                updatedAt: 200
+            )
+        ))
+
+        await coordinator.apply(projection: completed, hidesTitleOnLockScreen: true)
+
+        let oldTitleEnd = provider.ends.first { $0.id == "old-title-card" }
+        let hiddenEnd = provider.ends.first { $0.id == "hidden-title-card" }
+        XCTAssertEqual(
+            oldTitleEnd?.dismissal,
+            .immediate,
+            "the old-attributes card must be removed immediately"
+        )
+        XCTAssertNotNil(hiddenEnd, "the matching hidden-title card is adopted for dismissal")
+        XCTAssertEqual(
+            hiddenEnd?.dismissal,
+            .after(Date(timeIntervalSince1970: 1_700_000_000 + 300)),
+            "only the matching private card keeps the terminal dismissal window"
+        )
+        XCTAssertEqual(hiddenEnd?.state?.phase, .completed)
+    }
+
     func testNewTurnAfterTerminalStartsNewActivity() async {
         await coordinator.apply(projection: running(), hidesTitleOnLockScreen: false)
         await coordinator.apply(

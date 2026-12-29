@@ -43,6 +43,11 @@ final class RootPresentation {
     /// they must disappear with the identity/activation that started the fork.
     var forkingSessionId: String?
     var forkFailure: ForkFailure?
+    /// Monotonic token identifying the fork presentation that currently owns
+    /// the root surface. A navigation/dismissal or newer fork invalidates older
+    /// in-flight completions so they cannot steal navigation or overwrite the
+    /// active banner/failure.
+    var forkPresentationToken: UInt64 = 0
     /// Standalone pairing container (scanner, drawers, fingerprint page). It owns
     /// an in-memory bridge when the app is on Cloud, so it must disappear with
     /// the identity that opened it.
@@ -66,6 +71,7 @@ final class RootPresentation {
         createHostId = nil
         forkingSessionId = nil
         forkFailure = nil
+        forkPresentationToken &+= 1
         if !preservingStandalonePairing {
             dismissStandalonePairing()
         }
