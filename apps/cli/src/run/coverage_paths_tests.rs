@@ -962,7 +962,10 @@ async fn watch_human_output_marks_its_connection_stage() {
             "watch",
             "session-1",
             "--timeout",
-            "0.3",
+            // The observation must land before the deadline even when the
+            // instrumented coverage build runs the fixture slowly; the stage
+            // marker is the subject, not the tight deadline.
+            "3",
             "--host",
             "host-1",
         ])

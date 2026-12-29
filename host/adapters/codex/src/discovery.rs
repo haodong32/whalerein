@@ -141,6 +141,19 @@ pub(crate) fn binary_candidates(config: &CodexAdapterConfig) -> Vec<PathBuf> {
 /// string (`codex-cli 0.130.0` -> `0.130.0`). A hung or broken launcher yields
 /// `None` rather than blocking discovery.
 pub(crate) async fn probe_version(binary: &Path) -> Option<String> {
+    match probe_version_once(binary).await {
+        Some(version) => Some(version),
+        // A loaded machine can fail one spawn or version read (EAGAIN,
+        // transient interpreter stalls). The install probe is cached for
+        // INSTALL_PROBE_TTL, so a single miss would otherwise report a missing
+        // installation for the whole window. Retry once before giving up; a
+        // healthy launcher answers immediately, and a broken one stays bounded
+        // by the per-attempt deadline.
+        None => probe_version_once(binary).await,
+    }
+}
+
+async fn probe_version_once(binary: &Path) -> Option<String> {
     let mut command = tokio::process::Command::new(binary);
     command
         .arg("--version")
