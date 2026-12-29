@@ -3,6 +3,7 @@
 use super::*;
 use crate::app_state::backend::ShellLoadOptions;
 use crate::app_state::scope::AccountScope;
+use crate::app_state::stores::shell::select_active_host;
 
 /// A refresh loads the shell at most twice: once, plus one retry when the Cloud
 /// account fence moved while the first load was pending.
@@ -264,12 +265,13 @@ impl AppController {
         // Fence captured BEFORE the local reads: a forget/revoke or a Cloud
         // account transition while those reads are in flight must discard this
         // cache projection instead of letting it resurrect a forgotten profile.
-        let (fence, authoritative_loads, recovery_floor) = {
+        let (fence, authoritative_loads, recovery_floor, active_host) = {
             let state = self.shared.state.lock().expect("app state");
             (
                 state.scope(AccountScope::Same),
                 state.shell.authoritative_load_count(),
                 state.shell.access_failure_seq(),
+                state.shell.active_host_id().map(str::to_owned),
             )
         };
         let local = match self
@@ -290,7 +292,7 @@ impl AppController {
                 return Err(error);
             }
         };
-        let target = bootstrap_target(&local);
+        let target = bootstrap_target(&local, active_host.as_deref());
         let has_cloud_account = local.cloud.account.is_some();
         let cached_sessions = match target.as_deref() {
             Some(host_id) => self
@@ -478,25 +480,41 @@ impl AppController {
         &self,
         registration: crate::app_state::backend::PushRegistrationRequest,
     ) -> AppResult<()> {
+        let generation = self
+            .shared
+            .state
+            .lock()
+            .expect("app state")
+            .shell
+            .next_push_generation();
         let push = self
             .shared
             .backend
             .set_push_registration(registration)
             .await
             .map_err(AppError::from)?;
-        self.shared.update(|state| state.shell.apply_push(push));
+        self.shared
+            .update(|state| state.shell.apply_push_for_generation(generation, push));
         Ok(())
     }
 
     /// Drop the remote push registration and reconcile the projection.
     pub(super) async fn clear_push_registration(&self) -> AppResult<()> {
+        let generation = self
+            .shared
+            .state
+            .lock()
+            .expect("app state")
+            .shell
+            .next_push_generation();
         let push = self
             .shared
             .backend
             .clear_push_registration()
             .await
             .map_err(AppError::from)?;
-        self.shared.update(|state| state.shell.apply_push(push));
+        self.shared
+            .update(|state| state.shell.apply_push_for_generation(generation, push));
         Ok(())
     }
 
@@ -508,6 +526,13 @@ impl AppController {
         activity_token: Option<String>,
         started_at_unix_ms: i64,
     ) -> AppResult<()> {
+        let generation = self
+            .shared
+            .state
+            .lock()
+            .expect("app state")
+            .shell
+            .next_push_generation();
         let binding = crate::app_state::backend::LiveActivityRegistrationRequest {
             session,
             route_key,
@@ -520,21 +545,38 @@ impl AppController {
             .set_live_activity_registration(binding)
             .await
             .map_err(AppError::from)?;
-        self.shared.update(|state| state.shell.apply_push(push));
+        self.shared
+            .update(|state| state.shell.apply_push_for_generation(generation, push));
         Ok(())
     }
 
     /// Retry the durable push outbox and publish its projection.
     pub(super) async fn retry_push_registration(&self) {
+        let generation = self
+            .shared
+            .state
+            .lock()
+            .expect("app state")
+            .shell
+            .current_push_generation();
         if let Ok(push) = self.shared.backend.retry_push_registration().await {
-            self.shared.update(|state| state.shell.apply_push(push));
+            self.shared
+                .update(|state| state.shell.apply_push_for_generation(generation, push));
         }
     }
 
     /// Re-read the push projection after a Cloud identity transition.
     async fn refresh_push_projection(&self) {
+        let generation = self
+            .shared
+            .state
+            .lock()
+            .expect("app state")
+            .shell
+            .current_push_generation();
         if let Ok(push) = self.shared.backend.retry_push_registration().await {
-            self.shared.update(|state| state.shell.apply_push(push));
+            self.shared
+                .update(|state| state.shell.apply_push_for_generation(generation, push));
         }
     }
 
@@ -1322,9 +1364,7 @@ impl AppController {
             Ok(confirmed) => {
                 let Some(keep_last_session) = self.shared.commit(&token, |state| {
                     state.mutate_cloud(|cloud| cloud.signed_out(!confirmed));
-                    state
-                        .shell
-                        .apply_push(crate::app_state::snapshot::PushSnapshot::default());
+                    state.shell.reset_push();
                     state.shell.clear_non_local_connections();
                     state.shell.last_session_is_local()
                 }) else {
@@ -1802,25 +1842,38 @@ fn note_catalog_version(
     }
 }
 
-/// Resolve the Host a cold start paints first.
-///
-/// The persisted default Host wins; otherwise the Host of the last opened
-/// session, otherwise the first cached Host. A pointer to a Host that is no
-/// longer in the cache is ignored rather than painted against stale rows.
-fn bootstrap_target(status: &crate::app_state::backend::ShellStatus) -> Option<String> {
-    let known = |host_id: &str| status.hosts.iter().any(|host| host.host_id == host_id);
-    status
-        .default_host
-        .clone()
-        .filter(|host_id| known(host_id))
-        .or_else(|| {
+/// Resolve the Host a cold start paints first. An already-current active Host
+/// that is still present in the cache wins, so a second `Bootstrap` (for
+/// example on return to foreground) neither drops an explicitly selected Host
+/// nor restarts the monitor/page on a different one. Otherwise use the same
+/// precedence as shell reconciliation: retained last session, configured
+/// default, first online cached Host, then the first cached Host. A pointer to
+/// a Host that is no longer in the cache is ignored rather than painted against
+/// stale rows.
+fn bootstrap_target(
+    status: &crate::app_state::backend::ShellStatus,
+    active_host: Option<&str>,
+) -> Option<String> {
+    active_host
+        .filter(|host| {
             status
-                .last_session
-                .as_ref()
-                .map(|session| session.host_id.clone())
-                .filter(|host_id| known(host_id))
+                .hosts
+                .iter()
+                .any(|candidate| candidate.host_id == *host)
         })
-        .or_else(|| status.hosts.first().map(|host| host.host_id.clone()))
+        .map(str::to_owned)
+        .or_else(|| {
+            select_active_host(
+                &status.hosts,
+                |host| host.host_id.clone(),
+                |host| host.online,
+                status
+                    .last_session
+                    .as_ref()
+                    .map(|session| session.host_id.as_str()),
+                status.default_host.as_deref(),
+            )
+        })
 }
 
 /// Errors where Cloud may have already committed the App Session even though

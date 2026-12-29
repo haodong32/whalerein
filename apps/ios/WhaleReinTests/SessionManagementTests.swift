@@ -120,4 +120,112 @@ struct SessionManagementTests {
         #expect(picker.effective?.provider == "openai")
         #expect(picker.effective?.model == "gpt-5")
     }
+
+    @Test("ComposerOptionsBar distinguishes loading, failed, unselected, known, and offline states")
+    func composerOptionsBarBadgeStates() async throws {
+        let bridge = try AppStateBridge.scenario("management.model-picker")
+        let hostId = bridge.openHostId
+        let sessionId = bridge.openSessionId
+        let bar = ComposerOptionsBar(
+            bridge: bridge,
+            hostId: hostId,
+            sessionId: sessionId,
+            open: {}
+        )
+
+        // When a model is known, show its name both online and offline.
+        #expect(bridge.sessionManagement?.modelBadgeState == .known)
+        #expect(bar.titleText(canSelect: true) == "GPT-5")
+        #expect(bar.titleText(canSelect: false) == "GPT-5")
+
+        // When no matching management snapshot exists yet, an online bar shows loading.
+        let unmatchedBar = ComposerOptionsBar(
+            bridge: bridge,
+            hostId: hostId,
+            sessionId: "unmatched-session",
+            open: {}
+        )
+        #expect(unmatchedBar.isBusy(canSelect: true) == true)
+        #expect(unmatchedBar.titleText(canSelect: true) == L10nKey.modelLoading.string)
+        #expect(unmatchedBar.isBusy(canSelect: false) == false)
+        #expect(unmatchedBar.titleText(canSelect: false) == L10nKey.modelOffline.string)
+
+        var management = try #require(bridge.sessionManagement)
+        management.revision += 1
+        management.picker = nil
+        management.effectiveModel = nil
+        management.sessionModelStatus = .idle
+        management.modelBadgeState = .loading
+        bridge.apply(.sessionManagement(management))
+
+        #expect(bar.isBusy(canSelect: true) == true)
+        #expect(bar.hasWarning(canSelect: true) == false)
+        #expect(bar.titleText(canSelect: true) == L10nKey.modelLoading.string)
+        #expect(bar.isBusy(canSelect: false) == false)
+        #expect(bar.titleText(canSelect: false) == L10nKey.modelOffline.string)
+
+        management.revision += 1
+        management.sessionModelStatus = .failed
+        management.modelBadgeState = .failed
+        bridge.apply(.sessionManagement(management))
+
+        #expect(bar.isBusy(canSelect: true) == false)
+        #expect(bar.hasWarning(canSelect: true) == true)
+        #expect(bar.titleText(canSelect: true) == L10nKey.modelLoadFailed.string)
+        #expect(bar.hasWarning(canSelect: false) == false)
+        #expect(bar.titleText(canSelect: false) == L10nKey.modelOffline.string)
+
+        management.revision += 1
+        management.sessionModelStatus = .ready
+        management.modelBadgeState = .unselected
+        bridge.apply(.sessionManagement(management))
+
+        #expect(bar.isBusy(canSelect: true) == false)
+        #expect(bar.hasWarning(canSelect: true) == false)
+        #expect(bar.titleText(canSelect: true) == L10nKey.modelChoose.string)
+    }
+
+    @Test("SessionDetailsView model summary follows Core modelBadgeState")
+    func sessionDetailsModelSummaryFollowsBadgeState() async throws {
+        let (bridge, hostId, sessionId) = try await scopedBridge()
+        await bridge.loadSessionDetails(hostId: hostId, sessionId: sessionId)
+        let details = SessionDetailsView(
+            hostId: hostId,
+            sessionId: sessionId,
+            bridge: bridge
+        )
+
+        var management = try #require(bridge.sessionManagement)
+        var inspection = try #require(management.inspection)
+        management.revision += 1
+        inspection.picker = nil
+        inspection.effectiveModel = nil
+        inspection.sessionModelStatus = .idle
+        inspection.modelBadgeState = .loading
+        management.inspection = inspection
+        bridge.apply(.sessionManagement(management))
+        #expect(details.modelSummary == L10nKey.modelLoading.string)
+
+        management.revision += 1
+        inspection.sessionModelStatus = .failed
+        inspection.sessionModelError = AppError(code: .timeout, retryable: true)
+        inspection.modelBadgeState = .failed
+        management.inspection = inspection
+        bridge.apply(.sessionManagement(management))
+        #expect(details.modelSummary == L10nKey.modelLoadFailed.string)
+
+        management.revision += 1
+        inspection.sessionModelError = AppError(code: .unsupported, retryable: false)
+        management.inspection = inspection
+        bridge.apply(.sessionManagement(management))
+        #expect(details.modelSummary == L10nKey.modelUnavailable.string)
+
+        management.revision += 1
+        inspection.sessionModelStatus = .ready
+        inspection.sessionModelError = nil
+        inspection.modelBadgeState = .unselected
+        management.inspection = inspection
+        bridge.apply(.sessionManagement(management))
+        #expect(details.modelSummary == L10nKey.modelChoose.string)
+    }
 }

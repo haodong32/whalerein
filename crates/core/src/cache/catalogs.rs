@@ -137,6 +137,62 @@ impl Cache {
             .map(Some)
             .map_err(|_| CacheError::Corrupt)
     }
+
+    fn session_model_aad(host_id: &str, session_id: &str) -> String {
+        format!("session_model:{host_id}:{session_id}")
+    }
+
+    pub(crate) fn put_session_model(
+        &self,
+        host_id: &str,
+        session_id: &str,
+        model: &crate::api::SessionModel,
+    ) -> Result<(), CacheError> {
+        if host_id.is_empty() || session_id.is_empty() {
+            return Ok(());
+        }
+        let bytes = serde_json::to_vec(model).map_err(|_| CacheError::Corrupt)?;
+        let aad = Self::session_model_aad(host_id, session_id);
+        let sealed = self.seal(aad.as_bytes(), &bytes)?;
+        let conn = self.conn.lock().expect("cache mutex");
+        conn.execute(
+            "INSERT INTO session_models(host_id, session_id, model, updated_at_unix_ms)
+             VALUES(?1, ?2, ?3, ?4)
+             ON CONFLICT(host_id,session_id) DO UPDATE SET
+                 model = excluded.model,
+                 updated_at_unix_ms = excluded.updated_at_unix_ms",
+            params![host_id, session_id, sealed, crate::util::now_unix_ms()],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn get_session_model(
+        &self,
+        host_id: &str,
+        session_id: &str,
+    ) -> Result<Option<crate::api::SessionModel>, CacheError> {
+        if host_id.is_empty() || session_id.is_empty() {
+            return Ok(None);
+        }
+        let blob: Option<Vec<u8>> = self
+            .conn
+            .lock()
+            .expect("cache mutex")
+            .query_row(
+                "SELECT model FROM session_models WHERE host_id=?1 AND session_id=?2",
+                params![host_id, session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(blob) = blob else {
+            return Ok(None);
+        };
+        let aad = Self::session_model_aad(host_id, session_id);
+        let bytes = self.open_blob(aad.as_bytes(), &blob)?;
+        serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|_| CacheError::Corrupt)
+    }
 }
 
 #[cfg(test)]
@@ -318,5 +374,93 @@ mod tests {
         assert_eq!(cache.get_model_catalog("h1", "agent-b").unwrap(), None);
         cache.clear().unwrap();
         assert_eq!(cache.get_model_catalog("h1", "agent-a").unwrap(), None);
+    }
+
+    #[test]
+    fn session_model_round_trips_encrypted_per_session_and_clears() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(&dir.path().join("cache.sqlite3"), [9u8; 32]).unwrap();
+        assert_eq!(cache.get_session_model("h1", "s1").unwrap(), None);
+        assert_eq!(cache.get_session_model("", "s1").unwrap(), None);
+        let model = crate::api::SessionModel {
+            pending: None,
+            last_used: None,
+            default_selection: None,
+            default_is_fallback: false,
+            next: Some(crate::api::ModelChoice {
+                provider: "openai".into(),
+                model: "gpt-5".into(),
+                effort: Some("high".into()),
+            }),
+            pending_known: true,
+        };
+        cache.put_session_model("", "s1", &model).unwrap();
+        cache.put_session_model("h1", "s1", &model).unwrap();
+        cache.put_session_model("h2", "s1", &model).unwrap();
+        assert_eq!(
+            cache.get_session_model("h1", "s1").unwrap(),
+            Some(model.clone())
+        );
+        assert_eq!(cache.get_session_model("h1", "s2").unwrap(), None);
+
+        cache.delete_host("h1").unwrap();
+        assert_eq!(cache.get_session_model("h1", "s1").unwrap(), None);
+        assert_eq!(cache.get_session_model("h2", "s1").unwrap(), Some(model));
+
+        cache.clear().unwrap();
+        assert_eq!(cache.get_session_model("h2", "s1").unwrap(), None);
+    }
+
+    #[test]
+    fn replace_sessions_prunes_deleted_and_reassigned_session_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(&dir.path().join("cache.sqlite3"), [10u8; 32]).unwrap();
+        let model = crate::api::SessionModel {
+            pending: None,
+            last_used: None,
+            default_selection: None,
+            default_is_fallback: false,
+            next: Some(crate::api::ModelChoice {
+                provider: "openai".into(),
+                model: "gpt-5".into(),
+                effort: None,
+            }),
+            pending_known: true,
+        };
+        cache
+            .replace_sessions(
+                "host-1",
+                &[
+                    agent_session("s-keep", 1, "agent-a"),
+                    agent_session("s-move", 1, "agent-a"),
+                    agent_session("s-drop", 1, "agent-a"),
+                ],
+                "remote",
+                true,
+            )
+            .unwrap();
+        cache.put_session_model("host-1", "s-keep", &model).unwrap();
+        cache.put_session_model("host-1", "s-move", &model).unwrap();
+        cache.put_session_model("host-1", "s-drop", &model).unwrap();
+
+        // Replace with s-keep unchanged, s-move reassigned to agent-b, s-drop removed.
+        cache
+            .replace_sessions(
+                "host-1",
+                &[
+                    agent_session("s-keep", 2, "agent-a"),
+                    agent_session("s-move", 2, "agent-b"),
+                ],
+                "remote",
+                true,
+            )
+            .unwrap();
+
+        assert_eq!(
+            cache.get_session_model("host-1", "s-keep").unwrap(),
+            Some(model)
+        );
+        assert_eq!(cache.get_session_model("host-1", "s-move").unwrap(), None);
+        assert_eq!(cache.get_session_model("host-1", "s-drop").unwrap(), None);
     }
 }

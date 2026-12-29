@@ -589,7 +589,13 @@ async fn run_owner(
             }
             Err(error) if !watch_fatal(&error) => {
                 let keep_channel = preserves_host_channel(&error);
-                let host_offline = matches!(error, CoreError::HostOffline);
+                // Only retain Offline when the connection owner actually
+                // projected a presence-offline state. HostOffline also comes
+                // from a handshake reply on older Access nodes without a
+                // presence feed, where the relay projection is still Connected
+                // and the retry loop must mark Reconnecting.
+                let host_offline = matches!(error, CoreError::HostOffline)
+                    && core.runtime.state(&key.host_id) == ConnectionState::Offline;
                 if let Some(paged) = paged.as_mut() {
                     let mut sink = paged_sink(&core, &events, &key, &observation_id, generation);
                     paged.transport_unavailable(error.code(), &mut sink).await;
@@ -606,11 +612,11 @@ async fn run_owner(
                     // a later network restore or user retry will still wake.
                     connectivity.borrow_and_update();
                 } else {
-                    // When the Host is offline (`CoreError::HostOffline`),
-                    // `HostConnection` already owns the authoritative `Offline`
-                    // state over the live relay socket — do not overwrite it
-                    // with `Reconnecting`. Still force a fresh Noise channel on
-                    // the next attempt once presence recovers.
+                    // When presence already projected the Host offline,
+                    // `HostConnection` owns the authoritative `Offline` state
+                    // over the live relay socket — do not overwrite it with
+                    // `Reconnecting`. Still force a fresh Noise channel on the
+                    // next attempt once presence recovers.
                     if !host_offline {
                         let _ = core
                             .runtime

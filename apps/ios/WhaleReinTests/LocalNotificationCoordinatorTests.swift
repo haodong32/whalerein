@@ -316,11 +316,11 @@ final class LocalNotificationCoordinatorTests: XCTestCase {
         await coordinator.consume(alerts: [approvalA, questionB], openRouteKey: nil, appIsActive: false)
         XCTAssertEqual(lastBadge, 2)
 
-        await coordinator.removeDelivered(routeKey: approvalA.routeKey)
+        await coordinator.removeDelivered(routeKey: approvalA.routeKey, remoteDeliveryReady: false)
         XCTAssertEqual(lastBadge, 1)
         XCTAssertEqual(center.removedDeliveredIdentifiers.last, [approvalA.eventId])
 
-        await coordinator.removeDelivered(routeKey: questionB.routeKey)
+        await coordinator.removeDelivered(routeKey: questionB.routeKey, remoteDeliveryReady: false)
         XCTAssertEqual(lastBadge, 0)
 
         await coordinator.acknowledgeAll()
@@ -416,6 +416,35 @@ final class LocalNotificationCoordinatorTests: XCTestCase {
         XCTAssertEqual(center.addedRequests.count, 1)
     }
 
+    func testRemoteReadyConsumeDoesNotOverwriteAPNsBadgeAfterLocalAttentionFallback() async {
+        let alert = NotificationTestSupport.alert(phase: .awaitingApproval)
+        await coordinator.consume(
+            alerts: [alert],
+            openRouteKey: nil,
+            appIsActive: false,
+            remoteDeliveryReady: false
+        )
+        XCTAssertEqual(center.addedRequests.count, 1)
+        XCTAssertEqual(center.badges.last, 1)
+        let localBadgeWrites = center.badges.count
+
+        // Registration becomes ready while the locally posted attention route
+        // is still unviewed. APNs now owns the badge; a later consume must not
+        // write the local-only count over it.
+        await coordinator.consume(
+            alerts: [],
+            openRouteKey: nil,
+            appIsActive: false,
+            remoteDeliveryReady: true
+        )
+        XCTAssertEqual(
+            center.badges.count,
+            localBadgeWrites,
+            "remote-ready consume must not overwrite the APNs-managed badge"
+        )
+        XCTAssertEqual(center.addedRequests.count, 1)
+    }
+
     // MARK: - Clearing remote-delivered notifications
 
     func testIdentityResetClearsRemoteDeliveredNotifications() async {
@@ -489,7 +518,7 @@ final class LocalNotificationCoordinatorTests: XCTestCase {
             ]
         )
 
-        await coordinator.removeDelivered(routeKey: routeA)
+        await coordinator.removeDelivered(routeKey: routeA, remoteDeliveryReady: false)
 
         XCTAssertEqual(
             center.deliveredRequests.map(\.identifier),
@@ -500,6 +529,39 @@ final class LocalNotificationCoordinatorTests: XCTestCase {
             center.badges.last,
             1,
             "opening session A must preserve badge count for unread remote session B"
+        )
+    }
+
+    func testRemoteReadySessionOpenDoesNotOverwriteAPNsBadge() async {
+        let routeA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let routeB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        center.simulateRemoteDelivery(
+            identifier: "remote-a",
+            userInfo: [
+                NotificationRoute.routeKeyKey: routeA,
+                NotificationRoute.hostIdKey: "host-1",
+                NotificationRoute.sessionIdKey: "session-a",
+            ]
+        )
+        center.simulateRemoteDelivery(
+            identifier: "remote-b",
+            userInfo: [
+                NotificationRoute.routeKeyKey: routeB,
+                NotificationRoute.hostIdKey: "host-1",
+                NotificationRoute.sessionIdKey: "session-b",
+            ]
+        )
+
+        await coordinator.removeDelivered(routeKey: routeA, remoteDeliveryReady: true)
+
+        XCTAssertEqual(
+            center.deliveredRequests.map(\.identifier),
+            ["remote-b"],
+            "opening one session still removes only its own delivered copy"
+        )
+        XCTAssertTrue(
+            center.badges.isEmpty,
+            "opening a session while remote delivery is active must not overwrite the APNs-managed badge"
         )
     }
 

@@ -2519,6 +2519,37 @@ async fn a_thread_removed_after_listing_is_not_found_on_state_history_and_watch(
     );
 }
 
+/// A watch is live only if its thread was actually resumed. A failed resume
+/// must surface so the Hub can fail and retry instead of holding an inert
+/// stream that never receives notifications for the unloaded thread.
+#[tokio::test]
+async fn watch_propagates_a_thread_resume_failure() {
+    let directory = tempfile::tempdir().unwrap();
+    let (store, _server, _adapter, connection) = external_harness(directory.path()).await;
+    let thread = store.seed_thread("/tmp/project", "seed").await;
+    store
+        .override_method(
+            "thread/resume",
+            Override::Error(-32600, "requires experimentalApi".into()),
+        )
+        .await;
+    let watch = connection
+        .watch(
+            &session(&thread),
+            Interests {
+                conversation: true,
+                questions: false,
+                approvals: false,
+            },
+        )
+        .await;
+    let error = watch.err();
+    assert!(
+        matches!(error, Some(whalerein_hub_codex::AdapterError::Unsupported)),
+        "watch must propagate the resume rejection instead of opening an inert stream: {error:?}"
+    );
+}
+
 async fn attach_error(
     adapter: &CodexAdapter,
     candidate: &whalerein_hub_codex::AgentCandidate,

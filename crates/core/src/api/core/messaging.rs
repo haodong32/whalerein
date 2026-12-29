@@ -909,11 +909,6 @@ impl Core {
             )),
             Ok(result) => result,
         };
-        if opened.is_ok() {
-            if let Some(connection) = self.connections.running(host_id) {
-                connection.note_channel_generation(connection.generation());
-            }
-        }
         self.diagnostics.record_stage(
             opened
                 .as_ref()

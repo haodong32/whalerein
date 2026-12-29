@@ -285,10 +285,10 @@ pub enum TimestampOrder {
 pub fn classify_timestamp(at_unix_ms: i64, now_unix_ms: i64) -> TimestampOrder {
     match at_unix_ms.cmp(&now_unix_ms) {
         std::cmp::Ordering::Less => TimestampOrder::Past {
-            by_ms: now_unix_ms - at_unix_ms,
+            by_ms: now_unix_ms.saturating_sub(at_unix_ms),
         },
         std::cmp::Ordering::Greater => TimestampOrder::Future {
-            by_ms: at_unix_ms - now_unix_ms,
+            by_ms: at_unix_ms.saturating_sub(now_unix_ms),
         },
         std::cmp::Ordering::Equal => TimestampOrder::Now,
     }
@@ -342,13 +342,13 @@ pub fn validate_pairing_signature_time(
     signed_at_unix_ms: i64,
     now_unix_ms: i64,
 ) -> Result<(), TimestampError> {
-    if now_unix_ms - signed_at_unix_ms > PAIRING_SIGNATURE_PAST_MS {
+    if now_unix_ms.saturating_sub(signed_at_unix_ms) > PAIRING_SIGNATURE_PAST_MS {
         return Err(TimestampError::TooOld {
             signed_at_unix_ms,
             now_unix_ms,
         });
     }
-    if signed_at_unix_ms - now_unix_ms > PAIRING_SIGNATURE_FUTURE_MS {
+    if signed_at_unix_ms.saturating_sub(now_unix_ms) > PAIRING_SIGNATURE_FUTURE_MS {
         return Err(TimestampError::TooFarAhead {
             signed_at_unix_ms,
             now_unix_ms,
@@ -761,6 +761,44 @@ mod tests {
             ErrorCode::Unauthorized,
             "a signature outside the clock window is rejected as unauthorized"
         );
+    }
+
+    #[test]
+    fn extreme_peer_timestamps_are_classified_without_overflow() {
+        assert_eq!(
+            classify_timestamp(i64::MIN, 0),
+            TimestampOrder::Past { by_ms: i64::MAX }
+        );
+        assert_eq!(
+            classify_timestamp(i64::MAX, 0),
+            TimestampOrder::Future { by_ms: i64::MAX }
+        );
+        assert_eq!(
+            classify_timestamp(0, i64::MAX),
+            TimestampOrder::Past { by_ms: i64::MAX }
+        );
+        assert_eq!(
+            classify_timestamp(0, i64::MIN),
+            TimestampOrder::Future { by_ms: i64::MAX }
+        );
+        assert_eq!(clock_skew_label(i64::MIN, 0), Some("clock_skew"));
+
+        assert!(matches!(
+            validate_pairing_signature_time(i64::MIN, 1_000_000),
+            Err(TimestampError::TooOld { .. })
+        ));
+        assert!(matches!(
+            validate_pairing_signature_time(i64::MAX, 1_000_000),
+            Err(TimestampError::TooFarAhead { .. })
+        ));
+        assert!(matches!(
+            validate_pairing_signature_time(1_000_000, i64::MIN),
+            Err(TimestampError::TooFarAhead { .. })
+        ));
+        assert!(matches!(
+            validate_pairing_signature_time(1_000_000, i64::MAX),
+            Err(TimestampError::TooOld { .. })
+        ));
     }
 
     #[test]

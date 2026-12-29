@@ -250,17 +250,36 @@ fn join_body(leading: &str, trailing: &str) -> String {
 
 /// Byte offset one past the unquoted `>` that ends the tag starting at
 /// `text[0]`. Quoted attribute values may contain `>`, so the first `>` in the
-/// slice is not necessarily the end of the tag.
+/// slice is not necessarily the end of the tag. A quote only opens an
+/// attribute value after `=` (with optional whitespace); an apostrophe or
+/// quotation mark in ordinary tag text cannot swallow the rest of the document.
 fn tag_end(text: &str) -> Option<usize> {
     let bytes = text.as_bytes();
     let mut quote: Option<u8> = None;
+    let mut after_equals = false;
     for (index, &byte) in bytes.iter().enumerate().skip(1) {
         match quote {
-            Some(expected) if byte == expected => quote = None,
+            Some(expected) if byte == expected => {
+                quote = None;
+                after_equals = false;
+            }
             Some(_) => {}
-            None if byte == b'"' || byte == b'\'' => quote = Some(byte),
-            None if byte == b'>' => return Some(index + 1),
-            None => {}
+            None => {
+                if byte == b'>' {
+                    return Some(index + 1);
+                }
+                if after_equals {
+                    if byte.is_ascii_whitespace() {
+                        continue;
+                    }
+                    if byte == b'"' || byte == b'\'' {
+                        quote = Some(byte);
+                    }
+                    after_equals = false;
+                } else if byte == b'=' {
+                    after_equals = true;
+                }
+            }
         }
     }
     None
@@ -484,7 +503,10 @@ fn next_html_tag<'a>(
             }
             // Unknown `<!...` markup (not comment, CDATA or declaration): skip
             // to its closing `>`.
-            let end = tag_end(&text[start..])?;
+            let Some(end) = tag_end(&text[start..]) else {
+                cursor = start + 1;
+                continue;
+            };
             cursor = start + end;
             continue;
         }
@@ -512,7 +534,13 @@ fn next_html_tag<'a>(
             cursor = start + 1;
             continue;
         }
-        let end = tag_end(&text[start..])?;
+        // An unterminated/invalid candidate tag must not abort the structural
+        // scan for every later `<details>`; treat `<` as ordinary text and
+        // resume after it.
+        let Some(end) = tag_end(&text[start..]) else {
+            cursor = start + 1;
+            continue;
+        };
         let mut slash = start + end - 1;
         while slash > start && bytes[slash - 1].is_ascii_whitespace() {
             slash -= 1;

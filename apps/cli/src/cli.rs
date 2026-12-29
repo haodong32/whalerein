@@ -326,7 +326,7 @@ enum SessionArgs {
         /// Show only sessions waiting for approval or a question answer.
         #[arg(long)]
         attention: bool,
-        /// Filter to one exact working directory (a trailing slash is ignored).
+        /// Filter to one exact working directory (a trailing slash or backslash is ignored).
         #[arg(long, value_name = "PATH")]
         cwd: Option<String>,
         /// Maximum number of matching sessions to show.

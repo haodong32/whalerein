@@ -2842,6 +2842,46 @@ async fn route_refresh_replaces_running_connection_without_stranding_it() {
     );
 }
 
+#[tokio::test]
+async fn pairing_route_migration_redials_the_running_connection() {
+    let fixture = managed_ws_fixture().await;
+    let core = fixture.core.clone();
+    let old = core.host_connection("host-1").await.unwrap();
+    assert!(old.is_running());
+
+    // The Host migrates to a second relay while its original connection is
+    // still running. Pairing's route refresh persists the new route and must
+    // itself replace the stopped connection: the subsequent directory pass
+    // sees the route already applied and returns no migrated ids.
+    let replacement_ws = FakeWs::start(fixture.host.clone()).await;
+    fixture.cloud.lock().unwrap().ws_origin = replacement_ws.url();
+    core.connect_cloud("host-1")
+        .await
+        .expect("reuse the grant after the route migration");
+    let hosts = core.account_hosts().await.unwrap();
+    let migrated = core.reconcile_directory_routes(&hosts).await.unwrap();
+    assert!(
+        migrated.is_empty(),
+        "pairing already persisted the migrated route: {migrated:?}"
+    );
+    assert!(!old.is_running(), "the old-route handle must be stopped");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let replaced = loop {
+        if let Some(current) = core.connections.running("host-1") {
+            if !Arc::ptr_eq(&old, &current) {
+                break current;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "route migration never redialed the running Host on the new route"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert!(replaced.is_running());
+}
+
 /// One directory row for this profile's own Host.
 fn account_host(host_id: &str, route: crate::route::HostRoute) -> crate::api::AccountHost {
     crate::api::AccountHost {

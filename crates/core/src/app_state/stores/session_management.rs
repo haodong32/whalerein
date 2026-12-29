@@ -13,11 +13,30 @@ use crate::app_state::policy::{
 };
 use crate::app_state::snapshot::{
     AppRetainedMutation, AppSessionAgent, AppSessionDetail, AppSessionDisplay,
-    AppSessionInspection, CreateSessionView, ForkSessionView, LoadStatus, ModelSelectionView,
-    MutationStatus, RetainedMutationKind, SessionManagementSnapshot, SessionRef,
+    AppSessionInspection, CreateSessionView, EffectiveModelView, ForkSessionView, LoadStatus,
+    ModelBadgeState, ModelSelectionView, MutationStatus, RetainedMutationKind,
+    SessionManagementSnapshot, SessionRef,
 };
 use crate::app_state::stores::conversation::command_view;
 use crate::app_state::stores::op_fence::{OpFence, OpToken};
+
+fn model_badge_state(
+    effective: Option<&EffectiveModelView>,
+    session_model_status: LoadStatus,
+    catalog_status: LoadStatus,
+    catalog_error: Option<&AppError>,
+) -> ModelBadgeState {
+    if effective.is_some() {
+        return ModelBadgeState::Known;
+    }
+    if session_model_status == LoadStatus::Failed || catalog_error.is_some() {
+        return ModelBadgeState::Failed;
+    }
+    if session_model_status == LoadStatus::Ready && catalog_status != LoadStatus::Loading {
+        return ModelBadgeState::Unselected;
+    }
+    ModelBadgeState::Loading
+}
 
 /// The scope a management projection belongs to.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -507,6 +526,12 @@ impl SessionManagementStore {
             .as_ref()
             .and_then(|picker| picker.effective.clone())
             .or_else(|| effective_model_view(None, self.session_model.as_ref()));
+        let model_badge_state = model_badge_state(
+            effective_model.as_ref(),
+            self.session_model_status,
+            self.catalog_status,
+            self.catalog_error.as_ref(),
+        );
         let inspection = self
             .inspection_target
             .as_ref()
@@ -520,6 +545,7 @@ impl SessionManagementStore {
             catalog_error: self.catalog_error.clone(),
             picker,
             effective_model,
+            model_badge_state,
             session_model: self
                 .session_model
                 .as_ref()
@@ -599,6 +625,12 @@ impl SessionManagementStore {
             .as_ref()
             .and_then(|picker| picker.effective.clone())
             .or_else(|| effective_model_view(None, model));
+        let model_badge_state = model_badge_state(
+            effective_model.as_ref(),
+            model_status,
+            catalog_status,
+            catalog_error,
+        );
         AppSessionInspection {
             session: target.clone(),
             display: self.inspection_display.clone(),
@@ -610,6 +642,7 @@ impl SessionManagementStore {
             catalog_error: catalog_error.cloned(),
             picker,
             effective_model,
+            model_badge_state,
             session_model: model.map(|model| model.clone().into()),
             session_model_status: model_status,
             session_model_error: model_error.cloned(),
@@ -859,6 +892,57 @@ impl SessionManagementStore {
     pub(crate) fn seed_session_model(&mut self, model: SessionModel) {
         let token = self.session_model_fence.begin();
         self.apply_session_model(token, model);
+    }
+
+    /// Hydrate a locally persisted session model without overwriting a live
+    /// model already loaded in memory.
+    pub(crate) fn seed_cached_session_model(
+        &mut self,
+        host_id: &str,
+        session_id: &str,
+        model: SessionModel,
+    ) {
+        if host_id.is_empty() || session_id.is_empty() {
+            return;
+        }
+        let key = (host_id.to_owned(), session_id.to_owned());
+        self.cached_session_models
+            .entry(key)
+            .or_insert_with(|| model.clone());
+        let mut changed = false;
+        if self.session_model.is_none() && self.scope.matches(host_id, session_id) {
+            self.session_model = Some(model.clone());
+            if self.session_model_status == LoadStatus::Idle {
+                self.session_model_status = LoadStatus::Ready;
+            }
+            changed = true;
+        }
+        if self.inspection_model.is_none()
+            && self
+                .inspection_target
+                .as_ref()
+                .is_some_and(|target| target.host_id == host_id && target.session_id == session_id)
+        {
+            self.inspection_model = Some(model);
+            if self.inspection_model_status == LoadStatus::Idle {
+                self.inspection_model_status = LoadStatus::Ready;
+            }
+            changed = true;
+        }
+        if changed {
+            self.bump();
+        }
+    }
+
+    /// Read the in-memory cached session model for `(host_id, session_id)`.
+    pub(crate) fn cached_session_model(
+        &self,
+        host_id: &str,
+        session_id: &str,
+    ) -> Option<SessionModel> {
+        self.cached_session_models
+            .get(&(host_id.to_owned(), session_id.to_owned()))
+            .cloned()
     }
 
     pub(crate) fn fail_session_model(&mut self, token: OpToken, error: AppError) {
@@ -3184,5 +3268,95 @@ mod tests {
         let inspection = store.snapshot().inspection.expect("inspection");
         assert!(inspection.catalog.is_none());
         assert!(inspection.session_model.is_none());
+    }
+
+    #[test]
+    fn model_badge_state_distinguishes_loading_known_unselected_and_failed() {
+        let mut store = SessionManagementStore::default();
+        store.set_scope("host", Some("s1"));
+        assert_eq!(
+            store.snapshot().model_badge_state,
+            ModelBadgeState::Loading,
+            "idle session before initial fetch must report Loading, not Unselected"
+        );
+
+        let token = store.begin_session_model();
+        assert_eq!(store.snapshot().model_badge_state, ModelBadgeState::Loading);
+
+        store.fail_session_model(token, AppError::new(crate::app_state::ErrorCode::Timeout));
+        assert_eq!(store.snapshot().model_badge_state, ModelBadgeState::Failed);
+
+        let token = store.begin_session_model();
+        store.apply_session_model(
+            token,
+            SessionModel {
+                pending: None,
+                last_used: None,
+                default_selection: None,
+                default_is_fallback: false,
+                next: None,
+                pending_known: true,
+            },
+        );
+        assert_eq!(
+            store.snapshot().model_badge_state,
+            ModelBadgeState::Unselected,
+            "settled empty session model reports Unselected"
+        );
+
+        let token = store.begin_session_model();
+        store.apply_session_model(token, session_model(choice()));
+        assert_eq!(store.snapshot().model_badge_state, ModelBadgeState::Known);
+
+        // Even if a subsequent refresh fails, a known model stays Known.
+        let token = store.begin_session_model();
+        store.fail_session_model(token, AppError::new(crate::app_state::ErrorCode::Timeout));
+        assert_eq!(store.snapshot().model_badge_state, ModelBadgeState::Known);
+    }
+
+    #[test]
+    fn seed_cached_session_model_hydrates_without_overwriting_live_model() {
+        let mut store = SessionManagementStore::default();
+        store.set_scope("host", Some("s1"));
+        store.seed_cached_session_model("", "s1", session_model(choice()));
+        assert!(store.snapshot().effective_model.is_none());
+
+        store.seed_cached_session_model("host", "s1", session_model(choice()));
+        let snap = store.snapshot();
+        assert_eq!(snap.model_badge_state, ModelBadgeState::Known);
+        assert_eq!(
+            snap.effective_model.as_ref().map(|m| m.model.as_str()),
+            Some("gpt")
+        );
+        assert!(store.cached_session_model("host", "s1").is_some());
+
+        let other = ModelChoice {
+            provider: "anthropic".into(),
+            model: "claude-sonnet".into(),
+            effort: None,
+        };
+        store.seed_cached_session_model("host", "s1", session_model(other.clone()));
+        assert_eq!(
+            store
+                .snapshot()
+                .effective_model
+                .as_ref()
+                .map(|m| m.model.as_str()),
+            Some("gpt"),
+            "cached hydration must not overwrite an already-populated model"
+        );
+
+        let inspected = SessionRef::new("host", "s2");
+        let _ = store.begin_details(&inspected);
+        store.seed_cached_session_model("host", "s2", session_model(other));
+        let inspection = store.snapshot().inspection.expect("inspection");
+        assert_eq!(inspection.model_badge_state, ModelBadgeState::Known);
+        assert_eq!(
+            inspection
+                .effective_model
+                .as_ref()
+                .map(|m| m.model.as_str()),
+            Some("claude-sonnet")
+        );
     }
 }

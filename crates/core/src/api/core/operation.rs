@@ -1343,7 +1343,7 @@ mod tests {
                             "bundle_id": "com.whalerein.ios",
                             "environment": "sandbox",
                             // Synthetic lowercase-hex fixture; never a real token.
-                            "device_token": "aabbccdd",
+                            "device_token": "aabbccddaabbccddaabbccddaabbccdd",
                             "preferences": {
                                 "alerts_enabled": true,
                                 "approvals_enabled": true,

@@ -481,6 +481,18 @@ func (s *Store) EvictEnrollments(ctx context.Context, hostIDs []string) (int64, 
 		if err != nil {
 			return 0, fmt.Errorf("evict enrollment %s: %w", hostID, err)
 		}
+		if tag.RowsAffected() > 0 {
+			// The Host row is retained so a returning Host can re-pin, but its
+			// managed enrollment authority is gone. Clear the Host-signature
+			// key so HostAuthorizationKey cannot fall back to the Standalone
+			// inference and keep accepting Host-signed requests; the next
+			// verified HostReady re-pins it through SetHostAuthorizationKey.
+			if _, err := tx.Exec(ctx, `
+				UPDATE hosts SET hybrid_authorization_public_key = NULL
+				WHERE host_id = ?1`, hostID); err != nil {
+				return 0, fmt.Errorf("evict authorization key %s: %w", hostID, err)
+			}
+		}
 		if _, err := tx.Exec(ctx, `DELETE FROM external_operations WHERE host_id = ?1`, hostID); err != nil {
 			return 0, fmt.Errorf("evict operations %s: %w", hostID, err)
 		}
