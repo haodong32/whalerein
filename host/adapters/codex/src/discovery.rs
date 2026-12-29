@@ -105,7 +105,7 @@ pub(crate) fn binary_candidates(config: &CodexAdapterConfig) -> Vec<PathBuf> {
     if let Some(binary) = std::env::var_os("WHALEREIN_CODEX_BINARY") {
         paths.push(binary.into());
     }
-    if let Some(root) = &config.codex_home {
+    if let Some(root) = resolve_codex_home(config) {
         paths.extend(names.iter().map(|name| root.join("bin").join(name)));
     }
     if let Some(path) = std::env::var_os("PATH") {
@@ -504,6 +504,10 @@ mod tests {
     #[test]
     fn binary_lookup_prefers_config_then_env_then_path_then_common_roots() {
         let _serial = ENV_LOCK.lock().unwrap();
+        // The resolved-home probe consults CODEX_HOME before HOME; isolate the
+        // PATH/common-root scenarios from an inherited profile that ships its
+        // own bin/codex entry.
+        let _codex_home = EnvGuard::unset("CODEX_HOME");
         let directory = tempfile::tempdir().unwrap();
         let configured = directory.path().join("configured-codex");
         write_script(&configured, "#!/bin/sh\nexit 0\n");
@@ -588,6 +592,43 @@ mod tests {
         assert_eq!(probe_version(&wordless).await, None);
 
         assert_eq!(probe_version(&directory.path().join("absent")).await, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn binary_lookup_uses_the_resolved_codex_home_bin_entry() {
+        let _serial = ENV_LOCK.lock().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join("home");
+        let home_bin = home.join(".codex/bin");
+        std::fs::create_dir_all(&home_bin).unwrap();
+        let home_codex = home_bin.join("codex");
+        write_script(&home_codex, "#!/bin/sh\nexit 0\n");
+        let empty = directory.path().join("empty");
+        std::fs::create_dir(&empty).unwrap();
+
+        let _binary = EnvGuard::unset("WHALEREIN_CODEX_BINARY");
+        let _path = EnvGuard::set("PATH", &empty);
+        let _codex_home = EnvGuard::unset("CODEX_HOME");
+        let _home = EnvGuard::set("HOME", &home);
+        let config = CodexAdapterConfig::default();
+        assert_eq!(
+            binary_candidates(&config).into_iter().next(),
+            Some(home_codex),
+            "binary discovery must probe the HOME-resolved Codex profile"
+        );
+
+        let custom = directory.path().join("custom");
+        let custom_bin = custom.join("bin");
+        std::fs::create_dir_all(&custom_bin).unwrap();
+        let custom_codex = custom_bin.join("codex");
+        write_script(&custom_codex, "#!/bin/sh\nexit 0\n");
+        let _codex_home = EnvGuard::set("CODEX_HOME", &custom);
+        assert_eq!(
+            binary_candidates(&config).into_iter().next(),
+            Some(custom_codex),
+            "binary discovery must probe the CODEX_HOME-resolved profile"
+        );
     }
 
     #[tokio::test]

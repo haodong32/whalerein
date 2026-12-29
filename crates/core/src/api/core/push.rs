@@ -249,7 +249,7 @@ mod tests {
             platform: crate::api::PushPlatform::Ios,
             bundle_id: "com.whalerein.ios".to_owned(),
             environment: crate::api::PushEnvironment::Sandbox,
-            device_token: Some("0011aabb".to_owned()),
+            device_token: Some("0011aabb0011aabb0011aabb0011aabb".to_owned()),
             push_to_start_token: None,
             preferences: crate::api::PushPreferences::default(),
         }
@@ -270,7 +270,7 @@ mod tests {
                 platform: crate::api::PushPlatform::Ios,
                 bundle_id: "com.whalerein.ios".to_owned(),
                 environment: crate::api::PushEnvironment::Sandbox,
-                device_token: Some("0011aabb".to_owned()),
+                device_token: Some("0011aabb0011aabb0011aabb0011aabb".to_owned()),
                 push_to_start_token: None,
                 preferences: crate::api::PushPreferences::default(),
             })
@@ -392,7 +392,7 @@ mod tests {
             .set_live_activity_registration(LiveActivityRegistrationInput {
                 host_id: "host-1".to_owned(),
                 route_key: route_key.clone(),
-                activity_token: Some("0011aabb".to_owned()),
+                activity_token: Some("0011aabbccddeeff0011aabbccddeeff".to_owned()),
                 started_at_unix_ms: 1_000,
             })
             .await

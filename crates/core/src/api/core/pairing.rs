@@ -948,18 +948,10 @@ impl Core {
                 let core = core.clone();
                 let host = host.clone();
                 Box::pin(async move {
-                    let was_running = core.connections.running(&host).is_some();
-                    let changed = core.refresh_cloud_host_route(&host).await.unwrap_or(false);
-                    if changed && was_running {
-                        // `refresh_cloud_host_route` already disconnected the
-                        // stale handle synchronously; reset backoff and open a
-                        // fresh connection on the updated route.
-                        core.runtime.reset_reconnect(&host);
-                        tokio::spawn(async move {
-                            let _ = core.host_connection(&host).await;
-                        });
-                    }
-                    changed
+                    // The migration helper owns stop + replacement scheduling
+                    // so every caller (disconnect refresh, directory pass and
+                    // pairing) redials a running Host exactly once.
+                    core.refresh_cloud_host_route(&host).await.unwrap_or(false)
                 })
                     as std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
             })

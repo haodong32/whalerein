@@ -1530,6 +1530,60 @@ async fn warm_ws_queries_reuse_cached_channel_without_reentering_handshake() {
     );
 }
 
+#[tokio::test]
+async fn invalidated_channel_generation_forces_a_fresh_handshake_on_first_query() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    core.use_ws_queries();
+    assert_eq!(
+        core.list_sessions("host-1").await.unwrap().sessions.len(),
+        1
+    );
+    let connection = core
+        .connections
+        .running("host-1")
+        .expect("the warm query keeps a running Host connection");
+    let first_channel = core
+        .runtime
+        .channel("host-1")
+        .expect("the first query establishes a channel")
+        .channel_id()
+        .to_owned();
+    let steps_before = access.host.lock().unwrap().channel_handshake_steps;
+
+    // Presence offline clears the marker while the Runtime still caches the
+    // old channel. The next query must handshake again instead of reusing it.
+    connection.note_channel_generation(0);
+    assert_eq!(
+        core.list_sessions("host-1").await.unwrap().sessions.len(),
+        1
+    );
+    let steps_after = access.host.lock().unwrap().channel_handshake_steps;
+    assert!(
+        steps_after > steps_before,
+        "first query after channel invalidation must perform a fresh handshake ({steps_before} -> {steps_after})"
+    );
+    let next_channel = core
+        .runtime
+        .channel("host-1")
+        .expect("the fresh handshake installs a channel")
+        .channel_id()
+        .to_owned();
+    assert_ne!(
+        next_channel, first_channel,
+        "the stale cached channel must not be reused after invalidation"
+    );
+    assert_eq!(
+        connection.channel_generation(),
+        connection.generation(),
+        "the fresh channel belongs to the current connection generation"
+    );
+}
+
 #[test]
 fn the_node_probe_gate_is_single_flight_and_per_instance() {
     let first = NodeProbeState::new();

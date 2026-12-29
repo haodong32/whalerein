@@ -214,6 +214,15 @@ async fn ensure_channel_guarded(
     if runtime.is_revoked() {
         return Err(CoreError::Revoked);
     }
+    // A cached channel is reusable only for the connection generation that
+    // negotiated it. Presence invalidation clears the marker to 0 without
+    // clearing the Runtime cache, so the guard must force a fresh handshake
+    // here rather than letting the fallback return the stale channel.
+    if connection
+        .is_some_and(|connection| connection.channel_generation() != connection.generation())
+    {
+        force_new = true;
+    }
     if force_new {
         if let (Some(observed), Some(current)) = (&stale_channel_id, runtime.channel(host_id)) {
             if observed.as_deref() != Some(current.channel_id()) {
@@ -281,6 +290,13 @@ async fn ensure_channel_guarded(
             runtime.set_handshake_phase(host_id, HandshakePhase::Complete);
             runtime.set_sync_state(host_id, SyncState::Idle);
             runtime.reset_reconnect(host_id);
+            // Publish the generation marker only after the channel and every
+            // metadata field it gates are installed. The warm fast path takes
+            // no channel lock, so marking earlier lets a concurrent
+            // ensure_channel(false) reuse incomplete capabilities/routing.
+            if let (Some(connection), Some(generation)) = (connection, connection_generation) {
+                connection.note_channel_generation(generation);
+            }
             Ok(established.channel)
         }
         Err(error) => {

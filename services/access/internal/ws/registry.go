@@ -1019,7 +1019,6 @@ func (r *Registry) PrincipalConnections(principal Principal) int {
 // though the socket stays open for other Hosts.
 func (r *Registry) DropHostScope(match func(Principal) bool, hostID string) int {
 	r.bumpRevocationEpoch()
-	prefix := "host/" + hostID + "/"
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	// A connection that only warmed the publish-authorization cache is not a
@@ -1044,7 +1043,8 @@ func (r *Registry) DropHostScope(match func(Principal) bool, hostID string) int 
 	}
 	dropped := 0
 	for channel, subscribers := range r.channels {
-		hostScope := len(channel) > len(prefix) && channel[:len(prefix)] == prefix
+		scopeHost, _ := channelGrantScope(channel)
+		hostScope := hostID != "" && scopeHost == hostID
 		// Presence subscriptions are keyed by Device, not by Host, so the Host
 		// scope prefix does not see them. Synthesize the Device principal from
 		// the channel name and ask the same revocation predicate.
@@ -1066,6 +1066,58 @@ func (r *Registry) DropHostScope(match func(Principal) bool, hostID string) int 
 				delete(owned, channel)
 			}
 			conn.invalidateAuth()
+			dropped++
+		}
+		if len(subscribers) == 0 {
+			delete(r.channels, channel)
+		}
+	}
+	return dropped
+}
+
+// DropDeviceScope removes every subscription gated by one Device after a
+// device-wide revocation: a Host's subscription to that Device's presence lane,
+// any Device subscriptions matched by the revocation predicate, and the cached
+// publish authorization of both. Host connections stay open for other Devices,
+// but their fence advances so queued frames for the revoked Device cannot pass
+// the delivery fallback. Quota/session kicks must not call this; only a durable
+// device-wide revocation does.
+func (r *Registry) DropDeviceScope(match func(Principal) bool, deviceID string) int {
+	if deviceID == "" {
+		return 0
+	}
+	r.bumpRevocationEpoch()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	fenced := make(map[*Conn]bool)
+	for conn := range r.conns {
+		if !match(conn.principal) {
+			continue
+		}
+		r.fences[principalKey(conn.principal)]++
+		conn.invalidateAuth()
+		fenced[conn] = true
+	}
+	dropped := 0
+	for channel, subscribers := range r.channels {
+		_, scopeDevice := channelGrantScope(channel)
+		if scopeDevice == "" || scopeDevice != deviceID {
+			continue
+		}
+		for conn := range subscribers {
+			drop := conn.principal.Kind == KindHost || match(conn.principal)
+			if !drop {
+				continue
+			}
+			delete(subscribers, conn)
+			if owned := r.connChannels[conn]; owned != nil {
+				delete(owned, channel)
+			}
+			conn.invalidateAuth()
+			if !fenced[conn] {
+				r.fences[principalKey(conn.principal)]++
+				fenced[conn] = true
+			}
 			dropped++
 		}
 		if len(subscribers) == 0 {

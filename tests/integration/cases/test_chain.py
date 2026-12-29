@@ -21,7 +21,7 @@ def test_host_offline_presence_fails_fast_and_recovers_after_restart(
 
     # Stop the real Rust Host while Access stays up; wait until Access sees the
     # Host offline so the next client dial observes X-WhaleRein-Host-Online: 0.
-    scenario.plugin.stop()
+    scenario.plugin.close()
     wait(
         lambda: any(
             host["host_id"] == scenario.host and not host["online"]

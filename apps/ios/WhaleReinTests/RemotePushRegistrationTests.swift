@@ -82,9 +82,9 @@ final class RemotePushRegistrationTests: XCTestCase {
             bundleIdentifier: "com.whalerein.ios",
             preferences: PushPreferences(
                 alertsEnabled: true,
-                approvalsEnabled: true,
-                completionEnabled: false,
-                liveActivitiesEnabled: true
+                approvalsEnabled: false,
+                completionEnabled: true,
+                liveActivitiesEnabled: false
             )
         )
         guard case let .setPushRegistration(
@@ -103,7 +103,9 @@ final class RemotePushRegistrationTests: XCTestCase {
         XCTAssertEqual(deviceToken, "0011aabb")
         XCTAssertEqual(pushToStartToken, "ccddeeff")
         XCTAssertTrue(actionPreferences.alertsEnabled)
-        XCTAssertFalse(actionPreferences.completionEnabled)
+        XCTAssertFalse(actionPreferences.approvalsEnabled)
+        XCTAssertTrue(actionPreferences.completionEnabled)
+        XCTAssertFalse(actionPreferences.liveActivitiesEnabled)
     }
 
     func testLiveActivityActionBindsAndUnbinds() {
@@ -394,6 +396,24 @@ final class NotificationRuntimeWiringTests: XCTestCase {
         runtime.notificationOpenRouteKey = nil
         preferences.alertsEnabled = false
         XCTAssertEqual(routing.shouldPresent(route), [])
+    }
+
+    func testForegroundPresentationFailsClosedBeforeRoutingIsInstalled() throws {
+        let route = try XCTUnwrap(
+            NotificationRoute(userInfo: Self.routeKeyOnlyRemoteUserInfo())
+        )
+        XCTAssertEqual(
+            AppDelegate.foregroundPresentation(routing: nil, route: route),
+            [],
+            "the launch window before runtime routing is installed must not show an unvetted banner"
+        )
+        let runtime = try makeRuntime()
+        let routing = runtime.makeNotificationRouting()
+        XCTAssertEqual(
+            AppDelegate.foregroundPresentation(routing: routing, route: route),
+            [.banner, .sound],
+            "after install the runtime policy still presents valid remote alerts"
+        )
     }
 
     func testRouteKeyOnlyNotificationTapFallsBackToSessionList() throws {
