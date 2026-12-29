@@ -1283,6 +1283,31 @@ impl Hub {
         ))
     }
 
+    /// Record a live activity transition for one session in the local catalog
+    /// and notify subscribers when its cached running or updated_at state changed.
+    pub(crate) fn record_session_activity(
+        &self,
+        public_id: &str,
+        running: bool,
+        updated_at_unix_ms: Option<i64>,
+    ) {
+        let Ok(binding) = self.authority.require() else {
+            return;
+        };
+        if self
+            .store
+            .record_session_activity(
+                binding.authority.as_str(),
+                public_id,
+                running,
+                updated_at_unix_ms,
+            )
+            .unwrap_or(false)
+        {
+            self.notify_catalog_changed();
+        }
+    }
+
     /// Schedule one debounced background inventory refresh per instance.
     ///
     /// A request that already has inventory is answered from the current

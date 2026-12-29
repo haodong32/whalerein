@@ -207,7 +207,8 @@ impl Store {
                 tx.execute(
                     "UPDATE sessions SET incarnation = ?4, title = ?5, cwd = ?6, active = 1,
                             stale = 0, scope_store_id = ?7, scope_proved = ?8,
-                            verified_target = ?9, generation = ?10, updated_at = ?11,
+                            verified_target = ?9, generation = ?10,
+                            updated_at = MAX(updated_at, ?11),
                             running = ?12, queued_prompts = ?13, archived = ?14,
                             needs_confirmation = ?15
                      WHERE authority = ?1 AND registration = ?2 AND native_id = ?3",
@@ -501,20 +502,46 @@ impl Store {
         Ok(())
     }
 
+    /// Update one active session's cached `running` state and optionally
+    /// advance its `updated_at` watermark (monotonically). Returns `true` when
+    /// the stored row changed.
+    pub fn record_session_activity(
+        &self,
+        authority: &str,
+        public_id: &str,
+        running: bool,
+        updated_at_unix_ms: Option<i64>,
+    ) -> StoreResult<bool> {
+        let changed = match updated_at_unix_ms.filter(|&ts| ts > 0) {
+            Some(ts) => self.lock().execute(
+                "UPDATE sessions
+                 SET running = ?3,
+                     updated_at = MAX(updated_at, ?4)
+                 WHERE authority = ?1 AND public_id = ?2 AND active = 1
+                   AND (running <> ?3 OR updated_at < ?4)",
+                params![authority, public_id, running as i64, ts],
+            )?,
+            None => self.lock().execute(
+                "UPDATE sessions SET running = ?3
+                 WHERE authority = ?1 AND public_id = ?2 AND active = 1 AND running <> ?3",
+                params![authority, public_id, running as i64],
+            )?,
+        };
+        Ok(changed > 0)
+    }
+
     /// Update one active session's cached `running` state. Returns `true` when
-    /// the stored value changed.
+    /// the stored value changed. When a turn ends (`running == false`), the
+    /// cached `updated_at` advances monotonically so clients waiting on the
+    /// session list can detect unread completion immediately.
     pub fn set_session_running(
         &self,
         authority: &str,
         public_id: &str,
         running: bool,
     ) -> StoreResult<bool> {
-        let changed = self.lock().execute(
-            "UPDATE sessions SET running = ?3
-             WHERE authority = ?1 AND public_id = ?2 AND active = 1 AND running <> ?3",
-            params![authority, public_id, running as i64],
-        )?;
-        Ok(changed > 0)
+        let bump = (!running).then(crate::util::now_unix_ms);
+        self.record_session_activity(authority, public_id, running, bump)
     }
 
     // ------------------------------------------------------------------
