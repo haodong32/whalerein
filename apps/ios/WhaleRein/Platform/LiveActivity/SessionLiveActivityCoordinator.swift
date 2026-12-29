@@ -209,7 +209,7 @@ final class SessionLiveActivityCoordinator {
                 immediate: true,
                 outcome: privacyChanged ? "privacy_changed" : "projection_cleared"
             )
-            await endOtherSystemActivities(excluding: nil, onlyNonTerminal: !privacyChanged)
+            await endOtherSystemActivities(excluding: nil, onlyNonTerminal: true, hidesTitleOnLockScreen: hidesTitleOnLockScreen)
             return
         }
         latest = (projection, hidesTitleOnLockScreen, remotePushEligible)
@@ -417,7 +417,8 @@ final class SessionLiveActivityCoordinator {
         }
 
         if projection.phase.isTerminal {
-            if let existing = activeMatching.last {
+            // Only a card matching the desired privacy keeps the dismissal window.
+            if let existing = activeMatching.last(where: { $0.hidesTitleOnLockScreen == latest.hidesTitle }) {
                 let dismissAt = clock().addingTimeInterval(Self.terminalDismissalWindow)
                 provider.cancelPushTokenObservation(activityId: existing.id)
                 await provider.end(
@@ -426,7 +427,7 @@ final class SessionLiveActivityCoordinator {
                     dismissal: .after(dismissAt),
                     staleDate: staleDate(remoteUpdatesActive: latest.remotePushEligible)
                 )
-                await endOtherSystemActivities(excluding: existing.id)
+                await endOtherSystemActivities(excluding: existing.id, hidesTitleOnLockScreen: latest.hidesTitle)
                 endedActivationKey = activation
                 clearDismissed(routeKey: projection.routeKey)
                 notifyUnbound(
@@ -441,7 +442,7 @@ final class SessionLiveActivityCoordinator {
                     fields: ["outcome": "terminal_adopted"]
                 )
             } else {
-                await endOtherSystemActivities(excluding: nil, onlyNonTerminal: true)
+                await endOtherSystemActivities(excluding: nil, onlyNonTerminal: true, hidesTitleOnLockScreen: latest.hidesTitle)
             }
             return
         }
@@ -491,24 +492,23 @@ final class SessionLiveActivityCoordinator {
     /// enforcing the single-card invariant across relaunches and push-to-start.
     private func endOtherSystemActivities(
         excluding excludedId: String?,
-        onlyNonTerminal: Bool = false
+        onlyNonTerminal: Bool = false,
+        hidesTitleOnLockScreen: Bool? = nil
     ) async {
         let activities = await provider.currentActivities()
-        await endSystemActivities(
-            activities,
-            excluding: excludedId,
-            onlyNonTerminal: onlyNonTerminal
-        )
+        await endSystemActivities(activities, excluding: excludedId, onlyNonTerminal: onlyNonTerminal, hidesTitleOnLockScreen: hidesTitleOnLockScreen)
     }
 
     private func endSystemActivities(
         _ activities: [LiveActivityRecord],
         excluding excludedId: String?,
-        onlyNonTerminal: Bool = false
+        onlyNonTerminal: Bool = false,
+        hidesTitleOnLockScreen: Bool? = nil
     ) async {
         let fallbackStale = staleDate(remoteUpdatesActive: false)
         for activity in activities where activity.id != excludedId {
-            if onlyNonTerminal, !activity.isActive { continue }
+            let privacyMismatch = hidesTitleOnLockScreen.map { $0 != activity.hidesTitleOnLockScreen } ?? false
+            if onlyNonTerminal, !activity.isActive, !privacyMismatch { continue }
             provider.cancelPushTokenObservation(activityId: activity.id)
             await provider.end(
                 activityId: activity.id,
@@ -715,12 +715,9 @@ final class SessionLiveActivityCoordinator {
 
     // MARK: - Stale policy
 
-    /// The coordinator owns the clock: the provider only writes the value into
-    /// `ActivityContent`.
+    /// The coordinator owns the clock: the provider only writes the value into `ActivityContent`.
     private func staleDate(remoteUpdatesActive: Bool) -> Date {
-        clock().addingTimeInterval(
-            remoteUpdatesActive ? Self.remoteStaleWindow : Self.localStaleWindow
-        )
+        clock().addingTimeInterval(remoteUpdatesActive ? Self.remoteStaleWindow : Self.localStaleWindow)
     }
 
     private func staleDate(_ tracked: Tracked?) -> Date {
@@ -747,8 +744,7 @@ final class SessionLiveActivityCoordinator {
         }
     }
 
-    /// One activation survives phase changes; a new turn (new `startedAt`) or a
-    /// new session is a new activation.
+    /// One activation survives phase changes; a new turn (`startedAt`) or session is a new activation.
     static func activationKey(for projection: ActivityProjection) -> String {
         "\(projection.routeKey):\(projection.startedAtUnixMs)"
     }
@@ -756,43 +752,24 @@ final class SessionLiveActivityCoordinator {
     private func clampedStartedAt(from startedAtUnixMs: Int64) -> Date {
         let now = clock()
         let raw = Date(timeIntervalSince1970: TimeInterval(startedAtUnixMs) / 1000)
-        if raw > now || now.timeIntervalSince(raw) > Self.maximumActivityLifetime {
-            return now
-        }
-        return raw
+        return (raw > now || now.timeIntervalSince(raw) > Self.maximumActivityLifetime) ? now : raw
     }
 
     private func upsertMetadata(for projection: ActivityProjection) {
         try? metadataStore.upsert(
-            routeKey: projection.routeKey,
-            hostId: projection.session.hostId,
-            sessionId: projection.session.sessionId,
-            title: projection.title,
-            workspaceLabel: projection.workspaceLabel,
-            hostLabel: projection.hostLabel,
-            agentLabel: projection.agentLabel
+            routeKey: projection.routeKey, hostId: projection.session.hostId, sessionId: projection.session.sessionId,
+            title: projection.title, workspaceLabel: projection.workspaceLabel,
+            hostLabel: projection.hostLabel, agentLabel: projection.agentLabel
         )
     }
 
     // MARK: - Logging
 
-    private func logEvent(
-        _ event: String,
-        routeKey: String?,
-        fields: [String: String]
-    ) {
-        log.log(
-            .info,
-            .runtime,
-            event,
-            correlation: routeKey.map { String($0.prefix(8)) },
-            fields: fields
-        )
+    private func logEvent(_ event: String, routeKey: String?, fields: [String: String]) {
+        log.log(.info, .runtime, event, correlation: routeKey.map { String($0.prefix(8)) }, fields: fields)
     }
 }
 
 private extension SessionActivityPhase {
-    var isTerminal: Bool {
-        self == .completed || self == .failed
-    }
+    var isTerminal: Bool { self == .completed || self == .failed }
 }

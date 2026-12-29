@@ -36,8 +36,8 @@ use crate::discovery::{
     version_supported, EndpointKind,
 };
 use crate::identity::{
-    agent_key, endpoint_fingerprint, external_incarnation, is_user_private, local_incarnation,
-    new_nonce, registration_key, socket_identity,
+    agent_key, endpoint_fingerprint, external_incarnation, local_incarnation, new_nonce,
+    registration_key, socket_identity,
 };
 use crate::protocol::{InitializeResult, JsonId, MIN_SUPPORTED_VERSION, PRODUCT_KEY};
 
@@ -580,7 +580,7 @@ impl CodexAdapter {
         let (parts, child) = match &kind {
             #[cfg(unix)]
             EndpointKind::ExternalUnix(path) => {
-                if !is_user_private(path) {
+                if !crate::identity::is_user_private(path) {
                     return Err(AdapterError::AttachmentRejected(
                         "external socket is not user-private".into(),
                     ));

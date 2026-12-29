@@ -72,6 +72,59 @@ func TestDropHostScopeDropsRevokedDevicePresence(t *testing.T) {
 	assertNoChannel(t, host, DevicePresenceChannel("d"))
 }
 
+// A bound Device auto-subscribes its Host's presence feed. Revoking that grant
+// must drop the presence subscription with the rest of the fixed channels;
+// otherwise later Host connect/disconnect frames still reach the revoked Device.
+func TestDropHostScopeDropsBoundDeviceHostPresence(t *testing.T) {
+	fixture := newAuthFixture()
+	server := newTestServer(t, fixture)
+	url := newTestURL(t, server)
+	device := dial(t, url+"?host_id=h", "device-token")
+	waitConnections(t, server, 1)
+	if body, ok := readHostPresenceFrom(t, device, "h", 2*time.Second); !ok || body != 0 {
+		t.Fatalf("initial host presence = %d, %v; want offline snapshot", body, ok)
+	}
+
+	delete(fixture.grants, "s/h")
+	if dropped := server.DropHostScope(func(principal Principal) bool {
+		return principal.Kind == KindDevice && principal.DeviceID == "d"
+	}, "h"); dropped != len(deviceFixedChannels("h", "d")) {
+		t.Fatalf("dropped subscriptions = %d, want all %d fixed device channels including host presence",
+			dropped, len(deviceFixedChannels("h", "d")))
+	}
+	conn := onlyDeviceConn(t, server)
+	if server.registry.subscribed(conn, HostPresenceChannel("h")) {
+		t.Fatal("revoked Device remains subscribed to its Host's presence lane")
+	}
+	server.registry.publish(HostPresenceChannel("h"), []byte{1}, "", true, time.Now().Add(time.Minute))
+	assertNoChannel(t, device, HostPresenceChannel("h"))
+}
+
+// Device-wide revocation closes the Device's connections, but a Host that
+// followed that Device's presence lane must lose the subscription too; after a
+// later re-pair its connection must not receive frames for the revoked scope.
+func TestDropDeviceScopeDropsHostDevicePresence(t *testing.T) {
+	fixture := newAuthFixture()
+	server := newTestServer(t, fixture)
+	server.SetHostDeviceGrants(fakeHostGrants{active: map[string]bool{"h/d": true}})
+	url := newTestURL(t, server)
+	host := dial(t, url, "host:h:host-credential")
+	waitConnections(t, server, 1)
+	writeFrame(t, host, Frame{Type: TypeSubscribe, MessageID: 1, Channel: DevicePresenceChannel("d")})
+	if ack := readFrame(t, host, TypeAck); ack.ErrorCode != statusOK {
+		t.Fatalf("device presence subscribe = %+v", ack)
+	}
+
+	if dropped := server.DropDeviceScope(func(principal Principal) bool {
+		return (principal.Kind == KindDevice && principal.DeviceID == "d") ||
+			(principal.Kind == KindHost && principal.HostID == "h")
+	}, "d"); dropped != 1 {
+		t.Fatalf("dropped subscriptions = %d, want the Host's Device presence lane", dropped)
+	}
+	server.registry.publish(DevicePresenceChannel("d"), []byte{1}, "", true, time.Now().Add(time.Minute))
+	assertNoChannel(t, host, DevicePresenceChannel("d"))
+}
+
 // A bound Host only receives a Device's direct presence push while an active
 // grant exists; a revoked grant fails closed.
 func TestBoundHostPresenceRequiresAnActiveGrant(t *testing.T) {

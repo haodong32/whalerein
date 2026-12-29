@@ -138,14 +138,26 @@ final class SessionRoutingCoordinator {
     private func currentSwitcherHostId() -> String? {
         guard let bridge = runtime.bridge else { return nil }
         let hosts = bridge.hosts
-        let selected = runtime.selectedHostId.flatMap { id in
+        // An open conversation was explicitly opened on its Host (deep link,
+        // notification or session row). Until it closes, that Host outranks
+        // Core's possibly stale landing Host: openConversation dispatches
+        // SetActiveHost asynchronously, so landing can still name the previous
+        // Host during an immediate switcher refresh.
+        let conversationHostId: String? = runtime.conversation?.hostId
+        let conversationHost = conversationHostId.flatMap { id -> String? in
             hosts.contains(where: { $0.hostId == id }) ? id : nil
         }
-        let defaultHost = bridge.shell?.defaultHost.flatMap { id in
+        let selected = runtime.selectedHostId.flatMap { id -> String? in
             hosts.contains(where: { $0.hostId == id }) ? id : nil
         }
-        return bridge.shell?.landing.pairedActiveHostId
-            .flatMap { id in hosts.contains(where: { $0.hostId == id }) ? id : nil }
+        let defaultHost = bridge.shell?.defaultHost.flatMap { id -> String? in
+            hosts.contains(where: { $0.hostId == id }) ? id : nil
+        }
+        let landingHost = bridge.shell?.landing.pairedActiveHostId.flatMap { id -> String? in
+            hosts.contains(where: { $0.hostId == id }) ? id : nil
+        }
+        return conversationHost
+            ?? landingHost
             ?? selected
             ?? defaultHost
             ?? hosts.first(where: \.online)?.hostId

@@ -416,3 +416,48 @@ func TestRotationClearAllowsRepairPairingAfterRevokedGrant(t *testing.T) {
 		t.Fatalf("rotation repair pairing = committed=%v err=%v, want committed", committed, err)
 	}
 }
+
+// Evicting a managed Host removes its enrollment authority; the pinned hybrid
+// authorization key must not keep accepting Host-signed HTTP requests through
+// the Standalone legacy path. A returning Host re-pins on its next verified
+// HostReady, while an unrelated managed Host keeps its key.
+func TestEvictionClearsManagedHostAuthorizationKey(t *testing.T) {
+	s, _ := storetest.NewSQLite(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	key := testHybridKey(7)
+
+	enrollCloudHost(t, s, "workspace", "host-managed", "1", "enroll-managed", now)
+	enrollCloudHost(t, s, "workspace", "host-other", "1", "enroll-other", now)
+	if err := s.SetHostAuthorizationKey(ctx, "host-managed", key); err != nil {
+		t.Fatalf("pin managed Host key: %v", err)
+	}
+	if err := s.SetHostAuthorizationKey(ctx, "host-other", key); err != nil {
+		t.Fatalf("pin other Host key: %v", err)
+	}
+	if _, err := s.HostAuthorizationKey(ctx, "host-managed"); err != nil {
+		t.Fatalf("pinned key not readable before eviction: %v", err)
+	}
+
+	if evicted, err := s.EvictEnrollments(ctx, []string{"host-managed"}); err != nil || evicted != 1 {
+		t.Fatalf("evict = %d, err=%v, want 1", evicted, err)
+	}
+	if _, err := s.HostAuthorizationKey(ctx, "host-managed"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("evicted managed Host key = %v, want ErrNotFound", err)
+	}
+	if _, err := s.HostAuthorizationKey(ctx, "host-other"); err != nil {
+		t.Fatalf("unrelated managed Host key was cleared: %v", err)
+	}
+
+	// A returning Host re-pins after a verified enrollment becomes ready.
+	enrollCloudHost(t, s, "workspace", "host-managed", "2", "enroll-return", now.Add(time.Second))
+	if _, err := s.HostAuthorizationKey(ctx, "host-managed"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("returning Host used a key before re-pinning: %v", err)
+	}
+	if err := s.SetHostAuthorizationKey(ctx, "host-managed", key); err != nil {
+		t.Fatalf("returning Host re-pin: %v", err)
+	}
+	if got, err := s.HostAuthorizationKey(ctx, "host-managed"); err != nil || !bytes.Equal(got, key) {
+		t.Fatalf("returning Host key = %v, err=%v", len(got), err)
+	}
+}

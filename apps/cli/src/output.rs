@@ -401,7 +401,16 @@ fn attachment_save_command(key: &SessionKey, reference: &str, name: Option<&str>
 fn attachment_name_overrides(
     attachments: &[content_block::AttachmentContent],
 ) -> Vec<Option<String>> {
-    let mut counts = std::collections::HashMap::new();
+    // Reserve every save-producing Source name up front, case-folded for
+    // default case-insensitive filesystems. A generated name must not collide
+    // with an earlier name, a later Source suggestion, or another generated
+    // name.
+    let mut reserved: std::collections::HashSet<String> = attachments
+        .iter()
+        .filter(|attachment| attachment.available && !attachment.attachment_ref.is_empty())
+        .map(|attachment| attachment_display_name(attachment).to_ascii_lowercase())
+        .collect();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut overrides = Vec::with_capacity(attachments.len());
     let mut position = 0usize;
     for attachment in attachments {
@@ -410,16 +419,20 @@ fn attachment_name_overrides(
             continue;
         }
         let display = attachment_display_name(attachment);
-        let count = counts.entry(display).or_insert(0usize);
-        *count += 1;
         position += 1;
-        if *count == 1 {
+        if seen.insert(display.to_ascii_lowercase()) {
             overrides.push(None);
         } else {
-            overrides.push(Some(format!(
-                "attachment-{position}.{}",
-                attachment_extension(&attachment.media_type)
-            )));
+            let extension = attachment_extension(&attachment.media_type);
+            let mut index = position;
+            loop {
+                let candidate = format!("attachment-{index}.{extension}");
+                if reserved.insert(candidate.to_ascii_lowercase()) {
+                    overrides.push(Some(candidate));
+                    break;
+                }
+                index += 1;
+            }
         }
     }
     overrides

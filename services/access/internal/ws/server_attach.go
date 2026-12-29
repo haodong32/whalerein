@@ -176,6 +176,16 @@ func (s *Server) DropHostScope(match func(Principal) bool, hostID string) int {
 	return s.registry.DropHostScope(match, hostID)
 }
 
+// DropDeviceScope removes every subscription and cached publish authorization
+// gated by one Device after a device-wide revocation. Matching Host
+// connections stay open for their other Devices.
+func (s *Server) DropDeviceScope(match func(Principal) bool, deviceID string) int {
+	if s == nil {
+		return 0
+	}
+	return s.registry.DropDeviceScope(match, deviceID)
+}
+
 // LiveRefs returns the live connection instances matching one predicate.
 func (s *Server) LiveRefs(match func(Principal) bool) []Ref {
 	if s == nil {

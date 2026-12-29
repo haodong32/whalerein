@@ -353,8 +353,64 @@ fn until_idle_gate_reads_core_state_and_waits_for_initial_questions() {
     approved.state = ApprovalState::Approved;
     assert_eq!(
         state_gate.observe(&idle_state_payload(RunPhase::Idle, vec![approved], true)),
-        Some("idle")
+        None,
+        "Reset cleared question readiness; idle must wait for a fresh authoritative facet"
     );
+    assert_eq!(state_gate.observe(&question_payload(false)), Some("idle"));
+}
+
+#[test]
+fn until_idle_gate_does_not_settle_stale_or_unavailable_questions() {
+    // A retained stale or failed question read cannot prove there is no
+    // pending question; only Current (or the explicit no-capability
+    // Unsupported facet) may settle it.
+    for pending in [
+        SessionEventPayload::Questions(QuestionView::stale(None, Vec::new(), "connection_lost")),
+        SessionEventPayload::Questions(QuestionView::unavailable(None, Vec::new(), "unavailable")),
+    ] {
+        let mut gate = UntilIdleGate::default();
+        assert_eq!(
+            gate.observe(&idle_state_payload(RunPhase::Idle, Vec::new(), true)),
+            None
+        );
+        assert_eq!(gate.observe(&pending), None);
+        assert_eq!(
+            gate.observe(&idle_state_payload(RunPhase::Idle, Vec::new(), true)),
+            None
+        );
+        assert_eq!(gate.observe(&question_payload(false)), Some("idle"));
+    }
+}
+
+#[test]
+fn until_idle_gate_resets_question_settled_on_reset_and_stale() {
+    let mut gate = UntilIdleGate::default();
+    assert_eq!(gate.observe(&question_payload(false)), None);
+    assert_eq!(
+        gate.observe(&SessionEventPayload::Conversation(ViewUpdate::Reset)),
+        None
+    );
+    assert_eq!(
+        gate.observe(&idle_state_payload(RunPhase::Idle, Vec::new(), true)),
+        None
+    );
+    assert_eq!(gate.observe(&question_payload(false)), Some("idle"));
+
+    let mut gate = UntilIdleGate::default();
+    assert_eq!(gate.observe(&question_payload(false)), None);
+    assert_eq!(
+        gate.observe(&SessionEventPayload::Questions(QuestionView::stale(
+            None,
+            Vec::new(),
+            "connection_lost",
+        ))),
+        None
+    );
+    assert_eq!(
+        gate.observe(&idle_state_payload(RunPhase::Idle, Vec::new(), true)),
+        None
+    );
+    assert_eq!(gate.observe(&question_payload(false)), Some("idle"));
 }
 
 fn version_check(

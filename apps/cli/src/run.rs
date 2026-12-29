@@ -2868,10 +2868,11 @@ fn cli_request_outcome(result: &Result<CliOutcome, CoreError>) -> CommandOutcome
 ///
 /// The decision uses the same vocabulary as `session wait`: pending user input
 /// wins over an idle phase, a question batch stops only when it is answerable,
-/// and an idle phase stops only once both the approval query (`approvals_loaded`)
-/// and the initial question snapshot (`freshness != Loading`) have settled. That
-/// way an idle baseline arriving ahead of an answerable question batch never
-/// misreports `idle` instead of `awaiting_question`.
+/// and an idle phase stops only once the approval query (`approvals_loaded`) is
+/// ready and the question facet is authoritative: `Current`, or `Unsupported`
+/// for a Host without question capability. `Loading`, `Stale`, and
+/// `Unavailable` never establish idle, and a `Reset` clears both readiness
+/// flags so a reconnect must re-establish them.
 #[derive(Default)]
 struct UntilIdleGate {
     idle_ready: bool,
@@ -2895,13 +2896,17 @@ impl UntilIdleGate {
             }
             SessionEventPayload::Conversation(ViewUpdate::Reset) => {
                 self.idle_ready = false;
+                self.questions_settled = false;
                 None
             }
             SessionEventPayload::Questions(view) => {
                 if view.batches.iter().any(|batch| batch.answerable) {
                     return Some("awaiting_question");
                 }
-                self.questions_settled = view.freshness != QuestionFreshness::Loading;
+                self.questions_settled = matches!(
+                    view.freshness,
+                    QuestionFreshness::Current | QuestionFreshness::Unsupported
+                );
                 (self.idle_ready && self.questions_settled).then_some("idle")
             }
             _ => None,

@@ -2026,7 +2026,7 @@ async fn native_ios_sign_in_resyncs_a_retained_push_registration() {
                 "platform": "ios",
                 "bundle_id": "com.whalerein.ios",
                 "environment": "sandbox",
-                "device_token": "0011aabb",
+                "device_token": "0011aabb0011aabb0011aabb0011aabb",
                 "preferences": {
                     "alerts_enabled": true,
                     "approvals_enabled": true,

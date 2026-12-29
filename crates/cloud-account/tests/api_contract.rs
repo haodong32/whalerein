@@ -604,15 +604,27 @@ fn registration(device_token: &str) -> PushRegistration {
         bundle_id: "com.whalerein.ios".to_owned(),
         apns_env: PushEnvironment::Sandbox,
         device_token: device_token.to_owned(),
-        push_to_start_token: Some("c0ffee".to_owned()),
+        push_to_start_token: Some(valid_push_start_token()),
         preferences: preferences(),
     }
 }
 
 fn bad_bundle_registration() -> PushRegistration {
-    let mut registration = registration("0011");
+    let mut registration = registration(&valid_device_token());
     registration.bundle_id = "bad bundle".to_owned();
     registration
+}
+
+fn valid_device_token() -> String {
+    "0011aabb".repeat(4)
+}
+
+fn valid_push_start_token() -> String {
+    "c0ffee00".repeat(4)
+}
+
+fn valid_activity_token() -> String {
+    "0011aabbccddeeff".repeat(2)
 }
 
 fn request_body(request: &str) -> serde_json::Value {
@@ -629,7 +641,11 @@ fn request_body(request: &str) -> serde_json::Value {
 
 #[test]
 fn push_token_grammar_is_lowercase_hexadecimal() {
-    assert!(valid_push_token("abcdef0123456789"));
+    assert!(valid_push_token("abcdef0123456789abcdef0123456789"));
+    assert!(valid_push_token(&"a".repeat(32)));
+    assert!(valid_push_token(&"a".repeat(512)));
+    assert!(!valid_push_token(&"a".repeat(30)));
+    assert!(!valid_push_token(&"a".repeat(514)));
     assert!(!valid_push_token(""));
     assert!(!valid_push_token("ABCDEF"));
     assert!(!valid_push_token("abc"));
@@ -641,20 +657,20 @@ fn push_token_grammar_is_lowercase_hexadecimal() {
 
 #[test]
 fn registration_debug_redacts_tokens() {
-    let registration = registration("deadbeef00112233");
+    let registration = registration(&valid_device_token());
     let rendered = format!("{registration:?}");
-    assert!(!rendered.contains("deadbeef00112233"), "{rendered}");
-    assert!(!rendered.contains("c0ffee"), "{rendered}");
+    assert!(!rendered.contains(&valid_device_token()), "{rendered}");
+    assert!(!rendered.contains(&valid_push_start_token()), "{rendered}");
     assert!(rendered.contains("present"));
 
     let activity = LiveActivityRegistration {
         host_id: "host-1".to_owned(),
         route_key: "b".repeat(32),
-        activity_token: "feedface".to_owned(),
+        activity_token: valid_activity_token(),
         started_at_unix_ms: 7,
     };
     let rendered = format!("{activity:?}");
-    assert!(!rendered.contains("feedface"));
+    assert!(!rendered.contains(&valid_activity_token()));
     assert!(rendered.contains("present"));
 }
 
@@ -662,7 +678,11 @@ fn registration_debug_redacts_tokens() {
 async fn put_push_token_posts_the_camel_case_contract() {
     let (origin, request) = respond_once("204 No Content", "", Vec::new()).await;
     api(origin)
-        .put_push_token("session-bearer", "device_1", &registration("0011aabb"))
+        .put_push_token(
+            "session-bearer",
+            "device_1",
+            &registration(&valid_device_token()),
+        )
         .await
         .expect("204 is the documented success");
 
@@ -679,8 +699,8 @@ async fn put_push_token_posts_the_camel_case_contract() {
     assert_eq!(body["platform"], "ios");
     assert_eq!(body["bundleId"], "com.whalerein.ios");
     assert_eq!(body["apnsEnv"], "sandbox");
-    assert_eq!(body["deviceToken"], "0011aabb");
-    assert_eq!(body["pushToStartToken"], "c0ffee");
+    assert_eq!(body["deviceToken"], valid_device_token());
+    assert_eq!(body["pushToStartToken"], valid_push_start_token());
     assert_eq!(body["preferences"]["alertsEnabled"], true);
     assert_eq!(body["preferences"]["approvalsEnabled"], true);
     assert_eq!(body["preferences"]["completionEnabled"], false);
@@ -711,7 +731,7 @@ async fn live_activity_routes_bind_and_unbind_the_single_focus() {
     let binding = LiveActivityRegistration {
         host_id: "host-1".to_owned(),
         route_key: "c".repeat(32),
-        activity_token: "0011aabbccdd".to_owned(),
+        activity_token: valid_activity_token(),
         started_at_unix_ms: 1_798_092_000_000,
     };
     api(origin)
@@ -726,7 +746,7 @@ async fn live_activity_routes_bind_and_unbind_the_single_focus() {
     let body = request_body(&request);
     assert_eq!(body["hostId"], "host-1");
     assert_eq!(body["routeKey"], "c".repeat(32));
-    assert_eq!(body["activityToken"], "0011aabbccdd");
+    assert_eq!(body["activityToken"], valid_activity_token());
     assert_eq!(body["startedAtUnixMs"], 1_798_092_000_000_i64);
 
     let (origin, request) = respond_once("204 No Content", "", Vec::new()).await;
@@ -774,7 +794,7 @@ async fn push_routes_accept_wire_valid_identifiers_and_percent_encode_device_pat
     let binding = LiveActivityRegistration {
         host_id: host_id.clone(),
         route_key: "c".repeat(32),
-        activity_token: "0011aabbccdd".to_owned(),
+        activity_token: valid_activity_token(),
         started_at_unix_ms: 1_798_092_000_000,
     };
     api(origin)
@@ -823,7 +843,7 @@ async fn push_invalid_inputs_never_open_a_connection() {
         let bad_activity = LiveActivityRegistration {
             host_id: bad_host.to_owned(),
             route_key: "c".repeat(32),
-            activity_token: "0011aabb".to_owned(),
+            activity_token: valid_activity_token(),
             started_at_unix_ms: 1,
         };
         let error = api
@@ -839,7 +859,29 @@ async fn push_invalid_inputs_never_open_a_connection() {
         registration(""),
         registration("UPPER"),
         registration("abc"),
+        registration("aabb"),
+        registration(&"a".repeat(30)),
         bad_bundle_registration(),
+        {
+            let mut registration = registration(&valid_device_token());
+            registration.bundle_id = "com.example_app".to_owned();
+            registration
+        },
+        {
+            let mut registration = registration(&valid_device_token());
+            registration.bundle_id = "-leading.example".to_owned();
+            registration
+        },
+        {
+            let mut registration = registration(&valid_device_token());
+            registration.bundle_id = "ab".to_owned();
+            registration
+        },
+        {
+            let mut registration = registration(&valid_device_token());
+            registration.bundle_id = format!("a{}", "b".repeat(200));
+            registration
+        },
     ] {
         let error = api
             .put_push_token("session-bearer", "device_1", &bad)
@@ -850,7 +892,7 @@ async fn push_invalid_inputs_never_open_a_connection() {
     let activity = LiveActivityRegistration {
         host_id: "host-1".to_owned(),
         route_key: "short".to_owned(),
-        activity_token: "0011aabb".to_owned(),
+        activity_token: valid_activity_token(),
         started_at_unix_ms: 1,
     };
     let error = api

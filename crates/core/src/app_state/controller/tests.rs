@@ -14294,6 +14294,146 @@ async fn bootstrap_publishes_the_cache_projection_before_any_network_await() {
 }
 
 #[tokio::test]
+async fn bootstrap_paints_and_monitors_the_last_session_host_over_default_host() {
+    let shell = crate::app_state::backend::ShellStatus {
+        paired: true,
+        signed_in: true,
+        default_host: Some("host-a".into()),
+        hosts: vec![cached_host("host-a"), cached_host("host-b")],
+        last_session: Some(crate::app_state::snapshot::LastSessionRef {
+            host_id: "host-b".into(),
+            session_id: "session-b".into(),
+            title: "Last on B".into(),
+        }),
+        ..crate::app_state::backend::ShellStatus::default()
+    };
+    let mut backend = BarrierBackend::new();
+    backend.local_shell = Some(shell.clone());
+    backend.shell_first = Some(shell);
+    backend.cached_session_rows = Some(vec![cached_summary("session-b", "/work/b")]);
+    backend.sessions = Some(cached_page("session-b", "/work/b"));
+    let backend = Arc::new(backend);
+    let controller = AppController::new(Arc::clone(&backend) as Arc<dyn CoreBackend>);
+
+    controller
+        .dispatch(AppAction::Bootstrap)
+        .await
+        .expect("bootstrap");
+    let snapshot = all(&controller);
+    assert_eq!(
+        snapshot.session_list.host_id, "host-b",
+        "Bootstrap's first page must belong to the last-session Host, not the configured default"
+    );
+
+    wait_until(&controller, |_| {
+        backend
+            .start_monitor_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 1
+    })
+    .await;
+    assert_eq!(
+        backend
+            .reset_reconnect_hosts
+            .lock()
+            .expect("reset reconnect hosts")
+            .as_slice(),
+        &["host-b".to_owned()],
+        "cold start must wake the last-session Host's connection"
+    );
+    assert_eq!(
+        backend
+            .monitored_host_ids
+            .lock()
+            .expect("monitored host ids")
+            .as_slice(),
+        &[vec!["host-b".to_owned()]],
+        "cold start must monitor the same Host whose page it painted"
+    );
+}
+
+#[tokio::test]
+async fn a_second_bootstrap_keeps_the_current_active_host_target() {
+    let shell = crate::app_state::backend::ShellStatus {
+        paired: true,
+        signed_in: true,
+        default_host: Some("host-a".into()),
+        hosts: vec![cached_host("host-a"), cached_host("host-b")],
+        last_session: Some(crate::app_state::snapshot::LastSessionRef {
+            host_id: "host-a".into(),
+            session_id: "session-a".into(),
+            title: "Last on A".into(),
+        }),
+        ..crate::app_state::backend::ShellStatus::default()
+    };
+    let mut backend = BarrierBackend::new();
+    backend.local_shell = Some(shell.clone());
+    backend.shell_first = Some(shell.clone());
+    backend.shell_after = Some(shell);
+    backend.cached_session_rows = Some(vec![cached_summary("session-a", "/work/a")]);
+    backend.sessions = Some(cached_page("session-a", "/work/a"));
+    let backend = Arc::new(backend);
+    let controller = AppController::new(Arc::clone(&backend) as Arc<dyn CoreBackend>);
+
+    controller
+        .dispatch(AppAction::Bootstrap)
+        .await
+        .expect("first bootstrap");
+    assert_eq!(all(&controller).session_list.host_id, "host-a");
+    wait_until(&controller, |_| {
+        backend
+            .start_monitor_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 1
+    })
+    .await;
+    controller
+        .dispatch(AppAction::SetActiveHost {
+            host_id: Some("host-b".into()),
+        })
+        .await
+        .expect("select host-b");
+
+    // A foreground/second bootstrap re-reads the cache. The user's explicit
+    // active Host is still in that cache and must outrank default/last-session
+    // precedence for both the painted page and the monitor target.
+    controller
+        .dispatch(AppAction::Bootstrap)
+        .await
+        .expect("second bootstrap");
+    assert_eq!(
+        all(&controller).session_list.host_id,
+        "host-b",
+        "a second Bootstrap must keep the current active Host as its data target"
+    );
+    wait_until(&controller, |_| {
+        backend
+            .start_monitor_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            >= 2
+    })
+    .await;
+    assert_eq!(
+        backend
+            .monitored_host_ids
+            .lock()
+            .expect("monitored host ids")
+            .last(),
+        Some(&vec!["host-b".to_owned()]),
+        "the second Bootstrap must monitor the active Host it painted"
+    );
+    assert_eq!(
+        backend
+            .reset_reconnect_hosts
+            .lock()
+            .expect("reset reconnect hosts")
+            .last(),
+        Some(&"host-b".to_owned()),
+        "the second Bootstrap must wake the active Host's connection"
+    );
+}
+
+#[tokio::test]
 async fn bootstrap_directory_authentication_required_signs_the_shell_out() {
     let mut backend = BarrierBackend::new();
     backend.service = crate::api::ClientService::WhaleReinCloud;
@@ -15538,8 +15678,8 @@ async fn set_scenario_push_registration(controller: &AppController) {
             platform: crate::app_state::snapshot::PushPlatform::Ios,
             bundle_id: "com.whalerein.ios".to_owned(),
             environment: crate::app_state::snapshot::PushEnvironment::Sandbox,
-            device_token: Some("0011aabbccdd".to_owned()),
-            push_to_start_token: Some("eeff00112233".to_owned()),
+            device_token: Some("0011aabbccddeeff0011aabbccddeeff".to_owned()),
+            push_to_start_token: Some("eeff00112233eeff00112233eeff00112233".to_owned()),
             preferences: push_preferences(),
         })
         .await
@@ -15572,8 +15712,8 @@ async fn push_registration_action_projects_presence_without_tokens() {
 
     // The token never appears in the shell JSON projection.
     let rendered = serde_json::to_string(&all(&controller)).expect("snapshot json");
-    assert!(!rendered.contains("0011aabbccdd"));
-    assert!(!rendered.contains("eeff00112233"));
+    assert!(!rendered.contains("0011aabbccddeeff0011aabbccddeeff"));
+    assert!(!rendered.contains("eeff00112233eeff00112233eeff00112233"));
 }
 
 #[tokio::test]
@@ -15600,7 +15740,7 @@ async fn live_activity_registration_action_binds_and_unbinds() {
         .dispatch(AppAction::SetLiveActivityRegistration {
             session: session.clone(),
             route_key: "a".repeat(32),
-            activity_token: Some("aabbccdd".to_owned()),
+            activity_token: Some("aabbccddaabbccddaabbccddaabbccdd".to_owned()),
             started_at_unix_ms: 1_700_000_400_000,
         })
         .await
