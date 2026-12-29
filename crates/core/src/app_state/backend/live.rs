@@ -601,6 +601,28 @@ impl CoreBackend for LiveCoreBackend {
         Box::pin(async move { self.core.read_session_model(&key).await })
     }
 
+    fn cached_session_model(
+        &self,
+        host_id: &str,
+        session_id: &str,
+    ) -> BoxFuture<'_, CoreResult<Option<SessionModel>>> {
+        let host_id = host_id.to_owned();
+        let session_id = session_id.to_owned();
+        Box::pin(async move { self.core.cached_session_model(&host_id, &session_id) })
+    }
+
+    fn save_session_model(
+        &self,
+        host_id: &str,
+        session_id: &str,
+        model: &SessionModel,
+    ) -> BoxFuture<'_, CoreResult<()>> {
+        let host_id = host_id.to_owned();
+        let session_id = session_id.to_owned();
+        let model = model.clone();
+        Box::pin(async move { self.core.save_session_model(&host_id, &session_id, &model) })
+    }
+
     fn select_session_model(
         &self,
         key: &SessionKey,
@@ -1850,6 +1872,28 @@ mod tests {
         assert!(backend.load_session_capabilities(&key).await.is_err());
         assert!(backend.load_model_catalog(&key).await.is_err());
         assert!(backend.read_session_model(&key).await.is_err());
+        let sample_model = crate::api::SessionModel {
+            pending: None,
+            last_used: None,
+            default_selection: None,
+            default_is_fallback: false,
+            next: Some(crate::api::ModelChoice {
+                provider: "openai".into(),
+                model: "gpt-5".into(),
+                effort: Some("high".into()),
+            }),
+            pending_known: true,
+        };
+        assert!(backend.cached_session_model("host-1", "s1").await.is_err());
+        assert!(backend
+            .save_session_model("host-1", "s1", &sample_model)
+            .await
+            .is_err());
+        assert_eq!(backend.cached_session_model("", "s1").await.unwrap(), None);
+        backend
+            .save_session_model("", "s1", &sample_model)
+            .await
+            .unwrap();
         assert!(backend
             .select_session_model(&key, "openai", "gpt", Some("high"))
             .await

@@ -203,17 +203,31 @@ struct SessionDetailsView: View {
         inspection?.picker?.effective ?? inspection?.effectiveModel
     }
 
-    private var modelSummary: String {
-        guard let effective = effectiveModel else { return L10nKey.modelUnavailable.string }
-        var parts: [String] = []
-        if effective.disambiguateProvider, let provider = effective.providerName, !provider.isEmpty {
-            parts.append(provider)
+    var modelSummary: String {
+        if let effective = effectiveModel {
+            var parts: [String] = []
+            if effective.disambiguateProvider, let provider = effective.providerName, !provider.isEmpty {
+                parts.append(provider)
+            }
+            parts.append(effective.modelName)
+            if let effort = effective.effortName, !effort.isEmpty {
+                parts.append(effort)
+            }
+            return parts.joined(separator: " · ")
         }
-        parts.append(effective.modelName)
-        if let effort = effective.effortName, !effort.isEmpty {
-            parts.append(effort)
+        switch inspection?.modelBadgeState ?? .loading {
+        case .loading:
+            return L10nKey.modelLoading.string
+        case .failed:
+            if inspection?.sessionModelError?.code == .unsupported
+                || inspection?.catalogError?.code == .unsupported
+            {
+                return L10nKey.modelUnavailable.string
+            }
+            return L10nKey.modelLoadFailed.string
+        case .unselected, .known:
+            return L10nKey.modelChoose.string
         }
-        return parts.joined(separator: " · ")
     }
 
     // MARK: - Technical details

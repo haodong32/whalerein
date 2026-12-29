@@ -700,6 +700,37 @@ impl Core {
             .put_model_catalog_for_session(host_id, session_id, agent_id, catalog)
             .map_err(|error| CoreError::Cache(error.to_string()))
     }
+
+    /// Load a persisted last-known session model from the local encrypted cache.
+    pub fn cached_session_model(
+        &self,
+        host_id: &str,
+        session_id: &str,
+    ) -> CoreResult<Option<crate::api::SessionModel>> {
+        if host_id.is_empty() || session_id.is_empty() {
+            return Ok(None);
+        }
+        let cache = self.cache()?;
+        cache
+            .get_session_model(host_id, session_id)
+            .map_err(|error| CoreError::Cache(error.to_string()))
+    }
+
+    /// Persist a session's last-known model in the local encrypted cache.
+    pub fn save_session_model(
+        &self,
+        host_id: &str,
+        session_id: &str,
+        model: &crate::api::SessionModel,
+    ) -> CoreResult<()> {
+        if host_id.is_empty() || session_id.is_empty() {
+            return Ok(());
+        }
+        let cache = self.cache()?;
+        cache
+            .put_session_model(host_id, session_id, model)
+            .map_err(|error| CoreError::Cache(error.to_string()))
+    }
 }
 
 #[cfg(test)]

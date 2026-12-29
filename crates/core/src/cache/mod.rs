@@ -493,6 +493,13 @@ impl Cache {
                  updated_at_unix_ms INTEGER NOT NULL,
                  PRIMARY KEY(host_id,agent_id)
              );
+             CREATE TABLE IF NOT EXISTS session_models (
+                 host_id TEXT NOT NULL,
+                 session_id TEXT NOT NULL,
+                 model BLOB NOT NULL,
+                 updated_at_unix_ms INTEGER NOT NULL,
+                 PRIMARY KEY(host_id,session_id)
+             );
              CREATE TABLE IF NOT EXISTS session_create_preferences (
                  host_id TEXT PRIMARY KEY,
                  agent_id TEXT NOT NULL DEFAULT '',
@@ -1241,6 +1248,7 @@ impl Cache {
             "sessions",
             "drafts",
             "model_catalogs",
+            "session_models",
             "conversation_views",
             "conversation_messages",
             "conversation_stages",
@@ -1268,7 +1276,7 @@ impl Cache {
         }
         let conn = self.conn.lock().expect("cache mutex");
         conn.execute_batch(
-            "DELETE FROM sessions; DELETE FROM commands; DELETE FROM hosts; DELETE FROM history_receipts; DELETE FROM conversation_views; DELETE FROM conversation_messages; DELETE FROM conversation_stages; DELETE FROM conversation_stage_messages; DELETE FROM conversation_recent; DELETE FROM drafts; DELETE FROM session_create_preferences; DELETE FROM model_catalogs;
+            "DELETE FROM sessions; DELETE FROM commands; DELETE FROM hosts; DELETE FROM history_receipts; DELETE FROM conversation_views; DELETE FROM conversation_messages; DELETE FROM conversation_stages; DELETE FROM conversation_stage_messages; DELETE FROM conversation_recent; DELETE FROM drafts; DELETE FROM session_create_preferences; DELETE FROM model_catalogs; DELETE FROM session_models;
              UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='cache_generation';",
         )?;
         #[cfg(test)]
