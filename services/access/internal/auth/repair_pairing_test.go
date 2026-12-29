@@ -44,6 +44,9 @@ func (emptyEnforceRegistry) KickRef(ref ws.Ref) bool { return false }
 func (emptyEnforceRegistry) DropHostScope(func(ws.Principal) bool, string) int {
 	return 0
 }
+func (emptyEnforceRegistry) DropDeviceScope(func(ws.Principal) bool, string) int {
+	return 0
+}
 
 // A completed device-wide revocation must not leave an unmatched in-memory
 // device fence. The durable grant rows are revoked, and a later confirmed

@@ -48,7 +48,10 @@ type Key struct {
 type Store interface {
 	AdmissionGrantFor(ctx context.Context, hostID, deviceID string) (store.AdmissionGrant, error)
 	ListAdmissionGrants(ctx context.Context) ([]store.AdmissionGrant, error)
+	ListHostGrants(ctx context.Context, hostID string) ([]store.AdmissionGrant, error)
 }
+
+var _ Store = (*store.Store)(nil)
 
 // Config bounds the local grant state.
 type Config struct {
@@ -321,7 +324,7 @@ func (s *Service) ReconcileHost(ctx context.Context, hostID string) error {
 	}
 	s.mu.RUnlock()
 
-	items, err := s.store.ListAdmissionGrants(ctx)
+	items, err := s.store.ListHostGrants(ctx, hostID)
 	if err != nil {
 		if s.metrics != nil {
 			s.metrics.AdmissionReconcileErrors.Inc()
