@@ -52,6 +52,7 @@ use super::attachment_metrics::{AttachmentMetrics, UploadFailureReason};
 use super::crypto::{
     channel_prologue, request_aad, CryptoError, HostIdentity, RequestAad, SecureChannel,
 };
+use super::dispatcher::DevicePathDispatcher;
 #[cfg(all(feature = "benchmark-trace", target_os = "linux"))]
 use super::preview_trace;
 use crate::observe::health::{HealthProbe, HealthServer};
@@ -208,6 +209,11 @@ pub(crate) struct Outbox {
     /// Dedicated best-effort live lane for previews (control never enters it).
     pub(crate) live: Arc<LiveLane>,
     pub(crate) overflow: Arc<OverflowSignal>,
+    /// Weak link to the optional direct-path table. The router owns the
+    /// dispatcher; a `Weak` here prevents a reference cycle with this outbox.
+    /// `None` keeps the relay-only behavior of an outbox built without a
+    /// router (tests and embedded use).
+    pub(crate) direct: Option<Weak<DevicePathDispatcher>>,
     #[cfg(all(feature = "benchmark-trace", target_os = "linux"))]
     pub(crate) preview_trace: Option<Arc<preview_trace::Queue>>,
 }
@@ -215,6 +221,16 @@ pub(crate) struct Outbox {
 impl Outbox {
     #[allow(unused_mut)] // The trace path consumes the optional preview metadata.
     fn send(&self, mut outbound: Outbound) -> Result<bool, ()> {
+        // Data plane first: a registered direct path owns best-effort `event`
+        // and `live` frames. The attempt is strictly non-blocking and returns
+        // `false` on every fallback condition, so the relay code below keeps its
+        // exact semantics (control overflow signal, live-lane eviction result
+        // and benchmark preview admission) whenever direct delivery is not
+        // possible. `SessionAlert` never enters this branch: it belongs to the
+        // reliable Access/Cloud control class.
+        if self.try_send_direct(&outbound) {
+            return Ok(true);
+        }
         let live = matches!(outbound, Outbound::Live { .. });
         #[cfg(all(feature = "benchmark-trace", target_os = "linux"))]
         let admission = self
@@ -247,6 +263,36 @@ impl Outbox {
                 Err(())
             }
             Err(mpsc::error::TrySendError::Closed(_)) => Err(()),
+        }
+    }
+
+    /// Attempt one strictly non-blocking direct delivery.
+    ///
+    /// `true` means the frame was handed to a direct path; `false` means the
+    /// caller must use the Access relay. This never evicts the dispatcher itself
+    /// (the dispatcher evicts a failed path internally), so a detached anchor
+    /// cannot leave this outbox pointing at a stale table.
+    fn try_send_direct(&self, outbound: &Outbound) -> bool {
+        let Some(dispatcher) = self.direct.as_ref().and_then(Weak::upgrade) else {
+            return false;
+        };
+        // No registered path is the production Phase 1 default: return before
+        // cloning the envelope so relay-only traffic stays allocation-neutral.
+        if !dispatcher.has_registered_paths() {
+            return false;
+        }
+        match outbound {
+            Outbound::Event {
+                device_id,
+                envelope,
+            } => dispatcher.try_send_event(device_id, envelope.clone()),
+            Outbound::Live {
+                device_id,
+                envelope,
+                ..
+            } => dispatcher.try_send_live(device_id, envelope.clone()),
+            // Reliability-critical control traffic stays on the Access anchor.
+            Outbound::SessionAlert { .. } => false,
         }
     }
 }
@@ -1077,6 +1123,10 @@ pub struct HostRouter {
     cloud_route: Mutex<Option<CloudRoute>>,
     route_challenge: String,
     outbox: Arc<Mutex<Option<Outbox>>>,
+    /// Optional direct data-plane paths keyed by `(device_id, channel_id)`.
+    /// Present but empty until a direct transport registers one, so the
+    /// relay-only production configuration behaves exactly as before.
+    pub(crate) dispatcher: Arc<DevicePathDispatcher>,
     catalog_version: Arc<AtomicU64>,
     #[cfg(all(feature = "benchmark-trace", target_os = "linux"))]
     preview_trace: std::sync::OnceLock<Arc<preview_trace::Capture>>,

@@ -58,7 +58,10 @@ async fn terminal_interruption_preserves_the_reason_for_queries_and_observers() 
         request_id: "query-1".into(),
         ..Default::default()
     };
-    let (_registration, pending) = connection.queries.register("host", "device", 1, &request);
+    let (_registration, pending) =
+        connection
+            .queries
+            .register("host", "device", 1, &request, PathTag::Relay);
 
     connection.interrupt_subscribers(|| terminal_error(Some("protocol_version_incompatible")));
 
@@ -178,9 +181,14 @@ async fn query_replies_are_fenced_by_generation_identity_target_and_deadline() {
         expires_at_unix_ms: crate::util::now_unix_ms() + 30_000,
         ..Default::default()
     };
-    let (_old_registration, mut old) = connection.queries.register("host", "device", 1, &request);
+    let (_old_registration, mut old) =
+        connection
+            .queries
+            .register("host", "device", 1, &request, PathTag::Relay);
     let (_current_registration, mut current) =
-        connection.queries.register("host", "device", 2, &request);
+        connection
+            .queries
+            .register("host", "device", 2, &request, PathTag::Relay);
     connection.queries.fail_before(2);
     assert!(matches!(
         old.try_recv().unwrap(),
@@ -216,7 +224,9 @@ async fn query_replies_are_fenced_by_generation_identity_target_and_deadline() {
 
     request.expires_at_unix_ms = crate::util::now_unix_ms() - 1;
     let (_expired_registration, mut expired) =
-        connection.queries.register("host", "device", 2, &request);
+        connection
+            .queries
+            .register("host", "device", 2, &request, PathTag::Relay);
     assert!(matches!(expired.try_recv(), Err(TryRecvError::Empty)));
     assert!(connection.dispatch_reply(reply));
     assert!(matches!(
@@ -670,7 +680,7 @@ async fn a_request_lane_transport_failure_reports_its_generation_for_recycling()
 /// A minimal in-process relay that pushes Hub presence frames to every
 /// connected Device. It answers the WebSocket handshake, drains client frames
 /// and lets a test publish the Access presence feed.
-struct PresenceRelay {
+pub(super) struct PresenceRelay {
     url: String,
     clients: Arc<Mutex<Vec<mpsc::UnboundedSender<tokio_tungstenite::tungstenite::Message>>>>,
     connections: Arc<AtomicU64>,
@@ -777,7 +787,7 @@ impl PresenceRelay {
     }
 
     /// Publish one presence snapshot or transition for `host_id`.
-    fn publish_presence(&self, host_id: &str, online: bool, reliable: bool) {
+    pub(super) fn publish_presence(&self, host_id: &str, online: bool, reliable: bool) {
         self.publish_body(host_id, vec![u8::from(online)], reliable);
     }
 
@@ -803,7 +813,7 @@ impl PresenceRelay {
     }
 }
 
-async fn presence_connection() -> (Arc<HostConnection>, PresenceRelay) {
+pub(super) async fn presence_connection() -> (Arc<HostConnection>, PresenceRelay) {
     let relay = PresenceRelay::start().await;
     let mut settings = WsSettings::parse(&relay.url).expect("settings");
     // Presence tests never need liveness traffic; keep the long ping cadence

@@ -111,3 +111,55 @@ reads per-direction byte counters from the same connections. Revocation pulls a
 monotonic log, commits the local fence, kicks matching connections and only
 then records the receipt; a node whose cursor is not provably fresh refuses new
 managed sessions.
+
+## Relay anchor and optional direct paths (Phase 1 seam)
+
+The relay WebSocket is always the control-plane anchor and the fallback data
+path. A future direct path (Phase 2: LAN QUIC, then public NAT traversal) may
+carry the best-effort data classes, but its lifecycle is strictly subordinate
+to the anchor. Phase 1 ships only the seam: no production code registers a
+direct path, so every wire behavior, error code, backoff decision and outbound
+frame stays identical to the relay-only transport above.
+
+Core exposes the seam in `crates/core/src/connection/path.rs`: `DataPath`
+answers `kind`, `is_usable` and `max_inline_bytes`, publishes one correlated
+query (`publish_query`), and closes without touching the anchor. A path's
+inbound stream (`Event`, `Live`, `QueryReply`, `Closed`) is delivered into the
+same `HostConnection` fan-out and reply dispatch that the relay uses.
+`HostConnection::query` pins `HANDSHAKE` to the relay and prefers a usable
+direct path only for ordinary queries; its waiter carries a `Relay`/`Direct`
+tag. A direct publication fault, a missed direct reply budget or a `Closed`
+signal detaches and closes the path, then retries the same request on the relay
+inside the caller's remaining deadline. It never calls `recycle_for`, never
+changes `ConnectionState` and never interrupts a `watch`. The reverse direction
+is strict: an anchor reconnect (generation advance), a terminal anchor state or
+an explicit stop detaches the direct path before a newer session can attach
+its own. Relay inline limits keep coming from the packaged `TransportBudget`;
+a direct path advertises its own `max_inline_bytes`, and a query too large for
+the current direct path stays on the relay.
+
+Hub exposes the matching seam in `host/hub/src/transport/dispatcher.rs`.
+`DirectPeerBinding` (`device_id`, `channel_id`, `connection_ref`,
+`grant_generation`, `enrollment_generation`) is derived by the Hub from the
+authenticated Access anchor and grant state, never from the peer.
+`DeviceDirectPath` is a strictly non-blocking push trait (`try_send_event`,
+`try_send_live`, `max_inline_bytes`, `close`), and `DevicePathDispatcher` keeps
+one entry per `(device_id, channel_id)` matching the `channel_id` already
+carried on every `EventEnvelope`, so several connections of one Device
+(including a mix of direct and relay-only channels) coexist without overwriting
+or cross-talking. `Outbox::send` tries the matching direct path for
+`Outbound::Event` and `Outbound::Live` first and falls through to the unchanged
+Access relay code on any miss, full buffer or refusal, preserving the
+`OverflowSignal` and live-lane eviction semantics. `SessionAlert`, `HostReady`
+and durable command results always use the relay. Inbound direct traffic is
+accepted only for `RequestKind::Query`; the adapter overwrites every routing
+identity field from the binding, re-checks the grant generation, reuses
+`HostRouter::handle` unchanged, and the caller writes the result back on the
+same direct path (never onto the Access result channel, whose waiter table has
+no entry for it). Disconnecting a Device, a revocation replay, a Device
+offline report and Access anchor loss (`detach_outbox`) all close the affected
+direct paths.
+
+Phase 2 adds `quinn` implementations of `DataPath` and `DeviceDirectPath` and
+attaches them through `HostConnection::attach_direct_path` and
+`HostRouter::register_direct_path`; no layer above the seam changes.
