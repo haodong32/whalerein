@@ -119,6 +119,8 @@ pub enum SessionListEmptyReason {
     Filtered,
     /// The matches exist only among archived sessions, which are hidden.
     ArchivedOnly,
+    /// The Hub is reachable, but no Agent is enabled on this computer.
+    NoEnabledAgents,
 }
 
 /// One Agent registered on the Host, including its current availability state.

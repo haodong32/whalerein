@@ -154,6 +154,20 @@ struct SessionListPresentationTests {
         )
     }
 
+    @Test("no enabled agents projects a dedicated guidance overlay instead of failure")
+    func noEnabledAgentsOverlay() {
+        #expect(
+            SessionListPresentation.sessionOverlayState(
+                displayState: .empty,
+                emptyReason: .noEnabledAgents,
+                visibleRowCount: 0,
+                filterActive: false,
+                isSearching: false,
+                hasInlineError: false
+            ) == .noEnabledAgents
+        )
+    }
+
     @Test("the project drill-down owns the archived visibility control")
     func projectArchivedControl() {
         #expect(

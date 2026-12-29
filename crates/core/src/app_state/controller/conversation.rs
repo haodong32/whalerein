@@ -1811,8 +1811,10 @@ async fn finish_load_sessions_shared(
         shared.backend.load_session_page(&request),
         shared.backend.load_session_agents(host_id)
     );
-    let agents =
-        crate::app_state::stores::session_list::agent_summaries(&agents.unwrap_or_default());
+    let agents_result = agents
+        .ok()
+        .map(|raw| crate::app_state::stores::session_list::agent_summaries(&raw));
+    let agents = agents_result.as_deref().unwrap_or(&[]);
     match page {
         Ok(list) => {
             let mut seen_marks = seen_marks;
@@ -1840,7 +1842,7 @@ async fn finish_load_sessions_shared(
                     host_id,
                     &list,
                     &seen_marks,
-                    &agents,
+                    agents,
                     false,
                 );
             });
@@ -1848,6 +1850,30 @@ async fn finish_load_sessions_shared(
         }
         Err(error) => {
             let error = AppError::from(error);
+            let no_enabled_agents = error.code == crate::app_state::ErrorCode::InstanceUnavailable
+                && request.instance_id.is_none()
+                && agents_result.as_ref().is_some_and(|list| {
+                    list.iter().all(|agent| {
+                        agent.availability
+                            == crate::app_state::snapshot::AgentAvailability::Disabled
+                    })
+                });
+            if no_enabled_agents {
+                shared.commit(&scope, |state| {
+                    if let Some(preference) = create_preference.as_ref() {
+                        state.session_list.apply_create_preference(
+                            host_id,
+                            preference
+                                .as_ref()
+                                .map(|(agent_id, cwd)| (agent_id.as_str(), cwd.as_str())),
+                        );
+                    }
+                    state
+                        .session_list
+                        .apply_no_enabled_agents(page_token, host_id, agents);
+                });
+                return Ok(());
+            }
             shared.commit(&scope, |state| {
                 if let Some(preference) = create_preference.as_ref() {
                     state.session_list.apply_create_preference(
@@ -1856,6 +1882,9 @@ async fn finish_load_sessions_shared(
                             .as_ref()
                             .map(|(agent_id, cwd)| (agent_id.as_str(), cwd.as_str())),
                     );
+                }
+                if let Some(agents) = agents_result.as_deref() {
+                    state.session_list.apply_agents(page_token, host_id, agents);
                 }
                 state.session_list.fail(page_token, error.clone());
             });

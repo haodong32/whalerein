@@ -129,13 +129,7 @@ private struct SessionAgentsSummaryPill: View {
     }
 
     private var label: String {
-        if enabledAgents.isEmpty {
-            return String.localizedStringWithFormat(
-                NSLocalizedString(L10nKey.sessionsAgentsPillCount.rawValue, comment: ""),
-                Int64(agents.count)
-            )
-        }
-        if onlineCount == enabledAgents.count && enabledAgents.count == agents.count {
+        if onlineCount == agents.count {
             return String.localizedStringWithFormat(
                 NSLocalizedString(L10nKey.sessionsAgentsPillCount.rawValue, comment: ""),
                 Int64(agents.count)
@@ -144,7 +138,7 @@ private struct SessionAgentsSummaryPill: View {
         return String.localizedStringWithFormat(
             NSLocalizedString(L10nKey.sessionsAgentsPillReady.rawValue, comment: ""),
             Int64(onlineCount),
-            Int64(enabledAgents.count)
+            Int64(agents.count)
         )
     }
 }

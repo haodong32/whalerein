@@ -50,6 +50,7 @@ pub(crate) struct SessionListStore {
     shows_archived: bool,
     showing_cached: bool,
     complete: bool,
+    no_enabled_agents: bool,
     cursor: Option<String>,
     has_more: bool,
     loading_more: bool,
@@ -212,6 +213,9 @@ impl SessionListStore {
         match self.display_state {
             SessionListDisplayState::Loading | SessionListDisplayState::Failed => None,
             SessionListDisplayState::Content | SessionListDisplayState::Empty => {
+                if self.no_enabled_agents && visible_rows == 0 {
+                    return Some(SessionListEmptyReason::NoEnabledAgents);
+                }
                 session_list_empty_reason(
                     self.complete,
                     visible_rows,
@@ -346,6 +350,7 @@ impl SessionListStore {
             self.error = None;
             self.showing_cached = false;
             self.complete = false;
+            self.no_enabled_agents = false;
             self.cursor = None;
             self.has_more = false;
             self.workspaces.clear();
@@ -515,6 +520,7 @@ impl SessionListStore {
         self.cursor = list.next_cursor.clone();
         self.has_more = self.cursor.is_some();
         self.complete = list.complete;
+        self.no_enabled_agents = false;
         self.showing_cached = matches!(list.source.as_str(), "cache" | "mixed");
         self.loading_more = false;
         self.error = None;
@@ -550,6 +556,7 @@ impl SessionListStore {
         self.cwd_filter = None;
         self.showing_cached = false;
         self.complete = false;
+        self.no_enabled_agents = false;
         self.cursor = None;
         self.has_more = false;
         self.loading_more = false;
@@ -668,10 +675,56 @@ impl SessionListStore {
         }
     }
 
+    /// Update the Host's projected Agent catalog even when session paging fails
+    /// so the header Agents status pill stays aligned with the Hub.
+    pub(crate) fn apply_agents(
+        &mut self,
+        token: OpToken,
+        host_id: &str,
+        agents: &[SessionListAgentSummary],
+    ) {
+        if !self.load.accepts(token) || self.host_id != host_id {
+            return;
+        }
+        if self.agents != agents {
+            self.agents = agents.to_vec();
+            self.bump();
+        }
+    }
+
+    /// Record an authoritative empty state when the Hub is reachable but has no
+    /// enabled Agents (`list_sessions` returned `InstanceUnavailable` with no
+    /// Agent filter and `list_sources` reported zero enabled Agents).
+    pub(crate) fn apply_no_enabled_agents(
+        &mut self,
+        token: OpToken,
+        host_id: &str,
+        agents: &[SessionListAgentSummary],
+    ) {
+        if !self.load.accepts(token) || self.host_id != host_id {
+            return;
+        }
+        self.agents = agents.to_vec();
+        self.rows.clear();
+        self.workspaces.clear();
+        self.archived_count = 0;
+        self.cursor = None;
+        self.has_more = false;
+        self.complete = true;
+        self.no_enabled_agents = true;
+        self.showing_cached = false;
+        self.loading_more = false;
+        self.error = None;
+        self.display_state = SessionListDisplayState::Empty;
+        self.data_generation += 1;
+        self.bump();
+    }
+
     pub(crate) fn fail(&mut self, token: OpToken, error: AppError) {
         if !self.load.accepts(token) {
             return;
         }
+        self.no_enabled_agents = false;
         self.loading_more = false;
         self.error = Some(error);
         self.display_state = if self.rows.is_empty() {
@@ -2262,5 +2315,39 @@ mod tests {
                 ("disabled", AgentAvailability::Disabled, false),
             ]
         );
+    }
+
+    #[test]
+    fn no_enabled_agents_projects_empty_reason_and_preserves_disabled_catalog() {
+        use crate::app_state::snapshot::AgentAvailability;
+
+        let mut store = SessionListStore::default();
+        let token = store.begin_load("host-1");
+        let disabled = vec![SessionListAgentSummary {
+            agent_id: "dsh-web".into(),
+            name: "DSH · web".into(),
+            origin: Some("web".into()),
+            is_online: false,
+            availability: AgentAvailability::Disabled,
+            needs_confirmation_count: 0,
+        }];
+        store.apply_no_enabled_agents(token, "host-1", &disabled);
+        let snap = store.snapshot();
+        assert_eq!(snap.display_state, SessionListDisplayState::Empty);
+        assert_eq!(
+            snap.empty_reason,
+            Some(SessionListEmptyReason::NoEnabledAgents)
+        );
+        assert!(snap.error.is_none());
+        assert_eq!(snap.agents, disabled);
+
+        // A later failed load keeps any freshly projected Agents instead of dropping them.
+        let token2 = store.begin_load("host-1");
+        store.apply_agents(token2, "host-1", &disabled);
+        store.fail(token2, AppError::new(crate::app_state::ErrorCode::Timeout));
+        let failed = store.snapshot();
+        assert_eq!(failed.display_state, SessionListDisplayState::Failed);
+        assert_eq!(failed.empty_reason, None);
+        assert_eq!(failed.agents, disabled);
     }
 }

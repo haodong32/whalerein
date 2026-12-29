@@ -208,6 +208,23 @@ final class SessionsListSnapshots: XCTestCase {
             settle: .async(seconds: 0.25)
         )
     }
+
+    func test_sessionNoEnabledAgents() async throws {
+        let bridge = try await SessionBucketFixtures.scenarioBridge()
+        SessionBucketFixtures.applySessionList(
+            bridge,
+            displayState: .empty,
+            emptyReason: .noEnabledAgents
+        )
+        assertSnapshotView(
+            screen(bridge),
+            bucket: .sessions,
+            kind: .screen,
+            component: "session-list",
+            state: "no-enabled-agents",
+            settle: .async(seconds: 0.25)
+        )
+    }
 }
 
 // MARK: - Project drill-down

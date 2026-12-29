@@ -127,6 +127,8 @@ struct SessionListStateSection: View {
             failureState
         case .empty:
             emptyState
+        case .noEnabledAgents:
+            noEnabledAgentsState
         case .filteredEmpty:
             filteredEmptyState
         case .searchEmpty:
@@ -184,6 +186,19 @@ struct SessionListStateSection: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .accessibilityIdentifier("sessions.failed")
+    }
+
+    private var noEnabledAgentsState: some View {
+        ContentUnavailableView {
+            Label(L10nKey.sessionsNoAgentsTitle.key, systemImage: "cpu")
+        } description: {
+            Text(L10nKey.sessionsNoAgentsDetail.key)
+        } actions: {
+            Button(L10n.commonRetry.key) { onRetry() }
+                .buttonStyle(.borderedProminent)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityIdentifier("sessions.noEnabledAgents")
     }
 
     private var emptyState: some View {

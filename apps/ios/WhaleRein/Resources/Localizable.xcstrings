@@ -5163,13 +5163,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This feature is not available yet."
+            "value" : "Currently unavailable. Try again."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此功能尚不可用。"
+            "value" : "当前不可用，请稍后重试。"
           }
         }
       }
@@ -7492,6 +7492,40 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "此 Host 没有会话。"
+          }
+        }
+      }
+    },
+    "sessions.noAgents.detail" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enable at least one Agent in WhaleRein Hub on your computer."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请在电脑端的 WhaleRein Hub 中启用至少一个 Agent。"
+          }
+        }
+      }
+    },
+    "sessions.noAgents.title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No Agents Enabled"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未启用任何 Agent"
           }
         }
       }

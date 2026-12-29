@@ -12,6 +12,8 @@ enum SessionListOverlay: Equatable {
     case failed
     /// Confirmed empty and genuinely unfiltered.
     case empty
+    /// The Hub is reachable, but no Agent is enabled on this computer.
+    case noEnabledAgents
     /// No rows match the active Agent/workspace/search scope.
     case filteredEmpty
     /// No rows match the active search; the search field owns the copy.
@@ -128,6 +130,8 @@ extension SessionListPresentation {
                 return .archivedOnly
             case .filtered:
                 return isSearching ? .searchEmpty : .filteredEmpty
+            case .noEnabledAgents:
+                return .noEnabledAgents
             case nil:
                 return .empty
             }
@@ -144,6 +148,8 @@ extension SessionListPresentation {
                 return .archivedOnly
             case .filtered:
                 return isSearching ? .searchEmpty : .filteredEmpty
+            case .noEnabledAgents:
+                return .noEnabledAgents
             case nil:
                 if isSearching { return .searchEmpty }
                 return filterActive ? .filteredEmpty : .content

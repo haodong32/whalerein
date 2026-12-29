@@ -46,6 +46,8 @@ enum L10nKey: String, CaseIterable, Sendable {
     case hostsSwitchTitle = "hosts.switchTitle"
     case sessionsTitle = "sessions.title"
     case sessionsEmpty = "sessions.empty"
+    case sessionsNoAgentsTitle = "sessions.noAgents.title"
+    case sessionsNoAgentsDetail = "sessions.noAgents.detail"
     case sessionsLoading = "sessions.loading"
     case sessionsError = "sessions.error"
     case sessionsCached = "sessions.cached"
