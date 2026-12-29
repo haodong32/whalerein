@@ -1472,6 +1472,43 @@ struct AppRuntimeTests {
         #expect(runtime.conversation == nil)
     }
 
+    @Test("a late fork completion after navigation becomes a notice instead of stealing navigation")
+    func lateForkAfterNavigationDoesNotStealNavigation() async throws {
+        let (runtime, dir) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        await runtime.launchRestore()
+        let bridge = try #require(runtime.bridge)
+        let hostId = try #require(bridge.shell?.hosts.first?.hostId)
+        let sessionId = "session-a"
+        let gate = ForgetGate()
+        bridge.dispatchInterceptor = { action, _ in
+            guard case .forkSessionAt = action else { return false }
+            await gate.wait()
+            // Let Core execute the fork after the gate opens so the test
+            // observes the real confirmed-child completion, not a synthetic one.
+            return false
+        }
+        let flow = RootFlowPresentation(app: runtime)
+        flow.startFork(hostId: hostId, sessionId: sessionId)
+        #expect(await waitUntil { gate.isWaiting })
+
+        // The user moves to another session while the fork is still in flight.
+        runtime.openConversation(hostId: hostId, sessionId: "session-b", title: "Alpha follow-up")
+        #expect(runtime.presentation.forkingSessionId == nil)
+        gate.release()
+        #expect(await waitUntil { runtime.notice != nil })
+
+        #expect(runtime.conversation?.sessionId == "session-b")
+        #expect(runtime.presentation.forkingSessionId == nil)
+        #expect(runtime.presentation.forkFailure == nil)
+        if case let .sessionCreated(noticeHost, childId, _)? = runtime.notice {
+            #expect(noticeHost == hostId)
+            #expect(childId == "session-a-fork")
+        } else {
+            Issue.record("expected the confirmed late fork to become a session-created notice")
+        }
+    }
+
     @Test("a revoked shell snapshot drives the revoked root state")
     func revokedShellSnapshotDrivesRootState() async throws {
         let json = """
@@ -1608,6 +1645,49 @@ struct AppRuntimeTests {
         #expect(runtime.pendingDeepLink == nil)
         #expect(runtime.conversation?.sessionId == "session-b")
         #expect(runtime.rootState == .ready)
+    }
+
+    @Test("a deep link opened on another Host is not reset by a switcher refresh reading a stale landing")
+    func refreshSwitcherKeepsDeepLinkHostOverStaleLanding() async throws {
+        let (runtime, dir) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        await runtime.launchRestore()
+        let bridge = try #require(runtime.bridge)
+        runtime.closeConversation()
+        var shell = try #require(bridge.shell)
+        let hostA = try #require(shell.hosts.first)
+        var hostB = hostA
+        hostB.hostId = "host-b"
+        hostB.displayName = "Host B"
+        hostB.pairedLocally = true
+        hostB.inCloudDirectory = false
+        shell.hosts = [hostA, hostB]
+        shell.activeHost = hostA.hostId
+        shell.defaultHost = hostA.hostId
+        shell.landing = .paired(activeHostId: hostA.hostId, landingSession: nil)
+        shell.revision &+= 1
+        bridge.apply(.shell(shell))
+        // Keep the synthetic two-Host fixture authoritative while the deep
+        // link's UI navigation actions are dispatched; the scenario backend
+        // only knows the original Host.
+        bridge.dispatchInterceptor = { _, _ in true }
+        bridge.hostsLoadStatus = .ready
+
+        runtime.handleDeepLink(.openSession(hostId: "host-b", sessionId: "session-b"))
+        #expect(runtime.conversation?.hostId == "host-b")
+        // The SetActiveHost dispatch is asynchronous; model Core's landing still
+        // naming the old Host when the switcher refresh reads it.
+        bridge.apply(.shell(shell))
+        bridge.hostsLoadStatus = .loading
+        var loads: [String] = []
+        runtime.sessionLoadProbe = { hostId in loads.append(hostId) }
+
+        await runtime.refreshSwitcher()
+
+        #expect(runtime.selectedHostId == "host-b")
+        #expect(bridge.selectedHostId == "host-b")
+        #expect(loads.last == "host-b")
+        #expect(runtime.conversation?.hostId == "host-b")
     }
 
     @Test("switching instances clears identity-scoped state owned by the old activation")

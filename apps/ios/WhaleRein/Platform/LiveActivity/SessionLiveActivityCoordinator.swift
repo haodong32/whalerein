@@ -209,7 +209,11 @@ final class SessionLiveActivityCoordinator {
                 immediate: true,
                 outcome: privacyChanged ? "privacy_changed" : "projection_cleared"
             )
-            await endOtherSystemActivities(excluding: nil, onlyNonTerminal: !privacyChanged)
+            await endOtherSystemActivities(
+                excluding: nil,
+                onlyNonTerminal: true,
+                hidesTitleOnLockScreen: hidesTitleOnLockScreen
+            )
             return
         }
         latest = (projection, hidesTitleOnLockScreen, remotePushEligible)
@@ -417,7 +421,14 @@ final class SessionLiveActivityCoordinator {
         }
 
         if projection.phase.isTerminal {
-            if let existing = activeMatching.last {
+            // Only a card whose immutable attributes already match the desired
+            // privacy may remain for the graceful dismissal window. An older
+            // title-visible card (including one adopted after relaunch or
+            // push-to-start that this process never tracked) must be ended
+            // immediately when hidden titles are on.
+            if let existing = activeMatching.last(where: {
+                $0.hidesTitleOnLockScreen == latest.hidesTitle
+            }) {
                 let dismissAt = clock().addingTimeInterval(Self.terminalDismissalWindow)
                 provider.cancelPushTokenObservation(activityId: existing.id)
                 await provider.end(
@@ -426,7 +437,10 @@ final class SessionLiveActivityCoordinator {
                     dismissal: .after(dismissAt),
                     staleDate: staleDate(remoteUpdatesActive: latest.remotePushEligible)
                 )
-                await endOtherSystemActivities(excluding: existing.id)
+                await endOtherSystemActivities(
+                    excluding: existing.id,
+                    hidesTitleOnLockScreen: latest.hidesTitle
+                )
                 endedActivationKey = activation
                 clearDismissed(routeKey: projection.routeKey)
                 notifyUnbound(
@@ -441,7 +455,11 @@ final class SessionLiveActivityCoordinator {
                     fields: ["outcome": "terminal_adopted"]
                 )
             } else {
-                await endOtherSystemActivities(excluding: nil, onlyNonTerminal: true)
+                await endOtherSystemActivities(
+                    excluding: nil,
+                    onlyNonTerminal: true,
+                    hidesTitleOnLockScreen: latest.hidesTitle
+                )
             }
             return
         }
@@ -491,24 +509,30 @@ final class SessionLiveActivityCoordinator {
     /// enforcing the single-card invariant across relaunches and push-to-start.
     private func endOtherSystemActivities(
         excluding excludedId: String?,
-        onlyNonTerminal: Bool = false
+        onlyNonTerminal: Bool = false,
+        hidesTitleOnLockScreen: Bool? = nil
     ) async {
         let activities = await provider.currentActivities()
         await endSystemActivities(
             activities,
             excluding: excludedId,
-            onlyNonTerminal: onlyNonTerminal
+            onlyNonTerminal: onlyNonTerminal,
+            hidesTitleOnLockScreen: hidesTitleOnLockScreen
         )
     }
 
     private func endSystemActivities(
         _ activities: [LiveActivityRecord],
         excluding excludedId: String?,
-        onlyNonTerminal: Bool = false
+        onlyNonTerminal: Bool = false,
+        hidesTitleOnLockScreen: Bool? = nil
     ) async {
         let fallbackStale = staleDate(remoteUpdatesActive: false)
         for activity in activities where activity.id != excludedId {
-            if onlyNonTerminal, !activity.isActive { continue }
+            let privacyMismatch = hidesTitleOnLockScreen.map {
+                $0 != activity.hidesTitleOnLockScreen
+            } ?? false
+            if onlyNonTerminal, !activity.isActive, !privacyMismatch { continue }
             provider.cancelPushTokenObservation(activityId: activity.id)
             await provider.end(
                 activityId: activity.id,

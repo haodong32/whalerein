@@ -108,7 +108,11 @@ final class LocalNotificationCoordinator {
                 ]
             )
         }
-        if !(remoteDeliveryReady && posted == 0 && attentionRouteKeys.isEmpty) {
+        // Once Cloud push is confirmed it owns the badge, including remote
+        // attention copies that never enter `attentionRouteKeys`. A local
+        // fallback posted earlier must not overwrite the APNs-managed count on
+        // a later consume (even an empty/alerts-deferred one).
+        if !remoteDeliveryReady {
             await updateBadge()
         }
     }
@@ -123,7 +127,7 @@ final class LocalNotificationCoordinator {
 
     /// Called when a session opens: its delivered notifications and the badge
     /// belong to the visit that is starting, not to the previous one.
-    func removeDelivered(routeKey: String) async {
+    func removeDelivered(routeKey: String, remoteDeliveryReady: Bool) async {
         var identifiers = postedIdentifiersByRoute.removeValue(forKey: routeKey) ?? []
         // Remote APNs copies never enter `postedIdentifiersByRoute`; match the
         // delivered inventory so a visit clears its own remote copy without
@@ -152,9 +156,14 @@ final class LocalNotificationCoordinator {
                 }
                 .map(\.routeKey)
         )
-        await dependencies.center.setBadge(
-            attentionRouteKeys.union(remainingRemoteAttentionRoutes).count
-        )
+        // While Cloud push is authoritative for alerts it also owns the badge;
+        // opening a session still clears its delivered copy and local
+        // attention state, but must not write the local count over APNs.
+        if !remoteDeliveryReady {
+            await dependencies.center.setBadge(
+                attentionRouteKeys.union(remainingRemoteAttentionRoutes).count
+            )
+        }
         log("notifications.cleared", routeKey: routeKey, fields: ["outcome": "session_opened"])
     }
 
