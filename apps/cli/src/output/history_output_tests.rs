@@ -379,3 +379,32 @@ fn duplicate_attachment_names_get_distinct_saves_and_unavailable_rows_explain() 
     let rows = render_attachment_rows(&key, &[large]);
     assert!(rows.contains("Large image"), "{rows}");
 }
+
+#[test]
+fn generated_attachment_names_avoid_source_names_and_case_only_collisions() {
+    let attachment =
+        |name: &str, media_type: &str, reference: &str| content_block::AttachmentContent {
+            media_type: media_type.into(),
+            name: name.into(),
+            size: 4,
+            available: true,
+            attachment_ref: reference.into(),
+        };
+    let attachments = [
+        // This source-suggested name already looks generated; a later duplicate
+        // must not reuse it.
+        attachment("attachment-3.png", "application/octet-stream", "ref-1"),
+        attachment("shot.png", "application/octet-stream", "ref-2"),
+        attachment("shot.png", "image/png", "ref-3"),
+        // Case-only duplicate on a default case-insensitive filesystem.
+        attachment("SHOT.PNG", "image/png", "ref-4"),
+        // A later source name must be reserved against earlier generated names.
+        attachment("attachment-5.png", "image/png", "ref-5"),
+    ];
+    let overrides = attachment_name_overrides(&attachments);
+    assert_eq!(overrides[0], None);
+    assert_eq!(overrides[1], None);
+    assert_eq!(overrides[2].as_deref(), Some("attachment-4.png"));
+    assert_eq!(overrides[3].as_deref(), Some("attachment-6.png"));
+    assert_eq!(overrides[4], None);
+}
