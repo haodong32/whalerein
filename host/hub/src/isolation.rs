@@ -43,7 +43,7 @@ impl Default for IsolationConfig {
             max_watches_per_instance: 16,
             event_buffer: 64,
             default_deadline_ms: 30_000,
-            inventory_timeout_ms: 5_000,
+            inventory_timeout_ms: 15_000,
             max_inventory_pages: 64,
         }
     }

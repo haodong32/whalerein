@@ -289,13 +289,7 @@ impl From<crate::api::SourceInstance> for AppSessionAgent {
             name: value.name,
             profile: value.profile,
             status: value.status,
-            availability: match value.availability {
-                crate::api::SourceAvailability::Unspecified => "unspecified",
-                crate::api::SourceAvailability::Online => "online",
-                crate::api::SourceAvailability::Offline => "offline",
-                crate::api::SourceAvailability::Stale => "stale",
-            }
-            .to_owned(),
+            availability: value.availability.as_str().to_owned(),
             availability_kind: value.availability.into(),
             conflict: value.conflict,
             checked: value.checked,
@@ -483,6 +477,23 @@ pub struct AppRetainedMutation {
     pub session_id: String,
 }
 
+/// High-level presentation state of the composer model badge, projected by Core
+/// from the scoped session's effective model and load lifecycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
+#[serde(rename_all = "snake_case")]
+pub enum ModelBadgeState {
+    /// No model is known yet and the initial read has not settled.
+    #[default]
+    Loading,
+    /// An effective model is known (from live state or local cache).
+    Known,
+    /// The session model read settled successfully with no effective model.
+    Unselected,
+    /// No effective model is known and loading the model or catalog failed.
+    Failed,
+}
+
 /// Session-scoped inspection projection (details/model picker) keyed by the
 /// inspected session, independent of the active open conversation's scope.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -500,6 +511,8 @@ pub struct AppSessionInspection {
     pub catalog_error: Option<AppError>,
     pub picker: Option<ModelPickerView>,
     pub effective_model: Option<EffectiveModelView>,
+    #[serde(default)]
+    pub model_badge_state: ModelBadgeState,
     pub session_model: Option<AppSessionModelView>,
     pub session_model_status: LoadStatus,
     pub session_model_error: Option<AppError>,
@@ -553,6 +566,9 @@ pub struct SessionManagementSnapshot {
     pub picker: Option<ModelPickerView>,
     /// Resolved active model badge, available even before the catalog loads.
     pub effective_model: Option<EffectiveModelView>,
+    /// High-level presentation state of the composer model badge.
+    #[serde(default)]
+    pub model_badge_state: ModelBadgeState,
     /// Passive session model observation for the scoped session.
     pub session_model: Option<AppSessionModelView>,
     pub session_model_status: LoadStatus,

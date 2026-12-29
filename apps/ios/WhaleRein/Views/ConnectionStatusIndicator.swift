@@ -138,14 +138,8 @@ struct ConnectionStatusIndicator: View {
 
     private var label: String {
         switch shown {
-        case .healthy(let count), .degraded(let count):
-            guard let count else {
-                return L10nKey.cloudHostOnline.string
-            }
-            return String.localizedStringWithFormat(
-                NSLocalizedString(L10nKey.sessionsStatusOnlineAgents.rawValue, comment: ""),
-                Int64(count)
-            )
+        case .healthy, .degraded:
+            return L10nKey.cloudHostOnline.string
         case .connecting:
             return L10nKey.sessionsStatusConnecting.string
         case .reconnecting:

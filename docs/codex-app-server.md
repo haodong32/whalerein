@@ -119,7 +119,8 @@ Server-initiated requests answered:
   present, and the thread/turn/item ids form the native guard.
 - `item/tool/requestUserInput` becomes one Host question (or a batch of
   questions) with option labels and free-text/secret flags mapped from the
-  native question. An empty question list is answered immediately.
+  native question. An empty question list is answered immediately. (The
+  wire-level `isSecret` flag is not yet projected separately from `isOther`.)
 
 Because the default transport is a Hub-owned child that no other client shares,
 every approval and question on it was triggered by a Hub turn; no cross-client
@@ -157,8 +158,8 @@ each one gets:
 | `collabAgentToolCall` | `TOOL` `ToolActivity` (`collab:<tool>`: `spawnAgent`, `sendInput`, `resumeAgent`, `wait`, `closeAgent`) scoped by item id; the summary names the tool and its target count, the result counts target-agent states, and the prompt, model and thread ids are never projected; `status` maps like `commandExecution` |
 | `imageView` | `TOOL` `ToolActivity` (`name="imageView"`) scoped by item id; the summary is the sanitized image path, never bytes |
 | `imageGeneration` | `TOOL` `ToolActivity` (`name="imageGeneration"`) scoped by item id; the summary is the sanitized saved path (or `generated image`), the inline result payload and the revised prompt are not projected; the status string maps `completed`→succeeded, `failed`→failed, otherwise unknown |
-| `reasoning` | `ASSISTANT` reasoning block when the summary is non-empty |
-| `plan` | `ASSISTANT` text message |
+| `reasoning` | `ASSISTANT` reasoning block when the summary is non-empty; never carries `origin_attempt` |
+| `plan` | `ASSISTANT` text message; never carries `origin_attempt` |
 | `enteredReviewMode` / `exitedReviewMode` | `NOTICE` row (category `context`, state `completed`) carrying a one-line summary of the review selection |
 | `contextCompaction` | `NOTICE` row (category `compaction`, state `completed`) with the `Context compacted` summary |
 | `hookPrompt` | parsed so the item keeps its identity for deduplication, but **not projected**: the fragments are developer/system prompt plumbing, not user-visible conversation content |
@@ -221,8 +222,14 @@ Consequences that callers must know:
 - A watch still resumes its thread once: live notifications only flow for a
   loaded thread. It establishes a baseline cut plus the item ids that snapshot
   covers, then publishes live batches after that cut. An item already in the
-  baseline is not replayed. A missing thread fails with `NotFound` instead of
-  opening a watch over a phantom session.
+  baseline is not replayed. A resume failure surfaces to the caller instead of
+  opening an inert stream; a genuinely unmaterialized thread keeps an empty
+  baseline. A missing thread fails with `NotFound` instead of opening a watch
+  over a phantom session.
+- `watch_activity` is not supported: App Server live notifications flow only
+  for threads loaded in this child, so a connection-wide stream cannot cover
+  Desktop/CLI or not-yet-resumed sessions. The Hub's per-session watch fallback
+  resumes each alert target before streaming its live events.
 - `Interests` selects delivered event classes:
   - `conversation`: `HistoryBatch`, `HistoryReset`, `Live`, `RunPhaseChanged`;
   - `questions`: `QuestionRequested`, `QuestionResolved`, `QuestionsChanged`;

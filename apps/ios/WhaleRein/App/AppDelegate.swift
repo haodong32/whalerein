@@ -194,6 +194,19 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 }
 
 extension AppDelegate: UNUserNotificationCenterDelegate {
+    /// Foreground presentation policy for one routed notification. Until the
+    /// runtime installs its routing seam (launch window), fail closed instead
+    /// of showing a banner/sound that may ignore persisted alert preferences or
+    /// suppress the session already on screen.
+    @MainActor
+    static func foregroundPresentation(
+        routing: NotificationRouting?,
+        route: NotificationRoute?
+    ) -> UNNotificationPresentationOptions {
+        guard let route, let routing else { return [] }
+        return routing.shouldPresent(route)
+    }
+
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter,
         willPresent notification: UNNotification,
@@ -202,8 +215,8 @@ extension AppDelegate: UNUserNotificationCenterDelegate {
         _ = center
         let route = NotificationRoute(userInfo: notification.request.content.userInfo)
         let decide: @MainActor () -> UNNotificationPresentationOptions = { [weak self] in
-            guard let self, let route else { return [] }
-            return self.routing?.shouldPresent(route) ?? [.banner, .sound]
+            guard let self else { return [] }
+            return Self.foregroundPresentation(routing: self.routing, route: route)
         }
         // Delegate callbacks are delivered on the main thread; the guarded
         // fallback keeps a hypothetical off-main callback safe.

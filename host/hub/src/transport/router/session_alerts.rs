@@ -866,7 +866,7 @@ async fn run_instance_alert_monitor(
     };
     match attached.connection.watch_activity().await {
         Ok(events) => {
-            run_activity_stream_monitor(attached, events, context, sessions_rx).await;
+            run_activity_stream_monitor(hub, attached, events, context, sessions_rx).await;
         }
         Err(AdapterError::Unsupported) => {
             run_per_session_fallback_monitor(hub, context, sessions_rx).await;
@@ -880,6 +880,7 @@ async fn run_instance_alert_monitor(
 }
 
 struct TrackedSession {
+    public_id: String,
     tracker: SessionAlertTracker,
     refresh_due: bool,
     needs_baseline: bool,
@@ -888,6 +889,7 @@ struct TrackedSession {
 
 /// O(1) connection-wide activity monitor for one live instance.
 async fn run_activity_stream_monitor(
+    hub: Weak<Hub>,
     attached: Arc<AttachedInstance>,
     mut events: mpsc::Receiver<ActivityEvent>,
     context: AlertMonitorContext,
@@ -906,6 +908,7 @@ async fn run_activity_stream_monitor(
         tracked.insert(
             native_id,
             TrackedSession {
+                public_id: target.session_public.clone(),
                 tracker: SessionAlertTracker::new(
                     session_route_key(&fingerprint, &target.session_public),
                     config.running_throttle,
@@ -954,6 +957,7 @@ async fn run_activity_stream_monitor(
                         tracked.insert(
                             native_id.clone(),
                             TrackedSession {
+                                public_id: target.session_public.clone(),
                                 tracker: SessionAlertTracker::new(
                                     session_route_key(&fingerprint, &target.session_public),
                                     config.running_throttle,
@@ -1013,6 +1017,15 @@ async fn run_activity_stream_monitor(
                             if !running && was_running {
                                 state.tracker.note_turn_ended();
                             }
+                            if baseline_installed && !state.needs_baseline {
+                                if let Some(hub) = hub.upgrade() {
+                                    hub.record_session_activity(
+                                        &state.public_id,
+                                        running,
+                                        (!running && was_running).then_some(now_ms),
+                                    );
+                                }
+                            }
                             if let Some(signal) = state.tracker.observe(now, now_ms) {
                                 signals.push(signal);
                             }
@@ -1029,6 +1042,15 @@ async fn run_activity_stream_monitor(
                             let was_running = state.tracker.note_running(false);
                             if was_running {
                                 state.tracker.note_turn_ended();
+                            }
+                            if baseline_installed && !state.needs_baseline {
+                                if let Some(hub) = hub.upgrade() {
+                                    hub.record_session_activity(
+                                        &state.public_id,
+                                        false,
+                                        Some(now_ms),
+                                    );
+                                }
                             }
                             if let Some(signal) = state.tracker.observe(now, now_ms) {
                                 signals.push(signal);
@@ -1047,6 +1069,14 @@ async fn run_activity_stream_monitor(
                                     if let Some(state) = tracked.get_mut(&session.0) {
                                         state.refresh_due = false;
                                         state.tracker.set_counts(approvals, questions);
+                                        if baseline_installed && !state.needs_baseline {
+                                            if let Some(hub) = hub.upgrade() {
+                                                hub.set_session_needs_confirmation(
+                                                    &state.public_id,
+                                                    approvals > 0 || questions > 0,
+                                                );
+                                            }
+                                        }
                                         if let Some(signal) = state.tracker.observe(now, now_ms) {
                                             signals.push(signal);
                                         }
@@ -1073,6 +1103,14 @@ async fn run_activity_stream_monitor(
                                     let questions = questions_map.get(native_id).copied().unwrap_or(0);
                                     state.refresh_due = false;
                                     state.tracker.set_counts(approvals, questions);
+                                    if baseline_installed && !state.needs_baseline {
+                                        if let Some(hub) = hub.upgrade() {
+                                            hub.set_session_needs_confirmation(
+                                                &state.public_id,
+                                                approvals > 0 || questions > 0,
+                                            );
+                                        }
+                                    }
                                     if let Some(signal) = state.tracker.observe(now, now_ms) {
                                         signals.push(signal);
                                     }
@@ -1566,6 +1604,15 @@ async fn run_session_alert_watch(
                         if !running && was_running {
                             tracker.note_turn_ended();
                         }
+                        if baseline_installed {
+                            if let Some(hub) = hub.upgrade() {
+                                hub.record_session_activity(
+                                    &target.session_public,
+                                    running,
+                                    (!running && was_running).then_some(now_ms),
+                                );
+                            }
+                        }
                         tracker.observe(now, now_ms)
                     }
                     SourceEvent::Live {
@@ -1573,6 +1620,15 @@ async fn run_session_alert_watch(
                         ..
                     } => {
                         tracker.note_live_ended(committed);
+                        if baseline_installed {
+                            if let Some(hub) = hub.upgrade() {
+                                hub.record_session_activity(
+                                    &target.session_public,
+                                    false,
+                                    Some(now_ms),
+                                );
+                            }
+                        }
                         None
                     }
                     SourceEvent::ApprovalRequested(_)
@@ -1584,6 +1640,14 @@ async fn run_session_alert_watch(
                             Some((approvals, questions)) => {
                                 refresh_due = false;
                                 tracker.set_counts(approvals, questions);
+                                if baseline_installed {
+                                    if let Some(hub) = hub.upgrade() {
+                                        hub.set_session_needs_confirmation(
+                                            &target.session_public,
+                                            approvals > 0 || questions > 0,
+                                        );
+                                    }
+                                }
                                 tracker.observe(now, now_ms)
                             }
                             None => {

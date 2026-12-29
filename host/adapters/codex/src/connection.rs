@@ -679,11 +679,11 @@ impl CodexConnection {
         }
         drop(seen);
         if let Some(mut message) = item_to_message(item) {
-            // An assistant message committed by `item/completed` belongs to the
-            // exact live attempt that produced it. Core settles a streaming
-            // bubble by this `origin_attempt`, so a committed message never
-            // leaves a duplicate preview or a flicker behind.
-            if message.role == "assistant" {
+            // Only an agentMessage committed by `item/completed` belongs to the
+            // exact live attempt that produced it. Plan and reasoning items are
+            // assistant-role history rows but must not settle the streaming
+            // agentMessage attempt; Core would drop subsequent deltas as stale.
+            if matches!(item, NativeItem::AgentMessage { .. }) {
                 message.origin_attempt = turn.filter(|turn| !turn.is_empty()).map(str::to_owned);
             }
             let cursor = shared_history::item_cursor(&message);
@@ -1175,9 +1175,11 @@ impl crate::AgentConnection for CodexConnection {
         }
         let mut receiver = self.state.events.subscribe();
         // Load the thread for live notifications (a listed thread may be
-        // unloaded) and cache the selection it reports. Failures are handled by
-        // the baseline read below, which classifies them for the caller.
-        let _ = self.resume_thread(&session.0).await;
+        // unloaded) and cache the selection it reports. A failed resume must
+        // fail the watch: opening a baseline-only stream for an unloaded thread
+        // would never deliver live notifications. A genuinely unmaterialized
+        // thread still returns Ok(None) and keeps its empty baseline.
+        self.resume_thread(&session.0).await?;
         let (baseline, baseline_ids) = self.watch_baseline(session, &receiver).await?;
         let mut cursor = baseline.clone();
         let (sender, events) = mpsc::channel(256);
@@ -1244,130 +1246,12 @@ impl crate::AgentConnection for CodexConnection {
     async fn watch_activity(
         &self,
     ) -> Result<mpsc::Receiver<whalerein_hub::ActivityEvent>, AdapterError> {
-        if !self
-            .capabilities
-            .contains(&crate::types::OperationKind::Watch)
-        {
-            return Err(AdapterError::Unsupported);
-        }
-        let mut receiver = self.state.events.subscribe();
-        let mut approval_sessions: HashMap<String, NativeSessionId> = self
-            .state
-            .approvals
-            .snapshot(None)
-            .await
-            .into_iter()
-            .map(|item| (item.native_id, item.session))
-            .collect();
-        let mut question_sessions: HashMap<String, NativeSessionId> = self
-            .state
-            .questions
-            .snapshot(None)
-            .await
-            .into_iter()
-            .map(|item| (item.native_id, item.session))
-            .collect();
-        let mut last_ended_committed: HashMap<NativeSessionId, bool> = HashMap::new();
-        let rpc = Arc::clone(&self.rpc);
-        let (sender, events) = mpsc::channel(256);
-        tokio::spawn(async move {
-            loop {
-                let next = tokio::select! {
-                    _ = sender.closed() => break,
-                    _ = rpc.wait_closed() => break,
-                    event = receiver.recv() => event,
-                };
-                let activity = match next {
-                    Ok(SourceEvent::RunPhaseChanged {
-                        session,
-                        running: true,
-                    }) => {
-                        last_ended_committed.remove(&session);
-                        Some(whalerein_hub::ActivityEvent::RunPhaseChanged {
-                            session,
-                            running: true,
-                        })
-                    }
-                    Ok(SourceEvent::Live {
-                        session,
-                        update: crate::LiveUpdate::Ended { committed, .. },
-                        ..
-                    }) => {
-                        last_ended_committed.insert(session, committed);
-                        None
-                    }
-                    Ok(SourceEvent::RunPhaseChanged {
-                        session,
-                        running: false,
-                    }) => match last_ended_committed.remove(&session) {
-                        Some(committed) => {
-                            Some(whalerein_hub::ActivityEvent::TurnEnded { session, committed })
-                        }
-                        None => Some(whalerein_hub::ActivityEvent::RunPhaseChanged {
-                            session,
-                            running: false,
-                        }),
-                    },
-                    Ok(SourceEvent::ApprovalRequested(request)) => {
-                        if approval_sessions.len() >= 1024 {
-                            approval_sessions.clear();
-                        }
-                        approval_sessions.insert(request.native_id, request.session.clone());
-                        Some(whalerein_hub::ActivityEvent::AttentionChanged {
-                            session: request.session,
-                        })
-                    }
-                    Ok(SourceEvent::ApprovalResolved { native_id }) => {
-                        match approval_sessions.remove(&native_id) {
-                            Some(session) => {
-                                Some(whalerein_hub::ActivityEvent::AttentionChanged { session })
-                            }
-                            None => Some(whalerein_hub::ActivityEvent::AttentionChangedAll),
-                        }
-                    }
-                    Ok(SourceEvent::QuestionRequested(request)) => {
-                        if question_sessions.len() >= 1024 {
-                            question_sessions.clear();
-                        }
-                        question_sessions.insert(request.native_id, request.session.clone());
-                        Some(whalerein_hub::ActivityEvent::AttentionChanged {
-                            session: request.session,
-                        })
-                    }
-                    Ok(SourceEvent::QuestionResolved { native_id }) => {
-                        match question_sessions.remove(&native_id) {
-                            Some(session) => {
-                                Some(whalerein_hub::ActivityEvent::AttentionChanged { session })
-                            }
-                            None => Some(whalerein_hub::ActivityEvent::AttentionChangedAll),
-                        }
-                    }
-                    Ok(SourceEvent::QuestionsChanged { session }) => {
-                        Some(whalerein_hub::ActivityEvent::AttentionChanged { session })
-                    }
-                    Ok(SourceEvent::SessionWithdrawn { native_id }) => {
-                        last_ended_committed.remove(&native_id);
-                        Some(whalerein_hub::ActivityEvent::SessionWithdrawn { session: native_id })
-                    }
-                    Ok(SourceEvent::Gap { reason, .. }) => {
-                        Some(whalerein_hub::ActivityEvent::Gap { reason })
-                    }
-                    Ok(_) => None,
-                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                        Some(whalerein_hub::ActivityEvent::Gap {
-                            reason: format!("activity stream skipped {skipped} events"),
-                        })
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break,
-                };
-                if let Some(activity) = activity {
-                    if sender.send(activity).await.is_err() {
-                        break;
-                    }
-                }
-            }
-        });
-        Ok(events)
+        // Codex App Server emits live notifications only for threads loaded in
+        // this child process. A connection-wide stream cannot cover threads
+        // started in Codex Desktop/CLI or not yet resumed here, so advertise no
+        // activity stream: the Hub then uses its per-session watch fallback,
+        // which resumes each target thread before streaming live events.
+        Err(AdapterError::Unsupported)
     }
 
     async fn create_session(
@@ -4016,7 +3900,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn watch_activity_streams_turns_and_closes_when_rpc_dies() {
+    async fn watch_activity_is_unsupported_so_the_hub_uses_per_session_watches() {
         let no_watch = test_connection(Box::new(FailingWriter), Box::new(PendingReader));
         assert!(matches!(
             no_watch.watch_activity().await,
@@ -4056,48 +3940,15 @@ mod tests {
             None,
         );
         assert!(!connection.is_closed());
-        let mut rx = connection
-            .watch_activity()
-            .await
-            .expect("codex watch_activity");
-
-        connection
-            .on_notification(crate::rpc::Notification {
-                method: notification::TURN_STARTED.into(),
-                params: serde_json::json!({
-                    "threadId": "t-activity",
-                    "turn": { "id": "turn-1", "status": "inProgress", "items": [] }
-                }),
-            })
-            .await;
-        assert_eq!(
-            rx.recv().await,
-            Some(whalerein_hub::ActivityEvent::RunPhaseChanged {
-                session: NativeSessionId("t-activity".into()),
-                running: true,
-            })
+        assert!(
+            matches!(
+                connection.watch_activity().await,
+                Err(AdapterError::Unsupported)
+            ),
+            "Codex must decline a connection-wide activity stream even with Watch advertised"
         );
-
-        connection
-            .on_notification(crate::rpc::Notification {
-                method: notification::TURN_COMPLETED.into(),
-                params: serde_json::json!({
-                    "threadId": "t-activity",
-                    "turn": { "id": "turn-1", "status": "completed", "items": [] }
-                }),
-            })
-            .await;
-        assert_eq!(
-            rx.recv().await,
-            Some(whalerein_hub::ActivityEvent::TurnEnded {
-                session: NativeSessionId("t-activity".into()),
-                committed: true,
-            })
-        );
-
         connection.rpc.close();
         assert!(connection.is_closed());
-        assert_eq!(rx.recv().await, None);
     }
 
     async fn cached_thread(
@@ -4296,5 +4147,61 @@ mod tests {
             }
         }
         assert_eq!(user.expect("user message").origin_attempt, None);
+    }
+
+    #[tokio::test]
+    async fn plan_and_reasoning_items_do_not_claim_the_live_attempt() {
+        let connection = test_connection(Box::new(FailingWriter), Box::new(PendingReader));
+        let mut events = connection.state.events.subscribe();
+        for (id, item) in [
+            (
+                "plan-1",
+                json!({"type": "plan", "id": "plan-1", "text": "step one"}),
+            ),
+            (
+                "reason-1",
+                json!({"type": "reasoning", "id": "reason-1", "summary": ["thinking"]}),
+            ),
+        ] {
+            connection
+                .on_notification(crate::rpc::Notification {
+                    method: notification::ITEM_COMPLETED.into(),
+                    params: json!({
+                        "threadId": "thread",
+                        "turnId": "turn-9",
+                        "item": item,
+                    }),
+                })
+                .await;
+            let mut committed = None;
+            while let Ok(event) = events.try_recv() {
+                if let SourceEvent::HistoryBatch { messages, .. } = event {
+                    committed = messages.into_iter().next();
+                }
+            }
+            let committed = committed.unwrap_or_else(|| panic!("{id} should emit a history batch"));
+            assert_eq!(committed.role, "assistant");
+            assert_eq!(
+                committed.origin_attempt, None,
+                "{id} must not settle the live agentMessage attempt"
+            );
+        }
+
+        // A reasoning item with no summary is not a message and must not be
+        // resurrected by the later turn/completed replay.
+        connection
+            .on_notification(crate::rpc::Notification {
+                method: notification::ITEM_COMPLETED.into(),
+                params: json!({
+                    "threadId": "thread",
+                    "turnId": "turn-9",
+                    "item": {"type": "reasoning", "id": "reason-empty", "summary": []},
+                }),
+            })
+            .await;
+        assert!(
+            events.try_recv().is_err(),
+            "an empty reasoning item must not emit a committed message"
+        );
     }
 }

@@ -82,6 +82,14 @@ pub(crate) struct ShellStore {
     revision: u64,
     /// Fences asynchronous shell reads against newer reads and identity resets.
     load: OpFence,
+    /// Monotonic generation fencing async push sync responses against newer
+    /// mutations, sign-outs, and late coalesced duplicates.
+    push_generation: u64,
+    /// Generation that has already observed a settled (`!sync_pending`) push
+    /// projection, so a late coalesced duplicate for that exact generation
+    /// cannot regress it back to `sync_pending = true` without blocking an
+    /// initial `sync_pending = true` read on generation 0.
+    push_settled_generation: Option<u64>,
     env: ShellEnv,
     identity: ShellIdentity,
 }
@@ -365,6 +373,47 @@ impl ShellStore {
         ShellLandingState::Unpaired
     }
 
+    /// Advance the push projection generation for a new desired-state write.
+    pub(crate) fn next_push_generation(&mut self) -> u64 {
+        self.push_generation = self.push_generation.wrapping_add(1);
+        self.push_generation
+    }
+
+    /// Current push projection generation for read-only/retry reconciliations.
+    pub(crate) fn current_push_generation(&self) -> u64 {
+        self.push_generation
+    }
+
+    /// Reset the remote push projection (e.g. on sign-out) and advance its
+    /// generation so any pre-reset in-flight push sync cannot resurrect it.
+    pub(crate) fn reset_push(&mut self) {
+        self.push_generation = self.push_generation.wrapping_add(1);
+        self.push_settled_generation = None;
+        self.apply_push(PushSnapshot::default());
+    }
+
+    /// Replace the remote push projection only when the response belongs to the
+    /// latest generation and does not regress an already-settled same-generation
+    /// projection back to `sync_pending` (e.g. from a late coalesced duplicate).
+    pub(crate) fn apply_push_for_generation(&mut self, generation: u64, push: PushSnapshot) {
+        if generation < self.push_generation {
+            return;
+        }
+        if self.push_settled_generation == Some(generation)
+            && push.sync_pending
+            && push.last_error_code.is_none()
+        {
+            return;
+        }
+        if generation > self.push_generation {
+            self.push_generation = generation;
+        }
+        if !push.sync_pending {
+            self.push_settled_generation = Some(generation);
+        }
+        self.apply_push(push);
+    }
+
     /// Replace the remote push projection with an action result.
     pub(crate) fn apply_push(&mut self, push: PushSnapshot) {
         if self.identity.push == push {
@@ -607,6 +656,8 @@ impl ShellStore {
         if !still_present {
             id.active_host = select_active_host(
                 &id.hosts,
+                |row| row.host_id.clone(),
+                |row| row.online,
                 id.last_session
                     .as_ref()
                     .map(|session| session.host_id.as_str()),
@@ -723,6 +774,8 @@ impl ShellStore {
         if self.identity.active_host.as_deref() == Some(host_id) {
             self.identity.active_host = select_active_host(
                 &self.identity.hosts,
+                |row| row.host_id.clone(),
+                |row| row.online,
                 self.identity
                     .last_session
                     .as_ref()
@@ -1007,6 +1060,8 @@ impl ShellStore {
         {
             self.identity.active_host = select_active_host(
                 &self.identity.hosts,
+                |row| row.host_id.clone(),
+                |row| row.online,
                 self.identity
                     .last_session
                     .as_ref()
@@ -1101,12 +1156,14 @@ impl ShellStore {
 /// Order (the caller keeps a still-valid current active Host before calling
 /// this): the Host of the retained last session, then the configured default
 /// Host, then the first online Host, then the first Host.
-fn select_active_host(
-    hosts: &[HostRow],
+pub(crate) fn select_active_host<T>(
+    hosts: &[T],
+    host_id: impl Fn(&T) -> String,
+    online: impl Fn(&T) -> bool,
     last_session_host: Option<&str>,
     default_host: Option<&str>,
 ) -> Option<String> {
-    let valid = |host_id: &str| hosts.iter().any(|row| row.host_id == host_id);
+    let valid = |candidate: &str| hosts.iter().any(|row| host_id(row) == candidate);
     last_session_host
         .filter(|host| valid(host))
         .or_else(|| default_host.filter(|host| valid(host)))
@@ -1114,9 +1171,9 @@ fn select_active_host(
         .or_else(|| {
             hosts
                 .iter()
-                .find(|host| host.online)
+                .find(|host| online(host))
                 .or_else(|| hosts.first())
-                .map(|host| host.host_id.clone())
+                .map(&host_id)
         })
 }
 
@@ -2121,5 +2178,66 @@ mod tests {
             ..ShellStatus::default()
         });
         assert!(store.snapshot().hosts.is_empty());
+    }
+
+    #[test]
+    fn push_generation_fences_stale_responses_and_coalesced_regressions() {
+        let mut store = ShellStore::default();
+        let initial_pending = PushSnapshot {
+            sync_pending: true,
+            registration_ready: false,
+            ..PushSnapshot::default()
+        };
+        // Generation 0 has not settled yet: an initial pending read (e.g. after
+        // cold start or sign-in reconcile) must apply instead of being dropped.
+        store.apply_push_for_generation(0, initial_pending.clone());
+        assert!(store.snapshot().push.sync_pending);
+
+        let gen1 = store.next_push_generation();
+        let settled_gen1 = PushSnapshot {
+            sync_pending: false,
+            registration_ready: true,
+            ..PushSnapshot::default()
+        };
+        let pending_gen1 = PushSnapshot {
+            sync_pending: true,
+            registration_ready: false,
+            ..PushSnapshot::default()
+        };
+
+        // Settled gen1 applies cleanly.
+        store.apply_push_for_generation(gen1, settled_gen1.clone());
+        assert!(!store.snapshot().push.sync_pending);
+        assert!(store.snapshot().push.registration_ready);
+
+        // A late coalesced duplicate for the same generation must not regress
+        // an already-settled projection back to sync_pending = true.
+        store.apply_push_for_generation(gen1, pending_gen1.clone());
+        assert!(!store.snapshot().push.sync_pending);
+        assert!(store.snapshot().push.registration_ready);
+
+        // A newer write advances the generation; a late response from gen1 is
+        // dropped rather than overwriting gen2.
+        let gen2 = store.next_push_generation();
+        let cleared_gen2 = PushSnapshot::default();
+        store.apply_push_for_generation(gen2, cleared_gen2.clone());
+        store.apply_push_for_generation(gen1, settled_gen1.clone());
+        assert_eq!(store.snapshot().push, cleared_gen2);
+
+        // A failure at the current generation still surfaces its error code.
+        let failed_gen2 = PushSnapshot {
+            sync_pending: true,
+            last_error_code: Some("timeout".into()),
+            ..PushSnapshot::default()
+        };
+        store.apply_push_for_generation(gen2, failed_gen2.clone());
+        assert_eq!(store.snapshot().push, failed_gen2);
+
+        // Resetting on sign-out advances the generation so in-flight gen2
+        // completions cannot resurrect push state after sign-out.
+        store.reset_push();
+        assert_eq!(store.snapshot().push, PushSnapshot::default());
+        store.apply_push_for_generation(gen2, settled_gen1);
+        assert_eq!(store.snapshot().push, PushSnapshot::default());
     }
 }

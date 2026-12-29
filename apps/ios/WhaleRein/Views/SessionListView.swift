@@ -156,7 +156,9 @@ struct SessionListView: View {
         List(selection: $selectedId) {
             SessionListHeaderSection(
                 hasHost: host != nil,
+                hostName: host?.displayName,
                 hostPresentation: hostPresentation,
+                agents: bridge.sessionAgents,
                 chips: bridge.sessionAgentChips,
                 showsAgentChips: bridge.isMultiAgent
                     && effectiveDisplayState == .content
@@ -256,10 +258,6 @@ struct SessionListView: View {
         async let support: Void = loadCreateSupportIfNeeded(hostId: host.hostId)
         async let refresh: Void = refreshSessionsIfNeeded(hostId: host.hostId)
         _ = await (support, refresh)
-        guard !Task.isCancelled else { return }
-        if selectedId == nil, let active = currentSession, active.hostId == host.hostId {
-            selectedId = "\(active.hostId)/\(active.sessionId)"
-        }
     }
 
     private func loadCreateSupportIfNeeded(hostId: String) async {
@@ -290,8 +288,7 @@ struct SessionListView: View {
 
 struct SessionCreateContext: Identifiable {
     let hostId: String
-    /// Explicit project/workspace folder context, when the sheet was opened
-    /// from a project row. It wins over Core's remembered choice.
+    /// Explicit project/workspace folder context from a project row.
     var agentId: String? = nil
     var cwd: String? = nil
     var id: String { "\(hostId)/\(agentId ?? "")/\(cwd ?? "")" }

@@ -187,10 +187,15 @@ nothing); live previews use `host/{host_id}/device/{device_id}/live`.
 Every channel carries exactly one complete message per WebSocket binary frame.
 There is no device ACK channel and no fragment channel: the durable command lane
 answers on the server-only `receipt`, `state` and `heartbeat-ack` channels, and
-a `WsFrame` ACK acknowledges one transport frame only. Clients subscribe
-explicitly after the handshake; wildcards are not accepted and the server
-authorizes every subscription and publish against the verified principal and
-its live grants. Channel segments use the routing identifier alphabet: no
+a `WsFrame` ACK acknowledges one transport frame only. Wildcards are not
+accepted and the server authorizes every subscription and publish against the
+verified principal and its live grants. A Host and a Device bound to a Host
+(`?host_id=<id>`) are auto-subscribed to their fixed inbound channels
+(including `presence/{host_id}` for a bound Device) so those lanes need no
+SUBSCRIBE frame; a bound Device may also receive `X-WhaleRein-Host-Online: 1|0`
+on the 101 upgrade response plus a reliable one-byte snapshot on
+`presence/{host_id}` after registration. Other subscriptions are explicit.
+Channel segments use the routing identifier alphabet: no
 whitespace, control characters, `|`, `#`, `+`, `*`, `/` or `\`; a `host_id`
 segment also has no `:`. Routing ids are additionally not `.` or `..` so the
 same accepted value is a safe HTTP path segment.
@@ -215,7 +220,7 @@ connection and the same sealed body encoding.
 | `.../request` | Access | that Host | `HostRequest`, including `REQUEST_KIND_ACCESS_READY` and admitted queries |
 | `.../result` | Host | Access | `HostResult`, including `HostReady` and query results |
 | `.../event` | Host | Access | `EventEnvelope` (control class) |
-| `.../presence` | Access | that Host | one byte, `0x01` on connect and `0x00` on close, reliable |
+| `.../presence` | Access | that Host; each Device bound to that Host via `?host_id=` (auto-subscribed) | one byte, `0x01` online and `0x00` offline, reliable |
 | `.../svc/self-status/request` | Access | that Host | `HostRequest` (`SELF_STATUS` bootstrap), reliable |
 | `.../svc/self-status/reply` | Host | Access | `HostResult` for the bootstrap request, reliable |
 | `.../svc/alerts` | that Host | Access | `SessionAlertSignal` (control class, reliable); Access consumes it and never republishes it |
@@ -239,8 +244,9 @@ channels; a Device publishes only its own `query`, `command`, `read`, and
 lane is Host-published and Access-consumed, so no client (Host or Device) may
 publish it for another Host or subscribe to it at all. A Device subscribes
 only to its own event, notice, reply, receipt, state, heartbeat-ack and live
-channels and publishes only to its own query, command, read and heartbeat
-channels. A Device may subscribe to its own server-only reply lanes but never
+channels plus its bound/granted Host's `presence/{host_id}` lane; it publishes
+only to its own query, command, read and heartbeat channels. A Device may
+subscribe to its own server-only reply lanes but never
 publish on them. Access publishes a control event to `.../device/{device_id}/event`
 using only the authenticated outer `device_id`. It does not subscribe to or
 republish previews. Cross-host subscriptions are denied by the server's

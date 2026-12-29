@@ -272,10 +272,12 @@ a profile that exists but is not signed in reports a prompt to run
 remain durable because the profile identity is derived from the Codex home,
 which is stable across the first login.
 
-Reads never resume a thread: session inventory and history use
+Inventory and history reads never resume a thread: session inventory and
+history use
 `thread/list`/`thread/read`/`thread/turns/list`, so the child never takes over a
-thread Codex Desktop or the Codex CLI is using over the same profile. Writes
-(send, interrupt, model selection, fork) resume the thread on demand and rely
+thread Codex Desktop or the Codex CLI is using over the same profile.
+`read_state` (including model selection) and writes
+(send, interrupt, fork) resume the thread on demand and rely
 on the protocol's own busy rejection instead of inspecting private rollout
 files. Approvals and questions on this private child were triggered by Hub
 turns, so the Hub answers them without cross-client ownership filtering.

@@ -2326,4 +2326,147 @@ mod answer_validation_tests {
             "an already-online row must be written Online once, not Stale then Online"
         );
     }
+
+    #[tokio::test]
+    async fn refresh_inventory_restarts_from_page_one_after_mid_crawl_stale_cursor() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use crate::adapter::{
+            AdapterError, AgentAdapter, AgentCandidate, AgentConnection, AttachedInstance,
+            WatchStream,
+        };
+        use crate::synthetic::{session, InventoryMode, SyntheticInstanceSpec};
+        use crate::types::{
+            CapabilitySet, ExecutionOutcome, HistoryCursor, HistoryPage, InstanceIdentity,
+            Interests, NativeCommand, NativeSessionId, RejectCode, RuntimeState, SessionPage,
+            StoreKind,
+        };
+        use crate::SyntheticAdapter;
+
+        struct StaleCursorOnceConnection {
+            inner: Arc<dyn AgentConnection>,
+            failed_once: Arc<AtomicBool>,
+            calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl AgentConnection for StaleCursorOnceConnection {
+            fn identity(&self) -> &InstanceIdentity {
+                self.inner.identity()
+            }
+            fn capabilities(&self) -> &CapabilitySet {
+                self.inner.capabilities()
+            }
+            fn is_closed(&self) -> bool {
+                self.inner.is_closed()
+            }
+            async fn probe_live(&self) -> bool {
+                self.inner.probe_live().await
+            }
+            async fn list_sessions(
+                &self,
+                cursor: Option<String>,
+            ) -> Result<SessionPage, AdapterError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if cursor.is_some() && !self.failed_once.swap(true, Ordering::SeqCst) {
+                    return Err(AdapterError::Rejected(RejectCode::StaleTarget));
+                }
+                self.inner.list_sessions(cursor).await
+            }
+            async fn read_history(
+                &self,
+                session: &NativeSessionId,
+                cursor: Option<HistoryCursor>,
+                limit: usize,
+            ) -> Result<HistoryPage, AdapterError> {
+                self.inner.read_history(session, cursor, limit).await
+            }
+            async fn read_state(
+                &self,
+                session: &NativeSessionId,
+            ) -> Result<RuntimeState, AdapterError> {
+                self.inner.read_state(session).await
+            }
+            async fn watch(
+                &self,
+                session: &NativeSessionId,
+                interests: Interests,
+            ) -> Result<WatchStream, AdapterError> {
+                self.inner.watch(session, interests).await
+            }
+            async fn execute(
+                &self,
+                command: NativeCommand,
+            ) -> Result<ExecutionOutcome, AdapterError> {
+                self.inner.execute(command).await
+            }
+        }
+
+        struct StaleCursorOnceAdapter {
+            inner: Arc<SyntheticAdapter>,
+            failed_once: Arc<AtomicBool>,
+            calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl AgentAdapter for StaleCursorOnceAdapter {
+            fn product_key(&self) -> &'static str {
+                self.inner.product_key()
+            }
+            async fn discover(&self) -> Result<Vec<AgentCandidate>, AdapterError> {
+                self.inner.discover().await
+            }
+            async fn attach(
+                &self,
+                candidate: &crate::adapter::AgentCandidate,
+            ) -> Result<AttachedInstance, AdapterError> {
+                let mut attached = self.inner.attach(candidate).await?;
+                attached.connection = Arc::new(StaleCursorOnceConnection {
+                    inner: attached.connection,
+                    failed_once: Arc::clone(&self.failed_once),
+                    calls: Arc::clone(&self.calls),
+                });
+                Ok(attached)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(HubConfig::new(dir.path())).unwrap();
+        let authority = crate::AuthorityId::parse("cloud:acct:ws").unwrap();
+        hub.set_authority(authority.clone(), ServiceMode::Cloud)
+            .unwrap();
+        let mut spec =
+            SyntheticInstanceSpec::new("dsh-a", "DSH · web", "fp-a", StoreKind::Isolated)
+                .with_session(session("native-1", "One", true, true, None))
+                .with_session(session("native-2", "Two", true, true, None));
+        spec.inventory_mode = InventoryMode::Paged(1);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let adapter = Arc::new(StaleCursorOnceAdapter {
+            inner: Arc::new(SyntheticAdapter::new(vec![spec])),
+            failed_once: Arc::new(AtomicBool::new(false)),
+            calls: Arc::clone(&calls),
+        });
+        hub.register_adapter(adapter).unwrap();
+        let source = hub.discover().await.unwrap().remove(0);
+        let attached = hub.attach(&source).await.unwrap();
+        hub.set_checked(&attached.public_id, true).unwrap();
+
+        let refresh = hub.refresh_inventory(&attached.public_id).await.unwrap();
+        assert!(refresh.complete);
+        assert!(refresh.replaced_membership);
+        assert_eq!(refresh.pages, 2);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            4,
+            "page 1, stale page 2, then clean page 1 + page 2"
+        );
+        let row = hub
+            .store()
+            .instance_by_public(authority.as_str(), &attached.public_id)
+            .unwrap()
+            .expect("refreshed row");
+        assert_eq!(row.availability, Availability::Online);
+        let visible = hub.owner_sessions(&attached.public_id).unwrap();
+        assert_eq!(visible.sessions.len(), 2);
+    }
 }

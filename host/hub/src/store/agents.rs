@@ -605,6 +605,27 @@ impl Store {
         Ok((generation, rows))
     }
 
+    /// Atomically read every registered instance (checked and disabled) with
+    /// the authority's catalog generation.
+    pub fn all_instances_snapshot(&self, authority: &str) -> StoreResult<(u64, Vec<InstanceRow>)> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let rows = {
+            let mut statement = tx.prepare(&format!(
+                "{INSTANCE_SELECT} WHERE authority_id = ?1 ORDER BY created_at ASC"
+            ))?;
+            let mapped = statement.query_map(params![authority], instance_from_row)?;
+            let mut out = Vec::new();
+            for row in mapped {
+                out.push(row?);
+            }
+            out
+        };
+        let generation = read_catalog_generation(&tx, authority)?;
+        tx.commit()?;
+        Ok((generation, rows))
+    }
+
     /// Change the checked flag and advance the visibility generations.
     ///
     /// A redundant request is a no-op: the generation only moves when the

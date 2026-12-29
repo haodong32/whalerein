@@ -930,6 +930,66 @@ mod tests {
     }
 
     #[test]
+    fn failed_session_list_refresh_does_not_complete_tracked_activity() {
+        let mut state = seeded();
+        state.reconcile_activity(100);
+        state.conversation.close();
+        state.reconcile_activity(200);
+        assert_eq!(
+            state
+                .shell
+                .active_activity()
+                .expect("carried activity")
+                .phase,
+            SessionActivityPhase::Running
+        );
+
+        // A failed refresh keeps the previous rows and reports an error, but it
+        // is not authoritative row data: it must not complete the tracked turn.
+        let load = state.session_list.begin_load("host-1");
+        state.session_list.fail(
+            load,
+            crate::app_state::error::AppError::from_code("host_offline"),
+        );
+        state.reconcile_activity(250);
+        let carried = state.shell.active_activity().expect("still running");
+        assert_eq!(carried.phase, SessionActivityPhase::Running);
+        assert_eq!(carried.started_at_unix_ms, 100);
+        assert!(state.shell.session_alerts().is_empty());
+
+        // A later authoritative page settles the same turn exactly once.
+        let load = state.session_list.begin_load("host-1");
+        state.session_list.apply_page(
+            load,
+            "host-1",
+            &SessionList {
+                sessions: vec![summary("session-1", "Release checklist", "/work/whalerein")],
+                source: "remote".to_owned(),
+                complete: true,
+                next_cursor: None,
+                archived_count: 0,
+                workspaces: Vec::new(),
+            },
+            &std::collections::HashMap::new(),
+            &[],
+            false,
+        );
+        state.reconcile_activity(300);
+        let finished = state
+            .shell
+            .active_activity()
+            .expect("completed shell activity");
+        assert_eq!(finished.phase, SessionActivityPhase::Completed);
+        assert_eq!(finished.started_at_unix_ms, 100);
+        assert_eq!(finished.updated_at_unix_ms, 300);
+        assert_eq!(state.shell.session_alerts().len(), 1);
+        assert_eq!(
+            state.shell.session_alerts()[0].phase,
+            SessionActivityPhase::Completed
+        );
+    }
+
+    #[test]
     fn opening_an_already_finished_session_does_not_clobber_running_shell_activity() {
         let mut state = seeded();
         state.reconcile_activity(100);

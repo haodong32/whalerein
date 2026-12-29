@@ -333,6 +333,48 @@ impl AppController {
             .await
             .ok()
             .flatten();
+        let cached_model = self
+            .shared
+            .backend
+            .cached_session_model(&session.host_id, &session.session_id)
+            .await
+            .ok()
+            .flatten();
+        let cached_agent_id = {
+            let state = self.shared.state.lock().expect("app state");
+            state
+                .session_list
+                .row(&session.host_id, &session.session_id)
+                .map(|row| row.instance_id.clone())
+                .filter(|id| !id.is_empty())
+                .or_else(|| {
+                    state
+                        .session_management
+                        .agent_id_for(&session.host_id, &session.session_id)
+                })
+        };
+        let cached_agent_id = match cached_agent_id {
+            Some(id) => Some(id),
+            None => match self
+                .shared
+                .backend
+                .cached_session_agent(&session.host_id, &session.session_id)
+                .await
+            {
+                Ok(CachedAgentLookup::Found(id)) if !id.is_empty() => Some(id),
+                _ => None,
+            },
+        };
+        let cached_catalog = if let Some(agent_id) = cached_agent_id.as_deref() {
+            self.shared
+                .backend
+                .cached_model_catalog(&session.host_id, agent_id)
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
         let still_open = self.shared.mutate_mut(|state| {
             if !state.conversation.is_current(generation, session) {
                 return false;
@@ -344,6 +386,27 @@ impl AppController {
             state
                 .session_management
                 .set_scope(&session.host_id, Some(&session.session_id));
+            if let Some(agent_id) = cached_agent_id.as_deref() {
+                state.session_management.record_session_agent(
+                    &session.host_id,
+                    &session.session_id,
+                    agent_id,
+                );
+                if let Some(catalog) = cached_catalog {
+                    state.session_management.seed_agent_catalog(
+                        &session.host_id,
+                        agent_id,
+                        catalog,
+                    );
+                }
+            }
+            if let Some(model) = cached_model {
+                state.session_management.seed_cached_session_model(
+                    &session.host_id,
+                    &session.session_id,
+                    model,
+                );
+            }
             true
         });
         if !still_open {
@@ -1748,8 +1811,10 @@ async fn finish_load_sessions_shared(
         shared.backend.load_session_page(&request),
         shared.backend.load_session_agents(host_id)
     );
-    let agents =
-        crate::app_state::stores::session_list::agent_summaries(&agents.unwrap_or_default());
+    let agents_result = agents
+        .ok()
+        .map(|raw| crate::app_state::stores::session_list::agent_summaries(&raw));
+    let agents = agents_result.as_deref().unwrap_or(&[]);
     match page {
         Ok(list) => {
             let mut seen_marks = seen_marks;
@@ -1777,7 +1842,7 @@ async fn finish_load_sessions_shared(
                     host_id,
                     &list,
                     &seen_marks,
-                    &agents,
+                    agents,
                     false,
                 );
             });
@@ -1785,6 +1850,30 @@ async fn finish_load_sessions_shared(
         }
         Err(error) => {
             let error = AppError::from(error);
+            let no_enabled_agents = error.code == crate::app_state::ErrorCode::InstanceUnavailable
+                && request.instance_id.is_none()
+                && agents_result.as_ref().is_some_and(|list| {
+                    list.iter().all(|agent| {
+                        agent.availability
+                            == crate::app_state::snapshot::AgentAvailability::Disabled
+                    })
+                });
+            if no_enabled_agents {
+                shared.commit(&scope, |state| {
+                    if let Some(preference) = create_preference.as_ref() {
+                        state.session_list.apply_create_preference(
+                            host_id,
+                            preference
+                                .as_ref()
+                                .map(|(agent_id, cwd)| (agent_id.as_str(), cwd.as_str())),
+                        );
+                    }
+                    state
+                        .session_list
+                        .apply_no_enabled_agents(page_token, host_id, agents);
+                });
+                return Ok(());
+            }
             shared.commit(&scope, |state| {
                 if let Some(preference) = create_preference.as_ref() {
                     state.session_list.apply_create_preference(
@@ -1793,6 +1882,9 @@ async fn finish_load_sessions_shared(
                             .as_ref()
                             .map(|(agent_id, cwd)| (agent_id.as_str(), cwd.as_str())),
                     );
+                }
+                if let Some(agents) = agents_result.as_deref() {
+                    state.session_list.apply_agents(page_token, host_id, agents);
                 }
                 state.session_list.fail(page_token, error.clone());
             });

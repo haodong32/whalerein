@@ -165,12 +165,11 @@ impl Core {
         else {
             return Ok(false);
         };
+        let was_running = self.connections.running(host_id).is_some();
         if !self.apply_authoritative_route(expected_session, &route)? {
             return Ok(false);
         }
-        // Disconnect only the migrated Host so sibling active Hosts in the
-        // same Cloud session keep running uninterrupted.
-        self.connections.disconnect(host_id);
+        self.schedule_redial_after_route_change(host_id, was_running);
         Ok(true)
     }
 
@@ -209,17 +208,49 @@ impl Core {
         if !self.apply_authoritative_route(expected_session, &route)? {
             return Ok(Vec::new());
         }
-        self.connections.disconnect(&host_id);
-        if !was_running {
-            return Ok(vec![host_id]);
-        }
-        self.runtime.reset_reconnect(&host_id);
-        let core = self.clone();
-        let dialed = host_id.clone();
-        tokio::spawn(async move {
-            let _ = core.host_connection(&dialed).await;
-        });
+        self.schedule_redial_after_route_change(&host_id, was_running);
         Ok(vec![host_id])
+    }
+
+    /// Stop a migrated Host's old-route connection and, when it was running,
+    /// dial exactly one replacement on the newly persisted route. Sibling Hosts
+    /// are untouched and a Host that was already stopped is never resurrected.
+    ///
+    /// `was_running` is sampled by the caller before applying the route. A
+    /// connection that appeared concurrently between the sample and the apply
+    /// is also treated as running, so the disconnect cannot strand it.
+    fn schedule_redial_after_route_change(&self, host_id: &str, was_running: bool) {
+        let running_at_disconnect = was_running || self.connections.running(host_id).is_some();
+        self.connections.disconnect(host_id);
+        if !running_at_disconnect {
+            return;
+        }
+        self.runtime.reset_reconnect(host_id);
+        let core = self.clone();
+        let dialed = host_id.to_owned();
+        tokio::spawn(async move {
+            const RETRY_DELAYS_MS: [u64; 2] = [250, 1_000];
+            for (attempt, delay_ms) in std::iter::once(0).chain(RETRY_DELAYS_MS).enumerate() {
+                if attempt > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                }
+                if core.runtime.is_revoked() || core.connections.running(&dialed).is_some() {
+                    return;
+                }
+                match core.host_connection(&dialed).await {
+                    Ok(_) => return,
+                    Err(
+                        CoreError::Revoked
+                        | CoreError::AuthenticationRequired
+                        | CoreError::Unauthorized
+                        | CoreError::AuthorityClosed(_)
+                        | CoreError::NotPaired
+                        | CoreError::NotFound(_),
+                    ) => return,
+                    Err(_) => continue,
+                }
+            }
+        });
     }
 
     /// Apply one Central-advertised route to the persisted profile.

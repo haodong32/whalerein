@@ -162,6 +162,11 @@ impl HostRouter {
         self.channel_registry.revoke_devices(&revoked_devices);
         self.waits.cancel_devices(&revoked_devices);
         self.forget_session_authorities_for(&revoked_devices);
+        // A revoked Device must not keep a direct path either; its binding was
+        // derived from the grant generation this notice just fenced.
+        for device in &revoked_devices {
+            self.dispatcher.evict_device(device);
+        }
         // A revoked grant must not keep byte-bearing attachment objects
         // readable. Clean up out of band so the ack stays immediate.
         for device in &revoked_devices {

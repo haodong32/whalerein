@@ -126,8 +126,20 @@ impl Cache {
             normalized.push(session);
         }
         let sealed = self.sealed_sessions(host_id, &normalized)?;
+        let host_baseline: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(seen_updated_at_unix_ms), 0)
+             FROM sessions
+             WHERE host_id = ?1 AND seen_updated_at_unix_ms > 0",
+            params![host_id],
+            |row| row.get(0),
+        )?;
         let now = crate::util::now_unix_ms();
         for (id, agent_id, body, session_updated_at) in sealed {
+            let initial_seen_at = if host_baseline > 0 && session_updated_at > host_baseline {
+                host_baseline
+            } else {
+                session_updated_at
+            };
             tx.execute(
                 "INSERT INTO sessions(host_id, session_id, summary, complete, source, updated_at_unix_ms, seen_updated_at_unix_ms, agent_id)
                  VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
@@ -144,7 +156,7 @@ impl Cache {
                     complete as i64,
                     source,
                     now,
-                    session_updated_at,
+                    initial_seen_at,
                     agent_id
                 ],
             )?;
@@ -211,6 +223,7 @@ impl Cache {
         let mut conn = self.conn.lock().expect("cache mutex");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let previous_seen = read_seen_marks(&tx, host_id)?;
+        let previous_agents = read_session_agents(&tx, host_id)?;
         let previous = if preserve_archived || agent_id.is_some() {
             self.read_sessions(&tx, host_id)?
         } else {
@@ -239,13 +252,29 @@ impl Cache {
                 }
             }
         }
+        let host_baseline = previous_seen.values().copied().max().unwrap_or(0);
         let now = crate::util::now_unix_ms();
         for (id, agent_id, body, session_updated_at) in sealed {
+            if !agent_id.is_empty()
+                && previous_agents
+                    .get(&id)
+                    .is_some_and(|prev| !prev.is_empty() && prev != &agent_id)
+            {
+                tx.execute(
+                    "DELETE FROM session_models WHERE host_id=?1 AND session_id=?2",
+                    params![host_id, id],
+                )?;
+            }
+            let initial_seen_at = if host_baseline > 0 && session_updated_at > host_baseline {
+                host_baseline
+            } else {
+                session_updated_at
+            };
             let seen_at = previous_seen
                 .get(&id)
                 .copied()
                 .filter(|seen| *seen > 0)
-                .unwrap_or(session_updated_at);
+                .unwrap_or(initial_seen_at);
             tx.execute(
                 "INSERT OR REPLACE INTO sessions(host_id, session_id, summary, complete, source, updated_at_unix_ms, seen_updated_at_unix_ms, agent_id)
                  VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -259,6 +288,18 @@ impl Cache {
                     seen_at,
                     agent_id
                 ],
+            )?;
+        }
+        if complete {
+            tx.execute(
+                "DELETE FROM session_models
+                 WHERE host_id=?1
+                   AND NOT EXISTS (
+                       SELECT 1 FROM sessions s
+                       WHERE s.host_id = session_models.host_id
+                         AND s.session_id = session_models.session_id
+                   )",
+                params![host_id],
             )?;
         }
         tx.commit()?;
@@ -482,6 +523,24 @@ fn read_seen_marks(
         marks.insert(session_id, seen_at);
     }
     Ok(marks)
+}
+
+fn read_session_agents(
+    conn: &rusqlite::Connection,
+    host_id: &str,
+) -> Result<std::collections::HashMap<String, String>, CacheError> {
+    let mut statement = conn.prepare(
+        "SELECT session_id, agent_id FROM sessions WHERE host_id = ?1 AND agent_id != ''",
+    )?;
+    let rows = statement.query_map(params![host_id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut agents = std::collections::HashMap::new();
+    for row in rows {
+        let (session_id, agent_id) = row?;
+        agents.insert(session_id, agent_id);
+    }
+    Ok(agents)
 }
 
 /// One order for remote and cached session listings: active sessions first,

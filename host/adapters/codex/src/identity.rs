@@ -171,11 +171,6 @@ pub(crate) fn is_user_private(path: &Path) -> bool {
     metadata.uid() == current_uid() && metadata.mode() & 0o077 == 0
 }
 
-#[cfg(not(unix))]
-pub(crate) fn is_user_private(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

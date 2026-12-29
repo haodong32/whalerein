@@ -29,11 +29,13 @@ func (f *fakeAdmission) CompleteDeviceRevoke(deviceID string) {
 }
 
 type fakeRegistry struct {
-	refs          []ws.Ref
-	kicked        []ws.Ref
-	kickedM       int
-	droppedScopes []string
-	dropMatch     func(ws.Principal) bool
+	refs                []ws.Ref
+	kicked              []ws.Ref
+	kickedM             int
+	droppedScopes       []string
+	dropMatch           func(ws.Principal) bool
+	droppedDeviceScopes []string
+	deviceDropMatch     func(ws.Principal) bool
 }
 
 func (f *fakeRegistry) LiveRefs(func(ws.Principal) bool) []ws.Ref { return f.refs }
@@ -41,6 +43,11 @@ func (f *fakeRegistry) LiveRefs(func(ws.Principal) bool) []ws.Ref { return f.ref
 func (f *fakeRegistry) DropHostScope(match func(ws.Principal) bool, hostID string) int {
 	f.droppedScopes = append(f.droppedScopes, hostID)
 	f.dropMatch = match
+	return 0
+}
+func (f *fakeRegistry) DropDeviceScope(match func(ws.Principal) bool, deviceID string) int {
+	f.droppedDeviceScopes = append(f.droppedDeviceScopes, deviceID)
+	f.deviceDropMatch = match
 	return 0
 }
 func (f *fakeRegistry) KickRefs(func(ws.Principal) bool, int, string) []ws.Ref {
@@ -91,6 +98,23 @@ func TestDeviceRevocationKicksAndReportsEveryAppliedConnection(t *testing.T) {
 	}
 	if registry.kickedM != 1 {
 		t.Fatalf("kick calls = %d", registry.kickedM)
+	}
+	if len(registry.droppedDeviceScopes) != 1 || registry.droppedDeviceScopes[0] != "d1" ||
+		registry.deviceDropMatch == nil {
+		t.Fatalf("device-wide revocation did not drop the Device's gated Host presence scopes: %+v", registry.droppedDeviceScopes)
+	}
+	for _, tc := range []struct {
+		principal ws.Principal
+		want      bool
+	}{
+		{ws.Principal{Kind: ws.KindHost, HostID: "h1"}, true},
+		{ws.Principal{Kind: ws.KindHost, HostID: "h2"}, false},
+		{ws.Principal{Kind: ws.KindDevice, DeviceID: "d1"}, true},
+		{ws.Principal{Kind: ws.KindDevice, DeviceID: "d2"}, false},
+	} {
+		if got := registry.deviceDropMatch(tc.principal); got != tc.want {
+			t.Fatalf("device drop predicate(%+v) = %v, want %v", tc.principal, got, tc.want)
+		}
 	}
 	if receipt.Absent || len(receipt.Applied) != 2 {
 		t.Fatalf("receipt = %+v", receipt)

@@ -234,6 +234,7 @@ final class Composer05OptionsBarSnapshots: XCTestCase {
         mgmt.picker = nil
         mgmt.effectiveModel = nil
         mgmt.sessionModelStatus = .loading
+        mgmt.modelBadgeState = .loading
         bridge.apply(.sessionManagement(mgmt))
         assertSnapshotView(
             bar(bridge),
@@ -241,6 +242,44 @@ final class Composer05OptionsBarSnapshots: XCTestCase {
             kind: .component,
             component: "composer-options-bar",
             state: "loading",
+            canvas: canvas
+        )
+    }
+
+    func test_optionsBar_loadFailed() throws {
+        let bridge = try AppStateBridge.scenario("management.model-picker")
+        var mgmt = try XCTUnwrap(bridge.sessionManagement)
+        mgmt.revision += 1
+        mgmt.picker = nil
+        mgmt.effectiveModel = nil
+        mgmt.sessionModelStatus = .failed
+        mgmt.modelBadgeState = .failed
+        bridge.apply(.sessionManagement(mgmt))
+        assertSnapshotView(
+            bar(bridge),
+            bucket: .composerControls,
+            kind: .component,
+            component: "composer-options-bar",
+            state: "load-failed",
+            canvas: canvas
+        )
+    }
+
+    func test_optionsBar_unselected() throws {
+        let bridge = try AppStateBridge.scenario("management.model-picker")
+        var mgmt = try XCTUnwrap(bridge.sessionManagement)
+        mgmt.revision += 1
+        mgmt.picker = nil
+        mgmt.effectiveModel = nil
+        mgmt.sessionModelStatus = .ready
+        mgmt.modelBadgeState = .unselected
+        bridge.apply(.sessionManagement(mgmt))
+        assertSnapshotView(
+            bar(bridge),
+            bucket: .composerControls,
+            kind: .component,
+            component: "composer-options-bar",
+            state: "unselected",
             canvas: canvas
         )
     }

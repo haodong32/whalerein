@@ -398,8 +398,12 @@ extension AppRuntime {
         let routeKey = routeKey(hostId: hostId, sessionId: sessionId)
         notificationOpenRouteKey = routeKey
         guard let routeKey else { return }
+        let remoteDeliveryReady = notificationsAuthorized && (bridge?.shell?.push.registrationReady ?? false)
         Task { @MainActor [weak self] in
-            await self?.localNotifications.removeDelivered(routeKey: routeKey)
+            await self?.localNotifications.removeDelivered(
+                routeKey: routeKey,
+                remoteDeliveryReady: remoteDeliveryReady
+            )
         }
     }
 

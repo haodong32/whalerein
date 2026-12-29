@@ -81,7 +81,8 @@ exclusive `--active` (running or awaiting confirmation) and `--attention`
 display cap is applied. `--cwd PATH` keeps one exact working directory before
 that cap as well, so `--limit` counts matching sessions instead of truncating
 first; both the filter and every row are compared after trimming a trailing
-separator, while the root path `/` is preserved. Human output defaults to the
+`/` or `\` separator, while roots (`/` and `C:\`/`C:/`) are preserved; path
+whitespace is significant and only a blank filter means unfiltered. Human output defaults to the
 20 most recent matches and marks incomplete or cached results. JSON is complete
 by default and supports an explicit `--limit`.
 Core assembles that complete inventory: it resolves the Agent ID or exact name
@@ -164,8 +165,11 @@ history window (the default watch subscription stays conversation-only) and
 exits `0` when a delivered normalized state reports pending approval
 (`stop_reason: "awaiting_approval"`), an answerable question batch
 (`"awaiting_question"`), or an idle run phase once both the initial approval
-query (`approvals_loaded`) and initial question snapshot (`freshness != Loading`)
-have settled (`"idle"`). Waiting for both initial reads keeps an in-flight
+query (`approvals_loaded`) is ready and the question facet is authoritative
+(`freshness` is `Current`, or `Unsupported` for a Host without question
+capability). `Loading`, `Stale`, and `Unavailable` never establish idle, and a
+question `Reset` clears both readiness flags so a reconnect must re-establish
+them. Waiting for both initial reads keeps an in-flight
 approval or question read from looking idle while still exiting immediately on a
 fast task that finished before the watch started. An explicit `--timeout` still
 wins and reports `"timeout"`. JSON keeps the streamed events and adds
