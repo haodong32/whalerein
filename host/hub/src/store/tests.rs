@@ -1942,4 +1942,28 @@ fn record_session_activity_advances_updated_at_and_sync_never_regresses_it() {
         .sessions_for_instance(authority(), "reg-1")
         .expect("list after sync");
     assert_eq!(after_sync[0].updated_at_unix_ms, 2_000);
+
+    // Background attention changes toggle needs_confirmation immediately and
+    // return false on a no-op write.
+    assert!(store
+        .set_session_needs_confirmation(authority(), &public_id, true)
+        .expect("set needs_confirmation true"));
+    assert!(!store
+        .set_session_needs_confirmation(authority(), &public_id, true)
+        .expect("noop needs_confirmation true"));
+    assert!(
+        store
+            .sessions_for_instance(authority(), "reg-1")
+            .expect("list after attention")[0]
+            .needs_confirmation
+    );
+    assert!(store
+        .set_session_needs_confirmation(authority(), &public_id, false)
+        .expect("clear needs_confirmation"));
+    assert!(
+        !store
+            .sessions_for_instance(authority(), "reg-1")
+            .expect("list after clear")[0]
+            .needs_confirmation
+    );
 }

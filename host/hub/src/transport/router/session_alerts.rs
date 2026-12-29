@@ -1069,6 +1069,14 @@ async fn run_activity_stream_monitor(
                                     if let Some(state) = tracked.get_mut(&session.0) {
                                         state.refresh_due = false;
                                         state.tracker.set_counts(approvals, questions);
+                                        if baseline_installed && !state.needs_baseline {
+                                            if let Some(hub) = hub.upgrade() {
+                                                hub.set_session_needs_confirmation(
+                                                    &state.public_id,
+                                                    approvals > 0 || questions > 0,
+                                                );
+                                            }
+                                        }
                                         if let Some(signal) = state.tracker.observe(now, now_ms) {
                                             signals.push(signal);
                                         }
@@ -1095,6 +1103,14 @@ async fn run_activity_stream_monitor(
                                     let questions = questions_map.get(native_id).copied().unwrap_or(0);
                                     state.refresh_due = false;
                                     state.tracker.set_counts(approvals, questions);
+                                    if baseline_installed && !state.needs_baseline {
+                                        if let Some(hub) = hub.upgrade() {
+                                            hub.set_session_needs_confirmation(
+                                                &state.public_id,
+                                                approvals > 0 || questions > 0,
+                                            );
+                                        }
+                                    }
                                     if let Some(signal) = state.tracker.observe(now, now_ms) {
                                         signals.push(signal);
                                     }
@@ -1624,6 +1640,14 @@ async fn run_session_alert_watch(
                             Some((approvals, questions)) => {
                                 refresh_due = false;
                                 tracker.set_counts(approvals, questions);
+                                if baseline_installed {
+                                    if let Some(hub) = hub.upgrade() {
+                                        hub.set_session_needs_confirmation(
+                                            &target.session_public,
+                                            approvals > 0 || questions > 0,
+                                        );
+                                    }
+                                }
                                 tracker.observe(now, now_ms)
                             }
                             None => {

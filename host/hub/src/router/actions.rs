@@ -1308,6 +1308,25 @@ impl Hub {
         }
     }
 
+    /// Record a live `needs_confirmation` transition for one session in the
+    /// local catalog and notify subscribers when it changed.
+    pub(crate) fn set_session_needs_confirmation(&self, public_id: &str, needs_confirmation: bool) {
+        let Ok(binding) = self.authority.require() else {
+            return;
+        };
+        if self
+            .store
+            .set_session_needs_confirmation(
+                binding.authority.as_str(),
+                public_id,
+                needs_confirmation,
+            )
+            .unwrap_or(false)
+        {
+            self.notify_catalog_changed();
+        }
+    }
+
     /// Schedule one debounced background inventory refresh per instance.
     ///
     /// A request that already has inventory is answered from the current

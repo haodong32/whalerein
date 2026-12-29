@@ -530,6 +530,22 @@ impl Store {
         Ok(changed > 0)
     }
 
+    /// Update one active session's cached `needs_confirmation` flag. Returns
+    /// `true` when the stored value changed.
+    pub fn set_session_needs_confirmation(
+        &self,
+        authority: &str,
+        public_id: &str,
+        needs_confirmation: bool,
+    ) -> StoreResult<bool> {
+        let changed = self.lock().execute(
+            "UPDATE sessions SET needs_confirmation = ?3
+             WHERE authority = ?1 AND public_id = ?2 AND active = 1 AND needs_confirmation <> ?3",
+            params![authority, public_id, needs_confirmation as i64],
+        )?;
+        Ok(changed > 0)
+    }
+
     /// Update one active session's cached `running` state. Returns `true` when
     /// the stored value changed. When a turn ends (`running == false`), the
     /// cached `updated_at` advances monotonically so clients waiting on the
