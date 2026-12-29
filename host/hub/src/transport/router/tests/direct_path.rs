@@ -13,25 +13,26 @@ use crate::transport::dispatcher::DirectPeerBinding;
 use crate::transport::router::Outbound;
 
 /// One committed-event envelope; contents are irrelevant to routing.
-fn envelope(device_id: &str) -> whalerein_proto::EventEnvelope {
+fn envelope(device_id: &str, channel_id: &str) -> whalerein_proto::EventEnvelope {
     whalerein_proto::EventEnvelope {
         host_id: "host-1".into(),
         device_id: device_id.to_owned(),
+        channel_id: channel_id.to_owned(),
         ..Default::default()
     }
 }
 
-fn event_outbound(device_id: &str) -> Outbound {
+fn event_outbound(device_id: &str, channel_id: &str) -> Outbound {
     Outbound::Event {
         device_id: device_id.to_owned(),
-        envelope: envelope(device_id),
+        envelope: envelope(device_id, channel_id),
     }
 }
 
-fn live_outbound(device_id: &str) -> Outbound {
+fn live_outbound(device_id: &str, channel_id: &str) -> Outbound {
     Outbound::Live {
         device_id: device_id.to_owned(),
-        envelope: envelope(device_id),
+        envelope: envelope(device_id, channel_id),
         #[cfg(all(feature = "benchmark-trace", target_os = "linux"))]
         preview: None,
     }
@@ -61,11 +62,11 @@ fn record_revocation(hub: &Hub, generation: i64) {
 #[tokio::test]
 async fn direct_path_prefers_the_registered_path_for_events_and_live() {
     let (_hub, router, _device, mut control) = fixture_with_outbox().await;
-    let mut direct = InMemoryDirectPath::new(PHONE, "conn-1", 4096);
+    let mut direct = InMemoryDirectPath::new(PHONE, "chan-1", "conn-1", 4096);
     register(&router, &direct);
     let outbox = router.outbox().expect("outbox attached");
 
-    assert!(outbox.send(event_outbound(PHONE)).unwrap());
+    assert!(outbox.send(event_outbound(PHONE, "chan-1")).unwrap());
     assert!(
         control.try_recv().is_err(),
         "an event accepted by the direct path never enters the Access control lane"
@@ -73,7 +74,7 @@ async fn direct_path_prefers_the_registered_path_for_events_and_live() {
     assert!(direct.events.try_recv().is_ok());
     assert!(direct.live.try_recv().is_err());
 
-    assert!(outbox.send(live_outbound(PHONE)).unwrap());
+    assert!(outbox.send(live_outbound(PHONE, "chan-1")).unwrap());
     assert_eq!(
         outbox.live.len(),
         0,
@@ -87,13 +88,13 @@ async fn direct_path_prefers_the_registered_path_for_events_and_live() {
 #[tokio::test]
 async fn direct_path_event_failure_falls_back_to_the_access_control_lane() {
     let (_hub, router, _device, mut control) = fixture_with_outbox().await;
-    let mut direct = InMemoryDirectPath::new(PHONE, "conn-1", 4096);
+    let mut direct = InMemoryDirectPath::new(PHONE, "chan-1", "conn-1", 4096);
     direct.reject_events();
     register(&router, &direct);
     let outbox = router.outbox().expect("outbox attached");
 
     assert!(
-        outbox.send(event_outbound(PHONE)).unwrap(),
+        outbox.send(event_outbound(PHONE, "chan-1")).unwrap(),
         "the Access control lane accepts the event"
     );
     assert!(matches!(control.try_recv(), Ok(Outbound::Event { .. })));
@@ -101,7 +102,7 @@ async fn direct_path_event_failure_falls_back_to_the_access_control_lane() {
     assert!(direct.is_closed(), "the failed path is evicted and closed");
     assert_eq!(router.dispatcher().path_count(), 0);
     assert_eq!(
-        router.dispatcher().max_inline_bytes_for(PHONE, "conn-1"),
+        router.dispatcher().max_inline_bytes_for(PHONE, "chan-1"),
         None
     );
 }
@@ -109,12 +110,12 @@ async fn direct_path_event_failure_falls_back_to_the_access_control_lane() {
 #[tokio::test]
 async fn unusable_direct_path_falls_back_to_the_access_control_lane() {
     let (_hub, router, _device, mut control) = fixture_with_outbox().await;
-    let direct = InMemoryDirectPath::new(PHONE, "conn-1", 4096);
+    let direct = InMemoryDirectPath::new(PHONE, "chan-1", "conn-1", 4096);
     direct.become_unusable();
     register(&router, &direct);
     let outbox = router.outbox().expect("outbox attached");
 
-    assert!(outbox.send(event_outbound(PHONE)).unwrap());
+    assert!(outbox.send(event_outbound(PHONE, "chan-1")).unwrap());
     assert!(matches!(control.try_recv(), Ok(Outbound::Event { .. })));
     assert!(
         direct.is_closed(),
@@ -126,12 +127,12 @@ async fn unusable_direct_path_falls_back_to_the_access_control_lane() {
 #[tokio::test]
 async fn direct_path_live_failure_falls_back_to_the_access_live_lane() {
     let (_hub, router, _device, mut control) = fixture_with_outbox().await;
-    let direct = InMemoryDirectPath::new(PHONE, "conn-1", 4096);
+    let direct = InMemoryDirectPath::new(PHONE, "chan-1", "conn-1", 4096);
     direct.reject_live();
     register(&router, &direct);
     let outbox = router.outbox().expect("outbox attached");
 
-    assert!(outbox.send(live_outbound(PHONE)).unwrap());
+    assert!(outbox.send(live_outbound(PHONE, "chan-1")).unwrap());
     assert_eq!(
         outbox.live.len(),
         1,
@@ -148,7 +149,7 @@ async fn direct_path_live_failure_falls_back_to_the_access_live_lane() {
 #[tokio::test]
 async fn session_alerts_always_use_the_access_control_lane() {
     let (_hub, router, _device, mut control) = fixture_with_outbox().await;
-    let mut direct = InMemoryDirectPath::new(PHONE, "conn-1", 4096);
+    let mut direct = InMemoryDirectPath::new(PHONE, "chan-1", "conn-1", 4096);
     register(&router, &direct);
     let outbox = router.outbox().expect("outbox attached");
 
@@ -170,23 +171,53 @@ async fn session_alerts_always_use_the_access_control_lane() {
 }
 
 #[tokio::test]
-async fn two_connection_refs_for_one_device_fall_back_to_the_relay() {
+async fn mixed_direct_and_relay_channels_for_one_device_never_cross_talk() {
     let (_hub, router, _device, mut control) = fixture_with_outbox().await;
-    let mut first = InMemoryDirectPath::new(PHONE, "conn-1", 4096);
-    let mut second = InMemoryDirectPath::new(PHONE, "conn-2", 4096);
+    let mut first = InMemoryDirectPath::new(PHONE, "chan-1", "conn-1", 4096);
+    let mut second = InMemoryDirectPath::new(PHONE, "chan-2", "conn-2", 4096);
     register(&router, &first);
     register(&router, &second);
     let outbox = router.outbox().expect("outbox attached");
 
-    // The outbound payload carries no `connection_ref`, so with two candidates
-    // the dispatcher must relay instead of guessing a connection.
-    assert!(outbox.send(event_outbound(PHONE)).unwrap());
-    assert!(matches!(control.try_recv(), Ok(Outbound::Event { .. })));
-    assert!(first.events.try_recv().is_err());
+    // Each direct channel receives only its own envelopes.
+    assert!(outbox.send(event_outbound(PHONE, "chan-1")).unwrap());
+    assert!(outbox.send(live_outbound(PHONE, "chan-2")).unwrap());
+    assert_eq!(
+        first
+            .events
+            .try_recv()
+            .expect("chan-1 direct event")
+            .channel_id,
+        "chan-1"
+    );
+    assert!(first.live.try_recv().is_err());
+    assert_eq!(
+        second
+            .live
+            .try_recv()
+            .expect("chan-2 direct live")
+            .channel_id,
+        "chan-2"
+    );
     assert!(second.events.try_recv().is_err());
-    assert!(!first.is_closed(), "ambiguity is not treated as a failure");
-    assert!(!second.is_closed());
-    assert_eq!(router.dispatcher().path_count(), 2);
+    assert!(control.try_recv().is_err());
+
+    // A relay-only sibling channel of the same Device must stay on the relay
+    // even when only one direct path is registered for that Device.
+    router.dispatcher().evict_connection(PHONE, "conn-2");
+    assert_eq!(router.dispatcher().path_count(), 1);
+    assert!(outbox
+        .send(event_outbound(PHONE, "chan-relay-only"))
+        .unwrap());
+    match control.try_recv() {
+        Ok(Outbound::Event { envelope, .. }) => assert_eq!(envelope.channel_id, "chan-relay-only"),
+        _ => panic!("expected relay-only channel event on relay control lane"),
+    }
+    assert!(
+        first.events.try_recv().is_err(),
+        "a relay-only channel must never cross-talk onto another channel's direct path"
+    );
+    assert!(!first.is_closed());
 }
 
 #[tokio::test]
@@ -198,11 +229,13 @@ async fn direct_inbound_query_is_dispatched_with_the_hub_binding() {
     record_revocation(&hub, 5);
     let binding = DirectPeerBinding {
         device_id: PHONE.into(),
+        channel_id: device.channel_id.clone(),
         connection_ref: "anchor-conn".into(),
         grant_generation: 10,
         enrollment_generation: 7,
     };
-    let direct = InMemoryDirectPath::with_generations(PHONE, "anchor-conn", 10, 7, 4096);
+    let direct =
+        InMemoryDirectPath::with_generations(PHONE, &device.channel_id, "anchor-conn", 10, 7, 4096);
     register(&router, &direct);
 
     let expires_at_unix_ms = crate::util::now_unix_ms() + 30_000;
@@ -225,6 +258,7 @@ async fn direct_inbound_query_is_dispatched_with_the_hub_binding() {
     incoming.expires_at_unix_ms = expires_at_unix_ms;
     // The direct peer lies about every Hub-derived routing field.
     incoming.device_id = "evil-device".into();
+    incoming.channel_id = "evil-channel".into();
     incoming.connection_ref = "peer-conn".into();
     incoming.grant_generation = 0;
     incoming.enrollment_generation = 999;
@@ -256,6 +290,7 @@ async fn direct_inbound_rejects_non_query_kinds_before_router_dispatch() {
     let (_hub, router, device) = fixture().await;
     let binding = DirectPeerBinding {
         device_id: PHONE.into(),
+        channel_id: "chan-1".into(),
         connection_ref: "anchor-conn".into(),
         grant_generation: 0,
         enrollment_generation: 0,
@@ -294,11 +329,12 @@ async fn direct_inbound_rejects_a_revoked_grant_generation() {
     record_revocation(&hub, 5);
     let binding = DirectPeerBinding {
         device_id: PHONE.into(),
+        channel_id: "chan-revoked".into(),
         connection_ref: "conn-revoked".into(),
         grant_generation: 5,
         enrollment_generation: 0,
     };
-    let direct = InMemoryDirectPath::new(PHONE, "conn-revoked", 4096);
+    let direct = InMemoryDirectPath::new(PHONE, "chan-revoked", "conn-revoked", 4096);
     assert!(
         router.register_direct_path(direct.as_path()).is_err(),
         "a revoked grant generation cannot register a direct path"
@@ -322,19 +358,16 @@ async fn direct_inbound_rejects_a_revoked_grant_generation() {
 #[tokio::test]
 async fn disconnect_device_evicts_every_direct_path_for_the_device() {
     let (_hub, router, _device) = fixture().await;
-    let first = InMemoryDirectPath::new(PHONE, "conn-1", 4096);
-    let second = InMemoryDirectPath::new(PHONE, "conn-2", 4096);
-    let other = InMemoryDirectPath::new("tablet", "conn-3", 4096);
+    let first = InMemoryDirectPath::new(PHONE, "chan-1", "conn-1", 4096);
+    let second = InMemoryDirectPath::new(PHONE, "chan-2", "conn-2", 4096);
+    let other = InMemoryDirectPath::new("tablet", "chan-3", "conn-3", 4096);
     register(&router, &first);
     register(&router, &second);
     register(&router, &other);
 
     router.disconnect_device(PHONE);
 
-    assert!(
-        first.is_closed(),
-        "every connection_ref of the Device is closed"
-    );
+    assert!(first.is_closed(), "every channel of the Device is closed");
     assert!(second.is_closed());
     assert!(!other.is_closed(), "another Device keeps its path");
     assert_eq!(router.dispatcher().path_count(), 1);
@@ -343,7 +376,7 @@ async fn disconnect_device_evicts_every_direct_path_for_the_device() {
 #[tokio::test]
 async fn release_device_evicts_the_device_direct_path() {
     let (_hub, router, _device) = fixture().await;
-    let direct = InMemoryDirectPath::new(PHONE, "conn-1", 4096);
+    let direct = InMemoryDirectPath::new(PHONE, "chan-1", "conn-1", 4096);
     register(&router, &direct);
 
     router.release_device(PHONE);
@@ -358,7 +391,7 @@ async fn release_device_evicts_the_device_direct_path() {
 #[tokio::test]
 async fn revocation_replay_evicts_the_device_direct_path() {
     let (_hub, router, device) = fixture().await;
-    let direct = InMemoryDirectPath::new(PHONE, "conn-1", 4096);
+    let direct = InMemoryDirectPath::new(PHONE, "chan-1", "conn-1", 4096);
     register(&router, &direct);
 
     let result = apply_revocation(
@@ -382,8 +415,8 @@ async fn revocation_replay_evicts_the_device_direct_path() {
 #[tokio::test]
 async fn transport_loss_evicts_all_direct_paths() {
     let (_hub, router, _device) = fixture().await;
-    let first = InMemoryDirectPath::new(PHONE, "conn-1", 4096);
-    let second = InMemoryDirectPath::new("tablet", "conn-2", 4096);
+    let first = InMemoryDirectPath::new(PHONE, "chan-1", "conn-1", 4096);
+    let second = InMemoryDirectPath::new("tablet", "chan-2", "conn-2", 4096);
     register(&router, &first);
     register(&router, &second);
 
@@ -399,13 +432,14 @@ async fn transport_loss_evicts_all_direct_paths() {
 #[tokio::test]
 async fn an_invalid_binding_device_id_cannot_register_or_dispatch() {
     let (_hub, router, device) = fixture().await;
-    let direct = InMemoryDirectPath::new("bad|device", "conn-1", 4096);
+    let direct = InMemoryDirectPath::new("bad|device", "chan-1", "conn-1", 4096);
     assert!(
         router.register_direct_path(direct.as_path()).is_err(),
         "an unroutable Device id is rejected before it reaches the table"
     );
     let binding = DirectPeerBinding {
         device_id: "bad|device".into(),
+        channel_id: "chan-1".into(),
         connection_ref: "conn-1".into(),
         grant_generation: 0,
         enrollment_generation: 0,

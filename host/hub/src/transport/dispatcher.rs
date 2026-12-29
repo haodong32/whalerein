@@ -65,6 +65,10 @@ const DIRECT_GRANT_REVOKED: &str = "direct path grant is revoked";
 pub(crate) struct DirectPeerBinding {
     /// Device the authenticated grant belongs to.
     pub(crate) device_id: String,
+    /// SIGMA-I channel id installed on the Access anchor that this direct path
+    /// is bound to. Used as the exact outbound routing key so concurrent
+    /// connections of the same Device (direct or relay-only) never cross-talk.
+    pub(crate) channel_id: String,
     /// Access connection instance (`<access-epoch>:<connection-instance>`) the
     /// direct path was upgraded from.
     pub(crate) connection_ref: String,
@@ -103,23 +107,14 @@ pub(crate) trait DeviceDirectPath: Send + Sync {
     fn close(&self);
 }
 
-/// Key of the direct-path table: one entry per Access connection instance, so
-/// several clients of one Device can hold a path without overwriting each
-/// other.
+/// Key of the direct-path table: one entry per `(device_id, channel_id)`,
+/// matching the `channel_id` already carried on every [`EventEnvelope`].
+/// Several clients of one Device (including a mix of direct and relay-only
+/// connections) coexist without overwriting each other or cross-talking.
 type DirectPathKey = (String, String);
 
 /// Long-lived direct-path table owned by [`HostRouter`] and referenced weakly by
 /// the `Outbox`.
-///
-/// # Phase 1 outbound limitation
-///
-/// `Outbound::Event` and `Outbound::Live` carry only a `device_id`; they do not
-/// carry the Access `connection_ref` that would disambiguate several concurrent
-/// connections of the same Device. When a Device has more than one registered
-/// path, an outbound frame therefore falls back to the Access relay instead of
-/// guessing, which keeps delivery correct (no cross-talk) at the cost of using
-/// the relay for that Device. Phase 2 can lift this by stamping the routing
-/// `connection_ref` onto the outbound payloads.
 ///
 /// # Relay-only fast path
 ///
@@ -151,18 +146,21 @@ impl DevicePathDispatcher {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Register one path, keyed by `(device_id, connection_ref)`.
+    /// Register one path, keyed by `(device_id, channel_id)`.
     ///
     /// Registering the same key replaces the previous path and closes it. A
-    /// different `connection_ref` for the same Device is a distinct entry and
-    /// both coexist, so two CLI processes cannot cross-talk. An empty
-    /// `device_id` or `connection_ref` cannot address a route and is rejected.
+    /// different `channel_id` for the same Device is a distinct entry and both
+    /// coexist, so two CLI processes cannot cross-talk. An empty `device_id`,
+    /// `channel_id` or `connection_ref` cannot address a route and is rejected.
     pub(crate) fn register(&self, path: Arc<dyn DeviceDirectPath>) -> Result<(), ()> {
         let binding = path.binding();
-        if binding.device_id.is_empty() || binding.connection_ref.is_empty() {
+        if binding.device_id.is_empty()
+            || binding.channel_id.is_empty()
+            || binding.connection_ref.is_empty()
+        {
             return Err(());
         }
-        let key = (binding.device_id.clone(), binding.connection_ref.clone());
+        let key = (binding.device_id.clone(), binding.channel_id.clone());
         let replaced = {
             let mut paths = self.lock();
             let replaced = paths.insert(key, path);
@@ -177,7 +175,7 @@ impl DevicePathDispatcher {
         Ok(())
     }
 
-    /// Close and remove every `connection_ref` of one Device.
+    /// Close and remove every channel of one Device.
     pub(crate) fn evict_device(&self, device_id: &str) {
         let removed = {
             let mut paths = self.lock();
@@ -185,6 +183,32 @@ impl DevicePathDispatcher {
                 .keys()
                 .filter(|key| key.0 == device_id)
                 .cloned()
+                .collect();
+            let mut removed = Vec::with_capacity(keys.len());
+            for key in keys {
+                if let Some(path) = paths.remove(&key) {
+                    removed.push(path);
+                }
+            }
+            self.path_count.store(paths.len(), Ordering::Relaxed);
+            removed
+        };
+        for path in removed {
+            path.close();
+        }
+    }
+
+    /// Close and remove every direct path anchored on one Access connection
+    /// instance of a Device, leaving sibling connections untouched.
+    pub(crate) fn evict_connection(&self, device_id: &str, connection_ref: &str) {
+        let removed = {
+            let mut paths = self.lock();
+            let keys: Vec<DirectPathKey> = paths
+                .iter()
+                .filter(|(key, path)| {
+                    key.0 == device_id && path.binding().connection_ref == connection_ref
+                })
+                .map(|(key, _)| key.clone())
                 .collect();
             let mut removed = Vec::with_capacity(keys.len());
             for key in keys {
@@ -214,13 +238,13 @@ impl DevicePathDispatcher {
         }
     }
 
-    /// Try to deliver one committed `event` frame on a direct path.
+    /// Try to deliver one committed `event` frame on the exact
+    /// `(device_id, envelope.channel_id)` direct path.
     ///
-    /// Returns `true` only when a direct path accepted the frame. `false` means
-    /// the caller must use the Access relay: no path is registered, every
-    /// candidate is unusable (those are evicted here), the Device has several
-    /// candidates and the payload has no `connection_ref` hint, or the single
-    /// candidate returned `Err(())` (that path is evicted here).
+    /// Returns `true` only when that exact direct path accepted the frame.
+    /// `false` means the caller must use the Access relay: no path is
+    /// registered for that channel, the channel's path is unusable (evicted
+    /// here), or the path returned `Err(())` (evicted here).
     pub(crate) fn try_send_event(&self, device_id: &str, envelope: EventEnvelope) -> bool {
         if self.path_count.load(Ordering::Relaxed) == 0 {
             return false;
@@ -228,7 +252,8 @@ impl DevicePathDispatcher {
         self.try_send(device_id, envelope, false)
     }
 
-    /// Try to deliver one best-effort `live` preview frame on a direct path.
+    /// Try to deliver one best-effort `live` preview frame on the exact
+    /// `(device_id, envelope.channel_id)` direct path.
     ///
     /// Semantics match [`Self::try_send_event`]; `false` falls back to the
     /// Access live lane.
@@ -240,36 +265,28 @@ impl DevicePathDispatcher {
     }
 
     fn try_send(&self, device_id: &str, envelope: EventEnvelope, live: bool) -> bool {
-        let (mut candidates, evicted) = {
-            let mut paths = self.lock();
-            let mut candidates: Vec<(DirectPathKey, Arc<dyn DeviceDirectPath>)> = Vec::new();
-            let mut evicted: Vec<Arc<dyn DeviceDirectPath>> = Vec::new();
-            paths.retain(|key, path| {
-                if key.0 != device_id {
-                    return true;
-                }
-                if path.is_usable() {
-                    candidates.push((key.clone(), Arc::clone(path)));
-                    true
-                } else {
-                    // A closed or broken path is dropped on first sight instead
-                    // of being retried by every later frame.
-                    evicted.push(Arc::clone(path));
-                    false
-                }
-            });
-            self.path_count.store(paths.len(), Ordering::Relaxed);
-            (candidates, evicted)
-        };
-        for path in evicted {
-            path.close();
-        }
-        // Zero candidates: relay. More than one: ambiguous (see the type-level
-        // Phase 1 limitation) and therefore relay as well.
-        if candidates.len() != 1 {
+        if envelope.channel_id.is_empty() {
             return false;
         }
-        let Some((key, path)) = candidates.pop() else {
+        let key = (device_id.to_owned(), envelope.channel_id.clone());
+        let (candidate, evicted) = {
+            let mut paths = self.lock();
+            match paths.get(&key) {
+                Some(path) if path.is_usable() => (Some(Arc::clone(path)), None),
+                Some(_) => {
+                    // A closed or broken path is dropped on first sight instead
+                    // of being retried by every later frame.
+                    let removed = paths.remove(&key);
+                    self.path_count.store(paths.len(), Ordering::Relaxed);
+                    (None, removed)
+                }
+                None => (None, None),
+            }
+        };
+        if let Some(path) = evicted {
+            path.close();
+        }
+        let Some(path) = candidate else {
             return false;
         };
         let delivered = if live {
@@ -302,16 +319,12 @@ impl DevicePathDispatcher {
     }
 
     /// Inline body limit advertised by the registered `(device_id,
-    /// connection_ref)` path, if any. Usability is the caller's concern; this is
+    /// channel_id)` path, if any. Usability is the caller's concern; this is
     /// a capability lookup for Phase 2 payload selection and for wiring/tests.
-    pub(crate) fn max_inline_bytes_for(
-        &self,
-        device_id: &str,
-        connection_ref: &str,
-    ) -> Option<usize> {
+    pub(crate) fn max_inline_bytes_for(&self, device_id: &str, channel_id: &str) -> Option<usize> {
         let paths = self.lock();
         paths
-            .get(&(device_id.to_owned(), connection_ref.to_owned()))
+            .get(&(device_id.to_owned(), channel_id.to_owned()))
             .map(|path| path.max_inline_bytes())
     }
 
@@ -328,6 +341,7 @@ impl DevicePathDispatcher {
 /// connection affinity or revocation generation.
 fn apply_direct_binding(request: &mut HostRequest, binding: &DirectPeerBinding) {
     request.device_id.clone_from(&binding.device_id);
+    request.channel_id.clone_from(&binding.channel_id);
     request.connection_ref.clone_from(&binding.connection_ref);
     request.grant_generation = binding.grant_generation;
     request.enrollment_generation = binding.enrollment_generation;
@@ -421,12 +435,25 @@ pub(crate) mod test_support {
     }
 
     impl InMemoryDirectPath {
-        pub(crate) fn new(device_id: &str, connection_ref: &str, max_inline_bytes: usize) -> Self {
-            Self::with_generations(device_id, connection_ref, 0, 0, max_inline_bytes)
+        pub(crate) fn new(
+            device_id: &str,
+            channel_id: &str,
+            connection_ref: &str,
+            max_inline_bytes: usize,
+        ) -> Self {
+            Self::with_generations(
+                device_id,
+                channel_id,
+                connection_ref,
+                0,
+                0,
+                max_inline_bytes,
+            )
         }
 
         pub(crate) fn with_generations(
             device_id: &str,
+            channel_id: &str,
             connection_ref: &str,
             grant_generation: u64,
             enrollment_generation: u64,
@@ -438,6 +465,7 @@ pub(crate) mod test_support {
                 path: Arc::new(InMemoryDeviceDirectPath {
                     binding: DirectPeerBinding {
                         device_id: device_id.to_owned(),
+                        channel_id: channel_id.to_owned(),
                         connection_ref: connection_ref.to_owned(),
                         grant_generation,
                         enrollment_generation,
@@ -544,9 +572,10 @@ mod tests {
         dispatcher.register(path.as_path()).expect("path registers");
     }
 
-    fn envelope(device_id: &str) -> EventEnvelope {
+    fn envelope(device_id: &str, channel_id: &str) -> EventEnvelope {
         EventEnvelope {
             device_id: device_id.to_owned(),
+            channel_id: channel_id.to_owned(),
             ..Default::default()
         }
     }
@@ -554,8 +583,8 @@ mod tests {
     #[test]
     fn registering_the_same_key_replaces_and_closes_the_older_path() {
         let dispatcher = DevicePathDispatcher::new();
-        let first = InMemoryDirectPath::new("phone", "conn-1", 1024);
-        let second = InMemoryDirectPath::new("phone", "conn-1", 2048);
+        let first = InMemoryDirectPath::new("phone", "chan-1", "conn-1", 1024);
+        let second = InMemoryDirectPath::new("phone", "chan-1", "conn-2", 2048);
         register(&dispatcher, &first);
         register(&dispatcher, &second);
         assert_eq!(dispatcher.path_count(), 1);
@@ -563,73 +592,84 @@ mod tests {
         assert_eq!(first.close_count(), 1);
         assert!(!second.is_closed());
         assert_eq!(
-            dispatcher.max_inline_bytes_for("phone", "conn-1"),
+            dispatcher.max_inline_bytes_for("phone", "chan-1"),
             Some(2048),
             "the replacement owns the key"
         );
     }
 
     #[test]
-    fn different_connection_refs_for_one_device_coexist() {
+    fn different_channels_for_one_device_coexist_and_route_independently() {
         let dispatcher = DevicePathDispatcher::new();
-        let first = InMemoryDirectPath::new("phone", "conn-1", 1024);
-        let second = InMemoryDirectPath::new("phone", "conn-2", 2048);
+        let mut first = InMemoryDirectPath::new("phone", "chan-1", "conn-1", 1024);
+        let mut second = InMemoryDirectPath::new("phone", "chan-2", "conn-2", 2048);
         register(&dispatcher, &first);
         register(&dispatcher, &second);
         assert_eq!(dispatcher.path_count(), 2);
-        assert!(
-            !first.is_closed(),
-            "registering one ref never evicts another"
+        assert!(dispatcher.try_send_event("phone", envelope("phone", "chan-1")));
+        assert!(dispatcher.try_send_live("phone", envelope("phone", "chan-2")));
+        assert_eq!(
+            first.events.try_recv().expect("chan-1 event").channel_id,
+            "chan-1"
         );
+        assert!(first.live.try_recv().is_err());
+        assert_eq!(
+            second.live.try_recv().expect("chan-2 live").channel_id,
+            "chan-2"
+        );
+        assert!(second.events.try_recv().is_err());
+        assert!(
+            !dispatcher.try_send_event("phone", envelope("phone", "chan-relay-only")),
+            "an unregistered channel of the same Device stays on the relay"
+        );
+        assert!(
+            !dispatcher.try_send_event("phone", envelope("phone", "")),
+            "an empty channel_id never guesses a direct path"
+        );
+        assert!(!first.is_closed());
         assert!(!second.is_closed());
         assert_eq!(
-            dispatcher.max_inline_bytes_for("phone", "conn-1"),
+            dispatcher.max_inline_bytes_for("phone", "chan-1"),
             Some(1024)
         );
         assert_eq!(
-            dispatcher.max_inline_bytes_for("phone", "conn-2"),
+            dispatcher.max_inline_bytes_for("phone", "chan-2"),
             Some(2048)
         );
     }
 
     #[test]
-    fn ambiguous_devices_fall_back_to_the_relay_without_evicting_paths() {
+    fn evict_connection_only_removes_paths_bound_to_that_connection_ref() {
         let dispatcher = DevicePathDispatcher::new();
-        let mut first = InMemoryDirectPath::new("phone", "conn-1", 1024);
-        let mut second = InMemoryDirectPath::new("phone", "conn-2", 1024);
+        let first = InMemoryDirectPath::new("phone", "chan-1", "conn-1", 1024);
+        let second = InMemoryDirectPath::new("phone", "chan-2", "conn-2", 2048);
         register(&dispatcher, &first);
         register(&dispatcher, &second);
-        assert!(
-            !dispatcher.try_send_event("phone", envelope("phone")),
-            "several candidates and no connection_ref hint means relay"
-        );
-        assert!(!dispatcher.try_send_live("phone", envelope("phone")));
-        assert_eq!(dispatcher.path_count(), 2);
-        assert!(!first.is_closed(), "ambiguity is not a failure");
+        dispatcher.evict_connection("phone", "conn-1");
+        assert!(first.is_closed());
         assert!(!second.is_closed());
-        assert!(first.events.try_recv().is_err());
-        assert!(second.events.try_recv().is_err());
+        assert_eq!(dispatcher.path_count(), 1);
     }
 
     #[test]
     fn a_failed_direct_send_evicts_the_path_and_falls_back() {
         let dispatcher = DevicePathDispatcher::new();
-        let failed = InMemoryDirectPath::new("phone", "conn-1", 1024);
+        let failed = InMemoryDirectPath::new("phone", "chan-1", "conn-1", 1024);
         failed.reject_events();
         register(&dispatcher, &failed);
-        assert!(!dispatcher.try_send_event("phone", envelope("phone")));
+        assert!(!dispatcher.try_send_event("phone", envelope("phone", "chan-1")));
         assert!(failed.is_closed(), "a full or broken path is evicted");
         assert_eq!(dispatcher.path_count(), 0);
-        assert_eq!(dispatcher.max_inline_bytes_for("phone", "conn-1"), None);
+        assert_eq!(dispatcher.max_inline_bytes_for("phone", "chan-1"), None);
     }
 
     #[test]
     fn a_failed_direct_live_send_evicts_the_path_and_falls_back() {
         let dispatcher = DevicePathDispatcher::new();
-        let failed = InMemoryDirectPath::new("phone", "conn-1", 1024);
+        let failed = InMemoryDirectPath::new("phone", "chan-1", "conn-1", 1024);
         failed.reject_live();
         register(&dispatcher, &failed);
-        assert!(!dispatcher.try_send_live("phone", envelope("phone")));
+        assert!(!dispatcher.try_send_live("phone", envelope("phone", "chan-1")));
         assert!(failed.is_closed());
         assert_eq!(dispatcher.path_count(), 0);
     }
@@ -637,10 +677,10 @@ mod tests {
     #[test]
     fn an_unusable_path_is_evicted_on_the_first_routed_frame() {
         let dispatcher = DevicePathDispatcher::new();
-        let unusable = InMemoryDirectPath::new("phone", "conn-1", 1024);
+        let unusable = InMemoryDirectPath::new("phone", "chan-1", "conn-1", 1024);
         unusable.become_unusable();
         register(&dispatcher, &unusable);
-        assert!(!dispatcher.try_send_event("phone", envelope("phone")));
+        assert!(!dispatcher.try_send_event("phone", envelope("phone", "chan-1")));
         assert!(unusable.is_closed());
         assert_eq!(dispatcher.path_count(), 0);
     }
@@ -648,10 +688,10 @@ mod tests {
     #[test]
     fn a_usable_single_path_delivers_events_and_live_frames() {
         let dispatcher = DevicePathDispatcher::new();
-        let mut path = InMemoryDirectPath::new("phone", "conn-1", 1024);
+        let mut path = InMemoryDirectPath::new("phone", "chan-1", "conn-1", 1024);
         register(&dispatcher, &path);
-        assert!(dispatcher.try_send_event("phone", envelope("phone")));
-        assert!(dispatcher.try_send_live("phone", envelope("phone")));
+        assert!(dispatcher.try_send_event("phone", envelope("phone", "chan-1")));
+        assert!(dispatcher.try_send_live("phone", envelope("phone", "chan-1")));
         assert_eq!(
             path.events.try_recv().expect("event delivered").device_id,
             "phone"
@@ -662,7 +702,7 @@ mod tests {
         );
         assert!(!path.is_closed());
         assert!(
-            !dispatcher.try_send_event("tablet", envelope("tablet")),
+            !dispatcher.try_send_event("tablet", envelope("tablet", "chan-1")),
             "an unregistered Device stays on the relay"
         );
     }
@@ -670,9 +710,9 @@ mod tests {
     #[test]
     fn evict_device_only_removes_the_named_device() {
         let dispatcher = DevicePathDispatcher::new();
-        let first = InMemoryDirectPath::new("phone", "conn-1", 1024);
-        let second = InMemoryDirectPath::new("phone", "conn-2", 1024);
-        let other = InMemoryDirectPath::new("tablet", "conn-3", 1024);
+        let first = InMemoryDirectPath::new("phone", "chan-1", "conn-1", 1024);
+        let second = InMemoryDirectPath::new("phone", "chan-2", "conn-2", 1024);
+        let other = InMemoryDirectPath::new("tablet", "chan-3", "conn-3", 1024);
         register(&dispatcher, &first);
         register(&dispatcher, &second);
         register(&dispatcher, &other);
@@ -682,7 +722,7 @@ mod tests {
         assert!(!other.is_closed());
         assert_eq!(dispatcher.path_count(), 1);
         assert_eq!(
-            dispatcher.max_inline_bytes_for("tablet", "conn-3"),
+            dispatcher.max_inline_bytes_for("tablet", "chan-3"),
             Some(1024)
         );
     }
@@ -690,8 +730,8 @@ mod tests {
     #[test]
     fn evict_all_closes_every_registered_path() {
         let dispatcher = DevicePathDispatcher::new();
-        let first = InMemoryDirectPath::new("phone", "conn-1", 1024);
-        let second = InMemoryDirectPath::new("tablet", "conn-2", 1024);
+        let first = InMemoryDirectPath::new("phone", "chan-1", "conn-1", 1024);
+        let second = InMemoryDirectPath::new("tablet", "chan-2", "conn-2", 1024);
         register(&dispatcher, &first);
         register(&dispatcher, &second);
         dispatcher.evict_all();
@@ -704,9 +744,11 @@ mod tests {
     #[test]
     fn an_empty_binding_cannot_address_a_route() {
         let dispatcher = DevicePathDispatcher::new();
-        let empty_device = InMemoryDirectPath::new("", "conn-1", 1024);
+        let empty_device = InMemoryDirectPath::new("", "chan-1", "conn-1", 1024);
         assert!(dispatcher.register(empty_device.as_path()).is_err());
-        let empty_connection = InMemoryDirectPath::new("phone", "", 1024);
+        let empty_channel = InMemoryDirectPath::new("phone", "", "conn-1", 1024);
+        assert!(dispatcher.register(empty_channel.as_path()).is_err());
+        let empty_connection = InMemoryDirectPath::new("phone", "chan-1", "", 1024);
         assert!(dispatcher.register(empty_connection.as_path()).is_err());
         assert_eq!(dispatcher.path_count(), 0);
     }
@@ -715,12 +757,14 @@ mod tests {
     fn direct_binding_overwrites_every_peer_reported_field() {
         let binding = DirectPeerBinding {
             device_id: "phone".into(),
+            channel_id: "chan-trusted".into(),
             connection_ref: "anchor-conn".into(),
             grant_generation: 9,
             enrollment_generation: 4,
         };
         let mut request = HostRequest {
             device_id: "evil-device".into(),
+            channel_id: "evil-chan".into(),
             connection_ref: "peer-conn".into(),
             grant_generation: 1,
             enrollment_generation: 2,
@@ -728,6 +772,7 @@ mod tests {
         };
         apply_direct_binding(&mut request, &binding);
         assert_eq!(request.device_id, "phone");
+        assert_eq!(request.channel_id, "chan-trusted");
         assert_eq!(request.connection_ref, "anchor-conn");
         assert_eq!(request.grant_generation, 9);
         assert_eq!(request.enrollment_generation, 4);

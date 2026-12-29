@@ -353,17 +353,54 @@ async fn direct_reply_completes_only_direct_waiters() {
         connection
             .queries
             .register("host-1", "device-1", 1, &request, PathTag::Relay);
-    connection
-        .queries
-        .fail_tagged(PathTag::Direct, &|| CoreError::Timeout);
+    connection.queries.drop_tagged(PathTag::Direct);
     assert!(matches!(
-        direct.try_recv().expect("direct waiter"),
-        Err(CoreError::Timeout)
+        direct.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed)
     ));
     assert!(matches!(
         relay.try_recv(),
         Err(tokio::sync::oneshot::error::TryRecvError::Empty)
     ));
+}
+
+#[tokio::test]
+async fn direct_path_closed_in_flight_falls_back_to_the_relay_without_recycling_anchor() {
+    let harness = DirectHarness::start().await;
+    let (subscription, _detach) = harness.connection.subscribe();
+    let request = query_request(
+        "q-closed-midflight",
+        RequestKind::Query,
+        Duration::from_secs(2),
+    );
+    let handle = spawn_query(&harness.connection, request, QueryPolicy::CallerDeadline);
+    let published = harness.wait_published().await;
+    assert_eq!(published.request_id, "q-closed-midflight");
+    assert_eq!(harness.server.seen_queries(), 0);
+
+    // Direct path closes while the query is awaiting a reply: the in-flight
+    // direct waiter must be woken for relay fallback rather than failing the
+    // caller with Unavailable.
+    harness
+        .events
+        .send(DataPathEvent::Closed)
+        .await
+        .expect("inject closed");
+
+    let reply = handle
+        .await
+        .expect("query task")
+        .expect("relay carried the fallback after direct close");
+    assert_eq!(reply.request_id, "q-closed-midflight");
+    assert_eq!(harness.server.seen_queries(), 1);
+    assert_eq!(harness.server.connections(), 1, "the anchor never recycled");
+    assert!(harness.path.is_closed());
+    assert!(!harness.connection.direct_path_attached());
+    assert_eq!(
+        harness.connection.snapshot().state,
+        crate::runtime::ConnectionState::Connected
+    );
+    assert!(!subscription.interrupted.load(Ordering::SeqCst));
 }
 
 #[tokio::test]
@@ -662,4 +699,31 @@ async fn relay_anchor_path_publishes_queries_and_survives_it_own_close() {
 fn path_tags_have_stable_diagnostic_kinds() {
     assert_eq!(PathTag::Relay.kind(), "relay");
     assert_eq!(PathTag::Direct.kind(), "direct");
+}
+
+#[tokio::test]
+async fn hub_offline_presence_detaches_and_closes_the_direct_path() {
+    let (connection, relay) = super::tests::presence_connection().await;
+    let (events, events_rx) = mpsc::channel(8);
+    let path = InMemoryDirectPath::new(events, 4096);
+    connection
+        .attach_direct_path(path.clone(), events_rx)
+        .expect("direct path attaches");
+    assert!(connection.direct_path_attached());
+
+    relay.publish_presence("host-1", false, true);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !path.is_closed() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Hub offline presence did not detach the direct path"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!connection.direct_path_attached());
+    assert_eq!(
+        connection.snapshot().state,
+        crate::runtime::ConnectionState::Offline
+    );
+    assert!(connection.snapshot().code.is_none());
 }

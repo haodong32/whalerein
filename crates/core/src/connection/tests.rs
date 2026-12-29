@@ -680,7 +680,7 @@ async fn a_request_lane_transport_failure_reports_its_generation_for_recycling()
 /// A minimal in-process relay that pushes Hub presence frames to every
 /// connected Device. It answers the WebSocket handshake, drains client frames
 /// and lets a test publish the Access presence feed.
-struct PresenceRelay {
+pub(super) struct PresenceRelay {
     url: String,
     clients: Arc<Mutex<Vec<mpsc::UnboundedSender<tokio_tungstenite::tungstenite::Message>>>>,
     connections: Arc<AtomicU64>,
@@ -787,7 +787,7 @@ impl PresenceRelay {
     }
 
     /// Publish one presence snapshot or transition for `host_id`.
-    fn publish_presence(&self, host_id: &str, online: bool, reliable: bool) {
+    pub(super) fn publish_presence(&self, host_id: &str, online: bool, reliable: bool) {
         self.publish_body(host_id, vec![u8::from(online)], reliable);
     }
 
@@ -813,7 +813,7 @@ impl PresenceRelay {
     }
 }
 
-async fn presence_connection() -> (Arc<HostConnection>, PresenceRelay) {
+pub(super) async fn presence_connection() -> (Arc<HostConnection>, PresenceRelay) {
     let relay = PresenceRelay::start().await;
     let mut settings = WsSettings::parse(&relay.url).expect("settings");
     // Presence tests never need liveness traffic; keep the long ping cadence

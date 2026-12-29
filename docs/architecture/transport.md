@@ -139,15 +139,17 @@ a direct path advertises its own `max_inline_bytes`, and a query too large for
 the current direct path stays on the relay.
 
 Hub exposes the matching seam in `host/hub/src/transport/dispatcher.rs`.
-`DirectPeerBinding` (`device_id`, `connection_ref`, `grant_generation`,
-`enrollment_generation`) is derived by the Hub from the authenticated Access
-anchor and grant state, never from the peer. `DeviceDirectPath` is a
-strictly non-blocking push trait (`try_send_event`, `try_send_live`,
-`max_inline_bytes`, `close`), and `DevicePathDispatcher` keeps one entry per
-`(device_id, connection_ref)` so several connections of one Device coexist
-without overwriting or cross-talking. `Outbox::send` tries a registered direct
-path for `Outbound::Event` and `Outbound::Live` first and falls through to the
-unchanged Access relay code on any miss, full buffer or refusal, preserving the
+`DirectPeerBinding` (`device_id`, `channel_id`, `connection_ref`,
+`grant_generation`, `enrollment_generation`) is derived by the Hub from the
+authenticated Access anchor and grant state, never from the peer.
+`DeviceDirectPath` is a strictly non-blocking push trait (`try_send_event`,
+`try_send_live`, `max_inline_bytes`, `close`), and `DevicePathDispatcher` keeps
+one entry per `(device_id, channel_id)` matching the `channel_id` already
+carried on every `EventEnvelope`, so several connections of one Device
+(including a mix of direct and relay-only channels) coexist without overwriting
+or cross-talking. `Outbox::send` tries the matching direct path for
+`Outbound::Event` and `Outbound::Live` first and falls through to the unchanged
+Access relay code on any miss, full buffer or refusal, preserving the
 `OverflowSignal` and live-lane eviction semantics. `SessionAlert`, `HostReady`
 and durable command results always use the relay. Inbound direct traffic is
 accepted only for `RequestKind::Query`; the adapter overwrites every routing
@@ -158,9 +160,6 @@ no entry for it). Disconnecting a Device, a revocation replay, a Device
 offline report and Access anchor loss (`detach_outbox`) all close the affected
 direct paths.
 
-Outbound `Event`/`Live` frames carry only a `device_id`, so when one Device has
-more than one registered direct path the frame falls back to the relay rather
-than guessing. Phase 2 lifts that by stamping the routing `connection_ref` on
-the outbound payloads, adds `quinn` implementations of `DataPath` and
-`DeviceDirectPath`, and attaches them through `HostConnection::attach_direct_path`
-and `HostRouter::register_direct_path`; no layer above the seam changes.
+Phase 2 adds `quinn` implementations of `DataPath` and `DeviceDirectPath` and
+attaches them through `HostConnection::attach_direct_path` and
+`HostRouter::register_direct_path`; no layer above the seam changes.

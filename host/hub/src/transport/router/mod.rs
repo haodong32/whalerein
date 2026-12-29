@@ -1123,7 +1123,7 @@ pub struct HostRouter {
     cloud_route: Mutex<Option<CloudRoute>>,
     route_challenge: String,
     outbox: Arc<Mutex<Option<Outbox>>>,
-    /// Optional direct data-plane paths keyed by `(device_id, connection_ref)`.
+    /// Optional direct data-plane paths keyed by `(device_id, channel_id)`.
     /// Present but empty until a direct transport registers one, so the
     /// relay-only production configuration behaves exactly as before.
     pub(crate) dispatcher: Arc<DevicePathDispatcher>,

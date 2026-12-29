@@ -326,21 +326,13 @@ impl QueryWaiters {
         }
     }
 
-    /// Fail only one path's waiters. A direct path that closed or was replaced
-    /// must never disturb in-flight relay reads, which keeps the anchor healthy
-    /// and recycles nothing.
-    fn fail_tagged(&self, tag: PathTag, failure: &impl Fn() -> CoreError) {
+    /// Cancel only one path's waiters by dropping their senders so the awaiting
+    /// direct attempt observes a closed channel and falls back to the relay
+    /// within the caller's remaining deadline. A direct path that closed or was
+    /// replaced must never disturb in-flight relay reads or recycle the anchor.
+    fn drop_tagged(&self, tag: PathTag) {
         let mut entries = self.entries.lock().expect("query waiters");
-        let failed: Vec<u64> = entries
-            .iter()
-            .filter(|(_, waiter)| waiter.path == tag)
-            .map(|(id, _)| *id)
-            .collect();
-        for id in failed {
-            if let Some(waiter) = entries.remove(&id) {
-                let _ = waiter.sender.send(Err(failure()));
-            }
-        }
+        entries.retain(|_, waiter| waiter.path != tag);
     }
 
     /// Fail only waiters bound to a superseded connection generation.
@@ -1078,9 +1070,7 @@ impl HostConnection {
         if let Some(task) = previous_task {
             task.abort();
         }
-        self.queries.fail_tagged(PathTag::Direct, &|| {
-            CoreError::Unavailable("the direct data path was replaced".into())
-        });
+        self.queries.drop_tagged(PathTag::Direct);
         self.diagnostics
             .record_stage("core", "direct_path", "attached", kind);
         Ok(())
@@ -1117,9 +1107,7 @@ impl HostConnection {
     ) {
         if let Some(slot) = slot {
             slot.path.close();
-            self.queries.fail_tagged(PathTag::Direct, &|| {
-                CoreError::Unavailable("the direct data path closed".into())
-            });
+            self.queries.drop_tagged(PathTag::Direct);
             self.diagnostics
                 .record_stage("core", "direct_path", "detached", reason);
         }
@@ -1608,6 +1596,7 @@ impl HostConnection {
                             // fresh handshake on the first try when presence
                             // recovers. The relay socket itself stays open.
                             if !online {
+                                owner.detach_direct_path("hub_offline");
                                 owner.channel_generation.store(0, Ordering::SeqCst);
                                 if was_connected {
                                     owner.interrupt_subscribers(|| CoreError::HostOffline);
