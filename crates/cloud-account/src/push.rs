@@ -105,13 +105,7 @@ impl PushRegistration {
     /// Validate the values that become part of the URL or that the Cloud route
     /// rejects as malformed before any request is made.
     pub fn validate(&self) -> Result<(), AccountError> {
-        if self.bundle_id.is_empty()
-            || self.bundle_id.len() > 255
-            || !self
-                .bundle_id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-        {
+        if !valid_bundle_id(&self.bundle_id) {
             return Err(AccountError::InvalidInput(
                 "bundle id is not a valid reverse-DNS identifier".into(),
             ));
@@ -205,17 +199,33 @@ impl fmt::Debug for TokenPresence {
     }
 }
 
-/// Whether `value` is a non-empty lowercase hexadecimal token.
+/// Whether `value` is a lowercase hexadecimal token accepted by Cloud.
 ///
-/// APNs tokens are variable-length hexadecimal strings; the upper bound keeps a
-/// malformed client from pushing an unbounded value into the stored row.
+/// APNs device tokens and iOS 18 ActivityKit push tokens are at least 32
+/// lowercase hexadecimal characters; this matches Cloud's `ValidToken` lower
+/// bound so a client never journals and sends a value the server always
+/// rejects. The upper bound keeps a malformed client from pushing an unbounded
+/// value into the stored row.
 pub fn valid_push_token(value: &str) -> bool {
-    !value.is_empty()
+    value.len() >= 32
         && value.len() <= 512
         && value.len() % 2 == 0
         && value
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+/// Whether `value` is a generic reverse-DNS bundle identifier accepted by
+/// Cloud for non-APNs platforms: 3-200 ASCII bytes, starting alphanumeric and
+/// continuing with alphanumerics, `.` or `-`. APNs iOS topics are further
+/// restricted by Cloud's deployment whitelist.
+pub fn valid_bundle_id(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    (3..=200).contains(&bytes.len())
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes[1..]
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
 }
 
 /// Whether `value` is a 32-character lowercase hexadecimal id.

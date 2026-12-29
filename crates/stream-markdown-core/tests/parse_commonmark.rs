@@ -714,6 +714,37 @@ fn one_line_details_and_nested_details_parse() {
 }
 
 #[test]
+fn details_after_an_unterminated_tag_quote_still_parse() {
+    for source in [
+        // A plain-text pseudo tag with an unclosed quoted attribute before a
+        // real details block must not abort the structural HTML scan.
+        "<a title='x\n\n<details><summary>S</summary>Body</details>",
+        // An angle-bracket autolink whose URL contains an apostrophe.
+        "See <https://example.com/user's-guide>.\n\n<details><summary>S</summary>Body</details>",
+        // The same unterminated quote inside a details body must not hide the
+        // summary or closing tag.
+        "<details><span title='x\n<summary>S</summary>Body</details>",
+    ] {
+        let document = parse(source);
+        assert_arena_integrity(&document);
+        let details: Vec<&MarkdownBlock> = document
+            .blocks
+            .iter()
+            .filter(|block| matches!(block.kind, MarkdownBlockKind::Details { .. }))
+            .collect();
+        assert!(
+            !details.is_empty(),
+            "details block was suppressed after malformed/link-like tag for {source:?}: {:?}",
+            document.blocks
+        );
+        let MarkdownBlockKind::Details { summary, .. } = &details[0].kind else {
+            unreachable!()
+        };
+        assert_eq!(text(summary), "S", "summary for {source:?}");
+    }
+}
+
+#[test]
 fn unclosed_summary_preserves_the_whole_details_body() {
     let source = "<details><summary>Title\nBody text here\n</details>";
     let document = parse(source);
