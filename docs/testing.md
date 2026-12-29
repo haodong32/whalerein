@@ -155,6 +155,17 @@ builds still run there, while only the listed platforms run tests and coverage.
     nodes in `tools/repo/src/repo/reports/snapshot_flows.py` limited to real
     user-visible `screen` and `sheet` surfaces. See
     [tools/repo/README.md](../tools/repo/README.md#snapshot-tests).
+  - **Proactive visual auditing (all UI clients, no UI edits required)**: every
+    UI client maintains golden screenshot baselines (currently iOS under
+    `apps/ios/WhaleReinSnapshotTests/__Snapshots__/` and Hub under
+    `host/desktop/ui/test/__Snapshots__/`, and the same convention applies to
+    future UI clients). Even when no UI code has changed, treat these committed
+    baseline PNGs as a zero-build discovery surface for UX reviews and bug
+    patrols: inspect each client's `__Snapshots__/` baselines together with
+    `tools/repo/src/repo/reports/snapshot_flows.py` (or browse the unified
+    multi-platform gallery via `./repo report snapshots --serve`) to spot
+    pre-existing layout clipping, dark-mode contrast issues, large-text/layout
+    overflow, copy bugs, or status-badge mismatches.
 - **Android**: `android-state` (JDK-only) runs on ordinary PRs; `android-bridge-jvm`,
   `android-ui`, `android-integration` and `android-performance` are opt-in. Missing
   SDK/device exits with prerequisite status `3`. See
