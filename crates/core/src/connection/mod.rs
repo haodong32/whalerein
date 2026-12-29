@@ -30,6 +30,10 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use whalerein_proto::{EventEnvelope, HostRequest, HostResult, RequestStateNotice};
 
+mod path;
+
+pub(crate) use path::{DataPath, DataPathEvent, PathTag, RelayAnchorPath};
+
 use crate::access::{
     AccessError, AccessErrorKind, DeliveryClass, DeviceWsClient, PublisherSlot, QueryReply,
     Recycle, RequestLaneClient, RequestLaneSlot, WsConnectionEvent, WsSettings,
@@ -193,6 +197,9 @@ struct QueryWaiter {
     request_id: String,
     channel_id: String,
     expires_at_unix_ms: i64,
+    /// Path this request was published on. Replies and path closures may only
+    /// complete their own path's waiters.
+    path: PathTag,
     sender: oneshot::Sender<CoreResult<HostResult>>,
 }
 
@@ -226,6 +233,7 @@ impl QueryWaiters {
         device_id: &str,
         generation: u64,
         request: &HostRequest,
+        path: PathTag,
     ) -> (
         QueryRegistration<'_>,
         oneshot::Receiver<CoreResult<HostResult>>,
@@ -241,6 +249,7 @@ impl QueryWaiters {
                 request_id: request.request_id.clone(),
                 channel_id: request.channel_id.clone(),
                 expires_at_unix_ms: request.expires_at_unix_ms,
+                path,
                 sender,
             },
         );
@@ -255,7 +264,40 @@ impl QueryWaiters {
         let waiter = {
             let mut entries = self.entries.lock().expect("query waiters");
             let found = entries.iter().find_map(|(id, waiter)| {
-                (waiter.generation == reply.connection_generation
+                (waiter.path == PathTag::Relay
+                    && waiter.generation == reply.connection_generation
+                    && waiter.host_id == result.host_id
+                    && waiter.device_id == result.device_id
+                    && waiter.request_id == result.request_id
+                    && waiter.channel_id == result.channel_id)
+                    .then_some(*id)
+            });
+            found.and_then(|id| entries.remove(&id))
+        };
+        let Some(waiter) = waiter else {
+            return false;
+        };
+        if crate::util::now_unix_ms() > waiter.expires_at_unix_ms {
+            let _ = waiter.sender.send(Err(CoreError::Timeout));
+            return true;
+        }
+        let _ = waiter.sender.send(Ok(reply.result.clone()));
+        true
+    }
+
+    /// Complete the exact direct-path waiter.
+    ///
+    /// A direct path is attached to one relay anchor generation and is detached
+    /// before any newer generation installs its own path, so the request
+    /// identity alone correlates the reply. A direct reply can never complete a
+    /// relay waiter and vice versa.
+    #[allow(dead_code)]
+    fn dispatch_direct(&self, reply: &QueryReply) -> bool {
+        let result = &reply.result;
+        let waiter = {
+            let mut entries = self.entries.lock().expect("query waiters");
+            let found = entries.iter().find_map(|(id, waiter)| {
+                (waiter.path == PathTag::Direct
                     && waiter.host_id == result.host_id
                     && waiter.device_id == result.device_id
                     && waiter.request_id == result.request_id
@@ -281,6 +323,23 @@ impl QueryWaiters {
         let entries = std::mem::take(&mut *self.entries.lock().expect("query waiters"));
         for (_, waiter) in entries {
             let _ = waiter.sender.send(Err(failure()));
+        }
+    }
+
+    /// Fail only one path's waiters. A direct path that closed or was replaced
+    /// must never disturb in-flight relay reads, which keeps the anchor healthy
+    /// and recycles nothing.
+    fn fail_tagged(&self, tag: PathTag, failure: &impl Fn() -> CoreError) {
+        let mut entries = self.entries.lock().expect("query waiters");
+        let failed: Vec<u64> = entries
+            .iter()
+            .filter(|(_, waiter)| waiter.path == tag)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in failed {
+            if let Some(waiter) = entries.remove(&id) {
+                let _ = waiter.sender.send(Err(failure()));
+            }
         }
     }
 
@@ -441,6 +500,61 @@ impl HubPresence {
     }
 }
 
+/// The currently attached direct data path and the task forwarding its inbound
+/// stream. One mutex guards both so attach/detach is a single atomic swap and a
+/// late event from a replaced path can never be mistaken for the replacement.
+// Phase 1 ships this seam without a production attach point; `cfg(test)` and
+// the Phase 2 transport exercise it.
+#[allow(dead_code)]
+#[derive(Default)]
+struct DirectState {
+    next_id: u64,
+    slot: Option<DirectPathSlot>,
+    forwarder: Option<JoinHandle<()>>,
+}
+
+#[allow(dead_code)]
+struct DirectPathSlot {
+    /// Attach identity. A late failure from a replaced path must not detach its
+    /// replacement.
+    id: u64,
+    /// Relay anchor generation this path is attached to. The anchor advance
+    /// invalidates it before a newer generation can attach.
+    generation: u64,
+    path: Arc<dyn DataPath>,
+}
+
+/// One resolved direct path selection. The attach id fences late detach
+/// requests so a failing old path cannot close a newer replacement.
+struct CurrentDirectPath {
+    id: u64,
+    path: Arc<dyn DataPath>,
+}
+
+/// Outcome of one direct-path query attempt.
+enum DirectAttempt {
+    /// The attempt reached a definitive outcome (including cancellation and
+    /// timeout); the caller must not retry on the relay.
+    Answered(Box<CoreResult<HostResult>>),
+    /// The path failed locally; the same request should be retried on the relay
+    /// within the caller's remaining deadline.
+    Fallback,
+}
+
+impl DirectAttempt {
+    fn answered(result: CoreResult<HostResult>) -> Self {
+        Self::Answered(Box::new(result))
+    }
+}
+
+/// Desensitized detach reason for a direct publication fault.
+fn direct_failure_reason(error: &AccessError) -> &'static str {
+    match error.kind {
+        AccessErrorKind::WaitTimeout => "reply_timeout",
+        _ => "transport_error",
+    }
+}
+
 /// The live device connection. Cheap to clone and shared by every holder.
 pub(crate) struct HostConnection {
     host_id: String,
@@ -479,6 +593,12 @@ pub(crate) struct HostConnection {
     /// [`HubPresence`] discriminant so a presence frame and the reconnect path
     /// never need one lock.
     hub_presence: AtomicU8,
+    /// Optional direct data path attached to the current anchor generation.
+    /// Production Phase 1 never installs one; tests and Phase 2 do.
+    direct: Mutex<DirectState>,
+    /// Capability and fallback handle for the relay anchor data path.
+    #[allow(dead_code)]
+    relay_anchor: Arc<RelayAnchorPath>,
 }
 
 impl HostConnection {
@@ -495,6 +615,11 @@ impl HostConnection {
         let initial = ConnectionSnapshot::new(&input.host_id, ConnectionState::Connecting);
         let (changes, _) = watch::channel(initial);
         let (recycle_tx, recycle_rx) = watch::channel(Recycle::default());
+        let publisher = Arc::new(PublisherSlot::default());
+        let relay_anchor = Arc::new(RelayAnchorPath::new(
+            Arc::clone(&publisher),
+            &input.settings.budget,
+        ));
         let connection = Arc::new(Self {
             host_id: input.host_id.clone(),
             device_id: input.device_id.clone(),
@@ -511,7 +636,7 @@ impl HostConnection {
             channel_generation: AtomicU64::new(0),
             queries: QueryWaiters::default(),
             notices: Arc::new(NoticeWaiters::default()),
-            publisher: Arc::new(PublisherSlot::default()),
+            publisher: Arc::clone(&publisher),
             request_lane: Arc::new(RequestLaneSlot::default()),
             bench: input.diagnostics.bench().clone(),
             diagnostics: input.diagnostics.clone(),
@@ -519,10 +644,11 @@ impl HostConnection {
             recycle_gate: Mutex::new(()),
             relay_ready: AtomicBool::new(false),
             hub_presence: AtomicU8::new(HubPresence::Unknown.as_u8()),
+            direct: Mutex::new(DirectState::default()),
+            relay_anchor,
         });
         connection.set_state(ConnectionState::Connecting);
         let owner = Arc::downgrade(&connection);
-        let publisher = connection.publisher.clone();
         let request_lane = connection.request_lane.clone();
         *connection.task.lock().expect("connection task") = Some(tokio::spawn(Self::run(
             owner,
@@ -658,6 +784,59 @@ impl HostConnection {
         if remaining_until(request.expires_at_unix_ms).is_none() {
             return Err(CoreError::Timeout);
         }
+        // Only an ordinary read may leave the anchor. `HANDSHAKE` and every
+        // non-query kind stay on the relay path unconditionally: their reply
+        // correlates through the Access waiter and the SIGMA-I channel.
+        let ordinary_query = whalerein_proto::RequestKind::try_from(request.kind)
+            == Ok(whalerein_proto::RequestKind::Query);
+        if ordinary_query {
+            if let Some(slot) = self.current_direct_path() {
+                match self
+                    .query_via_direct(&slot, request, cancellation, policy)
+                    .await
+                {
+                    DirectAttempt::Answered(result) => return *result,
+                    DirectAttempt::Fallback => {}
+                }
+            }
+        }
+        self.query_via_relay(request, cancellation, policy).await
+    }
+
+    /// Largest inline payload the path that would carry an ordinary query
+    /// currently accepts. The relay anchor keeps its existing transport budget;
+    /// a direct path advertises its own bound. A sender that chooses between an
+    /// inline body and a reference reads this capability instead of assuming
+    /// every path shares the Access budget.
+    #[allow(dead_code)]
+    pub(crate) fn max_inline_bytes(&self) -> usize {
+        self.current_direct_path().map_or_else(
+            || self.relay_anchor.max_inline_bytes(),
+            |slot| slot.path.max_inline_bytes(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn direct_path_attached(&self) -> bool {
+        self.direct.lock().expect("direct path").slot.is_some()
+    }
+
+    /// The relay half of [`Self::query`], unchanged from the single-path
+    /// implementation: waiter registration, publication, reply budget, and the
+    /// anchor `recycle_for` semantics on retryable transport faults and full
+    /// budget timeouts.
+    async fn query_via_relay(
+        &self,
+        request: &HostRequest,
+        cancellation: &Cancellation,
+        policy: QueryPolicy,
+    ) -> CoreResult<HostResult> {
+        let Some(remaining) = remaining_until(request.expires_at_unix_ms) else {
+            return Err(CoreError::Timeout);
+        };
+        if remaining.is_zero() {
+            return Err(CoreError::Timeout);
+        }
         let publisher = self
             .publisher
             .get()
@@ -668,9 +847,13 @@ impl HostConnection {
                 "WebSocket query lane is not ready".into(),
             ));
         }
-        let (_registration, receiver) =
-            self.queries
-                .register(&self.host_id, &self.device_id, generation, request);
+        let (_registration, receiver) = self.queries.register(
+            &self.host_id,
+            &self.device_id,
+            generation,
+            request,
+            PathTag::Relay,
+        );
         if let Err(error) = publisher.publish(request).await {
             let retryable = error.is_retryable_transport();
             let error = CoreError::from(error);
@@ -716,6 +899,96 @@ impl HostConnection {
         }
     }
 
+    /// The direct half of [`Self::query`].
+    ///
+    /// A direct attempt may only fail *path-locally*: a publication fault, a
+    /// closed path or a missed direct reply budget detaches the path and falls
+    /// back to the relay within the caller's remaining deadline. It never calls
+    /// [`Self::recycle_for`], never changes the connection snapshot and never
+    /// interrupts a `watch`.
+    async fn query_via_direct(
+        &self,
+        slot: &CurrentDirectPath,
+        request: &HostRequest,
+        cancellation: &Cancellation,
+        policy: QueryPolicy,
+    ) -> DirectAttempt {
+        let Some(remaining) = remaining_until(request.expires_at_unix_ms) else {
+            return DirectAttempt::answered(Err(CoreError::Timeout));
+        };
+        // Direct paths have no reference representation in Phase 1, so a body
+        // the path cannot carry inline is sent on the relay exactly as before.
+        if request.encoded_len() > slot.path.max_inline_bytes() {
+            self.diagnostics
+                .record_stage("core", "direct_path", "skipped", "inline_limit");
+            return DirectAttempt::Fallback;
+        }
+        let generation = self.generation();
+        if generation == 0 || !self.relay_ready.load(Ordering::SeqCst) {
+            return DirectAttempt::Fallback;
+        }
+        let (_registration, receiver) = self.queries.register(
+            &self.host_id,
+            &self.device_id,
+            generation,
+            request,
+            PathTag::Direct,
+        );
+        let deadline = u64::try_from(request.expires_at_unix_ms).unwrap_or(0);
+        let publish = slot.path.publish_query(request.clone(), deadline);
+        let published = tokio::select! {
+            result = publish => result,
+            _ = cancellation.cancelled() => {
+                return DirectAttempt::answered(Err(CoreError::Cancelled));
+            }
+            _ = tokio::time::sleep(remaining) => {
+                self.detach_direct_path_if(slot.id, "publish_timeout");
+                return DirectAttempt::Fallback;
+            }
+        };
+        if let Err(error) = published {
+            self.detach_direct_path_if(slot.id, direct_failure_reason(&error));
+            return DirectAttempt::Fallback;
+        }
+        let Some(remaining) = remaining_until(request.expires_at_unix_ms) else {
+            return DirectAttempt::answered(Err(CoreError::Timeout));
+        };
+        let reply_wait = match policy {
+            QueryPolicy::Read { attempt_budget } if remaining >= attempt_budget => attempt_budget,
+            QueryPolicy::Read { .. } | QueryPolicy::CallerDeadline => remaining,
+        };
+        if reply_wait.is_zero() {
+            self.detach_direct_path_if(slot.id, "reply_timeout");
+            return DirectAttempt::Fallback;
+        }
+        let attempt = tokio::select! {
+            result = receiver => match result {
+                Ok(result) => DirectAttempt::answered(result),
+                // The path closed or was replaced while the request was in
+                // flight: retry it on the relay with the remaining deadline.
+                Err(_) => DirectAttempt::Fallback,
+            },
+            _ = cancellation.cancelled() => {
+                DirectAttempt::answered(Err(CoreError::Cancelled))
+            }
+            _ = tokio::time::sleep(reply_wait) => {
+                self.detach_direct_path_if(slot.id, "reply_timeout");
+                DirectAttempt::Fallback
+            }
+        };
+        // The application deadline is authoritative even when the direct path
+        // delivered the reply late.
+        match attempt {
+            DirectAttempt::Answered(result) => match *result {
+                Ok(_) if remaining_until(request.expires_at_unix_ms).is_none() => {
+                    DirectAttempt::answered(Err(CoreError::Timeout))
+                }
+                other => DirectAttempt::answered(other),
+            },
+            DirectAttempt::Fallback => DirectAttempt::Fallback,
+        }
+    }
+
     /// Register this exact command identity for shared-connection notices.
     /// Attach before submitting so a result published early is not lost.
     pub(crate) fn register_notice(
@@ -742,6 +1015,182 @@ impl HostConnection {
         // no Access target stamp to compare.
         self.queries.dispatch(&reply);
         true
+    }
+
+    /// Validate and dispatch one reply received on the direct path. Identity
+    /// checks match the relay path; correlation stays path-scoped so a direct
+    /// reply can never complete a relay waiter.
+    #[allow(dead_code)]
+    fn dispatch_direct_reply(&self, reply: QueryReply) -> bool {
+        let result = &reply.result;
+        if result.host_id != self.host_id || result.device_id != self.device_id {
+            return true;
+        }
+        if crate::access::transport::require_relay_epoch(result.relay_version).is_err() {
+            return true;
+        }
+        self.queries.dispatch_direct(&reply);
+        true
+    }
+
+    /// Attach an optional direct data path to the current anchor generation.
+    ///
+    /// `events` is the path's inbound stream; the connection forwards it through
+    /// the same dispatch point as relay frames. A path is attached only after
+    /// the anchor is subscribed, and it is detached automatically on the next
+    /// anchor generation, on a terminal anchor state and on stop.
+    #[allow(dead_code)]
+    pub(crate) fn attach_direct_path(
+        self: &Arc<Self>,
+        path: Arc<dyn DataPath>,
+        events: mpsc::Receiver<DataPathEvent>,
+    ) -> CoreResult<()> {
+        let _gate = self.recycle_gate.lock().expect("recycle gate");
+        if self.stop.load(Ordering::SeqCst)
+            || self.snapshot().state != ConnectionState::Connected
+            || !self.relay_ready.load(Ordering::SeqCst)
+            || self.generation() == 0
+        {
+            path.close();
+            return Err(CoreError::Unavailable(
+                "a direct data path needs a subscribed relay anchor".into(),
+            ));
+        }
+        let generation = self.generation();
+        let owner = Arc::downgrade(self);
+        let kind = path.kind();
+        let (previous, previous_task) = {
+            let mut direct = self.direct.lock().expect("direct path");
+            let id = direct.next_id.wrapping_add(1).max(1);
+            direct.next_id = id;
+            let previous = direct.slot.replace(DirectPathSlot {
+                id,
+                generation,
+                path: Arc::clone(&path),
+            });
+            let previous_task = direct.forwarder.take();
+            direct.forwarder = Some(tokio::spawn(Self::run_direct_forwarder(owner, id, events)));
+            (previous, previous_task)
+        };
+        if let Some(previous) = previous {
+            previous.path.close();
+        }
+        if let Some(task) = previous_task {
+            task.abort();
+        }
+        self.queries.fail_tagged(PathTag::Direct, &|| {
+            CoreError::Unavailable("the direct data path was replaced".into())
+        });
+        self.diagnostics
+            .record_stage("core", "direct_path", "attached", kind);
+        Ok(())
+    }
+
+    /// Detach and close the current direct path. The anchor state, other
+    /// waiters and the connection snapshot are untouched.
+    fn detach_direct_path(&self, reason: &'static str) {
+        let (slot, task) = {
+            let mut direct = self.direct.lock().expect("direct path");
+            (direct.slot.take(), direct.forwarder.take())
+        };
+        self.finish_direct_detach(slot, task, reason);
+    }
+
+    /// Detach only when `id` is still the current attach. A late failure from a
+    /// replaced path must never remove its replacement.
+    fn detach_direct_path_if(&self, id: u64, reason: &'static str) {
+        let (slot, task) = {
+            let mut direct = self.direct.lock().expect("direct path");
+            if direct.slot.as_ref().is_none_or(|slot| slot.id != id) {
+                return;
+            }
+            (direct.slot.take(), direct.forwarder.take())
+        };
+        self.finish_direct_detach(slot, task, reason);
+    }
+
+    fn finish_direct_detach(
+        &self,
+        slot: Option<DirectPathSlot>,
+        task: Option<JoinHandle<()>>,
+        reason: &'static str,
+    ) {
+        if let Some(slot) = slot {
+            slot.path.close();
+            self.queries.fail_tagged(PathTag::Direct, &|| {
+                CoreError::Unavailable("the direct data path closed".into())
+            });
+            self.diagnostics
+                .record_stage("core", "direct_path", "detached", reason);
+        }
+        if let Some(task) = task {
+            task.abort();
+        }
+    }
+
+    /// The currently attached, usable direct path. An unusable path is detached
+    /// before it can be selected.
+    fn current_direct_path(&self) -> Option<CurrentDirectPath> {
+        let (id, path) = {
+            let direct = self.direct.lock().expect("direct path");
+            let slot = direct.slot.as_ref()?;
+            (slot.id, Arc::clone(&slot.path))
+        };
+        if !path.is_usable() {
+            self.detach_direct_path_if(id, "unusable");
+            return None;
+        }
+        Some(CurrentDirectPath { id, path })
+    }
+
+    #[allow(dead_code)]
+    fn is_current_direct_slot(&self, id: u64) -> bool {
+        self.direct
+            .lock()
+            .expect("direct path")
+            .slot
+            .as_ref()
+            .is_some_and(|slot| slot.id == id)
+    }
+
+    /// Merge one direct-path item into the connection's single dispatch point.
+    #[allow(dead_code)]
+    fn dispatch_direct_event(&self, event: DataPathEvent) {
+        match event {
+            DataPathEvent::Event(envelope) => self.fan_out(DeliveryClass::Control, &envelope),
+            DataPathEvent::Live(envelope) => self.fan_out(DeliveryClass::Live, &envelope),
+            DataPathEvent::QueryReply(reply) => {
+                self.dispatch_direct_reply(reply);
+            }
+            DataPathEvent::Closed => {}
+        }
+    }
+
+    /// Forward a direct path's inbound stream until it closes, is replaced or
+    /// the connection stops. Nothing here may recycle the anchor.
+    #[allow(dead_code)]
+    async fn run_direct_forwarder(
+        owner: Weak<Self>,
+        id: u64,
+        mut events: mpsc::Receiver<DataPathEvent>,
+    ) {
+        while let Some(event) = events.recv().await {
+            if matches!(event, DataPathEvent::Closed) {
+                break;
+            }
+            let delivered = Self::while_active(&owner, |owner| {
+                if owner.is_current_direct_slot(id) {
+                    owner.dispatch_direct_event(event);
+                    true
+                } else {
+                    false
+                }
+            });
+            if delivered.is_none_or(|delivered| !delivered) {
+                break;
+            }
+        }
+        Self::while_active(&owner, |owner| owner.detach_direct_path_if(id, "closed"));
     }
 
     fn update(&self, next: ConnectionSnapshot) {
@@ -1027,6 +1476,10 @@ impl HostConnection {
         if self.stop.swap(true, Ordering::SeqCst) {
             return;
         }
+        // A stopped anchor can never serve an attached direct path: close it
+        // before the WebSocket loop unwinds so no stale channel or session key
+        // survives the anchor.
+        self.detach_direct_path("anchor_stopped");
         // The transport may be blocked in a WebSocket poll. Cancel the task
         // rather than waiting for a poll or keepalive to complete.
         if let Some(task) = task.take() {
@@ -1122,6 +1575,10 @@ impl HostConnection {
                         // subscribed. Fail waiters from earlier generations.
                         WsConnectionEvent::Connected { generation } => {
                             let _gate = owner.recycle_gate.lock().expect("recycle gate");
+                            // A new relay session invalidates every direct path
+                            // bound to the previous channel/session key. The
+                            // path must never survive the anchor it belongs to.
+                            owner.detach_direct_path("anchor_reconnect");
                             owner.generation.store(generation, Ordering::SeqCst);
                             owner.queries.fail_before(generation);
                         }
@@ -1158,6 +1615,7 @@ impl HostConnection {
                             }
                         }
                         WsConnectionEvent::Disconnected => {
+                            owner.detach_direct_path("anchor_disconnected");
                             owner.publisher.clear();
                             owner.interrupt_subscribers(|| {
                                 CoreError::Unavailable("device connection was interrupted".into())
@@ -1201,6 +1659,9 @@ impl HostConnection {
         // registry keeps handing out a dead handle forever.
         if let Some(owner) = owner.upgrade() {
             let _task = owner.task.lock().expect("connection task");
+            // The transport loop ended: no relay session can back a direct path
+            // any more, whether the ending is graceful or terminal.
+            owner.detach_direct_path("anchor_terminal");
             if !owner.stop.load(Ordering::SeqCst) {
                 match result {
                     Ok(()) => {
@@ -1237,6 +1698,16 @@ impl Drop for HostConnection {
             .unwrap_or_else(|error| error.into_inner())
             .take()
         {
+            task.abort();
+        }
+        let direct = self
+            .direct
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(slot) = direct.slot.take() {
+            slot.path.close();
+        }
+        if let Some(task) = direct.forwarder.take() {
             task.abort();
         }
     }
@@ -1410,3 +1881,6 @@ impl Drop for HostConnections {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod path_tests;
