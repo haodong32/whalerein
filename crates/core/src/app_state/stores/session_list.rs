@@ -466,6 +466,7 @@ impl SessionListStore {
             return;
         }
         self.absorb_seen(persisted_seen);
+        let host_baseline = self.seen_at.values().copied().max().unwrap_or(0);
         if !agents.is_empty() {
             self.agents = agents.to_vec();
         }
@@ -473,13 +474,22 @@ impl SessionListStore {
             .sessions
             .iter()
             .map(|summary| {
-                // First time this store sees a session without a persisted
-                // watermark, baseline it to `updated_at_unix_ms` so cold start
-                // does not flood historical sessions as unread.
+                // First time this store sees a Host without a persisted
+                // watermark, baseline every row to `updated_at_unix_ms` so cold
+                // start does not flood historical sessions as unread. Once a
+                // Host baseline exists, a brand-new session newer than that
+                // baseline (created on desktop) starts unread at the baseline,
+                // while older paginated rows stay baselined to their own timestamp.
                 let seen_at = *self
                     .seen_at
                     .entry(summary.session_id.clone())
-                    .or_insert(summary.updated_at_unix_ms);
+                    .or_insert_with(|| {
+                        if host_baseline > 0 && summary.updated_at_unix_ms > host_baseline {
+                            host_baseline
+                        } else {
+                            summary.updated_at_unix_ms
+                        }
+                    });
                 SessionRow::from_summary(host_id, summary, seen_at)
             })
             .collect();
@@ -2349,5 +2359,55 @@ mod tests {
         assert_eq!(failed.display_state, SessionListDisplayState::Failed);
         assert_eq!(failed.empty_reason, None);
         assert_eq!(failed.agents, disabled);
+    }
+
+    #[test]
+    fn new_desktop_session_after_baseline_is_unread_while_older_pages_stay_idle() {
+        let mut store = SessionListStore::default();
+        let token1 = store.begin_load("host-1");
+        let existing = summary("old-1", "/w", 1_000, false);
+        store.apply_page(
+            token1,
+            "host-1",
+            &list(vec![existing.clone()], "remote", true),
+            &HashMap::new(),
+            &[],
+            false,
+        );
+        // Cold start baselines existing sessions as Idle.
+        assert_eq!(store.snapshot().rows[0].status, SessionStatus::Idle);
+
+        // A brand-new session created on desktop (updated_at > host_baseline)
+        // arrives as Unread, while an older historical session stays Idle.
+        let token2 = store.begin_load("host-1");
+        let desktop_new = summary("desktop-new", "/w", 2_000, false);
+        let older_page = summary("older-page", "/w", 500, false);
+        store.apply_page(
+            token2,
+            "host-1",
+            &list(vec![desktop_new, existing, older_page], "remote", true),
+            &HashMap::new(),
+            &[],
+            false,
+        );
+        let statuses: HashMap<_, _> = store
+            .snapshot()
+            .rows
+            .into_iter()
+            .map(|row| (row.session_id, row.status))
+            .collect();
+        assert_eq!(statuses["desktop-new"], SessionStatus::Unread);
+        assert_eq!(statuses["old-1"], SessionStatus::Idle);
+        assert_eq!(statuses["older-page"], SessionStatus::Idle);
+
+        // Opening the new desktop session clears Unread.
+        store.mark_seen("host-1", "desktop-new", 2_000);
+        let after = store
+            .snapshot()
+            .rows
+            .into_iter()
+            .find(|row| row.session_id == "desktop-new")
+            .expect("desktop-new");
+        assert_eq!(after.status, SessionStatus::Idle);
     }
 }

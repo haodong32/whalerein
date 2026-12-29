@@ -1588,6 +1588,15 @@ async fn run_session_alert_watch(
                         if !running && was_running {
                             tracker.note_turn_ended();
                         }
+                        if baseline_installed {
+                            if let Some(hub) = hub.upgrade() {
+                                hub.record_session_activity(
+                                    &target.session_public,
+                                    running,
+                                    (!running && was_running).then_some(now_ms),
+                                );
+                            }
+                        }
                         tracker.observe(now, now_ms)
                     }
                     SourceEvent::Live {
@@ -1595,6 +1604,15 @@ async fn run_session_alert_watch(
                         ..
                     } => {
                         tracker.note_live_ended(committed);
+                        if baseline_installed {
+                            if let Some(hub) = hub.upgrade() {
+                                hub.record_session_activity(
+                                    &target.session_public,
+                                    false,
+                                    Some(now_ms),
+                                );
+                            }
+                        }
                         None
                     }
                     SourceEvent::ApprovalRequested(_)
