@@ -33,6 +33,7 @@ mod alerts;
 mod attachments;
 mod authority_handshake;
 mod catalog;
+mod direct_path;
 mod pairing;
 mod revocations;
 mod watch;
@@ -3169,6 +3170,7 @@ async fn preview_pressure_drops_the_oldest_preview_and_keeps_control_priority() 
         sender,
         live: Arc::clone(&live),
         overflow: overflow.clone(),
+        direct: None,
         #[cfg(all(feature = "benchmark-trace", target_os = "linux"))]
         preview_trace: None,
     };
@@ -3245,6 +3247,7 @@ async fn a_preview_burst_is_bounded_and_never_empties_the_control_queue() {
         sender,
         live: Arc::clone(&live),
         overflow: Arc::new(super::OverflowSignal::new()),
+        direct: None,
         #[cfg(all(feature = "benchmark-trace", target_os = "linux"))]
         preview_trace: None,
     };

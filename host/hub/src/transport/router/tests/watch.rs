@@ -650,6 +650,7 @@ async fn watch_events_are_sealed_for_the_device_channel() {
                 sender,
                 live: Arc::clone(&live_lane),
                 overflow: Arc::new(super::super::OverflowSignal::new()),
+                direct: None,
             },
             channel: Arc::clone(&channel),
             host_id: "host-1".into(),
