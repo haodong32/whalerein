@@ -599,6 +599,61 @@ impl Hub {
         })
     }
 
+    /// Full Agent status directory for an authorized device's `ListSources`
+    /// view. Checked Agents carry live availability and counts; disabled
+    /// (unchecked) Agents expose only identity metadata with zero session
+    /// counts or capabilities.
+    pub fn device_sources(&self, device: &DeviceId) -> HubResult<Catalog> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let grant = self.grants.authenticate(&binding, device)?;
+        if !grant.rights.allows(crate::types::Right::Read) {
+            return Err(HubError::RightDenied);
+        }
+        let (visibility_generation, rows) = self.registry.all_snapshot(&binding.authority)?;
+        let instances = rows
+            .into_iter()
+            .map(|row| {
+                if row.checked {
+                    self.project_agent(&binding.authority, row)
+                } else {
+                    Ok(CatalogInstance {
+                        public_id: row.public_id,
+                        product_key: row.product_key,
+                        label: row.label,
+                        profile: row.profile,
+                        availability: Availability::Offline,
+                        conflict: false,
+                        sessions: 0,
+                        clients: 0,
+                        last_seen_unix_ms: row.last_seen_unix_ms,
+                        current_instance_id: None,
+                        store: row.store,
+                        capabilities: Vec::new(),
+                        visibility_generation: row.visibility_generation,
+                        connected: false,
+                        checked: false,
+                    })
+                }
+            })
+            .collect::<HubResult<Vec<_>>>()?;
+        let mut eligible = instances
+            .iter()
+            .filter(|agent| agent.checked && agent.connected)
+            .map(|agent| agent.public_id.clone())
+            .collect::<Vec<_>>();
+        let selection = match eligible.len() {
+            0 => CatalogSelection::Unavailable,
+            1 => CatalogSelection::Single(eligible.remove(0)),
+            _ => CatalogSelection::Multiple,
+        };
+        Ok(Catalog {
+            visibility_generation,
+            instances,
+            selection,
+        })
+    }
+
     /// Local owner projection of every registered instance.
     ///
     /// The Tauri tray is the local owner process, not a paired device. It needs
@@ -1141,11 +1196,13 @@ impl Hub {
         if !attached.connection.supports(&OperationKind::ListSessions) {
             return Err(HubError::Unsupported);
         }
+        const MAX_CURSOR_RESTARTS: usize = 2;
         let _refresh = self.isolation.try_begin_refresh(instance)?;
         let generation = row.visibility_generation;
         let mut summaries = Vec::new();
         let mut complete = false;
         let mut pages = 0usize;
+        let mut cursor_restarts = 0usize;
         let mut cursor: Option<String> = None;
         loop {
             if pages >= max_pages {
@@ -1155,6 +1212,17 @@ impl Hub {
             match tokio::time::timeout(self.isolation.inventory_deadline(), call).await {
                 Err(_) => break,
                 Ok(Err(AdapterError::Unsupported)) => return Err(HubError::Unsupported),
+                Ok(Err(AdapterError::Rejected(RejectCode::StaleTarget)))
+                    if cursor.is_some() && cursor_restarts < MAX_CURSOR_RESTARTS =>
+                {
+                    // A session changed while crawling a multi-page directory.
+                    // Restart cleanly from page 1 instead of downgrading a live
+                    // Agent to Stale on a transient cursor mismatch.
+                    cursor_restarts += 1;
+                    summaries.clear();
+                    pages = 0;
+                    cursor = None;
+                }
                 Ok(Err(_)) => break,
                 Ok(Ok(page)) => {
                     pages += 1;
@@ -1221,7 +1289,7 @@ impl Hub {
     /// projection; this coalesces a burst of list calls into one adapter crawl
     /// and never holds the Hub alive after the process closes.
     pub fn schedule_inventory_refresh(self: &Arc<Self>, instances: &[String]) {
-        const DEBOUNCE: std::time::Duration = std::time::Duration::from_secs(5);
+        const DEBOUNCE: std::time::Duration = std::time::Duration::from_secs(30);
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };

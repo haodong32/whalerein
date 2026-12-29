@@ -1666,7 +1666,7 @@ impl HostRouter {
         &self,
         device: &DeviceId,
     ) -> Result<ResponsePayload, (ErrorCode, String)> {
-        let catalog = self.hub.catalog(device).map_err(hub_error)?;
+        let catalog = self.hub.device_sources(device).map_err(hub_error)?;
         // The Hub maintains one authority-scoped catalog generation that
         // advances on every checked-set, checked-incarnation or catalog-visible
         // availability change. A maximum over per-instance generations would
@@ -1676,34 +1676,60 @@ impl HostRouter {
         let instances = catalog
             .instances
             .into_iter()
-            .map(|instance| SourceInstance {
-                clients: if instance.connected {
-                    counts.get(&instance.public_id).copied().unwrap_or(0) as u64
+            .map(|instance| {
+                let checked = instance.checked;
+                let (availability, status) = if !checked {
+                    (SourceAvailability::Disabled as i32, "disabled")
+                } else if instance.conflict
+                    || matches!(
+                        instance.availability,
+                        Availability::Conflict | Availability::IdentityUnstable
+                    )
+                {
+                    (SourceAvailability::Unavailable as i32, "unavailable")
                 } else {
-                    0
-                },
-                agent_id: instance.public_id,
-                product: instance.product_key,
-                name: instance.label,
-                profile: instance.profile,
-                status: instance.availability.as_str().into(),
-                conflict: instance.conflict,
-                sessions: instance.sessions,
-                last_seen_unix_ms: instance.last_seen_unix_ms,
-                current_instance_id: instance.current_instance_id,
-                availability: match instance.availability {
-                    Availability::Online => SourceAvailability::SourceOnline as i32,
-                    Availability::Offline
-                    | Availability::Conflict
-                    | Availability::IdentityUnstable => SourceAvailability::SourceOffline as i32,
-                    Availability::Stale => SourceAvailability::SourceStale as i32,
-                },
-                capabilities: Some(source_capabilities(&instance.capabilities)),
-                checked: true,
-                store_scope: match instance.store {
-                    crate::StoreKind::Isolated => "isolated".into(),
-                    crate::StoreKind::Shared { .. } => "shared".into(),
-                },
+                    match instance.availability {
+                        // A live attached Agent with a partial catalog backfill
+                        // is still online; catalog completeness belongs to
+                        // ListSessions, not Agent availability.
+                        Availability::Online | Availability::Stale => {
+                            (SourceAvailability::SourceOnline as i32, "ready")
+                        }
+                        Availability::Offline => {
+                            (SourceAvailability::SourceOffline as i32, "offline")
+                        }
+                        Availability::Conflict | Availability::IdentityUnstable => {
+                            (SourceAvailability::Unavailable as i32, "unavailable")
+                        }
+                    }
+                };
+                SourceInstance {
+                    clients: if checked && instance.connected {
+                        counts.get(&instance.public_id).copied().unwrap_or(0) as u64
+                    } else {
+                        0
+                    },
+                    agent_id: instance.public_id,
+                    product: instance.product_key,
+                    name: instance.label,
+                    profile: instance.profile,
+                    status: status.into(),
+                    conflict: checked && instance.conflict,
+                    sessions: if checked { instance.sessions } else { 0 },
+                    last_seen_unix_ms: instance.last_seen_unix_ms,
+                    current_instance_id: if checked {
+                        instance.current_instance_id
+                    } else {
+                        None
+                    },
+                    availability,
+                    capabilities: Some(source_capabilities(&instance.capabilities)),
+                    checked,
+                    store_scope: match instance.store {
+                        crate::StoreKind::Isolated => "isolated".into(),
+                        crate::StoreKind::Shared { .. } => "shared".into(),
+                    },
+                }
             })
             .collect();
         Ok(ResponsePayload {
@@ -1790,7 +1816,10 @@ impl HostRouter {
                 | Err(crate::HubError::InstanceUnavailable) => continue,
                 Err(error) => return Err(hub_error(error)),
             };
-            let agent_available = list.availability == Availability::Online;
+            let agent_available = matches!(
+                list.availability,
+                Availability::Online | Availability::Stale
+            );
             entries.extend(list.sessions.into_iter().map(|session| SessionListEntry {
                 instance_id: instance.public_id.clone(),
                 operations: instance.capabilities.clone(),

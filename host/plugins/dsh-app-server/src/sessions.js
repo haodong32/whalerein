@@ -180,8 +180,25 @@ export function createSessions(ctx, {
       offset = start
     }
     const window = visible.slice(offset, offset + limit)
+    const agents = optionalService(ctx, 'agents')
+    const canCheckLiveAgent = typeof agents?.get === 'function'
     const states = typeof controller.state === 'function'
-      ? await Promise.all(window.map(row => nativeState(row.sessionId, client.signal).catch(() => null)))
+      ? await Promise.all(window.map(row => {
+        // Cold historical sessions with no in-memory agent instance cannot hold
+        // live running turns, queued prompts, or in-flight pendingInput. Skip
+        // per-session state RPCs on summary_only directory crawls so large
+        // profiles paginate in O(active) instead of O(total_sessions).
+        if (
+          params.summary_only === true &&
+          canCheckLiveAgent &&
+          !row.running &&
+          !hasPendingApproval(row.sessionId) &&
+          !agents.get(row.sessionId)
+        ) {
+          return null
+        }
+        return nativeState(row.sessionId, client.signal).catch(() => null)
+      }))
       : window.map(() => null)
     const confirmations = await Promise.all(window.map(async (row, index) => {
       if (hasPendingApproval(row.sessionId) || pendingConfirmation(states[index])) return true

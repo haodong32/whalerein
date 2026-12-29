@@ -289,13 +289,7 @@ impl From<crate::api::SourceInstance> for AppSessionAgent {
             name: value.name,
             profile: value.profile,
             status: value.status,
-            availability: match value.availability {
-                crate::api::SourceAvailability::Unspecified => "unspecified",
-                crate::api::SourceAvailability::Online => "online",
-                crate::api::SourceAvailability::Offline => "offline",
-                crate::api::SourceAvailability::Stale => "stale",
-            }
-            .to_owned(),
+            availability: value.availability.as_str().to_owned(),
             availability_kind: value.availability.into(),
             conflict: value.conflict,
             checked: value.checked,

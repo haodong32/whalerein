@@ -279,6 +279,39 @@ test('full and summary listings agree on native pending input', async () => {
   }
 })
 
+test('summary listings skip controller.state for cold sessions without an in-memory agent', async () => {
+  const liveAgents = new Map([['live-session', { id: 'live-session' }]])
+  const stateCalls = []
+  const { call, controller } = makeFixture({}, {
+    agents: { get: id => liveAgents.get(id) },
+  })
+  controller.list = async () => ({
+    items: [
+      { sessionId: 'live-session', running: false, updatedAt: 30 },
+      { sessionId: 'row-running', running: true, updatedAt: 20 },
+      { sessionId: 'cold-session', running: false, updatedAt: 10 },
+    ],
+  })
+  controller.state = async ({ sessionId }) => {
+    stateCalls.push(sessionId)
+    return {
+      running: sessionId === 'row-running',
+      queue: sessionId === 'live-session' ? [{ id: 'q1' }] : [],
+      pendingInput: [],
+    }
+  }
+  const page = await call('session.list', { summary_only: true })
+  assert.deepEqual(stateCalls, ['live-session', 'row-running'])
+  assert.deepEqual(
+    page.items.map(item => [item.sessionId, item.running, item.queued_prompts]),
+    [
+      ['live-session', false, 1],
+      ['row-running', true, 0],
+      ['cold-session', false, 0],
+    ],
+  )
+})
+
 test('preferred-id creation proceeds when the inventory probe fails', async () => {
   const { call, controller, trace } = makeFixture()
   controller.list = async () => { throw Object.assign(new Error('inventory unavailable'), { code: 'gateway/internal' }) }

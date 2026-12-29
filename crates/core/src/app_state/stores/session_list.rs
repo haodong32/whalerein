@@ -114,7 +114,13 @@ impl SessionListStore {
             &agents,
             suggested_seed,
         );
-        let is_multi_agent = agents.len() > 1;
+        let is_multi_agent = agents
+            .iter()
+            .filter(|agent| {
+                agent.availability != crate::app_state::snapshot::AgentAvailability::Disabled
+            })
+            .count()
+            > 1;
         SessionListSnapshot {
             revision: self.revision,
             host_id: self.host_id.clone(),
@@ -257,7 +263,13 @@ impl SessionListStore {
 
     /// Whether the loaded list describes a Multi-Agent Host.
     pub(crate) fn is_multi_agent(&self) -> bool {
-        self.agents.len() > 1
+        self.agents
+            .iter()
+            .filter(|agent| {
+                agent.availability != crate::app_state::snapshot::AgentAvailability::Disabled
+            })
+            .count()
+            > 1
     }
 
     pub(crate) fn host_id(&self) -> &str {
@@ -897,18 +909,55 @@ impl SessionListStore {
     }
 }
 
-/// Project the checked source catalog into Agent switcher summaries.
+/// Project the Host source catalog into Agent status summaries.
+///
+/// `SourceAvailability::Stale` is normalized to `Online` because directory
+/// backfill completeness is independent of Agent reachability. Agents are
+/// ordered Online → Unavailable → Offline → Disabled, then by name.
 pub(crate) fn agent_summaries(agents: &[SourceInstance]) -> Vec<SessionListAgentSummary> {
-    agents
+    use crate::app_state::snapshot::AgentAvailability;
+
+    let mut projected: Vec<SessionListAgentSummary> = agents
         .iter()
-        .map(|agent| SessionListAgentSummary {
-            agent_id: agent.agent_id.clone(),
-            name: agent.name.clone(),
-            origin: (!agent.product.is_empty()).then(|| agent.product.clone()),
-            is_online: agent.availability == SourceAvailability::Online,
-            needs_confirmation_count: 0,
+        .map(|agent| {
+            let availability = if !agent.checked {
+                AgentAvailability::Disabled
+            } else if agent.conflict {
+                AgentAvailability::Unavailable
+            } else {
+                match agent.availability {
+                    SourceAvailability::Online | SourceAvailability::Stale => {
+                        AgentAvailability::Online
+                    }
+                    SourceAvailability::Offline => AgentAvailability::Offline,
+                    SourceAvailability::Unavailable => AgentAvailability::Unavailable,
+                    SourceAvailability::Disabled => AgentAvailability::Disabled,
+                    SourceAvailability::Unspecified => AgentAvailability::Unspecified,
+                }
+            };
+            SessionListAgentSummary {
+                agent_id: agent.agent_id.clone(),
+                name: agent.name.clone(),
+                origin: (!agent.product.is_empty()).then(|| agent.product.clone()),
+                is_online: availability == AgentAvailability::Online,
+                availability,
+                needs_confirmation_count: 0,
+            }
         })
-        .collect()
+        .collect();
+    projected.sort_by(|left, right| {
+        let rank = |status: AgentAvailability| match status {
+            AgentAvailability::Online | AgentAvailability::Stale => 0u8,
+            AgentAvailability::Unavailable => 1,
+            AgentAvailability::Offline | AgentAvailability::Unspecified => 2,
+            AgentAvailability::Disabled => 3,
+        };
+        rank(left.availability)
+            .cmp(&rank(right.availability))
+            .then_with(|| left.name.cmp(&right.name))
+            .then_with(|| left.agent_id.cmp(&right.agent_id))
+    });
+    projected
 }
 
 fn stamp_host_routing(row: &mut SessionRow, host_fingerprint: &str, host_label: &str) {
@@ -999,6 +1048,11 @@ mod tests {
             name: name.into(),
             origin: Some("dsh".into()),
             is_online: online,
+            availability: if online {
+                crate::app_state::snapshot::AgentAvailability::Online
+            } else {
+                crate::app_state::snapshot::AgentAvailability::Offline
+            },
             needs_confirmation_count: 0,
         }
     }
@@ -1543,6 +1597,7 @@ mod tests {
             name: "Codex".into(),
             origin: Some("codex".into()),
             is_online: true,
+            availability: crate::app_state::snapshot::AgentAvailability::Online,
             needs_confirmation_count: 0,
         };
         store.insert_created("host", &created, Some(&created_agent));
@@ -1713,6 +1768,7 @@ mod tests {
                     name: "Codex".into(),
                     origin: Some("codex".into()),
                     is_online: true,
+                    availability: crate::app_state::snapshot::AgentAvailability::Online,
                     needs_confirmation_count: 0,
                 },
                 SessionListAgentSummary {
@@ -1720,6 +1776,7 @@ mod tests {
                     name: "DSH".into(),
                     origin: Some("dsh".into()),
                     is_online: false,
+                    availability: crate::app_state::snapshot::AgentAvailability::Offline,
                     needs_confirmation_count: 0,
                 },
             ],
@@ -2160,5 +2217,51 @@ mod tests {
         store.set_agent_filter(Some("agent-2"));
         assert!(store.snapshot().rows.is_empty());
         assert_eq!(select(&store).as_deref(), Some("pending"));
+    }
+
+    #[test]
+    fn stale_catalog_agent_stays_online_in_session_list_projection() {
+        use crate::app_state::snapshot::AgentAvailability;
+
+        let source = |id: &str, availability: SourceAvailability, checked: bool, conflict: bool| {
+            SourceInstance {
+                agent_id: id.into(),
+                product: "dsh".into(),
+                name: format!("DSH · {id}"),
+                profile: id.into(),
+                status: availability.as_str().into(),
+                conflict,
+                sessions: if checked { 601 } else { 0 },
+                clients: 1,
+                last_seen_unix_ms: 100,
+                current_instance_id: None,
+                availability,
+                capabilities: crate::api::SessionCapabilities::default(),
+                checked,
+                store_scope: "isolated".into(),
+            }
+        };
+
+        let projected = agent_summaries(&[
+            source("disabled", SourceAvailability::Disabled, false, false),
+            source("offline", SourceAvailability::Offline, true, false),
+            source("unavailable", SourceAvailability::Unavailable, true, true),
+            source("stale", SourceAvailability::Stale, true, false),
+            source("online", SourceAvailability::Online, true, false),
+        ]);
+        // Ordered Online -> Unavailable -> Offline -> Disabled (alphabetical within tier).
+        assert_eq!(
+            projected
+                .iter()
+                .map(|a| (a.agent_id.as_str(), a.availability, a.is_online))
+                .collect::<Vec<_>>(),
+            vec![
+                ("online", AgentAvailability::Online, true),
+                ("stale", AgentAvailability::Online, true),
+                ("unavailable", AgentAvailability::Unavailable, false),
+                ("offline", AgentAvailability::Offline, false),
+                ("disabled", AgentAvailability::Disabled, false),
+            ]
+        );
     }
 }

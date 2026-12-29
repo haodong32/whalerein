@@ -246,14 +246,18 @@ enum SessionBucketFixtures {
     static func agent(
         agentId: String = "agent-1",
         name: String = "DSH",
+        origin: String? = "dsh",
         isOnline: Bool = true,
+        availability: AgentAvailability? = nil,
         needsConfirmationCount: UInt32 = 0
     ) -> SessionListAgentSummary {
-        SessionListAgentSummary(
+        let resolvedAvailability = availability ?? (isOnline ? .online : .offline)
+        return SessionListAgentSummary(
             agentId: agentId,
             name: name,
-            origin: "dsh",
-            isOnline: isOnline,
+            origin: origin,
+            isOnline: resolvedAvailability == .online || resolvedAvailability == .stale,
+            availability: resolvedAvailability,
             needsConfirmationCount: needsConfirmationCount
         )
     }

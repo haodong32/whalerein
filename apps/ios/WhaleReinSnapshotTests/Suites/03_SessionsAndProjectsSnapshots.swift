@@ -879,3 +879,53 @@ final class SessionsMutationReceiptSnapshots: XCTestCase {
         )
     }
 }
+
+// MARK: - Host Agents status sheet
+
+@MainActor
+final class HostAgentsSheetSnapshots: XCTestCase {
+    func test_allStates() async throws {
+        let bridge = try await SessionBucketFixtures.scenarioBridge()
+        let agents = [
+            SessionBucketFixtures.agent(
+                agentId: "agent-dsh",
+                name: "DSH · web",
+                origin: "dsh",
+                availability: .online
+            ),
+            SessionBucketFixtures.agent(
+                agentId: "agent-conflict",
+                name: "DSH · work",
+                origin: "dsh",
+                availability: .unavailable
+            ),
+            SessionBucketFixtures.agent(
+                agentId: "agent-codex",
+                name: "Codex",
+                origin: "codex",
+                availability: .offline
+            ),
+            SessionBucketFixtures.agent(
+                agentId: "agent-disabled",
+                name: "DSH · local",
+                origin: "dsh",
+                availability: .disabled
+            ),
+        ]
+        SessionBucketFixtures.applySessionList(
+            bridge,
+            displayState: .content,
+            rows: SessionBucketFixtures.contentRows,
+            workspaces: SessionBucketFixtures.contentWorkspaces,
+            agents: agents
+        )
+        assertSnapshotSheet(
+            background: SessionBucketFixtures.sessionListScreen(bridge),
+            sheet: HostAgentsSheetView(hostName: "MacBook Pro", agents: agents),
+            detent: .medium,
+            bucket: .sessions,
+            component: "host-agents",
+            state: "all-states"
+        )
+    }
+}

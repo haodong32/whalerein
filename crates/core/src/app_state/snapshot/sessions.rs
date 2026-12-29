@@ -121,7 +121,7 @@ pub enum SessionListEmptyReason {
     ArchivedOnly,
 }
 
-/// One checked Agent in the session list's Agent switcher.
+/// One Agent registered on the Host, including its current availability state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 pub struct SessionListAgentSummary {
@@ -129,6 +129,8 @@ pub struct SessionListAgentSummary {
     pub name: String,
     pub origin: Option<String>,
     pub is_online: bool,
+    #[serde(default)]
+    pub availability: super::AgentAvailability,
     pub needs_confirmation_count: u32,
 }
 

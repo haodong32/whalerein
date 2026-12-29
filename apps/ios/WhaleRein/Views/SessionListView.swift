@@ -156,7 +156,9 @@ struct SessionListView: View {
         List(selection: $selectedId) {
             SessionListHeaderSection(
                 hasHost: host != nil,
+                hostName: host?.displayName,
                 hostPresentation: hostPresentation,
+                agents: bridge.sessionAgents,
                 chips: bridge.sessionAgentChips,
                 showsAgentChips: bridge.isMultiAgent
                     && effectiveDisplayState == .content

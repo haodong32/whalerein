@@ -301,6 +301,16 @@ impl Registry {
         Ok((generation, rows))
     }
 
+    pub fn all_snapshot(&self, authority: &AuthorityId) -> HubResult<(u64, Vec<InstanceRow>)> {
+        let (generation, mut rows) = self.store.all_instances_snapshot(authority.as_str())?;
+        rows.sort_by(|left, right| {
+            left.label
+                .cmp(&right.label)
+                .then_with(|| left.public_id.cmp(&right.public_id))
+        });
+        Ok((generation, rows))
+    }
+
     /// Change the checked set and advance the visibility generation.
     pub fn set_checked(
         &self,
