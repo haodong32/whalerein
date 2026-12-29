@@ -413,6 +413,21 @@ pub trait CoreBackend: Send + Sync + 'static {
         self.load_model_catalog(key)
     }
     fn read_session_model(&self, key: &SessionKey) -> BoxFuture<'_, CoreResult<SessionModel>>;
+    fn cached_session_model(
+        &self,
+        _host_id: &str,
+        _session_id: &str,
+    ) -> BoxFuture<'_, CoreResult<Option<SessionModel>>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn save_session_model(
+        &self,
+        _host_id: &str,
+        _session_id: &str,
+        _model: &SessionModel,
+    ) -> BoxFuture<'_, CoreResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
     fn select_session_model(
         &self,
         key: &SessionKey,

@@ -251,6 +251,11 @@ impl AppController {
             }
         }
         if let Ok(model) = model_result {
+            let _ = self
+                .shared
+                .backend
+                .save_session_model(&session.host_id, &session.session_id, &model)
+                .await;
             self.shared.commit(&token, |state| {
                 state
                     .session_management
@@ -309,8 +314,27 @@ impl AppController {
             self.hydrate_cached_model_catalog(&token, &session.host_id, agent_id)
                 .await;
         }
+        if let Ok(Some(cached_model)) = self
+            .shared
+            .backend
+            .cached_session_model(&session.host_id, &session.session_id)
+            .await
+        {
+            self.shared.commit(&token, |state| {
+                state.session_management.seed_cached_session_model(
+                    &session.host_id,
+                    &session.session_id,
+                    cached_model,
+                );
+            });
+        }
         match self.shared.backend.read_session_model(&session.key()).await {
             Ok(model) => {
+                let _ = self
+                    .shared
+                    .backend
+                    .save_session_model(&session.host_id, &session.session_id, &model)
+                    .await;
                 self.shared.commit(&token, |state| {
                     if active {
                         state
@@ -693,10 +717,10 @@ impl AppController {
                     .as_ref()
                     .and_then(|receipt| receipt.selected.as_ref())
                     .is_some();
-                let Some(model_generation) = self
+                let Some((model_generation, persisted_model)) = self
                     .shared
                     .commit(&token, |state| {
-                        if active {
+                        let model_generation = if active {
                             state
                                 .session_management
                                 .confirm_selection(selection_generation, &handle)
@@ -704,17 +728,33 @@ impl AppController {
                             state
                                 .session_management
                                 .confirm_inspection_selection(selection_generation, &handle)
-                        }
+                        }?;
+                        let persisted = state
+                            .session_management
+                            .cached_session_model(&session.host_id, &session.session_id);
+                        Some((model_generation, persisted))
                     })
                     .flatten()
                 else {
                     return Ok(());
                 };
+                if let Some(model) = persisted_model {
+                    let _ = self
+                        .shared
+                        .backend
+                        .save_session_model(&session.host_id, &session.session_id, &model)
+                        .await;
+                }
                 // Only fall back to a remote read-back when the receipt did not
                 // include the confirmed choice.
                 if !has_selected {
                     if let Ok(model) = self.shared.backend.read_session_model(&session.key()).await
                     {
+                        let _ = self
+                            .shared
+                            .backend
+                            .save_session_model(&session.host_id, &session.session_id, &model)
+                            .await;
                         self.shared.commit(&token, |state| {
                             if active {
                                 state

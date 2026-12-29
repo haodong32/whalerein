@@ -333,6 +333,48 @@ impl AppController {
             .await
             .ok()
             .flatten();
+        let cached_model = self
+            .shared
+            .backend
+            .cached_session_model(&session.host_id, &session.session_id)
+            .await
+            .ok()
+            .flatten();
+        let cached_agent_id = {
+            let state = self.shared.state.lock().expect("app state");
+            state
+                .session_list
+                .row(&session.host_id, &session.session_id)
+                .map(|row| row.instance_id.clone())
+                .filter(|id| !id.is_empty())
+                .or_else(|| {
+                    state
+                        .session_management
+                        .agent_id_for(&session.host_id, &session.session_id)
+                })
+        };
+        let cached_agent_id = match cached_agent_id {
+            Some(id) => Some(id),
+            None => match self
+                .shared
+                .backend
+                .cached_session_agent(&session.host_id, &session.session_id)
+                .await
+            {
+                Ok(CachedAgentLookup::Found(id)) if !id.is_empty() => Some(id),
+                _ => None,
+            },
+        };
+        let cached_catalog = if let Some(agent_id) = cached_agent_id.as_deref() {
+            self.shared
+                .backend
+                .cached_model_catalog(&session.host_id, agent_id)
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
         let still_open = self.shared.mutate_mut(|state| {
             if !state.conversation.is_current(generation, session) {
                 return false;
@@ -344,6 +386,27 @@ impl AppController {
             state
                 .session_management
                 .set_scope(&session.host_id, Some(&session.session_id));
+            if let Some(agent_id) = cached_agent_id.as_deref() {
+                state.session_management.record_session_agent(
+                    &session.host_id,
+                    &session.session_id,
+                    agent_id,
+                );
+                if let Some(catalog) = cached_catalog {
+                    state.session_management.seed_agent_catalog(
+                        &session.host_id,
+                        agent_id,
+                        catalog,
+                    );
+                }
+            }
+            if let Some(model) = cached_model {
+                state.session_management.seed_cached_session_model(
+                    &session.host_id,
+                    &session.session_id,
+                    model,
+                );
+            }
             true
         });
         if !still_open {

@@ -6117,6 +6117,9 @@ struct BarrierBackend {
     /// Persisted per-Agent model catalogs.
     cached_model_catalogs:
         std::sync::Mutex<std::collections::HashMap<(String, String), crate::api::ModelCatalog>>,
+    /// Persisted per-session last-known models.
+    cached_session_models:
+        std::sync::Mutex<std::collections::HashMap<(String, String), crate::api::SessionModel>>,
     /// Every `save_model_catalog` write, in call order.
     saved_model_catalogs: std::sync::Mutex<Vec<(String, String, crate::api::ModelCatalog)>>,
     /// Details returned by `load_session_details`; the fake models the live
@@ -6296,6 +6299,7 @@ impl BarrierBackend {
             cached_session_agents: std::sync::Mutex::new(std::collections::HashMap::new()),
             cached_agent_lookup_authoritative: false,
             cached_model_catalogs: std::sync::Mutex::new(std::collections::HashMap::new()),
+            cached_session_models: std::sync::Mutex::new(std::collections::HashMap::new()),
             saved_model_catalogs: std::sync::Mutex::new(Vec::new()),
             session_details: None,
             session_details_by_key: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -7147,6 +7151,34 @@ impl CoreBackend for BarrierBackend {
             }
             result
         })
+    }
+    fn cached_session_model(
+        &self,
+        host_id: &str,
+        session_id: &str,
+    ) -> crate::app_state::backend::BoxFuture<
+        '_,
+        crate::api::CoreResult<Option<crate::api::SessionModel>>,
+    > {
+        let model = self
+            .cached_session_models
+            .lock()
+            .expect("cached session models")
+            .get(&(host_id.to_owned(), session_id.to_owned()))
+            .cloned();
+        Box::pin(async move { Ok(model) })
+    }
+    fn save_session_model(
+        &self,
+        host_id: &str,
+        session_id: &str,
+        model: &crate::api::SessionModel,
+    ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<()>> {
+        self.cached_session_models
+            .lock()
+            .expect("cached session models")
+            .insert((host_id.to_owned(), session_id.to_owned()), model.clone());
+        Box::pin(async { Ok(()) })
     }
     fn select_session_model(
         &self,
@@ -15737,5 +15769,88 @@ async fn cloud_account_switch_drops_in_flight_create_session_row_and_state() {
         mgmt.create.session_id.as_deref(),
         Some("created-on-host-cloud"),
         "a create started before a Cloud account change must not apply to the new account"
+    );
+}
+
+#[tokio::test]
+async fn open_conversation_hydrates_persisted_session_model_and_reports_loading_when_uncached() {
+    let backend = Arc::new(BarrierBackend::new());
+    let persisted = crate::api::SessionModel {
+        pending: None,
+        last_used: None,
+        default_selection: None,
+        default_is_fallback: false,
+        next: Some(crate::api::ModelChoice {
+            provider: "openai".into(),
+            model: "gpt-5".into(),
+            effort: Some("high".into()),
+        }),
+        pending_known: true,
+    };
+    backend
+        .session_models
+        .lock()
+        .expect("session models")
+        .push_back(Ok(persisted.clone()));
+
+    let controller = AppController::new(backend.clone());
+    let session = SessionRef::new("h1", "s-cached");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open uncached session");
+
+    let initial = all(&controller).session_management;
+    assert_eq!(
+        initial.model_badge_state,
+        crate::app_state::snapshot::ModelBadgeState::Loading,
+        "opening an uncached session must report Loading rather than Unselected"
+    );
+    assert!(initial.effective_model.is_none());
+
+    controller
+        .dispatch(AppAction::LoadSessionModel {
+            session: session.clone(),
+        })
+        .await
+        .expect("load session model");
+
+    let loaded = all(&controller).session_management;
+    assert_eq!(
+        loaded.model_badge_state,
+        crate::app_state::snapshot::ModelBadgeState::Known
+    );
+    assert_eq!(
+        loaded.effective_model.as_ref().map(|m| m.model.as_str()),
+        Some("gpt-5")
+    );
+    assert_eq!(
+        backend
+            .cached_session_models
+            .lock()
+            .expect("cached session models")
+            .get(&("h1".to_owned(), "s-cached".to_owned())),
+        Some(&persisted),
+        "loading a live session model must persist it to local cache"
+    );
+
+    // Cold-start a fresh controller against the same persisted backend cache.
+    let reopened = AppController::new(backend.clone());
+    reopened
+        .dispatch(AppAction::OpenConversation { session })
+        .await
+        .expect("reopen cached session");
+
+    let hydrated = all(&reopened).session_management;
+    assert_eq!(
+        hydrated.model_badge_state,
+        crate::app_state::snapshot::ModelBadgeState::Known,
+        "reopening a previously loaded session must immediately show Known from local cache"
+    );
+    assert_eq!(
+        hydrated.effective_model.as_ref().map(|m| m.model.as_str()),
+        Some("gpt-5")
     );
 }
