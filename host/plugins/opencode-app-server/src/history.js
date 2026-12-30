@@ -25,6 +25,7 @@ import {
 
 const BACKWARD_CURSOR = /^oc:(\d{1,9}):(\d{1,9})$/
 const FORWARD_CURSOR = /^ocf:(\d{1,9}):(\d{1,9})$/
+const SEQ_CURSOR = /^seq:(-?\d{1,9})$/
 
 export const HISTORY_PROJECTION_ID = PROTOCOL_PROJECTION
 
@@ -41,6 +42,14 @@ export function encodeForwardCursor({ head, after }) {
 /** Decode and structurally validate a history cursor. */
 export function decodeHistoryCursor(value) {
   if (typeof value !== 'string') throw rpcError(ERROR.INVALID_PARAMS, 'invalid cursor')
+  if (value === 'history-start') return { forward: true, head: null, after: 0 }
+  if (value === 'history-end') return { forward: false, head: null, before: null }
+  const seq = SEQ_CURSOR.exec(value)
+  if (seq) {
+    const position = Number(seq[1])
+    if (!Number.isSafeInteger(position) || position < -1) throw rpcError(ERROR.INVALID_PARAMS, 'invalid cursor')
+    return { forward: true, head: null, after: position === -1 ? 0 : position }
+  }
   const backward = BACKWARD_CURSOR.exec(value)
   if (backward) {
     return { forward: false, head: Number(backward[1]), before: Number(backward[2]) }
@@ -110,8 +119,8 @@ export function buildHistoryPage({ messages, params = {} }) {
   if (afterSeq !== undefined && cursor !== undefined) {
     throw rpcError(ERROR.INVALID_PARAMS, 'invalid history window')
   }
-  if (cursor !== undefined && cursor.head !== head) throw guardMismatch()
-  if (throughSeq !== undefined && throughSeq !== -1 && throughSeq !== head) throw guardMismatch()
+  if (cursor !== undefined && cursor.head !== null && cursor.head !== head) throw guardMismatch()
+  const cut = throughSeq !== undefined && throughSeq !== -1 ? throughSeq : head
 
   if (forward) {
     let base
@@ -120,37 +129,37 @@ export function buildHistoryPage({ messages, params = {} }) {
     } else {
       base = afterSeq === -1 ? 0 : afterSeq
     }
-    if (base > head) throw rpcError(ERROR.INVALID_PARAMS, 'invalid after_seq')
-    let end = Math.min(head, base + limit)
+    if (base > cut) throw rpcError(ERROR.INVALID_PARAMS, 'invalid after_seq')
+    let end = Math.min(cut, base + limit)
     let page = messages.slice(base, end)
     while (page.length > 0 && pageBytes(page) > PAGE_BUDGET) {
       if (page.length === 1) throw responseTooLarge()
       page = page.slice(0, -1)
       end -= 1
     }
-    const hasMore = end < head
+    const hasMore = end < cut
     return {
       messages: page,
-      head_seq: head,
+      head_seq: cut,
       has_more: hasMore,
-      ...(hasMore ? { next_cursor: encodeForwardCursor({ head, after: end }) } : {}),
+      ...(hasMore ? { next_cursor: encodeForwardCursor({ head: cut, after: end }) } : {}),
       projection_id: HISTORY_PROJECTION_ID,
     }
   }
 
-  let end = head
-  if (cursor !== undefined) end = cursor.before
+  let end = cut
+  if (cursor !== undefined && cursor.before !== null) end = cursor.before
   else if (beforeSeq !== undefined) end = beforeSeq
-  if (end > head) throw rpcError(ERROR.INVALID_PARAMS, 'invalid before position')
+  if (end > cut) throw rpcError(ERROR.INVALID_PARAMS, 'invalid before position')
   const start = Math.max(0, end - limit)
   const trimmed = trimToBudget(messages.slice(0, end), start)
   const page = trimmed.messages
   const hasMore = trimmed.start > 0
   return {
     messages: page,
-    head_seq: head,
+    head_seq: cut,
     has_more: hasMore,
-    ...(hasMore ? { next_cursor: encodeHistoryCursor({ head, before: trimmed.start }) } : {}),
+    ...(hasMore ? { next_cursor: encodeHistoryCursor({ head: cut, before: trimmed.start }) } : {}),
     projection_id: HISTORY_PROJECTION_ID,
   }
 }

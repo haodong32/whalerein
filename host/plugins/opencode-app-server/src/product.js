@@ -17,8 +17,13 @@ import {
 function latestSeq(params) {
   if (Number.isSafeInteger(params?.latest_seq)) return params.latest_seq
   if (Number.isSafeInteger(params?.seq)) return params.seq
-  const match = typeof params?.cursor === 'string' ? /^oc(?::|f:)(\d+):(\d+)$/.exec(params.cursor) : null
-  return match ? Number(match[2]) : undefined
+  if (typeof params?.cursor === 'string') {
+    const seq = /^seq:(\d+)$/.exec(params.cursor)
+    if (seq) return Number(seq[1])
+    const oc = /^oc(?::|f:)(\d+):(\d+)$/.exec(params.cursor)
+    if (oc) return Number(oc[2])
+  }
+  return undefined
 }
 
 function watchChannel(eventMethod) {

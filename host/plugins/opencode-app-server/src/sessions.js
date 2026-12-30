@@ -15,7 +15,7 @@ import {
 } from '@whalerein/app-server-kit'
 
 import { DEFAULT_HISTORY_LIMIT, MAX_HISTORY_LIMIT, SOURCE_PROJECTION } from './constants.js'
-import { buildHistoryPage, encodeHistoryCursor } from './history.js'
+import { buildHistoryPage } from './history.js'
 import { isSessionRunning, normalizeMessage, normalizeSessionSummary } from './normalize.js'
 
 const MAX_WATCHES = 64
@@ -207,7 +207,8 @@ export function createSessions({ client, directory, live, approvals, models } = 
         continue
       }
       book.emitted.add(id)
-      const cursor = encodeHistoryCursor({ head: book.head, before: book.head })
+      const seq = book.ids.get(id) ?? book.head
+      const cursor = `seq:${seq}`
       const from = book.cursor
       book.cursor = cursor
       frames.push({
@@ -345,7 +346,7 @@ export function createSessions({ client, directory, live, approvals, models } = 
       onClose: () => removeWatch(sessionId, entry),
     })
     addWatch(sessionId, entry)
-    const openingCursor = encodeHistoryCursor({ head: baseline, before: baseline })
+    const openingCursor = `seq:${baseline}`
     setImmediate(() => {
       if (entry.closed) return
       transportClient.notify('history.batch', {
