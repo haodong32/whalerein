@@ -168,6 +168,25 @@ struct SessionListPresentationTests {
         )
     }
 
+    @Test("project drill-down keeps no-enabled-Agents guidance instead of claiming an empty project")
+    func projectNoEnabledAgentsOverlay() {
+        #expect(
+            projectOverlay(
+                hostScope: .current,
+                displayState: .empty,
+                emptyReason: .noEnabledAgents
+            ) == .noEnabledAgents
+        )
+        #expect(
+            projectOverlay(
+                hostScope: .current,
+                displayState: .content,
+                emptyReason: .noEnabledAgents,
+                rows: 0
+            ) == .noEnabledAgents
+        )
+    }
+
     @Test("the project drill-down owns the archived visibility control")
     func projectArchivedControl() {
         #expect(

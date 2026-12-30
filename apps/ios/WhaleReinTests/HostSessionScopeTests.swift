@@ -1,5 +1,6 @@
 // Tests for Host-scoped session lists and the unified connection presentation.
 
+import Foundation
 import Testing
 import WhaleReinMobile
 @testable import WhaleRein
@@ -66,5 +67,62 @@ struct HostSessionScopeTests {
         if case let .healthy(agentCount) = presentation {
             #expect(agentCount == UInt32(bridge.sessionAgents.filter(\.isOnline).count))
         }
+    }
+
+    @Test("another Host does not inherit the previous Host's Agents pill or sheet rows")
+    func agentProjectionIsScopedToTheDisplayedHost() async throws {
+        let bridge = try AppStateBridge.scenario("sessions.multi-workspace")
+        let first = try #require(bridge.hosts.first?.hostId)
+        let second = "host-not-loaded-yet"
+        #expect(second != first)
+        await bridge.loadSessions(hostId: first)
+        #expect(bridge.sessionHostId == first)
+        #expect(!bridge.sessionAgents.isEmpty)
+        #expect(bridge.sessionAgents(forHost: first) == bridge.sessionAgents)
+        #expect(
+            bridge.sessionAgents(forHost: second).isEmpty,
+            "a Host that has not loaded its session list must not show the previous Host's Agent status"
+        )
+    }
+
+    @Test("Agents pill counts only enabled Agents in both its ready and all-online labels")
+    func agentsPillExcludesDisabledAgentsFromItsDenominator() {
+        func agent(
+            _ id: String,
+            _ availability: AgentAvailability,
+            online: Bool
+        ) -> SessionListAgentSummary {
+            SessionListAgentSummary(
+                agentId: id,
+                name: id,
+                origin: "dsh",
+                isOnline: online,
+                availability: availability,
+                needsConfirmationCount: 0
+            )
+        }
+        let mixed = [
+            agent("online", .online, online: true),
+            agent("unavailable", .unavailable, online: false),
+            agent("offline", .offline, online: false),
+            agent("disabled", .disabled, online: false)
+        ]
+        let ready = String(
+            format: NSLocalizedString("sessions.agents.pill.ready", comment: ""),
+            1,
+            3
+        )
+        #expect(SessionAgentsSummaryPill(agents: mixed, onTap: {}).label == ready)
+        let allOnline = [
+            agent("one", .online, online: true),
+            agent("two", .online, online: true),
+            agent("three", .online, online: true),
+            agent("disabled", .disabled, online: false)
+        ]
+        let allReady = String(
+            format: NSLocalizedString("sessions.agents.pill.count", comment: ""),
+            3
+        )
+        #expect(SessionAgentsSummaryPill(agents: allOnline, onTap: {}).label == allReady)
     }
 }

@@ -6,7 +6,7 @@ use crate::api::{SessionList, SessionListRequest, SourceAvailability, SourceInst
 
 use crate::app_state::error::AppError;
 use crate::app_state::policy::{
-    project_agent_chips, project_project_sections, project_recent_workspaces,
+    agent_is_enabled, project_agent_chips, project_project_sections, project_recent_workspaces,
     project_workspace_summaries, resolve_create_seed, session_connection_presentation,
     session_list_empty_reason, session_status, sort_session_rows, suggested_create_cwd,
 };
@@ -316,10 +316,33 @@ impl SessionListStore {
 
     /// Resolve the Agent a create/fork should attribute a new row to.
     pub(crate) fn resolve_agent_id(&self, preferred: Option<&str>) -> Option<String> {
-        preferred
-            .map(str::to_owned)
-            .or_else(|| self.agent_filter.clone())
-            .or_else(|| (self.agents.len() == 1).then(|| self.agents[0].agent_id.clone()))
+        if let Some(preferred) = preferred {
+            // A preferred id not present in the catalog can come from an
+            // offline create/fork receipt and stays usable. A present row
+            // marked Disabled is metadata only and cannot be targeted.
+            if self
+                .agents
+                .iter()
+                .find(|agent| agent.agent_id == preferred)
+                .is_none_or(agent_is_enabled)
+            {
+                return Some(preferred.to_owned());
+            }
+        }
+        if let Some(filtered) = self.agent_filter.as_deref() {
+            if self
+                .agents
+                .iter()
+                .any(|agent| agent.agent_id == filtered && agent_is_enabled(agent))
+            {
+                return Some(filtered.to_owned());
+            }
+        }
+        let mut enabled = self.agents.iter().filter(|agent| agent_is_enabled(agent));
+        match (enabled.next(), enabled.next()) {
+            (Some(only), None) => Some(only.agent_id.clone()),
+            _ => None,
+        }
     }
 
     /// Build a page request for the store's current cursor and filters.
@@ -469,6 +492,7 @@ impl SessionListStore {
         let host_baseline = self.seen_at.values().copied().max().unwrap_or(0);
         if !agents.is_empty() {
             self.agents = agents.to_vec();
+            self.reconcile_agent_filter();
         }
         let incoming: Vec<SessionRow> = list
             .sessions
@@ -696,8 +720,10 @@ impl SessionListStore {
         if !self.load.accepts(token) || self.host_id != host_id {
             return;
         }
-        if self.agents != agents {
-            self.agents = agents.to_vec();
+        let catalog_changed = self.agents != agents;
+        self.agents = agents.to_vec();
+        let filter_changed = self.reconcile_agent_filter();
+        if catalog_changed || filter_changed {
             self.bump();
         }
     }
@@ -715,6 +741,7 @@ impl SessionListStore {
             return;
         }
         self.agents = agents.to_vec();
+        self.reconcile_agent_filter();
         self.rows.clear();
         self.workspaces.clear();
         self.archived_count = 0;
@@ -943,6 +970,30 @@ impl SessionListStore {
         self.complete = false;
         self.loading_more = false;
         self.more.invalidate();
+    }
+
+    /// Drop an Agent filter whose Agent is present in the catalog as disabled.
+    ///
+    /// Disabled Agents disappear from the chip row, so retaining their id as
+    /// an invisible filter would make every reload ask for an ineligible Agent
+    /// with no user-visible way to clear it. An explicit filter naming an id
+    /// absent from the catalog stays intact so callers still observe a
+    /// filtered-empty projection.
+    fn reconcile_agent_filter(&mut self) -> bool {
+        let Some(selected) = self.agent_filter.as_deref() else {
+            return false;
+        };
+        let disabled = self
+            .agents
+            .iter()
+            .any(|agent| agent.agent_id == selected && !agent_is_enabled(agent));
+        if !disabled {
+            return false;
+        }
+        self.agent_filter = None;
+        self.reset_page();
+        self.recompute_local_summaries();
+        true
     }
 
     fn remember_rows(&mut self, rows: &[SessionRow]) {
@@ -2359,6 +2410,128 @@ mod tests {
         assert_eq!(failed.display_state, SessionListDisplayState::Failed);
         assert_eq!(failed.empty_reason, None);
         assert_eq!(failed.agents, disabled);
+    }
+
+    #[test]
+    fn disabling_the_filtered_agent_clears_the_hidden_filter() {
+        use crate::app_state::snapshot::AgentAvailability;
+
+        let mut store = SessionListStore::default();
+        let token = store.begin_load("host");
+        let mut row = summary("s1", "/work/one", 10, false);
+        row.instance_id = "agent-1".into();
+        store.apply_page(
+            token,
+            "host",
+            &list(vec![row], "remote", true),
+            &HashMap::new(),
+            &[
+                agent("agent-1", "Agent one", true),
+                agent("agent-2", "Agent two", true),
+            ],
+            false,
+        );
+        assert!(store.set_agent_filter(Some("agent-1")));
+        assert_eq!(
+            store.page_request("host").instance_id.as_deref(),
+            Some("agent-1")
+        );
+
+        let token = store.begin_load("host");
+        let mut disabled = agent("agent-1", "Agent one", false);
+        disabled.availability = AgentAvailability::Disabled;
+        store.apply_agents(
+            token,
+            "host",
+            &[disabled, agent("agent-2", "Agent two", true)],
+        );
+
+        let snapshot = store.snapshot();
+        assert_eq!(
+            snapshot.agent_filter, None,
+            "a filter for an Agent that is no longer enabled must not stay hidden"
+        );
+        assert_eq!(
+            store.page_request("host").instance_id,
+            None,
+            "the next reload must query the remaining enabled Agents"
+        );
+        assert!(
+            snapshot.agent_chips.is_empty(),
+            "one enabled Agent no longer needs the multi-Agent chip row"
+        );
+    }
+
+    #[test]
+    fn explicit_unknown_agent_filter_stays_active_and_projects_filtered_empty() {
+        let mut store = SessionListStore::default();
+        let token = store.begin_load("host");
+        store.apply_page(
+            token,
+            "host",
+            &list(vec![summary("s1", "/work/one", 10, false)], "remote", true),
+            &HashMap::new(),
+            &[agent("agent-1", "Agent one", true)],
+            false,
+        );
+        assert!(store.set_agent_filter(Some("agent-missing")));
+
+        let token = store.begin_load("host");
+        store.apply_page(
+            token,
+            "host",
+            &list(vec![], "remote", true),
+            &HashMap::new(),
+            &[agent("agent-1", "Agent one", true)],
+            false,
+        );
+
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.agent_filter.as_deref(), Some("agent-missing"));
+        assert_eq!(
+            snapshot.empty_reason,
+            Some(crate::app_state::snapshot::SessionListEmptyReason::Filtered)
+        );
+    }
+
+    #[test]
+    fn disabled_agent_is_not_a_create_or_recent_workspace_target() {
+        use crate::app_state::snapshot::AgentAvailability;
+
+        let mut store = SessionListStore::default();
+        let token = store.begin_load("host");
+        let mut retired = agent("retired", "Retired", false);
+        retired.availability = AgentAvailability::Disabled;
+        let active = agent("active", "Active", true);
+        let mut page = list(vec![], "remote", true);
+        page.workspaces = vec![
+            workspace("/work/retired", "retired"),
+            workspace("/work/active", "active"),
+        ];
+        store.apply_page(
+            token,
+            "host",
+            &page,
+            &HashMap::new(),
+            &[retired, active],
+            false,
+        );
+        store.apply_create_preference("host", Some(("retired", "/work/retired")));
+
+        assert_eq!(
+            store.resolve_agent_id(None).as_deref(),
+            Some("active"),
+            "the single enabled Agent is the attribution target even with disabled metadata rows"
+        );
+        let snapshot = store.snapshot();
+        assert_ne!(snapshot.create_agent_id.as_deref(), Some("retired"));
+        assert!(
+            snapshot
+                .recent_workspaces
+                .iter()
+                .all(|variant| variant.agent_id.as_deref() != Some("retired")),
+            "recent-workspace variants follow enabled Agents only"
+        );
     }
 
     #[test]

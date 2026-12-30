@@ -445,7 +445,7 @@ impl CodexConnection {
                 if let Ok(params) =
                     serde_json::from_value::<ThreadStartedParams>(notification.params)
                 {
-                    let summary = self.summarize(&params.thread);
+                    let summary = self.summarize(&params.thread).await;
                     self.cache_thread(&params.thread, summary.clone()).await;
                     self.publish(SourceEvent::SessionUpserted(summary));
                 }
@@ -702,7 +702,22 @@ impl CodexConnection {
         }
     }
 
-    fn summarize(&self, thread: &NativeThread) -> SessionSummary {
+    async fn pending_confirmation(&self, session: &NativeSessionId) -> bool {
+        let now = now_unix_ms();
+        let pending = self.state.approvals.snapshot(Some(session)).await;
+        if pending
+            .iter()
+            .any(|request| request.expires_at_unix_ms == 0 || request.expires_at_unix_ms > now)
+        {
+            return true;
+        }
+        let questions = self.state.questions.snapshot(Some(session)).await;
+        questions
+            .iter()
+            .any(|request| request.expires_at_unix_ms == 0 || request.expires_at_unix_ms > now)
+    }
+
+    async fn summarize(&self, thread: &NativeThread) -> SessionSummary {
         // An isolated managed root proves instance membership. A shared store
         // proves store-level visibility only: exposing the wider store needs an
         // explicit owner choice, and a mutation needs a target this exact
@@ -737,6 +752,9 @@ impl CodexConnection {
                 }
             }
         };
+        let needs_confirmation = self
+            .pending_confirmation(&NativeSessionId(thread.id.clone()))
+            .await;
         SessionSummary {
             native_id: NativeSessionId(thread.id.clone()),
             title: thread_title(thread),
@@ -751,7 +769,7 @@ impl CodexConnection {
             running: matches!(thread.status, crate::protocol::ThreadStatus::Active { .. }),
             queued_prompts: 0,
             archived: false,
-            needs_confirmation: false,
+            needs_confirmation,
         }
     }
 
@@ -770,6 +788,13 @@ impl CodexConnection {
             });
         entry.summary = summary;
         entry.status = thread.status.wire_name().to_string();
+        if !matches!(thread.status, crate::protocol::ThreadStatus::Active { .. }) {
+            // A list/resume/status read is authoritative evidence that the
+            // thread is no longer running. A completion notification can be
+            // missed, so retaining the old turn id here would reject every
+            // later send as Busy even though the native thread is idle.
+            entry.active_turn = None;
+        }
     }
 
     async fn loaded_unindexed_sessions(&self) -> Result<Vec<SessionSummary>, AdapterError> {
@@ -860,7 +885,7 @@ impl CodexConnection {
                 "loaded thread read returned another thread".into(),
             ));
         }
-        let summary = self.summarize(&read.thread);
+        let summary = self.summarize(&read.thread).await;
         self.cache_thread(&read.thread, summary.clone()).await;
         Ok(Some(summary))
     }
@@ -905,7 +930,7 @@ impl CodexConnection {
             Ok(value) => {
                 let resume: ThreadMutationResult = serde_json::from_value(value)
                     .map_err(|error| AdapterError::Protocol(error.to_string()))?;
-                let summary = self.summarize(&resume.thread);
+                let summary = self.summarize(&resume.thread).await;
                 self.cache_thread(&resume.thread, summary).await;
                 self.cache_selection(
                     thread,
@@ -1079,7 +1104,7 @@ impl crate::AgentConnection for CodexConnection {
             .map_err(|error| AdapterError::Protocol(error.to_string()))?;
         let mut sessions = Vec::with_capacity(page.data.len());
         for thread in &page.data {
-            let summary = self.summarize(thread);
+            let summary = self.summarize(thread).await;
             self.cache_thread(thread, summary.clone()).await;
             sessions.push(summary);
         }
@@ -1305,7 +1330,7 @@ impl crate::AgentConnection for CodexConnection {
                     .write()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .insert(start.thread.id.clone());
-                let summary = self.summarize(&start.thread);
+                let summary = self.summarize(&start.thread).await;
                 let title = summary.title.clone();
                 self.cache_thread(&start.thread, summary).await;
                 self.cache_selection(&start.thread.id, Some(start.model), start.reasoning_effort)
@@ -1537,12 +1562,10 @@ impl crate::AgentConnection for CodexConnection {
                         if method_name == method::TURN_START {
                             let response: TurnStartResult = serde_json::from_value(value)
                                 .map_err(|error| AdapterError::Protocol(error.to_string()))?;
-                            self.cache_active_turn(&session.0, &response.turn.id).await;
                             Ok(ExecutionOutcome::Confirmed(Receipt::new(response.turn.id)))
                         } else {
                             let response: TurnSteerResult = serde_json::from_value(value)
                                 .map_err(|error| AdapterError::Protocol(error.to_string()))?;
-                            self.cache_active_turn(&session.0, &response.turn_id).await;
                             Ok(ExecutionOutcome::Confirmed(Receipt::new(response.turn_id)))
                         }
                     }
@@ -1666,7 +1689,7 @@ impl crate::AgentConnection for CodexConnection {
                             .write()
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
                             .insert(response.thread.id.clone());
-                        let summary = self.summarize(&response.thread);
+                        let summary = self.summarize(&response.thread).await;
                         self.cache_thread(&response.thread, summary.clone()).await;
                         self.cache_selection(
                             &response.thread.id,

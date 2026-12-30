@@ -301,6 +301,27 @@ struct StandalonePairingFlowTests {
         )
     }
 
+    @Test("temporary session teardown releases its controller while the session is still referenced")
+    func teardownReleasesTemporaryBridgeBeforeActivationSwitch() async throws {
+        let (runtime, directory) = try await makeCloudRuntime()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        #expect(await runtime.beginStandalonePairingFlow() == nil)
+        let session = try #require(runtime.standaloneFlowSession)
+        weak var temporaryBridge = session.bridge
+        #expect(temporaryBridge != nil)
+
+        // commitTemporaryStandalonePairing awaits teardown and then switches to
+        // the new active bridge while its local `session` is still alive.
+        await session.teardown()
+
+        let released = await waitUntil { temporaryBridge == nil }
+        #expect(
+            released,
+            "teardown must release the model's strong bridge before the new activation opens the same instance directory"
+        )
+        await runtime.cancelStandalonePairingFlow()
+    }
+
     @Test("a deep link in Cloud enters the same container and cancels back to Cloud")
     func deepLinkEntersAndCancelsBackToCloud() async throws {
         let (runtime, directory) = try await makeCloudRuntime()

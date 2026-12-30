@@ -1425,10 +1425,11 @@ impl AccountClient {
         struct Status {
             state: String,
         }
+        let credential = self.access().await?;
         let response = self
             .http
             .post(self.endpoint(&format!("clients/{client_id}/keys"))?)
-            .bearer_auth(self.access().await?)
+            .bearer_auth(&credential)
             .json(&serde_json::json!({
                 "operationId": operation_id,
                 "deviceIdentityKey": URL_SAFE_NO_PAD.encode(public_key),
@@ -1436,6 +1437,11 @@ impl AccountClient {
             .send()
             .await
             .map_err(request_error)?;
+        // Rotation follows the same native authentication boundary as every
+        // other App-session route: a 401 means this credential is dead, so
+        // discard it before returning reauthentication-required. The caller's
+        // pending rotation record stays persisted for replay after sign-in.
+        let response = self.check_active(response, &credential).await?;
         let status: Status = decode_scoped(response).await?;
         Ok(status.state)
     }

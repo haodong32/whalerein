@@ -450,9 +450,7 @@ func retryableReserveFailure(err error) bool {
 // releaseReserveSignature retries the release on an independent context so a
 // cancelled request can still free its own signature for the retry.
 func (s *Service) releaseReserveSignature(ctx context.Context, req ReserveRequest) {
-	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	if err := s.auth.ReleaseRelaySignature(releaseCtx, auth.RelayAuthReserve, reserveFields(req), req.Signature); err != nil {
+	if err := s.releaseRelaySignature(ctx, auth.RelayAuthReserve, reserveFields(req), req.Signature); err != nil {
 		if s.observation != nil {
 			s.observeRelay(relayScope(req.HostID, req.DeviceID), relayRequestID(req.RequestID, ""), "",
 				observation.RelayReserve, observation.OutcomeError, 0)

@@ -872,9 +872,9 @@ impl SessionManagementStore {
         self.session_model_fence.begin()
     }
 
-    pub(crate) fn apply_session_model(&mut self, token: OpToken, model: SessionModel) {
+    pub(crate) fn apply_session_model(&mut self, token: OpToken, model: SessionModel) -> bool {
         if !self.session_model_fence.accepts(token) {
-            return;
+            return false;
         }
         if !self.scope.host_id.is_empty() && !self.scope.session_id.is_empty() {
             self.cached_session_models.insert(
@@ -886,6 +886,7 @@ impl SessionManagementStore {
         self.session_model_status = LoadStatus::Ready;
         self.session_model_error = None;
         self.bump();
+        true
     }
 
     /// Seed the passive session model directly for offline scenario fixtures.
@@ -1090,9 +1091,13 @@ impl SessionManagementStore {
         self.inspection_model_fence.begin()
     }
 
-    pub(crate) fn apply_inspection_session_model(&mut self, token: OpToken, model: SessionModel) {
+    pub(crate) fn apply_inspection_session_model(
+        &mut self,
+        token: OpToken,
+        model: SessionModel,
+    ) -> bool {
         if !self.inspection_model_fence.accepts(token) {
-            return;
+            return false;
         }
         if let Some(target) = &self.inspection_target {
             if !target.host_id.is_empty() && !target.session_id.is_empty() {
@@ -1106,6 +1111,7 @@ impl SessionManagementStore {
         self.inspection_model_status = LoadStatus::Ready;
         self.inspection_model_error = None;
         self.bump();
+        true
     }
 
     pub(crate) fn fail_inspection_session_model(&mut self, token: OpToken, error: AppError) {

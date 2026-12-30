@@ -1619,6 +1619,52 @@ fn recent_workspaces_table() {
 }
 
 #[test]
+fn disabled_agents_are_not_create_targets_or_project_variants() {
+    use crate::app_state::snapshot::AgentAvailability;
+
+    let mut retired = agent_with("retired", false, 0);
+    retired.availability = AgentAvailability::Disabled;
+    let active = agent_with("active", true, 0);
+    let other = agent_with("other", true, 0);
+    let agents = [retired.clone(), active, other];
+
+    let seed = resolve_create_seed(Some(("retired", "/work/retired")), &agents, None);
+    assert_eq!(
+        seed.agent_id, None,
+        "a remembered Agent that is disabled must not seed a create request"
+    );
+
+    let workspaces = [
+        section_workspace("/work/retired", "retired"),
+        section_workspace("/work/active", "active"),
+        section_workspace("/work/other", "other"),
+    ];
+    let variants = project_recent_workspaces(&workspaces, &agents);
+    assert_eq!(
+        variants
+            .iter()
+            .map(|variant| variant.agent_id.as_deref())
+            .collect::<Vec<_>>(),
+        vec![None, Some("active"), Some("other")],
+        "only enabled Agents get a recent-workspace ordering"
+    );
+
+    let sections = project_project_sections(&workspaces, &agents, true, None);
+    assert!(
+        sections.iter().all(|section| section.id != "retired"),
+        "a disabled Agent must not own a project section"
+    );
+    assert_eq!(
+        sections
+            .iter()
+            .flat_map(|section| section.projects.iter())
+            .count(),
+        3,
+        "workspaces belonging only to a disabled Agent remain reachable under Other"
+    );
+}
+
+#[test]
 fn connection_presentation_table() {
     use crate::app_state::snapshot::HostConnectionState as State;
     use crate::app_state::snapshot::SessionConnectionPresentation as Badge;

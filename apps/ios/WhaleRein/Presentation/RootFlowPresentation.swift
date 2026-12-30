@@ -38,6 +38,7 @@ struct RootFlowPresentation {
     }
 
     func presentCreateSheet(hostId: String) {
+        app.presentation.invalidateForkPresentation()
         app.presentation.createHostId = hostId
         app.presentation.showsCreate = true
     }
@@ -74,6 +75,7 @@ struct RootFlowPresentation {
     }
 
     func showDetails(hostId: String, sessionId: String) {
+        app.presentation.invalidateForkPresentation()
         app.presentation.management = .details(hostId: hostId, sessionId: sessionId)
     }
 
@@ -98,6 +100,7 @@ struct RootFlowPresentation {
     }
 
     func openSettings() {
+        app.presentation.invalidateForkPresentation()
         app.router.present(.settings)
     }
 

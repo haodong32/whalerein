@@ -158,7 +158,7 @@ struct SessionListView: View {
                 hasHost: host != nil,
                 hostName: host?.displayName,
                 hostPresentation: hostPresentation,
-                agents: bridge.sessionAgents,
+                agents: host.map { bridge.sessionAgents(forHost: $0.hostId) } ?? [],
                 chips: bridge.sessionAgentChips,
                 showsAgentChips: bridge.isMultiAgent
                     && effectiveDisplayState == .content

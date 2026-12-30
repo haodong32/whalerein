@@ -380,6 +380,11 @@
         <Button variant="secondary" onclick={closeWindow}>Close window</Button>
       </div>
     {:else}
+      <!-- A device waiting for approval is the only actionable state in this
+           window. Surface its request first so a new approval never appears
+           silently below the invitation card on the compact pairing window. -->
+      <PairingRequests {requests} {onDecision} />
+
       {#if pairing}
         <Card
           title="Hub identity"
@@ -430,8 +435,6 @@
             </div>
           </div>
         </Card>
-
-        <PairingRequests {requests} {onDecision} />
 
         <div class="state-actions">
           <Button variant="danger-ghost" disabled={cancelBusy} onclick={confirmCancel}>

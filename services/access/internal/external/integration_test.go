@@ -812,11 +812,23 @@ func TestLostCredentialReplacementResponseNeverMintsASecondCredential(t *testing
 	if code != http.StatusOK {
 		t.Fatalf("replacement failed: %d %s", code, payload)
 	}
+	var issued struct {
+		CredentialIssued bool   `json:"credentialIssued"`
+		OperationID      string `json:"operationId"`
+	}
+	if err := json.Unmarshal(payload, &issued); err != nil {
+		t.Fatal(err)
+	}
+	if !issued.CredentialIssued || issued.OperationID == "" {
+		t.Fatalf("first issuance must identify its delivered credential and operation: %s", payload)
+	}
 
 	// The client lost this response and retries the exact same proof.
 	code, payload = h.do(t, http.MethodPost, "/v1/enrollments/hosts/host-1/credential", body, headers)
 	var retry struct {
-		Credential struct {
+		CredentialIssued bool   `json:"credentialIssued"`
+		OperationID      string `json:"operationId"`
+		Credential       struct {
 			Password string `json:"password"`
 		} `json:"credential"`
 	}
@@ -826,6 +838,9 @@ func TestLostCredentialReplacementResponseNeverMintsASecondCredential(t *testing
 	}
 	if code == http.StatusOK {
 		// Credential-free receipt is the intended replay answer.
+		if retry.CredentialIssued || retry.OperationID != issued.OperationID {
+			t.Fatalf("replay must be marked as not issued for the original operation: %s", payload)
+		}
 	} else if code != http.StatusConflict && code != http.StatusUnauthorized && code != http.StatusForbidden {
 		t.Fatalf("unexpected lost-response retry status: %d %s", code, payload)
 	}

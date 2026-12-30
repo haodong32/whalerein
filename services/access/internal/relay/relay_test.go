@@ -935,11 +935,12 @@ func (f *fakeAuth) AuthenticateRelayRequest(_ context.Context, purpose string, f
 }
 
 type fakeStore struct {
-	command  store.Request
-	objects  map[string]store.PayloadObject
-	grant    store.AdmissionGrant
-	grantErr error
-	fences   map[string]int64
+	command      store.Request
+	objects      map[string]store.PayloadObject
+	grant        store.AdmissionGrant
+	grantErr     error
+	fences       map[string]int64
+	bumpFenceErr error
 }
 
 func (f *fakeStore) fenceKey(hostID, scope string) string { return hostID + "\x00" + scope }
@@ -952,6 +953,9 @@ func (f *fakeStore) AttachmentFenceGeneration(_ context.Context, hostID, scope s
 }
 
 func (f *fakeStore) BumpAttachmentFence(_ context.Context, hostID, scope string, _ time.Time, _ int) (int64, error) {
+	if f.bumpFenceErr != nil {
+		return 0, f.bumpFenceErr
+	}
 	if f.fences == nil {
 		f.fences = map[string]int64{}
 	}

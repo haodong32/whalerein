@@ -182,45 +182,59 @@ struct ProjectSessionsView: View {
             projectEmptyState
         case .filteredEmpty:
             filteredEmptyState
+        case .noEnabledAgents:
+            noEnabledAgentsState
         case .archivedOnly:
             archivedOnlyState
         }
     }
 
-    private var projectEmptyState: some View {
+    private var noEnabledAgentsState: some View {
         ContentUnavailableView {
-            Label(L10nKey.sessionsProjectEmpty.key, systemImage: "folder")
+            Label { Text(L10nKey.sessionsNoAgentsTitle.key) } icon: { WhaleReinMarkView(size: 48) }
         } description: {
-            Text(verbatim: project.cwd)
+            Text(L10nKey.sessionsNoAgentsDetail.key)
         } actions: {
-            Button(L10nKey.commonRetry.key) { Task { await reload() } }
-                .buttonStyle(.borderedProminent)
+            Button(L10n.commonRetry.key) { Task { await reload() } }.buttonStyle(.borderedProminent)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .accessibilityIdentifier("project.empty")
+        .accessibilityIdentifier("project.noEnabledAgents")
     }
 
-    /// The app switched to another computer while this fixed-Host drill-down
-    /// stayed on screen. Retry re-scopes Core to this project's Host instead of
-    /// spinning forever; the navigation bar still offers Back.
-    private var staleScopeState: some View {
+    private var projectEmptyState: some View {
+        overlayCard(id: "project.empty", title: L10nKey.sessionsProjectEmpty.key, systemImage: "folder", description: Text(verbatim: project.cwd)) {
+            Button(L10nKey.commonRetry.key) { Task { await reload() } }.buttonStyle(.borderedProminent)
+        }
+    }
+
+    private func overlayCard<Actions: View>(
+        id: String,
+        title: LocalizedStringKey,
+        systemImage: String,
+        description: Text? = nil,
+        @ViewBuilder actions: () -> Actions
+    ) -> some View {
         ContentUnavailableView {
-            Label(L10nKey.sessionsProjectStale.key, systemImage: "desktopcomputer")
+            Label(title, systemImage: systemImage)
         } description: {
-            Text(verbatim: project.cwd)
+            if let description { description }
         } actions: {
+            actions()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityIdentifier(id)
+    }
+
+    private var staleScopeState: some View {
+        overlayCard(id: "project.stale", title: L10nKey.sessionsProjectStale.key, systemImage: "desktopcomputer", description: Text(verbatim: project.cwd)) {
             Button(L10n.commonRetry.key) { Task { await activate() } }
                 .buttonStyle(.borderedProminent)
                 .accessibilityIdentifier("project.stale.retry")
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .accessibilityIdentifier("project.stale")
     }
 
     private var filteredEmptyState: some View {
-        ContentUnavailableView {
-            Label(L10nKey.sessionsFilteredEmpty.key, systemImage: "line.3.horizontal.decrease.circle")
-        } actions: {
+        overlayCard(id: "project.filteredEmpty", title: L10nKey.sessionsFilteredEmpty.key, systemImage: "line.3.horizontal.decrease.circle") {
             Button(L10nKey.sessionsClearFilters.key) {
                 Task {
                     await bridge.setSessionAgentFilter(nil)
@@ -230,38 +244,21 @@ struct ProjectSessionsView: View {
             .buttonStyle(.borderedProminent)
             .accessibilityIdentifier("project.clearFilters")
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .accessibilityIdentifier("project.filteredEmpty")
     }
 
-    /// Every matching session is archived and archived rows are hidden.
     private var archivedOnlyState: some View {
-        ContentUnavailableView {
-            Label(L10nKey.sessionsArchivedOnly.key, systemImage: "archivebox")
-        } actions: {
-            Button(L10nKey.sessionsShowArchived.key) {
-                bridge.setShowsArchived(true)
-            }
-            .buttonStyle(.borderedProminent)
-            .accessibilityIdentifier("project.archivedOnly.showArchived")
+        overlayCard(id: "project.archivedOnly", title: L10nKey.sessionsArchivedOnly.key, systemImage: "archivebox") {
+            Button(L10nKey.sessionsShowArchived.key) { bridge.setShowsArchived(true) }
+                .buttonStyle(.borderedProminent)
+                .accessibilityIdentifier("project.archivedOnly.showArchived")
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .accessibilityIdentifier("project.archivedOnly")
     }
 
     private var failureState: some View {
-        let code = bridge.sessionList?.error
-            .map { $0.code } ?? .internal
-        return ContentUnavailableView {
-            Label(L10nKey.commonError.key, systemImage: "exclamationmark.triangle")
-        } description: {
-            Text(L10nKey.errorKey(for: code).key)
-        } actions: {
-            Button(L10n.commonRetry.key) { Task { await reload() } }
-                .buttonStyle(.borderedProminent)
+        let code = bridge.sessionList?.error.map { $0.code } ?? .internal
+        return overlayCard(id: "project.failed", title: L10nKey.commonError.key, systemImage: "exclamationmark.triangle", description: Text(L10nKey.errorKey(for: code).key)) {
+            Button(L10n.commonRetry.key) { Task { await reload() } }.buttonStyle(.borderedProminent)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .accessibilityIdentifier("project.failed")
     }
 
     /// Apply this project's Core scope. One `LoadSessionsFor` sets the workspace

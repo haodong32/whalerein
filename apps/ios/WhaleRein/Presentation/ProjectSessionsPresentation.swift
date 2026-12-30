@@ -26,6 +26,8 @@ enum ProjectSessionsOverlay: Equatable {
     case projectEmpty
     /// No rows match the active Agent/filter scope.
     case filteredEmpty
+    /// The Host has sessions here but every Agent is disabled in Hub.
+    case noEnabledAgents
     /// Only archived sessions exist and archived rows are hidden.
     case archivedOnly
 }
@@ -77,7 +79,9 @@ extension ProjectSessionsView {
                 return .archivedOnly
             case .filtered:
                 return .filteredEmpty
-            case .noEnabledAgents, nil:
+            case .noEnabledAgents:
+                return .noEnabledAgents
+            case nil:
                 return .projectEmpty
             }
         case .content:
@@ -94,7 +98,7 @@ extension ProjectSessionsView {
             case .filtered:
                 return .filteredEmpty
             case .noEnabledAgents:
-                return .projectEmpty
+                return .noEnabledAgents
             case nil:
                 return filterActive ? .filteredEmpty : .content
             }

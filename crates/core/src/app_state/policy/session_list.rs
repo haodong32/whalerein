@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use crate::api::SessionSummary;
 use crate::app_state::snapshot::{
-    AttentionSessionTarget, HostConnectionState, HostRow, RecentWorkspacesView,
+    AgentAvailability, AttentionSessionTarget, HostConnectionState, HostRow, RecentWorkspacesView,
     SessionAgentChipView, SessionConnectionPresentation, SessionListAgentSummary,
     SessionListDisplayState, SessionListEmptyReason, SessionProjectSectionView, SessionRef,
     SessionRow, SessionStatus, WorkspaceSummaryView,
@@ -18,6 +18,12 @@ pub(crate) const PROJECTS_ALL_SECTION_ID: &str = "projects.all";
 pub(crate) const PROJECTS_OTHER_SECTION_ID: &str = "projects.other";
 /// Recent create-sheet workspaces Core projects per Agent ordering.
 pub(crate) const RECENT_WORKSPACE_LIMIT: usize = 8;
+
+/// Whether a Host catalog entry is an enabled Agent that routed operations
+/// may select. Disabled rows are metadata for the Agents status list only.
+pub(crate) fn agent_is_enabled(agent: &SessionListAgentSummary) -> bool {
+    agent.availability != AgentAvailability::Disabled
+}
 
 // ---------------------------------------------------------------------------
 // Session list projection
@@ -178,9 +184,7 @@ pub(crate) fn project_agent_chips(
 ) -> Vec<SessionAgentChipView> {
     let enabled: Vec<&SessionListAgentSummary> = agents
         .iter()
-        .filter(|agent| {
-            agent.availability != crate::app_state::snapshot::AgentAvailability::Disabled
-        })
+        .filter(|agent| agent_is_enabled(agent))
         .collect();
     if !is_multi_agent || enabled.is_empty() {
         return Vec::new();
@@ -219,14 +223,18 @@ pub(crate) fn project_project_sections(
     is_multi_agent: bool,
     agent_filter: Option<&str>,
 ) -> Vec<SessionProjectSectionView> {
-    if !is_multi_agent || agent_filter.is_some() || agents.is_empty() {
+    let enabled_agents: Vec<&SessionListAgentSummary> = agents
+        .iter()
+        .filter(|agent| agent_is_enabled(agent))
+        .collect();
+    if !is_multi_agent || agent_filter.is_some() || enabled_agents.is_empty() {
         return vec![SessionProjectSectionView {
             id: PROJECTS_ALL_SECTION_ID.to_owned(),
             agent: None,
             projects: workspaces.to_vec(),
         }];
     }
-    let mut sections: Vec<SessionProjectSectionView> = agents
+    let mut sections: Vec<SessionProjectSectionView> = enabled_agents
         .iter()
         .filter_map(|agent| {
             let projects: Vec<WorkspaceSummaryView> = workspaces
@@ -236,12 +244,15 @@ pub(crate) fn project_project_sections(
                 .collect();
             (!projects.is_empty()).then(|| SessionProjectSectionView {
                 id: agent.agent_id.clone(),
-                agent: Some(agent.clone()),
+                agent: Some((*agent).clone()),
                 projects,
             })
         })
         .collect();
-    let known: HashSet<&str> = agents.iter().map(|agent| agent.agent_id.as_str()).collect();
+    let known: HashSet<&str> = enabled_agents
+        .iter()
+        .map(|agent| agent.agent_id.as_str())
+        .collect();
     let remaining: Vec<WorkspaceSummaryView> = workspaces
         .iter()
         .filter(|workspace| !known.contains(workspace.instance_id.as_str()))
@@ -292,10 +303,15 @@ pub(crate) fn project_recent_workspaces(
     workspaces: &[WorkspaceSummaryView],
     agents: &[SessionListAgentSummary],
 ) -> Vec<RecentWorkspacesView> {
-    let mut agent_ids: Vec<&str> = agents.iter().map(|agent| agent.agent_id.as_str()).collect();
+    let mut agent_ids: Vec<&str> = agents
+        .iter()
+        .filter(|agent| agent_is_enabled(agent))
+        .map(|agent| agent.agent_id.as_str())
+        .collect();
     for workspace in workspaces {
         let instance_id = workspace.instance_id.as_str();
-        if !instance_id.is_empty() && !agent_ids.contains(&instance_id) {
+        let known = agents.iter().any(|agent| agent.agent_id == instance_id);
+        if !instance_id.is_empty() && !known && !agent_ids.contains(&instance_id) {
             agent_ids.push(instance_id);
         }
     }
@@ -676,7 +692,10 @@ pub(crate) fn resolve_create_seed(
     let agent_id = remembered
         .map(|(agent, _)| agent)
         .filter(|agent| {
-            !agent.is_empty() && agents.iter().any(|row| row.agent_id.as_str() == *agent)
+            !agent.is_empty()
+                && agents
+                    .iter()
+                    .any(|row| row.agent_id.as_str() == *agent && agent_is_enabled(row))
         })
         .map(str::to_owned);
     let cwd = remembered

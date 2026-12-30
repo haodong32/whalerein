@@ -232,6 +232,7 @@ func TestCredentialReplacementReturnsTheCredentialOnlyOnce(t *testing.T) {
 			Username: "host:host-1", Password: "new-secret",
 			NodeID: "node-1", Incarnation: "incarnation-1", AuthorityPublicKey: []byte{1, 2, 3},
 		},
+		OperationID: "op-recover-1", CredentialIssued: true,
 		State: "enrollment_ready", Revision: "2",
 	}}
 	server := newExternalFixture(t, fake)
@@ -268,8 +269,10 @@ func TestCredentialReplacementReturnsTheCredentialOnlyOnce(t *testing.T) {
 			Incarnation        string `json:"incarnation"`
 			AuthorityPublicKey string `json:"authorityPublicKey"`
 		} `json:"credential"`
-		State    string `json:"state"`
-		Revision string `json:"revision"`
+		CredentialIssued bool   `json:"credentialIssued"`
+		OperationID      string `json:"operationId"`
+		State            string `json:"state"`
+		Revision         string `json:"revision"`
 	}
 	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
 		t.Fatal(err)
@@ -284,6 +287,9 @@ func TestCredentialReplacementReturnsTheCredentialOnlyOnce(t *testing.T) {
 	}
 	if response.State != "enrollment_ready" || response.Revision != "2" {
 		t.Fatalf("unexpected replacement metadata %+v", response)
+	}
+	if !response.CredentialIssued || response.OperationID != "op-recover-1" {
+		t.Fatalf("response must identify an issued credential and its operation: %+v", response)
 	}
 	if fake.lastAuthorization.GetAuthorizationId() != "auth-recover-1" {
 		t.Fatalf("the authorization was not passed through: %+v", fake.lastAuthorization)
