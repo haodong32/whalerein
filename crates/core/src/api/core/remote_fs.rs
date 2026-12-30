@@ -158,11 +158,22 @@ impl Core {
         }
     }
 
-    /// Read the optional remote filesystem capabilities of the Agent owning one
-    /// Host.
+    /// Read the Host-level remote filesystem capabilities.
+    ///
+    /// `remote_fs_browse` and `remote_fs_mkdir` are served by the Host itself
+    /// rather than a specific Agent, so on a multi-Agent Host (e.g. DSH +
+    /// OpenCode) any eligible Agent suffices for the `GetHostCapabilities`
+    /// query.
     pub async fn remote_fs_capabilities(&self, host_id: &str) -> CoreResult<RemoteFsCapabilities> {
-        let agent_id = self.required_agent(host_id, None).await?;
-        let capabilities = self.agent_capabilities(host_id, &agent_id).await?;
+        let catalog = self.list_sources(host_id).await?;
+        let agent_id = catalog
+            .instances
+            .iter()
+            .find(|instance| instance.eligible())
+            .or_else(|| catalog.instances.first())
+            .map(|instance| instance.agent_id.as_str())
+            .unwrap_or("");
+        let capabilities = self.agent_capabilities(host_id, agent_id).await?;
         Ok(RemoteFsCapabilities::from(&capabilities))
     }
 }
