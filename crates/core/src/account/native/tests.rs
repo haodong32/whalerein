@@ -3575,3 +3575,92 @@ fn regional_permission_and_session_zeroize_on_drop() {
     assert_zeroize_on_drop::<RegionalPermission>();
     assert_zeroize_on_drop::<RegionalSession>();
 }
+
+#[tokio::test]
+async fn regional_permission_syncs_session_expires_at_and_recovers_stale_local_expiry() {
+    let extended_via_permit = unix_now() + 7200;
+    let extended_via_me = unix_now() + 14400;
+    let directory = tempfile::tempdir().unwrap();
+    let (instance, secrets, _) = native_test_instance(directory.path());
+    let expected_issuer = instance
+        .cloud
+        .as_ref()
+        .unwrap()
+        .definition
+        .issuer
+        .clone()
+        .unwrap();
+    let server = MockServer::start(Arc::new(move |request| match request.path.as_str() {
+        "/api/v1/client/me" => MockResponse::json(
+            200,
+            &json!({
+                "state": "active",
+                "sessionId": "fixture-session",
+                "expiresAt": extended_via_me,
+                "account": {
+                    "id": "account",
+                    "email": "owner@example.test",
+                    "issuer": expected_issuer,
+                    "subject": "subject"
+                },
+                "workspace": {"id": "workspace"}
+            }),
+        ),
+        "/api/v1/client/session/permission/challenge" => MockResponse::json(
+            200,
+            &json!({
+                "challengeId": "challenge-sliding",
+                "nonce": URL_SAFE_NO_PAD.encode([7u8; 32]),
+                "expiresAt": unix_now() + 60
+            }),
+        ),
+        "/api/v1/client/session/permission" => MockResponse::json(
+            200,
+            &json!({
+                "region": "us-west",
+                "accessOrigin": "https://access.fixture.test",
+                "expiresAt": unix_now() + 300,
+                "sessionExpiresAt": extended_via_permit,
+                "revision": 1,
+                "permit": "permit-sliding"
+            }),
+        ),
+        _ => MockResponse::empty(404),
+    }))
+    .await;
+
+    let client = native_test_client(&instance, &secrets, &server, true).await;
+    let identity = DeviceIdentity {
+        device_id: "device-sliding".into(),
+        key: crate::security::StaticIdentity::generate(),
+    };
+    let mut active = seed_session(&client, "fixture-session");
+    active.expires = unix_now() + 60;
+    client
+        .save(&AccountState {
+            active: Some(active),
+            ..AccountState::default()
+        })
+        .unwrap();
+
+    // Permit expiry (now+300) exceeds old local expiry (now+60), but
+    // sessionExpiresAt (now+7200) updates local expires before validation.
+    let regional = client.regional_session(&identity).await.unwrap();
+    assert_eq!(regional.permission().unwrap().permit, "permit-sliding");
+    assert_eq!(
+        load_state(&secrets).unwrap().active.unwrap().expires,
+        extended_via_permit
+    );
+
+    // Simulate a locally expired session (e.g. device slept past cached
+    // expires); regional_session recovers via `/me` and persists extended_via_me.
+    let mut state = load_state(&secrets).unwrap();
+    state.active.as_mut().unwrap().expires = unix_now().saturating_sub(10);
+    client.save(&state).unwrap();
+    let regional = client.regional_session(&identity).await.unwrap();
+    assert_eq!(regional.permission().unwrap().permit, "permit-sliding");
+    assert_eq!(
+        load_state(&secrets).unwrap().active.unwrap().expires,
+        extended_via_me
+    );
+}
