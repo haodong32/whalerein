@@ -1705,7 +1705,11 @@
                     "fork_session",
                     "open_attachment",
                     "list_sources",
-                    "get_runtime_snapshot"
+                    "get_runtime_snapshot",
+                    "list_directory",
+                    "search_workspace_files",
+                    "create_directory",
+                    "list_composer_commands"
                   ]
                 }
               },
@@ -1841,6 +1845,22 @@
                 "get_runtime_snapshot": {
                   "type": "GetRuntimeSnapshot",
                   "id": 360
+                },
+                "list_directory": {
+                  "type": "ListDirectory",
+                  "id": 380
+                },
+                "search_workspace_files": {
+                  "type": "SearchWorkspaceFiles",
+                  "id": 381
+                },
+                "create_directory": {
+                  "type": "CreateDirectory",
+                  "id": 382
+                },
+                "list_composer_commands": {
+                  "type": "ListComposerCommands",
+                  "id": 400
                 }
               },
               "reserved": [
@@ -1885,7 +1905,11 @@
                     "question_cancel_receipt",
                     "open_attachment_result",
                     "source_catalog",
-                    "runtime_snapshot"
+                    "runtime_snapshot",
+                    "directory_listing",
+                    "workspace_search_result",
+                    "create_directory_result",
+                    "composer_command_catalog"
                   ]
                 }
               },
@@ -1994,6 +2018,22 @@
                   "type": "RuntimeSnapshotView",
                   "id": 360
                 },
+                "directory_listing": {
+                  "type": "DirectoryListing",
+                  "id": 380
+                },
+                "workspace_search_result": {
+                  "type": "WorkspaceSearchResult",
+                  "id": 381
+                },
+                "create_directory_result": {
+                  "type": "CreateDirectoryResult",
+                  "id": 382
+                },
+                "composer_command_catalog": {
+                  "type": "ComposerCommandCatalog",
+                  "id": 400
+                },
                 "error_code": {
                   "type": "ErrorCode",
                   "id": 8
@@ -2041,6 +2081,22 @@
                 "session_fork": {
                   "type": "bool",
                   "id": 300
+                },
+                "remote_fs_browse": {
+                  "type": "bool",
+                  "id": 380
+                },
+                "remote_fs_mkdir": {
+                  "type": "bool",
+                  "id": 382
+                },
+                "composer_commands": {
+                  "type": "bool",
+                  "id": 400
+                },
+                "file_attachments": {
+                  "type": "bool",
+                  "id": 420
                 }
               }
             },
@@ -2987,6 +3043,21 @@
                   "rule": "repeated",
                   "type": "ImageInput",
                   "id": 4
+                },
+                "remote_refs": {
+                  "rule": "repeated",
+                  "type": "RemoteFileRef",
+                  "id": 5
+                },
+                "uploaded_files": {
+                  "rule": "repeated",
+                  "type": "UploadedFileRef",
+                  "id": 6
+                },
+                "inline_files": {
+                  "rule": "repeated",
+                  "type": "FileInput",
+                  "id": 7
                 }
               }
             },
@@ -3003,6 +3074,261 @@
                 "data": {
                   "type": "bytes",
                   "id": 3
+                }
+              }
+            },
+            "FileInput": {
+              "fields": {
+                "media_type": {
+                  "type": "string",
+                  "id": 1
+                },
+                "name": {
+                  "type": "string",
+                  "id": 2
+                },
+                "data": {
+                  "type": "bytes",
+                  "id": 3
+                }
+              }
+            },
+            "UploadedFileRef": {
+              "fields": {
+                "object": {
+                  "type": "AttachmentObject",
+                  "id": 1
+                },
+                "media_type": {
+                  "type": "string",
+                  "id": 2
+                },
+                "name": {
+                  "type": "string",
+                  "id": 3
+                }
+              }
+            },
+            "RemoteEntryKind": {
+              "values": {
+                "REMOTE_ENTRY_KIND_UNSPECIFIED": 0,
+                "REMOTE_ENTRY_KIND_DIRECTORY": 1,
+                "REMOTE_ENTRY_KIND_FILE": 2,
+                "REMOTE_ENTRY_KIND_IMAGE": 3
+              }
+            },
+            "RemoteFileRef": {
+              "fields": {
+                "path": {
+                  "type": "string",
+                  "id": 1
+                },
+                "kind": {
+                  "type": "RemoteEntryKind",
+                  "id": 2
+                }
+              }
+            },
+            "RemoteDirectoryFilter": {
+              "values": {
+                "REMOTE_DIRECTORY_FILTER_ALL": 0,
+                "REMOTE_DIRECTORY_FILTER_IMAGES": 1,
+                "REMOTE_DIRECTORY_FILTER_DIRECTORIES": 2
+              }
+            },
+            "RemoteFsEntry": {
+              "fields": {
+                "name": {
+                  "type": "string",
+                  "id": 1
+                },
+                "full_path": {
+                  "type": "string",
+                  "id": 2
+                },
+                "relative_path": {
+                  "type": "string",
+                  "id": 3
+                },
+                "kind": {
+                  "type": "RemoteEntryKind",
+                  "id": 4
+                },
+                "is_hidden": {
+                  "type": "bool",
+                  "id": 5
+                },
+                "size_bytes": {
+                  "type": "uint64",
+                  "id": 6
+                }
+              }
+            },
+            "ListDirectory": {
+              "fields": {
+                "path": {
+                  "type": "string",
+                  "id": 1
+                },
+                "include_hidden": {
+                  "type": "bool",
+                  "id": 2
+                },
+                "filter": {
+                  "type": "RemoteDirectoryFilter",
+                  "id": 3
+                },
+                "limit": {
+                  "type": "uint32",
+                  "id": 4
+                }
+              }
+            },
+            "DirectoryListing": {
+              "oneofs": {
+                "_parent_path": {
+                  "oneof": [
+                    "parent_path"
+                  ]
+                }
+              },
+              "fields": {
+                "canonical_path": {
+                  "type": "string",
+                  "id": 1
+                },
+                "home_path": {
+                  "type": "string",
+                  "id": 2
+                },
+                "parent_path": {
+                  "type": "string",
+                  "id": 3,
+                  "options": {
+                    "proto3_optional": true
+                  }
+                },
+                "entries": {
+                  "rule": "repeated",
+                  "type": "RemoteFsEntry",
+                  "id": 4
+                },
+                "total_count": {
+                  "type": "uint32",
+                  "id": 5
+                },
+                "truncated": {
+                  "type": "bool",
+                  "id": 6
+                }
+              }
+            },
+            "SearchWorkspaceFiles": {
+              "fields": {
+                "root_path": {
+                  "type": "string",
+                  "id": 1
+                },
+                "query": {
+                  "type": "string",
+                  "id": 2
+                },
+                "limit": {
+                  "type": "uint32",
+                  "id": 3
+                },
+                "include_hidden": {
+                  "type": "bool",
+                  "id": 4
+                }
+              }
+            },
+            "WorkspaceSearchResult": {
+              "fields": {
+                "canonical_root": {
+                  "type": "string",
+                  "id": 1
+                },
+                "entries": {
+                  "rule": "repeated",
+                  "type": "RemoteFsEntry",
+                  "id": 2
+                },
+                "truncated": {
+                  "type": "bool",
+                  "id": 3
+                }
+              }
+            },
+            "CreateDirectory": {
+              "fields": {
+                "parent_path": {
+                  "type": "string",
+                  "id": 1
+                },
+                "name": {
+                  "type": "string",
+                  "id": 2
+                }
+              }
+            },
+            "CreateDirectoryResult": {
+              "fields": {
+                "canonical_path": {
+                  "type": "string",
+                  "id": 1
+                }
+              }
+            },
+            "ComposerCommandKind": {
+              "values": {
+                "COMPOSER_COMMAND_KIND_UNSPECIFIED": 0,
+                "COMPOSER_COMMAND_KIND_COMMAND": 1,
+                "COMPOSER_COMMAND_KIND_SKILL": 2
+              }
+            },
+            "ComposerCommandEntry": {
+              "fields": {
+                "id": {
+                  "type": "string",
+                  "id": 1
+                },
+                "trigger_name": {
+                  "type": "string",
+                  "id": 2
+                },
+                "description": {
+                  "type": "string",
+                  "id": 3
+                },
+                "kind": {
+                  "type": "ComposerCommandKind",
+                  "id": 4
+                },
+                "instant": {
+                  "type": "bool",
+                  "id": 5
+                }
+              }
+            },
+            "ListComposerCommands": {
+              "fields": {
+                "agent_id": {
+                  "type": "string",
+                  "id": 1
+                },
+                "session_id": {
+                  "type": "string",
+                  "id": 2
+                }
+              }
+            },
+            "ComposerCommandCatalog": {
+              "fields": {
+                "entries": {
+                  "rule": "repeated",
+                  "type": "ComposerCommandEntry",
+                  "id": 1
                 }
               }
             },

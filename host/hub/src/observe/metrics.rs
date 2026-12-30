@@ -504,7 +504,9 @@ fn operation_index(kind: &OperationKind) -> usize {
         OperationKind::CreateSession => 2,
         OperationKind::ReadHistory => 3,
         OperationKind::ReadMessageReply => 4,
-        OperationKind::ReadState | OperationKind::ReadModel => 5,
+        OperationKind::ReadState
+        | OperationKind::ReadModel
+        | OperationKind::ListComposerCommands => 5,
         OperationKind::Watch => 6,
         OperationKind::Send => 7,
         OperationKind::Interrupt => 8,

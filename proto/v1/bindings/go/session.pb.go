@@ -135,6 +135,156 @@ func (QuestionPhase) EnumDescriptor() ([]byte, []int) {
 	return file_session_proto_rawDescGZIP(), []int{1}
 }
 
+type RemoteEntryKind int32
+
+const (
+	RemoteEntryKind_REMOTE_ENTRY_KIND_UNSPECIFIED RemoteEntryKind = 0
+	RemoteEntryKind_REMOTE_ENTRY_KIND_DIRECTORY   RemoteEntryKind = 1
+	RemoteEntryKind_REMOTE_ENTRY_KIND_FILE        RemoteEntryKind = 2
+	RemoteEntryKind_REMOTE_ENTRY_KIND_IMAGE       RemoteEntryKind = 3
+)
+
+// Enum value maps for RemoteEntryKind.
+var (
+	RemoteEntryKind_name = map[int32]string{
+		0: "REMOTE_ENTRY_KIND_UNSPECIFIED",
+		1: "REMOTE_ENTRY_KIND_DIRECTORY",
+		2: "REMOTE_ENTRY_KIND_FILE",
+		3: "REMOTE_ENTRY_KIND_IMAGE",
+	}
+	RemoteEntryKind_value = map[string]int32{
+		"REMOTE_ENTRY_KIND_UNSPECIFIED": 0,
+		"REMOTE_ENTRY_KIND_DIRECTORY":   1,
+		"REMOTE_ENTRY_KIND_FILE":        2,
+		"REMOTE_ENTRY_KIND_IMAGE":       3,
+	}
+)
+
+func (x RemoteEntryKind) Enum() *RemoteEntryKind {
+	p := new(RemoteEntryKind)
+	*p = x
+	return p
+}
+
+func (x RemoteEntryKind) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (RemoteEntryKind) Descriptor() protoreflect.EnumDescriptor {
+	return file_session_proto_enumTypes[2].Descriptor()
+}
+
+func (RemoteEntryKind) Type() protoreflect.EnumType {
+	return &file_session_proto_enumTypes[2]
+}
+
+func (x RemoteEntryKind) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use RemoteEntryKind.Descriptor instead.
+func (RemoteEntryKind) EnumDescriptor() ([]byte, []int) {
+	return file_session_proto_rawDescGZIP(), []int{2}
+}
+
+type RemoteDirectoryFilter int32
+
+const (
+	RemoteDirectoryFilter_REMOTE_DIRECTORY_FILTER_ALL         RemoteDirectoryFilter = 0
+	RemoteDirectoryFilter_REMOTE_DIRECTORY_FILTER_IMAGES      RemoteDirectoryFilter = 1
+	RemoteDirectoryFilter_REMOTE_DIRECTORY_FILTER_DIRECTORIES RemoteDirectoryFilter = 2
+)
+
+// Enum value maps for RemoteDirectoryFilter.
+var (
+	RemoteDirectoryFilter_name = map[int32]string{
+		0: "REMOTE_DIRECTORY_FILTER_ALL",
+		1: "REMOTE_DIRECTORY_FILTER_IMAGES",
+		2: "REMOTE_DIRECTORY_FILTER_DIRECTORIES",
+	}
+	RemoteDirectoryFilter_value = map[string]int32{
+		"REMOTE_DIRECTORY_FILTER_ALL":         0,
+		"REMOTE_DIRECTORY_FILTER_IMAGES":      1,
+		"REMOTE_DIRECTORY_FILTER_DIRECTORIES": 2,
+	}
+)
+
+func (x RemoteDirectoryFilter) Enum() *RemoteDirectoryFilter {
+	p := new(RemoteDirectoryFilter)
+	*p = x
+	return p
+}
+
+func (x RemoteDirectoryFilter) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (RemoteDirectoryFilter) Descriptor() protoreflect.EnumDescriptor {
+	return file_session_proto_enumTypes[3].Descriptor()
+}
+
+func (RemoteDirectoryFilter) Type() protoreflect.EnumType {
+	return &file_session_proto_enumTypes[3]
+}
+
+func (x RemoteDirectoryFilter) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use RemoteDirectoryFilter.Descriptor instead.
+func (RemoteDirectoryFilter) EnumDescriptor() ([]byte, []int) {
+	return file_session_proto_rawDescGZIP(), []int{3}
+}
+
+type ComposerCommandKind int32
+
+const (
+	ComposerCommandKind_COMPOSER_COMMAND_KIND_UNSPECIFIED ComposerCommandKind = 0
+	ComposerCommandKind_COMPOSER_COMMAND_KIND_COMMAND     ComposerCommandKind = 1
+	ComposerCommandKind_COMPOSER_COMMAND_KIND_SKILL       ComposerCommandKind = 2
+)
+
+// Enum value maps for ComposerCommandKind.
+var (
+	ComposerCommandKind_name = map[int32]string{
+		0: "COMPOSER_COMMAND_KIND_UNSPECIFIED",
+		1: "COMPOSER_COMMAND_KIND_COMMAND",
+		2: "COMPOSER_COMMAND_KIND_SKILL",
+	}
+	ComposerCommandKind_value = map[string]int32{
+		"COMPOSER_COMMAND_KIND_UNSPECIFIED": 0,
+		"COMPOSER_COMMAND_KIND_COMMAND":     1,
+		"COMPOSER_COMMAND_KIND_SKILL":       2,
+	}
+)
+
+func (x ComposerCommandKind) Enum() *ComposerCommandKind {
+	p := new(ComposerCommandKind)
+	*p = x
+	return p
+}
+
+func (x ComposerCommandKind) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (ComposerCommandKind) Descriptor() protoreflect.EnumDescriptor {
+	return file_session_proto_enumTypes[4].Descriptor()
+}
+
+func (ComposerCommandKind) Type() protoreflect.EnumType {
+	return &file_session_proto_enumTypes[4]
+}
+
+func (x ComposerCommandKind) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use ComposerCommandKind.Descriptor instead.
+func (ComposerCommandKind) EnumDescriptor() ([]byte, []int) {
+	return file_session_proto_rawDescGZIP(), []int{4}
+}
+
 // Per-instance presence advertised to one authorized device. A source
 // instance is one durable Hub registration; its runtime incarnation stays
 // internal.
@@ -183,11 +333,11 @@ func (x SourceAvailability) String() string {
 }
 
 func (SourceAvailability) Descriptor() protoreflect.EnumDescriptor {
-	return file_session_proto_enumTypes[2].Descriptor()
+	return file_session_proto_enumTypes[5].Descriptor()
 }
 
 func (SourceAvailability) Type() protoreflect.EnumType {
-	return &file_session_proto_enumTypes[2]
+	return &file_session_proto_enumTypes[5]
 }
 
 func (x SourceAvailability) Number() protoreflect.EnumNumber {
@@ -196,7 +346,7 @@ func (x SourceAvailability) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use SourceAvailability.Descriptor instead.
 func (SourceAvailability) EnumDescriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{2}
+	return file_session_proto_rawDescGZIP(), []int{5}
 }
 
 type DeliveryMode int32
@@ -235,11 +385,11 @@ func (x DeliveryMode) String() string {
 }
 
 func (DeliveryMode) Descriptor() protoreflect.EnumDescriptor {
-	return file_session_proto_enumTypes[3].Descriptor()
+	return file_session_proto_enumTypes[6].Descriptor()
 }
 
 func (DeliveryMode) Type() protoreflect.EnumType {
-	return &file_session_proto_enumTypes[3]
+	return &file_session_proto_enumTypes[6]
 }
 
 func (x DeliveryMode) Number() protoreflect.EnumNumber {
@@ -248,7 +398,7 @@ func (x DeliveryMode) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use DeliveryMode.Descriptor instead.
 func (DeliveryMode) EnumDescriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{3}
+	return file_session_proto_rawDescGZIP(), []int{6}
 }
 
 // Committed authorship. UNSPECIFIED is invalid for a committed Message: a
@@ -303,11 +453,11 @@ func (x MessageRole) String() string {
 }
 
 func (MessageRole) Descriptor() protoreflect.EnumDescriptor {
-	return file_session_proto_enumTypes[4].Descriptor()
+	return file_session_proto_enumTypes[7].Descriptor()
 }
 
 func (MessageRole) Type() protoreflect.EnumType {
-	return &file_session_proto_enumTypes[4]
+	return &file_session_proto_enumTypes[7]
 }
 
 func (x MessageRole) Number() protoreflect.EnumNumber {
@@ -316,7 +466,7 @@ func (x MessageRole) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use MessageRole.Descriptor instead.
 func (MessageRole) EnumDescriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{4}
+	return file_session_proto_rawDescGZIP(), []int{7}
 }
 
 type RunPhase int32
@@ -358,11 +508,11 @@ func (x RunPhase) String() string {
 }
 
 func (RunPhase) Descriptor() protoreflect.EnumDescriptor {
-	return file_session_proto_enumTypes[5].Descriptor()
+	return file_session_proto_enumTypes[8].Descriptor()
 }
 
 func (RunPhase) Type() protoreflect.EnumType {
-	return &file_session_proto_enumTypes[5]
+	return &file_session_proto_enumTypes[8]
 }
 
 func (x RunPhase) Number() protoreflect.EnumNumber {
@@ -371,7 +521,7 @@ func (x RunPhase) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use RunPhase.Descriptor instead.
 func (RunPhase) EnumDescriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{5}
+	return file_session_proto_rawDescGZIP(), []int{8}
 }
 
 type AttemptOutcome int32
@@ -413,11 +563,11 @@ func (x AttemptOutcome) String() string {
 }
 
 func (AttemptOutcome) Descriptor() protoreflect.EnumDescriptor {
-	return file_session_proto_enumTypes[6].Descriptor()
+	return file_session_proto_enumTypes[9].Descriptor()
 }
 
 func (AttemptOutcome) Type() protoreflect.EnumType {
-	return &file_session_proto_enumTypes[6]
+	return &file_session_proto_enumTypes[9]
 }
 
 func (x AttemptOutcome) Number() protoreflect.EnumNumber {
@@ -426,7 +576,7 @@ func (x AttemptOutcome) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use AttemptOutcome.Descriptor instead.
 func (AttemptOutcome) EnumDescriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{6}
+	return file_session_proto_rawDescGZIP(), []int{9}
 }
 
 // The checked kind of a live block. Delta append and full replacement carry
@@ -465,11 +615,11 @@ func (x BlockKind) String() string {
 }
 
 func (BlockKind) Descriptor() protoreflect.EnumDescriptor {
-	return file_session_proto_enumTypes[7].Descriptor()
+	return file_session_proto_enumTypes[10].Descriptor()
 }
 
 func (BlockKind) Type() protoreflect.EnumType {
-	return &file_session_proto_enumTypes[7]
+	return &file_session_proto_enumTypes[10]
 }
 
 func (x BlockKind) Number() protoreflect.EnumNumber {
@@ -478,7 +628,7 @@ func (x BlockKind) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use BlockKind.Descriptor instead.
 func (BlockKind) EnumDescriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{7}
+	return file_session_proto_rawDescGZIP(), []int{10}
 }
 
 // Evidenced stages of one Source tool call, in ascending order. A stage is
@@ -522,11 +672,11 @@ func (x ToolStage) String() string {
 }
 
 func (ToolStage) Descriptor() protoreflect.EnumDescriptor {
-	return file_session_proto_enumTypes[8].Descriptor()
+	return file_session_proto_enumTypes[11].Descriptor()
 }
 
 func (ToolStage) Type() protoreflect.EnumType {
-	return &file_session_proto_enumTypes[8]
+	return &file_session_proto_enumTypes[11]
 }
 
 func (x ToolStage) Number() protoreflect.EnumNumber {
@@ -535,7 +685,7 @@ func (x ToolStage) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ToolStage.Descriptor instead.
 func (ToolStage) EnumDescriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{8}
+	return file_session_proto_rawDescGZIP(), []int{11}
 }
 
 type ToolOutcome int32
@@ -577,11 +727,11 @@ func (x ToolOutcome) String() string {
 }
 
 func (ToolOutcome) Descriptor() protoreflect.EnumDescriptor {
-	return file_session_proto_enumTypes[9].Descriptor()
+	return file_session_proto_enumTypes[12].Descriptor()
 }
 
 func (ToolOutcome) Type() protoreflect.EnumType {
-	return &file_session_proto_enumTypes[9]
+	return &file_session_proto_enumTypes[12]
 }
 
 func (x ToolOutcome) Number() protoreflect.EnumNumber {
@@ -590,7 +740,7 @@ func (x ToolOutcome) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ToolOutcome.Descriptor instead.
 func (ToolOutcome) EnumDescriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{9}
+	return file_session_proto_rawDescGZIP(), []int{12}
 }
 
 // Stable Source notice categories. The notice occupies its ordered block
@@ -646,11 +796,11 @@ func (x NoticeCategory) String() string {
 }
 
 func (NoticeCategory) Descriptor() protoreflect.EnumDescriptor {
-	return file_session_proto_enumTypes[10].Descriptor()
+	return file_session_proto_enumTypes[13].Descriptor()
 }
 
 func (NoticeCategory) Type() protoreflect.EnumType {
-	return &file_session_proto_enumTypes[10]
+	return &file_session_proto_enumTypes[13]
 }
 
 func (x NoticeCategory) Number() protoreflect.EnumNumber {
@@ -659,7 +809,7 @@ func (x NoticeCategory) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use NoticeCategory.Descriptor instead.
 func (NoticeCategory) EnumDescriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{10}
+	return file_session_proto_rawDescGZIP(), []int{13}
 }
 
 // Known Source state. A state is present only when the Source established it.
@@ -708,11 +858,11 @@ func (x NoticeState) String() string {
 }
 
 func (NoticeState) Descriptor() protoreflect.EnumDescriptor {
-	return file_session_proto_enumTypes[11].Descriptor()
+	return file_session_proto_enumTypes[14].Descriptor()
 }
 
 func (NoticeState) Type() protoreflect.EnumType {
-	return &file_session_proto_enumTypes[11]
+	return &file_session_proto_enumTypes[14]
 }
 
 func (x NoticeState) Number() protoreflect.EnumNumber {
@@ -721,7 +871,7 @@ func (x NoticeState) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use NoticeState.Descriptor instead.
 func (NoticeState) EnumDescriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{11}
+	return file_session_proto_rawDescGZIP(), []int{14}
 }
 
 type HistorySource int32
@@ -757,11 +907,11 @@ func (x HistorySource) String() string {
 }
 
 func (HistorySource) Descriptor() protoreflect.EnumDescriptor {
-	return file_session_proto_enumTypes[12].Descriptor()
+	return file_session_proto_enumTypes[15].Descriptor()
 }
 
 func (HistorySource) Type() protoreflect.EnumType {
-	return &file_session_proto_enumTypes[12]
+	return &file_session_proto_enumTypes[15]
 }
 
 func (x HistorySource) Number() protoreflect.EnumNumber {
@@ -770,7 +920,7 @@ func (x HistorySource) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use HistorySource.Descriptor instead.
 func (HistorySource) EnumDescriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{12}
+	return file_session_proto_rawDescGZIP(), []int{15}
 }
 
 type MessageReplyState int32
@@ -812,11 +962,11 @@ func (x MessageReplyState) String() string {
 }
 
 func (MessageReplyState) Descriptor() protoreflect.EnumDescriptor {
-	return file_session_proto_enumTypes[13].Descriptor()
+	return file_session_proto_enumTypes[16].Descriptor()
 }
 
 func (MessageReplyState) Type() protoreflect.EnumType {
-	return &file_session_proto_enumTypes[13]
+	return &file_session_proto_enumTypes[16]
 }
 
 func (x MessageReplyState) Number() protoreflect.EnumNumber {
@@ -825,7 +975,7 @@ func (x MessageReplyState) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use MessageReplyState.Descriptor instead.
 func (MessageReplyState) EnumDescriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{13}
+	return file_session_proto_rawDescGZIP(), []int{16}
 }
 
 type WaitReason int32
@@ -864,11 +1014,11 @@ func (x WaitReason) String() string {
 }
 
 func (WaitReason) Descriptor() protoreflect.EnumDescriptor {
-	return file_session_proto_enumTypes[14].Descriptor()
+	return file_session_proto_enumTypes[17].Descriptor()
 }
 
 func (WaitReason) Type() protoreflect.EnumType {
-	return &file_session_proto_enumTypes[14]
+	return &file_session_proto_enumTypes[17]
 }
 
 func (x WaitReason) Number() protoreflect.EnumNumber {
@@ -877,7 +1027,7 @@ func (x WaitReason) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use WaitReason.Descriptor instead.
 func (WaitReason) EnumDescriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{14}
+	return file_session_proto_rawDescGZIP(), []int{17}
 }
 
 type InputKind int32
@@ -916,11 +1066,11 @@ func (x InputKind) String() string {
 }
 
 func (InputKind) Descriptor() protoreflect.EnumDescriptor {
-	return file_session_proto_enumTypes[15].Descriptor()
+	return file_session_proto_enumTypes[18].Descriptor()
 }
 
 func (InputKind) Type() protoreflect.EnumType {
-	return &file_session_proto_enumTypes[15]
+	return &file_session_proto_enumTypes[18]
 }
 
 func (x InputKind) Number() protoreflect.EnumNumber {
@@ -929,7 +1079,7 @@ func (x InputKind) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use InputKind.Descriptor instead.
 func (InputKind) EnumDescriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{15}
+	return file_session_proto_rawDescGZIP(), []int{18}
 }
 
 type QueuePlacement int32
@@ -968,11 +1118,11 @@ func (x QueuePlacement) String() string {
 }
 
 func (QueuePlacement) Descriptor() protoreflect.EnumDescriptor {
-	return file_session_proto_enumTypes[16].Descriptor()
+	return file_session_proto_enumTypes[19].Descriptor()
 }
 
 func (QueuePlacement) Type() protoreflect.EnumType {
-	return &file_session_proto_enumTypes[16]
+	return &file_session_proto_enumTypes[19]
 }
 
 func (x QueuePlacement) Number() protoreflect.EnumNumber {
@@ -981,7 +1131,7 @@ func (x QueuePlacement) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use QueuePlacement.Descriptor instead.
 func (QueuePlacement) EnumDescriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{16}
+	return file_session_proto_rawDescGZIP(), []int{19}
 }
 
 type QueueAction int32
@@ -1020,11 +1170,11 @@ func (x QueueAction) String() string {
 }
 
 func (QueueAction) Descriptor() protoreflect.EnumDescriptor {
-	return file_session_proto_enumTypes[17].Descriptor()
+	return file_session_proto_enumTypes[20].Descriptor()
 }
 
 func (QueueAction) Type() protoreflect.EnumType {
-	return &file_session_proto_enumTypes[17]
+	return &file_session_proto_enumTypes[20]
 }
 
 func (x QueueAction) Number() protoreflect.EnumNumber {
@@ -1033,7 +1183,7 @@ func (x QueueAction) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use QueueAction.Descriptor instead.
 func (QueueAction) EnumDescriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{17}
+	return file_session_proto_rawDescGZIP(), []int{20}
 }
 
 type RequestPayload struct {
@@ -1073,6 +1223,10 @@ type RequestPayload struct {
 	//	*RequestPayload_OpenAttachment
 	//	*RequestPayload_ListSources
 	//	*RequestPayload_GetRuntimeSnapshot
+	//	*RequestPayload_ListDirectory
+	//	*RequestPayload_SearchWorkspaceFiles
+	//	*RequestPayload_CreateDirectory
+	//	*RequestPayload_ListComposerCommands
 	Payload       isRequestPayload_Payload `protobuf_oneof:"payload"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1412,6 +1566,42 @@ func (x *RequestPayload) GetGetRuntimeSnapshot() *GetRuntimeSnapshot {
 	return nil
 }
 
+func (x *RequestPayload) GetListDirectory() *ListDirectory {
+	if x != nil {
+		if x, ok := x.Payload.(*RequestPayload_ListDirectory); ok {
+			return x.ListDirectory
+		}
+	}
+	return nil
+}
+
+func (x *RequestPayload) GetSearchWorkspaceFiles() *SearchWorkspaceFiles {
+	if x != nil {
+		if x, ok := x.Payload.(*RequestPayload_SearchWorkspaceFiles); ok {
+			return x.SearchWorkspaceFiles
+		}
+	}
+	return nil
+}
+
+func (x *RequestPayload) GetCreateDirectory() *CreateDirectory {
+	if x != nil {
+		if x, ok := x.Payload.(*RequestPayload_CreateDirectory); ok {
+			return x.CreateDirectory
+		}
+	}
+	return nil
+}
+
+func (x *RequestPayload) GetListComposerCommands() *ListComposerCommands {
+	if x != nil {
+		if x, ok := x.Payload.(*RequestPayload_ListComposerCommands); ok {
+			return x.ListComposerCommands
+		}
+	}
+	return nil
+}
+
 type isRequestPayload_Payload interface {
 	isRequestPayload_Payload()
 }
@@ -1553,6 +1743,29 @@ type RequestPayload_GetRuntimeSnapshot struct {
 	GetRuntimeSnapshot *GetRuntimeSnapshot `protobuf:"bytes,360,opt,name=get_runtime_snapshot,json=getRuntimeSnapshot,proto3,oneof"`
 }
 
+type RequestPayload_ListDirectory struct {
+	// Bounded remote filesystem reads over the authenticated query lane. The
+	// Host authorizes the paired device grant and never follows a symlinked
+	// directory while searching.
+	ListDirectory *ListDirectory `protobuf:"bytes,380,opt,name=list_directory,json=listDirectory,proto3,oneof"`
+}
+
+type RequestPayload_SearchWorkspaceFiles struct {
+	SearchWorkspaceFiles *SearchWorkspaceFiles `protobuf:"bytes,381,opt,name=search_workspace_files,json=searchWorkspaceFiles,proto3,oneof"`
+}
+
+type RequestPayload_CreateDirectory struct {
+	// One directory creation in a Host path. It carries no durable receipt:
+	// the caller observes the effect through a later ListDirectory read.
+	CreateDirectory *CreateDirectory `protobuf:"bytes,382,opt,name=create_directory,json=createDirectory,proto3,oneof"`
+}
+
+type RequestPayload_ListComposerCommands struct {
+	// Composer `/` completion catalog for one Agent instance. The Host
+	// advertises support with HostCapabilities.composer_commands.
+	ListComposerCommands *ListComposerCommands `protobuf:"bytes,400,opt,name=list_composer_commands,json=listComposerCommands,proto3,oneof"`
+}
+
 func (*RequestPayload_ListSessions) isRequestPayload_Payload() {}
 
 func (*RequestPayload_GetSession) isRequestPayload_Payload() {}
@@ -1619,6 +1832,14 @@ func (*RequestPayload_ListSources) isRequestPayload_Payload() {}
 
 func (*RequestPayload_GetRuntimeSnapshot) isRequestPayload_Payload() {}
 
+func (*RequestPayload_ListDirectory) isRequestPayload_Payload() {}
+
+func (*RequestPayload_SearchWorkspaceFiles) isRequestPayload_Payload() {}
+
+func (*RequestPayload_CreateDirectory) isRequestPayload_Payload() {}
+
+func (*RequestPayload_ListComposerCommands) isRequestPayload_Payload() {}
+
 type ResponsePayload struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Types that are valid to be assigned to Payload:
@@ -1649,6 +1870,10 @@ type ResponsePayload struct {
 	//	*ResponsePayload_OpenAttachmentResult
 	//	*ResponsePayload_SourceCatalog
 	//	*ResponsePayload_RuntimeSnapshot
+	//	*ResponsePayload_DirectoryListing
+	//	*ResponsePayload_WorkspaceSearchResult
+	//	*ResponsePayload_CreateDirectoryResult
+	//	*ResponsePayload_ComposerCommandCatalog
 	Payload isResponsePayload_Payload `protobuf_oneof:"payload"`
 	// Domain failure. HostResult.status carries the online status copy.
 	ErrorCode     ErrorCode `protobuf:"varint,8,opt,name=error_code,json=errorCode,proto3,enum=whalerein.v1.ErrorCode" json:"error_code,omitempty"`
@@ -1928,6 +2153,42 @@ func (x *ResponsePayload) GetRuntimeSnapshot() *RuntimeSnapshotView {
 	return nil
 }
 
+func (x *ResponsePayload) GetDirectoryListing() *DirectoryListing {
+	if x != nil {
+		if x, ok := x.Payload.(*ResponsePayload_DirectoryListing); ok {
+			return x.DirectoryListing
+		}
+	}
+	return nil
+}
+
+func (x *ResponsePayload) GetWorkspaceSearchResult() *WorkspaceSearchResult {
+	if x != nil {
+		if x, ok := x.Payload.(*ResponsePayload_WorkspaceSearchResult); ok {
+			return x.WorkspaceSearchResult
+		}
+	}
+	return nil
+}
+
+func (x *ResponsePayload) GetCreateDirectoryResult() *CreateDirectoryResult {
+	if x != nil {
+		if x, ok := x.Payload.(*ResponsePayload_CreateDirectoryResult); ok {
+			return x.CreateDirectoryResult
+		}
+	}
+	return nil
+}
+
+func (x *ResponsePayload) GetComposerCommandCatalog() *ComposerCommandCatalog {
+	if x != nil {
+		if x, ok := x.Payload.(*ResponsePayload_ComposerCommandCatalog); ok {
+			return x.ComposerCommandCatalog
+		}
+	}
+	return nil
+}
+
 func (x *ResponsePayload) GetErrorCode() ErrorCode {
 	if x != nil {
 		return x.ErrorCode
@@ -2052,6 +2313,22 @@ type ResponsePayload_RuntimeSnapshot struct {
 	RuntimeSnapshot *RuntimeSnapshotView `protobuf:"bytes,360,opt,name=runtime_snapshot,json=runtimeSnapshot,proto3,oneof"`
 }
 
+type ResponsePayload_DirectoryListing struct {
+	DirectoryListing *DirectoryListing `protobuf:"bytes,380,opt,name=directory_listing,json=directoryListing,proto3,oneof"`
+}
+
+type ResponsePayload_WorkspaceSearchResult struct {
+	WorkspaceSearchResult *WorkspaceSearchResult `protobuf:"bytes,381,opt,name=workspace_search_result,json=workspaceSearchResult,proto3,oneof"`
+}
+
+type ResponsePayload_CreateDirectoryResult struct {
+	CreateDirectoryResult *CreateDirectoryResult `protobuf:"bytes,382,opt,name=create_directory_result,json=createDirectoryResult,proto3,oneof"`
+}
+
+type ResponsePayload_ComposerCommandCatalog struct {
+	ComposerCommandCatalog *ComposerCommandCatalog `protobuf:"bytes,400,opt,name=composer_command_catalog,json=composerCommandCatalog,proto3,oneof"`
+}
+
 func (*ResponsePayload_SessionList) isResponsePayload_Payload() {}
 
 func (*ResponsePayload_Approval) isResponsePayload_Payload() {}
@@ -2104,6 +2381,14 @@ func (*ResponsePayload_SourceCatalog) isResponsePayload_Payload() {}
 
 func (*ResponsePayload_RuntimeSnapshot) isResponsePayload_Payload() {}
 
+func (*ResponsePayload_DirectoryListing) isResponsePayload_Payload() {}
+
+func (*ResponsePayload_WorkspaceSearchResult) isResponsePayload_Payload() {}
+
+func (*ResponsePayload_CreateDirectoryResult) isResponsePayload_Payload() {}
+
+func (*ResponsePayload_ComposerCommandCatalog) isResponsePayload_Payload() {}
+
 // Model selection values are owned by the source, never cached as authority.
 type GetHostCapabilities struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -2155,8 +2440,16 @@ type HostCapabilities struct {
 	ModelRead     bool                   `protobuf:"varint,201,opt,name=model_read,json=modelRead,proto3" json:"model_read,omitempty"`
 	SessionCreate bool                   `protobuf:"varint,240,opt,name=session_create,json=sessionCreate,proto3" json:"session_create,omitempty"`
 	SessionFork   bool                   `protobuf:"varint,300,opt,name=session_fork,json=sessionFork,proto3" json:"session_fork,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// Remote filesystem browsing and directory creation for path pickers.
+	RemoteFsBrowse bool `protobuf:"varint,380,opt,name=remote_fs_browse,json=remoteFsBrowse,proto3" json:"remote_fs_browse,omitempty"`
+	RemoteFsMkdir  bool `protobuf:"varint,382,opt,name=remote_fs_mkdir,json=remoteFsMkdir,proto3" json:"remote_fs_mkdir,omitempty"`
+	// The Host serves ListComposerCommands for at least one checked Agent.
+	ComposerCommands bool `protobuf:"varint,400,opt,name=composer_commands,json=composerCommands,proto3" json:"composer_commands,omitempty"`
+	// The Host accepts file attachments on SendMessage (uploaded_files and
+	// inline_files) and forwards staged local files to the Agent.
+	FileAttachments bool `protobuf:"varint,420,opt,name=file_attachments,json=fileAttachments,proto3" json:"file_attachments,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *HostCapabilities) Reset() {
@@ -2213,6 +2506,34 @@ func (x *HostCapabilities) GetSessionCreate() bool {
 func (x *HostCapabilities) GetSessionFork() bool {
 	if x != nil {
 		return x.SessionFork
+	}
+	return false
+}
+
+func (x *HostCapabilities) GetRemoteFsBrowse() bool {
+	if x != nil {
+		return x.RemoteFsBrowse
+	}
+	return false
+}
+
+func (x *HostCapabilities) GetRemoteFsMkdir() bool {
+	if x != nil {
+		return x.RemoteFsMkdir
+	}
+	return false
+}
+
+func (x *HostCapabilities) GetComposerCommands() bool {
+	if x != nil {
+		return x.ComposerCommands
+	}
+	return false
+}
+
+func (x *HostCapabilities) GetFileAttachments() bool {
+	if x != nil {
+		return x.FileAttachments
 	}
 	return false
 }
@@ -4750,7 +5071,15 @@ type SendMessage struct {
 	Text         string                 `protobuf:"bytes,2,opt,name=text,proto3" json:"text,omitempty"`
 	DeliveryMode DeliveryMode           `protobuf:"varint,3,opt,name=delivery_mode,json=deliveryMode,proto3,enum=whalerein.v1.DeliveryMode" json:"delivery_mode,omitempty"`
 	// Bounded inline images for one prompt. Bytes never enter history.
-	Images        []*ImageInput `protobuf:"bytes,4,rep,name=images,proto3" json:"images,omitempty"`
+	Images []*ImageInput `protobuf:"bytes,4,rep,name=images,proto3" json:"images,omitempty"`
+	// Host-side file or directory references. The Host resolves each canonical
+	// path and forwards the reference without transferring bytes.
+	RemoteRefs []*RemoteFileRef `protobuf:"bytes,5,rep,name=remote_refs,json=remoteRefs,proto3" json:"remote_refs,omitempty"`
+	// Encrypted relay objects uploaded by the client before submission. The
+	// Host downloads, decrypts, verifies and stages them for the Agent.
+	UploadedFiles []*UploadedFileRef `protobuf:"bytes,6,rep,name=uploaded_files,json=uploadedFiles,proto3" json:"uploaded_files,omitempty"`
+	// Bounded inline local files for deployments without a relay object store.
+	InlineFiles   []*FileInput `protobuf:"bytes,7,rep,name=inline_files,json=inlineFiles,proto3" json:"inline_files,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -4809,6 +5138,27 @@ func (x *SendMessage) GetDeliveryMode() DeliveryMode {
 func (x *SendMessage) GetImages() []*ImageInput {
 	if x != nil {
 		return x.Images
+	}
+	return nil
+}
+
+func (x *SendMessage) GetRemoteRefs() []*RemoteFileRef {
+	if x != nil {
+		return x.RemoteRefs
+	}
+	return nil
+}
+
+func (x *SendMessage) GetUploadedFiles() []*UploadedFileRef {
+	if x != nil {
+		return x.UploadedFiles
+	}
+	return nil
+}
+
+func (x *SendMessage) GetInlineFiles() []*FileInput {
+	if x != nil {
+		return x.InlineFiles
 	}
 	return nil
 }
@@ -4873,6 +5223,829 @@ func (x *ImageInput) GetData() []byte {
 	return nil
 }
 
+// One display-safe local file carried inline. The Host enforces its own bound
+// and rejects an oversized part with payload_too_large.
+type FileInput struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	MediaType     string                 `protobuf:"bytes,1,opt,name=media_type,json=mediaType,proto3" json:"media_type,omitempty"`
+	Name          string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	Data          []byte                 `protobuf:"bytes,3,opt,name=data,proto3" json:"data,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *FileInput) Reset() {
+	*x = FileInput{}
+	mi := &file_session_proto_msgTypes[45]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *FileInput) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*FileInput) ProtoMessage() {}
+
+func (x *FileInput) ProtoReflect() protoreflect.Message {
+	mi := &file_session_proto_msgTypes[45]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use FileInput.ProtoReflect.Descriptor instead.
+func (*FileInput) Descriptor() ([]byte, []int) {
+	return file_session_proto_rawDescGZIP(), []int{45}
+}
+
+func (x *FileInput) GetMediaType() string {
+	if x != nil {
+		return x.MediaType
+	}
+	return ""
+}
+
+func (x *FileInput) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *FileInput) GetData() []byte {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+// One encrypted client-uploaded file. The client seals the plaintext with a
+// fresh symmetric key and nonce and publishes the ciphertext to Access before
+// submitting SendMessage. `plaintext_sha256` and `plaintext_bytes` bind the
+// decrypted content so a Host never forwards a truncated or substituted file.
+type UploadedFileRef struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Object        *AttachmentObject      `protobuf:"bytes,1,opt,name=object,proto3" json:"object,omitempty"`
+	MediaType     string                 `protobuf:"bytes,2,opt,name=media_type,json=mediaType,proto3" json:"media_type,omitempty"`
+	Name          string                 `protobuf:"bytes,3,opt,name=name,proto3" json:"name,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *UploadedFileRef) Reset() {
+	*x = UploadedFileRef{}
+	mi := &file_session_proto_msgTypes[46]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *UploadedFileRef) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*UploadedFileRef) ProtoMessage() {}
+
+func (x *UploadedFileRef) ProtoReflect() protoreflect.Message {
+	mi := &file_session_proto_msgTypes[46]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use UploadedFileRef.ProtoReflect.Descriptor instead.
+func (*UploadedFileRef) Descriptor() ([]byte, []int) {
+	return file_session_proto_rawDescGZIP(), []int{46}
+}
+
+func (x *UploadedFileRef) GetObject() *AttachmentObject {
+	if x != nil {
+		return x.Object
+	}
+	return nil
+}
+
+func (x *UploadedFileRef) GetMediaType() string {
+	if x != nil {
+		return x.MediaType
+	}
+	return ""
+}
+
+func (x *UploadedFileRef) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+// Zero-byte reference to one Host path. The Host re-resolves and verifies the
+// path before forwarding it to the Agent.
+type RemoteFileRef struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Path          string                 `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`
+	Kind          RemoteEntryKind        `protobuf:"varint,2,opt,name=kind,proto3,enum=whalerein.v1.RemoteEntryKind" json:"kind,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RemoteFileRef) Reset() {
+	*x = RemoteFileRef{}
+	mi := &file_session_proto_msgTypes[47]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RemoteFileRef) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RemoteFileRef) ProtoMessage() {}
+
+func (x *RemoteFileRef) ProtoReflect() protoreflect.Message {
+	mi := &file_session_proto_msgTypes[47]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RemoteFileRef.ProtoReflect.Descriptor instead.
+func (*RemoteFileRef) Descriptor() ([]byte, []int) {
+	return file_session_proto_rawDescGZIP(), []int{47}
+}
+
+func (x *RemoteFileRef) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+func (x *RemoteFileRef) GetKind() RemoteEntryKind {
+	if x != nil {
+		return x.Kind
+	}
+	return RemoteEntryKind_REMOTE_ENTRY_KIND_UNSPECIFIED
+}
+
+type RemoteFsEntry struct {
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	Name     string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	FullPath string                 `protobuf:"bytes,2,opt,name=full_path,json=fullPath,proto3" json:"full_path,omitempty"`
+	// Path relative to the requested root or workspace when the Host can
+	// express it; empty otherwise.
+	RelativePath  string          `protobuf:"bytes,3,opt,name=relative_path,json=relativePath,proto3" json:"relative_path,omitempty"`
+	Kind          RemoteEntryKind `protobuf:"varint,4,opt,name=kind,proto3,enum=whalerein.v1.RemoteEntryKind" json:"kind,omitempty"`
+	IsHidden      bool            `protobuf:"varint,5,opt,name=is_hidden,json=isHidden,proto3" json:"is_hidden,omitempty"`
+	SizeBytes     uint64          `protobuf:"varint,6,opt,name=size_bytes,json=sizeBytes,proto3" json:"size_bytes,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RemoteFsEntry) Reset() {
+	*x = RemoteFsEntry{}
+	mi := &file_session_proto_msgTypes[48]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RemoteFsEntry) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RemoteFsEntry) ProtoMessage() {}
+
+func (x *RemoteFsEntry) ProtoReflect() protoreflect.Message {
+	mi := &file_session_proto_msgTypes[48]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RemoteFsEntry.ProtoReflect.Descriptor instead.
+func (*RemoteFsEntry) Descriptor() ([]byte, []int) {
+	return file_session_proto_rawDescGZIP(), []int{48}
+}
+
+func (x *RemoteFsEntry) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *RemoteFsEntry) GetFullPath() string {
+	if x != nil {
+		return x.FullPath
+	}
+	return ""
+}
+
+func (x *RemoteFsEntry) GetRelativePath() string {
+	if x != nil {
+		return x.RelativePath
+	}
+	return ""
+}
+
+func (x *RemoteFsEntry) GetKind() RemoteEntryKind {
+	if x != nil {
+		return x.Kind
+	}
+	return RemoteEntryKind_REMOTE_ENTRY_KIND_UNSPECIFIED
+}
+
+func (x *RemoteFsEntry) GetIsHidden() bool {
+	if x != nil {
+		return x.IsHidden
+	}
+	return false
+}
+
+func (x *RemoteFsEntry) GetSizeBytes() uint64 {
+	if x != nil {
+		return x.SizeBytes
+	}
+	return 0
+}
+
+type ListDirectory struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Empty string or "~" resolves to the Host user's home directory.
+	Path          string                `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`
+	IncludeHidden bool                  `protobuf:"varint,2,opt,name=include_hidden,json=includeHidden,proto3" json:"include_hidden,omitempty"`
+	Filter        RemoteDirectoryFilter `protobuf:"varint,3,opt,name=filter,proto3,enum=whalerein.v1.RemoteDirectoryFilter" json:"filter,omitempty"`
+	// Bounded by the Host (default 200, max 500).
+	Limit         uint32 `protobuf:"varint,4,opt,name=limit,proto3" json:"limit,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListDirectory) Reset() {
+	*x = ListDirectory{}
+	mi := &file_session_proto_msgTypes[49]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListDirectory) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListDirectory) ProtoMessage() {}
+
+func (x *ListDirectory) ProtoReflect() protoreflect.Message {
+	mi := &file_session_proto_msgTypes[49]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListDirectory.ProtoReflect.Descriptor instead.
+func (*ListDirectory) Descriptor() ([]byte, []int) {
+	return file_session_proto_rawDescGZIP(), []int{49}
+}
+
+func (x *ListDirectory) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+func (x *ListDirectory) GetIncludeHidden() bool {
+	if x != nil {
+		return x.IncludeHidden
+	}
+	return false
+}
+
+func (x *ListDirectory) GetFilter() RemoteDirectoryFilter {
+	if x != nil {
+		return x.Filter
+	}
+	return RemoteDirectoryFilter_REMOTE_DIRECTORY_FILTER_ALL
+}
+
+func (x *ListDirectory) GetLimit() uint32 {
+	if x != nil {
+		return x.Limit
+	}
+	return 0
+}
+
+type DirectoryListing struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	CanonicalPath string                 `protobuf:"bytes,1,opt,name=canonical_path,json=canonicalPath,proto3" json:"canonical_path,omitempty"`
+	HomePath      string                 `protobuf:"bytes,2,opt,name=home_path,json=homePath,proto3" json:"home_path,omitempty"`
+	ParentPath    *string                `protobuf:"bytes,3,opt,name=parent_path,json=parentPath,proto3,oneof" json:"parent_path,omitempty"`
+	Entries       []*RemoteFsEntry       `protobuf:"bytes,4,rep,name=entries,proto3" json:"entries,omitempty"`
+	TotalCount    uint32                 `protobuf:"varint,5,opt,name=total_count,json=totalCount,proto3" json:"total_count,omitempty"`
+	Truncated     bool                   `protobuf:"varint,6,opt,name=truncated,proto3" json:"truncated,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DirectoryListing) Reset() {
+	*x = DirectoryListing{}
+	mi := &file_session_proto_msgTypes[50]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DirectoryListing) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DirectoryListing) ProtoMessage() {}
+
+func (x *DirectoryListing) ProtoReflect() protoreflect.Message {
+	mi := &file_session_proto_msgTypes[50]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DirectoryListing.ProtoReflect.Descriptor instead.
+func (*DirectoryListing) Descriptor() ([]byte, []int) {
+	return file_session_proto_rawDescGZIP(), []int{50}
+}
+
+func (x *DirectoryListing) GetCanonicalPath() string {
+	if x != nil {
+		return x.CanonicalPath
+	}
+	return ""
+}
+
+func (x *DirectoryListing) GetHomePath() string {
+	if x != nil {
+		return x.HomePath
+	}
+	return ""
+}
+
+func (x *DirectoryListing) GetParentPath() string {
+	if x != nil && x.ParentPath != nil {
+		return *x.ParentPath
+	}
+	return ""
+}
+
+func (x *DirectoryListing) GetEntries() []*RemoteFsEntry {
+	if x != nil {
+		return x.Entries
+	}
+	return nil
+}
+
+func (x *DirectoryListing) GetTotalCount() uint32 {
+	if x != nil {
+		return x.TotalCount
+	}
+	return 0
+}
+
+func (x *DirectoryListing) GetTruncated() bool {
+	if x != nil {
+		return x.Truncated
+	}
+	return false
+}
+
+type SearchWorkspaceFiles struct {
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	RootPath string                 `protobuf:"bytes,1,opt,name=root_path,json=rootPath,proto3" json:"root_path,omitempty"`
+	Query    string                 `protobuf:"bytes,2,opt,name=query,proto3" json:"query,omitempty"`
+	// Bounded by the Host (default 20, max 50).
+	Limit         uint32 `protobuf:"varint,3,opt,name=limit,proto3" json:"limit,omitempty"`
+	IncludeHidden bool   `protobuf:"varint,4,opt,name=include_hidden,json=includeHidden,proto3" json:"include_hidden,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SearchWorkspaceFiles) Reset() {
+	*x = SearchWorkspaceFiles{}
+	mi := &file_session_proto_msgTypes[51]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SearchWorkspaceFiles) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SearchWorkspaceFiles) ProtoMessage() {}
+
+func (x *SearchWorkspaceFiles) ProtoReflect() protoreflect.Message {
+	mi := &file_session_proto_msgTypes[51]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SearchWorkspaceFiles.ProtoReflect.Descriptor instead.
+func (*SearchWorkspaceFiles) Descriptor() ([]byte, []int) {
+	return file_session_proto_rawDescGZIP(), []int{51}
+}
+
+func (x *SearchWorkspaceFiles) GetRootPath() string {
+	if x != nil {
+		return x.RootPath
+	}
+	return ""
+}
+
+func (x *SearchWorkspaceFiles) GetQuery() string {
+	if x != nil {
+		return x.Query
+	}
+	return ""
+}
+
+func (x *SearchWorkspaceFiles) GetLimit() uint32 {
+	if x != nil {
+		return x.Limit
+	}
+	return 0
+}
+
+func (x *SearchWorkspaceFiles) GetIncludeHidden() bool {
+	if x != nil {
+		return x.IncludeHidden
+	}
+	return false
+}
+
+type WorkspaceSearchResult struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	CanonicalRoot string                 `protobuf:"bytes,1,opt,name=canonical_root,json=canonicalRoot,proto3" json:"canonical_root,omitempty"`
+	Entries       []*RemoteFsEntry       `protobuf:"bytes,2,rep,name=entries,proto3" json:"entries,omitempty"`
+	Truncated     bool                   `protobuf:"varint,3,opt,name=truncated,proto3" json:"truncated,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *WorkspaceSearchResult) Reset() {
+	*x = WorkspaceSearchResult{}
+	mi := &file_session_proto_msgTypes[52]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WorkspaceSearchResult) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WorkspaceSearchResult) ProtoMessage() {}
+
+func (x *WorkspaceSearchResult) ProtoReflect() protoreflect.Message {
+	mi := &file_session_proto_msgTypes[52]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WorkspaceSearchResult.ProtoReflect.Descriptor instead.
+func (*WorkspaceSearchResult) Descriptor() ([]byte, []int) {
+	return file_session_proto_rawDescGZIP(), []int{52}
+}
+
+func (x *WorkspaceSearchResult) GetCanonicalRoot() string {
+	if x != nil {
+		return x.CanonicalRoot
+	}
+	return ""
+}
+
+func (x *WorkspaceSearchResult) GetEntries() []*RemoteFsEntry {
+	if x != nil {
+		return x.Entries
+	}
+	return nil
+}
+
+func (x *WorkspaceSearchResult) GetTruncated() bool {
+	if x != nil {
+		return x.Truncated
+	}
+	return false
+}
+
+type CreateDirectory struct {
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	ParentPath string                 `protobuf:"bytes,1,opt,name=parent_path,json=parentPath,proto3" json:"parent_path,omitempty"`
+	// One path segment: it must not contain a separator, a trailing dot segment
+	// or a NUL byte.
+	Name          string `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CreateDirectory) Reset() {
+	*x = CreateDirectory{}
+	mi := &file_session_proto_msgTypes[53]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CreateDirectory) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CreateDirectory) ProtoMessage() {}
+
+func (x *CreateDirectory) ProtoReflect() protoreflect.Message {
+	mi := &file_session_proto_msgTypes[53]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CreateDirectory.ProtoReflect.Descriptor instead.
+func (*CreateDirectory) Descriptor() ([]byte, []int) {
+	return file_session_proto_rawDescGZIP(), []int{53}
+}
+
+func (x *CreateDirectory) GetParentPath() string {
+	if x != nil {
+		return x.ParentPath
+	}
+	return ""
+}
+
+func (x *CreateDirectory) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+type CreateDirectoryResult struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	CanonicalPath string                 `protobuf:"bytes,1,opt,name=canonical_path,json=canonicalPath,proto3" json:"canonical_path,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CreateDirectoryResult) Reset() {
+	*x = CreateDirectoryResult{}
+	mi := &file_session_proto_msgTypes[54]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CreateDirectoryResult) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CreateDirectoryResult) ProtoMessage() {}
+
+func (x *CreateDirectoryResult) ProtoReflect() protoreflect.Message {
+	mi := &file_session_proto_msgTypes[54]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CreateDirectoryResult.ProtoReflect.Descriptor instead.
+func (*CreateDirectoryResult) Descriptor() ([]byte, []int) {
+	return file_session_proto_rawDescGZIP(), []int{54}
+}
+
+func (x *CreateDirectoryResult) GetCanonicalPath() string {
+	if x != nil {
+		return x.CanonicalPath
+	}
+	return ""
+}
+
+type ComposerCommandEntry struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Stable Source-owned identity of this command or skill.
+	Id string `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	// The trigger token without the leading slash, for example "review".
+	TriggerName string              `protobuf:"bytes,2,opt,name=trigger_name,json=triggerName,proto3" json:"trigger_name,omitempty"`
+	Description string              `protobuf:"bytes,3,opt,name=description,proto3" json:"description,omitempty"`
+	Kind        ComposerCommandKind `protobuf:"varint,4,opt,name=kind,proto3,enum=whalerein.v1.ComposerCommandKind" json:"kind,omitempty"`
+	// True for a zero-argument command that runs immediately on selection.
+	Instant       bool `protobuf:"varint,5,opt,name=instant,proto3" json:"instant,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ComposerCommandEntry) Reset() {
+	*x = ComposerCommandEntry{}
+	mi := &file_session_proto_msgTypes[55]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ComposerCommandEntry) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ComposerCommandEntry) ProtoMessage() {}
+
+func (x *ComposerCommandEntry) ProtoReflect() protoreflect.Message {
+	mi := &file_session_proto_msgTypes[55]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ComposerCommandEntry.ProtoReflect.Descriptor instead.
+func (*ComposerCommandEntry) Descriptor() ([]byte, []int) {
+	return file_session_proto_rawDescGZIP(), []int{55}
+}
+
+func (x *ComposerCommandEntry) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *ComposerCommandEntry) GetTriggerName() string {
+	if x != nil {
+		return x.TriggerName
+	}
+	return ""
+}
+
+func (x *ComposerCommandEntry) GetDescription() string {
+	if x != nil {
+		return x.Description
+	}
+	return ""
+}
+
+func (x *ComposerCommandEntry) GetKind() ComposerCommandKind {
+	if x != nil {
+		return x.Kind
+	}
+	return ComposerCommandKind_COMPOSER_COMMAND_KIND_UNSPECIFIED
+}
+
+func (x *ComposerCommandEntry) GetInstant() bool {
+	if x != nil {
+		return x.Instant
+	}
+	return false
+}
+
+type ListComposerCommands struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The stable Agent id from the Host catalog is required.
+	AgentId       string `protobuf:"bytes,1,opt,name=agent_id,json=agentId,proto3" json:"agent_id,omitempty"`
+	SessionId     string `protobuf:"bytes,2,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListComposerCommands) Reset() {
+	*x = ListComposerCommands{}
+	mi := &file_session_proto_msgTypes[56]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListComposerCommands) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListComposerCommands) ProtoMessage() {}
+
+func (x *ListComposerCommands) ProtoReflect() protoreflect.Message {
+	mi := &file_session_proto_msgTypes[56]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListComposerCommands.ProtoReflect.Descriptor instead.
+func (*ListComposerCommands) Descriptor() ([]byte, []int) {
+	return file_session_proto_rawDescGZIP(), []int{56}
+}
+
+func (x *ListComposerCommands) GetAgentId() string {
+	if x != nil {
+		return x.AgentId
+	}
+	return ""
+}
+
+func (x *ListComposerCommands) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+type ComposerCommandCatalog struct {
+	state         protoimpl.MessageState  `protogen:"open.v1"`
+	Entries       []*ComposerCommandEntry `protobuf:"bytes,1,rep,name=entries,proto3" json:"entries,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ComposerCommandCatalog) Reset() {
+	*x = ComposerCommandCatalog{}
+	mi := &file_session_proto_msgTypes[57]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ComposerCommandCatalog) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ComposerCommandCatalog) ProtoMessage() {}
+
+func (x *ComposerCommandCatalog) ProtoReflect() protoreflect.Message {
+	mi := &file_session_proto_msgTypes[57]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ComposerCommandCatalog.ProtoReflect.Descriptor instead.
+func (*ComposerCommandCatalog) Descriptor() ([]byte, []int) {
+	return file_session_proto_rawDescGZIP(), []int{57}
+}
+
+func (x *ComposerCommandCatalog) GetEntries() []*ComposerCommandEntry {
+	if x != nil {
+		return x.Entries
+	}
+	return nil
+}
+
 type Interrupt struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
@@ -4882,7 +6055,7 @@ type Interrupt struct {
 
 func (x *Interrupt) Reset() {
 	*x = Interrupt{}
-	mi := &file_session_proto_msgTypes[45]
+	mi := &file_session_proto_msgTypes[58]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4894,7 +6067,7 @@ func (x *Interrupt) String() string {
 func (*Interrupt) ProtoMessage() {}
 
 func (x *Interrupt) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[45]
+	mi := &file_session_proto_msgTypes[58]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4907,7 +6080,7 @@ func (x *Interrupt) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Interrupt.ProtoReflect.Descriptor instead.
 func (*Interrupt) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{45}
+	return file_session_proto_rawDescGZIP(), []int{58}
 }
 
 func (x *Interrupt) GetSessionId() string {
@@ -4929,7 +6102,7 @@ type ResolveApproval struct {
 
 func (x *ResolveApproval) Reset() {
 	*x = ResolveApproval{}
-	mi := &file_session_proto_msgTypes[46]
+	mi := &file_session_proto_msgTypes[59]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4941,7 +6114,7 @@ func (x *ResolveApproval) String() string {
 func (*ResolveApproval) ProtoMessage() {}
 
 func (x *ResolveApproval) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[46]
+	mi := &file_session_proto_msgTypes[59]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4954,7 +6127,7 @@ func (x *ResolveApproval) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResolveApproval.ProtoReflect.Descriptor instead.
 func (*ResolveApproval) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{46}
+	return file_session_proto_rawDescGZIP(), []int{59}
 }
 
 func (x *ResolveApproval) GetApprovalId() string {
@@ -4994,7 +6167,7 @@ type Ping struct {
 
 func (x *Ping) Reset() {
 	*x = Ping{}
-	mi := &file_session_proto_msgTypes[47]
+	mi := &file_session_proto_msgTypes[60]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5006,7 +6179,7 @@ func (x *Ping) String() string {
 func (*Ping) ProtoMessage() {}
 
 func (x *Ping) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[47]
+	mi := &file_session_proto_msgTypes[60]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5019,7 +6192,7 @@ func (x *Ping) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Ping.ProtoReflect.Descriptor instead.
 func (*Ping) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{47}
+	return file_session_proto_rawDescGZIP(), []int{60}
 }
 
 func (x *Ping) GetClientTimeUnixMs() int64 {
@@ -5038,7 +6211,7 @@ type Pong struct {
 
 func (x *Pong) Reset() {
 	*x = Pong{}
-	mi := &file_session_proto_msgTypes[48]
+	mi := &file_session_proto_msgTypes[61]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5050,7 +6223,7 @@ func (x *Pong) String() string {
 func (*Pong) ProtoMessage() {}
 
 func (x *Pong) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[48]
+	mi := &file_session_proto_msgTypes[61]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5063,7 +6236,7 @@ func (x *Pong) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Pong.ProtoReflect.Descriptor instead.
 func (*Pong) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{48}
+	return file_session_proto_rawDescGZIP(), []int{61}
 }
 
 func (x *Pong) GetHostTimeUnixMs() int64 {
@@ -5099,7 +6272,7 @@ type SessionSummary struct {
 
 func (x *SessionSummary) Reset() {
 	*x = SessionSummary{}
-	mi := &file_session_proto_msgTypes[49]
+	mi := &file_session_proto_msgTypes[62]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5111,7 +6284,7 @@ func (x *SessionSummary) String() string {
 func (*SessionSummary) ProtoMessage() {}
 
 func (x *SessionSummary) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[49]
+	mi := &file_session_proto_msgTypes[62]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5124,7 +6297,7 @@ func (x *SessionSummary) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SessionSummary.ProtoReflect.Descriptor instead.
 func (*SessionSummary) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{49}
+	return file_session_proto_rawDescGZIP(), []int{62}
 }
 
 func (x *SessionSummary) GetSessionId() string {
@@ -5257,7 +6430,7 @@ type SessionList struct {
 
 func (x *SessionList) Reset() {
 	*x = SessionList{}
-	mi := &file_session_proto_msgTypes[50]
+	mi := &file_session_proto_msgTypes[63]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5269,7 +6442,7 @@ func (x *SessionList) String() string {
 func (*SessionList) ProtoMessage() {}
 
 func (x *SessionList) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[50]
+	mi := &file_session_proto_msgTypes[63]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5282,7 +6455,7 @@ func (x *SessionList) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SessionList.ProtoReflect.Descriptor instead.
 func (*SessionList) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{50}
+	return file_session_proto_rawDescGZIP(), []int{63}
 }
 
 func (x *SessionList) GetSessions() []*SessionSummary {
@@ -5324,7 +6497,7 @@ type CommandAccepted struct {
 
 func (x *CommandAccepted) Reset() {
 	*x = CommandAccepted{}
-	mi := &file_session_proto_msgTypes[51]
+	mi := &file_session_proto_msgTypes[64]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5336,7 +6509,7 @@ func (x *CommandAccepted) String() string {
 func (*CommandAccepted) ProtoMessage() {}
 
 func (x *CommandAccepted) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[51]
+	mi := &file_session_proto_msgTypes[64]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5349,7 +6522,7 @@ func (x *CommandAccepted) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CommandAccepted.ProtoReflect.Descriptor instead.
 func (*CommandAccepted) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{51}
+	return file_session_proto_rawDescGZIP(), []int{64}
 }
 
 func (x *CommandAccepted) GetMessageId() string {
@@ -5379,7 +6552,7 @@ type CommandResult struct {
 
 func (x *CommandResult) Reset() {
 	*x = CommandResult{}
-	mi := &file_session_proto_msgTypes[52]
+	mi := &file_session_proto_msgTypes[65]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5391,7 +6564,7 @@ func (x *CommandResult) String() string {
 func (*CommandResult) ProtoMessage() {}
 
 func (x *CommandResult) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[52]
+	mi := &file_session_proto_msgTypes[65]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5404,7 +6577,7 @@ func (x *CommandResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CommandResult.ProtoReflect.Descriptor instead.
 func (*CommandResult) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{52}
+	return file_session_proto_rawDescGZIP(), []int{65}
 }
 
 func (x *CommandResult) GetFound() bool {
@@ -5464,7 +6637,7 @@ type Approval struct {
 
 func (x *Approval) Reset() {
 	*x = Approval{}
-	mi := &file_session_proto_msgTypes[53]
+	mi := &file_session_proto_msgTypes[66]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5476,7 +6649,7 @@ func (x *Approval) String() string {
 func (*Approval) ProtoMessage() {}
 
 func (x *Approval) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[53]
+	mi := &file_session_proto_msgTypes[66]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5489,7 +6662,7 @@ func (x *Approval) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Approval.ProtoReflect.Descriptor instead.
 func (*Approval) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{53}
+	return file_session_proto_rawDescGZIP(), []int{66}
 }
 
 func (x *Approval) GetApprovalId() string {
@@ -5609,7 +6782,7 @@ type HostCatalogChanged struct {
 
 func (x *HostCatalogChanged) Reset() {
 	*x = HostCatalogChanged{}
-	mi := &file_session_proto_msgTypes[54]
+	mi := &file_session_proto_msgTypes[67]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5621,7 +6794,7 @@ func (x *HostCatalogChanged) String() string {
 func (*HostCatalogChanged) ProtoMessage() {}
 
 func (x *HostCatalogChanged) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[54]
+	mi := &file_session_proto_msgTypes[67]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5634,7 +6807,7 @@ func (x *HostCatalogChanged) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HostCatalogChanged.ProtoReflect.Descriptor instead.
 func (*HostCatalogChanged) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{54}
+	return file_session_proto_rawDescGZIP(), []int{67}
 }
 
 func (x *HostCatalogChanged) GetVersion() uint64 {
@@ -5661,7 +6834,7 @@ type EventPayload struct {
 
 func (x *EventPayload) Reset() {
 	*x = EventPayload{}
-	mi := &file_session_proto_msgTypes[55]
+	mi := &file_session_proto_msgTypes[68]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5673,7 +6846,7 @@ func (x *EventPayload) String() string {
 func (*EventPayload) ProtoMessage() {}
 
 func (x *EventPayload) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[55]
+	mi := &file_session_proto_msgTypes[68]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5686,7 +6859,7 @@ func (x *EventPayload) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EventPayload.ProtoReflect.Descriptor instead.
 func (*EventPayload) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{55}
+	return file_session_proto_rawDescGZIP(), []int{68}
 }
 
 func (x *EventPayload) GetUpdate() *SessionUpdate {
@@ -5723,7 +6896,7 @@ type WatchClosed struct {
 
 func (x *WatchClosed) Reset() {
 	*x = WatchClosed{}
-	mi := &file_session_proto_msgTypes[56]
+	mi := &file_session_proto_msgTypes[69]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5735,7 +6908,7 @@ func (x *WatchClosed) String() string {
 func (*WatchClosed) ProtoMessage() {}
 
 func (x *WatchClosed) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[56]
+	mi := &file_session_proto_msgTypes[69]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5748,7 +6921,7 @@ func (x *WatchClosed) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WatchClosed.ProtoReflect.Descriptor instead.
 func (*WatchClosed) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{56}
+	return file_session_proto_rawDescGZIP(), []int{69}
 }
 
 func (x *WatchClosed) GetWatchId() string {
@@ -5784,7 +6957,7 @@ type SessionKey struct {
 
 func (x *SessionKey) Reset() {
 	*x = SessionKey{}
-	mi := &file_session_proto_msgTypes[57]
+	mi := &file_session_proto_msgTypes[70]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5796,7 +6969,7 @@ func (x *SessionKey) String() string {
 func (*SessionKey) ProtoMessage() {}
 
 func (x *SessionKey) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[57]
+	mi := &file_session_proto_msgTypes[70]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5809,7 +6982,7 @@ func (x *SessionKey) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SessionKey.ProtoReflect.Descriptor instead.
 func (*SessionKey) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{57}
+	return file_session_proto_rawDescGZIP(), []int{70}
 }
 
 func (x *SessionKey) GetHostId() string {
@@ -5861,7 +7034,7 @@ type SourceCapabilities struct {
 
 func (x *SourceCapabilities) Reset() {
 	*x = SourceCapabilities{}
-	mi := &file_session_proto_msgTypes[58]
+	mi := &file_session_proto_msgTypes[71]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5873,7 +7046,7 @@ func (x *SourceCapabilities) String() string {
 func (*SourceCapabilities) ProtoMessage() {}
 
 func (x *SourceCapabilities) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[58]
+	mi := &file_session_proto_msgTypes[71]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5886,7 +7059,7 @@ func (x *SourceCapabilities) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SourceCapabilities.ProtoReflect.Descriptor instead.
 func (*SourceCapabilities) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{58}
+	return file_session_proto_rawDescGZIP(), []int{71}
 }
 
 func (x *SourceCapabilities) GetHistory() bool {
@@ -6091,7 +7264,7 @@ type SourceInstance struct {
 
 func (x *SourceInstance) Reset() {
 	*x = SourceInstance{}
-	mi := &file_session_proto_msgTypes[59]
+	mi := &file_session_proto_msgTypes[72]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6103,7 +7276,7 @@ func (x *SourceInstance) String() string {
 func (*SourceInstance) ProtoMessage() {}
 
 func (x *SourceInstance) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[59]
+	mi := &file_session_proto_msgTypes[72]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6116,7 +7289,7 @@ func (x *SourceInstance) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SourceInstance.ProtoReflect.Descriptor instead.
 func (*SourceInstance) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{59}
+	return file_session_proto_rawDescGZIP(), []int{72}
 }
 
 func (x *SourceInstance) GetAgentId() string {
@@ -6231,7 +7404,7 @@ type SourceCatalog struct {
 
 func (x *SourceCatalog) Reset() {
 	*x = SourceCatalog{}
-	mi := &file_session_proto_msgTypes[60]
+	mi := &file_session_proto_msgTypes[73]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6243,7 +7416,7 @@ func (x *SourceCatalog) String() string {
 func (*SourceCatalog) ProtoMessage() {}
 
 func (x *SourceCatalog) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[60]
+	mi := &file_session_proto_msgTypes[73]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6256,7 +7429,7 @@ func (x *SourceCatalog) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SourceCatalog.ProtoReflect.Descriptor instead.
 func (*SourceCatalog) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{60}
+	return file_session_proto_rawDescGZIP(), []int{73}
 }
 
 func (x *SourceCatalog) GetVisibilityGeneration() uint64 {
@@ -6288,7 +7461,7 @@ type ListSources struct {
 
 func (x *ListSources) Reset() {
 	*x = ListSources{}
-	mi := &file_session_proto_msgTypes[61]
+	mi := &file_session_proto_msgTypes[74]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6300,7 +7473,7 @@ func (x *ListSources) String() string {
 func (*ListSources) ProtoMessage() {}
 
 func (x *ListSources) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[61]
+	mi := &file_session_proto_msgTypes[74]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6313,7 +7486,7 @@ func (x *ListSources) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListSources.ProtoReflect.Descriptor instead.
 func (*ListSources) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{61}
+	return file_session_proto_rawDescGZIP(), []int{74}
 }
 
 // Empty request for the canonical Host runtime diagnostics document.
@@ -6325,7 +7498,7 @@ type GetRuntimeSnapshot struct {
 
 func (x *GetRuntimeSnapshot) Reset() {
 	*x = GetRuntimeSnapshot{}
-	mi := &file_session_proto_msgTypes[62]
+	mi := &file_session_proto_msgTypes[75]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6337,7 +7510,7 @@ func (x *GetRuntimeSnapshot) String() string {
 func (*GetRuntimeSnapshot) ProtoMessage() {}
 
 func (x *GetRuntimeSnapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[62]
+	mi := &file_session_proto_msgTypes[75]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6350,7 +7523,7 @@ func (x *GetRuntimeSnapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetRuntimeSnapshot.ProtoReflect.Descriptor instead.
 func (*GetRuntimeSnapshot) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{62}
+	return file_session_proto_rawDescGZIP(), []int{75}
 }
 
 // One exact, display-safe RuntimeSnapshot document. The string is UTF-8 JSON
@@ -6365,7 +7538,7 @@ type RuntimeSnapshotView struct {
 
 func (x *RuntimeSnapshotView) Reset() {
 	*x = RuntimeSnapshotView{}
-	mi := &file_session_proto_msgTypes[63]
+	mi := &file_session_proto_msgTypes[76]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6377,7 +7550,7 @@ func (x *RuntimeSnapshotView) String() string {
 func (*RuntimeSnapshotView) ProtoMessage() {}
 
 func (x *RuntimeSnapshotView) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[63]
+	mi := &file_session_proto_msgTypes[76]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6390,7 +7563,7 @@ func (x *RuntimeSnapshotView) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RuntimeSnapshotView.ProtoReflect.Descriptor instead.
 func (*RuntimeSnapshotView) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{63}
+	return file_session_proto_rawDescGZIP(), []int{76}
 }
 
 func (x *RuntimeSnapshotView) GetSnapshot() string {
@@ -6410,7 +7583,7 @@ type AttemptRef struct {
 
 func (x *AttemptRef) Reset() {
 	*x = AttemptRef{}
-	mi := &file_session_proto_msgTypes[64]
+	mi := &file_session_proto_msgTypes[77]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6422,7 +7595,7 @@ func (x *AttemptRef) String() string {
 func (*AttemptRef) ProtoMessage() {}
 
 func (x *AttemptRef) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[64]
+	mi := &file_session_proto_msgTypes[77]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6435,7 +7608,7 @@ func (x *AttemptRef) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AttemptRef.ProtoReflect.Descriptor instead.
 func (*AttemptRef) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{64}
+	return file_session_proto_rawDescGZIP(), []int{77}
 }
 
 func (x *AttemptRef) GetLiveEpoch() string {
@@ -6461,7 +7634,7 @@ type TextContent struct {
 
 func (x *TextContent) Reset() {
 	*x = TextContent{}
-	mi := &file_session_proto_msgTypes[65]
+	mi := &file_session_proto_msgTypes[78]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6473,7 +7646,7 @@ func (x *TextContent) String() string {
 func (*TextContent) ProtoMessage() {}
 
 func (x *TextContent) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[65]
+	mi := &file_session_proto_msgTypes[78]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6486,7 +7659,7 @@ func (x *TextContent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TextContent.ProtoReflect.Descriptor instead.
 func (*TextContent) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{65}
+	return file_session_proto_rawDescGZIP(), []int{78}
 }
 
 func (x *TextContent) GetText() string {
@@ -6507,7 +7680,7 @@ type ReasoningContent struct {
 
 func (x *ReasoningContent) Reset() {
 	*x = ReasoningContent{}
-	mi := &file_session_proto_msgTypes[66]
+	mi := &file_session_proto_msgTypes[79]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6519,7 +7692,7 @@ func (x *ReasoningContent) String() string {
 func (*ReasoningContent) ProtoMessage() {}
 
 func (x *ReasoningContent) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[66]
+	mi := &file_session_proto_msgTypes[79]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6532,7 +7705,7 @@ func (x *ReasoningContent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReasoningContent.ProtoReflect.Descriptor instead.
 func (*ReasoningContent) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{66}
+	return file_session_proto_rawDescGZIP(), []int{79}
 }
 
 func (x *ReasoningContent) GetText() string {
@@ -6552,7 +7725,7 @@ type LiveBlockDelta struct {
 
 func (x *LiveBlockDelta) Reset() {
 	*x = LiveBlockDelta{}
-	mi := &file_session_proto_msgTypes[67]
+	mi := &file_session_proto_msgTypes[80]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6564,7 +7737,7 @@ func (x *LiveBlockDelta) String() string {
 func (*LiveBlockDelta) ProtoMessage() {}
 
 func (x *LiveBlockDelta) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[67]
+	mi := &file_session_proto_msgTypes[80]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6577,7 +7750,7 @@ func (x *LiveBlockDelta) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LiveBlockDelta.ProtoReflect.Descriptor instead.
 func (*LiveBlockDelta) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{67}
+	return file_session_proto_rawDescGZIP(), []int{80}
 }
 
 func (x *LiveBlockDelta) GetKind() BlockKind {
@@ -6604,7 +7777,7 @@ type LiveBlockReset struct {
 
 func (x *LiveBlockReset) Reset() {
 	*x = LiveBlockReset{}
-	mi := &file_session_proto_msgTypes[68]
+	mi := &file_session_proto_msgTypes[81]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6616,7 +7789,7 @@ func (x *LiveBlockReset) String() string {
 func (*LiveBlockReset) ProtoMessage() {}
 
 func (x *LiveBlockReset) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[68]
+	mi := &file_session_proto_msgTypes[81]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6629,7 +7802,7 @@ func (x *LiveBlockReset) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LiveBlockReset.ProtoReflect.Descriptor instead.
 func (*LiveBlockReset) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{68}
+	return file_session_proto_rawDescGZIP(), []int{81}
 }
 
 func (x *LiveBlockReset) GetKind() BlockKind {
@@ -6661,7 +7834,7 @@ type ToolResultPart struct {
 
 func (x *ToolResultPart) Reset() {
 	*x = ToolResultPart{}
-	mi := &file_session_proto_msgTypes[69]
+	mi := &file_session_proto_msgTypes[82]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6673,7 +7846,7 @@ func (x *ToolResultPart) String() string {
 func (*ToolResultPart) ProtoMessage() {}
 
 func (x *ToolResultPart) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[69]
+	mi := &file_session_proto_msgTypes[82]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6686,7 +7859,7 @@ func (x *ToolResultPart) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ToolResultPart.ProtoReflect.Descriptor instead.
 func (*ToolResultPart) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{69}
+	return file_session_proto_rawDescGZIP(), []int{82}
 }
 
 func (x *ToolResultPart) GetContent() isToolResultPart_Content {
@@ -6755,7 +7928,7 @@ type ToolActivity struct {
 
 func (x *ToolActivity) Reset() {
 	*x = ToolActivity{}
-	mi := &file_session_proto_msgTypes[70]
+	mi := &file_session_proto_msgTypes[83]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6767,7 +7940,7 @@ func (x *ToolActivity) String() string {
 func (*ToolActivity) ProtoMessage() {}
 
 func (x *ToolActivity) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[70]
+	mi := &file_session_proto_msgTypes[83]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6780,7 +7953,7 @@ func (x *ToolActivity) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ToolActivity.ProtoReflect.Descriptor instead.
 func (*ToolActivity) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{70}
+	return file_session_proto_rawDescGZIP(), []int{83}
 }
 
 func (x *ToolActivity) GetCallId() string {
@@ -6859,7 +8032,7 @@ type NoticeContent struct {
 
 func (x *NoticeContent) Reset() {
 	*x = NoticeContent{}
-	mi := &file_session_proto_msgTypes[71]
+	mi := &file_session_proto_msgTypes[84]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6871,7 +8044,7 @@ func (x *NoticeContent) String() string {
 func (*NoticeContent) ProtoMessage() {}
 
 func (x *NoticeContent) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[71]
+	mi := &file_session_proto_msgTypes[84]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6884,7 +8057,7 @@ func (x *NoticeContent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NoticeContent.ProtoReflect.Descriptor instead.
 func (*NoticeContent) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{71}
+	return file_session_proto_rawDescGZIP(), []int{84}
 }
 
 func (x *NoticeContent) GetCategory() NoticeCategory {
@@ -6932,7 +8105,7 @@ type AttachmentContent struct {
 
 func (x *AttachmentContent) Reset() {
 	*x = AttachmentContent{}
-	mi := &file_session_proto_msgTypes[72]
+	mi := &file_session_proto_msgTypes[85]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6944,7 +8117,7 @@ func (x *AttachmentContent) String() string {
 func (*AttachmentContent) ProtoMessage() {}
 
 func (x *AttachmentContent) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[72]
+	mi := &file_session_proto_msgTypes[85]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6957,7 +8130,7 @@ func (x *AttachmentContent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AttachmentContent.ProtoReflect.Descriptor instead.
 func (*AttachmentContent) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{72}
+	return file_session_proto_rawDescGZIP(), []int{85}
 }
 
 func (x *AttachmentContent) GetMediaType() string {
@@ -7033,7 +8206,7 @@ type ContentBlock struct {
 
 func (x *ContentBlock) Reset() {
 	*x = ContentBlock{}
-	mi := &file_session_proto_msgTypes[73]
+	mi := &file_session_proto_msgTypes[86]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7045,7 +8218,7 @@ func (x *ContentBlock) String() string {
 func (*ContentBlock) ProtoMessage() {}
 
 func (x *ContentBlock) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[73]
+	mi := &file_session_proto_msgTypes[86]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7058,7 +8231,7 @@ func (x *ContentBlock) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ContentBlock.ProtoReflect.Descriptor instead.
 func (*ContentBlock) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{73}
+	return file_session_proto_rawDescGZIP(), []int{86}
 }
 
 func (x *ContentBlock) GetBlockId() string {
@@ -7168,7 +8341,7 @@ type ConversationMessage struct {
 
 func (x *ConversationMessage) Reset() {
 	*x = ConversationMessage{}
-	mi := &file_session_proto_msgTypes[74]
+	mi := &file_session_proto_msgTypes[87]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7180,7 +8353,7 @@ func (x *ConversationMessage) String() string {
 func (*ConversationMessage) ProtoMessage() {}
 
 func (x *ConversationMessage) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[74]
+	mi := &file_session_proto_msgTypes[87]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7193,7 +8366,7 @@ func (x *ConversationMessage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConversationMessage.ProtoReflect.Descriptor instead.
 func (*ConversationMessage) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{74}
+	return file_session_proto_rawDescGZIP(), []int{87}
 }
 
 func (x *ConversationMessage) GetMessageId() string {
@@ -7241,7 +8414,7 @@ type MessageUpsert struct {
 
 func (x *MessageUpsert) Reset() {
 	*x = MessageUpsert{}
-	mi := &file_session_proto_msgTypes[75]
+	mi := &file_session_proto_msgTypes[88]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7253,7 +8426,7 @@ func (x *MessageUpsert) String() string {
 func (*MessageUpsert) ProtoMessage() {}
 
 func (x *MessageUpsert) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[75]
+	mi := &file_session_proto_msgTypes[88]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7266,7 +8439,7 @@ func (x *MessageUpsert) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MessageUpsert.ProtoReflect.Descriptor instead.
 func (*MessageUpsert) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{75}
+	return file_session_proto_rawDescGZIP(), []int{88}
 }
 
 func (x *MessageUpsert) GetMessage() *ConversationMessage {
@@ -7297,7 +8470,7 @@ type HistoryBatch struct {
 
 func (x *HistoryBatch) Reset() {
 	*x = HistoryBatch{}
-	mi := &file_session_proto_msgTypes[76]
+	mi := &file_session_proto_msgTypes[89]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7309,7 +8482,7 @@ func (x *HistoryBatch) String() string {
 func (*HistoryBatch) ProtoMessage() {}
 
 func (x *HistoryBatch) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[76]
+	mi := &file_session_proto_msgTypes[89]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7322,7 +8495,7 @@ func (x *HistoryBatch) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HistoryBatch.ProtoReflect.Descriptor instead.
 func (*HistoryBatch) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{76}
+	return file_session_proto_rawDescGZIP(), []int{89}
 }
 
 func (x *HistoryBatch) GetFromCursor() string {
@@ -7373,7 +8546,7 @@ type HistoryPageSelection struct {
 
 func (x *HistoryPageSelection) Reset() {
 	*x = HistoryPageSelection{}
-	mi := &file_session_proto_msgTypes[77]
+	mi := &file_session_proto_msgTypes[90]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7385,7 +8558,7 @@ func (x *HistoryPageSelection) String() string {
 func (*HistoryPageSelection) ProtoMessage() {}
 
 func (x *HistoryPageSelection) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[77]
+	mi := &file_session_proto_msgTypes[90]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7398,7 +8571,7 @@ func (x *HistoryPageSelection) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HistoryPageSelection.ProtoReflect.Descriptor instead.
 func (*HistoryPageSelection) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{77}
+	return file_session_proto_rawDescGZIP(), []int{90}
 }
 
 func (x *HistoryPageSelection) GetBeforeCursor() string {
@@ -7422,7 +8595,7 @@ type CommittedMessageRef struct {
 
 func (x *CommittedMessageRef) Reset() {
 	*x = CommittedMessageRef{}
-	mi := &file_session_proto_msgTypes[78]
+	mi := &file_session_proto_msgTypes[91]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7434,7 +8607,7 @@ func (x *CommittedMessageRef) String() string {
 func (*CommittedMessageRef) ProtoMessage() {}
 
 func (x *CommittedMessageRef) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[78]
+	mi := &file_session_proto_msgTypes[91]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7447,7 +8620,7 @@ func (x *CommittedMessageRef) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CommittedMessageRef.ProtoReflect.Descriptor instead.
 func (*CommittedMessageRef) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{78}
+	return file_session_proto_rawDescGZIP(), []int{91}
 }
 
 func (x *CommittedMessageRef) GetSession() *SessionKey {
@@ -7503,7 +8676,7 @@ type HistoryRead struct {
 
 func (x *HistoryRead) Reset() {
 	*x = HistoryRead{}
-	mi := &file_session_proto_msgTypes[79]
+	mi := &file_session_proto_msgTypes[92]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7515,7 +8688,7 @@ func (x *HistoryRead) String() string {
 func (*HistoryRead) ProtoMessage() {}
 
 func (x *HistoryRead) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[79]
+	mi := &file_session_proto_msgTypes[92]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7528,7 +8701,7 @@ func (x *HistoryRead) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HistoryRead.ProtoReflect.Descriptor instead.
 func (*HistoryRead) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{79}
+	return file_session_proto_rawDescGZIP(), []int{92}
 }
 
 func (x *HistoryRead) GetSessionId() string {
@@ -7620,7 +8793,7 @@ type HistoryPage struct {
 
 func (x *HistoryPage) Reset() {
 	*x = HistoryPage{}
-	mi := &file_session_proto_msgTypes[80]
+	mi := &file_session_proto_msgTypes[93]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7632,7 +8805,7 @@ func (x *HistoryPage) String() string {
 func (*HistoryPage) ProtoMessage() {}
 
 func (x *HistoryPage) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[80]
+	mi := &file_session_proto_msgTypes[93]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7645,7 +8818,7 @@ func (x *HistoryPage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HistoryPage.ProtoReflect.Descriptor instead.
 func (*HistoryPage) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{80}
+	return file_session_proto_rawDescGZIP(), []int{93}
 }
 
 func (x *HistoryPage) GetSession() *SessionKey {
@@ -7720,7 +8893,7 @@ type AttachmentPolicy struct {
 
 func (x *AttachmentPolicy) Reset() {
 	*x = AttachmentPolicy{}
-	mi := &file_session_proto_msgTypes[81]
+	mi := &file_session_proto_msgTypes[94]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7732,7 +8905,7 @@ func (x *AttachmentPolicy) String() string {
 func (*AttachmentPolicy) ProtoMessage() {}
 
 func (x *AttachmentPolicy) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[81]
+	mi := &file_session_proto_msgTypes[94]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7745,7 +8918,7 @@ func (x *AttachmentPolicy) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AttachmentPolicy.ProtoReflect.Descriptor instead.
 func (*AttachmentPolicy) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{81}
+	return file_session_proto_rawDescGZIP(), []int{94}
 }
 
 func (x *AttachmentPolicy) GetMaxTotalBytes() uint64 {
@@ -7798,7 +8971,7 @@ type AttachmentObject struct {
 
 func (x *AttachmentObject) Reset() {
 	*x = AttachmentObject{}
-	mi := &file_session_proto_msgTypes[82]
+	mi := &file_session_proto_msgTypes[95]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7810,7 +8983,7 @@ func (x *AttachmentObject) String() string {
 func (*AttachmentObject) ProtoMessage() {}
 
 func (x *AttachmentObject) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[82]
+	mi := &file_session_proto_msgTypes[95]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7823,7 +8996,7 @@ func (x *AttachmentObject) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AttachmentObject.ProtoReflect.Descriptor instead.
 func (*AttachmentObject) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{82}
+	return file_session_proto_rawDescGZIP(), []int{95}
 }
 
 func (x *AttachmentObject) GetObject() *PayloadReference {
@@ -7882,7 +9055,7 @@ type AttachmentMetadata struct {
 
 func (x *AttachmentMetadata) Reset() {
 	*x = AttachmentMetadata{}
-	mi := &file_session_proto_msgTypes[83]
+	mi := &file_session_proto_msgTypes[96]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7894,7 +9067,7 @@ func (x *AttachmentMetadata) String() string {
 func (*AttachmentMetadata) ProtoMessage() {}
 
 func (x *AttachmentMetadata) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[83]
+	mi := &file_session_proto_msgTypes[96]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7907,7 +9080,7 @@ func (x *AttachmentMetadata) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AttachmentMetadata.ProtoReflect.Descriptor instead.
 func (*AttachmentMetadata) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{83}
+	return file_session_proto_rawDescGZIP(), []int{96}
 }
 
 func (x *AttachmentMetadata) GetSession() *SessionKey {
@@ -7983,7 +9156,7 @@ type OpenAttachment struct {
 
 func (x *OpenAttachment) Reset() {
 	*x = OpenAttachment{}
-	mi := &file_session_proto_msgTypes[84]
+	mi := &file_session_proto_msgTypes[97]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7995,7 +9168,7 @@ func (x *OpenAttachment) String() string {
 func (*OpenAttachment) ProtoMessage() {}
 
 func (x *OpenAttachment) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[84]
+	mi := &file_session_proto_msgTypes[97]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8008,7 +9181,7 @@ func (x *OpenAttachment) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OpenAttachment.ProtoReflect.Descriptor instead.
 func (*OpenAttachment) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{84}
+	return file_session_proto_rawDescGZIP(), []int{97}
 }
 
 func (x *OpenAttachment) GetSession() *SessionKey {
@@ -8034,7 +9207,7 @@ type OpenAttachmentResult struct {
 
 func (x *OpenAttachmentResult) Reset() {
 	*x = OpenAttachmentResult{}
-	mi := &file_session_proto_msgTypes[85]
+	mi := &file_session_proto_msgTypes[98]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8046,7 +9219,7 @@ func (x *OpenAttachmentResult) String() string {
 func (*OpenAttachmentResult) ProtoMessage() {}
 
 func (x *OpenAttachmentResult) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[85]
+	mi := &file_session_proto_msgTypes[98]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8059,7 +9232,7 @@ func (x *OpenAttachmentResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OpenAttachmentResult.ProtoReflect.Descriptor instead.
 func (*OpenAttachmentResult) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{85}
+	return file_session_proto_rawDescGZIP(), []int{98}
 }
 
 func (x *OpenAttachmentResult) GetAttachment() *AttachmentMetadata {
@@ -8080,7 +9253,7 @@ type ReadMessageReply struct {
 
 func (x *ReadMessageReply) Reset() {
 	*x = ReadMessageReply{}
-	mi := &file_session_proto_msgTypes[86]
+	mi := &file_session_proto_msgTypes[99]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8092,7 +9265,7 @@ func (x *ReadMessageReply) String() string {
 func (*ReadMessageReply) ProtoMessage() {}
 
 func (x *ReadMessageReply) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[86]
+	mi := &file_session_proto_msgTypes[99]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8105,7 +9278,7 @@ func (x *ReadMessageReply) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReadMessageReply.ProtoReflect.Descriptor instead.
 func (*ReadMessageReply) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{86}
+	return file_session_proto_rawDescGZIP(), []int{99}
 }
 
 func (x *ReadMessageReply) GetSessionId() string {
@@ -8137,7 +9310,7 @@ type MessageReply struct {
 
 func (x *MessageReply) Reset() {
 	*x = MessageReply{}
-	mi := &file_session_proto_msgTypes[87]
+	mi := &file_session_proto_msgTypes[100]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8149,7 +9322,7 @@ func (x *MessageReply) String() string {
 func (*MessageReply) ProtoMessage() {}
 
 func (x *MessageReply) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[87]
+	mi := &file_session_proto_msgTypes[100]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8162,7 +9335,7 @@ func (x *MessageReply) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MessageReply.ProtoReflect.Descriptor instead.
 func (*MessageReply) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{87}
+	return file_session_proto_rawDescGZIP(), []int{100}
 }
 
 func (x *MessageReply) GetSessionId() string {
@@ -8208,7 +9381,7 @@ type AttemptStarted struct {
 
 func (x *AttemptStarted) Reset() {
 	*x = AttemptStarted{}
-	mi := &file_session_proto_msgTypes[88]
+	mi := &file_session_proto_msgTypes[101]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8220,7 +9393,7 @@ func (x *AttemptStarted) String() string {
 func (*AttemptStarted) ProtoMessage() {}
 
 func (x *AttemptStarted) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[88]
+	mi := &file_session_proto_msgTypes[101]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8233,7 +9406,7 @@ func (x *AttemptStarted) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AttemptStarted.ProtoReflect.Descriptor instead.
 func (*AttemptStarted) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{88}
+	return file_session_proto_rawDescGZIP(), []int{101}
 }
 
 type AttemptEnded struct {
@@ -8245,7 +9418,7 @@ type AttemptEnded struct {
 
 func (x *AttemptEnded) Reset() {
 	*x = AttemptEnded{}
-	mi := &file_session_proto_msgTypes[89]
+	mi := &file_session_proto_msgTypes[102]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8257,7 +9430,7 @@ func (x *AttemptEnded) String() string {
 func (*AttemptEnded) ProtoMessage() {}
 
 func (x *AttemptEnded) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[89]
+	mi := &file_session_proto_msgTypes[102]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8270,7 +9443,7 @@ func (x *AttemptEnded) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AttemptEnded.ProtoReflect.Descriptor instead.
 func (*AttemptEnded) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{89}
+	return file_session_proto_rawDescGZIP(), []int{102}
 }
 
 func (x *AttemptEnded) GetOutcome() AttemptOutcome {
@@ -8299,7 +9472,7 @@ type LiveFrame struct {
 
 func (x *LiveFrame) Reset() {
 	*x = LiveFrame{}
-	mi := &file_session_proto_msgTypes[90]
+	mi := &file_session_proto_msgTypes[103]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8311,7 +9484,7 @@ func (x *LiveFrame) String() string {
 func (*LiveFrame) ProtoMessage() {}
 
 func (x *LiveFrame) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[90]
+	mi := &file_session_proto_msgTypes[103]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8324,7 +9497,7 @@ func (x *LiveFrame) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LiveFrame.ProtoReflect.Descriptor instead.
 func (*LiveFrame) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{90}
+	return file_session_proto_rawDescGZIP(), []int{103}
 }
 
 func (x *LiveFrame) GetAttempt() *AttemptRef {
@@ -8444,7 +9617,7 @@ type SessionState struct {
 
 func (x *SessionState) Reset() {
 	*x = SessionState{}
-	mi := &file_session_proto_msgTypes[91]
+	mi := &file_session_proto_msgTypes[104]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8456,7 +9629,7 @@ func (x *SessionState) String() string {
 func (*SessionState) ProtoMessage() {}
 
 func (x *SessionState) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[91]
+	mi := &file_session_proto_msgTypes[104]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8469,7 +9642,7 @@ func (x *SessionState) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SessionState.ProtoReflect.Descriptor instead.
 func (*SessionState) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{91}
+	return file_session_proto_rawDescGZIP(), []int{104}
 }
 
 func (x *SessionState) GetSession() *SessionKey {
@@ -8530,7 +9703,7 @@ type HistoryReset struct {
 
 func (x *HistoryReset) Reset() {
 	*x = HistoryReset{}
-	mi := &file_session_proto_msgTypes[92]
+	mi := &file_session_proto_msgTypes[105]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8542,7 +9715,7 @@ func (x *HistoryReset) String() string {
 func (*HistoryReset) ProtoMessage() {}
 
 func (x *HistoryReset) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[92]
+	mi := &file_session_proto_msgTypes[105]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8555,7 +9728,7 @@ func (x *HistoryReset) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HistoryReset.ProtoReflect.Descriptor instead.
 func (*HistoryReset) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{92}
+	return file_session_proto_rawDescGZIP(), []int{105}
 }
 
 func (x *HistoryReset) GetReason() string {
@@ -8583,7 +9756,7 @@ type SessionUpdate struct {
 
 func (x *SessionUpdate) Reset() {
 	*x = SessionUpdate{}
-	mi := &file_session_proto_msgTypes[93]
+	mi := &file_session_proto_msgTypes[106]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8595,7 +9768,7 @@ func (x *SessionUpdate) String() string {
 func (*SessionUpdate) ProtoMessage() {}
 
 func (x *SessionUpdate) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[93]
+	mi := &file_session_proto_msgTypes[106]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8608,7 +9781,7 @@ func (x *SessionUpdate) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SessionUpdate.ProtoReflect.Descriptor instead.
 func (*SessionUpdate) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{93}
+	return file_session_proto_rawDescGZIP(), []int{106}
 }
 
 func (x *SessionUpdate) GetWatchId() string {
@@ -8723,7 +9896,7 @@ type ObservationInterests struct {
 
 func (x *ObservationInterests) Reset() {
 	*x = ObservationInterests{}
-	mi := &file_session_proto_msgTypes[94]
+	mi := &file_session_proto_msgTypes[107]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8735,7 +9908,7 @@ func (x *ObservationInterests) String() string {
 func (*ObservationInterests) ProtoMessage() {}
 
 func (x *ObservationInterests) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[94]
+	mi := &file_session_proto_msgTypes[107]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8748,7 +9921,7 @@ func (x *ObservationInterests) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ObservationInterests.ProtoReflect.Descriptor instead.
 func (*ObservationInterests) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{94}
+	return file_session_proto_rawDescGZIP(), []int{107}
 }
 
 func (x *ObservationInterests) GetConversation() bool {
@@ -8775,7 +9948,7 @@ type WatchSession struct {
 
 func (x *WatchSession) Reset() {
 	*x = WatchSession{}
-	mi := &file_session_proto_msgTypes[95]
+	mi := &file_session_proto_msgTypes[108]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8787,7 +9960,7 @@ func (x *WatchSession) String() string {
 func (*WatchSession) ProtoMessage() {}
 
 func (x *WatchSession) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[95]
+	mi := &file_session_proto_msgTypes[108]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8800,7 +9973,7 @@ func (x *WatchSession) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WatchSession.ProtoReflect.Descriptor instead.
 func (*WatchSession) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{95}
+	return file_session_proto_rawDescGZIP(), []int{108}
 }
 
 func (x *WatchSession) GetSessionId() string {
@@ -8831,7 +10004,7 @@ type WatchReady struct {
 
 func (x *WatchReady) Reset() {
 	*x = WatchReady{}
-	mi := &file_session_proto_msgTypes[96]
+	mi := &file_session_proto_msgTypes[109]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8843,7 +10016,7 @@ func (x *WatchReady) String() string {
 func (*WatchReady) ProtoMessage() {}
 
 func (x *WatchReady) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[96]
+	mi := &file_session_proto_msgTypes[109]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8856,7 +10029,7 @@ func (x *WatchReady) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WatchReady.ProtoReflect.Descriptor instead.
 func (*WatchReady) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{96}
+	return file_session_proto_rawDescGZIP(), []int{109}
 }
 
 func (x *WatchReady) GetWatchId() string {
@@ -8900,7 +10073,7 @@ type CheckVersions struct {
 
 func (x *CheckVersions) Reset() {
 	*x = CheckVersions{}
-	mi := &file_session_proto_msgTypes[97]
+	mi := &file_session_proto_msgTypes[110]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8912,7 +10085,7 @@ func (x *CheckVersions) String() string {
 func (*CheckVersions) ProtoMessage() {}
 
 func (x *CheckVersions) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[97]
+	mi := &file_session_proto_msgTypes[110]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8925,7 +10098,7 @@ func (x *CheckVersions) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CheckVersions.ProtoReflect.Descriptor instead.
 func (*CheckVersions) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{97}
+	return file_session_proto_rawDescGZIP(), []int{110}
 }
 
 func (x *CheckVersions) GetSessionId() string {
@@ -8954,7 +10127,7 @@ type VersionCheck struct {
 
 func (x *VersionCheck) Reset() {
 	*x = VersionCheck{}
-	mi := &file_session_proto_msgTypes[98]
+	mi := &file_session_proto_msgTypes[111]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8966,7 +10139,7 @@ func (x *VersionCheck) String() string {
 func (*VersionCheck) ProtoMessage() {}
 
 func (x *VersionCheck) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[98]
+	mi := &file_session_proto_msgTypes[111]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8979,7 +10152,7 @@ func (x *VersionCheck) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VersionCheck.ProtoReflect.Descriptor instead.
 func (*VersionCheck) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{98}
+	return file_session_proto_rawDescGZIP(), []int{111}
 }
 
 func (x *VersionCheck) GetWatchId() string {
@@ -9040,7 +10213,7 @@ type VersionChecks struct {
 
 func (x *VersionChecks) Reset() {
 	*x = VersionChecks{}
-	mi := &file_session_proto_msgTypes[99]
+	mi := &file_session_proto_msgTypes[112]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9052,7 +10225,7 @@ func (x *VersionChecks) String() string {
 func (*VersionChecks) ProtoMessage() {}
 
 func (x *VersionChecks) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[99]
+	mi := &file_session_proto_msgTypes[112]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9065,7 +10238,7 @@ func (x *VersionChecks) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VersionChecks.ProtoReflect.Descriptor instead.
 func (*VersionChecks) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{99}
+	return file_session_proto_rawDescGZIP(), []int{112}
 }
 
 func (x *VersionChecks) GetChecks() []*VersionCheck {
@@ -9084,7 +10257,7 @@ type UnwatchSession struct {
 
 func (x *UnwatchSession) Reset() {
 	*x = UnwatchSession{}
-	mi := &file_session_proto_msgTypes[100]
+	mi := &file_session_proto_msgTypes[113]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9096,7 +10269,7 @@ func (x *UnwatchSession) String() string {
 func (*UnwatchSession) ProtoMessage() {}
 
 func (x *UnwatchSession) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[100]
+	mi := &file_session_proto_msgTypes[113]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9109,7 +10282,7 @@ func (x *UnwatchSession) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UnwatchSession.ProtoReflect.Descriptor instead.
 func (*UnwatchSession) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{100}
+	return file_session_proto_rawDescGZIP(), []int{113}
 }
 
 func (x *UnwatchSession) GetWatchId() string {
@@ -9132,7 +10305,7 @@ type WaitSession struct {
 
 func (x *WaitSession) Reset() {
 	*x = WaitSession{}
-	mi := &file_session_proto_msgTypes[101]
+	mi := &file_session_proto_msgTypes[114]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9144,7 +10317,7 @@ func (x *WaitSession) String() string {
 func (*WaitSession) ProtoMessage() {}
 
 func (x *WaitSession) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[101]
+	mi := &file_session_proto_msgTypes[114]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9157,7 +10330,7 @@ func (x *WaitSession) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WaitSession.ProtoReflect.Descriptor instead.
 func (*WaitSession) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{101}
+	return file_session_proto_rawDescGZIP(), []int{114}
 }
 
 func (x *WaitSession) GetSessionId() string {
@@ -9191,7 +10364,7 @@ type CancelSessionWait struct {
 
 func (x *CancelSessionWait) Reset() {
 	*x = CancelSessionWait{}
-	mi := &file_session_proto_msgTypes[102]
+	mi := &file_session_proto_msgTypes[115]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9203,7 +10376,7 @@ func (x *CancelSessionWait) String() string {
 func (*CancelSessionWait) ProtoMessage() {}
 
 func (x *CancelSessionWait) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[102]
+	mi := &file_session_proto_msgTypes[115]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9216,7 +10389,7 @@ func (x *CancelSessionWait) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CancelSessionWait.ProtoReflect.Descriptor instead.
 func (*CancelSessionWait) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{102}
+	return file_session_proto_rawDescGZIP(), []int{115}
 }
 
 func (x *CancelSessionWait) GetSessionId() string {
@@ -9242,7 +10415,7 @@ type ReadWaitState struct {
 
 func (x *ReadWaitState) Reset() {
 	*x = ReadWaitState{}
-	mi := &file_session_proto_msgTypes[103]
+	mi := &file_session_proto_msgTypes[116]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9254,7 +10427,7 @@ func (x *ReadWaitState) String() string {
 func (*ReadWaitState) ProtoMessage() {}
 
 func (x *ReadWaitState) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[103]
+	mi := &file_session_proto_msgTypes[116]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9267,7 +10440,7 @@ func (x *ReadWaitState) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReadWaitState.ProtoReflect.Descriptor instead.
 func (*ReadWaitState) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{103}
+	return file_session_proto_rawDescGZIP(), []int{116}
 }
 
 func (x *ReadWaitState) GetSessionId() string {
@@ -9289,7 +10462,7 @@ type SessionWaitState struct {
 
 func (x *SessionWaitState) Reset() {
 	*x = SessionWaitState{}
-	mi := &file_session_proto_msgTypes[104]
+	mi := &file_session_proto_msgTypes[117]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9301,7 +10474,7 @@ func (x *SessionWaitState) String() string {
 func (*SessionWaitState) ProtoMessage() {}
 
 func (x *SessionWaitState) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[104]
+	mi := &file_session_proto_msgTypes[117]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9314,7 +10487,7 @@ func (x *SessionWaitState) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SessionWaitState.ProtoReflect.Descriptor instead.
 func (*SessionWaitState) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{104}
+	return file_session_proto_rawDescGZIP(), []int{117}
 }
 
 func (x *SessionWaitState) GetActive() bool {
@@ -9357,7 +10530,7 @@ type SessionWaitResult struct {
 
 func (x *SessionWaitResult) Reset() {
 	*x = SessionWaitResult{}
-	mi := &file_session_proto_msgTypes[105]
+	mi := &file_session_proto_msgTypes[118]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9369,7 +10542,7 @@ func (x *SessionWaitResult) String() string {
 func (*SessionWaitResult) ProtoMessage() {}
 
 func (x *SessionWaitResult) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[105]
+	mi := &file_session_proto_msgTypes[118]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9382,7 +10555,7 @@ func (x *SessionWaitResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SessionWaitResult.ProtoReflect.Descriptor instead.
 func (*SessionWaitResult) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{105}
+	return file_session_proto_rawDescGZIP(), []int{118}
 }
 
 func (x *SessionWaitResult) GetSessionId() string {
@@ -9423,7 +10596,7 @@ type SessionWaitStateResult struct {
 
 func (x *SessionWaitStateResult) Reset() {
 	*x = SessionWaitStateResult{}
-	mi := &file_session_proto_msgTypes[106]
+	mi := &file_session_proto_msgTypes[119]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9435,7 +10608,7 @@ func (x *SessionWaitStateResult) String() string {
 func (*SessionWaitStateResult) ProtoMessage() {}
 
 func (x *SessionWaitStateResult) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[106]
+	mi := &file_session_proto_msgTypes[119]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9448,7 +10621,7 @@ func (x *SessionWaitStateResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SessionWaitStateResult.ProtoReflect.Descriptor instead.
 func (*SessionWaitStateResult) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{106}
+	return file_session_proto_rawDescGZIP(), []int{119}
 }
 
 func (x *SessionWaitStateResult) GetSessionId() string {
@@ -9475,7 +10648,7 @@ type ReadPendingQueue struct {
 
 func (x *ReadPendingQueue) Reset() {
 	*x = ReadPendingQueue{}
-	mi := &file_session_proto_msgTypes[107]
+	mi := &file_session_proto_msgTypes[120]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9487,7 +10660,7 @@ func (x *ReadPendingQueue) String() string {
 func (*ReadPendingQueue) ProtoMessage() {}
 
 func (x *ReadPendingQueue) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[107]
+	mi := &file_session_proto_msgTypes[120]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9500,7 +10673,7 @@ func (x *ReadPendingQueue) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReadPendingQueue.ProtoReflect.Descriptor instead.
 func (*ReadPendingQueue) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{107}
+	return file_session_proto_rawDescGZIP(), []int{120}
 }
 
 func (x *ReadPendingQueue) GetSessionId() string {
@@ -9523,7 +10696,7 @@ type PendingQueueItem struct {
 
 func (x *PendingQueueItem) Reset() {
 	*x = PendingQueueItem{}
-	mi := &file_session_proto_msgTypes[108]
+	mi := &file_session_proto_msgTypes[121]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9535,7 +10708,7 @@ func (x *PendingQueueItem) String() string {
 func (*PendingQueueItem) ProtoMessage() {}
 
 func (x *PendingQueueItem) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[108]
+	mi := &file_session_proto_msgTypes[121]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9548,7 +10721,7 @@ func (x *PendingQueueItem) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PendingQueueItem.ProtoReflect.Descriptor instead.
 func (*PendingQueueItem) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{108}
+	return file_session_proto_rawDescGZIP(), []int{121}
 }
 
 func (x *PendingQueueItem) GetItemId() string {
@@ -9598,7 +10771,7 @@ type PendingQueue struct {
 
 func (x *PendingQueue) Reset() {
 	*x = PendingQueue{}
-	mi := &file_session_proto_msgTypes[109]
+	mi := &file_session_proto_msgTypes[122]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9610,7 +10783,7 @@ func (x *PendingQueue) String() string {
 func (*PendingQueue) ProtoMessage() {}
 
 func (x *PendingQueue) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[109]
+	mi := &file_session_proto_msgTypes[122]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9623,7 +10796,7 @@ func (x *PendingQueue) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PendingQueue.ProtoReflect.Descriptor instead.
 func (*PendingQueue) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{109}
+	return file_session_proto_rawDescGZIP(), []int{122}
 }
 
 func (x *PendingQueue) GetSessionId() string {
@@ -9667,7 +10840,7 @@ type UpdatePendingQueue struct {
 
 func (x *UpdatePendingQueue) Reset() {
 	*x = UpdatePendingQueue{}
-	mi := &file_session_proto_msgTypes[110]
+	mi := &file_session_proto_msgTypes[123]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9679,7 +10852,7 @@ func (x *UpdatePendingQueue) String() string {
 func (*UpdatePendingQueue) ProtoMessage() {}
 
 func (x *UpdatePendingQueue) ProtoReflect() protoreflect.Message {
-	mi := &file_session_proto_msgTypes[110]
+	mi := &file_session_proto_msgTypes[123]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9692,7 +10865,7 @@ func (x *UpdatePendingQueue) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdatePendingQueue.ProtoReflect.Descriptor instead.
 func (*UpdatePendingQueue) Descriptor() ([]byte, []int) {
-	return file_session_proto_rawDescGZIP(), []int{110}
+	return file_session_proto_rawDescGZIP(), []int{123}
 }
 
 func (x *UpdatePendingQueue) GetSessionId() string {
@@ -9727,7 +10900,7 @@ var File_session_proto protoreflect.FileDescriptor
 
 const file_session_proto_rawDesc = "" +
 	"\n" +
-	"\rsession.proto\x12\fwhalerein.v1\x1a\fcommon.proto\x1a\x0eenvelope.proto\"\x9d\x13\n" +
+	"\rsession.proto\x12\fwhalerein.v1\x1a\fcommon.proto\x1a\x0eenvelope.proto\"\xeb\x15\n" +
 	"\x0eRequestPayload\x12A\n" +
 	"\rlist_sessions\x18\x01 \x01(\v2\x1a.whalerein.v1.ListSessionsH\x00R\flistSessions\x12;\n" +
 	"\vget_session\x18\x02 \x01(\v2\x18.whalerein.v1.GetSessionH\x00R\n" +
@@ -9764,8 +10937,12 @@ const file_session_proto_rawDesc = "" +
 	"\ffork_session\x18\xac\x02 \x01(\v2\x19.whalerein.v1.ForkSessionH\x00R\vforkSession\x12H\n" +
 	"\x0fopen_attachment\x18\xc0\x02 \x01(\v2\x1c.whalerein.v1.OpenAttachmentH\x00R\x0eopenAttachment\x12?\n" +
 	"\flist_sources\x18\xd4\x02 \x01(\v2\x19.whalerein.v1.ListSourcesH\x00R\vlistSources\x12U\n" +
-	"\x14get_runtime_snapshot\x18\xe8\x02 \x01(\v2 .whalerein.v1.GetRuntimeSnapshotH\x00R\x12getRuntimeSnapshotB\t\n" +
-	"\apayloadJ\x06\b\xc1\x02\x10\xc2\x02J\x06\b\xc2\x02\x10\xc3\x02R\x0fpull_attachmentR\x10close_attachment\"\xa0\x10\n" +
+	"\x14get_runtime_snapshot\x18\xe8\x02 \x01(\v2 .whalerein.v1.GetRuntimeSnapshotH\x00R\x12getRuntimeSnapshot\x12E\n" +
+	"\x0elist_directory\x18\xfc\x02 \x01(\v2\x1b.whalerein.v1.ListDirectoryH\x00R\rlistDirectory\x12[\n" +
+	"\x16search_workspace_files\x18\xfd\x02 \x01(\v2\".whalerein.v1.SearchWorkspaceFilesH\x00R\x14searchWorkspaceFiles\x12K\n" +
+	"\x10create_directory\x18\xfe\x02 \x01(\v2\x1d.whalerein.v1.CreateDirectoryH\x00R\x0fcreateDirectory\x12[\n" +
+	"\x16list_composer_commands\x18\x90\x03 \x01(\v2\".whalerein.v1.ListComposerCommandsH\x00R\x14listComposerCommandsB\t\n" +
+	"\apayloadJ\x06\b\xc1\x02\x10\xc2\x02J\x06\b\xc2\x02\x10\xc3\x02R\x0fpull_attachmentR\x10close_attachment\"\x93\x13\n" +
 	"\x0fResponsePayload\x12>\n" +
 	"\fsession_list\x18\x01 \x01(\v2\x19.whalerein.v1.SessionListH\x00R\vsessionList\x124\n" +
 	"\bapproval\x18\x04 \x01(\v2\x16.whalerein.v1.ApprovalH\x00R\bapproval\x12J\n" +
@@ -9794,19 +10971,27 @@ const file_session_proto_rawDesc = "" +
 	"\x17question_cancel_receipt\x18\x87\x02 \x01(\v2#.whalerein.v1.QuestionCancelReceiptH\x00R\x15questionCancelReceipt\x12[\n" +
 	"\x16open_attachment_result\x18\xc0\x02 \x01(\v2\".whalerein.v1.OpenAttachmentResultH\x00R\x14openAttachmentResult\x12E\n" +
 	"\x0esource_catalog\x18\xd4\x02 \x01(\v2\x1b.whalerein.v1.SourceCatalogH\x00R\rsourceCatalog\x12O\n" +
-	"\x10runtime_snapshot\x18\xe8\x02 \x01(\v2!.whalerein.v1.RuntimeSnapshotViewH\x00R\x0fruntimeSnapshot\x126\n" +
+	"\x10runtime_snapshot\x18\xe8\x02 \x01(\v2!.whalerein.v1.RuntimeSnapshotViewH\x00R\x0fruntimeSnapshot\x12N\n" +
+	"\x11directory_listing\x18\xfc\x02 \x01(\v2\x1e.whalerein.v1.DirectoryListingH\x00R\x10directoryListing\x12^\n" +
+	"\x17workspace_search_result\x18\xfd\x02 \x01(\v2#.whalerein.v1.WorkspaceSearchResultH\x00R\x15workspaceSearchResult\x12^\n" +
+	"\x17create_directory_result\x18\xfe\x02 \x01(\v2#.whalerein.v1.CreateDirectoryResultH\x00R\x15createDirectoryResult\x12a\n" +
+	"\x18composer_command_catalog\x18\x90\x03 \x01(\v2$.whalerein.v1.ComposerCommandCatalogH\x00R\x16composerCommandCatalog\x126\n" +
 	"\n" +
 	"error_code\x18\b \x01(\x0e2\x17.whalerein.v1.ErrorCodeR\terrorCode\x12!\n" +
 	"\ferror_detail\x18\t \x01(\tR\verrorDetailB\t\n" +
 	"\apayloadJ\x06\b\xc1\x02\x10\xc2\x02J\x06\b\xc2\x02\x10\xc3\x02R\x0fattachment_partR\x17close_attachment_result\"0\n" +
 	"\x13GetHostCapabilities\x12\x19\n" +
-	"\bagent_id\x18\x01 \x01(\tR\aagentId\"\xa4\x01\n" +
+	"\bagent_id\x18\x01 \x01(\tR\aagentId\"\xd2\x02\n" +
 	"\x10HostCapabilities\x12$\n" +
 	"\rmodel_catalog\x18\xc8\x01 \x01(\bR\fmodelCatalog\x12\x1e\n" +
 	"\n" +
 	"model_read\x18\xc9\x01 \x01(\bR\tmodelRead\x12&\n" +
 	"\x0esession_create\x18\xf0\x01 \x01(\bR\rsessionCreate\x12\"\n" +
-	"\fsession_fork\x18\xac\x02 \x01(\bR\vsessionFork\"'\n" +
+	"\fsession_fork\x18\xac\x02 \x01(\bR\vsessionFork\x12)\n" +
+	"\x10remote_fs_browse\x18\xfc\x02 \x01(\bR\x0eremoteFsBrowse\x12'\n" +
+	"\x0fremote_fs_mkdir\x18\xfe\x02 \x01(\bR\rremoteFsMkdir\x12,\n" +
+	"\x11composer_commands\x18\x90\x03 \x01(\bR\x10composerCommands\x12*\n" +
+	"\x10file_attachments\x18\xa4\x03 \x01(\bR\x0ffileAttachments\"'\n" +
 	"\n" +
 	"ListModels\x12\x19\n" +
 	"\bagent_id\x18\x01 \x01(\tR\aagentId\"1\n" +
@@ -10034,19 +11219,86 @@ const file_session_proto_rawDesc = "" +
 	"\tapprovals\x18\x01 \x03(\v2\x16.whalerein.v1.ApprovalR\tapprovals\"1\n" +
 	"\x10GetCommandResult\x12\x1d\n" +
 	"\n" +
-	"command_id\x18\x01 \x01(\tR\tcommandId\"\xb3\x01\n" +
+	"command_id\x18\x01 \x01(\tR\tcommandId\"\xf3\x02\n" +
 	"\vSendMessage\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x12\n" +
 	"\x04text\x18\x02 \x01(\tR\x04text\x12?\n" +
 	"\rdelivery_mode\x18\x03 \x01(\x0e2\x1a.whalerein.v1.DeliveryModeR\fdeliveryMode\x120\n" +
-	"\x06images\x18\x04 \x03(\v2\x18.whalerein.v1.ImageInputR\x06images\"S\n" +
+	"\x06images\x18\x04 \x03(\v2\x18.whalerein.v1.ImageInputR\x06images\x12<\n" +
+	"\vremote_refs\x18\x05 \x03(\v2\x1b.whalerein.v1.RemoteFileRefR\n" +
+	"remoteRefs\x12D\n" +
+	"\x0euploaded_files\x18\x06 \x03(\v2\x1d.whalerein.v1.UploadedFileRefR\ruploadedFiles\x12:\n" +
+	"\finline_files\x18\a \x03(\v2\x17.whalerein.v1.FileInputR\vinlineFiles\"S\n" +
 	"\n" +
 	"ImageInput\x12\x1d\n" +
 	"\n" +
 	"media_type\x18\x01 \x01(\tR\tmediaType\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x12\n" +
-	"\x04data\x18\x03 \x01(\fR\x04data\"*\n" +
+	"\x04data\x18\x03 \x01(\fR\x04data\"R\n" +
+	"\tFileInput\x12\x1d\n" +
+	"\n" +
+	"media_type\x18\x01 \x01(\tR\tmediaType\x12\x12\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\x12\x12\n" +
+	"\x04data\x18\x03 \x01(\fR\x04data\"|\n" +
+	"\x0fUploadedFileRef\x126\n" +
+	"\x06object\x18\x01 \x01(\v2\x1e.whalerein.v1.AttachmentObjectR\x06object\x12\x1d\n" +
+	"\n" +
+	"media_type\x18\x02 \x01(\tR\tmediaType\x12\x12\n" +
+	"\x04name\x18\x03 \x01(\tR\x04name\"V\n" +
+	"\rRemoteFileRef\x12\x12\n" +
+	"\x04path\x18\x01 \x01(\tR\x04path\x121\n" +
+	"\x04kind\x18\x02 \x01(\x0e2\x1d.whalerein.v1.RemoteEntryKindR\x04kind\"\xd4\x01\n" +
+	"\rRemoteFsEntry\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1b\n" +
+	"\tfull_path\x18\x02 \x01(\tR\bfullPath\x12#\n" +
+	"\rrelative_path\x18\x03 \x01(\tR\frelativePath\x121\n" +
+	"\x04kind\x18\x04 \x01(\x0e2\x1d.whalerein.v1.RemoteEntryKindR\x04kind\x12\x1b\n" +
+	"\tis_hidden\x18\x05 \x01(\bR\bisHidden\x12\x1d\n" +
+	"\n" +
+	"size_bytes\x18\x06 \x01(\x04R\tsizeBytes\"\x9d\x01\n" +
+	"\rListDirectory\x12\x12\n" +
+	"\x04path\x18\x01 \x01(\tR\x04path\x12%\n" +
+	"\x0einclude_hidden\x18\x02 \x01(\bR\rincludeHidden\x12;\n" +
+	"\x06filter\x18\x03 \x01(\x0e2#.whalerein.v1.RemoteDirectoryFilterR\x06filter\x12\x14\n" +
+	"\x05limit\x18\x04 \x01(\rR\x05limit\"\x82\x02\n" +
+	"\x10DirectoryListing\x12%\n" +
+	"\x0ecanonical_path\x18\x01 \x01(\tR\rcanonicalPath\x12\x1b\n" +
+	"\thome_path\x18\x02 \x01(\tR\bhomePath\x12$\n" +
+	"\vparent_path\x18\x03 \x01(\tH\x00R\n" +
+	"parentPath\x88\x01\x01\x125\n" +
+	"\aentries\x18\x04 \x03(\v2\x1b.whalerein.v1.RemoteFsEntryR\aentries\x12\x1f\n" +
+	"\vtotal_count\x18\x05 \x01(\rR\n" +
+	"totalCount\x12\x1c\n" +
+	"\ttruncated\x18\x06 \x01(\bR\ttruncatedB\x0e\n" +
+	"\f_parent_path\"\x86\x01\n" +
+	"\x14SearchWorkspaceFiles\x12\x1b\n" +
+	"\troot_path\x18\x01 \x01(\tR\brootPath\x12\x14\n" +
+	"\x05query\x18\x02 \x01(\tR\x05query\x12\x14\n" +
+	"\x05limit\x18\x03 \x01(\rR\x05limit\x12%\n" +
+	"\x0einclude_hidden\x18\x04 \x01(\bR\rincludeHidden\"\x93\x01\n" +
+	"\x15WorkspaceSearchResult\x12%\n" +
+	"\x0ecanonical_root\x18\x01 \x01(\tR\rcanonicalRoot\x125\n" +
+	"\aentries\x18\x02 \x03(\v2\x1b.whalerein.v1.RemoteFsEntryR\aentries\x12\x1c\n" +
+	"\ttruncated\x18\x03 \x01(\bR\ttruncated\"F\n" +
+	"\x0fCreateDirectory\x12\x1f\n" +
+	"\vparent_path\x18\x01 \x01(\tR\n" +
+	"parentPath\x12\x12\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\">\n" +
+	"\x15CreateDirectoryResult\x12%\n" +
+	"\x0ecanonical_path\x18\x01 \x01(\tR\rcanonicalPath\"\xbc\x01\n" +
+	"\x14ComposerCommandEntry\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12!\n" +
+	"\ftrigger_name\x18\x02 \x01(\tR\vtriggerName\x12 \n" +
+	"\vdescription\x18\x03 \x01(\tR\vdescription\x125\n" +
+	"\x04kind\x18\x04 \x01(\x0e2!.whalerein.v1.ComposerCommandKindR\x04kind\x12\x18\n" +
+	"\ainstant\x18\x05 \x01(\bR\ainstant\"P\n" +
+	"\x14ListComposerCommands\x12\x19\n" +
+	"\bagent_id\x18\x01 \x01(\tR\aagentId\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x02 \x01(\tR\tsessionId\"V\n" +
+	"\x16ComposerCommandCatalog\x12<\n" +
+	"\aentries\x18\x01 \x03(\v2\".whalerein.v1.ComposerCommandEntryR\aentries\"*\n" +
 	"\tInterrupt\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\"\xc2\x01\n" +
@@ -10468,7 +11720,20 @@ const file_session_proto_rawDesc = "" +
 	"\rQUESTION_OPEN\x10\x01\x12\x16\n" +
 	"\x12QUESTION_CONTINUED\x10\x02\x12\x19\n" +
 	"\x15QUESTION_REPLY_QUEUED\x10\x03\x12\x14\n" +
-	"\x10QUESTION_SETTLED\x10\x04*\xb9\x01\n" +
+	"\x10QUESTION_SETTLED\x10\x04*\x8e\x01\n" +
+	"\x0fRemoteEntryKind\x12!\n" +
+	"\x1dREMOTE_ENTRY_KIND_UNSPECIFIED\x10\x00\x12\x1f\n" +
+	"\x1bREMOTE_ENTRY_KIND_DIRECTORY\x10\x01\x12\x1a\n" +
+	"\x16REMOTE_ENTRY_KIND_FILE\x10\x02\x12\x1b\n" +
+	"\x17REMOTE_ENTRY_KIND_IMAGE\x10\x03*\x85\x01\n" +
+	"\x15RemoteDirectoryFilter\x12\x1f\n" +
+	"\x1bREMOTE_DIRECTORY_FILTER_ALL\x10\x00\x12\"\n" +
+	"\x1eREMOTE_DIRECTORY_FILTER_IMAGES\x10\x01\x12'\n" +
+	"#REMOTE_DIRECTORY_FILTER_DIRECTORIES\x10\x02*\x80\x01\n" +
+	"\x13ComposerCommandKind\x12%\n" +
+	"!COMPOSER_COMMAND_KIND_UNSPECIFIED\x10\x00\x12!\n" +
+	"\x1dCOMPOSER_COMMAND_KIND_COMMAND\x10\x01\x12\x1f\n" +
+	"\x1bCOMPOSER_COMMAND_KIND_SKILL\x10\x02*\xb9\x01\n" +
 	"\x12SourceAvailability\x12#\n" +
 	"\x1fSOURCE_AVAILABILITY_UNSPECIFIED\x10\x00\x12\x11\n" +
 	"\rSOURCE_ONLINE\x10\x01\x12\x12\n" +
@@ -10582,329 +11847,364 @@ func file_session_proto_rawDescGZIP() []byte {
 	return file_session_proto_rawDescData
 }
 
-var file_session_proto_enumTypes = make([]protoimpl.EnumInfo, 18)
-var file_session_proto_msgTypes = make([]protoimpl.MessageInfo, 112)
+var file_session_proto_enumTypes = make([]protoimpl.EnumInfo, 21)
+var file_session_proto_msgTypes = make([]protoimpl.MessageInfo, 125)
 var file_session_proto_goTypes = []any{
 	(LifecycleDisposition)(0),       // 0: whalerein.v1.LifecycleDisposition
 	(QuestionPhase)(0),              // 1: whalerein.v1.QuestionPhase
-	(SourceAvailability)(0),         // 2: whalerein.v1.SourceAvailability
-	(DeliveryMode)(0),               // 3: whalerein.v1.DeliveryMode
-	(MessageRole)(0),                // 4: whalerein.v1.MessageRole
-	(RunPhase)(0),                   // 5: whalerein.v1.RunPhase
-	(AttemptOutcome)(0),             // 6: whalerein.v1.AttemptOutcome
-	(BlockKind)(0),                  // 7: whalerein.v1.BlockKind
-	(ToolStage)(0),                  // 8: whalerein.v1.ToolStage
-	(ToolOutcome)(0),                // 9: whalerein.v1.ToolOutcome
-	(NoticeCategory)(0),             // 10: whalerein.v1.NoticeCategory
-	(NoticeState)(0),                // 11: whalerein.v1.NoticeState
-	(HistorySource)(0),              // 12: whalerein.v1.HistorySource
-	(MessageReplyState)(0),          // 13: whalerein.v1.MessageReplyState
-	(WaitReason)(0),                 // 14: whalerein.v1.WaitReason
-	(InputKind)(0),                  // 15: whalerein.v1.InputKind
-	(QueuePlacement)(0),             // 16: whalerein.v1.QueuePlacement
-	(QueueAction)(0),                // 17: whalerein.v1.QueueAction
-	(*RequestPayload)(nil),          // 18: whalerein.v1.RequestPayload
-	(*ResponsePayload)(nil),         // 19: whalerein.v1.ResponsePayload
-	(*GetHostCapabilities)(nil),     // 20: whalerein.v1.GetHostCapabilities
-	(*HostCapabilities)(nil),        // 21: whalerein.v1.HostCapabilities
-	(*ListModels)(nil),              // 22: whalerein.v1.ListModels
-	(*ReadSessionModel)(nil),        // 23: whalerein.v1.ReadSessionModel
-	(*ModelChoice)(nil),             // 24: whalerein.v1.ModelChoice
-	(*ModelEffort)(nil),             // 25: whalerein.v1.ModelEffort
-	(*ModelEntry)(nil),              // 26: whalerein.v1.ModelEntry
-	(*ModelProvider)(nil),           // 27: whalerein.v1.ModelProvider
-	(*ModelProviderFailure)(nil),    // 28: whalerein.v1.ModelProviderFailure
-	(*ModelCatalog)(nil),            // 29: whalerein.v1.ModelCatalog
-	(*SessionModel)(nil),            // 30: whalerein.v1.SessionModel
-	(*SelectSessionModel)(nil),      // 31: whalerein.v1.SelectSessionModel
-	(*ModelSelectionReceipt)(nil),   // 32: whalerein.v1.ModelSelectionReceipt
-	(*ForkSession)(nil),             // 33: whalerein.v1.ForkSession
-	(*CreateSession)(nil),           // 34: whalerein.v1.CreateSession
-	(*LifecycleReceipt)(nil),        // 35: whalerein.v1.LifecycleReceipt
-	(*ListSessions)(nil),            // 36: whalerein.v1.ListSessions
-	(*WorkspaceSummary)(nil),        // 37: whalerein.v1.WorkspaceSummary
-	(*QuestionOption)(nil),          // 38: whalerein.v1.QuestionOption
-	(*QuestionLocalizedText)(nil),   // 39: whalerein.v1.QuestionLocalizedText
-	(*QuestionSubject)(nil),         // 40: whalerein.v1.QuestionSubject
-	(*QuestionDisplay)(nil),         // 41: whalerein.v1.QuestionDisplay
-	(*QuestionIntent)(nil),          // 42: whalerein.v1.QuestionIntent
-	(*QuestionItem)(nil),            // 43: whalerein.v1.QuestionItem
-	(*QuestionAnswerItem)(nil),      // 44: whalerein.v1.QuestionAnswerItem
-	(*QuestionStamp)(nil),           // 45: whalerein.v1.QuestionStamp
-	(*QuestionDescriptor)(nil),      // 46: whalerein.v1.QuestionDescriptor
-	(*QuestionBatch)(nil),           // 47: whalerein.v1.QuestionBatch
-	(*ListQuestions)(nil),           // 48: whalerein.v1.ListQuestions
-	(*GetQuestion)(nil),             // 49: whalerein.v1.GetQuestion
-	(*QuestionPage)(nil),            // 50: whalerein.v1.QuestionPage
-	(*AnswerQuestion)(nil),          // 51: whalerein.v1.AnswerQuestion
-	(*CancelQuestion)(nil),          // 52: whalerein.v1.CancelQuestion
-	(*QuestionReceipt)(nil),         // 53: whalerein.v1.QuestionReceipt
-	(*CancelQuestionAnswer)(nil),    // 54: whalerein.v1.CancelQuestionAnswer
-	(*QuestionCancelReceipt)(nil),   // 55: whalerein.v1.QuestionCancelReceipt
-	(*GetSession)(nil),              // 56: whalerein.v1.GetSession
-	(*GetApproval)(nil),             // 57: whalerein.v1.GetApproval
-	(*ListApprovals)(nil),           // 58: whalerein.v1.ListApprovals
-	(*ApprovalList)(nil),            // 59: whalerein.v1.ApprovalList
-	(*GetCommandResult)(nil),        // 60: whalerein.v1.GetCommandResult
-	(*SendMessage)(nil),             // 61: whalerein.v1.SendMessage
-	(*ImageInput)(nil),              // 62: whalerein.v1.ImageInput
-	(*Interrupt)(nil),               // 63: whalerein.v1.Interrupt
-	(*ResolveApproval)(nil),         // 64: whalerein.v1.ResolveApproval
-	(*Ping)(nil),                    // 65: whalerein.v1.Ping
-	(*Pong)(nil),                    // 66: whalerein.v1.Pong
-	(*SessionSummary)(nil),          // 67: whalerein.v1.SessionSummary
-	(*SessionList)(nil),             // 68: whalerein.v1.SessionList
-	(*CommandAccepted)(nil),         // 69: whalerein.v1.CommandAccepted
-	(*CommandResult)(nil),           // 70: whalerein.v1.CommandResult
-	(*Approval)(nil),                // 71: whalerein.v1.Approval
-	(*HostCatalogChanged)(nil),      // 72: whalerein.v1.HostCatalogChanged
-	(*EventPayload)(nil),            // 73: whalerein.v1.EventPayload
-	(*WatchClosed)(nil),             // 74: whalerein.v1.WatchClosed
-	(*SessionKey)(nil),              // 75: whalerein.v1.SessionKey
-	(*SourceCapabilities)(nil),      // 76: whalerein.v1.SourceCapabilities
-	(*SourceInstance)(nil),          // 77: whalerein.v1.SourceInstance
-	(*SourceCatalog)(nil),           // 78: whalerein.v1.SourceCatalog
-	(*ListSources)(nil),             // 79: whalerein.v1.ListSources
-	(*GetRuntimeSnapshot)(nil),      // 80: whalerein.v1.GetRuntimeSnapshot
-	(*RuntimeSnapshotView)(nil),     // 81: whalerein.v1.RuntimeSnapshotView
-	(*AttemptRef)(nil),              // 82: whalerein.v1.AttemptRef
-	(*TextContent)(nil),             // 83: whalerein.v1.TextContent
-	(*ReasoningContent)(nil),        // 84: whalerein.v1.ReasoningContent
-	(*LiveBlockDelta)(nil),          // 85: whalerein.v1.LiveBlockDelta
-	(*LiveBlockReset)(nil),          // 86: whalerein.v1.LiveBlockReset
-	(*ToolResultPart)(nil),          // 87: whalerein.v1.ToolResultPart
-	(*ToolActivity)(nil),            // 88: whalerein.v1.ToolActivity
-	(*NoticeContent)(nil),           // 89: whalerein.v1.NoticeContent
-	(*AttachmentContent)(nil),       // 90: whalerein.v1.AttachmentContent
-	(*ContentBlock)(nil),            // 91: whalerein.v1.ContentBlock
-	(*ConversationMessage)(nil),     // 92: whalerein.v1.ConversationMessage
-	(*MessageUpsert)(nil),           // 93: whalerein.v1.MessageUpsert
-	(*HistoryBatch)(nil),            // 94: whalerein.v1.HistoryBatch
-	(*HistoryPageSelection)(nil),    // 95: whalerein.v1.HistoryPageSelection
-	(*CommittedMessageRef)(nil),     // 96: whalerein.v1.CommittedMessageRef
-	(*HistoryRead)(nil),             // 97: whalerein.v1.HistoryRead
-	(*HistoryPage)(nil),             // 98: whalerein.v1.HistoryPage
-	(*AttachmentPolicy)(nil),        // 99: whalerein.v1.AttachmentPolicy
-	(*AttachmentObject)(nil),        // 100: whalerein.v1.AttachmentObject
-	(*AttachmentMetadata)(nil),      // 101: whalerein.v1.AttachmentMetadata
-	(*OpenAttachment)(nil),          // 102: whalerein.v1.OpenAttachment
-	(*OpenAttachmentResult)(nil),    // 103: whalerein.v1.OpenAttachmentResult
-	(*ReadMessageReply)(nil),        // 104: whalerein.v1.ReadMessageReply
-	(*MessageReply)(nil),            // 105: whalerein.v1.MessageReply
-	(*AttemptStarted)(nil),          // 106: whalerein.v1.AttemptStarted
-	(*AttemptEnded)(nil),            // 107: whalerein.v1.AttemptEnded
-	(*LiveFrame)(nil),               // 108: whalerein.v1.LiveFrame
-	(*SessionState)(nil),            // 109: whalerein.v1.SessionState
-	(*HistoryReset)(nil),            // 110: whalerein.v1.HistoryReset
-	(*SessionUpdate)(nil),           // 111: whalerein.v1.SessionUpdate
-	(*ObservationInterests)(nil),    // 112: whalerein.v1.ObservationInterests
-	(*WatchSession)(nil),            // 113: whalerein.v1.WatchSession
-	(*WatchReady)(nil),              // 114: whalerein.v1.WatchReady
-	(*CheckVersions)(nil),           // 115: whalerein.v1.CheckVersions
-	(*VersionCheck)(nil),            // 116: whalerein.v1.VersionCheck
-	(*VersionChecks)(nil),           // 117: whalerein.v1.VersionChecks
-	(*UnwatchSession)(nil),          // 118: whalerein.v1.UnwatchSession
-	(*WaitSession)(nil),             // 119: whalerein.v1.WaitSession
-	(*CancelSessionWait)(nil),       // 120: whalerein.v1.CancelSessionWait
-	(*ReadWaitState)(nil),           // 121: whalerein.v1.ReadWaitState
-	(*SessionWaitState)(nil),        // 122: whalerein.v1.SessionWaitState
-	(*SessionWaitResult)(nil),       // 123: whalerein.v1.SessionWaitResult
-	(*SessionWaitStateResult)(nil),  // 124: whalerein.v1.SessionWaitStateResult
-	(*ReadPendingQueue)(nil),        // 125: whalerein.v1.ReadPendingQueue
-	(*PendingQueueItem)(nil),        // 126: whalerein.v1.PendingQueueItem
-	(*PendingQueue)(nil),            // 127: whalerein.v1.PendingQueue
-	(*UpdatePendingQueue)(nil),      // 128: whalerein.v1.UpdatePendingQueue
-	nil,                             // 129: whalerein.v1.QuestionLocalizedText.TranslationsEntry
-	(ErrorCode)(0),                  // 130: whalerein.v1.ErrorCode
-	(QuestionAvailability)(0),       // 131: whalerein.v1.QuestionAvailability
-	(ApprovalDecision)(0),           // 132: whalerein.v1.ApprovalDecision
-	(OnlineStatus)(0),               // 133: whalerein.v1.OnlineStatus
-	(ApprovalState)(0),              // 134: whalerein.v1.ApprovalState
-	(ApprovalReviewAvailability)(0), // 135: whalerein.v1.ApprovalReviewAvailability
-	(*PayloadReference)(nil),        // 136: whalerein.v1.PayloadReference
+	(RemoteEntryKind)(0),            // 2: whalerein.v1.RemoteEntryKind
+	(RemoteDirectoryFilter)(0),      // 3: whalerein.v1.RemoteDirectoryFilter
+	(ComposerCommandKind)(0),        // 4: whalerein.v1.ComposerCommandKind
+	(SourceAvailability)(0),         // 5: whalerein.v1.SourceAvailability
+	(DeliveryMode)(0),               // 6: whalerein.v1.DeliveryMode
+	(MessageRole)(0),                // 7: whalerein.v1.MessageRole
+	(RunPhase)(0),                   // 8: whalerein.v1.RunPhase
+	(AttemptOutcome)(0),             // 9: whalerein.v1.AttemptOutcome
+	(BlockKind)(0),                  // 10: whalerein.v1.BlockKind
+	(ToolStage)(0),                  // 11: whalerein.v1.ToolStage
+	(ToolOutcome)(0),                // 12: whalerein.v1.ToolOutcome
+	(NoticeCategory)(0),             // 13: whalerein.v1.NoticeCategory
+	(NoticeState)(0),                // 14: whalerein.v1.NoticeState
+	(HistorySource)(0),              // 15: whalerein.v1.HistorySource
+	(MessageReplyState)(0),          // 16: whalerein.v1.MessageReplyState
+	(WaitReason)(0),                 // 17: whalerein.v1.WaitReason
+	(InputKind)(0),                  // 18: whalerein.v1.InputKind
+	(QueuePlacement)(0),             // 19: whalerein.v1.QueuePlacement
+	(QueueAction)(0),                // 20: whalerein.v1.QueueAction
+	(*RequestPayload)(nil),          // 21: whalerein.v1.RequestPayload
+	(*ResponsePayload)(nil),         // 22: whalerein.v1.ResponsePayload
+	(*GetHostCapabilities)(nil),     // 23: whalerein.v1.GetHostCapabilities
+	(*HostCapabilities)(nil),        // 24: whalerein.v1.HostCapabilities
+	(*ListModels)(nil),              // 25: whalerein.v1.ListModels
+	(*ReadSessionModel)(nil),        // 26: whalerein.v1.ReadSessionModel
+	(*ModelChoice)(nil),             // 27: whalerein.v1.ModelChoice
+	(*ModelEffort)(nil),             // 28: whalerein.v1.ModelEffort
+	(*ModelEntry)(nil),              // 29: whalerein.v1.ModelEntry
+	(*ModelProvider)(nil),           // 30: whalerein.v1.ModelProvider
+	(*ModelProviderFailure)(nil),    // 31: whalerein.v1.ModelProviderFailure
+	(*ModelCatalog)(nil),            // 32: whalerein.v1.ModelCatalog
+	(*SessionModel)(nil),            // 33: whalerein.v1.SessionModel
+	(*SelectSessionModel)(nil),      // 34: whalerein.v1.SelectSessionModel
+	(*ModelSelectionReceipt)(nil),   // 35: whalerein.v1.ModelSelectionReceipt
+	(*ForkSession)(nil),             // 36: whalerein.v1.ForkSession
+	(*CreateSession)(nil),           // 37: whalerein.v1.CreateSession
+	(*LifecycleReceipt)(nil),        // 38: whalerein.v1.LifecycleReceipt
+	(*ListSessions)(nil),            // 39: whalerein.v1.ListSessions
+	(*WorkspaceSummary)(nil),        // 40: whalerein.v1.WorkspaceSummary
+	(*QuestionOption)(nil),          // 41: whalerein.v1.QuestionOption
+	(*QuestionLocalizedText)(nil),   // 42: whalerein.v1.QuestionLocalizedText
+	(*QuestionSubject)(nil),         // 43: whalerein.v1.QuestionSubject
+	(*QuestionDisplay)(nil),         // 44: whalerein.v1.QuestionDisplay
+	(*QuestionIntent)(nil),          // 45: whalerein.v1.QuestionIntent
+	(*QuestionItem)(nil),            // 46: whalerein.v1.QuestionItem
+	(*QuestionAnswerItem)(nil),      // 47: whalerein.v1.QuestionAnswerItem
+	(*QuestionStamp)(nil),           // 48: whalerein.v1.QuestionStamp
+	(*QuestionDescriptor)(nil),      // 49: whalerein.v1.QuestionDescriptor
+	(*QuestionBatch)(nil),           // 50: whalerein.v1.QuestionBatch
+	(*ListQuestions)(nil),           // 51: whalerein.v1.ListQuestions
+	(*GetQuestion)(nil),             // 52: whalerein.v1.GetQuestion
+	(*QuestionPage)(nil),            // 53: whalerein.v1.QuestionPage
+	(*AnswerQuestion)(nil),          // 54: whalerein.v1.AnswerQuestion
+	(*CancelQuestion)(nil),          // 55: whalerein.v1.CancelQuestion
+	(*QuestionReceipt)(nil),         // 56: whalerein.v1.QuestionReceipt
+	(*CancelQuestionAnswer)(nil),    // 57: whalerein.v1.CancelQuestionAnswer
+	(*QuestionCancelReceipt)(nil),   // 58: whalerein.v1.QuestionCancelReceipt
+	(*GetSession)(nil),              // 59: whalerein.v1.GetSession
+	(*GetApproval)(nil),             // 60: whalerein.v1.GetApproval
+	(*ListApprovals)(nil),           // 61: whalerein.v1.ListApprovals
+	(*ApprovalList)(nil),            // 62: whalerein.v1.ApprovalList
+	(*GetCommandResult)(nil),        // 63: whalerein.v1.GetCommandResult
+	(*SendMessage)(nil),             // 64: whalerein.v1.SendMessage
+	(*ImageInput)(nil),              // 65: whalerein.v1.ImageInput
+	(*FileInput)(nil),               // 66: whalerein.v1.FileInput
+	(*UploadedFileRef)(nil),         // 67: whalerein.v1.UploadedFileRef
+	(*RemoteFileRef)(nil),           // 68: whalerein.v1.RemoteFileRef
+	(*RemoteFsEntry)(nil),           // 69: whalerein.v1.RemoteFsEntry
+	(*ListDirectory)(nil),           // 70: whalerein.v1.ListDirectory
+	(*DirectoryListing)(nil),        // 71: whalerein.v1.DirectoryListing
+	(*SearchWorkspaceFiles)(nil),    // 72: whalerein.v1.SearchWorkspaceFiles
+	(*WorkspaceSearchResult)(nil),   // 73: whalerein.v1.WorkspaceSearchResult
+	(*CreateDirectory)(nil),         // 74: whalerein.v1.CreateDirectory
+	(*CreateDirectoryResult)(nil),   // 75: whalerein.v1.CreateDirectoryResult
+	(*ComposerCommandEntry)(nil),    // 76: whalerein.v1.ComposerCommandEntry
+	(*ListComposerCommands)(nil),    // 77: whalerein.v1.ListComposerCommands
+	(*ComposerCommandCatalog)(nil),  // 78: whalerein.v1.ComposerCommandCatalog
+	(*Interrupt)(nil),               // 79: whalerein.v1.Interrupt
+	(*ResolveApproval)(nil),         // 80: whalerein.v1.ResolveApproval
+	(*Ping)(nil),                    // 81: whalerein.v1.Ping
+	(*Pong)(nil),                    // 82: whalerein.v1.Pong
+	(*SessionSummary)(nil),          // 83: whalerein.v1.SessionSummary
+	(*SessionList)(nil),             // 84: whalerein.v1.SessionList
+	(*CommandAccepted)(nil),         // 85: whalerein.v1.CommandAccepted
+	(*CommandResult)(nil),           // 86: whalerein.v1.CommandResult
+	(*Approval)(nil),                // 87: whalerein.v1.Approval
+	(*HostCatalogChanged)(nil),      // 88: whalerein.v1.HostCatalogChanged
+	(*EventPayload)(nil),            // 89: whalerein.v1.EventPayload
+	(*WatchClosed)(nil),             // 90: whalerein.v1.WatchClosed
+	(*SessionKey)(nil),              // 91: whalerein.v1.SessionKey
+	(*SourceCapabilities)(nil),      // 92: whalerein.v1.SourceCapabilities
+	(*SourceInstance)(nil),          // 93: whalerein.v1.SourceInstance
+	(*SourceCatalog)(nil),           // 94: whalerein.v1.SourceCatalog
+	(*ListSources)(nil),             // 95: whalerein.v1.ListSources
+	(*GetRuntimeSnapshot)(nil),      // 96: whalerein.v1.GetRuntimeSnapshot
+	(*RuntimeSnapshotView)(nil),     // 97: whalerein.v1.RuntimeSnapshotView
+	(*AttemptRef)(nil),              // 98: whalerein.v1.AttemptRef
+	(*TextContent)(nil),             // 99: whalerein.v1.TextContent
+	(*ReasoningContent)(nil),        // 100: whalerein.v1.ReasoningContent
+	(*LiveBlockDelta)(nil),          // 101: whalerein.v1.LiveBlockDelta
+	(*LiveBlockReset)(nil),          // 102: whalerein.v1.LiveBlockReset
+	(*ToolResultPart)(nil),          // 103: whalerein.v1.ToolResultPart
+	(*ToolActivity)(nil),            // 104: whalerein.v1.ToolActivity
+	(*NoticeContent)(nil),           // 105: whalerein.v1.NoticeContent
+	(*AttachmentContent)(nil),       // 106: whalerein.v1.AttachmentContent
+	(*ContentBlock)(nil),            // 107: whalerein.v1.ContentBlock
+	(*ConversationMessage)(nil),     // 108: whalerein.v1.ConversationMessage
+	(*MessageUpsert)(nil),           // 109: whalerein.v1.MessageUpsert
+	(*HistoryBatch)(nil),            // 110: whalerein.v1.HistoryBatch
+	(*HistoryPageSelection)(nil),    // 111: whalerein.v1.HistoryPageSelection
+	(*CommittedMessageRef)(nil),     // 112: whalerein.v1.CommittedMessageRef
+	(*HistoryRead)(nil),             // 113: whalerein.v1.HistoryRead
+	(*HistoryPage)(nil),             // 114: whalerein.v1.HistoryPage
+	(*AttachmentPolicy)(nil),        // 115: whalerein.v1.AttachmentPolicy
+	(*AttachmentObject)(nil),        // 116: whalerein.v1.AttachmentObject
+	(*AttachmentMetadata)(nil),      // 117: whalerein.v1.AttachmentMetadata
+	(*OpenAttachment)(nil),          // 118: whalerein.v1.OpenAttachment
+	(*OpenAttachmentResult)(nil),    // 119: whalerein.v1.OpenAttachmentResult
+	(*ReadMessageReply)(nil),        // 120: whalerein.v1.ReadMessageReply
+	(*MessageReply)(nil),            // 121: whalerein.v1.MessageReply
+	(*AttemptStarted)(nil),          // 122: whalerein.v1.AttemptStarted
+	(*AttemptEnded)(nil),            // 123: whalerein.v1.AttemptEnded
+	(*LiveFrame)(nil),               // 124: whalerein.v1.LiveFrame
+	(*SessionState)(nil),            // 125: whalerein.v1.SessionState
+	(*HistoryReset)(nil),            // 126: whalerein.v1.HistoryReset
+	(*SessionUpdate)(nil),           // 127: whalerein.v1.SessionUpdate
+	(*ObservationInterests)(nil),    // 128: whalerein.v1.ObservationInterests
+	(*WatchSession)(nil),            // 129: whalerein.v1.WatchSession
+	(*WatchReady)(nil),              // 130: whalerein.v1.WatchReady
+	(*CheckVersions)(nil),           // 131: whalerein.v1.CheckVersions
+	(*VersionCheck)(nil),            // 132: whalerein.v1.VersionCheck
+	(*VersionChecks)(nil),           // 133: whalerein.v1.VersionChecks
+	(*UnwatchSession)(nil),          // 134: whalerein.v1.UnwatchSession
+	(*WaitSession)(nil),             // 135: whalerein.v1.WaitSession
+	(*CancelSessionWait)(nil),       // 136: whalerein.v1.CancelSessionWait
+	(*ReadWaitState)(nil),           // 137: whalerein.v1.ReadWaitState
+	(*SessionWaitState)(nil),        // 138: whalerein.v1.SessionWaitState
+	(*SessionWaitResult)(nil),       // 139: whalerein.v1.SessionWaitResult
+	(*SessionWaitStateResult)(nil),  // 140: whalerein.v1.SessionWaitStateResult
+	(*ReadPendingQueue)(nil),        // 141: whalerein.v1.ReadPendingQueue
+	(*PendingQueueItem)(nil),        // 142: whalerein.v1.PendingQueueItem
+	(*PendingQueue)(nil),            // 143: whalerein.v1.PendingQueue
+	(*UpdatePendingQueue)(nil),      // 144: whalerein.v1.UpdatePendingQueue
+	nil,                             // 145: whalerein.v1.QuestionLocalizedText.TranslationsEntry
+	(ErrorCode)(0),                  // 146: whalerein.v1.ErrorCode
+	(QuestionAvailability)(0),       // 147: whalerein.v1.QuestionAvailability
+	(ApprovalDecision)(0),           // 148: whalerein.v1.ApprovalDecision
+	(OnlineStatus)(0),               // 149: whalerein.v1.OnlineStatus
+	(ApprovalState)(0),              // 150: whalerein.v1.ApprovalState
+	(ApprovalReviewAvailability)(0), // 151: whalerein.v1.ApprovalReviewAvailability
+	(*PayloadReference)(nil),        // 152: whalerein.v1.PayloadReference
 }
 var file_session_proto_depIdxs = []int32{
-	36,  // 0: whalerein.v1.RequestPayload.list_sessions:type_name -> whalerein.v1.ListSessions
-	56,  // 1: whalerein.v1.RequestPayload.get_session:type_name -> whalerein.v1.GetSession
-	57,  // 2: whalerein.v1.RequestPayload.get_approval:type_name -> whalerein.v1.GetApproval
-	60,  // 3: whalerein.v1.RequestPayload.get_command_result:type_name -> whalerein.v1.GetCommandResult
-	61,  // 4: whalerein.v1.RequestPayload.send_message:type_name -> whalerein.v1.SendMessage
-	63,  // 5: whalerein.v1.RequestPayload.interrupt:type_name -> whalerein.v1.Interrupt
-	64,  // 6: whalerein.v1.RequestPayload.resolve_approval:type_name -> whalerein.v1.ResolveApproval
-	65,  // 7: whalerein.v1.RequestPayload.ping:type_name -> whalerein.v1.Ping
-	58,  // 8: whalerein.v1.RequestPayload.list_approvals:type_name -> whalerein.v1.ListApprovals
-	97,  // 9: whalerein.v1.RequestPayload.read_history:type_name -> whalerein.v1.HistoryRead
-	113, // 10: whalerein.v1.RequestPayload.watch_session:type_name -> whalerein.v1.WatchSession
-	115, // 11: whalerein.v1.RequestPayload.check_versions:type_name -> whalerein.v1.CheckVersions
-	118, // 12: whalerein.v1.RequestPayload.unwatch_session:type_name -> whalerein.v1.UnwatchSession
-	104, // 13: whalerein.v1.RequestPayload.read_message_reply:type_name -> whalerein.v1.ReadMessageReply
-	20,  // 14: whalerein.v1.RequestPayload.get_host_capabilities:type_name -> whalerein.v1.GetHostCapabilities
-	22,  // 15: whalerein.v1.RequestPayload.list_models:type_name -> whalerein.v1.ListModels
-	23,  // 16: whalerein.v1.RequestPayload.read_session_model:type_name -> whalerein.v1.ReadSessionModel
-	31,  // 17: whalerein.v1.RequestPayload.select_session_model:type_name -> whalerein.v1.SelectSessionModel
-	119, // 18: whalerein.v1.RequestPayload.wait_session:type_name -> whalerein.v1.WaitSession
-	120, // 19: whalerein.v1.RequestPayload.cancel_session_wait:type_name -> whalerein.v1.CancelSessionWait
-	121, // 20: whalerein.v1.RequestPayload.read_wait_state:type_name -> whalerein.v1.ReadWaitState
-	34,  // 21: whalerein.v1.RequestPayload.create_session:type_name -> whalerein.v1.CreateSession
-	125, // 22: whalerein.v1.RequestPayload.read_pending_queue:type_name -> whalerein.v1.ReadPendingQueue
-	128, // 23: whalerein.v1.RequestPayload.update_pending_queue:type_name -> whalerein.v1.UpdatePendingQueue
-	48,  // 24: whalerein.v1.RequestPayload.list_questions:type_name -> whalerein.v1.ListQuestions
-	49,  // 25: whalerein.v1.RequestPayload.get_question:type_name -> whalerein.v1.GetQuestion
-	51,  // 26: whalerein.v1.RequestPayload.answer_question:type_name -> whalerein.v1.AnswerQuestion
-	54,  // 27: whalerein.v1.RequestPayload.cancel_question_answer:type_name -> whalerein.v1.CancelQuestionAnswer
-	52,  // 28: whalerein.v1.RequestPayload.cancel_question:type_name -> whalerein.v1.CancelQuestion
-	33,  // 29: whalerein.v1.RequestPayload.fork_session:type_name -> whalerein.v1.ForkSession
-	102, // 30: whalerein.v1.RequestPayload.open_attachment:type_name -> whalerein.v1.OpenAttachment
-	79,  // 31: whalerein.v1.RequestPayload.list_sources:type_name -> whalerein.v1.ListSources
-	80,  // 32: whalerein.v1.RequestPayload.get_runtime_snapshot:type_name -> whalerein.v1.GetRuntimeSnapshot
-	68,  // 33: whalerein.v1.ResponsePayload.session_list:type_name -> whalerein.v1.SessionList
-	71,  // 34: whalerein.v1.ResponsePayload.approval:type_name -> whalerein.v1.Approval
-	69,  // 35: whalerein.v1.ResponsePayload.command_accepted:type_name -> whalerein.v1.CommandAccepted
-	70,  // 36: whalerein.v1.ResponsePayload.command_result:type_name -> whalerein.v1.CommandResult
-	66,  // 37: whalerein.v1.ResponsePayload.pong:type_name -> whalerein.v1.Pong
-	59,  // 38: whalerein.v1.ResponsePayload.approval_list:type_name -> whalerein.v1.ApprovalList
-	98,  // 39: whalerein.v1.ResponsePayload.history_page:type_name -> whalerein.v1.HistoryPage
-	114, // 40: whalerein.v1.ResponsePayload.watch_ready:type_name -> whalerein.v1.WatchReady
-	117, // 41: whalerein.v1.ResponsePayload.version_checks:type_name -> whalerein.v1.VersionChecks
-	67,  // 42: whalerein.v1.ResponsePayload.session_info:type_name -> whalerein.v1.SessionSummary
-	105, // 43: whalerein.v1.ResponsePayload.message_reply:type_name -> whalerein.v1.MessageReply
-	21,  // 44: whalerein.v1.ResponsePayload.host_capabilities:type_name -> whalerein.v1.HostCapabilities
-	29,  // 45: whalerein.v1.ResponsePayload.model_catalog:type_name -> whalerein.v1.ModelCatalog
-	30,  // 46: whalerein.v1.ResponsePayload.session_model:type_name -> whalerein.v1.SessionModel
-	32,  // 47: whalerein.v1.ResponsePayload.model_selection_receipt:type_name -> whalerein.v1.ModelSelectionReceipt
-	123, // 48: whalerein.v1.ResponsePayload.session_wait_result:type_name -> whalerein.v1.SessionWaitResult
-	124, // 49: whalerein.v1.ResponsePayload.session_wait_state_result:type_name -> whalerein.v1.SessionWaitStateResult
-	35,  // 50: whalerein.v1.ResponsePayload.lifecycle_receipt:type_name -> whalerein.v1.LifecycleReceipt
-	127, // 51: whalerein.v1.ResponsePayload.pending_queue:type_name -> whalerein.v1.PendingQueue
-	50,  // 52: whalerein.v1.ResponsePayload.question_page:type_name -> whalerein.v1.QuestionPage
-	47,  // 53: whalerein.v1.ResponsePayload.question_batch:type_name -> whalerein.v1.QuestionBatch
-	53,  // 54: whalerein.v1.ResponsePayload.question_receipt:type_name -> whalerein.v1.QuestionReceipt
-	55,  // 55: whalerein.v1.ResponsePayload.question_cancel_receipt:type_name -> whalerein.v1.QuestionCancelReceipt
-	103, // 56: whalerein.v1.ResponsePayload.open_attachment_result:type_name -> whalerein.v1.OpenAttachmentResult
-	78,  // 57: whalerein.v1.ResponsePayload.source_catalog:type_name -> whalerein.v1.SourceCatalog
-	81,  // 58: whalerein.v1.ResponsePayload.runtime_snapshot:type_name -> whalerein.v1.RuntimeSnapshotView
-	130, // 59: whalerein.v1.ResponsePayload.error_code:type_name -> whalerein.v1.ErrorCode
-	25,  // 60: whalerein.v1.ModelEntry.efforts:type_name -> whalerein.v1.ModelEffort
-	26,  // 61: whalerein.v1.ModelProvider.models:type_name -> whalerein.v1.ModelEntry
-	130, // 62: whalerein.v1.ModelProviderFailure.code:type_name -> whalerein.v1.ErrorCode
-	24,  // 63: whalerein.v1.ModelCatalog.default_selection:type_name -> whalerein.v1.ModelChoice
-	27,  // 64: whalerein.v1.ModelCatalog.groups:type_name -> whalerein.v1.ModelProvider
-	28,  // 65: whalerein.v1.ModelCatalog.failures:type_name -> whalerein.v1.ModelProviderFailure
-	24,  // 66: whalerein.v1.SessionModel.pending:type_name -> whalerein.v1.ModelChoice
-	24,  // 67: whalerein.v1.SessionModel.last_used:type_name -> whalerein.v1.ModelChoice
-	24,  // 68: whalerein.v1.SessionModel.default_selection:type_name -> whalerein.v1.ModelChoice
-	24,  // 69: whalerein.v1.SessionModel.next:type_name -> whalerein.v1.ModelChoice
-	24,  // 70: whalerein.v1.ModelSelectionReceipt.selected:type_name -> whalerein.v1.ModelChoice
-	0,   // 71: whalerein.v1.LifecycleReceipt.disposition:type_name -> whalerein.v1.LifecycleDisposition
-	67,  // 72: whalerein.v1.LifecycleReceipt.session:type_name -> whalerein.v1.SessionSummary
-	129, // 73: whalerein.v1.QuestionLocalizedText.translations:type_name -> whalerein.v1.QuestionLocalizedText.TranslationsEntry
-	39,  // 74: whalerein.v1.QuestionDisplay.question:type_name -> whalerein.v1.QuestionLocalizedText
-	39,  // 75: whalerein.v1.QuestionDisplay.detail:type_name -> whalerein.v1.QuestionLocalizedText
-	39,  // 76: whalerein.v1.QuestionDisplay.approve:type_name -> whalerein.v1.QuestionLocalizedText
-	40,  // 77: whalerein.v1.QuestionIntent.subject:type_name -> whalerein.v1.QuestionSubject
-	41,  // 78: whalerein.v1.QuestionIntent.display:type_name -> whalerein.v1.QuestionDisplay
-	38,  // 79: whalerein.v1.QuestionItem.options:type_name -> whalerein.v1.QuestionOption
-	42,  // 80: whalerein.v1.QuestionItem.intent:type_name -> whalerein.v1.QuestionIntent
-	131, // 81: whalerein.v1.QuestionDescriptor.availability:type_name -> whalerein.v1.QuestionAvailability
-	45,  // 82: whalerein.v1.QuestionDescriptor.stamp:type_name -> whalerein.v1.QuestionStamp
-	1,   // 83: whalerein.v1.QuestionBatch.phase:type_name -> whalerein.v1.QuestionPhase
-	43,  // 84: whalerein.v1.QuestionBatch.questions:type_name -> whalerein.v1.QuestionItem
-	47,  // 85: whalerein.v1.QuestionPage.batches:type_name -> whalerein.v1.QuestionBatch
-	45,  // 86: whalerein.v1.QuestionPage.stamp:type_name -> whalerein.v1.QuestionStamp
-	1,   // 87: whalerein.v1.AnswerQuestion.expected_phase:type_name -> whalerein.v1.QuestionPhase
-	44,  // 88: whalerein.v1.AnswerQuestion.answers:type_name -> whalerein.v1.QuestionAnswerItem
-	1,   // 89: whalerein.v1.QuestionReceipt.phase:type_name -> whalerein.v1.QuestionPhase
-	71,  // 90: whalerein.v1.ApprovalList.approvals:type_name -> whalerein.v1.Approval
-	3,   // 91: whalerein.v1.SendMessage.delivery_mode:type_name -> whalerein.v1.DeliveryMode
-	62,  // 92: whalerein.v1.SendMessage.images:type_name -> whalerein.v1.ImageInput
-	132, // 93: whalerein.v1.ResolveApproval.decision:type_name -> whalerein.v1.ApprovalDecision
-	76,  // 94: whalerein.v1.SessionSummary.source_capabilities:type_name -> whalerein.v1.SourceCapabilities
-	67,  // 95: whalerein.v1.SessionList.sessions:type_name -> whalerein.v1.SessionSummary
-	37,  // 96: whalerein.v1.SessionList.workspaces:type_name -> whalerein.v1.WorkspaceSummary
-	133, // 97: whalerein.v1.CommandResult.status:type_name -> whalerein.v1.OnlineStatus
-	130, // 98: whalerein.v1.CommandResult.error_code:type_name -> whalerein.v1.ErrorCode
-	134, // 99: whalerein.v1.Approval.state:type_name -> whalerein.v1.ApprovalState
-	132, // 100: whalerein.v1.Approval.decision:type_name -> whalerein.v1.ApprovalDecision
-	135, // 101: whalerein.v1.Approval.review_availability:type_name -> whalerein.v1.ApprovalReviewAvailability
-	111, // 102: whalerein.v1.EventPayload.update:type_name -> whalerein.v1.SessionUpdate
-	74,  // 103: whalerein.v1.EventPayload.watch_closed:type_name -> whalerein.v1.WatchClosed
-	72,  // 104: whalerein.v1.EventPayload.catalog_changed:type_name -> whalerein.v1.HostCatalogChanged
-	75,  // 105: whalerein.v1.WatchClosed.session:type_name -> whalerein.v1.SessionKey
-	3,   // 106: whalerein.v1.SourceCapabilities.delivery_modes:type_name -> whalerein.v1.DeliveryMode
-	2,   // 107: whalerein.v1.SourceInstance.availability:type_name -> whalerein.v1.SourceAvailability
-	76,  // 108: whalerein.v1.SourceInstance.capabilities:type_name -> whalerein.v1.SourceCapabilities
-	77,  // 109: whalerein.v1.SourceCatalog.instances:type_name -> whalerein.v1.SourceInstance
-	7,   // 110: whalerein.v1.LiveBlockDelta.kind:type_name -> whalerein.v1.BlockKind
-	7,   // 111: whalerein.v1.LiveBlockReset.kind:type_name -> whalerein.v1.BlockKind
-	83,  // 112: whalerein.v1.ToolResultPart.text:type_name -> whalerein.v1.TextContent
-	90,  // 113: whalerein.v1.ToolResultPart.attachment:type_name -> whalerein.v1.AttachmentContent
-	8,   // 114: whalerein.v1.ToolActivity.stages:type_name -> whalerein.v1.ToolStage
-	87,  // 115: whalerein.v1.ToolActivity.result:type_name -> whalerein.v1.ToolResultPart
-	9,   // 116: whalerein.v1.ToolActivity.outcome:type_name -> whalerein.v1.ToolOutcome
-	43,  // 117: whalerein.v1.ToolActivity.questions:type_name -> whalerein.v1.QuestionItem
-	10,  // 118: whalerein.v1.NoticeContent.category:type_name -> whalerein.v1.NoticeCategory
-	11,  // 119: whalerein.v1.NoticeContent.state:type_name -> whalerein.v1.NoticeState
-	83,  // 120: whalerein.v1.ContentBlock.text:type_name -> whalerein.v1.TextContent
-	88,  // 121: whalerein.v1.ContentBlock.tool_activity:type_name -> whalerein.v1.ToolActivity
-	89,  // 122: whalerein.v1.ContentBlock.notice:type_name -> whalerein.v1.NoticeContent
-	90,  // 123: whalerein.v1.ContentBlock.attachment:type_name -> whalerein.v1.AttachmentContent
-	84,  // 124: whalerein.v1.ContentBlock.reasoning:type_name -> whalerein.v1.ReasoningContent
-	4,   // 125: whalerein.v1.ConversationMessage.role:type_name -> whalerein.v1.MessageRole
-	91,  // 126: whalerein.v1.ConversationMessage.blocks:type_name -> whalerein.v1.ContentBlock
-	92,  // 127: whalerein.v1.MessageUpsert.message:type_name -> whalerein.v1.ConversationMessage
-	82,  // 128: whalerein.v1.MessageUpsert.origin:type_name -> whalerein.v1.AttemptRef
-	93,  // 129: whalerein.v1.HistoryBatch.changes:type_name -> whalerein.v1.MessageUpsert
-	75,  // 130: whalerein.v1.CommittedMessageRef.session:type_name -> whalerein.v1.SessionKey
-	95,  // 131: whalerein.v1.HistoryRead.page:type_name -> whalerein.v1.HistoryPageSelection
-	96,  // 132: whalerein.v1.HistoryRead.exact:type_name -> whalerein.v1.CommittedMessageRef
-	12,  // 133: whalerein.v1.HistoryRead.source:type_name -> whalerein.v1.HistorySource
-	75,  // 134: whalerein.v1.HistoryPage.session:type_name -> whalerein.v1.SessionKey
-	94,  // 135: whalerein.v1.HistoryPage.batch:type_name -> whalerein.v1.HistoryBatch
-	12,  // 136: whalerein.v1.HistoryPage.source:type_name -> whalerein.v1.HistorySource
-	136, // 137: whalerein.v1.AttachmentObject.object:type_name -> whalerein.v1.PayloadReference
-	75,  // 138: whalerein.v1.AttachmentMetadata.session:type_name -> whalerein.v1.SessionKey
-	99,  // 139: whalerein.v1.AttachmentMetadata.policy:type_name -> whalerein.v1.AttachmentPolicy
-	100, // 140: whalerein.v1.AttachmentMetadata.object:type_name -> whalerein.v1.AttachmentObject
-	75,  // 141: whalerein.v1.OpenAttachment.session:type_name -> whalerein.v1.SessionKey
-	101, // 142: whalerein.v1.OpenAttachmentResult.attachment:type_name -> whalerein.v1.AttachmentMetadata
-	13,  // 143: whalerein.v1.MessageReply.state:type_name -> whalerein.v1.MessageReplyState
-	96,  // 144: whalerein.v1.MessageReply.committed:type_name -> whalerein.v1.CommittedMessageRef
-	15,  // 145: whalerein.v1.MessageReply.pending_input:type_name -> whalerein.v1.InputKind
-	6,   // 146: whalerein.v1.AttemptEnded.outcome:type_name -> whalerein.v1.AttemptOutcome
-	82,  // 147: whalerein.v1.LiveFrame.attempt:type_name -> whalerein.v1.AttemptRef
-	106, // 148: whalerein.v1.LiveFrame.started:type_name -> whalerein.v1.AttemptStarted
-	85,  // 149: whalerein.v1.LiveFrame.delta:type_name -> whalerein.v1.LiveBlockDelta
-	86,  // 150: whalerein.v1.LiveFrame.reset:type_name -> whalerein.v1.LiveBlockReset
-	107, // 151: whalerein.v1.LiveFrame.ended:type_name -> whalerein.v1.AttemptEnded
-	75,  // 152: whalerein.v1.SessionState.session:type_name -> whalerein.v1.SessionKey
-	5,   // 153: whalerein.v1.SessionState.run_phase:type_name -> whalerein.v1.RunPhase
-	46,  // 154: whalerein.v1.SessionState.questions:type_name -> whalerein.v1.QuestionDescriptor
-	75,  // 155: whalerein.v1.SessionUpdate.session:type_name -> whalerein.v1.SessionKey
-	94,  // 156: whalerein.v1.SessionUpdate.history:type_name -> whalerein.v1.HistoryBatch
-	108, // 157: whalerein.v1.SessionUpdate.live:type_name -> whalerein.v1.LiveFrame
-	109, // 158: whalerein.v1.SessionUpdate.state:type_name -> whalerein.v1.SessionState
-	110, // 159: whalerein.v1.SessionUpdate.reset:type_name -> whalerein.v1.HistoryReset
-	46,  // 160: whalerein.v1.SessionUpdate.questions:type_name -> whalerein.v1.QuestionDescriptor
-	112, // 161: whalerein.v1.WatchSession.interests:type_name -> whalerein.v1.ObservationInterests
-	109, // 162: whalerein.v1.WatchReady.state:type_name -> whalerein.v1.SessionState
-	46,  // 163: whalerein.v1.WatchReady.questions:type_name -> whalerein.v1.QuestionDescriptor
-	5,   // 164: whalerein.v1.VersionCheck.run_phase:type_name -> whalerein.v1.RunPhase
-	46,  // 165: whalerein.v1.VersionCheck.questions:type_name -> whalerein.v1.QuestionDescriptor
-	116, // 166: whalerein.v1.VersionChecks.checks:type_name -> whalerein.v1.VersionCheck
-	15,  // 167: whalerein.v1.SessionWaitState.pending_input:type_name -> whalerein.v1.InputKind
-	14,  // 168: whalerein.v1.SessionWaitResult.reason:type_name -> whalerein.v1.WaitReason
-	122, // 169: whalerein.v1.SessionWaitResult.state:type_name -> whalerein.v1.SessionWaitState
-	122, // 170: whalerein.v1.SessionWaitStateResult.state:type_name -> whalerein.v1.SessionWaitState
-	16,  // 171: whalerein.v1.PendingQueueItem.placement:type_name -> whalerein.v1.QueuePlacement
-	91,  // 172: whalerein.v1.PendingQueueItem.blocks:type_name -> whalerein.v1.ContentBlock
-	17,  // 173: whalerein.v1.PendingQueueItem.actions:type_name -> whalerein.v1.QueueAction
-	126, // 174: whalerein.v1.PendingQueue.items:type_name -> whalerein.v1.PendingQueueItem
-	17,  // 175: whalerein.v1.UpdatePendingQueue.action:type_name -> whalerein.v1.QueueAction
-	176, // [176:176] is the sub-list for method output_type
-	176, // [176:176] is the sub-list for method input_type
-	176, // [176:176] is the sub-list for extension type_name
-	176, // [176:176] is the sub-list for extension extendee
-	0,   // [0:176] is the sub-list for field type_name
+	39,  // 0: whalerein.v1.RequestPayload.list_sessions:type_name -> whalerein.v1.ListSessions
+	59,  // 1: whalerein.v1.RequestPayload.get_session:type_name -> whalerein.v1.GetSession
+	60,  // 2: whalerein.v1.RequestPayload.get_approval:type_name -> whalerein.v1.GetApproval
+	63,  // 3: whalerein.v1.RequestPayload.get_command_result:type_name -> whalerein.v1.GetCommandResult
+	64,  // 4: whalerein.v1.RequestPayload.send_message:type_name -> whalerein.v1.SendMessage
+	79,  // 5: whalerein.v1.RequestPayload.interrupt:type_name -> whalerein.v1.Interrupt
+	80,  // 6: whalerein.v1.RequestPayload.resolve_approval:type_name -> whalerein.v1.ResolveApproval
+	81,  // 7: whalerein.v1.RequestPayload.ping:type_name -> whalerein.v1.Ping
+	61,  // 8: whalerein.v1.RequestPayload.list_approvals:type_name -> whalerein.v1.ListApprovals
+	113, // 9: whalerein.v1.RequestPayload.read_history:type_name -> whalerein.v1.HistoryRead
+	129, // 10: whalerein.v1.RequestPayload.watch_session:type_name -> whalerein.v1.WatchSession
+	131, // 11: whalerein.v1.RequestPayload.check_versions:type_name -> whalerein.v1.CheckVersions
+	134, // 12: whalerein.v1.RequestPayload.unwatch_session:type_name -> whalerein.v1.UnwatchSession
+	120, // 13: whalerein.v1.RequestPayload.read_message_reply:type_name -> whalerein.v1.ReadMessageReply
+	23,  // 14: whalerein.v1.RequestPayload.get_host_capabilities:type_name -> whalerein.v1.GetHostCapabilities
+	25,  // 15: whalerein.v1.RequestPayload.list_models:type_name -> whalerein.v1.ListModels
+	26,  // 16: whalerein.v1.RequestPayload.read_session_model:type_name -> whalerein.v1.ReadSessionModel
+	34,  // 17: whalerein.v1.RequestPayload.select_session_model:type_name -> whalerein.v1.SelectSessionModel
+	135, // 18: whalerein.v1.RequestPayload.wait_session:type_name -> whalerein.v1.WaitSession
+	136, // 19: whalerein.v1.RequestPayload.cancel_session_wait:type_name -> whalerein.v1.CancelSessionWait
+	137, // 20: whalerein.v1.RequestPayload.read_wait_state:type_name -> whalerein.v1.ReadWaitState
+	37,  // 21: whalerein.v1.RequestPayload.create_session:type_name -> whalerein.v1.CreateSession
+	141, // 22: whalerein.v1.RequestPayload.read_pending_queue:type_name -> whalerein.v1.ReadPendingQueue
+	144, // 23: whalerein.v1.RequestPayload.update_pending_queue:type_name -> whalerein.v1.UpdatePendingQueue
+	51,  // 24: whalerein.v1.RequestPayload.list_questions:type_name -> whalerein.v1.ListQuestions
+	52,  // 25: whalerein.v1.RequestPayload.get_question:type_name -> whalerein.v1.GetQuestion
+	54,  // 26: whalerein.v1.RequestPayload.answer_question:type_name -> whalerein.v1.AnswerQuestion
+	57,  // 27: whalerein.v1.RequestPayload.cancel_question_answer:type_name -> whalerein.v1.CancelQuestionAnswer
+	55,  // 28: whalerein.v1.RequestPayload.cancel_question:type_name -> whalerein.v1.CancelQuestion
+	36,  // 29: whalerein.v1.RequestPayload.fork_session:type_name -> whalerein.v1.ForkSession
+	118, // 30: whalerein.v1.RequestPayload.open_attachment:type_name -> whalerein.v1.OpenAttachment
+	95,  // 31: whalerein.v1.RequestPayload.list_sources:type_name -> whalerein.v1.ListSources
+	96,  // 32: whalerein.v1.RequestPayload.get_runtime_snapshot:type_name -> whalerein.v1.GetRuntimeSnapshot
+	70,  // 33: whalerein.v1.RequestPayload.list_directory:type_name -> whalerein.v1.ListDirectory
+	72,  // 34: whalerein.v1.RequestPayload.search_workspace_files:type_name -> whalerein.v1.SearchWorkspaceFiles
+	74,  // 35: whalerein.v1.RequestPayload.create_directory:type_name -> whalerein.v1.CreateDirectory
+	77,  // 36: whalerein.v1.RequestPayload.list_composer_commands:type_name -> whalerein.v1.ListComposerCommands
+	84,  // 37: whalerein.v1.ResponsePayload.session_list:type_name -> whalerein.v1.SessionList
+	87,  // 38: whalerein.v1.ResponsePayload.approval:type_name -> whalerein.v1.Approval
+	85,  // 39: whalerein.v1.ResponsePayload.command_accepted:type_name -> whalerein.v1.CommandAccepted
+	86,  // 40: whalerein.v1.ResponsePayload.command_result:type_name -> whalerein.v1.CommandResult
+	82,  // 41: whalerein.v1.ResponsePayload.pong:type_name -> whalerein.v1.Pong
+	62,  // 42: whalerein.v1.ResponsePayload.approval_list:type_name -> whalerein.v1.ApprovalList
+	114, // 43: whalerein.v1.ResponsePayload.history_page:type_name -> whalerein.v1.HistoryPage
+	130, // 44: whalerein.v1.ResponsePayload.watch_ready:type_name -> whalerein.v1.WatchReady
+	133, // 45: whalerein.v1.ResponsePayload.version_checks:type_name -> whalerein.v1.VersionChecks
+	83,  // 46: whalerein.v1.ResponsePayload.session_info:type_name -> whalerein.v1.SessionSummary
+	121, // 47: whalerein.v1.ResponsePayload.message_reply:type_name -> whalerein.v1.MessageReply
+	24,  // 48: whalerein.v1.ResponsePayload.host_capabilities:type_name -> whalerein.v1.HostCapabilities
+	32,  // 49: whalerein.v1.ResponsePayload.model_catalog:type_name -> whalerein.v1.ModelCatalog
+	33,  // 50: whalerein.v1.ResponsePayload.session_model:type_name -> whalerein.v1.SessionModel
+	35,  // 51: whalerein.v1.ResponsePayload.model_selection_receipt:type_name -> whalerein.v1.ModelSelectionReceipt
+	139, // 52: whalerein.v1.ResponsePayload.session_wait_result:type_name -> whalerein.v1.SessionWaitResult
+	140, // 53: whalerein.v1.ResponsePayload.session_wait_state_result:type_name -> whalerein.v1.SessionWaitStateResult
+	38,  // 54: whalerein.v1.ResponsePayload.lifecycle_receipt:type_name -> whalerein.v1.LifecycleReceipt
+	143, // 55: whalerein.v1.ResponsePayload.pending_queue:type_name -> whalerein.v1.PendingQueue
+	53,  // 56: whalerein.v1.ResponsePayload.question_page:type_name -> whalerein.v1.QuestionPage
+	50,  // 57: whalerein.v1.ResponsePayload.question_batch:type_name -> whalerein.v1.QuestionBatch
+	56,  // 58: whalerein.v1.ResponsePayload.question_receipt:type_name -> whalerein.v1.QuestionReceipt
+	58,  // 59: whalerein.v1.ResponsePayload.question_cancel_receipt:type_name -> whalerein.v1.QuestionCancelReceipt
+	119, // 60: whalerein.v1.ResponsePayload.open_attachment_result:type_name -> whalerein.v1.OpenAttachmentResult
+	94,  // 61: whalerein.v1.ResponsePayload.source_catalog:type_name -> whalerein.v1.SourceCatalog
+	97,  // 62: whalerein.v1.ResponsePayload.runtime_snapshot:type_name -> whalerein.v1.RuntimeSnapshotView
+	71,  // 63: whalerein.v1.ResponsePayload.directory_listing:type_name -> whalerein.v1.DirectoryListing
+	73,  // 64: whalerein.v1.ResponsePayload.workspace_search_result:type_name -> whalerein.v1.WorkspaceSearchResult
+	75,  // 65: whalerein.v1.ResponsePayload.create_directory_result:type_name -> whalerein.v1.CreateDirectoryResult
+	78,  // 66: whalerein.v1.ResponsePayload.composer_command_catalog:type_name -> whalerein.v1.ComposerCommandCatalog
+	146, // 67: whalerein.v1.ResponsePayload.error_code:type_name -> whalerein.v1.ErrorCode
+	28,  // 68: whalerein.v1.ModelEntry.efforts:type_name -> whalerein.v1.ModelEffort
+	29,  // 69: whalerein.v1.ModelProvider.models:type_name -> whalerein.v1.ModelEntry
+	146, // 70: whalerein.v1.ModelProviderFailure.code:type_name -> whalerein.v1.ErrorCode
+	27,  // 71: whalerein.v1.ModelCatalog.default_selection:type_name -> whalerein.v1.ModelChoice
+	30,  // 72: whalerein.v1.ModelCatalog.groups:type_name -> whalerein.v1.ModelProvider
+	31,  // 73: whalerein.v1.ModelCatalog.failures:type_name -> whalerein.v1.ModelProviderFailure
+	27,  // 74: whalerein.v1.SessionModel.pending:type_name -> whalerein.v1.ModelChoice
+	27,  // 75: whalerein.v1.SessionModel.last_used:type_name -> whalerein.v1.ModelChoice
+	27,  // 76: whalerein.v1.SessionModel.default_selection:type_name -> whalerein.v1.ModelChoice
+	27,  // 77: whalerein.v1.SessionModel.next:type_name -> whalerein.v1.ModelChoice
+	27,  // 78: whalerein.v1.ModelSelectionReceipt.selected:type_name -> whalerein.v1.ModelChoice
+	0,   // 79: whalerein.v1.LifecycleReceipt.disposition:type_name -> whalerein.v1.LifecycleDisposition
+	83,  // 80: whalerein.v1.LifecycleReceipt.session:type_name -> whalerein.v1.SessionSummary
+	145, // 81: whalerein.v1.QuestionLocalizedText.translations:type_name -> whalerein.v1.QuestionLocalizedText.TranslationsEntry
+	42,  // 82: whalerein.v1.QuestionDisplay.question:type_name -> whalerein.v1.QuestionLocalizedText
+	42,  // 83: whalerein.v1.QuestionDisplay.detail:type_name -> whalerein.v1.QuestionLocalizedText
+	42,  // 84: whalerein.v1.QuestionDisplay.approve:type_name -> whalerein.v1.QuestionLocalizedText
+	43,  // 85: whalerein.v1.QuestionIntent.subject:type_name -> whalerein.v1.QuestionSubject
+	44,  // 86: whalerein.v1.QuestionIntent.display:type_name -> whalerein.v1.QuestionDisplay
+	41,  // 87: whalerein.v1.QuestionItem.options:type_name -> whalerein.v1.QuestionOption
+	45,  // 88: whalerein.v1.QuestionItem.intent:type_name -> whalerein.v1.QuestionIntent
+	147, // 89: whalerein.v1.QuestionDescriptor.availability:type_name -> whalerein.v1.QuestionAvailability
+	48,  // 90: whalerein.v1.QuestionDescriptor.stamp:type_name -> whalerein.v1.QuestionStamp
+	1,   // 91: whalerein.v1.QuestionBatch.phase:type_name -> whalerein.v1.QuestionPhase
+	46,  // 92: whalerein.v1.QuestionBatch.questions:type_name -> whalerein.v1.QuestionItem
+	50,  // 93: whalerein.v1.QuestionPage.batches:type_name -> whalerein.v1.QuestionBatch
+	48,  // 94: whalerein.v1.QuestionPage.stamp:type_name -> whalerein.v1.QuestionStamp
+	1,   // 95: whalerein.v1.AnswerQuestion.expected_phase:type_name -> whalerein.v1.QuestionPhase
+	47,  // 96: whalerein.v1.AnswerQuestion.answers:type_name -> whalerein.v1.QuestionAnswerItem
+	1,   // 97: whalerein.v1.QuestionReceipt.phase:type_name -> whalerein.v1.QuestionPhase
+	87,  // 98: whalerein.v1.ApprovalList.approvals:type_name -> whalerein.v1.Approval
+	6,   // 99: whalerein.v1.SendMessage.delivery_mode:type_name -> whalerein.v1.DeliveryMode
+	65,  // 100: whalerein.v1.SendMessage.images:type_name -> whalerein.v1.ImageInput
+	68,  // 101: whalerein.v1.SendMessage.remote_refs:type_name -> whalerein.v1.RemoteFileRef
+	67,  // 102: whalerein.v1.SendMessage.uploaded_files:type_name -> whalerein.v1.UploadedFileRef
+	66,  // 103: whalerein.v1.SendMessage.inline_files:type_name -> whalerein.v1.FileInput
+	116, // 104: whalerein.v1.UploadedFileRef.object:type_name -> whalerein.v1.AttachmentObject
+	2,   // 105: whalerein.v1.RemoteFileRef.kind:type_name -> whalerein.v1.RemoteEntryKind
+	2,   // 106: whalerein.v1.RemoteFsEntry.kind:type_name -> whalerein.v1.RemoteEntryKind
+	3,   // 107: whalerein.v1.ListDirectory.filter:type_name -> whalerein.v1.RemoteDirectoryFilter
+	69,  // 108: whalerein.v1.DirectoryListing.entries:type_name -> whalerein.v1.RemoteFsEntry
+	69,  // 109: whalerein.v1.WorkspaceSearchResult.entries:type_name -> whalerein.v1.RemoteFsEntry
+	4,   // 110: whalerein.v1.ComposerCommandEntry.kind:type_name -> whalerein.v1.ComposerCommandKind
+	76,  // 111: whalerein.v1.ComposerCommandCatalog.entries:type_name -> whalerein.v1.ComposerCommandEntry
+	148, // 112: whalerein.v1.ResolveApproval.decision:type_name -> whalerein.v1.ApprovalDecision
+	92,  // 113: whalerein.v1.SessionSummary.source_capabilities:type_name -> whalerein.v1.SourceCapabilities
+	83,  // 114: whalerein.v1.SessionList.sessions:type_name -> whalerein.v1.SessionSummary
+	40,  // 115: whalerein.v1.SessionList.workspaces:type_name -> whalerein.v1.WorkspaceSummary
+	149, // 116: whalerein.v1.CommandResult.status:type_name -> whalerein.v1.OnlineStatus
+	146, // 117: whalerein.v1.CommandResult.error_code:type_name -> whalerein.v1.ErrorCode
+	150, // 118: whalerein.v1.Approval.state:type_name -> whalerein.v1.ApprovalState
+	148, // 119: whalerein.v1.Approval.decision:type_name -> whalerein.v1.ApprovalDecision
+	151, // 120: whalerein.v1.Approval.review_availability:type_name -> whalerein.v1.ApprovalReviewAvailability
+	127, // 121: whalerein.v1.EventPayload.update:type_name -> whalerein.v1.SessionUpdate
+	90,  // 122: whalerein.v1.EventPayload.watch_closed:type_name -> whalerein.v1.WatchClosed
+	88,  // 123: whalerein.v1.EventPayload.catalog_changed:type_name -> whalerein.v1.HostCatalogChanged
+	91,  // 124: whalerein.v1.WatchClosed.session:type_name -> whalerein.v1.SessionKey
+	6,   // 125: whalerein.v1.SourceCapabilities.delivery_modes:type_name -> whalerein.v1.DeliveryMode
+	5,   // 126: whalerein.v1.SourceInstance.availability:type_name -> whalerein.v1.SourceAvailability
+	92,  // 127: whalerein.v1.SourceInstance.capabilities:type_name -> whalerein.v1.SourceCapabilities
+	93,  // 128: whalerein.v1.SourceCatalog.instances:type_name -> whalerein.v1.SourceInstance
+	10,  // 129: whalerein.v1.LiveBlockDelta.kind:type_name -> whalerein.v1.BlockKind
+	10,  // 130: whalerein.v1.LiveBlockReset.kind:type_name -> whalerein.v1.BlockKind
+	99,  // 131: whalerein.v1.ToolResultPart.text:type_name -> whalerein.v1.TextContent
+	106, // 132: whalerein.v1.ToolResultPart.attachment:type_name -> whalerein.v1.AttachmentContent
+	11,  // 133: whalerein.v1.ToolActivity.stages:type_name -> whalerein.v1.ToolStage
+	103, // 134: whalerein.v1.ToolActivity.result:type_name -> whalerein.v1.ToolResultPart
+	12,  // 135: whalerein.v1.ToolActivity.outcome:type_name -> whalerein.v1.ToolOutcome
+	46,  // 136: whalerein.v1.ToolActivity.questions:type_name -> whalerein.v1.QuestionItem
+	13,  // 137: whalerein.v1.NoticeContent.category:type_name -> whalerein.v1.NoticeCategory
+	14,  // 138: whalerein.v1.NoticeContent.state:type_name -> whalerein.v1.NoticeState
+	99,  // 139: whalerein.v1.ContentBlock.text:type_name -> whalerein.v1.TextContent
+	104, // 140: whalerein.v1.ContentBlock.tool_activity:type_name -> whalerein.v1.ToolActivity
+	105, // 141: whalerein.v1.ContentBlock.notice:type_name -> whalerein.v1.NoticeContent
+	106, // 142: whalerein.v1.ContentBlock.attachment:type_name -> whalerein.v1.AttachmentContent
+	100, // 143: whalerein.v1.ContentBlock.reasoning:type_name -> whalerein.v1.ReasoningContent
+	7,   // 144: whalerein.v1.ConversationMessage.role:type_name -> whalerein.v1.MessageRole
+	107, // 145: whalerein.v1.ConversationMessage.blocks:type_name -> whalerein.v1.ContentBlock
+	108, // 146: whalerein.v1.MessageUpsert.message:type_name -> whalerein.v1.ConversationMessage
+	98,  // 147: whalerein.v1.MessageUpsert.origin:type_name -> whalerein.v1.AttemptRef
+	109, // 148: whalerein.v1.HistoryBatch.changes:type_name -> whalerein.v1.MessageUpsert
+	91,  // 149: whalerein.v1.CommittedMessageRef.session:type_name -> whalerein.v1.SessionKey
+	111, // 150: whalerein.v1.HistoryRead.page:type_name -> whalerein.v1.HistoryPageSelection
+	112, // 151: whalerein.v1.HistoryRead.exact:type_name -> whalerein.v1.CommittedMessageRef
+	15,  // 152: whalerein.v1.HistoryRead.source:type_name -> whalerein.v1.HistorySource
+	91,  // 153: whalerein.v1.HistoryPage.session:type_name -> whalerein.v1.SessionKey
+	110, // 154: whalerein.v1.HistoryPage.batch:type_name -> whalerein.v1.HistoryBatch
+	15,  // 155: whalerein.v1.HistoryPage.source:type_name -> whalerein.v1.HistorySource
+	152, // 156: whalerein.v1.AttachmentObject.object:type_name -> whalerein.v1.PayloadReference
+	91,  // 157: whalerein.v1.AttachmentMetadata.session:type_name -> whalerein.v1.SessionKey
+	115, // 158: whalerein.v1.AttachmentMetadata.policy:type_name -> whalerein.v1.AttachmentPolicy
+	116, // 159: whalerein.v1.AttachmentMetadata.object:type_name -> whalerein.v1.AttachmentObject
+	91,  // 160: whalerein.v1.OpenAttachment.session:type_name -> whalerein.v1.SessionKey
+	117, // 161: whalerein.v1.OpenAttachmentResult.attachment:type_name -> whalerein.v1.AttachmentMetadata
+	16,  // 162: whalerein.v1.MessageReply.state:type_name -> whalerein.v1.MessageReplyState
+	112, // 163: whalerein.v1.MessageReply.committed:type_name -> whalerein.v1.CommittedMessageRef
+	18,  // 164: whalerein.v1.MessageReply.pending_input:type_name -> whalerein.v1.InputKind
+	9,   // 165: whalerein.v1.AttemptEnded.outcome:type_name -> whalerein.v1.AttemptOutcome
+	98,  // 166: whalerein.v1.LiveFrame.attempt:type_name -> whalerein.v1.AttemptRef
+	122, // 167: whalerein.v1.LiveFrame.started:type_name -> whalerein.v1.AttemptStarted
+	101, // 168: whalerein.v1.LiveFrame.delta:type_name -> whalerein.v1.LiveBlockDelta
+	102, // 169: whalerein.v1.LiveFrame.reset:type_name -> whalerein.v1.LiveBlockReset
+	123, // 170: whalerein.v1.LiveFrame.ended:type_name -> whalerein.v1.AttemptEnded
+	91,  // 171: whalerein.v1.SessionState.session:type_name -> whalerein.v1.SessionKey
+	8,   // 172: whalerein.v1.SessionState.run_phase:type_name -> whalerein.v1.RunPhase
+	49,  // 173: whalerein.v1.SessionState.questions:type_name -> whalerein.v1.QuestionDescriptor
+	91,  // 174: whalerein.v1.SessionUpdate.session:type_name -> whalerein.v1.SessionKey
+	110, // 175: whalerein.v1.SessionUpdate.history:type_name -> whalerein.v1.HistoryBatch
+	124, // 176: whalerein.v1.SessionUpdate.live:type_name -> whalerein.v1.LiveFrame
+	125, // 177: whalerein.v1.SessionUpdate.state:type_name -> whalerein.v1.SessionState
+	126, // 178: whalerein.v1.SessionUpdate.reset:type_name -> whalerein.v1.HistoryReset
+	49,  // 179: whalerein.v1.SessionUpdate.questions:type_name -> whalerein.v1.QuestionDescriptor
+	128, // 180: whalerein.v1.WatchSession.interests:type_name -> whalerein.v1.ObservationInterests
+	125, // 181: whalerein.v1.WatchReady.state:type_name -> whalerein.v1.SessionState
+	49,  // 182: whalerein.v1.WatchReady.questions:type_name -> whalerein.v1.QuestionDescriptor
+	8,   // 183: whalerein.v1.VersionCheck.run_phase:type_name -> whalerein.v1.RunPhase
+	49,  // 184: whalerein.v1.VersionCheck.questions:type_name -> whalerein.v1.QuestionDescriptor
+	132, // 185: whalerein.v1.VersionChecks.checks:type_name -> whalerein.v1.VersionCheck
+	18,  // 186: whalerein.v1.SessionWaitState.pending_input:type_name -> whalerein.v1.InputKind
+	17,  // 187: whalerein.v1.SessionWaitResult.reason:type_name -> whalerein.v1.WaitReason
+	138, // 188: whalerein.v1.SessionWaitResult.state:type_name -> whalerein.v1.SessionWaitState
+	138, // 189: whalerein.v1.SessionWaitStateResult.state:type_name -> whalerein.v1.SessionWaitState
+	19,  // 190: whalerein.v1.PendingQueueItem.placement:type_name -> whalerein.v1.QueuePlacement
+	107, // 191: whalerein.v1.PendingQueueItem.blocks:type_name -> whalerein.v1.ContentBlock
+	20,  // 192: whalerein.v1.PendingQueueItem.actions:type_name -> whalerein.v1.QueueAction
+	142, // 193: whalerein.v1.PendingQueue.items:type_name -> whalerein.v1.PendingQueueItem
+	20,  // 194: whalerein.v1.UpdatePendingQueue.action:type_name -> whalerein.v1.QueueAction
+	195, // [195:195] is the sub-list for method output_type
+	195, // [195:195] is the sub-list for method input_type
+	195, // [195:195] is the sub-list for extension type_name
+	195, // [195:195] is the sub-list for extension extendee
+	0,   // [0:195] is the sub-list for field type_name
 }
 
 func init() { file_session_proto_init() }
@@ -10948,6 +12248,10 @@ func file_session_proto_init() {
 		(*RequestPayload_OpenAttachment)(nil),
 		(*RequestPayload_ListSources)(nil),
 		(*RequestPayload_GetRuntimeSnapshot)(nil),
+		(*RequestPayload_ListDirectory)(nil),
+		(*RequestPayload_SearchWorkspaceFiles)(nil),
+		(*RequestPayload_CreateDirectory)(nil),
+		(*RequestPayload_ListComposerCommands)(nil),
 	}
 	file_session_proto_msgTypes[1].OneofWrappers = []any{
 		(*ResponsePayload_SessionList)(nil),
@@ -10976,6 +12280,10 @@ func file_session_proto_init() {
 		(*ResponsePayload_OpenAttachmentResult)(nil),
 		(*ResponsePayload_SourceCatalog)(nil),
 		(*ResponsePayload_RuntimeSnapshot)(nil),
+		(*ResponsePayload_DirectoryListing)(nil),
+		(*ResponsePayload_WorkspaceSearchResult)(nil),
+		(*ResponsePayload_CreateDirectoryResult)(nil),
+		(*ResponsePayload_ComposerCommandCatalog)(nil),
 	}
 	file_session_proto_msgTypes[6].OneofWrappers = []any{}
 	file_session_proto_msgTypes[13].OneofWrappers = []any{}
@@ -10988,27 +12296,28 @@ func file_session_proto_init() {
 	file_session_proto_msgTypes[25].OneofWrappers = []any{}
 	file_session_proto_msgTypes[26].OneofWrappers = []any{}
 	file_session_proto_msgTypes[50].OneofWrappers = []any{}
-	file_session_proto_msgTypes[59].OneofWrappers = []any{}
-	file_session_proto_msgTypes[69].OneofWrappers = []any{
+	file_session_proto_msgTypes[63].OneofWrappers = []any{}
+	file_session_proto_msgTypes[72].OneofWrappers = []any{}
+	file_session_proto_msgTypes[82].OneofWrappers = []any{
 		(*ToolResultPart_Text)(nil),
 		(*ToolResultPart_Attachment)(nil),
 	}
-	file_session_proto_msgTypes[70].OneofWrappers = []any{}
-	file_session_proto_msgTypes[71].OneofWrappers = []any{}
-	file_session_proto_msgTypes[73].OneofWrappers = []any{
+	file_session_proto_msgTypes[83].OneofWrappers = []any{}
+	file_session_proto_msgTypes[84].OneofWrappers = []any{}
+	file_session_proto_msgTypes[86].OneofWrappers = []any{
 		(*ContentBlock_Text)(nil),
 		(*ContentBlock_ToolActivity)(nil),
 		(*ContentBlock_Notice)(nil),
 		(*ContentBlock_Attachment)(nil),
 		(*ContentBlock_Reasoning)(nil),
 	}
-	file_session_proto_msgTypes[90].OneofWrappers = []any{
+	file_session_proto_msgTypes[103].OneofWrappers = []any{
 		(*LiveFrame_Started)(nil),
 		(*LiveFrame_Delta)(nil),
 		(*LiveFrame_Reset_)(nil),
 		(*LiveFrame_Ended)(nil),
 	}
-	file_session_proto_msgTypes[93].OneofWrappers = []any{
+	file_session_proto_msgTypes[106].OneofWrappers = []any{
 		(*SessionUpdate_History)(nil),
 		(*SessionUpdate_Live)(nil),
 		(*SessionUpdate_State)(nil),
@@ -11020,8 +12329,8 @@ func file_session_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_session_proto_rawDesc), len(file_session_proto_rawDesc)),
-			NumEnums:      18,
-			NumMessages:   112,
+			NumEnums:      21,
+			NumMessages:   125,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

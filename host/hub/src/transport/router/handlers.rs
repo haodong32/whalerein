@@ -1047,6 +1047,11 @@ impl HostRouter {
                             model_read: operations.contains(&OperationKind::ReadModel),
                             session_create: operations.contains(&OperationKind::CreateSession),
                             session_fork: operations.contains(&OperationKind::Fork),
+                            remote_fs_browse: true,
+                            remote_fs_mkdir: true,
+                            composer_commands: operations
+                                .contains(&OperationKind::ListComposerCommands),
+                            file_attachments: true,
                         },
                     )),
                     ..Default::default()

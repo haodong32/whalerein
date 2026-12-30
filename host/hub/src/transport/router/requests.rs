@@ -721,6 +721,10 @@ pub(super) fn request_payload_name(payload: &RequestPayload) -> &'static str {
         Some(request_payload::Payload::CancelQuestionAnswer(_)) => "cancel_question_answer",
         Some(request_payload::Payload::ForkSession(_)) => "fork_session",
         Some(request_payload::Payload::OpenAttachment(_)) => "open_attachment",
+        Some(request_payload::Payload::ListDirectory(_)) => "list_directory",
+        Some(request_payload::Payload::SearchWorkspaceFiles(_)) => "search_workspace_files",
+        Some(request_payload::Payload::CreateDirectory(_)) => "create_directory",
+        Some(request_payload::Payload::ListComposerCommands(_)) => "list_composer_commands",
         None => "unspecified",
     }
 }
