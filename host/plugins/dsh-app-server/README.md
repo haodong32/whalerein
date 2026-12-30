@@ -42,6 +42,7 @@ bindings](NATIVE-SERVICES.md) for the verified DSH service signatures.
 | `src/activity-watches.js` | Connection-wide `session.activity` watch (turn boundaries, question inventory changes). |
 | `src/questions.js` | Question inventory, admission normalization, `question.content` chunks, answer/cancel/abort. |
 | `src/attachments.js` | Chunked `attachment.open/pull/close` over native stored attachments. |
+| `src/commands.js` | Session-addressed composer catalog (`commands.list`) over the native command registry and skill catalog, plus native command-line dispatch. |
 | `src/lifecycle.js` | Correlates an Agent created during `session.create`/`session.fork` with workspace-attach failures. |
 | `src/preview-trace.js` | Optional preview latency tracing hook. |
 | `src/session-values.js`, `src/session-origin.js`, `src/constants.js` | Small DSH-only value helpers, top-level origin filter, DSH method sets and version constants. |
@@ -58,9 +59,11 @@ Capabilities are method names plus `rpc.bulk`; DSH also emits the coarse group
 tokens (`session`, `model`, `queue`, `question`, `attachment`, `approval`) when
 a group has methods, the finer capability tokens `session.wait_ids`,
 `session.history_forward`, `session.history_before_seq`,
-`question.answer_admission` and `question.list_stamp`, and the method-name
-capabilities `session.message_reply` and `question.content` when those methods
-are bound. Clients must ignore tokens they do not know.
+`question.answer_admission` and `question.list_stamp`, the `session.send`
+content-part tokens `session.send.remote_ref` and (only with the native upload
+store) `session.send.staged_file`, and the method-name capabilities
+`session.message_reply`, `question.content` and `commands.list` when those
+methods are bound. Clients must ignore tokens they do not know.
 
 `initialize` returns the mandatory RFC v1 identity (`product:"dsh"`,
 `display_name:"DSH"`, `projection:"whalerein/app-server/v1"`, durable
@@ -102,6 +105,18 @@ Behavior that is easy to get wrong:
   to its `message_id`, which is the submission identity `session.send` returns.
 - **Bulk.** When `rpc.bulk` is advertised, `session.state`, `session.send`,
   `queue.read` and `queue.update` are the only bulk-eligible methods.
+- **Composer catalog.** `commands.list` returns the real Session composition:
+  host commands from `ctx.commands` plus user-invocable skills from
+  `ctx.sessionSkillCatalog`. A command with no declared input is `instant`; a
+  text-only `/name` line that resolves through the command registry is
+  dispatched natively (`commands.execute`) instead of being sent to the model,
+  and a native command error is a definite `invalid_params`. The method is not
+  bound (and not advertised) when the profile exposes neither registry.
+- **Host content parts.** `session.send` accepts the capability-gated
+  `remote_ref` (forwarded as the documented `@path` mention text) and
+  `staged_file` (re-staged through `ctx.fileUploads.uploadStream` and forwarded
+  as a native file receipt) parts; a missing native store or an invalid Host
+  path is `invalid_params` rather than a dropped part.
 
 ## Discovery and runtime directories
 

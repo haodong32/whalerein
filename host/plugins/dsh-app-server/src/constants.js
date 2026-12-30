@@ -23,6 +23,7 @@ export const DSH_KNOWN_METHODS = new Set([
   'session.create', 'session.fork', 'session.send', 'session.cancel', 'session.wait',
   'session.cancel_wait', 'model.select', 'queue.update', 'approval.decide',
   'question.answer', 'question.cancel', 'question.abort_answer',
+  'commands.list',
 ])
 
 // Every mutating method requires `expected_incarnation_id`; the kit transport

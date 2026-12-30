@@ -18,10 +18,10 @@ use tokio::net::windows::named_pipe::NamedPipeServer;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::task::JoinHandle;
 use whalerein_hub::{
-    AdapterError, AgentAdapter, Completeness, CreateRequest, Decision, ExecutionOutcome,
-    HistoryCursor, InputImage, InstallState, Interests, MessageReplyEvidence, NativeAttachmentRef,
-    NativeCommand, NativeSessionId, NativeTurnId, QuestionAnswer, RejectCode, SourceEvent,
-    TurnInput,
+    AdapterError, AgentAdapter, Completeness, CreateRequest, Decision, DeliveryMode,
+    ExecutionOutcome, HistoryCursor, InputImage, InstallState, Interests, MessageReplyEvidence,
+    NativeAttachmentRef, NativeCommand, NativeSessionId, NativeTurnId, QuestionAnswer, RejectCode,
+    RemotePathKind, RemotePathRef, SourceEvent, StagedFile, TurnInput,
 };
 
 use crate::adapter::{AppServerAdapter, AppServerConfig, AppServerState};
@@ -149,6 +149,10 @@ const TEST_OPERATION_MAP: &[(&str, whalerein_hub::OperationKind)] = &[
     (
         "attachment.close",
         whalerein_hub::OperationKind::AttachmentClose,
+    ),
+    (
+        "commands.list",
+        whalerein_hub::OperationKind::ListComposerCommands,
     ),
 ];
 
@@ -555,7 +559,8 @@ exit /b %errorlevel%
                 "question.answer_admission", "question.list_stamp",
                 "question.abort_answer", "question.content",
                 "approval.list", "approval.subscribe", "approval.decide",
-                "attachment.open", "attachment.pull", "attachment.close"
+                "attachment.open", "attachment.pull", "attachment.close",
+                "commands.list", "session.send.staged_file", "session.send.remote_ref"
             ],
             "features": {
                 "live_text": true, "live_reasoning": true, "tool_activity": true,
@@ -995,6 +1000,21 @@ async fn serve_client(socket: impl AsyncRead + AsyncWrite + Unpin, hello: Value)
                 );
                 json!({"outcome":"accepted"})
             }
+            "session.send" if params["request_id"] == "content-parts" => {
+                assert_eq!(params["expected_incarnation_id"], hello["incarnation_id"]);
+                assert_eq!(params["content"], "summarize these");
+                assert_eq!(
+                    params["attachments"],
+                    json!([
+                        {"type":"staged_file","path":"/fixture/staging/report.pdf",
+                         "mediaType":"application/pdf","name":"report.pdf"},
+                        {"type":"remote_ref","path":"/fixture/src/main.rs","kind":"file"},
+                        {"type":"remote_ref","path":"/fixture/docs","kind":"directory"}
+                    ])
+                );
+                assert!(params["mode"].is_null());
+                json!({"outcome":"accepted"})
+            }
             "session.send" | "session.cancel" => {
                 assert_eq!(params["expected_incarnation_id"], hello["incarnation_id"]);
                 assert_eq!(params["expected_turn"], "2");
@@ -1219,6 +1239,42 @@ async fn serve_client(socket: impl AsyncRead + AsyncWrite + Unpin, hello: Value)
                 "sha256_hex":"36bbe50ed96841d10443bcb670d6554f0a34b761be67ec9c4a8ad2c0c44ca42c",
             }),
             "attachment.close" => json!({"ok":true}),
+            "commands.list" => {
+                match params.get("session_id").and_then(Value::as_str) {
+                    // The session is optional on the wire; when named it must
+                    // be forwarded verbatim.
+                    None => {}
+                    Some("session") => {}
+                    Some("bad-catalog") => {
+                        assert_eq!(params["session_id"], "bad-catalog");
+                    }
+                    Some("unknown-kind-catalog") => {
+                        assert_eq!(params["session_id"], "unknown-kind-catalog");
+                    }
+                    Some("duplicate-catalog") => {
+                        assert_eq!(params["session_id"], "duplicate-catalog");
+                    }
+                    Some(other) => panic!("unexpected command catalog session {other}"),
+                }
+                match params.get("session_id").and_then(Value::as_str) {
+                    Some("bad-catalog") => {
+                        json!({"entries":[{"id":"","triggerName":"","description":"","kind":"command"}]})
+                    }
+                    Some("unknown-kind-catalog") => {
+                        json!({"entries":[{"id":"entry:1","triggerName":"one","description":"","kind":"widget"}]})
+                    }
+                    Some("duplicate-catalog") => json!({"entries":[
+                        {"id":"entry:1","triggerName":"one","description":"","kind":"command"},
+                        {"id":"entry:1","triggerName":"two","description":"","kind":"skill"}
+                    ]}),
+                    _ => json!({"entries":[
+                        {"id":"command:compact","triggerName":"compact",
+                         "description":"Compact the conversation","kind":"command","instant":true},
+                        {"id":"skill:review","triggerName":"review",
+                         "description":"Review the diff","kind":"skill","instant":false}
+                    ]}),
+                }
+            }
             method => panic!("unexpected fixture method {method}"),
         };
         send(
@@ -2317,6 +2373,167 @@ async fn history_paging_passes_through_normalized_messages_and_cursors() {
         },
     };
     assert!(connection.execute(send).await.unwrap().is_confirmed());
+    server.abort();
+}
+
+#[tokio::test]
+async fn content_parts_and_command_catalog_follow_capability_negotiation() {
+    let home = TestHome::new();
+    let server = home.serve(INCARNATION);
+    let adapter = home.adapter();
+    let row = adapter.discover().await.unwrap().remove(0);
+    let attached = adapter.attach(&row).await.unwrap();
+    assert!(
+        attached
+            .capabilities
+            .contains(&whalerein_hub::OperationKind::ListComposerCommands),
+        "a product that binds commands.list must advertise the operation"
+    );
+    let connection = attached.connection;
+    let session = NativeSessionId("session".into());
+
+    // The catalog is normalized into Hub entries, including the two kinds.
+    let commands = connection.composer_commands(Some(&session)).await.unwrap();
+    assert_eq!(commands.len(), 2);
+    assert_eq!(commands[0].id, "command:compact");
+    assert_eq!(commands[0].trigger_name, "compact");
+    assert_eq!(
+        commands[0].kind,
+        whalerein_hub::ComposerCommandKind::Command
+    );
+    assert!(commands[0].instant);
+    assert_eq!(commands[1].kind, whalerein_hub::ComposerCommandKind::Skill);
+    assert!(!commands[1].instant);
+    // A session-less catalog read forwards no session parameter.
+    assert_eq!(connection.composer_commands(None).await.unwrap().len(), 2);
+
+    // A malformed catalog fails closed instead of producing partial entries.
+    for malformed in ["bad-catalog", "unknown-kind-catalog", "duplicate-catalog"] {
+        assert!(
+            matches!(
+                connection
+                    .composer_commands(Some(&NativeSessionId(malformed.into())))
+                    .await,
+                Err(AdapterError::Protocol(_))
+            ),
+            "malformed catalog {malformed} must be a protocol error"
+        );
+    }
+
+    // `TurnInput::Content` maps text, images and both gated part types.
+    let content = NativeCommand::Send {
+        request_id: "content-parts".into(),
+        session: session.clone(),
+        input: TurnInput::Content {
+            text: "summarize these".into(),
+            images: Vec::new(),
+            files: vec![StagedFile {
+                path: "/fixture/staging/report.pdf".into(),
+                media_type: "application/pdf".into(),
+                name: "report.pdf".into(),
+            }],
+            remote_refs: vec![
+                RemotePathRef {
+                    path: "/fixture/src/main.rs".into(),
+                    kind: RemotePathKind::File,
+                },
+                RemotePathRef {
+                    path: "/fixture/docs".into(),
+                    kind: RemotePathKind::Directory,
+                },
+            ],
+            mode: DeliveryMode::EnqueueAfterRun,
+        },
+    };
+    assert!(connection.execute(content).await.unwrap().is_confirmed());
+
+    // Baseline image content keeps its existing encoding through Content.
+    let with_image = NativeCommand::Send {
+        request_id: "with-image".into(),
+        session: session.clone(),
+        input: TurnInput::Content {
+            text: "fixture".into(),
+            images: vec![InputImage {
+                media_type: "image/png".into(),
+                name: "fixture.png".into(),
+                data: b"abc".to_vec(),
+            }],
+            files: Vec::new(),
+            remote_refs: Vec::new(),
+            mode: DeliveryMode::EnqueueAfterRun,
+        },
+    };
+    assert!(connection.execute(with_image).await.unwrap().is_confirmed());
+    server.abort();
+}
+
+#[tokio::test]
+async fn gated_content_parts_fail_closed_without_the_product_capability() {
+    let home = TestHome::new();
+    // A product that proves the core surface but neither composer catalog nor
+    // the additive content parts.
+    let mut hello = home.hello(INCARNATION);
+    hello["capabilities"] = json!(["session.list", "session.send"]);
+    let server = home.serve_with_hello(hello);
+    let adapter = home.adapter();
+    let row = adapter.discover().await.unwrap().remove(0);
+    let attached = adapter.attach(&row).await.unwrap();
+    assert!(
+        !attached
+            .capabilities
+            .contains(&whalerein_hub::OperationKind::ListComposerCommands),
+        "an unadvertised commands.list must not become a capability"
+    );
+    let connection = attached.connection;
+    let session = NativeSessionId("session".into());
+    assert!(matches!(
+        connection.composer_commands(Some(&session)).await,
+        Err(AdapterError::Unsupported)
+    ));
+
+    let staged_only = NativeCommand::Send {
+        request_id: "staged".into(),
+        session: session.clone(),
+        input: TurnInput::Content {
+            text: "fixture".into(),
+            images: Vec::new(),
+            files: vec![StagedFile {
+                path: "/fixture/staging/report.pdf".into(),
+                media_type: "application/pdf".into(),
+                name: "report.pdf".into(),
+            }],
+            remote_refs: Vec::new(),
+            mode: DeliveryMode::EnqueueAfterRun,
+        },
+    };
+    assert!(matches!(
+        connection.execute(staged_only).await.unwrap(),
+        ExecutionOutcome::Rejected {
+            code: RejectCode::Unsupported,
+            ..
+        }
+    ));
+    let remote_only = NativeCommand::Send {
+        request_id: "remote".into(),
+        session,
+        input: TurnInput::Content {
+            text: "fixture".into(),
+            images: Vec::new(),
+            files: Vec::new(),
+            remote_refs: vec![RemotePathRef {
+                path: "/fixture/src/main.rs".into(),
+                kind: RemotePathKind::File,
+            }],
+            mode: DeliveryMode::EnqueueAfterRun,
+        },
+    };
+    assert!(matches!(
+        connection.execute(remote_only).await.unwrap(),
+        ExecutionOutcome::Rejected {
+            code: RejectCode::Unsupported,
+            ..
+        }
+    ));
     server.abort();
 }
 

@@ -1,7 +1,11 @@
 import { randomUUID } from 'node:crypto'
+import { createReadStream } from 'node:fs'
+import { stat } from 'node:fs/promises'
+import { basename, isAbsolute } from 'node:path'
 
 import { ERROR, rpcError } from './constants.js'
 import { createActivityWatches } from './activity-watches.js'
+import { createCommandCatalog } from './commands.js'
 import {
   HistoryCursorError, HistoryTooLargeError, aggregateTurns, buildHistoryPage, byteBudgetFor, encodeProjectedCursor,
   estimatedMessageBytes, parseProjectedCursor, startsOnTurnBoundary, unresolvedRetryTurns,
@@ -65,12 +69,75 @@ function contentParts(value, attachments = [], { textOnly = false } = {}) {
     if (!textOnly && part?.type === 'image' && typeof part.data === 'string' &&
         typeof part.mediaType === 'string' && (part.name === undefined || typeof part.name === 'string')) continue
     if (!textOnly && part?.type === 'file' && typeof part.receiptId === 'string') continue
+    if (!textOnly && part?.type === 'staged_file' && typeof part.path === 'string' &&
+        typeof part.mediaType === 'string' && typeof part.name === 'string') continue
+    if (!textOnly && part?.type === 'remote_ref' && typeof part.path === 'string' &&
+        (part.kind === 'file' || part.kind === 'directory')) continue
     throw rpcError(ERROR.INVALID_PARAMS, 'invalid message content part')
   }
   if (!content.some(part => part.type !== 'text' || part.text.trim())) {
     throw rpcError(ERROR.INVALID_PARAMS, 'empty message content')
   }
   return content
+}
+
+/**
+ * Render one Host path as DSH's documented `@path` mention text. A completed
+ * selection quotes a path containing whitespace and keeps a directory's
+ * trailing slash; the model reads the referenced path with its filesystem tool.
+ */
+function remoteRefText(reference) {
+  if (!isAbsolute(reference.path)) {
+    throw rpcError(ERROR.INVALID_PARAMS, 'invalid remote reference path')
+  }
+  const display = reference.kind === 'directory' ? `${reference.path}/` : reference.path
+  // The mention grammar cannot represent control characters or quotes.
+  if (/[\u0000-\u001f\u007f-\u009f"]/u.test(display)) {
+    throw rpcError(ERROR.INVALID_PARAMS, 'invalid remote reference path')
+  }
+  return /\s/u.test(display) ? `@"${display}"` : `@${display}`
+}
+
+/**
+ * Turn wire content parts into native DSH prompt content.
+ *
+ * Text, image and receipt parts pass through. The additive Host parts are
+ * forwarded through a native shape instead of being dropped:
+ * - `remote_ref` becomes the documented `@path` mention text.
+ * - `staged_file` bytes are re-staged into DSH's own upload store and forwarded
+ *   as its durable file receipt.
+ */
+async function nativePromptContent(content, { sessionId, fileUploads, signal }) {
+  const native = []
+  for (const part of content) {
+    if (part.type === 'remote_ref') {
+      native.push({ type: 'text', text: remoteRefText(part) })
+      continue
+    }
+    if (part.type === 'staged_file') {
+      if (!isAbsolute(part.path)) {
+        throw rpcError(ERROR.INVALID_PARAMS, 'invalid staged file path')
+      }
+      if (typeof fileUploads?.uploadStream !== 'function') {
+        throw rpcError(ERROR.INVALID_PARAMS, 'staged_file content parts are not supported')
+      }
+      const info = await stat(part.path).catch(() => null)
+      if (info === null || !info.isFile()) {
+        throw rpcError(ERROR.INVALID_PARAMS, 'invalid staged file path')
+      }
+      const name = part.name === '' ? basename(part.path) : part.name
+      const upload = await fileUploads.uploadStream({
+        sessionId,
+        data: createReadStream(part.path),
+        name,
+        signal,
+      })
+      native.push({ type: 'file', receiptId: upload.receiptId })
+      continue
+    }
+    native.push(part)
+  }
+  return native
 }
 
 function boundedItems(items, { fromEnd = false, tooLargeCode = ERROR.LIMIT_EXCEEDED } = {}) {
@@ -224,6 +291,7 @@ export function createSessions(ctx, {
   const lifecycle = observeLifecycle(ctx)
   const waits = new WeakMap()
   const queueOperations = new Map()
+  const commands = createCommandCatalog(ctx, controller)
 
   // Method presence also determines the advertised capabilities. Bind native
   // operations only when all of their dependencies are available in this profile.
@@ -712,8 +780,28 @@ export function createSessions(ctx, {
     const mode = params.mode ?? 'queue'
     if (!['queue', 'steer'].includes(mode)) throw rpcError(ERROR.INVALID_PARAMS, 'invalid delivery mode')
     const content = contentParts(params.content ?? [], params.attachments)
+    // A bare host command line is not prompt text: DSH executes it directly.
+    // Skills are different: `/name` prose is expanded during the turn by DSH's
+    // own user-invocation gesture, so it stays on the prompt path.
+    if (content.length === 1 && content[0].type === 'text') {
+      const resolved = await commands.resolve(sessionId, content[0].text, client.signal)
+      if (resolved !== null) {
+        const execution = await commands.execute(resolved.agent, resolved.line, client.signal)
+        if (execution !== undefined) {
+          if (execution.result?.kind === 'error') {
+            throw rpcError(ERROR.INVALID_PARAMS, 'command rejected the request')
+          }
+          return { outcome: 'accepted' }
+        }
+      }
+    }
     await assertTurn(sessionId, params.expected_turn, client.signal)
-    const value = await controller.prompt({ sessionId, requestId, mode, content }, client.signal)
+    const nativeContent = await nativePromptContent(content, {
+      sessionId,
+      fileUploads: optionalService(ctx, 'fileUploads'),
+      signal: client.signal,
+    })
+    const value = await controller.prompt({ sessionId, requestId, mode, content: nativeContent }, client.signal)
     // DSH throws a typed error for a refusal. A missing positive acknowledgement
     // can follow admission, so keep the mutation uncertain for recovery.
     if (value?.accepted !== true) return { outcome: 'unknown' }
@@ -933,6 +1021,9 @@ export function createSessions(ctx, {
   for (const [name, run] of Object.entries(questions.methods)) {
     bind(name, [], run)
   }
+  if (commands.supported) {
+    bind('commands.list', [], (params, client) => commands.list(params, client.signal))
+  }
 
   const registered = Object.keys(methods)
   const capabilities = ['session', 'model', 'queue', 'question'].filter(group =>
@@ -941,6 +1032,13 @@ export function createSessions(ctx, {
   if (methods['session.history']) capabilities.push('session.history_forward', 'session.history_before_seq')
   if (methods['session.message_reply']) capabilities.push('session.message_reply')
   if (methods['question.answer']) capabilities.push('question.answer_admission', 'question.list_stamp')
+  if (methods['session.send']) {
+    capabilities.push('session.send.remote_ref')
+    if (typeof optionalService(ctx, 'fileUploads')?.uploadStream === 'function') {
+      capabilities.push('session.send.staged_file')
+    }
+  }
+  if (methods['commands.list']) capabilities.push('commands.list')
   const live = Boolean(methods['session.watch'])
   return {
     methods,

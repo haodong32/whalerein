@@ -59,6 +59,7 @@ const DSH_OPERATION_MAP: &[(&str, OperationKind)] = &[
     ("attachment.open", OperationKind::AttachmentOpen),
     ("attachment.pull", OperationKind::AttachmentPull),
     ("attachment.close", OperationKind::AttachmentClose),
+    ("commands.list", OperationKind::ListComposerCommands),
 ];
 
 /// Methods that participate in bulk transport when `rpc.bulk` is advertised.

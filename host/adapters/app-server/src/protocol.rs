@@ -15,6 +15,11 @@ use crate::spec::ProductSpec;
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
+/// Capability token gating `session.send` `staged_file` content parts.
+pub(crate) const STAGED_FILE_CAPABILITY: &str = "session.send.staged_file";
+/// Capability token gating `session.send` `remote_ref` content parts.
+pub(crate) const REMOTE_REF_CAPABILITY: &str = "session.send.remote_ref";
+
 /// Handshake result. The required identity members are the RFC v1 staleness
 /// gate: a pre-v1 App Server that only knows `dsh_home` and no `product`/
 /// `projection` cannot deserialize into this DTO, so its handshake fails.
@@ -281,6 +286,26 @@ pub(crate) struct WireModelSelection {
     pub effort: Option<String>,
 }
 
+/// Normalized `commands.list` result (RFC v1 section 9.4).
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct WireCommandList {
+    #[serde(default)]
+    pub entries: Vec<WireCommandEntry>,
+}
+
+/// One composer `/` catalog entry.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WireCommandEntry {
+    pub id: String,
+    pub trigger_name: String,
+    #[serde(default)]
+    pub description: String,
+    pub kind: String,
+    #[serde(default)]
+    pub instant: bool,
+}
+
 /// `history.batch` payload.
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct WireHistoryBatch {
@@ -418,6 +443,32 @@ mod tests {
         assert_eq!(message.message_id, "m1");
         assert_eq!(message.authored_at_unix_ms, 7);
         assert_eq!(message.blocks.len(), 1);
+    }
+
+    #[test]
+    fn command_catalog_entries_decode_from_the_rfc_shape() {
+        let list: WireCommandList = serde_json::from_value(serde_json::json!({
+            "entries": [
+                {"id": "command:compact", "triggerName": "compact",
+                 "description": "Compact the conversation", "kind": "command", "instant": true},
+                {"id": "skill:review", "triggerName": "review",
+                 "description": "Review the diff", "kind": "skill", "instant": false},
+            ],
+        }))
+        .unwrap();
+        assert_eq!(list.entries.len(), 2);
+        assert_eq!(list.entries[0].trigger_name, "compact");
+        assert!(list.entries[0].instant);
+        assert_eq!(list.entries[1].kind, "skill");
+        assert!(!list.entries[1].instant);
+        assert_eq!(list.entries[1].description, "Review the diff");
+
+        // An empty catalog is a valid successful result.
+        let empty: WireCommandList =
+            serde_json::from_value(serde_json::json!({"entries": []})).unwrap();
+        assert!(empty.entries.is_empty());
+        let absent: WireCommandList = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(absent.entries.is_empty());
     }
 
     #[test]

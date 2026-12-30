@@ -140,6 +140,57 @@ test('mounts the plugin using the profile context and advertises only verified s
   assert.deepEqual(await readdir(app.runtime), [])
 })
 
+function catalogServices({ fileUploads } = {}) {
+  return {
+    sessionController: {
+      list: async () => ({ items: [] }),
+      state: async () => ({ running: false, active: true, queue: [], pendingInput: [] }),
+      prompt: async () => ({ accepted: true }),
+      resolveAgent: async sessionId => ({ session: { id: sessionId } }),
+    },
+    commands: {
+      list: () => [{ name: 'compact', description: 'Compact the conversation' }],
+      find: (_agent, name) => (name === 'compact' ? { name } : undefined),
+      execute: async () => ({ commandId: 'command-1', result: { kind: 'success' } }),
+    },
+    sessionSkillCatalog: {
+      list: async () => ({ skills: [{ name: 'bug-patrol', description: 'Scan for bugs' }] }),
+    },
+    ...(fileUploads === undefined ? {} : { fileUploads }),
+  }
+}
+
+test('advertises and serves the native composer catalog over the wire', POSIX, async t => {
+  const app = await cordisFixture(t, catalogServices())
+  await app.start()
+  const client = await rpcClient(app.runtime)
+  const identity = await client.initialize()
+  for (const capability of ['commands.list', 'session.send.remote_ref']) {
+    assert.ok(identity.capabilities.includes(capability), capability)
+  }
+  // The profile has no native file-upload store, so the staged-file part is
+  // not advertised and the transport will fail closed on it.
+  assert.equal(identity.capabilities.includes('session.send.staged_file'), false)
+  const catalog = await client.call('commands.list', { session_id: 'sess' })
+  assert.deepEqual(
+    catalog.result.entries.map(entry => [entry.triggerName, entry.kind, entry.instant]),
+    [['compact', 'command', true], ['bug-patrol', 'skill', false]],
+  )
+  const missingSession = await client.call('commands.list', {})
+  assert.equal(missingSession.error.code, -32602)
+  client.close()
+  await app.dispose()
+})
+
+test('advertises the staged-file part only with a native upload store', POSIX, async t => {
+  const app = await cordisFixture(t, catalogServices({ fileUploads: { uploadStream() {} } }))
+  await app.start()
+  const identity = await initialize(app.runtime)
+  assert.ok(identity.capabilities.includes('session.send.staged_file'))
+  assert.ok(identity.capabilities.includes('session.send.remote_ref'))
+  await app.dispose()
+})
+
 test('waits for Cordis startup and disposes a deferred launch', POSIX, async t => {
   let ready
   let cancelled = false

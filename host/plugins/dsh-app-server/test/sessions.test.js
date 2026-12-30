@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import test from 'node:test'
 import { setImmediate } from 'node:timers/promises'
 
@@ -62,6 +65,7 @@ function makeFixture(options, services = {}) {
       return { sessionId: 'forked-session' }
     },
     state: async () => state,
+    resolveAgent: async sessionId => ({ session: { id: sessionId } }),
     events: async request => {
       trace.push(['history', request])
       return request.beforeSeq === undefined
@@ -1150,3 +1154,189 @@ test('paged history seeds retry state from older native pages', async () => {
 function normalizedSelection(selection) {
   return { provider: selection.provider, model: selection.model, effort: selection.reasoningEffort }
 }
+
+/** Native DSH command runtime and skill catalog doubles. */
+function commandServices({ result = { kind: 'success' } } = {}) {
+  const calls = []
+  return {
+    calls,
+    services: {
+      commands: {
+        list: () => [
+          { name: 'compact', description: 'Compact the conversation', definitionId: 'def:compact' },
+          { name: 'review', description: 'Review the diff', input: { hint: 'paths' } },
+        ],
+        find: (_agent, name) =>
+          ['compact', 'review'].includes(name) ? { name } : undefined,
+        execute: async (agent, line, attachments, signal) => {
+          calls.push({ agent, line, attachments, aborted: signal.aborted })
+          return { commandId: 'command-1', result }
+        },
+      },
+      sessionSkillCatalog: {
+        list: async ({ sessionId }) => ({
+          skills: [
+            { name: 'bug-patrol', description: 'Scan for bugs', modelInvocable: true },
+            { name: 'office', description: 'Office files', modelInvocable: false },
+          ],
+          sessionId,
+        }),
+      },
+    },
+  }
+}
+
+test('commands.list publishes native commands and user-invocable skills', async () => {
+  const { services } = commandServices()
+  const fixture = makeFixture({}, services)
+  assert.equal(fixture.capabilities.includes('commands.list'), true)
+  const catalog = await fixture.call('commands.list', { session_id: fixture.session.session_id })
+  assert.deepEqual(catalog, {
+    entries: [
+      {
+        id: 'command:compact', triggerName: 'compact',
+        description: 'Compact the conversation', kind: 'command', instant: true,
+      },
+      {
+        id: 'command:review', triggerName: 'review',
+        description: 'Review the diff', kind: 'command', instant: false,
+      },
+      {
+        id: 'skill:bug-patrol', triggerName: 'bug-patrol',
+        description: 'Scan for bugs', kind: 'skill', instant: false,
+      },
+      {
+        id: 'skill:office', triggerName: 'office',
+        description: 'Office files', kind: 'skill', instant: false,
+      },
+    ],
+  })
+})
+
+test('commands.list is session-addressed and absent without a native catalog', async () => {
+  const { services } = commandServices()
+  const fixture = makeFixture({}, services)
+  await assert.rejects(fixture.call('commands.list', {}), { code: ERROR.INVALID_PARAMS })
+  await assert.rejects(fixture.call('commands.list', { session_id: 5 }), { code: ERROR.INVALID_PARAMS })
+
+  const unsupported = createSessions({
+    get: key => key === 'sessionController' ? { state: async () => null } : undefined,
+  })
+  assert.equal('commands.list' in unsupported.methods, false)
+  assert.equal(unsupported.capabilities.includes('commands.list'), false)
+})
+
+test('session.send forwards remote references as DSH mention text', async () => {
+  const fixture = makeFixture()
+  await fixture.call('session.send', {
+    ...fixture.session,
+    content: [
+      { type: 'text', text: 'inspect' },
+      { type: 'remote_ref', path: '/host/ws/main.rs', kind: 'file' },
+      { type: 'remote_ref', path: '/host/with space', kind: 'directory' },
+      { type: 'remote_ref', path: '/host/docs', kind: 'directory' },
+    ],
+  })
+  assert.deepEqual(fixture.trace.at(-1)[1].content, [
+    { type: 'text', text: 'inspect' },
+    { type: 'text', text: '@/host/ws/main.rs' },
+    { type: 'text', text: '@"/host/with space/"' },
+    { type: 'text', text: '@/host/docs/' },
+  ])
+  for (const remote_ref of [
+    { type: 'remote_ref', path: 'relative/path', kind: 'file' },
+    { type: 'remote_ref', path: '/host/a"b', kind: 'file' },
+    { type: 'remote_ref', path: '/host/file', kind: 'socket' },
+  ]) {
+    await assert.rejects(
+      fixture.call('session.send', { ...fixture.session, content: [remote_ref] }),
+      { code: ERROR.INVALID_PARAMS },
+    )
+  }
+})
+
+test('session.send restages a staged file through the native upload receipt', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'dsh-staged-'))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  const path = join(directory, 'report.pdf')
+  await writeFile(path, 'pdf-bytes')
+  const uploads = []
+  const fileUploads = {
+    uploadStream: async request => {
+      const chunks = []
+      for await (const chunk of request.data) chunks.push(chunk)
+      uploads.push({
+        sessionId: request.sessionId,
+        name: request.name,
+        bytes: Buffer.concat(chunks).toString(),
+      })
+      return { receiptId: 'receipt-1' }
+    },
+  }
+  const fixture = makeFixture({}, { fileUploads })
+  assert.equal(fixture.capabilities.includes('session.send.staged_file'), true)
+  assert.equal(fixture.capabilities.includes('session.send.remote_ref'), true)
+  await fixture.call('session.send', {
+    ...fixture.session,
+    content: [{ type: 'staged_file', path, mediaType: 'application/pdf', name: '' }],
+  })
+  assert.deepEqual(fixture.trace.at(-1)[1].content, [{ type: 'file', receiptId: 'receipt-1' }])
+  assert.deepEqual(uploads, [{
+    sessionId: fixture.session.session_id,
+    name: 'report.pdf',
+    bytes: 'pdf-bytes',
+  }])
+})
+
+test('session.send fails closed on staged files without a native upload store', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'dsh-staged-'))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  const path = join(directory, 'report.pdf')
+  await writeFile(path, 'pdf-bytes')
+  const fixture = makeFixture()
+  assert.equal(fixture.capabilities.includes('session.send.staged_file'), false)
+  for (const content of [
+    [{ type: 'staged_file', path, mediaType: 'application/pdf', name: 'report.pdf' }],
+    [{ type: 'staged_file', path: join(directory, 'missing'), mediaType: 'application/pdf', name: 'x' }],
+    [{ type: 'staged_file', path: 'relative.pdf', mediaType: 'application/pdf', name: 'x' }],
+  ]) {
+    await assert.rejects(
+      fixture.call('session.send', { ...fixture.session, content }),
+      { code: ERROR.INVALID_PARAMS },
+    )
+  }
+  assert.equal(fixture.trace.some(([kind]) => kind === 'prompt'), false)
+})
+
+test('session.send dispatches a resolved native command instead of prompting', async () => {
+  const { services, calls } = commandServices()
+  const fixture = makeFixture({}, services)
+  assert.deepEqual(
+    await fixture.call('session.send', { ...fixture.session, content: '/compact', request_id: 'one' }),
+    { outcome: 'accepted' },
+  )
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].line, '/compact')
+  assert.deepEqual(calls[0].attachments, [])
+  assert.equal(calls[0].agent.session.id, fixture.session.session_id)
+  assert.equal(fixture.trace.some(([kind]) => kind === 'prompt'), false)
+
+  // Prose that merely starts with a slash, and an unregistered command name,
+  // stay ordinary prompt text.
+  for (const line of ['/etc/passwd is stale', '/unknown-command now']) {
+    await fixture.call('session.send', { ...fixture.session, content: line })
+    assert.equal(fixture.trace.at(-1)[0], 'prompt')
+    assert.equal(fixture.trace.at(-1)[1].content[0].text, line)
+  }
+  assert.equal(calls.length, 1)
+})
+
+test('a native command error is a definite send rejection', async () => {
+  const { services } = commandServices({ result: { kind: 'error', text: 'nope' } })
+  const fixture = makeFixture({}, services)
+  await assert.rejects(
+    fixture.call('session.send', { ...fixture.session, content: '/compact' }),
+    { code: ERROR.INVALID_PARAMS },
+  )
+  assert.equal(fixture.trace.some(([kind]) => kind === 'prompt'), false)
+})
