@@ -31,6 +31,11 @@ struct ComposerInputRowView: View {
     private var hasText: Bool {
         !bridge.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
+    private var hasSubmittableContent: Bool {
+        hasText
+            || !bridge.composerDraftItems.isEmpty
+            || bridge.activeDraftSkillName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+    }
     /// Confirmed offline only: the transient reconnect window is a passive
     /// readout in the navigation subtitle, not a composer action.
     private var isConfirmedOffline: Bool {
@@ -44,7 +49,7 @@ struct ComposerInputRowView: View {
     private var canAct: Bool {
         guard !bridge.isSending(hostId: hostId, sessionId: sessionId),
               !isConfirmedOffline,
-              hasText
+              hasSubmittableContent
         else { return false }
         return conversation?.composer.canSend == true
     }
@@ -67,7 +72,6 @@ struct ComposerInputRowView: View {
     var body: some View {
         VStack(spacing: 6) {
             completionPopup
-            activeSkillChip
             ComposerDraftTrayView(
                 items: bridge.composerDraftItems,
                 onPreview: { previewingItem = $0 },
@@ -106,31 +110,6 @@ struct ComposerInputRowView: View {
             )
             .transition(.opacity.combined(with: .move(edge: .bottom)))
             .zIndex(6)
-        }
-    }
-
-    @ViewBuilder
-    private var activeSkillChip: some View {
-        if let skill = bridge.activeDraftSkillName, !skill.isEmpty {
-            HStack {
-                HStack(spacing: 4) {
-                    Text(verbatim: skill)
-                        .font(.caption.monospaced().weight(.medium))
-                    Button {
-                        bridge.clearActiveSkill()
-                    } label: {
-                        Image(systemName: "xmark").font(.caption2.weight(.bold))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(
-                        String(format: L10nKey.composerDraftRemove.string, skill)
-                    )
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(Color.accentColor.opacity(0.14), in: Capsule())
-                Spacer(minLength: 0)
-            }
         }
     }
 
@@ -217,13 +196,13 @@ struct ComposerInputRowView: View {
             if canStop {
                 ComposerStopButton(
                     isInterrupting: isInterrupting,
-                    isProminent: !hasText
+                    isProminent: !hasSubmittableContent
                 ) {
                     feedback += 1
                     Task { await bridge.interruptTurn() }
                 }
             }
-            if !canStop || hasText {
+            if !canStop || hasSubmittableContent {
                 Button {
                     submit()
                 } label: {
@@ -253,7 +232,7 @@ struct ComposerInputRowView: View {
                 .accessibilityLabel(buttonLabel.key)
                 .accessibilityIdentifier("composer.send")
                 .contextMenu {
-                    if running && hasText && canAct {
+                    if running && hasSubmittableContent && canAct {
                         let alternate: AppDeliveryChoice = runningDelivery == .steer ? .queue : .steer
                         if conversation?.delivery.choices.contains(alternate) == true {
                             Button(alternate == .steer ? L10n.conversationSteerNow.key : L10n.conversationAddQueue.key) {

@@ -33,7 +33,11 @@ use crate::StagedFile;
 pub const DEFAULT_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// Longest display name kept in a staged file name.
-const MAX_STAGED_NAME_CHARS: usize = 120;
+/// Maximum UTF-8 byte length of the sanitized display portion of a staged file
+/// name. With the 37-byte `<uuid>-` prefix this stays well below the 255-byte
+/// `NAME_MAX` limit on POSIX and Windows filesystems even for multi-byte UTF-8.
+const MAX_STAGED_NAME_BYTES: usize = 120;
+const MAX_PRESERVED_EXT_BYTES: usize = 16;
 
 /// Content-addressed UUID used as the staged file name prefix.
 fn content_uuid(bytes: &[u8]) -> uuid::Uuid {
@@ -136,31 +140,64 @@ pub fn cleanup_stale(hub_data: &Path, now_unix_ms: i64, ttl_ms: i64) -> usize {
 
 /// Sanitize one client-supplied display name into a single safe path segment.
 ///
-/// The result is always non-empty and never contains a separator, control
-/// character or NUL byte.
+/// The result is always non-empty, never exceeds `MAX_STAGED_NAME_BYTES` UTF-8
+/// bytes (preserving a short file extension when truncating), and never
+/// contains a separator, control character or NUL byte.
 pub fn sanitize_name(name: &str) -> String {
     let leaf = name.rsplit(['/', '\\']).next().unwrap_or(name).trim();
-    let mut sanitized = String::with_capacity(leaf.len().min(MAX_STAGED_NAME_CHARS));
-    for (index, character) in leaf.chars().enumerate() {
-        if index >= MAX_STAGED_NAME_CHARS {
-            break;
-        }
+    let mut cleaned = String::with_capacity(leaf.len());
+    for character in leaf.chars() {
         if character.is_control() || character == '\0' || character == '/' || character == '\\' {
             // A control character or separator cannot be part of a staged
             // file name; replace it instead of dropping the whole part.
-            sanitized.push('_');
+            cleaned.push('_');
         } else {
-            sanitized.push(character);
+            cleaned.push(character);
         }
     }
-    let sanitized = sanitized
-        .trim_matches(|character| character == '.' || character == ' ')
-        .to_owned();
-    if sanitized.is_empty() {
-        "file".into()
-    } else {
-        sanitized
+    let trimmed = cleaned.trim_matches(|character| character == '.' || character == ' ');
+    if trimmed.is_empty() {
+        return "file".into();
     }
+    if trimmed.len() <= MAX_STAGED_NAME_BYTES {
+        return trimmed.to_owned();
+    }
+    let (stem, ext) = match trimmed.rsplit_once('.') {
+        Some((stem, ext))
+            if !stem.is_empty()
+                && !ext.is_empty()
+                && ext.len() <= MAX_PRESERVED_EXT_BYTES =>
+        {
+            (stem, Some(ext))
+        }
+        _ => (trimmed, None),
+    };
+    let reserved = ext.map_or(0, |ext| ext.len() + 1);
+    let stem_budget = MAX_STAGED_NAME_BYTES.saturating_sub(reserved);
+    let clipped_stem = truncate_utf8_bytes(stem, stem_budget)
+        .trim_end_matches(|character| character == '.' || character == ' ');
+    let final_name = match (clipped_stem.is_empty(), ext) {
+        (true, Some(ext)) => format!("file.{ext}"),
+        (true, None) => "file".into(),
+        (false, Some(ext)) => format!("{clipped_stem}.{ext}"),
+        (false, None) => clipped_stem.to_owned(),
+    };
+    final_name
+}
+
+fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = 0;
+    for (idx, ch) in text.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    &text[..end]
 }
 
 /// Sanitize one client-supplied media type for the Agent adapter.
@@ -377,13 +414,26 @@ mod tests {
         let staged = stage_bytes(
             data.path(),
             SESSION,
-            &"n".repeat(400),
+            &format!("{}.pdf", "n".repeat(400)),
             "text/plain; charset=utf-8",
             b"x",
         )
         .unwrap();
-        assert!(staged.name.len() <= MAX_STAGED_NAME_CHARS);
+        assert!(staged.name.len() <= MAX_STAGED_NAME_BYTES);
+        assert!(staged.name.ends_with(".pdf"));
         assert_eq!(staged.media_type, "text/plain; charset=utf-8");
+
+        let multibyte = stage_bytes(
+            data.path(),
+            SESSION,
+            &format!("{}.json", "\u{6587}".repeat(100)),
+            "application/json",
+            b"{}",
+        )
+        .unwrap();
+        assert!(multibyte.name.len() <= MAX_STAGED_NAME_BYTES);
+        assert!(multibyte.name.ends_with(".json"));
+        assert!(Path::new(&multibyte.path).is_file());
 
         let fallback =
             stage_bytes(data.path(), SESSION, "a.bin", "not a media type", b"x").unwrap();

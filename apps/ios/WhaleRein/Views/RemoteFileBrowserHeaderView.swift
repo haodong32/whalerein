@@ -254,6 +254,8 @@ struct RemoteFileBrowserHeaderView: View {
                             .font(.caption.weight(.medium))
                             .foregroundStyle(Color.accentColor)
                             .lineLimit(1)
+                            .truncationMode(.middle)
+                            .frame(maxWidth: 160, alignment: .leading)
                         Button {
                             selectedPaths.remove(path)
                         } label: {
