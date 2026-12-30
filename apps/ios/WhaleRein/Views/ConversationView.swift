@@ -24,6 +24,8 @@ struct ConversationView: View {
     @State private var transcriptReady = false
     @State private var jumpNonce = 0
     @State private var composerHeight: CGFloat = 0
+    @State private var visiblePresentation: SessionConnectionPresentation?
+    @State private var syncingGracePending = false
 
     private var conversation: ConversationSnapshot? {
         guard let current = bridge.conversation,
@@ -73,6 +75,25 @@ struct ConversationView: View {
                 }
             }
             .task { StreamMarkdownEngine.warmUp() }
+            .onChange(of: sessionId) { _, _ in
+                syncingGracePending = false
+                visiblePresentation = nil
+            }
+            .task(id: conversation?.connectionPresentation) {
+                let incoming = conversation?.connectionPresentation
+                guard let incoming else {
+                    syncingGracePending = false
+                    visiblePresentation = nil
+                    return
+                }
+                if ConversationSubtitlePresentation.shouldDeferSyncing(from: visiblePresentation, to: incoming) {
+                    syncingGracePending = true
+                    _ = try? await Task.sleep(for: ConversationSubtitlePresentation.syncingGrace)
+                    guard !Task.isCancelled else { return }
+                }
+                syncingGracePending = false
+                visiblePresentation = incoming
+            }
             .navigationTitle(resolvedTitle)
             .inlineNavigationTitle()
             .navigationSubtitleIfPresent(subtitle)
@@ -96,47 +117,28 @@ struct ConversationView: View {
     // MARK: - Passive connection readout
 
     private var subtitle: String? {
+        let host = bridge.shell?.hosts.first(where: { $0.hostId == hostId })
         guard let conversation else {
-            // Before the page's own snapshot exists there is no conversation
-            // business state to project, so the transport readout comes from the
-            // typed Host connection in the shell projection. This is presentation
-            // for a page that is still opening, not a re-derived decision.
-            let connection = bridge.shell?.hosts.first(where: { $0.hostId == hostId })?.connection
-            return connection == .connected ? nil : L10nKey.conversationConnecting.string
-        }
-        switch conversation.connectionPresentation {
-        case .healthy, .degraded:
-            // A single-Agent Host keeps one quiet title line; a multi-Agent Host
-            // names the Agent that owns this conversation.
-            guard conversation.isMultiAgent else { return nil }
-            return resolvedAgentName(conversation)
-        case .syncing:
-            return L10n.conversationConnectionSyncing.string
-        case .connecting:
-            return L10nKey.conversationConnectionConnecting.string
-        case .reconnecting:
-            return L10nKey.conversationConnectionReconnecting.string
-        case .hostOffline:
-            return L10nKey.conversationOfflineHost.string
-        case .agentOffline(let name):
-            if let name, !name.isEmpty {
-                return "\(name) \(L10nKey.sessionsAgentOffline.string)"
+            if host?.connection == .connected {
+                return ConversationSubtitlePresentation.steadySubtitle(
+                    agentName: nil,
+                    hostDisplayName: host?.displayName
+                )
             }
-            return L10nKey.conversationOfflineAgent.string
-        case .terminal(let code):
-            if code == "session_deleted" {
-                return L10nKey.conversationConnectionTerminal.string
-            }
-            return L10nKey.hostConnectionErrorKey(for: code).string
+            return L10nKey.conversationConnecting.string
         }
+        let displayed = ConversationSubtitlePresentation.displayedPresentation(
+            current: visiblePresentation,
+            incoming: conversation.connectionPresentation,
+            gracePending: syncingGracePending
+        )
+        return ConversationSubtitlePresentation.text(
+            presentation: displayed,
+            agentName: conversation.agentName,
+            hostDisplayName: host?.displayName
+        )
     }
 
-    private func resolvedAgentName(_ conversation: ConversationSnapshot) -> String? {
-        guard let name = conversation.agentName,
-              !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        else { return nil }
-        return name
-    }
 
     // MARK: - Canvas
 

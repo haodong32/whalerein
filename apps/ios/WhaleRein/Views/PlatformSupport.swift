@@ -37,15 +37,17 @@ extension View {
     /// Native navigation subtitle on iOS 26+; falls back to a quiet floating
     /// capsule on earlier OS versions so we never stack a heavy bar under the
     /// Liquid Glass navigation chrome.
+    ///
+    /// On iOS 26+, `.navigationSubtitle` is always applied with `subtitle ?? ""`
+    /// rather than branched in `@ViewBuilder` `if/else`: switching between two
+    /// concrete `View` types tears down and recreates the entire wrapped view
+    /// subtree (including `TranscriptCollectionView` and its scroll anchor)
+    /// whenever the subtitle appears or disappears.
     @ViewBuilder
     func navigationSubtitleIfPresent(_ subtitle: String?) -> some View {
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
-            if let subtitle, !subtitle.isEmpty {
-                self.navigationSubtitle(subtitle)
-            } else {
-                self
-            }
+            self.navigationSubtitle(subtitle ?? "")
         } else {
             self.safeAreaInset(edge: .top, spacing: 0) {
                 if let subtitle, !subtitle.isEmpty {

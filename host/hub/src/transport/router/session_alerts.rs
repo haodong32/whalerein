@@ -1424,6 +1424,14 @@ fn count_unexpired_by_session(
     counts
 }
 
+/// Bound on concurrent per-session fallback watches per instance.
+///
+/// Adapters that support [`crate::AgentConnection::watch_activity`] use a
+/// single O(1) connection-wide stream and never hit this path. This cap
+/// prevents a fallback adapter with hundreds of historical sessions from
+/// overwhelming a single local server process with concurrent `watch()` calls.
+const MAX_FALLBACK_WATCHES: usize = 16;
+
 /// Fallback per-session monitor for adapters that do not implement
 /// [`crate::AgentConnection::watch_activity`] (such as synthetic fixtures or
 /// legacy DSH App Server builds). Applies exponential backoff per target when a
@@ -1458,10 +1466,11 @@ async fn run_per_session_fallback_monitor(
     loop {
         let targets = sessions_rx.borrow_and_update().clone();
         let now = Instant::now();
-        let mut wanted = BTreeSet::new();
+        let wanted: BTreeSet<String> = targets.values().map(AlertTarget::key).collect();
+        tasks.retain(|key, _| wanted.contains(key));
+        retries.retain(|key, _| wanted.contains(key));
         for target in targets.into_values() {
             let key = target.key();
-            wanted.insert(key.clone());
             if let Some(existing) = tasks.get(&key) {
                 if !existing.handle.0.is_finished() {
                     continue;
@@ -1481,6 +1490,9 @@ async fn run_per_session_fallback_monitor(
                     retries.remove(&key);
                 }
                 tasks.remove(&key);
+            }
+            if tasks.len() >= MAX_FALLBACK_WATCHES {
+                continue;
             }
             if retries
                 .get(&key)
@@ -1514,8 +1526,6 @@ async fn run_per_session_fallback_monitor(
                 },
             );
         }
-        tasks.retain(|key, _| wanted.contains(key));
-        retries.retain(|key, _| wanted.contains(key));
 
         tokio::select! {
             changed = sessions_rx.changed() => {
@@ -1571,13 +1581,19 @@ async fn run_session_alert_watch(
     // Whether the watch-opening inventory baseline has been installed. A failed
     // initial read leaves the tracker at its fabricated idle phase until the
     // tick retry succeeds.
+    let base_tick = config.tick.max(Duration::from_millis(1));
     let mut baseline_installed = false;
+    let mut baseline_retry_multiplier = 1u32;
+    let mut next_baseline_retry = Instant::now();
     if let Some(inputs) = read_alert_inputs(&attached, &native, config.query_timeout).await {
         tracker.baseline_at(inputs, Instant::now());
         baseline_installed = true;
+    } else {
+        next_baseline_retry = Instant::now() + base_tick;
+        baseline_retry_multiplier = 2;
     }
     let mut events = stream.events;
-    let mut refresh = tokio::time::interval(config.tick.max(Duration::from_millis(1)));
+    let mut refresh = tokio::time::interval(base_tick);
     refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Set when an event-triggered inventory read failed and the transition it
     // carried is still unconfirmed. The next refresh retries the read.
@@ -1663,6 +1679,7 @@ async fn run_session_alert_watch(
                                 let opening = !baseline_installed;
                                 baseline_installed = true;
                                 gap_rebaseline_due = false;
+                                baseline_retry_multiplier = 1;
                                 apply_recovered_inputs(
                                     &mut tracker,
                                     inputs,
@@ -1675,6 +1692,11 @@ async fn run_session_alert_watch(
                             }
                             None => {
                                 gap_rebaseline_due = true;
+                                next_baseline_retry = Instant::now()
+                                    + base_tick.saturating_mul(baseline_retry_multiplier);
+                                baseline_retry_multiplier = baseline_retry_multiplier
+                                    .saturating_mul(2)
+                                    .min(MAX_RETRY_BACKOFF_MULTIPLIER);
                                 None
                             }
                         }
@@ -1686,15 +1708,20 @@ async fn run_session_alert_watch(
                 if !baseline_installed || gap_rebaseline_due {
                     // The opening read or a Gap re-baseline failed, so the
                     // tracker has no authoritative run-phase/attention state
-                    // (it is not merely silent). Retry the full read using the
-                    // same reconciliation policy as an immediate Gap recovery.
+                    // (it is not merely silent). Retry the full read with
+                    // bounded exponential backoff so an overloaded adapter is
+                    // not hammered every tick.
                     let now = Instant::now();
+                    if now < next_baseline_retry {
+                        continue;
+                    }
                     let now_ms = now_unix_ms();
                     let opening = !baseline_installed;
                     match read_alert_inputs(&attached, &native, config.query_timeout).await {
                         Some(inputs) => {
                             baseline_installed = true;
                             gap_rebaseline_due = false;
+                            baseline_retry_multiplier = 1;
                             apply_recovered_inputs(
                                 &mut tracker,
                                 inputs,
@@ -1705,7 +1732,14 @@ async fn run_session_alert_watch(
                                 now_ms,
                             )
                         }
-                        None => None,
+                        None => {
+                            next_baseline_retry = Instant::now()
+                                + base_tick.saturating_mul(baseline_retry_multiplier);
+                            baseline_retry_multiplier = baseline_retry_multiplier
+                                .saturating_mul(2)
+                                .min(MAX_RETRY_BACKOFF_MULTIPLIER);
+                            None
+                        }
                     }
                 } else if !refresh_due && !tracker.has_pending_attention() {
                     // A continuously running turn never changes phase again, so
