@@ -7,6 +7,9 @@ struct ComposerAttachAnchorView: View {
     let hostName: String
     let isHostOnline: Bool
     let hasClipboardImage: Bool
+    /// Whether this device has a camera. The Simulator and Mac Catalyst do not,
+    /// and a dead Camera row must never appear in the menu.
+    let isCameraAvailable: Bool
     @Binding var isExpanded: Bool
     let onSelectRemoteFiles: () -> Void
     let onSelectPhotos: () -> Void
@@ -20,6 +23,7 @@ struct ComposerAttachAnchorView: View {
         hostName: String,
         isHostOnline: Bool,
         hasClipboardImage: Bool = false,
+        isCameraAvailable: Bool = true,
         isExpanded: Binding<Bool>,
         onSelectRemoteFiles: @escaping () -> Void,
         onSelectPhotos: @escaping () -> Void,
@@ -30,6 +34,7 @@ struct ComposerAttachAnchorView: View {
         self.hostName = hostName
         self.isHostOnline = isHostOnline
         self.hasClipboardImage = hasClipboardImage
+        self.isCameraAvailable = isCameraAvailable
         self._isExpanded = isExpanded
         self.onSelectRemoteFiles = onSelectRemoteFiles
         self.onSelectPhotos = onSelectPhotos
@@ -72,7 +77,11 @@ struct ComposerAttachAnchorView: View {
             }
             .buttonStyle(.plain)
             .liquidGlass(in: Circle())
-            .accessibilityLabel(isExpanded ? "Close attachment menu" : "Add attachment or remote file")
+            .accessibilityLabel(
+                isExpanded
+                    ? L10nKey.composerAttachClose.string
+                    : L10nKey.composerAttachAdd.string
+            )
             .accessibilityIdentifier("composer.attach.button")
         }
         .frame(width: 44, height: 44, alignment: .bottomLeading)
@@ -86,17 +95,25 @@ struct ComposerAttachAnchorView: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 4)
             if hasClipboardImage, let onPasteClipboardImage {
-                localRow(title: "Paste Image", symbol: "doc.on.clipboard") {
+                localRow(
+                    title: L10nKey.composerAttachPasteImage.string,
+                    symbol: "doc.on.clipboard"
+                ) {
                     collapseAndRun(onPasteClipboardImage)
                 }
             }
-            localRow(title: "Photo Library", symbol: "photo.on.rectangle") {
+            localRow(
+                title: L10nKey.composerAttachPhotoLibrary.string,
+                symbol: "photo.on.rectangle"
+            ) {
                 collapseAndRun(onSelectPhotos)
             }
-            localRow(title: "Camera", symbol: "camera") {
-                collapseAndRun(onSelectCamera)
+            if isCameraAvailable {
+                localRow(title: L10nKey.composerAttachCamera.string, symbol: "camera") {
+                    collapseAndRun(onSelectCamera)
+                }
             }
-            localRow(title: "Local Files", symbol: "doc") {
+            localRow(title: L10nKey.composerAttachLocalFiles.string, symbol: "doc") {
                 collapseAndRun(onSelectLocalFiles)
             }
         }
@@ -121,7 +138,11 @@ struct ComposerAttachAnchorView: View {
 
                 VStack(alignment: .leading, spacing: 1) {
                     HStack(spacing: 5) {
-                        Text(isHostOnline ? "Host Files" : "Host Offline")
+                        Text(
+                            isHostOnline
+                                ? L10nKey.composerAttachHostFiles.string
+                                : L10nKey.composerAttachHostOffline.string
+                        )
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(isHostOnline ? .primary : .secondary)
                             .lineLimit(1)

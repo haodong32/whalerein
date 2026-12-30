@@ -25,6 +25,12 @@ struct ComposerTextView: UIViewRepresentable {
     var onSubmit: (() -> Void)? = nil
     /// Hardware-keyboard `Esc` handler. Only ends editing, never cancels a turn.
     var onEscape: (() -> Void)? = nil
+    /// Image-only clipboard paste handler. The shell stages the image; the text
+    /// view never inserts bitmap data into the draft itself.
+    var onPasteImage: ((UIImage) -> Void)? = nil
+    /// Reports `(text, UTF-16 cursor offset)` after every edit and caret move so
+    /// Core can own `/` and `@` trigger detection.
+    var onSelectionChange: ((String, Int) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -39,6 +45,8 @@ struct ComposerTextView: UIViewRepresentable {
         textView.accessibilityIdentifier = accessibilityIdentifier
         textView.onSubmit = onSubmit
         textView.onEscape = onEscape
+        textView.onPasteImage = onPasteImage
+        textView.onSelectionChange = onSelectionChange
         textView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         textView.setContentHuggingPriority(.defaultLow, for: .horizontal)
         return textView
@@ -49,6 +57,8 @@ struct ComposerTextView: UIViewRepresentable {
 
         uiView.onSubmit = onSubmit
         uiView.onEscape = onEscape
+        uiView.onPasteImage = onPasteImage
+        uiView.onSelectionChange = onSelectionChange
 
         if uiView.textContainerInset != textInsets {
             uiView.textContainerInset = textInsets
@@ -136,6 +146,16 @@ struct ComposerTextView: UIViewRepresentable {
                 parent.text = updated
             }
             textView.invalidateIntrinsicContentSize()
+            reportSelection(textView)
+        }
+
+        func textViewDidChangeSelection(_ textView: UITextView) {
+            reportSelection(textView)
+        }
+
+        private func reportSelection(_ textView: UITextView) {
+            guard let onSelectionChange = parent.onSelectionChange else { return }
+            onSelectionChange(textView.text ?? "", textView.selectedRange.location)
         }
     }
 }

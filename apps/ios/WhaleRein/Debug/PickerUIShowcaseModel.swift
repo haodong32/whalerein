@@ -123,7 +123,7 @@ final class PickerUIShowcaseModel {
         for (index, item) in items.enumerated() {
             let id = "photo-\(UUID().uuidString)"
             let name = item.itemIdentifier.map { "Photo_\($0.prefix(6)).jpg" } ?? "Photo_\(index + 1).jpg"
-            draftItems.append(.localUpload(id: id, name: name, sizeText: "1.4 MB", kind: .photo))
+            draftItems.append(.localUpload(id: id, name: name, sizeText: "1.4 MB", kind: .photo, thumbnailPath: nil, stagingPath: nil))
         }
     }
 
@@ -132,7 +132,9 @@ final class PickerUIShowcaseModel {
             id: "paste-\(UUID().uuidString)",
             name: "Screenshot_\(Int.random(in: 1000...9999)).png",
             sizeText: "1.1 MB",
-            kind: .photo
+            kind: .photo,
+            thumbnailPath: nil,
+            stagingPath: nil
         ))
     }
 
@@ -141,7 +143,9 @@ final class PickerUIShowcaseModel {
             id: "cam-\(UUID().uuidString)",
             name: "Camera_\(Int.random(in: 1000...9999)).jpg",
             sizeText: "2.3 MB",
-            kind: .camera
+            kind: .camera,
+            thumbnailPath: nil,
+            stagingPath: nil
         ))
     }
 
@@ -151,7 +155,9 @@ final class PickerUIShowcaseModel {
                 id: "file-\(UUID().uuidString)",
                 name: url.lastPathComponent,
                 sizeText: "Local",
-                kind: .file
+                kind: .file,
+                thumbnailPath: nil,
+                stagingPath: nil
             ))
         }
     }

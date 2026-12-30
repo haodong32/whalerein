@@ -3,6 +3,7 @@
 // filename + parent folder). Tapping a chip opens a pre-send preview.
 
 import SwiftUI
+import UIKit
 
 struct ComposerDraftTrayView: View {
     let items: [ComposerDraftItem]
@@ -37,7 +38,7 @@ struct ComposerDraftTrayView: View {
     @ViewBuilder
     private func itemChip(_ item: ComposerDraftItem) -> some View {
         switch item {
-        case let .localUpload(id, name, sizeText, kind, thumbnailPath):
+        case let .localUpload(id, name, sizeText, kind, thumbnailPath, _):
             HStack(spacing: 6) {
                 Button {
                     onPreview(item)
@@ -51,7 +52,11 @@ struct ComposerDraftTrayView: View {
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                                 .frame(maxWidth: 112, alignment: .leading)
-                            Text(verbatim: "iPhone · \(sizeText)")
+                            Text(verbatim: String(
+                                format: L10nKey.composerDraftLocalSubtitle.string,
+                                UIDevice.current.localizedModel,
+                                sizeText
+                            ))
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
@@ -60,9 +65,12 @@ struct ComposerDraftTrayView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityHint("Preview attachment")
+                .accessibilityHint(L10nKey.composerDraftPreviewAttachment.string)
 
-                removeButton(id: id, label: "Remove \(name)")
+                removeButton(id: id, label: String(
+                    format: L10nKey.composerDraftRemove.string,
+                    name
+                ))
             }
             .padding(.leading, 8)
             .padding(.trailing, 6)
@@ -70,10 +78,8 @@ struct ComposerDraftTrayView: View {
             .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
 
         case let .remoteRef(id, hostName, displayPath, _, kind):
-            let leafName = displayPath.split(separator: "/").last.map(String.init) ?? displayPath
-            let parentDir = displayPath.contains("/")
-                ? displayPath.split(separator: "/").dropLast().joined(separator: "/")
-                : ""
+            let leafName = RemoteBrowserPath.leafName(of: displayPath)
+            let parentDir = RemoteBrowserPath.parentPath(of: displayPath) ?? ""
             let subtitle = parentDir.isEmpty ? hostName : "\(hostName) · \(parentDir)"
             HStack(spacing: 6) {
                 Button {
@@ -105,9 +111,12 @@ struct ComposerDraftTrayView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityHint("Preview remote path")
+                .accessibilityHint(L10nKey.composerDraftPreviewRemote.string)
 
-                removeButton(id: id, label: "Remove \(leafName)")
+                removeButton(id: id, label: String(
+                    format: L10nKey.composerDraftRemove.string,
+                    leafName
+                ))
             }
             .padding(.leading, 8)
             .padding(.trailing, 6)

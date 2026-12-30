@@ -194,6 +194,67 @@ final class ComposerTextViewTests: XCTestCase {
         })
     }
 
+    func testImagePasteInterceptionOnlyWhenClipboardHasOnlyAnImage() {
+        XCTAssertTrue(
+            ComposerUITextView.shouldInterceptImagePaste(
+                hasImages: true,
+                hasStrings: false,
+                hasHandler: true
+            )
+        )
+        XCTAssertFalse(
+            ComposerUITextView.shouldInterceptImagePaste(
+                hasImages: true,
+                hasStrings: true,
+                hasHandler: true
+            ),
+            "a mixed clipboard keeps the standard Paste item"
+        )
+        XCTAssertFalse(
+            ComposerUITextView.shouldInterceptImagePaste(
+                hasImages: true,
+                hasStrings: false,
+                hasHandler: false
+            ),
+            "without a stage handler the text view must not swallow Paste"
+        )
+        XCTAssertFalse(
+            ComposerUITextView.shouldInterceptImagePaste(
+                hasImages: false,
+                hasStrings: false,
+                hasHandler: true
+            )
+        )
+    }
+
+    func testCoordinatorReportsUTF16CursorAndText() {
+        var text = ""
+        var focused = false
+        var reported: [(String, Int)] = []
+        var representable = ComposerTextView(
+            text: Binding(get: { text }, set: { text = $0 }),
+            placeholder: "Message",
+            isFocused: Binding(get: { focused }, set: { focused = $0 })
+        )
+        representable.onSelectionChange = { reported.append(($0, $1)) }
+        let coordinator = representable.makeCoordinator()
+
+        let textView = ComposerUITextView(textInsets: ComposerTextView.defaultInsets)
+        coordinator.textView = textView
+        textView.text = "héllo @fi"
+        textView.selectedRange = NSRange(location: 9, length: 0)
+
+        coordinator.textViewDidChange(textView)
+        coordinator.textViewDidChangeSelection(textView)
+
+        XCTAssertEqual(reported.last?.0, "héllo @fi")
+        XCTAssertEqual(
+            reported.last?.1,
+            9,
+            "the reported offset must be UTF-16, matching Core's cursor contract"
+        )
+    }
+
     func testShortcutActionAvailabilityDefersToActiveIMEComposition() {
         let textView = ComposerUITextView(textInsets: ComposerTextView.defaultInsets)
         let submit = #selector(ComposerUITextView.handleSubmitKeyCommand)

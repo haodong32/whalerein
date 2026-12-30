@@ -1,0 +1,379 @@
+// Phase 2 picker bridge: remote Host browser, unified `/` and `@` completion,
+// and draft attachments.
+//
+// This file is the only place Core's picker surface meets SwiftUI: every view
+// reads the presentation values above and every intent becomes one `AppAction`.
+// No browsing, trigger, selection or upload policy is decided here.
+
+import Foundation
+import WhaleReinMobile
+
+@MainActor
+extension AppStateBridge {
+    // MARK: - Projections
+
+    /// Render state of the remote Host browser, or nil when no page is open.
+    var remoteBrowserPresentation: RemoteBrowserPresentation? {
+        guard let browser = remoteBrowser else { return nil }
+        return RemoteBrowserPresentation(
+            hostId: browser.hostId,
+            hostName: browser.hostName,
+            mode: Self.presentation(browser.mode),
+            anchor: Self.presentation(browser.anchor),
+            currentPath: browser.currentPath,
+            breadcrumbs: browser.breadcrumbs.map {
+                RemoteBrowserBreadcrumb(name: $0.name, fullPath: $0.fullPath)
+            },
+            loadState: Self.presentation(browser.loadState),
+            entries: browser.entries.map {
+                RemoteBrowserEntry(
+                    name: $0.name,
+                    fullPath: $0.fullPath,
+                    relativePath: $0.relativePath,
+                    kind: Self.presentation($0.kind),
+                    isHidden: $0.isHidden
+                )
+            },
+            selectedPaths: browser.selectedPaths,
+            searchQuery: browser.searchQuery,
+            filter: Self.presentation(browser.filter),
+            canCreateFolder: browser.canCreateFolder
+        )
+    }
+
+    /// Draft attachment chips: local uploads first, then remote references.
+    var composerDraftItems: [ComposerDraftItem] {
+        guard let conversation else { return [] }
+        let local = conversation.draftLocalUploads.map { upload in
+            ComposerDraftItem.localUpload(
+                id: upload.id,
+                name: upload.name,
+                sizeText: Self.byteText(upload.sizeBytes),
+                kind: Self.presentation(upload.kind),
+                thumbnailPath: upload.thumbnailPath,
+                stagingPath: upload.stagingPath
+            )
+        }
+        let remote = conversation.draftRemoteRefs.map { reference in
+            ComposerDraftItem.remoteRef(
+                id: reference.id,
+                hostName: reference.hostName,
+                displayPath: reference.displayPath,
+                fullPath: reference.fullPath,
+                kind: Self.presentation(reference.kind)
+            )
+        }
+        return local + remote
+    }
+
+    var activeDraftSkillName: String? {
+        conversation?.draftActiveSkill
+    }
+
+    /// Render state of the unified completion popup, or nil when none is open.
+    var composerCompletionPresentation: ComposerCompletionPresentation? {
+        guard let completion = conversation?.completion else { return nil }
+        let trigger = Self.presentation(completion.trigger)
+        let hostName = openSessionHostName ?? ""
+        let anchor: RemoteBrowserAnchor = .workspace
+        let status = Self.presentation(completion.status)
+        let items = completion.items.map { item -> ComposerCompletionItem in
+            let kind = Self.presentation(item.kind)
+            return ComposerCompletionItem(
+                id: item.id,
+                section: ComposerPickerPresentation.sectionTitle(for: kind),
+                symbolName: ComposerPickerPresentation.symbolName(for: kind),
+                title: ComposerPickerPresentation.completionTitle(
+                    for: kind,
+                    title: item.title,
+                    triggerName: item.triggerName
+                ),
+                subtitle: item.subtitle,
+                accentSymbol: ComposerPickerPresentation.accentSymbol(for: kind)
+            )
+        }
+        return ComposerCompletionPresentation(
+            trigger: trigger,
+            title: ComposerPickerPresentation.completionTitle(
+                trigger: trigger,
+                hostName: hostName,
+                anchor: anchor
+            ),
+            query: completion.query,
+            status: status,
+            items: items,
+            offlineMessage: status == .hostOffline
+                ? ComposerPickerPresentation.offlineMessage(hostName: hostName)
+                : nil,
+            footerActionTitle: trigger == .at && completion.canBrowseHost
+                ? ComposerPickerPresentation.footerActionTitle(hostName: hostName)
+                : nil,
+            canBrowseHost: completion.canBrowseHost
+        )
+    }
+
+    /// Display name of the Host owning the open conversation.
+    var openSessionHostName: String? {
+        guard let hostId = conversation?.session?.hostId, !hostId.isEmpty else { return nil }
+        return host(hostId)?.displayName
+    }
+
+    /// Working directory of the open conversation, used as the browser root.
+    var openSessionWorkspace: String? {
+        guard let session = conversation?.session else { return nil }
+        return sessionRows.first {
+            $0.hostId == session.hostId && $0.sessionId == session.sessionId
+        }?.cwd
+    }
+
+    // MARK: - Remote browser intents
+
+    func openRemoteBrowser(
+        hostId: String,
+        mode: RemoteBrowserMode,
+        initialPath: String? = nil,
+        workspacePath: String? = nil,
+        initialSelectedPaths: [String] = []
+    ) {
+        dispatchIgnoringFailure(.openRemoteBrowser(
+            hostId: hostId,
+            mode: Self.core(mode),
+            initialPath: initialPath,
+            workspacePath: workspacePath,
+            initialSelectedPaths: initialSelectedPaths
+        ))
+    }
+
+    /// Opens the browser for the open conversation: the workspace roots the
+    /// `@` picker and the current draft remote references seed the selection.
+    func openRemoteBrowserForSession(mode: RemoteBrowserMode) {
+        guard let session = conversation?.session else { return }
+        openRemoteBrowser(
+            hostId: session.hostId,
+            mode: mode,
+            workspacePath: openSessionWorkspace,
+            initialSelectedPaths: mode == .multiSelectReference
+                ? (conversation?.draftRemoteRefs.map(\.fullPath) ?? [])
+                : []
+        )
+    }
+
+    func navigateRemoteBrowser(to path: String) {
+        dispatchIgnoringFailure(.remoteBrowserNavigate(path: path))
+    }
+
+    func selectRemoteBrowserAnchor(_ anchor: RemoteBrowserAnchor) {
+        dispatchIgnoringFailure(.remoteBrowserSelectAnchor(anchor: Self.core(anchor)))
+    }
+
+    func searchRemoteBrowser(_ query: String) {
+        dispatchIgnoringFailure(.remoteBrowserSearch(query: query))
+    }
+
+    func setRemoteBrowserFilter(_ filter: RemoteBrowserFilter) {
+        dispatchIgnoringFailure(.remoteBrowserSetFilter(filter: Self.core(filter)))
+    }
+
+    func toggleRemoteBrowserSelection(_ path: String) {
+        dispatchIgnoringFailure(.remoteBrowserToggleSelect(path: path))
+    }
+
+    /// Translates the browser's whole-set binding into ordered Core toggles, so
+    /// Core remains the only owner of the cross-directory selection.
+    func setRemoteBrowserSelection(_ paths: Set<String>) {
+        switch ComposerPickerPresentation.selectionCommands(
+            from: remoteBrowser?.selectedPaths ?? [],
+            to: paths
+        ) {
+        case .clear:
+            clearRemoteBrowserSelection()
+        case let .toggle(paths):
+            for path in paths {
+                toggleRemoteBrowserSelection(path)
+            }
+        }
+    }
+
+    func clearRemoteBrowserSelection() {
+        dispatchIgnoringFailure(.remoteBrowserClearSelection)
+    }
+
+    func createRemoteFolder(named name: String) {
+        dispatchIgnoringFailure(.remoteBrowserCreateFolder(name: name))
+    }
+
+    func applyRemoteBrowserSelection() {
+        dispatchIgnoringFailure(.remoteBrowserApplySelection)
+    }
+
+    func closeRemoteBrowser() {
+        dispatchIgnoringFailure(.closeRemoteBrowser)
+    }
+
+    // MARK: - Completion intents
+
+    /// Forwards the composer text and caret (UTF-16) so Core alone decides which
+    /// `/` or `@` trigger is active and performs the `@` workspace search.
+    func updateComposerCursor(text: String, cursorUTF16: Int) {
+        let cursor = UInt32(clamping: max(0, cursorUTF16))
+        Task { [weak self] in
+            await self?.dispatchBestEffort(
+                .updateComposerCursor(text: text, cursorUtf16: cursor)
+            )
+        }
+    }
+
+    func applyComposerCompletion(_ itemID: String) {
+        dispatchIgnoringFailure(.applyComposerCompletion(itemId: itemID))
+    }
+
+    func dismissComposerCompletion() {
+        dispatchIgnoringFailure(.dismissComposerCompletion)
+    }
+
+    func loadComposerCommands(hostId: String, sessionId: String) {
+        guard !hostId.isEmpty, !sessionId.isEmpty else { return }
+        dispatchIgnoringFailure(.loadComposerCommands(
+            session: SessionRef(hostId: hostId, sessionId: sessionId)
+        ))
+    }
+
+    // MARK: - Draft attachment intents
+
+    func stageLocalUpload(_ upload: StagedLocalUpload) {
+        dispatchIgnoringFailure(.stageLocalUpload(
+            stagingPath: upload.stagingPath,
+            name: upload.name,
+            mediaType: upload.mediaType,
+            sizeBytes: UInt64(max(0, upload.sizeBytes)),
+            kind: Self.core(upload.kind)
+        ))
+    }
+
+    func removeDraftItem(_ id: String) {
+        dispatchIgnoringFailure(.removeDraftItem(id: id))
+    }
+
+    func clearActiveSkill() {
+        dispatchIgnoringFailure(.clearActiveSkill)
+    }
+
+    // MARK: - Core → presentation mapping
+
+    static func presentation(_ mode: AppRemoteBrowserMode) -> RemoteBrowserMode {
+        switch mode {
+        case .multiSelectReference: return .multiSelectReference
+        case .singleDirectory: return .singleDirectory
+        }
+    }
+
+    static func core(_ mode: RemoteBrowserMode) -> AppRemoteBrowserMode {
+        switch mode {
+        case .multiSelectReference: return .multiSelectReference
+        case .singleDirectory: return .singleDirectory
+        }
+    }
+
+    static func presentation(_ anchor: AppRemoteBrowserAnchor) -> RemoteBrowserAnchor {
+        switch anchor {
+        case .workspace: return .workspace
+        case .home: return .home
+        case .recent: return .recent
+        }
+    }
+
+    static func core(_ anchor: RemoteBrowserAnchor) -> AppRemoteBrowserAnchor {
+        switch anchor {
+        case .workspace: return .workspace
+        case .home: return .home
+        case .recent: return .recent
+        }
+    }
+
+    static func presentation(_ filter: AppRemoteBrowserFilter) -> RemoteBrowserFilter {
+        switch filter {
+        case .all: return .all
+        case .images: return .images
+        case .directories: return .directories
+        }
+    }
+
+    static func core(_ filter: RemoteBrowserFilter) -> AppRemoteBrowserFilter {
+        switch filter {
+        case .all: return .all
+        case .images: return .images
+        case .directories: return .directories
+        }
+    }
+
+    static func presentation(_ state: AppRemoteBrowserLoadState) -> RemoteBrowserLoadState {
+        switch state {
+        case .idle:
+            return .idle
+        case .loading:
+            return .loading
+        case let .loaded(truncatedTotal):
+            return .loaded(truncatedTotal: truncatedTotal.map(Int.init))
+        case let .offline(message):
+            return .offline(message: message)
+        case let .permissionDenied(message):
+            return .permissionDenied(message: message)
+        case let .failed(message):
+            return .failed(message: message)
+        }
+    }
+
+    static func presentation(_ kind: AppRemoteEntryKind) -> RemoteEntryKind {
+        switch kind {
+        case .directory: return .directory
+        case .file: return .file
+        case .image: return .image
+        }
+    }
+
+    static func presentation(_ kind: AppDraftLocalUploadKind) -> ComposerLocalUploadKind {
+        switch kind {
+        case .photo: return .photo
+        case .camera: return .camera
+        case .file: return .file
+        }
+    }
+
+    static func core(_ kind: LocalUploadKind) -> AppDraftLocalUploadKind {
+        switch kind {
+        case .photo: return .photo
+        case .camera: return .camera
+        case .file: return .file
+        }
+    }
+
+    static func presentation(_ trigger: AppCompletionTrigger) -> ComposerCompletionTrigger {
+        switch trigger {
+        case .slash: return .slash
+        case .at: return .at
+        }
+    }
+
+    static func presentation(_ status: AppCompletionStatus) -> ComposerCompletionStatusPresentation {
+        switch status {
+        case .ready: return .ready
+        case .loading: return .loading
+        case .hostOffline: return .hostOffline
+        }
+    }
+
+    static func presentation(
+        _ kind: AppCompletionItemKind
+    ) -> AppCompletionItemKindPresentation {
+        switch kind {
+        case .command: return .command
+        case .skill: return .skill
+        case .remoteFile: return .remoteFile
+        case .remoteDirectory: return .remoteDirectory
+        }
+    }
+
+    static func byteText(_ bytes: UInt64) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(clamping: bytes), countStyle: .file)
+    }
+}

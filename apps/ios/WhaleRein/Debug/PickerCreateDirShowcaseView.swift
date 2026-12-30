@@ -30,7 +30,7 @@ struct PickerCreateDirShowcaseView: View {
                         RemoteFileBrowserView(
                             hostName: hostName,
                             mode: .singleDirectory,
-                            currentPath: browsePath,
+                            breadcrumbs: RemoteBrowserPath.breadcrumbs(for: browsePath),
                             selectedAnchor: .workspace,
                             entries: remoteTree[browsePath] ?? [],
                             searchText: $searchText,

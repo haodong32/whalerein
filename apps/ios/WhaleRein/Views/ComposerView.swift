@@ -1,4 +1,5 @@
-// Single-bar composer with one dynamic action and an optional queue strip.
+// Single-bar composer: attachment picker chrome, status banner, options row,
+// queue strip and the input pill. Layout only; state comes from Core.
 
 import SwiftUI
 import WhaleReinMobile
@@ -12,7 +13,9 @@ struct ComposerView: View {
 
     @State private var showsOptions = false
     @State private var queueExpanded = false
-    @State private var feedback = 0
+    @State private var showsRemoteBrowser = false
+    @State private var previewingItem: ComposerDraftItem?
+    @State private var intake = ComposerAttachmentIntake()
 
     private var conversation: ConversationSnapshot? {
         guard let current = bridge.conversation,
@@ -20,12 +23,6 @@ struct ComposerView: View {
               current.session?.sessionId == sessionId
         else { return nil }
         return current
-    }
-    private var running: Bool {
-        conversation?.running == true
-    }
-    private var hasText: Bool {
-        !bridge.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
     private var isOffline: Bool {
         guard let availability = conversation?.availability else { return false }
@@ -41,29 +38,8 @@ struct ComposerView: View {
             return false
         }
     }
-    private var showsOfflinePlaceholder: Bool { isOffline }
     private var canLoadSessionModel: Bool {
         conversation?.availability == .live && conversation?.composer.canSelectModel == true
-    }
-    /// Core's projected delivery modes. The shell never re-derives them: Core
-    /// applies the instance's running preference and the idle start rule.
-    private var runningDelivery: AppDeliveryChoice {
-        conversation?.delivery.running ?? .queue
-    }
-    private var idleDelivery: AppDeliveryChoice {
-        conversation?.delivery.idle ?? .send
-    }
-    private var canAct: Bool {
-        guard !bridge.isSending(hostId: hostId, sessionId: sessionId), !isOffline, hasText else {
-            return false
-        }
-        return conversation?.composer.canSend == true
-    }
-    private var canStop: Bool {
-        running && conversation?.composer.canInterrupt == true && !isOffline
-    }
-    private var isInterrupting: Bool {
-        conversation?.composer.interrupting == true
     }
 
     private var showsOptionsBar: Bool {
@@ -120,7 +96,15 @@ struct ComposerView: View {
                     }
                 }
             }
-            inputRow
+            ComposerInputRowView(
+                bridge: bridge,
+                hostId: hostId,
+                sessionId: sessionId,
+                focused: $focused,
+                intake: intake,
+                previewingItem: $previewingItem,
+                showsRemoteBrowser: $showsRemoteBrowser
+            )
         }
         .onChange(of: queueCount) { _, count in
             if count == 0 { queueExpanded = false }
@@ -131,6 +115,13 @@ struct ComposerView: View {
         .onChange(of: bridge.pendingSessionFocus) { _, _ in
             bridge.clearStalePendingFocusIfSettled(hostId: hostId, sessionId: sessionId)
         }
+        .onAppear {
+            // One intake object stages every local attachment for this composer;
+            // the callback forwards only the staged path to Core.
+            intake.onStaged = { [bridge] upload in
+                bridge.stageLocalUpload(upload)
+            }
+        }
         .sheet(isPresented: $showsOptions) {
             ComposerOptionsView(
                 bridge: bridge,
@@ -139,6 +130,13 @@ struct ComposerView: View {
                 source: .active
             )
         }
+        .sheet(item: $previewingItem) { item in
+            ComposerDraftPreviewSheet(item: item)
+        }
+        .sheet(isPresented: $showsRemoteBrowser) {
+            RemoteBrowserSheetView(bridge: bridge, mode: .multiSelectReference)
+        }
+        .composerAttachmentPickers(intake)
         .task(id: "\(hostId)/\(sessionId)/\(canLoadSessionModel)") {
             guard canLoadSessionModel else { return }
             await bridge.loadSessionModel(hostId: hostId, sessionId: sessionId, includeCatalog: false)
@@ -146,7 +144,6 @@ struct ComposerView: View {
         .padding(.horizontal, 16)
         .padding(.top, 6)
         .padding(.bottom, 10)
-        .sensoryFeedback(.success, trigger: feedback)
     }
 
     private var offlineLabel: String {
@@ -168,123 +165,5 @@ struct ComposerView: View {
         default:
             return L10nKey.conversationConnectionOffline.string
         }
-    }
-
-    private var inputRow: some View {
-        HStack(alignment: .bottom, spacing: 8) {
-            ComposerTextView(
-                text: Binding(
-                    get: { bridge.draftText },
-                    set: {
-                        bridge.draftText = $0
-                        if bridge.conversationActionError != nil {
-                            bridge.conversationActionError = nil
-                        }
-                        bridge.saveDraftDebounced()
-                    }
-                ),
-                placeholder: showsOfflinePlaceholder
-                    ? L10n.conversationOfflinePlaceholder.string
-                    : L10n.conversationDraftPlaceholder.string,
-                isFocused: $focused,
-                accessibilityIdentifier: "composer.input",
-                onSubmit: submit,
-                onEscape: { focused = false }
-            )
-
-            actionButton
-                .padding(.trailing, 5)
-                .padding(.bottom, 5)
-        }
-        .frame(minHeight: 44)
-        .background {
-            // Covers the remaining non-text area inside the pill (spacing before
-            // the action button, empty vertical space above the button on
-            // multiline drafts, and outer button margins) without competing with
-            // `ComposerTextView` or enabled action button gestures.
-            Color.clear
-                .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-                .onTapGesture {
-                    if !focused { focused = true }
-                }
-        }
-        .liquidGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-    }
-
-    @ViewBuilder
-    private var actionButton: some View {
-        HStack(spacing: 6) {
-            if canStop {
-                ComposerStopButton(
-                    isInterrupting: isInterrupting,
-                    isProminent: !hasText
-                ) {
-                    feedback += 1
-                    Task { await bridge.interruptTurn() }
-                }
-            }
-            if !canStop || hasText {
-                Button {
-                    submit()
-                } label: {
-                    if running {
-                        HStack(spacing: 4) {
-                            Image(systemName: buttonSymbol).font(.system(size: 12, weight: .bold))
-                            Text(runningDelivery == .steer ? L10n.conversationDeliverySteer.key : L10n.conversationDeliveryQueue.key)
-                                .font(.subheadline.weight(.semibold))
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(canAct ? .white : Color(.tertiaryLabel))
-                        .padding(.horizontal, 12)
-                        .frame(height: 34)
-                        .background(buttonBackground, in: Capsule())
-                        .contentShape(Capsule())
-                    } else {
-                        Image(systemName: buttonSymbol)
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(canAct ? .white : Color(.tertiaryLabel))
-                            .frame(width: 34, height: 34)
-                            .background(buttonBackground, in: Circle())
-                            .contentShape(Circle())
-                    }
-                }
-                .buttonStyle(.plain)
-                .disabled(!canAct)
-                .accessibilityLabel(buttonLabel.key)
-                .accessibilityIdentifier("composer.send")
-                .contextMenu {
-                    if running && hasText && canAct {
-                        let alternate: AppDeliveryChoice = runningDelivery == .steer ? .queue : .steer
-                        if conversation?.delivery.choices.contains(alternate) == true {
-                            Button(alternate == .steer ? L10n.conversationSteerNow.key : L10n.conversationAddQueue.key) {
-                                Task { await bridge.send(delivery: alternate) }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// Single submit path shared by the send button and the `⌘+Return`
-    /// hardware-keyboard shortcut. Silent no-op when the composer cannot act.
-    private func submit() {
-        guard canAct else { return }
-        feedback += 1
-        Task { await bridge.send(delivery: running ? runningDelivery : idleDelivery) }
-    }
-
-    private var buttonSymbol: String {
-        guard running else { return "arrow.up" }
-        return runningDelivery == .steer ? "arrow.turn.down.right" : "arrow.up"
-    }
-
-    private var buttonBackground: Color {
-        canAct ? .accentColor : Color(.quaternarySystemFill)
-    }
-
-    private var buttonLabel: L10nKey {
-        guard running else { return .conversationSend }
-        return runningDelivery == .steer ? .conversationSteerNow : .conversationAddQueue
     }
 }

@@ -72,7 +72,7 @@ struct PickerUIShowcaseView: View {
                     RemoteFileBrowserView(
                         hostName: PickerUIShowcaseData.hostName,
                         mode: .multiSelectReference,
-                        currentPath: model.browserPath,
+                        breadcrumbs: RemoteBrowserPath.breadcrumbs(for: model.browserPath),
                         selectedAnchor: model.browserAnchor,
                         loadState: model.isHostOnline
                             ? .loaded()
@@ -103,7 +103,7 @@ struct PickerUIShowcaseView: View {
                 NavigationStack {
                     Form {
                         switch item {
-                        case let .localUpload(_, name, sizeText, _, _):
+                        case let .localUpload(_, name, sizeText, _, _, _):
                             Section("Local Upload (iPhone)") {
                                 LabeledContent("File", value: name)
                                 LabeledContent("Size", value: sizeText)

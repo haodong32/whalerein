@@ -347,6 +347,11 @@ FLOW_DEFINITIONS: tuple[dict[str, object], ...] = (
                 default_state="content",
                 sheets=(
                     _sheet("session-create", "New session", default_state="directory-recent"),
+                    _sheet(
+                        "session-create-remote-browser",
+                        "Host directory browser",
+                        default_state="workspace",
+                    ),
                     _sheet("session-details", "Session details", default_state="overview-idle"),
                 ),
             ),
@@ -392,6 +397,11 @@ FLOW_DEFINITIONS: tuple[dict[str, object], ...] = (
                         "remote-file-browser",
                         "Remote file browser",
                         default_state="multi-select-workspace",
+                    ),
+                    _sheet(
+                        "composer-draft-preview",
+                        "Pre-send preview",
+                        default_state="remote-reference-metadata",
                     ),
                 ),
             ),

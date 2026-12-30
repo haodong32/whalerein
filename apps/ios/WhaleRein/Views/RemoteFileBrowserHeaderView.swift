@@ -9,7 +9,7 @@ struct RemoteFileBrowserHeaderView: View {
     let hostName: String
     let mode: RemoteBrowserMode
     let currentLeafName: String
-    let pathComponents: [(name: String, fullPath: String)]
+    let breadcrumbs: [RemoteBrowserBreadcrumb]
     let selectedAnchor: RemoteBrowserAnchor
     @Binding var searchText: String
     @Binding var filter: RemoteBrowserFilter
@@ -45,9 +45,12 @@ struct RemoteFileBrowserHeaderView: View {
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                 TextField(
-                    mode == .singleDirectory
-                        ? "Filter folders in \(currentLeafName)"
-                        : "Search in \(currentLeafName)",
+                    String(
+                        format: mode == .singleDirectory
+                            ? L10nKey.remoteBrowserSearchFolders.string
+                            : L10nKey.remoteBrowserSearchIn.string,
+                        currentLeafName
+                    ),
                     text: $searchText
                 )
                 .textInputAutocapitalization(.never)
@@ -69,14 +72,17 @@ struct RemoteFileBrowserHeaderView: View {
 
             if showsManualPath {
                 HStack(spacing: 8) {
-                    TextField("/path/on/host", text: $manualPathDraft)
+                    TextField(
+                        L10nKey.remoteBrowserManualPathPlaceholder.key,
+                        text: $manualPathDraft
+                    )
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .font(.footnote.monospaced())
                         .padding(.horizontal, 10)
                         .padding(.vertical, 8)
                         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    Button("Go") {
+                    Button(L10nKey.remoteBrowserGo.key) {
                         let trimmed = manualPathDraft.trimmingCharacters(in: .whitespacesAndNewlines)
                         if !trimmed.isEmpty {
                             onNavigatePath(trimmed)
@@ -89,14 +95,17 @@ struct RemoteFileBrowserHeaderView: View {
 
             if showsNewFolder, let onCreateFolder {
                 HStack(spacing: 8) {
-                    TextField("New folder name", text: $newFolderDraft)
+                    TextField(
+                        L10nKey.remoteBrowserNewFolderPlaceholder.key,
+                        text: $newFolderDraft
+                    )
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .font(.subheadline)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 8)
                         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    Button("Create") {
+                    Button(L10nKey.remoteBrowserCreate.key) {
                         let trimmed = newFolderDraft.trimmingCharacters(in: .whitespacesAndNewlines)
                         if !trimmed.isEmpty {
                             onCreateFolder(trimmed)
@@ -147,12 +156,15 @@ struct RemoteFileBrowserHeaderView: View {
 
                     Menu {
                         Button {
-                            manualPathDraft = pathComponents.last?.fullPath ?? "/"
+                            manualPathDraft = breadcrumbs.last?.fullPath ?? "/"
                             withAnimation(.snappy(duration: 0.2)) {
                                 showsManualPath.toggle()
                             }
                         } label: {
-                            Label("Go to Path…", systemImage: "arrow.right.doc.on.clipboard")
+                            Label(
+                                L10nKey.remoteBrowserMenuGoToPath.string,
+                                systemImage: "arrow.right.doc.on.clipboard"
+                            )
                         }
                         if onCreateFolder != nil {
                             Button {
@@ -160,7 +172,10 @@ struct RemoteFileBrowserHeaderView: View {
                                     showsNewFolder.toggle()
                                 }
                             } label: {
-                                Label("New Folder", systemImage: "folder.badge.plus")
+                                Label(
+                                    L10nKey.remoteBrowserMenuNewFolder.string,
+                                    systemImage: "folder.badge.plus"
+                                )
                             }
                         }
                     } label: {
@@ -170,7 +185,7 @@ struct RemoteFileBrowserHeaderView: View {
                             .frame(width: 28, height: 24)
                             .background(Color(.secondarySystemGroupedBackground), in: Capsule())
                     }
-                    .accessibilityLabel("Path options")
+                    .accessibilityLabel(L10nKey.remoteBrowserMenuPathOptions.string)
                 }
             }
 
@@ -183,14 +198,27 @@ struct RemoteFileBrowserHeaderView: View {
         .padding(.bottom, 8)
     }
 
+    /// Core includes the filesystem root as its own breadcrumb (`/` or `C:\\`).
+    /// The root is rendered once as the leading icon target, so the row skips it
+    /// instead of printing a duplicate separator.
+    private var visibleBreadcrumbs: [RemoteBrowserBreadcrumb] {
+        let visible = breadcrumbs.filter { !$0.name.isEmpty && $0.name != "/" }
+        if visible.isEmpty {
+            return breadcrumbs.map {
+                RemoteBrowserBreadcrumb(name: "/", fullPath: $0.fullPath)
+            }
+        }
+        return visible
+    }
+
     private var breadcrumbRow: some View {
         HStack(spacing: 4) {
             Image(systemName: "laptopcomputer")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            ForEach(Array(pathComponents.enumerated()), id: \.element.fullPath) { index, component in
+            ForEach(Array(visibleBreadcrumbs.enumerated()), id: \.element.fullPath) { index, component in
                 if index > 0 {
-                    Text("/")
+                    Text(verbatim: separator)
                         .font(.caption.monospaced())
                         .foregroundStyle(.tertiary)
                 }
@@ -198,8 +226,8 @@ struct RemoteFileBrowserHeaderView: View {
                     onNavigatePath(component.fullPath)
                 } label: {
                     Text(verbatim: component.name)
-                        .font(.caption.monospaced().weight(index == pathComponents.count - 1 ? .semibold : .regular))
-                        .foregroundStyle(index == pathComponents.count - 1 ? .primary : .secondary)
+                        .font(.caption.monospaced().weight(index == visibleBreadcrumbs.count - 1 ? .semibold : .regular))
+                        .foregroundStyle(index == visibleBreadcrumbs.count - 1 ? .primary : .secondary)
                         .fixedSize()
                         .padding(.vertical, 6)
                         .padding(.horizontal, 2)
@@ -210,11 +238,17 @@ struct RemoteFileBrowserHeaderView: View {
         }
     }
 
+    /// `/` for POSIX Hosts, `\` for Windows Hosts. Derived from Core's trail so
+    /// the shell never guesses a separator from the current directory name.
+    private var separator: String {
+        RemoteBrowserPath.displaySeparator(for: breadcrumbs)
+    }
+
     private var selectedStrip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
                 ForEach(sortedSelectedPaths, id: \.self) { path in
-                    let leaf = path.split(separator: "/").last.map(String.init) ?? path
+                    let leaf = RemoteBrowserPath.leafName(of: path)
                     HStack(spacing: 5) {
                         Text(verbatim: leaf)
                             .font(.caption.weight(.medium))
@@ -230,7 +264,10 @@ struct RemoteFileBrowserHeaderView: View {
                                 .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel("Deselect \(leaf)")
+                        .accessibilityLabel(String(
+                            format: L10nKey.remoteBrowserDeselect.string,
+                            leaf
+                        ))
                     }
                     .padding(.leading, 9)
                     .padding(.trailing, 5)
@@ -239,7 +276,7 @@ struct RemoteFileBrowserHeaderView: View {
                 }
 
                 if sortedSelectedPaths.count >= 2 {
-                    Button("Clear") {
+                    Button(L10nKey.remoteBrowserClear.key) {
                         selectedPaths.removeAll()
                     }
                     .font(.caption.weight(.medium))

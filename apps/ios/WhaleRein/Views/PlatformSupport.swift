@@ -95,6 +95,24 @@ enum PlatformPasteboard {
         #endif
     }
 
+    /// Whether the pasteboard holds an image. Like `hasStrings`, this probe does
+    /// not raise the iOS paste banner; the image is read only on an explicit
+    /// paste action.
+    static var hasImages: Bool {
+        #if canImport(UIKit)
+        UIPasteboard.general.hasImages
+        #else
+        false
+        #endif
+    }
+
+    #if canImport(UIKit)
+    /// The clipboard image, read only from an explicit user paste action.
+    static var image: UIImage? {
+        UIPasteboard.general.image
+    }
+    #endif
+
     static var string: String? {
         #if canImport(UIKit)
         return UIPasteboard.general.string

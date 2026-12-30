@@ -45,7 +45,7 @@ struct ComposerCompletionPopupView: View {
 
             Spacer(minLength: 8)
 
-            Button("Done", action: onDismiss)
+            Button(L10n.commonDone.key, action: onDismiss)
                 .font(.footnote.weight(.medium))
                 .foregroundStyle(.secondary)
                 .buttonStyle(.plain)
@@ -68,7 +68,13 @@ struct ComposerCompletionPopupView: View {
             .padding(14)
         } else if items.isEmpty {
             HStack {
-                Text(verbatim: query.isEmpty ? "No matches" : "No matches for \"\(query)\"")
+                Text(verbatim: query.isEmpty
+                    ? L10nKey.composerCompletionNoMatches.string
+                    : String(
+                        format: L10nKey.composerCompletionNoMatchesQuery.string,
+                        query
+                    )
+                )
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                 Spacer(minLength: 0)

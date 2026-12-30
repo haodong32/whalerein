@@ -113,6 +113,9 @@ final class AppStateBridge {
     private(set) var sessionManagement: SessionManagementSnapshot?
     private(set) var attachments: AttachmentsSnapshot?
     private(set) var diagnostics: DiagnosticsSnapshot?
+    /// Core's remote Host browser page. Kept after close so the create sheet can
+    /// read the applied directory, exactly like `StoreScope::RemoteBrowser`.
+    private(set) var remoteBrowser: RemoteBrowserSnapshot?
     private(set) var live = LiveReplyState()
     var lastErrorCode: ErrorCode?
     /// Called when Core's authoritative shell access state changes.
@@ -763,6 +766,8 @@ final class AppStateBridge {
             if value.revision >= (attachments?.revision ?? 0) { attachments = value }
         case let .diagnostics(value):
             if value.revision >= (diagnostics?.revision ?? 0) { diagnostics = value }
+        case let .remoteBrowser(value):
+            if value.revision >= (remoteBrowser?.revision ?? 0) { remoteBrowser = value }
         case let .all(value):
             applyShell(value.shell)
             if value.sessionList.revision >= (sessionList?.revision ?? 0) { sessionList = value.sessionList }
@@ -772,6 +777,9 @@ final class AppStateBridge {
             }
             if value.attachments.revision >= (attachments?.revision ?? 0) { attachments = value.attachments }
             if value.diagnostics.revision >= (diagnostics?.revision ?? 0) { diagnostics = value.diagnostics }
+            if value.remoteBrowser.revision >= (remoteBrowser?.revision ?? 0) {
+                remoteBrowser = value.remoteBrowser
+            }
         }
         onProjectionChanged?()
         resolveProjectionWaiters()

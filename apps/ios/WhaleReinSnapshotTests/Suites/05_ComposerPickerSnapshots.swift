@@ -14,6 +14,7 @@ import XCTest
 private struct ComposerAttachSnapshotSurface: View {
     let isHostOnline: Bool
     let hasClipboardImage: Bool
+    let isCameraAvailable: Bool
     let isExpanded: Bool
     let draftItems: [ComposerDraftItem]
 
@@ -22,11 +23,13 @@ private struct ComposerAttachSnapshotSurface: View {
     init(
         isHostOnline: Bool = true,
         hasClipboardImage: Bool = false,
+        isCameraAvailable: Bool = true,
         isExpanded: Bool = true,
         draftItems: [ComposerDraftItem] = []
     ) {
         self.isHostOnline = isHostOnline
         self.hasClipboardImage = hasClipboardImage
+        self.isCameraAvailable = isCameraAvailable
         self.isExpanded = isExpanded
         self.draftItems = draftItems
         self._expanded = State(initialValue: isExpanded)
@@ -51,6 +54,7 @@ private struct ComposerAttachSnapshotSurface: View {
                         hostName: "MacBook Pro",
                         isHostOnline: isHostOnline,
                         hasClipboardImage: hasClipboardImage,
+                        isCameraAvailable: isCameraAvailable,
                         isExpanded: $expanded,
                         onSelectRemoteFiles: {},
                         onSelectPhotos: {},
@@ -125,6 +129,21 @@ final class Composer05PickerAnchorSnapshots: XCTestCase {
         )
     }
 
+    func test_attachAnchor_cameraUnavailable() {
+        assertSnapshotView(
+            ComposerAttachSnapshotSurface(
+                isHostOnline: true,
+                isCameraAvailable: false,
+                isExpanded: true
+            ),
+            bucket: .composerControls,
+            kind: .component,
+            component: "composer-attach-anchor",
+            state: "camera-unavailable",
+            canvas: canvas
+        )
+    }
+
     func test_attachAnchor_hostOffline() {
         assertSnapshotView(
             ComposerAttachSnapshotSurface(isHostOnline: false, isExpanded: true),
@@ -145,7 +164,7 @@ final class Composer05PickerDraftTraySnapshots: XCTestCase {
 
     private var mixedItems: [ComposerDraftItem] {
         [
-            .localUpload(id: "p1", name: "IMG_4029.png", sizeText: "1.4 MB", kind: .photo),
+            .localUpload(id: "p1", name: "IMG_4029.png", sizeText: "1.4 MB", kind: .photo, thumbnailPath: nil, stagingPath: nil),
             .remoteRef(
                 id: "r1",
                 hostName: "MacBook Pro",
@@ -355,7 +374,7 @@ final class Composer05PickerCompletionSnapshots: XCTestCase {
 
 private struct RemoteBrowserSnapshotHost: View {
     let mode: RemoteBrowserMode
-    let currentPath: String
+    let breadcrumbs: [RemoteBrowserBreadcrumb]
     let loadState: RemoteBrowserLoadState
     let entries: [RemoteBrowserEntry]
 
@@ -370,8 +389,24 @@ private struct RemoteBrowserSnapshotHost: View {
         entries: [RemoteBrowserEntry],
         selectedPaths: Set<String> = []
     ) {
+        self.init(
+            mode: mode,
+            breadcrumbs: RemoteBrowserPath.breadcrumbs(for: currentPath),
+            loadState: loadState,
+            entries: entries,
+            selectedPaths: selectedPaths
+        )
+    }
+
+    init(
+        mode: RemoteBrowserMode,
+        breadcrumbs: [RemoteBrowserBreadcrumb],
+        loadState: RemoteBrowserLoadState = .loaded(),
+        entries: [RemoteBrowserEntry],
+        selectedPaths: Set<String> = []
+    ) {
         self.mode = mode
-        self.currentPath = currentPath
+        self.breadcrumbs = breadcrumbs
         self.loadState = loadState
         self.entries = entries
         self._selectedPaths = State(initialValue: selectedPaths)
@@ -382,7 +417,7 @@ private struct RemoteBrowserSnapshotHost: View {
             RemoteFileBrowserView(
                 hostName: "MacBook Pro",
                 mode: mode,
-                currentPath: currentPath,
+                breadcrumbs: breadcrumbs,
                 selectedAnchor: .workspace,
                 loadState: loadState,
                 entries: entries,
@@ -545,6 +580,117 @@ final class Composer05PickerBrowserSnapshots: XCTestCase {
             bucket: .composerControls,
             component: "remote-file-browser",
             state: "truncated-large-dir"
+        )
+    }
+}
+
+// MARK: - Windows Host paths (Core-projected breadcrumbs)
+
+@MainActor
+final class Composer05PickerWindowsPathSnapshots: XCTestCase {
+    private func conversationBackground(_ bridge: AppStateBridge) -> some View {
+        NavigationStack {
+            ConversationView(
+                bridge: bridge,
+                hostId: bridge.openHostId,
+                sessionId: bridge.openSessionId,
+                sessionTitle: "fix-composer-picker",
+                reasoningVisible: true,
+                isCached: false
+            )
+        }
+    }
+
+    /// A Windows Host returns `C:\Users\...\workspace`; the trail is projected by
+    /// Core, so the shell must render drive letters and `\` separators without
+    /// ever splitting the path itself.
+    func test_remoteBrowser_windowsDriveBreadcrumbs() throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        assertSnapshotSheet(
+            background: conversationBackground(bridge),
+            sheet: RemoteBrowserSnapshotHost(
+                mode: .singleDirectory,
+                breadcrumbs: RemoteBrowserPath.breadcrumbs(
+                    for: "C:\\Users\\haodong\\workspace"
+                ),
+                entries: [
+                    RemoteBrowserEntry(
+                        name: "whalerein",
+                        fullPath: "C:\\Users\\haodong\\workspace\\whalerein",
+                        relativePath: "whalerein",
+                        kind: .directory
+                    ),
+                    RemoteBrowserEntry(
+                        name: "notes.md",
+                        fullPath: "C:\\Users\\haodong\\workspace\\notes.md",
+                        relativePath: "notes.md",
+                        kind: .file
+                    ),
+                ]
+            ),
+            detent: .large,
+            bucket: .composerControls,
+            component: "remote-file-browser",
+            state: "windows-drive-breadcrumbs"
+        )
+    }
+}
+
+// MARK: - Pre-send attachment preview
+
+@MainActor
+final class Composer05PickerPreviewSnapshots: XCTestCase {
+    private func conversationBackground(_ bridge: AppStateBridge) -> some View {
+        NavigationStack {
+            ConversationView(
+                bridge: bridge,
+                hostId: bridge.openHostId,
+                sessionId: bridge.openSessionId,
+                sessionTitle: "fix-composer-picker",
+                reasoningVisible: true,
+                isCached: false
+            )
+        }
+    }
+
+    func test_draftPreview_localFileMetadata() throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        assertSnapshotSheet(
+            background: conversationBackground(bridge),
+            sheet: ComposerDraftPreviewSheet(
+                item: .localUpload(
+                    id: "p1",
+                    name: "build-output.log",
+                    sizeText: "248 KB",
+                    kind: .file,
+                    thumbnailPath: nil,
+                    stagingPath: nil
+                )
+            ),
+            detent: .medium,
+            bucket: .composerControls,
+            component: "composer-draft-preview",
+            state: "local-file-metadata"
+        )
+    }
+
+    func test_draftPreview_remoteReferenceMetadata() throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        assertSnapshotSheet(
+            background: conversationBackground(bridge),
+            sheet: ComposerDraftPreviewSheet(
+                item: .remoteRef(
+                    id: "r1",
+                    hostName: "MacBook Pro",
+                    displayPath: "apps/ios/ComposerView.swift",
+                    fullPath: "/Users/haodong/workspace/whalerein/apps/ios/ComposerView.swift",
+                    kind: .file
+                )
+            ),
+            detent: .medium,
+            bucket: .composerControls,
+            component: "composer-draft-preview",
+            state: "remote-reference-metadata"
         )
     }
 }

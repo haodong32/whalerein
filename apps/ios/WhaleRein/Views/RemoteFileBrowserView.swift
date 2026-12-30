@@ -7,7 +7,10 @@ import SwiftUI
 struct RemoteFileBrowserView: View {
     let hostName: String
     let mode: RemoteBrowserMode
-    let currentPath: String
+    /// Core-projected breadcrumb trail for the current directory. The shell never
+    /// splits `currentPath` itself, so Windows drive letters and backslashes are
+    /// presented exactly as the Host canonicalized them.
+    let breadcrumbs: [RemoteBrowserBreadcrumb]
     let selectedAnchor: RemoteBrowserAnchor
     let loadState: RemoteBrowserLoadState
     let entries: [RemoteBrowserEntry]
@@ -28,7 +31,7 @@ struct RemoteFileBrowserView: View {
     init(
         hostName: String,
         mode: RemoteBrowserMode,
-        currentPath: String,
+        breadcrumbs: [RemoteBrowserBreadcrumb],
         selectedAnchor: RemoteBrowserAnchor,
         loadState: RemoteBrowserLoadState = .loaded(),
         entries: [RemoteBrowserEntry],
@@ -43,7 +46,7 @@ struct RemoteFileBrowserView: View {
     ) {
         self.hostName = hostName
         self.mode = mode
-        self.currentPath = currentPath
+        self.breadcrumbs = breadcrumbs
         self.selectedAnchor = selectedAnchor
         self.loadState = loadState
         self.entries = entries
@@ -57,33 +60,22 @@ struct RemoteFileBrowserView: View {
         self.onCancel = onCancel
     }
 
-    private var pathComponents: [(name: String, fullPath: String)] {
-        let parts = currentPath.split(separator: "/").map(String.init)
-        var result: [(String, String)] = []
-        var acc = ""
-        for part in parts {
-            acc += "/\(part)"
-            result.append((part, acc))
-        }
-        return result
-    }
-
     private var currentLeafName: String {
-        pathComponents.last?.name ?? "/"
+        breadcrumbs.last?.name ?? "/"
     }
 
     private var parentPath: String? {
-        guard pathComponents.count >= 2 else { return nil }
-        return pathComponents[pathComponents.count - 2].fullPath
+        breadcrumbs.dropLast().last?.fullPath
     }
 
     private var confirmTitle: String {
         switch mode {
         case .singleDirectory:
-            return "Select"
+            return L10nKey.remoteBrowserConfirmSelect.string
         case .multiSelectReference:
             let count = selectedPaths.count
-            return count > 0 ? "Add (\(count))" : "Add"
+            guard count > 0 else { return L10nKey.remoteBrowserConfirmAdd.string }
+            return String(format: L10nKey.remoteBrowserConfirmAddCount.string, count)
         }
     }
 
@@ -100,7 +92,7 @@ struct RemoteFileBrowserView: View {
                 hostName: hostName,
                 mode: mode,
                 currentLeafName: currentLeafName,
-                pathComponents: pathComponents,
+                breadcrumbs: breadcrumbs,
                 selectedAnchor: selectedAnchor,
                 searchText: $searchText,
                 filter: $filter,
@@ -121,7 +113,7 @@ struct RemoteFileBrowserView: View {
         .toolbar {
             if let onCancel {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel", action: onCancel)
+                    Button(L10n.commonCancel.key, action: onCancel)
                 }
             }
             ToolbarItem(placement: .confirmationAction) {
@@ -136,10 +128,13 @@ struct RemoteFileBrowserView: View {
     @ViewBuilder
     private var contentArea: some View {
         switch loadState {
-        case .loading:
+        case .idle, .loading:
             VStack(spacing: 12) {
                 ProgressView()
-                Text(verbatim: "Loading \(currentLeafName)…")
+                Text(verbatim: String(
+                    format: L10nKey.remoteBrowserLoading.string,
+                    currentLeafName
+                ))
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
@@ -147,12 +142,36 @@ struct RemoteFileBrowserView: View {
 
         case let .offline(message):
             ContentUnavailableView {
-                Label("\(hostName) Offline", systemImage: "wifi.slash")
+                Label(
+                    String(format: L10nKey.remoteBrowserOfflineTitle.string, hostName),
+                    systemImage: "wifi.slash"
+                )
             } description: {
                 Text(verbatim: message)
             } actions: {
-                Button("Enter Path Manually") {
-                    manualPathDraft = currentPath
+                Button(L10nKey.remoteBrowserOfflineEnterPath.key) {
+                    manualPathDraft = breadcrumbs.last?.fullPath ?? "/"
+                    withAnimation(.snappy(duration: 0.2)) {
+                        showsManualPath = true
+                    }
+                }
+                .glassButtonStyle(prominent: false, controlSize: .regular)
+            }
+
+        case let .failed(message):
+            ContentUnavailableView {
+                Label(
+                    String(
+                        format: L10nKey.remoteBrowserUnavailableTitle.string,
+                        hostName
+                    ),
+                    systemImage: "exclamationmark.triangle"
+                )
+            } description: {
+                Text(verbatim: message)
+            } actions: {
+                Button(L10nKey.remoteBrowserOfflineEnterPath.key) {
+                    manualPathDraft = breadcrumbs.last?.fullPath ?? "/"
                     withAnimation(.snappy(duration: 0.2)) {
                         showsManualPath = true
                     }
@@ -162,12 +181,15 @@ struct RemoteFileBrowserView: View {
 
         case let .permissionDenied(message):
             ContentUnavailableView {
-                Label("Permission Denied", systemImage: "lock.shield")
+                Label(
+                    L10nKey.remoteBrowserPermissionDeniedTitle.string,
+                    systemImage: "lock.shield"
+                )
             } description: {
                 Text(verbatim: message)
             } actions: {
                 if let parentPath {
-                    Button("Go to Parent Folder") {
+                    Button(L10nKey.remoteBrowserGoToParent.key) {
                         onNavigatePath(parentPath)
                     }
                     .glassButtonStyle(prominent: false, controlSize: .regular)
@@ -183,11 +205,11 @@ struct RemoteFileBrowserView: View {
         ScrollView {
             if entries.isEmpty {
                 ContentUnavailableView(
-                    "No Matching Items",
+                    L10nKey.remoteBrowserEmptyTitle.string,
                     systemImage: "folder",
                     description: Text(mode == .singleDirectory
-                        ? "This folder is empty. Tap Select to use it."
-                        : "Try another search or switch folders.")
+                        ? L10nKey.remoteBrowserEmptySingle.string
+                        : L10nKey.remoteBrowserEmptyMulti.string)
                 )
                 .padding(.top, 40)
             } else {
@@ -207,7 +229,11 @@ struct RemoteFileBrowserView: View {
                         HStack(spacing: 6) {
                             Image(systemName: "info.circle")
                                 .font(.caption)
-                            Text(verbatim: "Showing \(entries.count) of \(truncatedTotal) items — use search to filter.")
+                            Text(verbatim: String(
+                                format: L10nKey.remoteBrowserTruncated.string,
+                                entries.count,
+                                truncatedTotal
+                            ))
                                 .font(.caption)
                         }
                         .foregroundStyle(.secondary)
@@ -222,70 +248,15 @@ struct RemoteFileBrowserView: View {
 
     @ViewBuilder
     private func entryRow(_ entry: RemoteBrowserEntry) -> some View {
-        let isDir = entry.kind == .directory
-        let isSelected = selectedPaths.contains(entry.fullPath)
-
-        HStack(spacing: 6) {
-            if mode == .multiSelectReference {
-                Button {
-                    toggleSelection(entry.fullPath)
-                } label: {
-                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                        .font(.system(size: 20))
-                        .foregroundStyle(isSelected ? Color.accentColor : Color(.tertiaryLabel))
-                        .frame(width: 40, height: 40)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(isSelected ? "Deselect \(entry.name)" : "Select \(entry.name)")
-            }
-
-            Button {
-                if isDir {
-                    onNavigatePath(entry.fullPath)
-                } else if mode == .multiSelectReference {
-                    toggleSelection(entry.fullPath)
-                }
-            } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: entry.kind.symbolName)
-                        .font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(isDir ? Color.accentColor : Color.secondary)
-                        .frame(width: 24)
-                        .accessibilityHidden(true)
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(verbatim: entry.name)
-                            .font(.subheadline.weight(isDir ? .medium : .regular))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        if mode == .multiSelectReference, !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            Text(verbatim: entry.relativePath)
-                                .font(.caption.monospaced())
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        }
-                    }
-
-                    Spacer(minLength: 8)
-
-                    if isDir {
-                        Image(systemName: "chevron.right")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.tertiary)
-                    }
-                }
-                .padding(.vertical, 11)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(mode == .singleDirectory && !isDir)
-            .opacity(mode == .singleDirectory && !isDir ? 0.38 : 1)
-        }
-        .padding(.leading, mode == .multiSelectReference ? 6 : 14)
-        .padding(.trailing, 14)
+        RemoteFileBrowserEntryRow(
+            entry: entry,
+            mode: mode,
+            isSelected: selectedPaths.contains(entry.fullPath),
+            showsRelativePath: mode == .multiSelectReference
+                && !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            onToggleSelection: { toggleSelection(entry.fullPath) },
+            onNavigate: { onNavigatePath(entry.fullPath) }
+        )
     }
 
     private func toggleSelection(_ path: String) {

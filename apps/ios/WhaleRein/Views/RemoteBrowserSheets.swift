@@ -1,0 +1,105 @@
+// Bound remote browser surfaces.
+//
+// One content view binds Core's browser projection to the pure Phase 1
+// `RemoteFileBrowserView`; the composer sheet and the New Session push each own
+// only their navigation and apply semantics.
+
+import SwiftUI
+
+/// Renders the open browser page from Core's projection.
+struct RemoteBrowserContentView: View {
+    let bridge: AppStateBridge
+    let onConfirm: () -> Void
+    let onCancel: (() -> Void)?
+
+    var body: some View {
+        if let browser = bridge.remoteBrowserPresentation {
+            RemoteFileBrowserView(
+                hostName: browser.hostName,
+                mode: browser.mode,
+                breadcrumbs: browser.breadcrumbs,
+                selectedAnchor: browser.anchor,
+                loadState: browser.loadState,
+                entries: browser.entries,
+                searchText: Binding(
+                    get: { bridge.remoteBrowserPresentation?.searchQuery ?? "" },
+                    set: { bridge.searchRemoteBrowser($0) }
+                ),
+                filter: Binding(
+                    get: { bridge.remoteBrowserPresentation?.filter ?? .all },
+                    set: { bridge.setRemoteBrowserFilter($0) }
+                ),
+                selectedPaths: Binding(
+                    get: { Set(bridge.remoteBrowserPresentation?.selectedPaths ?? []) },
+                    set: { bridge.setRemoteBrowserSelection($0) }
+                ),
+                onSelectAnchor: { bridge.selectRemoteBrowserAnchor($0) },
+                onNavigatePath: { bridge.navigateRemoteBrowser(to: $0) },
+                onCreateFolder: browser.canCreateFolder
+                    ? { bridge.createRemoteFolder(named: $0) }
+                    : nil,
+                onConfirm: onConfirm,
+                onCancel: onCancel
+            )
+        } else {
+            ProgressView()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color(.systemGroupedBackground))
+        }
+    }
+}
+
+/// Composer `+` → Host Files sheet: reference picking for the current prompt.
+struct RemoteBrowserSheetView: View {
+    let bridge: AppStateBridge
+    let mode: RemoteBrowserMode
+
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            RemoteBrowserContentView(
+                bridge: bridge,
+                onConfirm: {
+                    bridge.applyRemoteBrowserSelection()
+                    dismiss()
+                },
+                onCancel: {
+                    bridge.closeRemoteBrowser()
+                    dismiss()
+                }
+            )
+        }
+    }
+}
+
+/// New Session → Browse Host Folders push: single-directory picking.
+struct SessionCreateRemoteBrowserView: View {
+    let bridge: AppStateBridge
+    let onApply: (String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var didOpen = false
+
+    var body: some View {
+        RemoteBrowserContentView(
+            bridge: bridge,
+            onConfirm: {
+                // Core projects the applied directory in `selected_paths`; capture
+                // the visible path before the dispatch closes the page.
+                let applied = bridge.remoteBrowserPresentation?.currentPath
+                bridge.applyRemoteBrowserSelection()
+                if let applied, !applied.isEmpty {
+                    onApply(applied)
+                }
+                dismiss()
+            },
+            onCancel: nil
+        )
+        .onAppear {
+            guard !didOpen else { return }
+            didOpen = true
+            bridge.openRemoteBrowserForSession(mode: .singleDirectory)
+        }
+    }
+}
