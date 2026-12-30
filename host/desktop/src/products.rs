@@ -163,7 +163,7 @@ impl ProductExtension for DshProduct {
             row.app_server = health;
             if let Some(app_server) = &row.app_server {
                 row.can_toggle = row.remote_enabled
-                    || app_server.state == whalerein_hub_dsh::AppServerState::Ready;
+                    || app_server.state == whalerein_hub_app_server::AppServerState::Ready;
             }
         }
     }
@@ -175,7 +175,9 @@ impl ProductExtension for DshProduct {
         if dsh
             .app_server_health(&source.candidate)
             .await
-            .is_some_and(|app_server| app_server.state != whalerein_hub_dsh::AppServerState::Ready)
+            .is_some_and(|app_server| {
+                app_server.state != whalerein_hub_app_server::AppServerState::Ready
+            })
         {
             return Err("Get the DSH App Server ready before turning on remote control.".into());
         }
@@ -196,6 +198,146 @@ impl ProductExtension for DshProduct {
             whalerein_hub_dsh::InstallOutcome::AlreadyInstalled => false,
             whalerein_hub_dsh::InstallOutcome::Unsupported { detail }
             | whalerein_hub_dsh::InstallOutcome::Failed { detail } => {
+                return SetupPreparation::Failed(detail);
+            }
+        };
+        if restart_required || !source.candidate.live {
+            SetupPreparation::NeedsRestart
+        } else {
+            SetupPreparation::Rediscover
+        }
+    }
+}
+
+/// OpenCode support: one App Server plugin file shared by every workspace plus
+/// a per-workspace Agent profile derived by the plugin itself.
+struct OpencodeProduct {
+    adapter: RwLock<Option<Arc<whalerein_hub_opencode::OpencodeAdapter>>>,
+}
+
+impl OpencodeProduct {
+    fn new(adapter: Option<Arc<whalerein_hub_opencode::OpencodeAdapter>>) -> Self {
+        Self {
+            adapter: RwLock::new(adapter),
+        }
+    }
+
+    fn set_adapter(&self, adapter: Option<Arc<whalerein_hub_opencode::OpencodeAdapter>>) {
+        *self
+            .adapter
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = adapter;
+    }
+
+    fn adapter(&self) -> Option<Arc<whalerein_hub_opencode::OpencodeAdapter>> {
+        self.adapter
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+#[async_trait]
+impl ProductExtension for OpencodeProduct {
+    fn product_key(&self) -> &'static str {
+        "opencode"
+    }
+
+    fn candidate_state(&self, install: &InstallState, live: bool) -> SourceState {
+        match install {
+            InstallState::Installed if live => off_state(),
+            InstallState::Installed => SourceState {
+                status: SourceStatus::NeedsRestart,
+                remote_enabled: false,
+                can_toggle: false,
+                detail: Some(self.restart_detail()),
+            },
+            // The App Server plugin is a global file, so its setup candidate
+            // exists without any live OpenCode window.
+            InstallState::InstalledWithoutPlugin => SourceState {
+                status: SourceStatus::NeedsSetup,
+                remote_enabled: false,
+                can_toggle: true,
+                detail: Some("Set up @whalerein/opencode-app-server for OpenCode."),
+            },
+            InstallState::Unsupported => {
+                unsupported_state("This OpenCode installation is not supported.")
+            }
+            InstallState::NotInstalled => {
+                unsupported_state("OpenCode is not installed on this device.")
+            }
+        }
+    }
+
+    fn owner_row_id(&self, source: &DiscoveredSource) -> String {
+        if !source.candidate.agent_key.is_empty() {
+            format!("opencode-profile:{}", source.candidate.agent_key)
+        } else {
+            source.candidate.registration_key.clone()
+        }
+    }
+
+    fn restart_detail(&self) -> &'static str {
+        "Quit and reopen OpenCode to finish setup. Restarting WhaleRein Hub is not enough."
+    }
+
+    // A product-owned setup candidate exists while OpenCode is closed, so the
+    // row must not wait for a live window before it can be shown.
+    fn requires_live_discovery(&self) -> bool {
+        false
+    }
+
+    async fn enrich_rows(&self, rows: &mut [(&DiscoveredSource, &mut SourceView)]) {
+        let Some(opencode) = self.adapter() else {
+            return;
+        };
+        let candidates: Vec<_> = rows.iter().map(|(source, _)| &source.candidate).collect();
+        let Some(health) = opencode.app_server_healths(&candidates).await else {
+            return;
+        };
+        for ((_, row), health) in rows.iter_mut().zip(health) {
+            row.app_server = health;
+            if let Some(app_server) = &row.app_server {
+                row.can_toggle = row.remote_enabled
+                    || app_server.state == whalerein_hub_app_server::AppServerState::Ready;
+            }
+        }
+    }
+
+    async fn check_ready_to_enable(&self, source: &DiscoveredSource) -> Result<(), String> {
+        let Some(opencode) = self.adapter() else {
+            return Ok(());
+        };
+        if opencode
+            .app_server_health(&source.candidate)
+            .await
+            .is_some_and(|app_server| {
+                app_server.state != whalerein_hub_app_server::AppServerState::Ready
+            })
+        {
+            return Err(
+                "Get the OpenCode App Server ready before turning on remote control.".into(),
+            );
+        }
+        Ok(())
+    }
+
+    async fn prepare_for_enable(&self, source: &DiscoveredSource) -> SetupPreparation {
+        if source.candidate.install == InstallState::Installed {
+            return SetupPreparation::Ready;
+        }
+        let Some(opencode) = self.adapter() else {
+            return SetupPreparation::Failed(
+                "the OpenCode adapter is not available in this build".to_string(),
+            );
+        };
+        let restart_required = match opencode.install_candidate_plugin(&source.candidate).await {
+            whalerein_hub_opencode::InstallOutcome::Installed { restart_required } => {
+                restart_required
+            }
+            whalerein_hub_opencode::InstallOutcome::AlreadyInstalled => false,
+            whalerein_hub_opencode::InstallOutcome::Unsupported { detail }
+            | whalerein_hub_opencode::InstallOutcome::Failed { detail } => {
                 return SetupPreparation::Failed(detail);
             }
         };
@@ -253,16 +395,20 @@ impl ProductExtension for CodexProduct {
 pub(crate) struct ProductRegistry {
     extensions: HashMap<&'static str, Arc<dyn ProductExtension>>,
     dsh: Arc<DshProduct>,
+    opencode: Arc<OpencodeProduct>,
 }
 
 impl ProductRegistry {
     pub(crate) fn new() -> Self {
         let dsh = Arc::new(DshProduct::new(None));
+        let opencode = Arc::new(OpencodeProduct::new(None));
         let mut registry = Self {
             extensions: HashMap::new(),
             dsh: dsh.clone(),
+            opencode: opencode.clone(),
         };
         registry.register(dsh);
+        registry.register(opencode);
         registry.register(Arc::new(CodexProduct));
         registry
     }
@@ -277,6 +423,17 @@ impl ProductRegistry {
 
     pub(crate) fn dsh(&self) -> Option<Arc<whalerein_hub_dsh::DshAdapter>> {
         self.dsh.adapter()
+    }
+
+    pub(crate) fn set_opencode(
+        &self,
+        adapter: Option<Arc<whalerein_hub_opencode::OpencodeAdapter>>,
+    ) {
+        self.opencode.set_adapter(adapter);
+    }
+
+    pub(crate) fn opencode(&self) -> Option<Arc<whalerein_hub_opencode::OpencodeAdapter>> {
+        self.opencode.adapter()
     }
 
     pub(crate) fn get(&self, product: &str) -> Option<&dyn ProductExtension> {
@@ -400,6 +557,28 @@ mod tests {
         )
     }
 
+    fn opencode_adapter() -> Arc<whalerein_hub_opencode::OpencodeAdapter> {
+        let home = tempfile::tempdir().unwrap().keep();
+        Arc::new(
+            whalerein_hub_opencode::OpencodeAdapter::new(
+                whalerein_hub_opencode::config(bundle_dir()).with_product_home(home),
+            )
+            .expect("opencode adapter"),
+        )
+    }
+
+    /// A bundle directory holding the single-file plugin with its metadata
+    /// marker, which the file-copy installer parses for the installed version.
+    fn bundle_dir() -> std::path::PathBuf {
+        let bundle = tempfile::tempdir().unwrap().keep();
+        std::fs::write(
+            bundle.join("whalerein-opencode-app-server.mjs"),
+            b"// whalerein-plugin version=0.1.0 protocol=1 projection=whalerein/app-server/v1 product=opencode\n",
+        )
+        .unwrap();
+        bundle
+    }
+
     #[test]
     fn dsh_states_cover_every_install_shape() {
         let dsh = DshProduct::new(None);
@@ -437,6 +616,74 @@ mod tests {
         candidate.candidate.agent_key.clear();
         assert_eq!(dsh.owner_row_id(&candidate), "dsh-registration");
         assert!(dsh.detail_override(&off_state(), &candidate).is_none());
+    }
+
+    #[test]
+    fn opencode_states_cover_every_install_shape() {
+        let opencode = OpencodeProduct::new(None);
+        let ready = opencode.candidate_state(&InstallState::Installed, true);
+        assert_eq!(ready.status, SourceStatus::Off);
+        assert!(ready.can_toggle);
+        assert!(!ready.remote_enabled);
+        assert_eq!(ready.detail, None);
+
+        let restart = opencode.candidate_state(&InstallState::Installed, false);
+        assert_eq!(restart.status, SourceStatus::NeedsRestart);
+        assert!(!restart.can_toggle);
+        assert_eq!(restart.detail, Some(opencode.restart_detail()));
+        assert_eq!(
+            opencode.restart_detail(),
+            "Quit and reopen OpenCode to finish setup. Restarting WhaleRein Hub is not enough."
+        );
+
+        // The App Server plugin is product-owned, so its setup row exists
+        // without a live OpenCode window.
+        for live in [true, false] {
+            let setup = opencode.candidate_state(&InstallState::InstalledWithoutPlugin, live);
+            assert_eq!(setup.status, SourceStatus::NeedsSetup, "live: {live}");
+            assert!(setup.can_toggle, "live: {live}");
+            assert_eq!(
+                setup.detail,
+                Some("Set up @whalerein/opencode-app-server for OpenCode.")
+            );
+        }
+
+        let unsupported = opencode.candidate_state(&InstallState::Unsupported, false);
+        assert_eq!(unsupported.status, SourceStatus::Unsupported);
+        assert!(!unsupported.can_toggle);
+        assert_eq!(
+            unsupported.detail,
+            Some("This OpenCode installation is not supported.")
+        );
+        let missing = opencode.candidate_state(&InstallState::NotInstalled, false);
+        assert_eq!(missing.status, SourceStatus::Unsupported);
+        assert!(!missing.can_toggle);
+        assert_eq!(
+            missing.detail,
+            Some("OpenCode is not installed on this device.")
+        );
+
+        assert_eq!(opencode.product_key(), "opencode");
+        assert_eq!(opencode.setup_menu(), ("share", "Install plugin…"));
+        assert!(!opencode.requires_live_discovery());
+    }
+
+    #[test]
+    fn opencode_owner_rows_prefer_the_durable_agent_key() {
+        let opencode = OpencodeProduct::new(None);
+        let mut candidate = source(
+            "opencode",
+            StoreKind::Isolated,
+            InstallState::Installed,
+            true,
+        );
+        assert_eq!(
+            opencode.owner_row_id(&candidate),
+            "opencode-profile:opencode-agent"
+        );
+        candidate.candidate.agent_key.clear();
+        assert_eq!(opencode.owner_row_id(&candidate), "opencode-registration");
+        assert!(opencode.detail_override(&off_state(), &candidate).is_none());
     }
 
     #[test]
@@ -565,6 +812,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn registry_installs_and_clears_the_opencode_adapter() {
+        let registry = ProductRegistry::new();
+        assert!(registry.opencode().is_none());
+        let adapter = opencode_adapter();
+        registry.set_opencode(Some(Arc::clone(&adapter)));
+        assert!(registry.opencode().is_some());
+        registry.set_opencode(None);
+        assert!(registry.opencode().is_none());
+        assert_eq!(
+            ProductRegistry::default()
+                .get("opencode")
+                .unwrap()
+                .product_key(),
+            "opencode"
+        );
+        assert!(!registry.requires_live_discovery("opencode"));
+        let setup =
+            registry.candidate_state("opencode", &InstallState::InstalledWithoutPlugin, false);
+        assert_eq!(setup.status, SourceStatus::NeedsSetup);
+        assert!(!setup.remote_enabled);
+        assert!(setup.can_toggle);
+        assert_eq!(
+            setup.detail,
+            Some("Set up @whalerein/opencode-app-server for OpenCode.")
+        );
+    }
+
     #[tokio::test]
     async fn dsh_adapter_paths_degrade_without_a_bundle() {
         let dsh = DshProduct::new(None);
@@ -598,6 +873,92 @@ mod tests {
         ));
         let mut rows: Vec<(&DiscoveredSource, &mut SourceView)> = Vec::new();
         dsh.enrich_rows(&mut rows).await;
+    }
+
+    #[tokio::test]
+    async fn opencode_adapter_paths_degrade_without_a_bundle() {
+        let opencode = OpencodeProduct::new(None);
+        let candidate = source(
+            "opencode",
+            StoreKind::Isolated,
+            InstallState::Installed,
+            true,
+        );
+        assert!(opencode.check_ready_to_enable(&candidate).await.is_ok());
+        assert!(matches!(
+            opencode.prepare_for_enable(&candidate).await,
+            SetupPreparation::Ready
+        ));
+        let not_installed = source(
+            "opencode",
+            StoreKind::Isolated,
+            InstallState::InstalledWithoutPlugin,
+            true,
+        );
+        assert!(matches!(
+            opencode.prepare_for_enable(&not_installed).await,
+            SetupPreparation::Failed(detail) if detail.contains("not available in this build")
+        ));
+
+        let opencode = OpencodeProduct::new(Some(opencode_adapter()));
+        let mut row = row();
+        let mut rows: Vec<(&DiscoveredSource, &mut SourceView)> = vec![(&candidate, &mut row)];
+        opencode.enrich_rows(&mut rows).await;
+        assert!(row
+            .app_server
+            .as_ref()
+            .is_none_or(|health| health.state != whalerein_hub_app_server::AppServerState::Ready));
+        assert!(!row.can_toggle);
+        assert!(opencode.check_ready_to_enable(&candidate).await.is_ok());
+        // A candidate without a locator cannot resolve an install target.
+        assert!(matches!(
+            opencode.prepare_for_enable(&not_installed).await,
+            SetupPreparation::Failed(detail) if detail.contains("profile is unavailable")
+        ));
+        let mut rows: Vec<(&DiscoveredSource, &mut SourceView)> = Vec::new();
+        opencode.enrich_rows(&mut rows).await;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn opencode_prepare_installs_the_bundled_plugin_and_requires_a_restart() {
+        // The file-copy installer requires the product binary to be present.
+        let _guard = crate::test_support::env_lock();
+        let home = tempfile::tempdir().unwrap().keep();
+        let binary = tempfile::tempdir().unwrap().keep().join("opencode");
+        std::fs::write(&binary, b"#!/bin/sh\n").unwrap();
+        std::env::set_var(whalerein_hub_opencode::spec::OPENCODE_BIN_ENV, &binary);
+        let adapter = Arc::new(
+            whalerein_hub_opencode::OpencodeAdapter::new(
+                whalerein_hub_opencode::config(bundle_dir()).with_product_home(home.clone()),
+            )
+            .expect("opencode adapter"),
+        );
+        let opencode = OpencodeProduct::new(Some(adapter));
+        let mut candidate = source(
+            "opencode",
+            StoreKind::Isolated,
+            InstallState::InstalledWithoutPlugin,
+            false,
+        );
+        candidate.candidate.agent_key.clear();
+        candidate.candidate.registration_key = "opencode-setup".into();
+        candidate.candidate.profile = "workspace".into();
+        candidate.candidate.locator = Some(home.to_string_lossy().into_owned());
+
+        let first = opencode.prepare_for_enable(&candidate).await;
+        // A second preparation finds the installed file current and, because
+        // the candidate is not live, still asks for a restart.
+        let second = opencode.prepare_for_enable(&candidate).await;
+        // A live window that already loaded the plugin only needs rediscovery.
+        let mut live = candidate.clone();
+        live.candidate.live = true;
+        let third = opencode.prepare_for_enable(&live).await;
+        std::env::remove_var(whalerein_hub_opencode::spec::OPENCODE_BIN_ENV);
+
+        assert!(matches!(first, SetupPreparation::NeedsRestart));
+        assert!(matches!(second, SetupPreparation::NeedsRestart));
+        assert!(matches!(third, SetupPreparation::Rediscover));
     }
 }
 

@@ -141,6 +141,80 @@ mod source_view_tests {
     }
 
     #[test]
+    fn source_views_serialize_the_generic_app_server_health() {
+        let view = SourceView {
+            id: "opencode-profile:abc".to_string(),
+            product: "opencode".to_string(),
+            label: "OpenCode · repo-a".to_string(),
+            agent_id: None,
+            profile: Some("repo-a".to_string()),
+            clients: 0,
+            conflict: false,
+            status: "needsSetup".to_string(),
+            remote_enabled: false,
+            can_toggle: true,
+            detail: None,
+            capabilities: Vec::new(),
+            app_server: Some(whalerein_hub_app_server::AppServerHealth {
+                state: whalerein_hub_app_server::AppServerState::Missing,
+                bundled_version: "0.1.0",
+                installed_version: None,
+                running_version: None,
+                detail: None,
+                repairable: true,
+            }),
+        };
+        assert_eq!(
+            serde_json::to_value(&view).unwrap(),
+            serde_json::json!({
+                "id": "opencode-profile:abc",
+                "product": "opencode",
+                "label": "OpenCode · repo-a",
+                "agentId": null,
+                "profile": "repo-a",
+                "clients": 0,
+                "conflict": false,
+                "status": "needsSetup",
+                "remoteEnabled": false,
+                "canToggle": true,
+                "detail": null,
+                "capabilities": [],
+                "appServer": {
+                    "state": "missing",
+                    "bundledVersion": "0.1.0",
+                    "installedVersion": null,
+                    "runningVersion": null,
+                    "detail": null,
+                    "repairable": true,
+                }
+            })
+        );
+
+        // The generic health enum keeps the camelCase contract the UI already
+        // consumes for DSH rows.
+        for (state, expected) in [
+            (whalerein_hub_app_server::AppServerState::Missing, "missing"),
+            (whalerein_hub_app_server::AppServerState::Update, "update"),
+            (whalerein_hub_app_server::AppServerState::Restart, "restart"),
+            (
+                whalerein_hub_app_server::AppServerState::Unhealthy,
+                "unhealthy",
+            ),
+            (
+                whalerein_hub_app_server::AppServerState::Conflict,
+                "conflict",
+            ),
+            (whalerein_hub_app_server::AppServerState::Ready, "ready"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(state).unwrap(),
+                serde_json::Value::String(expected.into()),
+                "{state:?}"
+            );
+        }
+    }
+
+    #[test]
     fn candidate_status_maps_every_supported_product_state() {
         let dsh_ready = candidate_state("dsh", &InstallState::Installed, true);
         assert_eq!(dsh_ready.status, SourceStatus::Off);
@@ -177,6 +251,23 @@ mod source_view_tests {
         assert_eq!(dsh_unsupported.status, SourceStatus::Unsupported);
         assert!(!dsh_unsupported.can_toggle);
 
+        let opencode_setup =
+            candidate_state("opencode", &InstallState::InstalledWithoutPlugin, false);
+        assert_eq!(opencode_setup.status, SourceStatus::NeedsSetup);
+        assert!(opencode_setup.can_toggle);
+        assert_eq!(
+            opencode_setup.detail,
+            Some("Set up @whalerein/opencode-app-server for OpenCode.")
+        );
+        assert_eq!(
+            candidate_state("opencode", &InstallState::Installed, false).status,
+            SourceStatus::NeedsRestart
+        );
+        assert_eq!(
+            candidate_state("opencode", &InstallState::NotInstalled, false).status,
+            SourceStatus::Unsupported
+        );
+
         assert_eq!(
             candidate_state("codex", &InstallState::Installed, true).status,
             SourceStatus::Off
@@ -201,6 +292,8 @@ mod source_view_tests {
         for state in [
             dsh_restart,
             dsh_unsupported,
+            candidate_state("opencode", &InstallState::Installed, false),
+            candidate_state("opencode", &InstallState::NotInstalled, false),
             candidate_state("codex", &InstallState::NotInstalled, false),
             candidate_state("other", &InstallState::Installed, true),
         ] {
@@ -263,6 +356,61 @@ mod source_view_tests {
         assert_eq!(views[2].id, source_owner_id(&with_live_endpoint));
         assert_eq!(views[2].status, "needsSetup");
         assert!(views[2].can_toggle);
+    }
+
+    #[test]
+    fn product_owned_setup_rows_show_their_setup_state_without_an_agent_key() {
+        let mut setup = discovered(
+            "opencode",
+            "OpenCode",
+            InstallState::InstalledWithoutPlugin,
+            false,
+        );
+        // The engine's installation-wide setup row carries no durable identity.
+        setup.candidate.agent_key.clear();
+        setup.candidate.registration_key = "opencode-setup".into();
+        let views = build_views(std::slice::from_ref(&setup), &[], |_| None);
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].id, source_owner_id(&setup));
+        assert_eq!(views[0].id, "opencode-setup");
+        assert_eq!(views[0].product, "opencode");
+        assert_eq!(views[0].status, "needsSetup");
+        assert!(views[0].can_toggle);
+        assert!(!views[0].remote_enabled);
+        assert_eq!(
+            views[0].detail.as_deref(),
+            Some("Set up @whalerein/opencode-app-server for OpenCode.")
+        );
+
+        let mut installed = setup.clone();
+        installed.candidate.install = InstallState::Installed;
+        let views = build_views(&[installed], &[], |_| None);
+        assert_eq!(views[0].status, "needsRestart");
+        assert!(!views[0].can_toggle);
+        assert_eq!(
+            views[0].detail.as_deref(),
+            Some(
+                "Quit and reopen OpenCode to finish setup. Restarting WhaleRein Hub is not enough."
+            )
+        );
+
+        let mut missing = setup.clone();
+        missing.candidate.install = InstallState::NotInstalled;
+        let views = build_views(&[missing], &[], |_| None);
+        assert_eq!(views[0].status, "unsupported");
+        assert!(!views[0].can_toggle);
+        assert_eq!(
+            views[0].detail.as_deref(),
+            Some("OpenCode is not installed on this device.")
+        );
+
+        // DSH keeps today's identity guard for a keyless live candidate.
+        let mut dsh = discovered("dsh", "DSH · orphan", InstallState::Installed, true);
+        dsh.candidate.agent_key.clear();
+        let views = build_views(&[dsh], &[], |_| None);
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].status, "identityUnstable");
+        assert!(!views[0].can_toggle);
     }
 
     #[test]
@@ -1760,6 +1908,106 @@ mod command_tests {
         assert_eq!(error.message, "This DSH profile is no longer available.");
     }
 
+    fn opencode_adapter() -> Arc<whalerein_hub_opencode::OpencodeAdapter> {
+        let home = tempfile::tempdir().unwrap().keep();
+        let bundle = tempfile::tempdir().unwrap().keep();
+        std::fs::write(
+            bundle.join("whalerein-opencode-app-server.mjs"),
+            b"// whalerein-plugin version=0.1.0 protocol=1 projection=whalerein/app-server/v1 product=opencode\n",
+        )
+        .unwrap();
+        Arc::new(
+            whalerein_hub_opencode::OpencodeAdapter::new(
+                whalerein_hub_opencode::config(bundle).with_product_home(home),
+            )
+            .expect("opencode adapter"),
+        )
+    }
+
+    #[tokio::test]
+    async fn opencode_setup_reports_unavailable_profiles() {
+        let (app, _runtime) = crate::test_support::standalone_app().await;
+        let state = app.state();
+        let error = super::apply_opencode_app_server(state.clone(), "missing".to_string())
+            .await
+            .map(|_| ())
+            .expect_err("OpenCode adapter unavailable");
+        assert_eq!(error.message, "The OpenCode App Server is unavailable.");
+
+        state.products().set_opencode(Some(opencode_adapter()));
+        let error = super::apply_opencode_app_server(state.clone(), "missing".to_string())
+            .await
+            .map(|_| ())
+            .expect_err("OpenCode profile unavailable");
+        assert_eq!(
+            error.message,
+            "This OpenCode profile is no longer available."
+        );
+    }
+
+    #[tokio::test]
+    async fn opencode_setup_runs_against_the_discovered_profile() {
+        let (app, _runtime) = crate::test_support::standalone_app().await;
+        let state = app.state();
+        state.products().set_opencode(Some(opencode_adapter()));
+        register_fixture(state.inner(), "opencode", false, None, "opencode:endpoint");
+        let error = super::apply_opencode_app_server(
+            state.clone(),
+            "opencode-profile:opencode-agent".to_string(),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("profile without a locator");
+        assert_eq!(error.message, "The OpenCode profile is unavailable.");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn opencode_setup_installs_the_bundled_plugin_for_the_offline_setup_row() {
+        let _guard = crate::test_support::env_lock();
+        let (app, _runtime) = crate::test_support::standalone_app().await;
+        let state = app.state();
+        let hub = state.hub().unwrap();
+        let bundle = tempfile::tempdir().unwrap().keep();
+        std::fs::write(
+            bundle.join("whalerein-opencode-app-server.mjs"),
+            b"// whalerein-plugin version=0.1.0 protocol=1 projection=whalerein/app-server/v1 product=opencode\n",
+        )
+        .unwrap();
+        let home = tempfile::tempdir().unwrap().keep();
+        // The binary probe only needs a file at the overridden path.
+        let binary = tempfile::tempdir().unwrap().keep().join("opencode");
+        std::fs::write(&binary, b"#!/bin/sh\n").unwrap();
+        std::env::set_var(whalerein_hub_opencode::spec::OPENCODE_BIN_ENV, &binary);
+
+        let adapter = Arc::new(
+            whalerein_hub_opencode::OpencodeAdapter::new(
+                whalerein_hub_opencode::config(bundle).with_product_home(home),
+            )
+            .expect("opencode adapter"),
+        );
+        hub.register_adapter(adapter.clone())
+            .expect("opencode adapter registration");
+        state.products().set_opencode(Some(adapter));
+
+        let result =
+            super::apply_opencode_app_server(state.clone(), "opencode-setup".to_string()).await;
+        std::env::remove_var(whalerein_hub_opencode::spec::OPENCODE_BIN_ENV);
+        let reply = serde_json::to_value(result.expect("install the bundled plugin"))
+            .expect("setup reply json");
+        assert_eq!(reply["restartRequired"], true);
+        let row = reply["sources"]
+            .as_array()
+            .expect("setup reply sources")
+            .iter()
+            .find(|row| row["id"] == "opencode-setup")
+            .expect("the setup row stays visible after installation");
+        assert_eq!(row["product"], "opencode");
+        assert_eq!(row["status"], "needsRestart");
+        assert_eq!(row["canToggle"], false);
+        assert_eq!(row["appServer"]["state"], "restart");
+    }
+
     #[tokio::test]
     async fn device_commands_fail_cleanly_without_a_relay_and_run_with_one() {
         let (app, _runtime) = crate::test_support::standalone_app().await;
@@ -2285,11 +2533,28 @@ mod command_tests {
         let state = app.state();
         let hub = state.hub().unwrap();
         register_fixture(state.inner(), "dsh", false, None, "dsh:endpoint");
+        register_fixture(state.inner(), "opencode", false, None, "opencode:endpoint");
         let discovered = hub.discover().await.unwrap();
 
         let dsh =
             dsh_source(&hub, discovered.clone(), "dsh-profile:dsh-agent").expect("dsh source");
         assert_eq!(dsh.product_key, "dsh");
+        let opencode = product_source(
+            &hub,
+            discovered.clone(),
+            "opencode-profile:opencode-agent",
+            "opencode",
+        )
+        .expect("opencode source");
+        assert_eq!(opencode.product_key, "opencode");
+        // A product-scoped lookup never matches another product's row.
+        assert!(product_source(
+            &hub,
+            discovered.clone(),
+            "dsh-profile:dsh-agent",
+            "opencode"
+        )
+        .is_none());
         assert!(dsh_source(&hub, discovered, "missing").is_none());
     }
 

@@ -24,6 +24,20 @@ function validateProfileId(value, pattern = PROFILE_ID) {
 }
 
 /**
+ * Resolve the profile ID for a product spec: `profileId.derive(canonicalDir)`
+ * for workspace-based products (no durable file is read or written), else the
+ * durable `<profileDir>/run/profile-id` file.
+ */
+async function resolveProfileId(profileDir, spec) {
+  if (typeof spec?.derive === 'function') {
+    const derived = await spec.derive(profileDir)
+    if (typeof derived !== 'string') throw new Error('Invalid app-server profile ID')
+    return validateProfileId(derived)
+  }
+  return loadDurableProfileId(profileDir, spec ?? {})
+}
+
+/**
  * Read or create the durable profile ID under `<profileDir>/run/profile-id`.
  *
  * The ID is published with a no-replace hard link so concurrent launches never
@@ -147,7 +161,7 @@ export async function createIdentity({ product, profileContext, describeVersion,
   }
   const identity = {
     profile: name,
-    profile_id: await loadDurableProfileId(profileDir, spec.profileId ?? {}),
+    profile_id: await resolveProfileId(profileDir, spec.profileId),
     profile_dir: profileDir,
     home_dir: homeDir,
     incarnation_id: randomBytes(16).toString('hex'),

@@ -12,6 +12,7 @@
     type SourceControl
   } from '../lib/bridge';
   import { mergeAgents, type Agent } from '../lib/format';
+  import { appServerProductKey, appServerRestartToast } from '../lib/products';
   import CloudAccountSection from '../components/CloudAccountSection.svelte';
   import OwnerConnections from '../components/OwnerConnections.svelte';
   import SourceRow from '../components/SourceRow.svelte';
@@ -193,9 +194,12 @@
     pendingSourceId = agent.id;
     sourceErrors = { ...sourceErrors, [agent.id]: '' };
     try {
-      const result = await bridge.applyDshAppServer(agent.id);
+      const result =
+        appServerProductKey(agent.product) === 'opencode'
+          ? await bridge.applyOpenCodeAppServer(agent.id)
+          : await bridge.applyDshAppServer(agent.id);
       controls = result.sources;
-      if (result.restartRequired) toast.info('Quit and reopen this DSH profile to finish setup.');
+      if (result.restartRequired) toast.info(appServerRestartToast(agent.product));
     } catch (cause) {
       sourceErrors = { ...sourceErrors, [agent.id]: safeDetail(cause) };
     } finally {

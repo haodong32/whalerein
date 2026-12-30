@@ -1,4 +1,8 @@
 #![cfg(any(unix, windows))]
+// Process-wide environment variables are serialized by a standard mutex. Every
+// test runtime here is current-thread, so holding the guard across an await only
+// serializes the test body and never blocks the executor.
+#![allow(clippy::await_holding_lock)]
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -15,8 +19,9 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::task::JoinHandle;
 use whalerein_hub::{
     AdapterError, AgentAdapter, Completeness, CreateRequest, Decision, ExecutionOutcome,
-    HistoryCursor, InputImage, Interests, MessageReplyEvidence, NativeAttachmentRef, NativeCommand,
-    NativeSessionId, NativeTurnId, QuestionAnswer, RejectCode, SourceEvent, TurnInput,
+    HistoryCursor, InputImage, InstallState, Interests, MessageReplyEvidence, NativeAttachmentRef,
+    NativeCommand, NativeSessionId, NativeTurnId, QuestionAnswer, RejectCode, SourceEvent,
+    TurnInput,
 };
 
 use crate::adapter::{AppServerAdapter, AppServerConfig, AppServerState};
@@ -28,7 +33,7 @@ use crate::installer::package_present;
 use crate::protocol::MAX_FRAME_BYTES;
 use crate::spec::{
     default_valid_profile_id, default_valid_profile_name, BundleDependency, BundleLayout,
-    InstallHooks, ProductSpec,
+    FileInstallSpec, InstallHooks, InstallStrategy, ProductSpec, SetupCandidate,
 };
 
 /// Product spec for the generic engine tests.
@@ -43,6 +48,7 @@ pub(crate) const TEST_SPEC: ProductSpec = ProductSpec {
     projection: "whalerein/test/v1",
     home_envs: &["TEST_HOME"],
     home_dir_name: ".test",
+    home_resolver: None,
     profiles_dir: "profiles",
     runtime_dir_name: "test",
     runtime_envs: &["TEST_APP_SERVER_RUN_DIR"],
@@ -52,6 +58,10 @@ pub(crate) const TEST_SPEC: ProductSpec = ProductSpec {
     plugin_protocol: 1,
     bundle_version: test_bundle_version,
     bundle_layout: &TEST_BUNDLE_LAYOUT,
+    install: crate::spec::InstallStrategy::PackageManager,
+    platform_supported: crate::spec::always_supported,
+    binary_available: crate::spec::always_available,
+    setup_candidate: None,
     legacy_packages: TEST_LEGACY_PACKAGES,
     executable_env: "TEST_HOME",
     executable: "test-app-server",
@@ -185,6 +195,98 @@ const TEST_INSTALL_HOOKS: InstallHooks = InstallHooks {
     minimum_version: no_minimum_version,
     command_failure: test_command_failure,
 };
+
+// ---------------------------------------------------------------------------
+// Single-file install strategy fixture
+// ---------------------------------------------------------------------------
+
+/// Serializes the tests that mutate the file-copy product-home environment.
+pub(crate) static FILE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+const FILE_BUNDLE_LAYOUT: BundleLayout = BundleLayout {
+    files: &[],
+    directories: &[],
+    dependencies: &[],
+};
+
+const FILE_INSTALL: FileInstallSpec = FileInstallSpec {
+    bundle_relative_file: "test-app-server.mjs",
+    install_relative_path: "plugins/test-app-server.mjs",
+    version_marker: "// test-plugin ",
+};
+
+const FILE_PROFILE_ID: &str = "44444444444444444444444444444444";
+
+thread_local! {
+    static FILE_PLATFORM: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    static FILE_BINARY: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+fn file_platform_supported() -> bool {
+    FILE_PLATFORM.with(std::cell::Cell::get)
+}
+
+fn file_binary_available() -> bool {
+    FILE_BINARY.with(std::cell::Cell::get)
+}
+
+fn file_bundle_version() -> &'static str {
+    "7.6.5"
+}
+
+fn file_home_resolver() -> Option<PathBuf> {
+    std::env::var_os("TEST_FILE_COPY_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+fn file_setup_candidate() -> Option<SetupCandidate> {
+    Some(SetupCandidate {
+        profile: "file".into(),
+        locator: file_home_resolver().unwrap_or_else(|| PathBuf::from("/fixture/file-home")),
+        label: "FileTest".into(),
+    })
+}
+
+const FILE_TEST_SPEC: ProductSpec = ProductSpec {
+    product: "filetest",
+    display_name: "FileTest",
+    endpoint_label: "FileTest bridge",
+    projection: "whalerein/filetest/v1",
+    home_envs: &[],
+    home_dir_name: "",
+    home_resolver: Some(file_home_resolver),
+    profiles_dir: "profiles",
+    runtime_dir_name: "filetest",
+    runtime_envs: &[],
+    legacy_runtime_dirs: no_legacy_runtime_dirs,
+    plugin_package: "@example/filetest-app-server",
+    plugin_protocol_key: "filetestAppServerProtocol",
+    plugin_protocol: 1,
+    bundle_version: file_bundle_version,
+    bundle_layout: &FILE_BUNDLE_LAYOUT,
+    install: InstallStrategy::FileCopy(&FILE_INSTALL),
+    platform_supported: file_platform_supported,
+    binary_available: file_binary_available,
+    setup_candidate: Some(file_setup_candidate),
+    legacy_packages: &[],
+    executable_env: "",
+    executable: "filetest",
+    plugin_command: test_plugin_command,
+    ready_capability: "session.list",
+    operation_map: &[],
+    bulk_methods: &[],
+    fenced_methods: &[],
+    activity_channel: "session.activity",
+    pipe_base: "",
+    pipe_executable_rel: "",
+    install_hooks: &TEST_INSTALL_HOOKS,
+};
+
+pub(crate) fn file_spec() -> &'static ProductSpec {
+    static SPEC: ProductSpec = FILE_TEST_SPEC;
+    &SPEC
+}
 
 const PROFILE_ID: &str = "11111111111111111111111111111111";
 const INCARNATION: &str = "22222222222222222222222222222222";
@@ -2642,6 +2744,7 @@ async fn offline_profile_setup_reports_missing_incompatible_and_unreadable_packa
     std::fs::remove_file(home.profile.join("run/profile-id")).unwrap();
     let spec = test_spec();
     let adapter = home.installer_adapter();
+    assert!(!adapter.keep_unavailable_candidates());
     let row = adapter.discover().await.unwrap().remove(0);
     assert!(!row.live);
     assert_eq!(row.agent_key.len(), 64);
@@ -3112,4 +3215,572 @@ async fn watch_reuses_single_wildcard_approval_subscription_and_watch_activity_s
         connection.is_closed(),
         "connection must report is_closed after peer disconnect"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Single-file (file-copy) install strategy
+// ---------------------------------------------------------------------------
+
+fn file_plugin_source(version: &str) -> String {
+    format!(
+        "// test-plugin version={version} protocol=1 product=filetest\n\
+         export default async function () {{ return {{}} }}\n"
+    )
+}
+
+struct FileHome {
+    _temp: tempfile::TempDir,
+    base: PathBuf,
+    home: PathBuf,
+    run: PathBuf,
+    bundle: PathBuf,
+}
+
+impl FileHome {
+    fn new() -> Self {
+        let temp = tempfile::Builder::new()
+            .prefix("wr-filecopy-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let base = crate::paths::canonical_profile_path(temp.path()).unwrap();
+        let run = base.join("run");
+        std::fs::create_dir(&run).unwrap();
+        #[cfg(unix)]
+        permissions(&run, 0o700);
+        let home = base.join("config").join("filetest");
+        let bundle = base.join("bundle");
+        std::fs::create_dir_all(&bundle).unwrap();
+        std::fs::write(
+            bundle.join(FILE_INSTALL.bundle_relative_file),
+            file_plugin_source(file_bundle_version()),
+        )
+        .unwrap();
+        Self {
+            _temp: temp,
+            base,
+            home,
+            run,
+            bundle,
+        }
+    }
+
+    fn config(&self) -> AppServerConfig {
+        AppServerConfig::new(file_spec(), self.bundle.clone()).with_product_home(&self.home)
+    }
+
+    fn adapter(&self) -> AppServerAdapter {
+        AppServerAdapter::with_runtime(self.config(), Some(self.run.clone())).unwrap()
+    }
+
+    fn installed(&self) -> PathBuf {
+        self.home.join(FILE_INSTALL.install_relative_path)
+    }
+
+    fn write_install(&self, version: &str) {
+        let path = self.installed();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, file_plugin_source(version)).unwrap();
+    }
+
+    fn write_raw_install(&self, contents: &str) {
+        let path = self.installed();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, contents).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn file_copy_install_and_setup_row_track_every_install_state() {
+    let home = FileHome::new();
+    FILE_PLATFORM.with(|cell| cell.set(true));
+    FILE_BINARY.with(|cell| cell.set(true));
+    let adapter = home.adapter();
+
+    let rows = adapter.discover().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row.product, "filetest");
+    assert_eq!(row.profile, "file");
+    assert_eq!(row.label, "FileTest");
+    assert_eq!(row.display_hint, "FileTest");
+    assert_eq!(row.agent_key, "");
+    assert_eq!(row.registration_key, "filetest-setup");
+    assert!(!row.live);
+    assert!(row.instance_id.is_none());
+    assert_eq!(row.endpoint.descriptor, "");
+    assert!(!row.endpoint.fingerprint.is_empty());
+    assert_eq!(row.locator.as_deref(), home.home.to_str());
+    assert_eq!(row.install, InstallState::InstalledWithoutPlugin);
+    // Setup rows stay visible; package-manager adapters keep hiding
+    // unavailable candidates.
+    assert!(adapter.keep_unavailable_candidates());
+    // A setup row has no attachment proof and can never be attached.
+    assert!(adapter.attach(row).await.is_err());
+
+    let health = adapter.app_server_health(row).await.unwrap();
+    assert_eq!(health.state, AppServerState::Missing);
+    assert!(health.repairable);
+    assert!(health.installed_version.is_none());
+    assert!(health.running_version.is_none());
+    assert_eq!(health.bundled_version, "7.6.5");
+    assert!(health.detail.as_deref().unwrap().contains("FileTest"));
+
+    assert_eq!(
+        adapter.install_candidate_plugin(row).await,
+        crate::InstallOutcome::Installed {
+            restart_required: true
+        }
+    );
+    assert!(home.installed().is_file());
+    #[cfg(unix)]
+    {
+        assert_eq!(
+            std::fs::metadata(home.installed())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+        assert_eq!(
+            std::fs::metadata(home.installed().parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
+    // No staging files are left behind by the atomic write.
+    let left_over: Vec<_> = std::fs::read_dir(home.installed().parent().unwrap())
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name())
+        .collect();
+    assert_eq!(left_over.len(), 1);
+
+    assert_eq!(
+        adapter.install_candidate_plugin(row).await,
+        crate::InstallOutcome::AlreadyInstalled
+    );
+    let rows = adapter.discover().await.unwrap();
+    assert_eq!(rows[0].install, InstallState::Installed);
+    let health = adapter.app_server_health(&rows[0]).await.unwrap();
+    assert_eq!(health.state, AppServerState::Restart);
+    assert_eq!(health.installed_version.as_deref(), Some("7.6.5"));
+    assert!(health.detail.as_deref().unwrap().contains("FileTest"));
+    assert!(!health.repairable);
+
+    // A stale installed version reports Update and a repair reinstalls it.
+    home.write_install("6.0.0");
+    let rows = adapter.discover().await.unwrap();
+    assert_eq!(rows[0].install, InstallState::InstalledWithoutPlugin);
+    let health = adapter.app_server_health(&rows[0]).await.unwrap();
+    assert_eq!(health.state, AppServerState::Update);
+    assert!(health.repairable);
+    assert_eq!(health.installed_version.as_deref(), Some("6.0.0"));
+    assert!(health.detail.as_deref().unwrap().contains("7.6.5"));
+    assert!(adapter.apply_bundled_app_server(&rows[0]).await.unwrap());
+    let health = adapter.app_server_health(&rows[0]).await.unwrap();
+    assert_eq!(health.state, AppServerState::Restart);
+    assert_eq!(health.installed_version.as_deref(), Some("7.6.5"));
+    // A current install needs no setup action.
+    assert!(adapter.apply_bundled_app_server(&rows[0]).await.is_err());
+
+    // A malformed marker means the file exists but is stale.
+    home.write_raw_install("// test-plugin protocol=1\nexport {}\n");
+    let health = adapter.app_server_health(&rows[0]).await.unwrap();
+    assert_eq!(health.state, AppServerState::Update);
+    assert!(health.installed_version.is_none());
+    home.write_raw_install("not a marker at all\n");
+    let health = adapter.app_server_health(&rows[0]).await.unwrap();
+    assert_eq!(health.state, AppServerState::Update);
+    assert!(health.installed_version.is_none());
+
+    // Uninstall removes exactly the plugin file and is idempotent.
+    adapter.uninstall_plugin("file").await.unwrap();
+    assert!(!home.installed().exists());
+    adapter.uninstall_plugin("file").await.unwrap();
+    let health = adapter.app_server_health(&rows[0]).await.unwrap();
+    assert_eq!(health.state, AppServerState::Missing);
+    assert!(adapter.apply_bundled_app_server(&rows[0]).await.unwrap());
+
+    // A failed install names the missing bundled file.
+    std::fs::remove_file(home.bundle.join(FILE_INSTALL.bundle_relative_file)).unwrap();
+    let rows = adapter.discover().await.unwrap();
+    assert!(matches!(
+        adapter.install_candidate_plugin(&rows[0]).await,
+        crate::InstallOutcome::Failed { detail } if detail.contains("missing")
+    ));
+}
+
+#[tokio::test]
+async fn file_copy_platform_and_binary_gates_report_unsupported() {
+    let home = FileHome::new();
+    let adapter = home.adapter();
+
+    // Binary missing: the plugin can be copied but nothing can run it.
+    FILE_PLATFORM.with(|cell| cell.set(true));
+    FILE_BINARY.with(|cell| cell.set(false));
+    let rows = adapter.discover().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].install, InstallState::NotInstalled);
+    let health = adapter.app_server_health(&rows[0]).await.unwrap();
+    assert_eq!(health.state, AppServerState::Unsupported);
+    assert!(!health.repairable);
+    assert!(health.detail.as_deref().unwrap().contains("not installed"));
+    assert!(matches!(
+        adapter.install_candidate_plugin(&rows[0]).await,
+        crate::InstallOutcome::Unsupported { .. }
+    ));
+    assert!(adapter.apply_bundled_app_server(&rows[0]).await.is_err());
+
+    // Platform gate: nothing to install and nothing to discover.
+    FILE_PLATFORM.with(|cell| cell.set(false));
+    FILE_BINARY.with(|cell| cell.set(true));
+    let rows = adapter.discover().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].install, InstallState::Unsupported);
+    let health = adapter.app_server_health(&rows[0]).await.unwrap();
+    assert_eq!(health.state, AppServerState::Unsupported);
+    assert!(health
+        .detail
+        .as_deref()
+        .unwrap()
+        .contains("not supported on this platform"));
+    assert_eq!(
+        adapter.install_candidate_plugin(&rows[0]).await,
+        crate::InstallOutcome::Unsupported {
+            detail: "FileTest is not supported on this platform.".into()
+        }
+    );
+    assert!(adapter.apply_bundled_app_server(&rows[0]).await.is_err());
+    // Uninstall stays available even behind the platform gate.
+    adapter.uninstall_plugin("file").await.unwrap();
+    FILE_PLATFORM.with(|cell| cell.set(true));
+    FILE_BINARY.with(|cell| cell.set(true));
+}
+
+#[tokio::test]
+async fn file_copy_install_hardens_its_directory_and_preserves_existing_modes() {
+    let home = FileHome::new();
+    FILE_PLATFORM.with(|cell| cell.set(true));
+    FILE_BINARY.with(|cell| cell.set(true));
+    // An existing product home keeps its own mode; only new directories are
+    // created 0700.
+    std::fs::create_dir_all(&home.home).unwrap();
+    #[cfg(unix)]
+    permissions(&home.home, 0o755);
+    let adapter = home.adapter();
+    let rows = adapter.discover().await.unwrap();
+    assert!(adapter.apply_bundled_app_server(&rows[0]).await.unwrap());
+    #[cfg(unix)]
+    {
+        assert_eq!(
+            std::fs::metadata(&home.home).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            std::fs::metadata(home.installed().parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
+    // An in-place overwrite swaps the file atomically; the installed marker
+    // then disagrees with the bundled version and health reports Update again.
+    std::fs::write(
+        home.bundle.join(FILE_INSTALL.bundle_relative_file),
+        file_plugin_source("9.9.9"),
+    )
+    .unwrap();
+    assert_eq!(
+        adapter.install_candidate_plugin(&rows[0]).await,
+        crate::InstallOutcome::Installed {
+            restart_required: true
+        }
+    );
+    assert!(std::fs::read_to_string(home.installed())
+        .unwrap()
+        .contains("version=9.9.9"));
+    let health = adapter.app_server_health(&rows[0]).await.unwrap();
+    assert_eq!(health.state, AppServerState::Update);
+    assert!(health.repairable);
+    // Restoring the bundled artifact and repairing converges on the bundle.
+    std::fs::write(
+        home.bundle.join(FILE_INSTALL.bundle_relative_file),
+        file_plugin_source(file_bundle_version()),
+    )
+    .unwrap();
+    assert!(adapter.apply_bundled_app_server(&rows[0]).await.unwrap());
+    assert!(std::fs::read_to_string(home.installed())
+        .unwrap()
+        .contains("version=7.6.5"));
+}
+
+#[tokio::test]
+async fn file_copy_candidates_outside_the_adapter_home_are_rejected() {
+    let home = FileHome::new();
+    FILE_PLATFORM.with(|cell| cell.set(true));
+    FILE_BINARY.with(|cell| cell.set(true));
+    let adapter = home.adapter();
+    let mut row = adapter.discover().await.unwrap().remove(0);
+
+    row.locator = Some("/fixture/other-home".into());
+    assert_eq!(
+        adapter.install_candidate_plugin(&row).await,
+        crate::InstallOutcome::Failed {
+            detail: "The FileTest profile is unavailable.".into()
+        }
+    );
+    assert_eq!(
+        adapter.apply_bundled_app_server(&row).await,
+        Err("The FileTest profile is unavailable.".to_string())
+    );
+    assert!(adapter.app_server_health(&row).await.is_none());
+
+    row.locator = None;
+    assert_eq!(
+        adapter.install_candidate_plugin(&row).await,
+        crate::InstallOutcome::Failed {
+            detail: "The FileTest profile is unavailable.".into()
+        }
+    );
+    assert!(adapter.app_server_health(&row).await.is_none());
+
+    // Wrong product or invalid profile name is rejected before any filesystem
+    // access.
+    let mut row = adapter.discover().await.unwrap().remove(0);
+    row.product = "other".into();
+    assert!(matches!(
+        adapter.install_candidate_plugin(&row).await,
+        crate::InstallOutcome::Failed { .. }
+    ));
+    row.product = "filetest".into();
+    row.profile = "../escape".into();
+    assert!(matches!(
+        adapter.install_candidate_plugin(&row).await,
+        crate::InstallOutcome::Failed { .. }
+    ));
+    assert_eq!(
+        adapter.install_plugin("../escape").await,
+        crate::InstallOutcome::Unsupported {
+            detail: "Invalid FileTest profile name.".into()
+        }
+    );
+}
+
+#[test]
+fn version_marker_parser_rejects_malformed_markers() {
+    let parse =
+        |contents: &str| crate::installer::parse_version_marker(contents, "// test-plugin ");
+    assert_eq!(
+        parse("// test-plugin version=1.2.3 protocol=1\nbody"),
+        Some("1.2.3".into())
+    );
+    assert_eq!(
+        parse("// test-plugin protocol=1 version=0.0.0-pre.1\n"),
+        Some("0.0.0-pre.1".into())
+    );
+    assert_eq!(parse("// test-plugin version=1.2.3"), Some("1.2.3".into()));
+    for contents in [
+        "",
+        "// test-plugin protocol=1\n",
+        "// test-plugin version=\n",
+        "// test-plugin version=v1.2.3\n",
+        "// test-pluginx version=1.2.3\n",
+        "\n// test-plugin version=1.2.3",
+    ] {
+        assert_eq!(parse(contents), None, "{contents:?}");
+    }
+    assert_eq!(
+        crate::installer::parse_version_marker("// marker version=1.2.3", ""),
+        None
+    );
+    let home = FileHome::new();
+    assert_eq!(
+        crate::installer::installed_file_plugin(file_spec(), &home.home),
+        None
+    );
+    home.write_install("3.2.1");
+    assert_eq!(
+        crate::installer::installed_file_plugin(file_spec(), &home.home),
+        Some(crate::InstalledFilePlugin {
+            version: Some("3.2.1".into())
+        })
+    );
+    assert_eq!(
+        crate::installer::installed_file_plugin(test_spec(), &home.home),
+        None
+    );
+    assert_eq!(
+        crate::installer::file_install_path(file_spec(), &home.home),
+        Some(home.installed())
+    );
+    assert_eq!(
+        crate::installer::file_install_path(test_spec(), &home.home),
+        None
+    );
+}
+
+#[tokio::test]
+async fn file_copy_setup_row_requires_the_hook_home_to_match_the_adapter_home() {
+    // The hook and the adapter resolve the same default home in production; an
+    // environment change between construction and discovery suppresses setup.
+    let home = FileHome::new();
+    let default_home = home.base.join("default-home");
+    std::fs::create_dir_all(&default_home).unwrap();
+    let _lock = FILE_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let saved = std::env::var_os("TEST_FILE_COPY_HOME");
+    std::env::set_var("TEST_FILE_COPY_HOME", &default_home);
+    let config = AppServerConfig::new(file_spec(), home.bundle.clone());
+    let adapter = AppServerAdapter::with_runtime(config, Some(home.run.clone())).unwrap();
+    FILE_PLATFORM.with(|cell| cell.set(true));
+    FILE_BINARY.with(|cell| cell.set(true));
+    let rows = adapter.discover().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].locator.as_deref(), default_home.to_str());
+
+    let other = home.base.join("other-home");
+    std::fs::create_dir_all(&other).unwrap();
+    std::env::set_var("TEST_FILE_COPY_HOME", &other);
+    let rows = adapter.discover().await.unwrap();
+    assert!(rows.is_empty());
+    match saved {
+        Some(value) => std::env::set_var("TEST_FILE_COPY_HOME", value),
+        None => std::env::remove_var("TEST_FILE_COPY_HOME"),
+    }
+}
+
+#[cfg(unix)]
+fn file_hello(
+    home: &Path,
+    profile_dir: &Path,
+    incarnation: &str,
+    product_version: &str,
+    capabilities: &[&str],
+) -> Value {
+    json!({
+        "protocol_version": 1,
+        "server_version": "1.0.0",
+        "product": file_spec().product,
+        "display_name": file_spec().display_name,
+        "projection": file_spec().projection,
+        "profile": "file",
+        "profile_id": FILE_PROFILE_ID,
+        "profile_dir": profile_dir,
+        "home_dir": home,
+        "incarnation_id": incarnation,
+        "product_version": product_version,
+        "capabilities": capabilities,
+        "features": {
+            "live_text": true, "live_reasoning": true, "tool_activity": true,
+            "conversation_notices": true, "attachments": false
+        }
+    })
+}
+
+#[cfg(unix)]
+fn file_listener(home: &FileHome, id: &str) -> (PathBuf, UnixListener) {
+    let path = home.run.join(format!("{id}.sock"));
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path).unwrap();
+    permissions(&path, 0o600);
+    (path, listener)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn file_copy_live_health_covers_ready_update_restart_and_unhealthy() {
+    let home = FileHome::new();
+    home.write_install(file_bundle_version());
+    FILE_PLATFORM.with(|cell| cell.set(true));
+    FILE_BINARY.with(|cell| cell.set(true));
+    let work = home.base.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let work = crate::paths::canonical_profile_path(&work).unwrap();
+    let canonical_home = crate::paths::canonical_profile_path(&home.home).unwrap();
+    let adapter = home.adapter();
+
+    // Current plugin, current handshake -> Ready.
+    let (path, listener) = file_listener(&home, "12345678-55555555");
+    let hello = file_hello(
+        &canonical_home,
+        &work,
+        "55555555555555555555555555555555",
+        file_bundle_version(),
+        &["session.list", "session.create"],
+    );
+    let server = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            tokio::spawn(serve_client(socket, hello.clone()));
+        }
+    });
+    let rows = adapter.discover().await.unwrap();
+    assert_eq!(rows.len(), 1, "no setup row while an instance is live");
+    assert!(rows[0].live);
+    assert_eq!(rows[0].agent_key, FILE_PROFILE_ID);
+    assert_eq!(rows[0].install, InstallState::Installed);
+    let health = adapter.app_server_health(&rows[0]).await.unwrap();
+    assert_eq!(health.state, AppServerState::Ready);
+    assert_eq!(health.running_version.as_deref(), Some("7.6.5"));
+    assert_eq!(health.installed_version.as_deref(), Some("7.6.5"));
+
+    // A stale installed file while the process keeps running -> Update.
+    home.write_install("1.0.0");
+    let health = adapter.app_server_health(&rows[0]).await.unwrap();
+    assert_eq!(health.state, AppServerState::Update);
+    assert!(health.repairable);
+    assert_eq!(health.installed_version.as_deref(), Some("1.0.0"));
+
+    // Installed current but a live process still runs the old plugin ->
+    // Restart.
+    server.abort();
+    let _ = std::fs::remove_file(&path);
+    home.write_install(file_bundle_version());
+    let (path, listener) = file_listener(&home, "12345678-55555555");
+    let stale = file_hello(
+        &canonical_home,
+        &work,
+        "55555555555555555555555555555555",
+        "0.0.1",
+        &["session.list"],
+    );
+    let server = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            tokio::spawn(serve_client(socket, stale.clone()));
+        }
+    });
+    let health = adapter.app_server_health(&rows[0]).await.unwrap();
+    assert_eq!(health.state, AppServerState::Restart);
+    assert!(health.detail.as_deref().unwrap().contains("FileTest"));
+
+    // A live process that cannot serve inventory -> Unhealthy and not
+    // attachable.
+    server.abort();
+    let _ = std::fs::remove_file(&path);
+    let (path, listener) = file_listener(&home, "12345678-55555555");
+    let unhealthy = file_hello(
+        &canonical_home,
+        &work,
+        "55555555555555555555555555555555",
+        file_bundle_version(),
+        &["session.state"],
+    );
+    let server = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            tokio::spawn(serve_client(socket, unhealthy.clone()));
+        }
+    });
+    let rows = adapter.discover().await.unwrap();
+    let health = adapter.app_server_health(&rows[0]).await.unwrap();
+    assert_eq!(health.state, AppServerState::Unhealthy);
+    assert!(!health.repairable);
+    assert!(adapter.attach(&rows[0]).await.is_err());
+    server.abort();
+    let _ = std::fs::remove_file(&path);
 }

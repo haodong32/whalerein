@@ -7,7 +7,7 @@ pub async fn list_sources(state: State<'_, AppState>) -> Result<Vec<SourceView>,
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct DshAppServerSetupView {
+pub struct AppServerSetupView {
     sources: Vec<SourceView>,
     restart_required: bool,
 }
@@ -17,7 +17,7 @@ pub struct DshAppServerSetupView {
 pub async fn apply_dsh_app_server(
     state: State<'_, AppState>,
     id: String,
-) -> Result<DshAppServerSetupView, CommandError> {
+) -> Result<AppServerSetupView, CommandError> {
     let hub = state.hub()?;
     let dsh = state
         .products()
@@ -27,9 +27,46 @@ pub async fn apply_dsh_app_server(
         .ok_or("This DSH profile is no longer available.")?;
     let restart_required = dsh.apply_bundled_app_server(&source.candidate).await?;
     state.wake_supervisor();
-    Ok(DshAppServerSetupView {
+    Ok(AppServerSetupView {
         sources: source_views(state.inner()).await?,
         restart_required,
+    })
+}
+
+/// Install or repair the App Server for the discovery row's exact OpenCode
+/// profile. The plugin file is global, but a repair still targets the
+/// discovered row so the reply refreshes the same projection.
+#[tauri::command]
+pub async fn apply_opencode_app_server(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<AppServerSetupView, CommandError> {
+    let hub = state.hub()?;
+    let opencode = state
+        .products()
+        .opencode()
+        .ok_or("The OpenCode App Server is unavailable.")?;
+    let source = product_source(&hub, hub.discover().await?, &id, "opencode")
+        .ok_or("This OpenCode profile is no longer available.")?;
+    let restart_required = opencode.apply_bundled_app_server(&source.candidate).await?;
+    state.wake_supervisor();
+    Ok(AppServerSetupView {
+        sources: source_views(state.inner()).await?,
+        restart_required,
+    })
+}
+
+/// Find the discovered profile of one product a setup action targets.
+pub(crate) fn product_source(
+    hub: &whalerein_hub::Hub,
+    discovered: Vec<DiscoveredSource>,
+    id: &str,
+    product: &str,
+) -> Option<DiscoveredSource> {
+    discovered.into_iter().find(|source| {
+        source.product_key == product
+            && (source_owner_id(source) == id
+                || hub.agent_for_source(source).as_deref() == Some(id))
     })
 }
 
@@ -39,11 +76,7 @@ pub(crate) fn dsh_source(
     discovered: Vec<DiscoveredSource>,
     id: &str,
 ) -> Option<DiscoveredSource> {
-    discovered.into_iter().find(|source| {
-        source.product_key == "dsh"
-            && (source_owner_id(source) == id
-                || hub.agent_for_source(source).as_deref() == Some(id))
-    })
+    product_source(hub, discovered, id, "dsh")
 }
 
 /// Flip one agent's remote-control switch.

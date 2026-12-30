@@ -56,6 +56,7 @@ pub fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             commands::list_sources,
             commands::set_source_remote_enabled,
             commands::apply_dsh_app_server,
+            commands::apply_opencode_app_server,
             commands::begin_standalone_pairing,
             commands::cancel_standalone_pairing,
             commands::pairing_status,

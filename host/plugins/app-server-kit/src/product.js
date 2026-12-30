@@ -85,6 +85,15 @@ function legacyDirs(value) {
 function profileIdSpec(value) {
   if (value === undefined) return undefined
   if (value === null || typeof value !== 'object' || Array.isArray(value)) fail('profileId must be an object')
+  // Derived identity: workspace-based products compute the profile ID from the
+  // canonical profile directory and keep no durable ID file. Mixing `derive`
+  // with the file-backed knobs would make the effective source ambiguous.
+  if (value.derive !== undefined) {
+    if (typeof value.derive !== 'function') fail('profileId.derive must be a function')
+    if (value.file !== undefined) fail('profileId accepts either derive or file, not both')
+    if (value.validate !== undefined) fail('profileId accepts either derive or validate, not both')
+    return Object.freeze({ derive: value.derive })
+  }
   const normalized = {
     file: optionalText(value.file, 'profileId.file', 'run/profile-id'),
     fallbackToHash: value.fallbackToHash === undefined ? true : Boolean(value.fallbackToHash),

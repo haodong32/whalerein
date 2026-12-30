@@ -1,9 +1,9 @@
 # WhaleRein Architecture
 
-WhaleRein remotely operates local coding-agent sessions (DSH and Codex): session
-queries, live output, messages, tool approvals, interruption, and recovery.
-Clients (CLI, iOS, Android) share Rust Core and connect through Access's
-WebSocket data plane to a local WhaleRein Hub Host.
+WhaleRein remotely operates local coding-agent sessions (DSH, Codex and
+OpenCode): session queries, live output, messages, tool approvals,
+interruption, and recovery. Clients (CLI, iOS, Android) share Rust Core and
+connect through Access's WebSocket data plane to a local WhaleRein Hub Host.
 
 ## Components
 
@@ -15,6 +15,7 @@ flowchart LR
     Access <-->|WebSocket channels| Hub["Hub Host (host/hub)"]
     Access <-->|WebSocket queries, replies, control and device live| Core
     Hub -->|0600 UDS / Pipe, App Server Protocol v1| DSH["DSH + @whalerein/dsh-app-server"]
+    Hub -->|0600 UDS, App Server Protocol v1| OpenCode["OpenCode + @whalerein/opencode-app-server"]
     Hub -->|owned stdio JSON-RPC / CODEX_HOME| Codex["Codex App Server"]
 ```
 
@@ -22,6 +23,7 @@ flowchart LR
 |---|---|---|
 | Hub | `host/desktop/`, `host/hub/`, `host/adapters/` | [Tray, Host, adapters](architecture/hub.md) |
 | DSH App Server | `host/plugins/dsh-app-server/` | [Cordis plugin and App Server Protocol v1 normalization](architecture/dsh-plugin.md#dsh-app-server) |
+| OpenCode App Server | `host/plugins/opencode-app-server/` | [Native OpenCode plugin and App Server Protocol v1 normalization](architecture/opencode-plugin.md#opencode-app-server) |
 | App Server protocol | `host/plugins/app-server-kit/`, `host/adapters/app-server/` | [App Server Protocol v1](specs/app-server-protocol-v1.md), kit and generic Rust adapter |
 | Shared UI | `ui/` | [Soft Glass Svelte 5 package](../ui/README.md) |
 | Core | `crates/core/` | [Client protocol, cache, synchronization](architecture/core.md) |
@@ -83,7 +85,7 @@ implementation packages stay under `services/access/internal/`.
 
 | Fact | Authority | Copies |
 |---|---|---|
-| Session content and actions | Agent (DSH / Codex) | Core caches session data. |
+| Session content and actions | Agent (DSH / Codex / OpenCode) | Core caches session data. |
 | Agent identity, command journal and dedup | Host (`agents`, journal) | Access stores status; Core stores a projection. |
 | Source history view/cursor | Product adapter | Core stores an applied opaque cursor. |
 | Transport grants and revocation | Access / Host | Host enforces local fence; Access enforces relay admission. |

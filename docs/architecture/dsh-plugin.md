@@ -62,7 +62,9 @@ incarnation, and maps RFC v1 records into the Hub adapter contract.
 `host/adapters/dsh` (`whalerein-hub-dsh`) is a thin wrapper carrying the DSH
 `ProductSpec`, the Cordis plugin install/layout and compatibility re-exports; it
 no longer interprets native DSH events. The Rust Hub owns Access and WebSocket
-connections, grants, public identities and the command journal.
+connections, grants, public identities and the command journal. The
+[OpenCode plugin](opencode-plugin.md) is the second product implementation and
+normalizes its own native events through the same kit and generic adapter.
 
 DSH remains authoritative for its sessions. The plugin listens to committed
 `session/event` and transient `agent/assistant-stream` independently. It emits

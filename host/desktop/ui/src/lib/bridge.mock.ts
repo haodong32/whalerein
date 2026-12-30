@@ -24,6 +24,7 @@ import type {
   SignInView
 } from './bridge.types';
 import {
+  OPENCODE_RESTART_DETAIL,
   RESTART_DETAIL,
   SCENARIOS,
   STARTUP_FAILURE_DETAIL,
@@ -466,6 +467,26 @@ export function createMockBridge(): HubBridge {
     return projectSourceControls(controlsWire());
   }
 
+  /**
+   * Apply the bundled App Server plugin to one discovered row. Both products
+   * reply with the same fresh source list and restart requirement.
+   */
+  function applyAppServer(command: string, id: string, unavailable: string, restartDetail: string) {
+    record(command, { id });
+    ensureNetwork();
+    const agent = agents.find((entry) => entry.id === id && entry.appServer?.repairable);
+    if (!agent?.appServer) throw new HubBridgeError(unavailable);
+    agent.appServer = {
+      ...agent.appServer,
+      state: 'restart',
+      detail: null,
+      repairable: false
+    };
+    agent.status = 'needsRestart';
+    agent.detail = restartDetail;
+    return { sources: cloneControls(), restartRequired: true };
+  }
+
   function snapshotWire(): Record<string, unknown> {
     const now = Date.now();
     const sources = agents
@@ -809,19 +830,20 @@ export function createMockBridge(): HubBridge {
       return respondWithSource(() => cloneControls());
     },
     async applyDshAppServer(id) {
-      record('apply_dsh_app_server', { id });
-      ensureNetwork();
-      const agent = agents.find((entry) => entry.id === id && entry.appServer?.repairable);
-      if (!agent?.appServer) throw new HubBridgeError('This DSH profile cannot be repaired.');
-      agent.appServer = {
-        ...agent.appServer,
-        state: 'restart',
-        detail: null,
-        repairable: false
-      };
-      agent.status = 'needsRestart';
-      agent.detail = RESTART_DETAIL;
-      return { sources: cloneControls(), restartRequired: true };
+      return applyAppServer(
+        'apply_dsh_app_server',
+        id,
+        'This DSH profile cannot be repaired.',
+        RESTART_DETAIL
+      );
+    },
+    async applyOpenCodeAppServer(id) {
+      return applyAppServer(
+        'apply_opencode_app_server',
+        id,
+        'This OpenCode workspace cannot be repaired.',
+        OPENCODE_RESTART_DETAIL
+      );
     },
     async setSourceRemoteEnabled(id, enabled) {
       record('set_source_remote_enabled', { id, enabled });

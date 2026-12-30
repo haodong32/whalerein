@@ -97,7 +97,7 @@ pub struct SourceView {
     /// Short next step or reason; never internal discovery vocabulary.
     pub detail: Option<String>,
     pub capabilities: Vec<String>,
-    pub app_server: Option<whalerein_hub_dsh::AppServerHealth>,
+    pub app_server: Option<whalerein_hub_app_server::AppServerHealth>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -283,13 +283,22 @@ pub(crate) fn build_views_with(
             continue;
         }
         let state = if candidate.agent_key.is_empty() {
-            SourceState {
-                status: SourceStatus::IdentityUnstable,
-                remote_enabled: false,
-                can_toggle: false,
-                detail: Some(
-                    "Open the Agent with a durable profile before enabling remote control.",
-                ),
+            // A product-owned setup row (OpenCode's installation-wide plugin
+            // row) has no durable Agent identity yet, but it is exactly the row
+            // that offers the install action, so it still projects its product
+            // state. Products that only surface live endpoints keep the identity
+            // guard: sharing cannot be proven for them.
+            if products.requires_live_discovery(&source.product_key) {
+                SourceState {
+                    status: SourceStatus::IdentityUnstable,
+                    remote_enabled: false,
+                    can_toggle: false,
+                    detail: Some(
+                        "Open the Agent with a durable profile before enabling remote control.",
+                    ),
+                }
+            } else {
+                products.candidate_state(&source.product_key, &candidate.install, candidate.live)
             }
         } else {
             products.candidate_state(&source.product_key, &candidate.install, candidate.live)

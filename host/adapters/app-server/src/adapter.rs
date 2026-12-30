@@ -15,13 +15,14 @@ use whalerein_hub::{
 use crate::connection::AppServerConnection;
 use crate::discovery::{connect_any, instances, Instance};
 use crate::installer::{
-    installed_app_server, previous_plugin_installed, InstallOutcome, PluginInstaller, ProcessRunner,
+    installed_app_server, installed_file_plugin, previous_plugin_installed, InstallOutcome,
+    PluginInstaller, ProcessRunner,
 };
 use crate::paths::{
     canonical_profile_path, legacy_runtime_dirs, offline_profile_id, profile_dir,
     resolve_product_home, runtime_dir, valid_profile_name,
 };
-use crate::spec::ProductSpec;
+use crate::spec::{InstallStrategy, ProductSpec, SetupCandidate};
 
 #[derive(Clone, Debug)]
 pub struct AppServerConfig {
@@ -62,6 +63,8 @@ pub enum AppServerState {
     Restart,
     Unhealthy,
     Conflict,
+    /// The product cannot run on this platform/device, so no setup is possible.
+    Unsupported,
     Ready,
 }
 
@@ -193,6 +196,11 @@ impl AppServerAdapter {
             AppServerState::Missing | AppServerState::Update => false,
             AppServerState::Conflict if health.repairable => false,
             AppServerState::Unhealthy if health.repairable => true,
+            AppServerState::Unsupported => {
+                return Err(health.detail.unwrap_or_else(|| {
+                    format!("{} is not supported on this device.", spec.display_name)
+                }))
+            }
             _ => {
                 return Err(format!(
                     "This {} profile does not need App Server setup right now.",
@@ -221,6 +229,12 @@ impl AppServerAdapter {
         };
         let profile_path = profile_dir(self.config.spec, home, profile);
         let installer = self.installer(home);
+        if matches!(self.config.spec.install, InstallStrategy::FileCopy(_)) {
+            // Single-file installs are installation-wide and do not belong to a
+            // profile package manager, so there is no legacy fence or profile
+            // directory to verify.
+            return installer.install(profile, repair).await;
+        }
         if let Ok(profile_path) = canonical_profile_path(&profile_path) {
             let active = match self.active().await {
                 Ok(active) => active,
@@ -262,6 +276,23 @@ impl AppServerAdapter {
             .as_deref()
             .map(Path::new)
             .ok_or_else(|| profile_unavailable(spec))?;
+        if matches!(spec.install, InstallStrategy::FileCopy(_)) {
+            // File-copy products install into their product home, which is also
+            // the candidate locator.
+            let same_home = locator == self.home
+                || matches!(
+                    (
+                        canonical_profile_path(locator).ok(),
+                        canonical_profile_path(&self.home).ok()
+                    ),
+                    (Some(locator), Some(home)) if locator == home
+                );
+            return if same_home {
+                Ok(self.home.clone())
+            } else {
+                Err(profile_unavailable(spec))
+            };
+        }
         if locator == profile_dir(spec, &self.home, &candidate.profile) {
             return Ok(self.home.clone());
         }
@@ -309,6 +340,17 @@ impl AppServerAdapter {
     }
 
     fn health_from_active(
+        &self,
+        candidate: &AgentCandidate,
+        active: &[Instance],
+    ) -> Option<AppServerHealth> {
+        match self.config.spec.install {
+            InstallStrategy::PackageManager => self.package_health_from_active(candidate, active),
+            InstallStrategy::FileCopy(_) => self.file_health_from_active(candidate, active),
+        }
+    }
+
+    fn package_health_from_active(
         &self,
         candidate: &AgentCandidate,
         active: &[Instance],
@@ -384,6 +426,160 @@ impl AppServerAdapter {
         })
     }
 
+    fn file_health_from_active(
+        &self,
+        candidate: &AgentCandidate,
+        active: &[Instance],
+    ) -> Option<AppServerHealth> {
+        let spec = self.config.spec;
+        let display = spec.display_name;
+        let bundled = (spec.bundle_version)();
+        let locator = Path::new(candidate.locator.as_deref()?);
+        if locator != self.home
+            && !matches!(
+                (
+                    canonical_profile_path(locator).ok(),
+                    canonical_profile_path(&self.home).ok()
+                ),
+                (Some(locator), Some(home)) if locator == home
+            )
+        {
+            return None;
+        }
+        let installed = installed_file_plugin(spec, &self.home);
+        let installed_version = installed.as_ref().and_then(|item| item.version.clone());
+        let current = installed_version.as_deref() == Some(bundled);
+        let running = active.iter().find(|instance| {
+            !candidate.agent_key.is_empty() && instance.hello.profile_id == candidate.agent_key
+        });
+        let (state, detail, repairable) = if !(spec.platform_supported)() {
+            (
+                AppServerState::Unsupported,
+                Some(format!("{display} is not supported on this platform.")),
+                false,
+            )
+        } else if let Some(instance) = running {
+            if !instance.hello.supports(spec.ready_capability) {
+                (
+                    AppServerState::Unhealthy,
+                    Some(format!(
+                        "The {display} App Server does not expose session inventory."
+                    )),
+                    false,
+                )
+            } else if !current {
+                (
+                    AppServerState::Update,
+                    update_detail(display, bundled),
+                    true,
+                )
+            } else if !live_current(instance, bundled) {
+                (AppServerState::Restart, restart_detail(display), false)
+            } else {
+                (AppServerState::Ready, None, false)
+            }
+        } else if !(spec.binary_available)() {
+            (
+                AppServerState::Unsupported,
+                Some(format!("{display} is not installed on this device.")),
+                false,
+            )
+        } else if installed.is_none() {
+            (
+                AppServerState::Missing,
+                Some(format!("Install the {display} App Server plugin.")),
+                true,
+            )
+        } else if !current {
+            (
+                AppServerState::Update,
+                update_detail(display, bundled),
+                true,
+            )
+        } else {
+            (AppServerState::Restart, restart_detail(display), false)
+        };
+        Some(AppServerHealth {
+            state,
+            bundled_version: bundled,
+            installed_version,
+            running_version: running.and_then(running_version),
+            detail,
+            repairable,
+        })
+    }
+
+    /// Reconcile the product-level setup hook with this adapter's home.
+    ///
+    /// The hook resolves the default product home. An explicit adapter home
+    /// override wins (tests, packaged dev checkouts), and a hook that resolved a
+    /// different home means the environment changed under the adapter, so the
+    /// setup row is not offered.
+    fn reconcile_setup(&self, setup: SetupCandidate) -> Option<SetupCandidate> {
+        if self.config.product_home.is_some() {
+            return Some(SetupCandidate {
+                locator: self.home.clone(),
+                ..setup
+            });
+        }
+        let same_home = setup.locator == self.home
+            || matches!(
+                (
+                    canonical_profile_path(&setup.locator).ok(),
+                    canonical_profile_path(&self.home).ok()
+                ),
+                (Some(locator), Some(home)) if locator == home
+            );
+        same_home.then(|| SetupCandidate {
+            locator: self.home.clone(),
+            ..setup
+        })
+    }
+
+    fn setup_install_state(&self) -> InstallState {
+        let spec = self.config.spec;
+        if !(spec.platform_supported)() {
+            return InstallState::Unsupported;
+        }
+        if !(spec.binary_available)() {
+            return InstallState::NotInstalled;
+        }
+        match installed_file_plugin(spec, &self.home) {
+            Some(plugin) if plugin.version.as_deref() == Some((spec.bundle_version)()) => {
+                InstallState::Installed
+            }
+            _ => InstallState::InstalledWithoutPlugin,
+        }
+    }
+
+    fn setup_row(&self, setup: SetupCandidate) -> AgentCandidate {
+        let spec = self.config.spec;
+        let mut fingerprint = Sha256::new();
+        fingerprint.update(self.home.as_os_str().as_encoded_bytes());
+        fingerprint.update([0]);
+        fingerprint.update(spec.product.as_bytes());
+        AgentCandidate {
+            product: spec.product.into(),
+            agent_key: String::new(),
+            profile: setup.profile,
+            locator: Some(self.home.to_string_lossy().into_owned()),
+            display_hint: setup.label.clone(),
+            instance_id: None,
+            // No attachment proof exists for a setup row (`agent_key` stays
+            // empty, so Hub refuses to attach). The stable product-scoped value
+            // gives presentation layers a deterministic fallback row id.
+            registration_key: format!("{}-setup", spec.product),
+            label: setup.label,
+            endpoint: EndpointRef {
+                fingerprint: hex::encode(fingerprint.finalize()),
+                descriptor: String::new(),
+            },
+            store: StoreKind::Isolated,
+            install: self.setup_install_state(),
+            live: false,
+        }
+    }
+
     fn restart_marker(&self, profile: &Path) -> Option<PathBuf> {
         let hash = Sha256::digest(profile.as_os_str().as_encoded_bytes());
         self.config.bundle_cache.as_ref().map(|cache| {
@@ -421,10 +617,16 @@ impl AppServerAdapter {
         let denied = previous_plugin_installed(spec, &hello.profile_dir)
             || self.restart_required(&hello.profile_dir, &hello.incarnation_id)
             || !hello.supports(spec.ready_capability);
+        // File-copy products install once per installation, so their candidate
+        // locator is the product home rather than the served profile directory.
+        let locator = match spec.install {
+            InstallStrategy::PackageManager => hello.profile_dir.as_path(),
+            InstallStrategy::FileCopy(_) => self.home.as_path(),
+        };
         candidate(
             spec,
             &hello.profile,
-            &hello.profile_dir,
+            locator,
             &hello.profile_id,
             Some(&hello.incarnation_id),
             &instance.endpoint,
@@ -447,49 +649,73 @@ impl AgentAdapter for AppServerAdapter {
         self.config.spec.display_name
     }
 
+    /// Keep setup rows visible when no runtime is available.
+    ///
+    /// Products without a setup hook (package-manager installs) keep the
+    /// historical behaviour of hiding unavailable candidates.
+    fn keep_unavailable_candidates(&self) -> bool {
+        self.config.spec.setup_candidate.is_some()
+    }
+
     fn endpoint_label(&self) -> Option<&'static str> {
         Some(self.config.spec.endpoint_label)
     }
 
     async fn discover(&self) -> Result<Vec<AgentCandidate>, AdapterError> {
         let spec = self.config.spec;
-        let active = self.active().await?;
+        let supported = (spec.platform_supported)();
+        let mut active = self.active().await?;
+        if !supported {
+            // A platform-gated product must not surface a live runtime it
+            // cannot support.
+            active.clear();
+        }
         let mut candidates: Vec<_> = active
             .iter()
             .map(|instance| self.runtime_candidate(instance))
             .collect();
-        let active_paths: BTreeSet<_> = active
-            .iter()
-            .map(|instance| &instance.hello.profile_dir)
-            .collect();
-        if let Ok(profiles) = std::fs::read_dir(self.home.join(spec.profiles_dir)) {
-            for entry in profiles.flatten() {
-                let name = entry.file_name();
-                let Some(profile) = name.to_str().filter(|name| valid_profile_name(spec, name))
-                else {
-                    continue;
-                };
-                if !entry.path().is_dir() {
-                    continue;
+        if supported && matches!(spec.install, InstallStrategy::PackageManager) {
+            let active_paths: BTreeSet<_> = active
+                .iter()
+                .map(|instance| &instance.hello.profile_dir)
+                .collect();
+            if let Ok(profiles) = std::fs::read_dir(self.home.join(spec.profiles_dir)) {
+                for entry in profiles.flatten() {
+                    let name = entry.file_name();
+                    let Some(profile) = name.to_str().filter(|name| valid_profile_name(spec, name))
+                    else {
+                        continue;
+                    };
+                    if !entry.path().is_dir() {
+                        continue;
+                    }
+                    let path =
+                        canonical_profile_path(&entry.path()).unwrap_or_else(|_| entry.path());
+                    if active_paths.contains(&path) {
+                        continue;
+                    }
+                    let install = if installed_app_server(spec, &path).is_some() {
+                        InstallState::Installed
+                    } else {
+                        InstallState::InstalledWithoutPlugin
+                    };
+                    candidates.push(candidate(
+                        spec,
+                        profile,
+                        &path,
+                        &offline_profile_id(spec, &path).unwrap_or_default(),
+                        None,
+                        "",
+                        install,
+                    ));
                 }
-                let path = canonical_profile_path(&entry.path()).unwrap_or_else(|_| entry.path());
-                if active_paths.contains(&path) {
-                    continue;
+            }
+        }
+        if candidates.is_empty() && matches!(spec.install, InstallStrategy::FileCopy(_)) {
+            if let Some(setup) = spec.setup_candidate.and_then(|setup| setup()) {
+                if let Some(setup) = self.reconcile_setup(setup) {
+                    candidates.push(self.setup_row(setup));
                 }
-                let install = if installed_app_server(spec, &path).is_some() {
-                    InstallState::Installed
-                } else {
-                    InstallState::InstalledWithoutPlugin
-                };
-                candidates.push(candidate(
-                    spec,
-                    profile,
-                    &path,
-                    &offline_profile_id(spec, &path).unwrap_or_default(),
-                    None,
-                    "",
-                    install,
-                ));
             }
         }
         candidates.sort_by(|left, right| {
@@ -560,6 +786,38 @@ fn marked_for_restart(marker: Option<&Path>, incarnation: &str) -> bool {
     marker
         .and_then(|marker| std::fs::read_to_string(marker).ok())
         .is_some_and(|blocked| blocked.lines().any(|id| id == incarnation))
+}
+
+/// Whether a live single-file plugin matches the bundled version.
+///
+/// The plugin reports its package version as `product_version`; a handshake
+/// without it is treated as current because the engine cannot prove staleness
+/// and the process would only be restarted for a version it may already run.
+fn live_current(instance: &Instance, bundled: &str) -> bool {
+    match instance.hello.product_version.as_deref() {
+        Some(version) => version == bundled,
+        None => true,
+    }
+}
+
+fn running_version(instance: &Instance) -> Option<String> {
+    instance
+        .hello
+        .product_version
+        .clone()
+        .or_else(|| Some(instance.hello.server_version.clone()))
+}
+
+fn update_detail(display_name: &str, bundled: &str) -> Option<String> {
+    Some(format!(
+        "Update the {display_name} App Server plugin to {bundled}."
+    ))
+}
+
+fn restart_detail(display_name: &str) -> Option<String> {
+    Some(format!(
+        "Restart {display_name} to load the App Server plugin."
+    ))
 }
 
 fn profile_unavailable(spec: &ProductSpec) -> String {

@@ -5,8 +5,7 @@
   import { bridge, type AgentIncarnation } from '../lib/bridge';
   import { agentStatusLabel, formatUptime, plainDetail, type Agent } from '../lib/format';
   import { copyText } from '../lib/desktop';
-  import deepseek from '../assets/deepseek.svg';
-  import codex from '../assets/codex.svg';
+  import { productDisplayName, productPresentation } from '../lib/products';
 
   let {
     agent,
@@ -30,31 +29,42 @@
     children?: Snippet;
   } = $props();
 
-  const appServerStates = {
+  const productName = $derived(productDisplayName(agent.product));
+  const icon = $derived(productPresentation(agent.product)?.icon ?? null);
+  // App Server copy names the product, so every product's rows read as its own
+  // setup/update/restart flow instead of the DSH one.
+  const appServerStates = $derived({
     missing: { detail: 'Plugin not installed', action: 'Install' },
     update: { detail: 'Plugin update required', action: 'Update' },
-    restart: { detail: 'Restart this DSH profile', action: null },
+    restart: { detail: `Restart this ${productName} profile`, action: null },
     unhealthy: { detail: 'Plugin unavailable', action: 'Repair' },
     conflict: { detail: 'Plugin conflict', action: 'Repair' },
+    unsupported: { detail: `${productName} is not supported on this device.`, action: null },
     ready: { detail: null, action: null }
-  } as const;
+  } as const);
   const appServer = $derived(agent.appServer && appServerStates[agent.appServer.state]);
   const pluginAction = $derived(agent.appServer?.repairable ? appServer?.action : null);
-  const product = $derived(agent.product.toLowerCase());
-  const isCodex = $derived(product === 'codex');
+  // An unsupported App Server is a product/device limitation, not a plugin state:
+  // the backend names the exact cause when it has one, otherwise the row states
+  // the product-named fallback and keeps the switch explainable below.
+  const unsupportedDetail = $derived(
+    agent.appServer?.state === 'unsupported' ? agent.appServer.detail : null
+  );
   const switchDisabled = $derived(busy || !agent.canToggle || paused);
   const status = $derived(
     pending
       ? 'Working…'
       : paused && agent.remoteEnabled
         ? pausedStatus
-        : (appServer?.detail ?? agentStatusLabel(agent.status))
+        : (unsupportedDetail ?? appServer?.detail ?? agentStatusLabel(agent.status))
   );
   // The model computes a short next step or reason for every status (not only
   // blockers), and the backend's control `detail` is defined for display. Show
   // it whenever one exists so needsRestart/unsupported/notRunning explanations
   // are not lost behind the generic status label.
-  const issue = $derived(error || plainDetail(agent.appServer?.detail ?? agent.detail));
+  const issue = $derived(
+    error || (unsupportedDetail ? '' : plainDetail(agent.appServer?.detail ?? agent.detail))
+  );
 
   let expanded = $state(false);
   let loadingDetails = $state(false);
@@ -102,10 +112,14 @@
         onclick={() => void toggleDetails()}
       >
         <span class="agent-icon">
-          {#if isCodex}
-            <img class="codex-icon" src={codex} alt="OpenAI Codex" width="26" height="26" />
-          {:else if product === 'dsh'}
-            <img src={deepseek} alt="DeepSeek" width="26" height="22" />
+          {#if icon}
+            <img
+              class={icon.className}
+              src={icon.src}
+              alt={icon.alt}
+              width={icon.width}
+              height={icon.height}
+            />
           {/if}
           <span class="status-dot" data-ready={agent.status === 'ready' && !paused}></span>
         </span>
@@ -138,7 +152,7 @@
           size="sm"
           variant="secondary"
           disabled={busy}
-          aria-label={`${pluginAction} DSH App Server for ${agent.label}`}
+          aria-label={`${pluginAction} ${productName} App Server for ${agent.label}`}
           onclick={() => onAppServerAction(agent)}
         >
           {pluginAction}
@@ -296,6 +310,9 @@
   @media (prefers-color-scheme: dark) {
     .codex-icon {
       filter: brightness(0) invert(1);
+    }
+    .opencode-icon {
+      filter: invert(1);
     }
   }
   .detail-row {

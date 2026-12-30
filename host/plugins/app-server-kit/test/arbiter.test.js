@@ -284,3 +284,248 @@ test('enforces subscription and pending limits and keeps hasPending scoped to se
   arbiter.close()
   assert.equal(await first, 'unavailable')
 })
+
+function heldApproval(overrides = {}) {
+  return {
+    approval_id: 'ext-permission-1',
+    session_id: 'fixture-session',
+    tool_name: 'bash',
+    call_id: 'call-7',
+    reason: 'run tests',
+    audit_id: 'audit-9',
+    ...overrides,
+  }
+}
+
+test('holds an externally discovered approval and lets a remote decision win', async () => {
+  const arbiter = createApprovalArbiter()
+  const subscriber = consumer()
+  const { subscription_id } = arbiter.methods['approval.subscribe']({}, subscriber)
+  const expires = Date.now() + 60_000
+  const held = arbiter.hold({
+    approval: heldApproval({ expires_at_unix_ms: expires }),
+    next: () => new Promise(() => {}),
+  })
+  const [item] = arbiter.methods['approval.list']({ session_id: 'fixture-session' }).items
+  assert.equal(item.approval_id, 'ext-permission-1')
+  assert.equal(item.session_id, 'fixture-session')
+  assert.equal(item.tool_name, 'bash')
+  assert.equal(item.call_id, 'call-7')
+  assert.equal(item.reason, 'run tests')
+  assert.equal(item.audit_id, 'audit-9')
+  assert.equal(item.version, 1)
+  assert.match(item.guard, /^[a-f0-9]{32}$/)
+  assert.equal(item.expires_at_unix_ms, expires)
+  // `hold` stamps `created_at_unix_ms` at registration, which can be a hair
+  // after the caller computed the deadline; accept the one-millisecond skew.
+  const ttl = item.expires_at_unix_ms - item.created_at_unix_ms
+  assert.ok(ttl >= 59_999 && ttl <= 60_000, `unexpected approval TTL ${ttl}`)
+  assert.equal(arbiter.hasPending('fixture-session'), true)
+  assert.equal(arbiter.hasPending('other-session'), false)
+  // The asked notification keeps the frozen payload shape.
+  assert.deepEqual(subscriber.notices[0], {
+    method: 'approval.changed',
+    subscription_id,
+    kind: 'asked',
+    approval: item,
+  })
+  // A late subscriber sees the held item in its pending page.
+  const late = consumer()
+  assert.deepEqual(
+    arbiter.methods['approval.subscribe']({ session_id: 'fixture-session' }, late).pending,
+    [item],
+  )
+  const decision = arbiter.methods['approval.decide']({
+    approval_id: item.approval_id,
+    guard: item.guard,
+    version: item.version,
+    decision: 'approve',
+  })
+  assert.equal(decision.outcome, 'confirmed')
+  assert.equal(decision.winner, 'remote')
+  assert.equal(decision.decision, 'approve')
+  assert.equal(typeof decision.settled_at_unix_ms, 'number')
+  assert.equal(await held, 'allowed-once')
+  const resolved = subscriber.notices[1]
+  assert.deepEqual(Object.keys(resolved).sort(), [
+    'approval', 'decision', 'kind', 'method', 'settled_at_unix_ms', 'subscription_id', 'winner',
+  ])
+  assert.equal(resolved.kind, 'resolved')
+  assert.equal(resolved.winner, 'remote')
+  assert.equal(resolved.decision, 'approve')
+  assert.equal(resolved.settled_at_unix_ms, decision.settled_at_unix_ms)
+  // A duplicate decision replays the stored terminal receipt.
+  const replay = arbiter.methods['approval.decide']({ ...item, decision: 'reject' })
+  assert.equal(replay.outcome, 'already_resolved')
+  assert.equal(replay.winner, 'remote')
+  assert.equal(replay.decision, 'approve')
+  assert.equal(replay.settled_at_unix_ms, decision.settled_at_unix_ms)
+  assert.equal(arbiter.methods['approval.list']({}).items.length, 0)
+  arbiter.close()
+})
+
+test('settles a held approval from the local answerer with supplied guard and version', async () => {
+  const arbiter = createApprovalArbiter()
+  const subscriber = consumer()
+  arbiter.methods['approval.subscribe']({}, subscriber)
+  const original = new AbortController()
+  const request = { signal: original.signal }
+  let observed
+  const held = arbiter.hold({
+    approval: heldApproval({ guard: 'fixed-guard', version: 2 }),
+    request,
+    next: () => {
+      observed = request.signal
+      return 'allowed-always'
+    },
+  })
+  assert.equal(await held, 'allowed-always')
+  assert.notEqual(observed, original.signal)
+  assert.equal(original.signal.aborted, false)
+  await delay(0)
+  assert.equal(request.signal, original.signal)
+  const asked = subscriber.notices[0].approval
+  assert.equal(asked.guard, 'fixed-guard')
+  assert.equal(asked.version, 2)
+  assert.equal(subscriber.notices[1].kind, 'resolved')
+  assert.equal(subscriber.notices[1].winner, 'local')
+  assert.equal(subscriber.notices[1].decision, 'approve')
+  assert.throws(
+    () => arbiter.methods['approval.decide']({ ...asked, guard: 'fixed-guard', version: 1, decision: 'approve' }),
+    { code: ERROR.GUARD_MISMATCH },
+  )
+  const replay = arbiter.methods['approval.decide']({ ...asked, decision: 'reject' })
+  assert.equal(replay.outcome, 'already_resolved')
+  assert.equal(replay.winner, 'local')
+  assert.equal(replay.decision, 'approve')
+  arbiter.close()
+})
+
+test('cancels held approvals from the caller signal and reports the receipt', async () => {
+  const arbiter = createApprovalArbiter()
+  const subscriber = consumer()
+  arbiter.methods['approval.subscribe']({}, subscriber)
+  const abort = new AbortController()
+  const pending = arbiter.hold({
+    approval: heldApproval({ approval_id: 'ext-abort' }),
+    signal: abort.signal,
+    next: () => new Promise(() => {}),
+  })
+  const [item] = arbiter.methods['approval.list']({}).items
+  abort.abort()
+  assert.equal(await pending, 'cancelled')
+  const cancelled = subscriber.notices.at(-1)
+  assert.equal(cancelled.kind, 'cancelled')
+  assert.equal(cancelled.winner, null)
+  assert.equal(cancelled.decision, 'reject')
+  assert.equal(typeof cancelled.settled_at_unix_ms, 'number')
+  const replay = arbiter.methods['approval.decide']({ ...item, decision: 'approve' })
+  assert.equal(replay.outcome, 'already_resolved')
+  assert.equal(replay.winner, null)
+  // An already-aborted caller never registers an item.
+  const early = new AbortController()
+  early.abort()
+  assert.equal(arbiter.hold({
+    approval: heldApproval({ approval_id: 'ext-early' }),
+    signal: early.signal,
+    next: () => 'allowed-once',
+  }), 'cancelled')
+  assert.equal(arbiter.methods['approval.list']({}).items.length, 0)
+  arbiter.close()
+})
+
+test('expires held approvals at the supplied instant or the arbiter TTL', async () => {
+  const arbiter = createApprovalArbiter({ ttlMs: 5_000 })
+  const supplied = Date.now() + 30
+  const held = arbiter.hold({
+    approval: heldApproval({ approval_id: 'ext-expires', expires_at_unix_ms: supplied }),
+    next: () => new Promise(() => {}),
+  })
+  const [item] = arbiter.methods['approval.list']({}).items
+  assert.equal(item.expires_at_unix_ms, supplied)
+  assert.equal(await held, 'unavailable')
+  const decision = arbiter.methods['approval.decide']({ ...item, decision: 'approve' })
+  assert.equal(decision.outcome, 'expired')
+  assert.equal(decision.winner, null)
+  assert.equal(decision.decision, 'reject')
+
+  const ttlArbiter = createApprovalArbiter({ ttlMs: 30 })
+  const ttlHeld = ttlArbiter.hold({
+    approval: heldApproval({ approval_id: 'ext-ttl' }),
+    next: () => new Promise(() => {}),
+  })
+  const [ttlItem] = ttlArbiter.methods['approval.list']({}).items
+  assert.equal(ttlItem.expires_at_unix_ms - ttlItem.created_at_unix_ms, 30)
+  assert.equal(await ttlHeld, 'unavailable')
+  // A supplied instant in the past expires immediately.
+  const stale = ttlArbiter.hold({
+    approval: heldApproval({ approval_id: 'ext-stale', expires_at_unix_ms: Date.now() - 1 }),
+    next: () => new Promise(() => {}),
+  })
+  assert.equal(await stale, 'unavailable')
+  // A far-future instant is clamped into the Node timer range.
+  const far = ttlArbiter.hold({
+    approval: heldApproval({ approval_id: 'ext-far', expires_at_unix_ms: Number.MAX_SAFE_INTEGER }),
+    next: () => new Promise(() => {}),
+  })
+  ttlArbiter.close()
+  assert.equal(await far, 'unavailable')
+  arbiter.close()
+})
+
+test('closes held approvals and delegates when the arbiter cannot hold', async () => {
+  const arbiter = createApprovalArbiter({ maxPending: 1 })
+  const subscriber = consumer()
+  arbiter.methods['approval.subscribe']({}, subscriber)
+  const held = arbiter.hold({
+    approval: heldApproval({ approval_id: 'ext-close' }),
+    next: () => new Promise(() => {}),
+  })
+  // At the pending cap the local waterfall answers instead.
+  assert.equal(await arbiter.hold({
+    approval: heldApproval({ approval_id: 'ext-overflow' }),
+    next: () => 'rejected',
+  }), 'rejected')
+  arbiter.close()
+  assert.equal(await held, 'unavailable')
+  assert.equal(subscriber.notices.at(-1).kind, 'cancelled')
+  // After close every hold falls through to the local answerer.
+  assert.equal(await arbiter.hold({
+    approval: heldApproval({ approval_id: 'ext-after-close' }),
+    next: async () => 'allowed-once',
+  }), 'allowed-once')
+})
+
+test('validates held approval fields and refuses reused approval IDs', async () => {
+  const arbiter = createApprovalArbiter()
+  assert.throws(() => arbiter.hold(), /approval object/)
+  assert.throws(() => arbiter.hold({ approval: null, next: () => 'rejected' }), /approval object/)
+  assert.throws(() => arbiter.hold({ approval: [], next: () => 'rejected' }), /approval object/)
+  assert.throws(() => arbiter.hold({ approval: { approval_id: 'x' } }), /next function/)
+  assert.throws(() => arbiter.hold({ approval: { approval_id: '' }, next: () => 'rejected' }), /non-empty approval_id/)
+  assert.throws(() => arbiter.hold({ approval: { approval_id: 7 }, next: () => 'rejected' }), /non-empty approval_id/)
+  for (const expires_at_unix_ms of [-1, 1.5, 'soon']) {
+    assert.throws(
+      () => arbiter.hold({
+        approval: { approval_id: 'x', expires_at_unix_ms },
+        next: () => 'rejected',
+      }),
+      /expires_at_unix_ms/,
+    )
+  }
+  const pending = arbiter.hold({
+    approval: heldApproval({ approval_id: 'ext-duplicate' }),
+    next: () => new Promise(() => {}),
+  })
+  assert.throws(() => arbiter.hold({
+    approval: heldApproval({ approval_id: 'ext-duplicate' }),
+    next: () => 'rejected',
+  }), /already known/)
+  arbiter.close()
+  assert.equal(await pending, 'unavailable')
+  // Settled receipts also reserve their approval ID until evicted.
+  assert.throws(() => arbiter.hold({
+    approval: heldApproval({ approval_id: 'ext-duplicate' }),
+    next: () => 'rejected',
+  }), /already known/)
+})

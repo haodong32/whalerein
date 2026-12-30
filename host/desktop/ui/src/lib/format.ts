@@ -5,6 +5,7 @@ import {
   type SnapshotSource,
   type SourceControl
 } from './bridge';
+import { supportsAppServer } from './products';
 
 type Tone = 'neutral' | 'info' | 'success' | 'warning' | 'danger';
 /**
@@ -141,9 +142,10 @@ export function mergeAgents(snapshot: RuntimeSnapshot | null, controls: SourceCo
     const bucket = unclaimed.get(sourceKey(control.product, control.label));
     const source = bucket?.shift() ?? null;
     const declared = controlStatus(control);
-    // DSH control rows report whether the latest discovery found an App Server.
-    const dshOffline =
-      control.product.toLowerCase() === 'dsh' &&
+    // App Server control rows report whether the latest discovery found a live
+    // App Server; a product that is not running has no live instance.
+    const appServerOffline =
+      supportsAppServer(control.product) &&
       control.status === 'notRunning' &&
       !control.appServer?.runningVersion;
     // An off control row whose switch can enable sharing, with no live snapshot
@@ -154,7 +156,7 @@ export function mergeAgents(snapshot: RuntimeSnapshot | null, controls: SourceCo
       ? 'conflict'
       : control.status === 'error'
         ? 'error'
-        : dshOffline
+        : appServerOffline
           ? 'notRunning'
           : availableToShare
             ? 'available'

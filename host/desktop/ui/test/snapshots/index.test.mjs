@@ -330,6 +330,151 @@ describe('hub-01-settings', () => {
     });
   }
 
+  // Component: OpenCode source rows. These use a dedicated fixture set, so
+  // every existing DSH/Codex golden keeps its rows and pixels.
+  const opencodeRowStates = [
+    {
+      state: 'opencode-installable',
+      scenario: 'opencode-installable',
+      agentId: 'opencode_setup',
+      assert: async (row) => {
+        await expect(row).toContainText('Plugin not installed');
+        await expect(row.getByRole('img', { name: 'OpenCode' })).toBeVisible();
+        await expect(
+          row.getByRole('button', { name: 'Install OpenCode App Server for OpenCode' })
+        ).toBeVisible();
+        await expect(row.getByRole('switch')).toHaveCount(0);
+      }
+    },
+    {
+      state: 'opencode-update',
+      scenario: 'opencode-update',
+      agentId: 'opencode_whalerein',
+      assert: async (row) => {
+        await expect(row).toContainText('Plugin update required');
+        await expect(
+          row.getByRole('button', { name: 'Update OpenCode App Server for OpenCode · whalerein' })
+        ).toBeVisible();
+      }
+    },
+    {
+      state: 'opencode-restart',
+      scenario: 'opencode-restart',
+      agentId: 'opencode_whalerein',
+      assert: async (row) => {
+        await expect(row).toContainText('Restart this OpenCode profile');
+        await expect(row).toContainText(
+          'Quit and reopen OpenCode to finish setup. Restarting WhaleRein Hub is not enough.'
+        );
+        await expect(row).not.toContainText('DSH');
+      }
+    },
+    {
+      state: 'opencode-ready',
+      scenario: 'opencode-ready',
+      agentId: 'opencode_whalerein',
+      assert: async (row) => {
+        await expect(row.getByRole('img', { name: 'OpenCode' })).toBeVisible();
+        await expect(
+          row.getByRole('switch', { name: 'Remote control for OpenCode · whalerein' })
+        ).toBeChecked();
+      }
+    },
+    {
+      state: 'opencode-unsupported',
+      scenario: 'opencode-unsupported',
+      agentId: 'opencode_setup',
+      assert: async (row) => {
+        await expect(row).toContainText('OpenCode is not supported on this device.');
+        await expect(row.getByRole('switch')).toBeDisabled();
+      }
+    },
+    {
+      state: 'opencode-not-installed',
+      scenario: 'opencode-not-installed',
+      agentId: 'opencode_setup',
+      assert: async (row) => {
+        await expect(row).toContainText('OpenCode is not installed on this device.');
+      }
+    }
+  ];
+
+  for (const spec of opencodeRowStates) {
+    test(`source-row/${spec.state}`, async (t) => {
+      await withWindow(
+        t,
+        { route: '/settings', width: 520, height: 580, scenario: spec.scenario },
+        async (page) => {
+          const row = page.locator(`li.agent[data-agent-id="${spec.agentId}"]`);
+          await expect(row).toBeVisible();
+          await spec.assert(row);
+          await harness.assertSnapshot({
+            page,
+            locator: row,
+            bucket: 'hub-01-settings',
+            kind: 'component',
+            component: 'source-row',
+            state: spec.state,
+            variant: 'desktop_light',
+            testName: `hub-01-settings/source-row/${spec.state}`
+          });
+        }
+      );
+    });
+  }
+
+  test('source-row/opencode-ready__desktop_dark', async (t) => {
+    await withWindow(
+      t,
+      {
+        route: '/settings',
+        width: 520,
+        height: 580,
+        colorScheme: 'dark',
+        scenario: 'opencode-ready'
+      },
+      async (page) => {
+        const row = page.locator('li.agent[data-agent-id="opencode_whalerein"]');
+        await expect(row).toBeVisible();
+        await harness.assertSnapshot({
+          page,
+          locator: row,
+          bucket: 'hub-01-settings',
+          kind: 'component',
+          component: 'source-row',
+          state: 'opencode-ready',
+          variant: 'desktop_dark',
+          testName: 'hub-01-settings/source-row/opencode-ready__desktop_dark'
+        });
+      }
+    );
+  });
+
+  test('sources/opencode-mixed', async (t) => {
+    await withWindow(
+      t,
+      { route: '/settings', width: 520, height: 580, scenario: 'opencode-mixed' },
+      async (page) => {
+        await expect(page.locator('li.agent')).toHaveCount(5);
+        await expect(page.getByText('OpenCode · whalerein').first()).toBeVisible();
+        await expect(page.getByText('DSH · web · :3080')).toBeVisible();
+        await expect(page.getByText('Codex · Studio Mac')).toBeVisible();
+        await expect(
+          page.getByRole('button', { name: 'Install OpenCode App Server for OpenCode' })
+        ).toBeVisible();
+        await harness.assertSnapshot({
+          page,
+          bucket: 'hub-01-settings',
+          kind: 'screen',
+          component: 'settings',
+          state: 'opencode-mixed',
+          variant: 'desktop_light',
+          testName: 'hub-01-settings/sources/opencode-mixed'
+        });
+      }
+    );
+  });
+
   test('source-row/details-expanded', async (t) => {
     await withWindow(
       t,

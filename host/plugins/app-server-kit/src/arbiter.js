@@ -157,21 +157,19 @@ export function createApprovalArbiter({
     }
   }
 
-  function requestApproval(request, next) {
-    const session = request?.agent?.session
-    if (closed || !session?.id || pending.size >= maxPending) return next()
-    if (request.signal?.aborted) return 'cancelled'
-    const item = buildItem(session, request)
+  // Shared registration for locally created approvals (`requestApproval`) and
+  // externally discovered ones (`hold`): one pending entry, one timer, one
+  // caller-abort subscription and one local-vs-remote race.
+  function registerEntry({ item, request, signal, next, delay }) {
     let resolve
     const promise = new Promise(resolver => { resolve = resolver })
-    const signal = request.signal
     const local = new AbortController()
     // Match the question broker: when the remote decision wins or expires,
     // cancel the downstream local waiter without aborting the native tool.
     const { restore } = combineAndRestore(request, signal, local.signal)
     const entry = { item, resolve, signal, local }
     entry.abort = () => finish(entry, 'cancelled', 'cancelled', null)
-    entry.timer = setTimeout(() => finish(entry, 'expired', 'unavailable', null), ttlMs).unref()
+    entry.timer = setTimeout(() => finish(entry, 'expired', 'unavailable', null), delay).unref()
     signal?.addEventListener('abort', entry.abort, { once: true })
     pending.set(item.approval_id, entry)
     notify(entry, 'asked')
@@ -183,6 +181,77 @@ export function createApprovalArbiter({
       // The remote decision window stays open if no local answerer succeeds.
     }).finally(restore)
     return promise
+  }
+
+  function requestApproval(request, next) {
+    const session = request?.agent?.session
+    if (closed || !session?.id || pending.size >= maxPending) return next()
+    if (request.signal?.aborted) return 'cancelled'
+    return registerEntry({
+      item: buildItem(session, request),
+      request,
+      signal: request.signal,
+      next,
+      delay: ttlMs,
+    })
+  }
+
+  /**
+   * Hold an approval that was discovered outside the local hook (products
+   * whose permission requests arrive on a native event stream). The caller
+   * supplies the product-visible `approval` fields and a local `next` answerer;
+   * the entry then participates in listing, subscriptions, decisions, expiry
+   * and `close` exactly like one created by `requestApproval`.
+   *
+   * @param {object} options
+   * @param {object} options.approval `{approval_id, session_id, tool_name,
+   *   call_id, reason, audit_id?, expires_at_unix_ms?, guard?, version?}`
+   * @param {() => (string | Promise<string>)} options.next local answerer
+   * @param {object} [options.request] carrier whose `signal` is forwarded
+   * @param {AbortSignal} [options.signal] caller abort signal
+   * @returns {Promise<string>} the winning local/remote outcome
+   */
+  function hold({ approval, request, next, signal } = {}) {
+    if (approval === null || typeof approval !== 'object' || Array.isArray(approval)) {
+      throw new TypeError('hold requires an approval object')
+    }
+    if (typeof next !== 'function') throw new TypeError('hold requires a next function')
+    const { approval_id } = approval
+    if (typeof approval_id !== 'string' || approval_id.length === 0) {
+      throw new TypeError('hold requires a non-empty approval_id')
+    }
+    const expiresAt = approval.expires_at_unix_ms
+    if (expiresAt !== undefined && (!Number.isSafeInteger(expiresAt) || expiresAt < 0)) {
+      throw new TypeError('hold requires a non-negative integer expires_at_unix_ms')
+    }
+    // Reusing an ID would overwrite a live entry or shadow a terminal receipt.
+    if (pending.has(approval_id) || recent.has(approval_id)) {
+      throw new Error(`approval_id is already known: ${approval_id}`)
+    }
+    const callerSignal = signal ?? request?.signal
+    if (closed || pending.size >= maxPending) return next()
+    if (callerSignal?.aborted) return 'cancelled'
+    const created = Date.now()
+    const item = {
+      session_id: '',
+      tool_name: '',
+      call_id: '',
+      reason: '',
+      audit_id: undefined,
+      ...approval,
+      approval_id,
+      guard: approval.guard ?? randomId(),
+      version: approval.version ?? 1,
+      created_at_unix_ms: created,
+      expires_at_unix_ms: expiresAt === undefined ? created + ttlMs : expiresAt,
+    }
+    return registerEntry({
+      item,
+      request: request ?? {},
+      signal: callerSignal,
+      next,
+      delay: Math.min(Math.max(0, item.expires_at_unix_ms - created), 2_147_483_647),
+    })
   }
 
   function close() {
@@ -201,6 +270,7 @@ export function createApprovalArbiter({
 
   return {
     requestApproval,
+    hold,
     hasPending,
     close,
     methods: {

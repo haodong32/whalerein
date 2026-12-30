@@ -14,11 +14,13 @@ pub(crate) fn resolve_product_home(spec: &ProductSpec, explicit: Option<&Path>) 
     explicit
         .filter(|path| !path.as_os_str().is_empty())
         .map(Path::to_path_buf)
-        .or_else(|| env_paths(spec.home_envs))
-        .or_else(|| {
-            env_path("HOME")
-                .or_else(|| env_path("USERPROFILE"))
-                .map(|home| home.join(spec.home_dir_name))
+        .or_else(|| match spec.home_resolver {
+            Some(resolve) => resolve(),
+            None => env_paths(spec.home_envs).or_else(|| {
+                env_path("HOME")
+                    .or_else(|| env_path("USERPROFILE"))
+                    .map(|home| home.join(spec.home_dir_name))
+            }),
         })
 }
 

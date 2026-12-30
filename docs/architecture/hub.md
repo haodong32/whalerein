@@ -18,8 +18,10 @@ Build and debug commands live in the
 | `host/adapters/codex` | Codex App Server transport, thread/turn/item mapping, approvals and questions. |
 | `host/adapters/app-server` | Product-agnostic [App Server Protocol v1](../specs/app-server-protocol-v1.md) client: discovery, handshake, fencing, normalized record mapping, health and installation, parameterized by a `ProductSpec`. |
 | `host/adapters/dsh` | Thin `whalerein-hub-dsh` wrapper: the DSH `ProductSpec`, Cordis plugin install/layout and compatibility re-exports. |
+| `host/adapters/opencode` | Thin `whalerein-hub-opencode` wrapper: the OpenCode `ProductSpec`, binary probe, global plugin-file install layout and compatibility re-exports. |
 | `host/adapters/jsonrpc` | Shared bounded line framing and request correlation for the local adapter protocols. |
 | `host/plugins/dsh-app-server` | Cordis bindings, DSH normalization (App Server Protocol v1 history/live records) and the local DSH App Server endpoint. |
+| `host/plugins/opencode-app-server` | Native OpenCode plugin: OpenCode message/part/permission normalization (App Server Protocol v1 history/live records and event-sourced approvals) and the local OpenCode App Server endpoint. |
 | `host/plugins/app-server-kit` | Zero-dependency Node/Bun library shared by every App Server plugin: transport, runtime directory, fencing, idempotency, watches and approval arbitration. |
 | `host/hub/src/adapter.rs` | The only contract between the Host and a product. |
 
@@ -63,20 +65,34 @@ Windows named-pipe pointers) in the product's runtime directory, identifies the
 product, profile and home from `initialize` (which also pins the expected
 `projection`), and multiplexes RPCs, watches, approvals and attachments on one
 connection; closing the connection or failing heartbeat takes the incarnation
-offline as a unit. The DSH plugin normalizes native events into App Server
-Protocol v1 records before they reach this connection, so the adapter relays
-normalized conversation, live and turn-outcome frames rather than interpreting
-native DSH payloads. Hub can install or repair `@whalerein/dsh-app-server` via
-the DSH plugin manager, accepts independent protocol-v1 installations, and
-withholds sharing if a legacy approval plugin conflicts with it. Switching from
-the legacy plugin creates a new durable `profile_id` (and therefore a new logical
-Agent). Codex derives `agent_key` from its durable profile root. Unverified
-profiles report `identity_unstable` locally and cannot be shared. See
-[DSH App Server](dsh-plugin.md#dsh-app-server).
+offline as a unit. The DSH and OpenCode plugins normalize native events into App
+Server Protocol v1 records before they reach this connection, so the adapter
+relays normalized conversation, live and turn-outcome frames rather than
+interpreting native payloads. Hub can install or repair
+`@whalerein/dsh-app-server` via the DSH plugin manager, accepts independent
+protocol-v1 installations, and withholds sharing if a legacy approval plugin
+conflicts with it. Switching from the legacy plugin creates a new durable
+`profile_id` (and therefore a new logical Agent). Codex derives `agent_key` from
+its durable profile root. Unverified profiles report `identity_unstable` locally
+and cannot be shared. See [DSH App Server](dsh-plugin.md#dsh-app-server) and
+[OpenCode App Server](opencode-plugin.md#opencode-app-server).
 
-Agent names are `DSH · <profile>` or `Codex · <display label>`. The Host
-removes control characters, collapses whitespace, limits each display segment
-to 64 characters, and uses `default` for an empty segment. Existing names keep
+OpenCode derives `agent_key` from the canonical workspace directory it serves:
+the OpenCode plugin is installed once into the global OpenCode config directory
+and runs once per directory instance, so each open workspace is its own Agent
+(`OpenCode · <workspace>`). The Hub copies the plugin file during install and
+upgrade (no package manager or profile store), reports that an OpenCode restart
+is required, and declares the product unsupported on Windows in this release.
+The Hub never launches OpenCode: the Agent is online exactly while an OpenCode
+directory instance is running. OpenCode has no native permission inventory, so
+its approvals are event-sourced from the moment the plugin starts and an
+approval raised before that is not recoverable. See
+[OpenCode plugin](opencode-plugin.md#known-limitations).
+
+Agent names are `DSH · <profile>`, `OpenCode · <workspace>` or
+`Codex · <display label>`. The Host removes control characters, collapses
+whitespace, limits each display segment to 64 characters, and uses `default`
+for an empty segment. Existing names keep
 their collision suffix when another Agent is disabled or explicitly forgotten.
 Disabling or restarting retains the Agent ID and established name. An
 explicit owner forget removes the mapping after sharing is disabled.
@@ -745,3 +761,10 @@ the private Host state directory.
 - **Remote alerts are Cloud-only.** Standalone Hosts have no official push
   channel; session-alert detection and owner push registration run only against
   a Cloud account.
+- **The OpenCode product is narrower than DSH.** It has no pending-approval
+  inventory (approvals are event-sourced and a pre-start approval is not
+  recoverable), no queue, steer, questions or attachment transfer, plugin-local
+  model selection, tool cards that settle per message, and no Windows support in
+  this release. Its plugin is installed as one global file and requires an
+  OpenCode restart. See
+  [OpenCode limitations](opencode-plugin.md#known-limitations).

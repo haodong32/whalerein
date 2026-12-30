@@ -12,7 +12,7 @@ and [Hub architecture](architecture/hub.md)).
 | Public HTTPS/WebSocket | TLS 1.3 with the `X25519MLKEM768` group. |
 | Device ↔ Access | Transport token and live host grant. |
 | Host ↔ Access | Per-enrollment transport credential (outbound-only, no inbound listener). |
-| Hub ↔ `@whalerein/dsh-app-server` | Same-user `0700` non-symlink runtime dir, `0600` UDS + `peer_cred` UID check (Windows: Owner-DACL Named Pipe); opt-in loopback TCP requires `0600` bearer token and closes on auth failure. |
+| Hub ↔ App Server plugin (`@whalerein/dsh-app-server`, `@whalerein/opencode-app-server`) | Same-user `0700` non-symlink runtime dir, `0600` UDS + `peer_cred` UID check (DSH on Windows: Owner-DACL Named Pipe; the OpenCode product is Unix-only in this release); opt-in loopback TCP requires `0600` bearer token and closes on auth failure. |
 | Hub ↔ Codex App Server | Same-user `0600` UDS or parent-child `stdio://` pipe. |
 | Local client presence (`OwnerSnapshot`) | Local Hub owner view only; remote snapshots, directory summaries and diagnostics expose counts only. |
 | Client identity seed, token, cache key | Core SecretStore; OS keyring by default. |
