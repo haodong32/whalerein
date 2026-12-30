@@ -77,6 +77,12 @@ pub struct Scenario {
     pub retained_operations: RetainedOperations,
     /// Display metadata for attachment references outside the loaded window.
     pub attachment_descriptors: HashMap<String, AttachmentDescriptor>,
+    /// Write deterministic PNG bytes for attachment downloads.
+    ///
+    /// Only the Debug UI fixture sets this: it lets an XCUITest exercise the
+    /// real inline-image -> lightbox path without a Host. Production scenarios
+    /// never materialize bytes.
+    pub materialize_attachments: bool,
 }
 
 /// One scenario descriptor for shell menus and tests.
@@ -94,6 +100,31 @@ impl AppController {
         let backend = Arc::new(ScenarioBackend::new(scenario.clone()));
         let controller = AppController::with_parts(
             backend,
+            Arc::new(FixedClock::new(scenario.now_unix_ms)),
+            Some(id.to_owned()),
+        );
+        controller.seed(&scenario);
+        Ok(controller)
+    }
+
+    /// Build a scenario controller whose attachment downloads materialize a
+    /// deterministic PNG into a real purgeable cache directory.
+    ///
+    /// Only the Debug UI fixture uses this: it lets an XCUITest drive the
+    /// production inline-image -> lightbox path without a Host. Production
+    /// controllers never receive a scenario attachment directory.
+    pub fn for_scenario_with_attachment_cache(
+        id: &str,
+        attachment_cache_dir: Option<std::path::PathBuf>,
+    ) -> AppResult<Self> {
+        let scenario =
+            scenario_by_id(id).ok_or_else(|| AppError::new(ErrorCode::UnknownScenario))?;
+        let mut backend = ScenarioBackend::new(scenario.clone());
+        if let Some(dir) = attachment_cache_dir {
+            backend = backend.with_attachment_cache_dir(dir);
+        }
+        let controller = AppController::with_parts(
+            Arc::new(backend),
             Arc::new(FixedClock::new(scenario.now_unix_ms)),
             Some(id.to_owned()),
         );

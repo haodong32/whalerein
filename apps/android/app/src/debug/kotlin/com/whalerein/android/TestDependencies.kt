@@ -62,6 +62,7 @@ import com.whalerein.android.state.conversation.PendingListResult
 import com.whalerein.android.state.conversation.QueueMutation
 import com.whalerein.android.state.conversation.QueueSnapshot
 import com.whalerein.android.state.conversation.RecoveryRequest
+import com.whalerein.android.state.conversation.RenderedAttachment
 import com.whalerein.android.state.conversation.RecoveryResult
 import com.whalerein.android.state.conversation.ReplyRequest
 import com.whalerein.android.state.conversation.ReplyResult
@@ -712,6 +713,13 @@ private class LegacyConversationController(
     override fun consumeAnnouncement() = model.consumeAnnouncement()
 
     override fun loadExact(messageId: String) = model.loadExact(messageId)
+
+    // The deterministic fixture graph has no Core-owned attachment cache.
+    override fun ensureAttachmentCached(attachment: RenderedAttachment, manual: Boolean) = Unit
+
+    override fun cancelAttachmentDownload(attachment: RenderedAttachment) = Unit
+
+    override fun cancelQueuedAutoAttachment(attachment: RenderedAttachment) = Unit
 }
 
 /** Fixture-only adapter over the legacy model/queue tools screen model. */

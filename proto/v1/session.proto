@@ -651,6 +651,15 @@ message AttachmentContent {
   // Opaque Source occurrence reference scoped to the committed session. It
   // never carries bytes; a read requires the attachment query family.
   string attachment_ref = 5;
+  // Host-derived stable content cache key. Equal media stored under the same
+  // session maps to the same key across history reads and Host restarts, so a
+  // client can reuse a verified local copy instead of re-downloading it. It is
+  // an opaque digest and never an authorization token or a Host path.
+  string cache_key = 6;
+  // Optional intrinsic image size in pixels. Zero means the Source did not
+  // declare it; clients then keep a fixed placeholder aspect ratio.
+  uint32 width = 7;
+  uint32 height = 8;
 }
 message ContentBlock {
   string block_id = 1;

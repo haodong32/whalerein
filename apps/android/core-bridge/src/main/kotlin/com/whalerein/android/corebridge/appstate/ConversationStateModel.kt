@@ -7,6 +7,9 @@
 
 package com.whalerein.android.corebridge.appstate
 
+import com.whalerein.android.state.attachments.AttachmentCaching
+import com.whalerein.android.state.attachments.AttachmentScope
+import com.whalerein.android.state.attachments.CachedAttachment
 import com.whalerein.android.state.conversation.AttemptRef
 import com.whalerein.android.state.conversation.CommittedMessageItem
 import com.whalerein.android.state.conversation.ConversationItem
@@ -30,6 +33,7 @@ import com.whalerein.android.state.conversation.PendingItem
 import com.whalerein.android.state.conversation.PendingQueueItem
 import com.whalerein.android.state.conversation.PendingApproval
 import com.whalerein.android.state.conversation.PreviewBlock
+import com.whalerein.android.state.conversation.RenderedAttachment
 import com.whalerein.android.state.conversation.Question
 import com.whalerein.android.state.conversation.QuestionBatch
 import com.whalerein.android.state.conversation.QuestionKind
@@ -51,6 +55,7 @@ import com.whalerein.android.state.core.SendId
 import com.whalerein.android.state.core.SessionRef
 import com.whalerein.android.corebridge.ports.toAppSessionRef
 import com.whalerein.android.corebridge.ports.toCoreFailure
+import com.whalerein.android.corebridge.ports.toCachedAttachment
 import com.whalerein.android.corebridge.ports.toGuard
 import com.whalerein.android.corebridge.ports.toStableCoreFailure
 import androidx.lifecycle.ViewModel
@@ -64,16 +69,20 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.launch
 import com.whalerein.android.corebridge.AppAction
+import com.whalerein.android.corebridge.AttachmentTransfer
+import com.whalerein.android.corebridge.AttachmentsSnapshot
 import com.whalerein.android.corebridge.AppCommandStatus
 import com.whalerein.android.corebridge.AppDeliveryChoice
 import com.whalerein.android.corebridge.AppQuestionBatchView
 import com.whalerein.android.corebridge.AppQuestionFreshness
 import com.whalerein.android.corebridge.AppQuestionsView
 import com.whalerein.android.corebridge.ApprovalItem
+import com.whalerein.android.corebridge.SessionRef as AppSessionRef
 import com.whalerein.android.corebridge.BlockPayload
 import com.whalerein.android.corebridge.ConversationSnapshot
 import com.whalerein.android.corebridge.ItemRole
@@ -82,6 +91,7 @@ import com.whalerein.android.corebridge.PreviewKind
 import com.whalerein.android.corebridge.QueueItemAction
 import com.whalerein.android.corebridge.QueueItemView
 import com.whalerein.android.corebridge.TimelineItem
+import com.whalerein.android.corebridge.ToolAttachment as AppToolAttachment
 import com.whalerein.android.corebridge.ToolRunState
 import com.whalerein.android.corebridge.WaitPhase
 
@@ -95,6 +105,8 @@ import com.whalerein.android.corebridge.WaitPhase
 class ConversationStateModel(
     private val controller: AppControllerBridge,
     drafts: DraftPort? = null,
+    /** Core attachment-cache intents; null in adapters without Core. */
+    private val attachmentCaching: AttachmentCaching? = null,
 ) : ViewModel(), ConversationController {
     private val _state = MutableStateFlow(ConversationUiState())
     override val state: StateFlow<ConversationUiState> = _state.asStateFlow()
@@ -130,6 +142,9 @@ class ConversationStateModel(
             }
         }
         scope.launch {
+            controller.attachments.filterNotNull().collect(::publishAttachmentTransfers)
+        }
+        scope.launch {
             controller.live.collect { delta -> applyDelta(delta) }
         }
     }
@@ -156,6 +171,7 @@ class ConversationStateModel(
             session = session,
             status = ConversationStatus.Loading,
         )
+        controller.attachments.value?.let(::publishAttachmentTransfers)
         claimDraft(session)
         syncWatch(session)
     }
@@ -539,12 +555,22 @@ class ConversationStateModel(
             live.reset()
         }
         resolveSubmittedDraft(snapshot)
+        val toolAttachments = collectToolAttachments(snapshot)
         val items = buildList {
             snapshot.timeline.forEach { add(committedItem(it)) }
             live.previewItems().forEach { add(it) }
-            live.toolItems().forEach { add(it) }
+            live.toolItems().forEach { item ->
+                val activity = (item as ToolActivityItem).activity
+                add(
+                    ToolActivityItem(
+                        activity.copy(
+                            attachments = toolAttachments[activity.callId].orEmpty(),
+                        ),
+                    ),
+                )
+            }
         }
-        _state.value = ConversationUiState(
+        val next = ConversationUiState(
             session = session,
             status = if (snapshot.history.cached &&
                 snapshot.status == com.whalerein.android.corebridge.LoadStatus.READY
@@ -574,6 +600,62 @@ class ConversationStateModel(
             pendingQueue = snapshot.queue?.items?.map(::queueItem) ?: emptyList(),
             watch = watchState(snapshot),
         )
+        // The attachment store publishes on its own revision; keep the newest
+        // projection instead of overwriting it with the value read above.
+        _state.update { current -> next.copy(attachmentTransfers = current.attachmentTransfers) }
+    }
+
+    /**
+     * Project Core's attachment transfer snapshot for the open session.
+     *
+     * Keys are Core's stable content identities, so one cached content key can
+     * back several occurrence references without a second lookup table.
+     */
+    private fun publishAttachmentTransfers(snapshot: AttachmentsSnapshot) {
+        val session = scoped ?: return
+        val projected = projectAttachmentTransfers(session.toAppSessionRef(), snapshot.transfers)
+        _state.update { current -> current.copy(attachmentTransfers = projected) }
+    }
+
+    private fun attachmentScope(
+        session: SessionRef,
+        attachment: RenderedAttachment,
+    ): AttachmentScope = AttachmentScope(
+        instanceId = session.host.instance,
+        session = session,
+        attachmentId = attachment.attachmentId,
+        cacheKey = attachment.cacheKey,
+        mediaType = attachment.mediaType,
+        displayName = attachment.name.orEmpty(),
+        sizeBytes = attachment.size,
+    )
+
+    override fun ensureAttachmentCached(attachment: RenderedAttachment, manual: Boolean) {
+        val session = scoped ?: return
+        val caching = attachmentCaching ?: return
+        val target = attachmentScope(session, attachment)
+        scope.launch { runCatching { caching.ensureCached(target, manual) } }
+    }
+
+    override fun cancelAttachmentDownload(attachment: RenderedAttachment) {
+        val session = scoped ?: return
+        scope.launch {
+            runCatching {
+                controller.dispatch(
+                    AppAction.CancelAttachment(
+                        session = session.toAppSessionRef(),
+                        attachmentRef = attachment.attachmentId,
+                    ),
+                )
+            }
+        }
+    }
+
+    override fun cancelQueuedAutoAttachment(attachment: RenderedAttachment) {
+        val session = scoped ?: return
+        val caching = attachmentCaching ?: return
+        val target = attachmentScope(session, attachment)
+        scope.launch { runCatching { caching.cancelQueuedAuto(target) } }
     }
 
     /**
@@ -733,6 +815,57 @@ class ConversationStateModel(
         return if (items.isEmpty()) PendingEntryUiState.CurrentEmpty else PendingEntryUiState.Current(items)
     }
 
+    /** Flat field projection of one attachment block; see `MessageBlock.FIELD_*`. */
+    private fun attachmentFields(payload: BlockPayload.Attachment): Map<String, String> =
+        buildMap {
+            put(MessageBlock.FIELD_ATTACHMENT_ID, payload.reference)
+            put(MessageBlock.FIELD_ATTACHMENT_NAME, payload.name)
+            put(MessageBlock.FIELD_ATTACHMENT_AVAILABLE, payload.available.toString())
+            put(MessageBlock.FIELD_ATTACHMENT_MEDIA_TYPE, payload.mediaType)
+            put(MessageBlock.FIELD_ATTACHMENT_SIZE, payload.size.toString())
+            put(MessageBlock.FIELD_ATTACHMENT_CACHE_KEY, payload.cacheKey)
+            put(MessageBlock.FIELD_ATTACHMENT_WIDTH, payload.width.toString())
+            put(MessageBlock.FIELD_ATTACHMENT_HEIGHT, payload.height.toString())
+            payload.localPath?.let { put(MessageBlock.FIELD_ATTACHMENT_LOCAL_PATH, it) }
+        }
+
+    /** Flat field projection of one tool result and its attachment parts. */
+    private fun toolFields(payload: BlockPayload.Tool): Map<String, String> = buildMap {
+        put(MessageBlock.FIELD_CALL_ID, payload.callId)
+        put(MessageBlock.FIELD_TITLE, payload.name)
+        if (payload.attachments.isEmpty()) return@buildMap
+        put(MessageBlock.FIELD_TOOL_ATTACHMENT_COUNT, payload.attachments.size.toString())
+        payload.attachments.forEachIndexed { index, attachment ->
+            fun field(name: String, value: String) {
+                put(MessageBlock.toolAttachmentField(index, name), value)
+            }
+            field(MessageBlock.FIELD_ATTACHMENT_ID, attachment.reference)
+            field(MessageBlock.FIELD_ATTACHMENT_NAME, attachment.name)
+            field(MessageBlock.FIELD_ATTACHMENT_AVAILABLE, attachment.available.toString())
+            field(MessageBlock.FIELD_ATTACHMENT_MEDIA_TYPE, attachment.mediaType)
+            field(MessageBlock.FIELD_ATTACHMENT_SIZE, attachment.size.toString())
+            field(MessageBlock.FIELD_ATTACHMENT_CACHE_KEY, attachment.cacheKey)
+            field(MessageBlock.FIELD_ATTACHMENT_WIDTH, attachment.width.toString())
+            field(MessageBlock.FIELD_ATTACHMENT_HEIGHT, attachment.height.toString())
+            attachment.localPath?.let {
+                field(MessageBlock.FIELD_ATTACHMENT_LOCAL_PATH, it)
+            }
+        }
+    }
+
+    /** Tool-result attachment parts by canonical call id, for live tool cards. */
+    private fun collectToolAttachments(
+        snapshot: ConversationSnapshot,
+    ): Map<String, List<RenderedAttachment>> = buildMap {
+        snapshot.timeline.forEach { item ->
+            item.blocks.forEach { block ->
+                val payload = block.payload as? BlockPayload.Tool ?: return@forEach
+                if (payload.attachments.isEmpty()) return@forEach
+                put(payload.callId, payload.attachments.map { it.toRenderedAttachment() })
+            }
+        }
+    }
+
     private fun committedItem(item: TimelineItem): ConversationItem = CommittedMessageItem(
         Message(
             messageId = item.itemId,
@@ -756,10 +889,7 @@ class ConversationStateModel(
                         blockId = block.blockId,
                         kind = MessageBlockKind.Tool,
                         text = payload.summary.orEmpty(),
-                        fields = buildMap {
-                            put(MessageBlock.FIELD_CALL_ID, payload.callId)
-                            put(MessageBlock.FIELD_TITLE, payload.name)
-                        },
+                        fields = toolFields(payload),
                     )
 
                     is BlockPayload.Notice -> MessageBlock(
@@ -773,11 +903,7 @@ class ConversationStateModel(
                         blockId = block.blockId,
                         kind = MessageBlockKind.Attachment,
                         text = payload.name,
-                        fields = buildMap {
-                            put(MessageBlock.FIELD_ATTACHMENT_ID, payload.reference)
-                            put(MessageBlock.FIELD_ATTACHMENT_NAME, payload.name)
-                            put(MessageBlock.FIELD_ATTACHMENT_AVAILABLE, payload.available.toString())
-                        },
+                        fields = attachmentFields(payload),
                     )
 
                 }
@@ -1009,4 +1135,29 @@ private data class PreviewValue(
     val kind: PreviewKind,
     val text: String,
     val order: Long,
+)
+
+/** Project Core's attachment transfers for one session onto stable content keys. */
+internal fun projectAttachmentTransfers(
+    session: AppSessionRef,
+    transfers: List<AttachmentTransfer>,
+): Map<String, CachedAttachment> = buildMap {
+    transfers.forEach { transfer ->
+        if (transfer.session != session) return@forEach
+        val cached = transfer.toCachedAttachment()
+        put(cached.transferKey, cached)
+    }
+}
+
+/** Bridge mapping for one tool-result attachment part. */
+private fun AppToolAttachment.toRenderedAttachment(): RenderedAttachment = RenderedAttachment(
+    attachmentId = reference,
+    name = name,
+    available = available,
+    cacheKey = cacheKey,
+    width = width.toInt(),
+    height = height.toInt(),
+    localPath = localPath,
+    mediaType = mediaType,
+    size = size.toLong(),
 )

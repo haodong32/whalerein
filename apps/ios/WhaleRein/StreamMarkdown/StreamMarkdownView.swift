@@ -187,7 +187,18 @@ private struct MarkdownBlockView: View {
     var body: some View {
         switch block.kind {
         case .paragraph(let inlines):
-            StreamMarkdownInlineTextView(inlines: inlines, context: context, font: context.theme.bodyFont)
+            if let chips = MarkdownImageChipPresentation.chips(
+                for: inlines,
+                copy: context.configuration.copy
+            ) {
+                MarkdownImageChipRow(
+                    chips: chips,
+                    theme: context.theme,
+                    onOpenLink: context.configuration.onOpenLink
+                )
+            } else {
+                StreamMarkdownInlineTextView(inlines: inlines, context: context, font: context.theme.bodyFont)
+            }
         case .heading(let level, let inlines):
             StreamMarkdownInlineTextView(inlines: inlines, context: context, font: context.theme.font(forHeading: level))
                 .accessibilityAddTraits(.isHeader)

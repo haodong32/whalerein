@@ -51,6 +51,9 @@ struct Scenario: Identifiable, Equatable, Sendable {
         }
     }
 
+    /// Debug UI fixture id whose attachment downloads materialize real PNGs.
+    static let uiInlineImagesID = "conversation.inline-images"
+
     let id: String
     let category: Category
     let title: String

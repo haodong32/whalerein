@@ -2,6 +2,7 @@
 
 use super::catalog::*;
 use super::*;
+use crate::app_state::backend::CachedAttachment;
 
 pub struct ScenarioBackend {
     scenario: Scenario,
@@ -37,6 +38,13 @@ pub struct ScenarioBackend {
     push_sync_attempts: std::sync::atomic::AtomicUsize,
     /// Number of cleanup requests the controller issued.
     push_cleanups: std::sync::atomic::AtomicUsize,
+    /// Scripted attachment cache directory, so attachment-policy tests exercise
+    /// the same persistence hooks as the live backend.
+    attachment_cache_dir: Mutex<Option<std::path::PathBuf>>,
+    /// Scripted persistent attachment rows.
+    cached_attachments: Mutex<Vec<crate::app_state::backend::CachedAttachment>>,
+    /// Number of identity resets that swept the scripted attachment cache.
+    attachment_cache_clears: std::sync::atomic::AtomicUsize,
 }
 
 /// Optional scripted behavior layered on the deterministic scenario data.
@@ -188,7 +196,30 @@ impl ScenarioBackend {
             push: Mutex::new(PushSnapshot::default()),
             push_sync_attempts: std::sync::atomic::AtomicUsize::new(0),
             push_cleanups: std::sync::atomic::AtomicUsize::new(0),
+            attachment_cache_dir: Mutex::new(None),
+            cached_attachments: Mutex::new(Vec::new()),
+            attachment_cache_clears: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    /// Give this scenario a scripted attachment cache directory.
+    pub fn with_attachment_cache_dir(self, dir: std::path::PathBuf) -> Self {
+        *self.attachment_cache_dir.lock().expect("cache dir") = Some(dir);
+        self
+    }
+
+    /// Scripted persistent attachment rows, for assertions about persistence.
+    pub fn cached_attachment_rows(&self) -> Vec<crate::app_state::backend::CachedAttachment> {
+        self.cached_attachments
+            .lock()
+            .expect("cached attachments")
+            .clone()
+    }
+
+    /// Number of identity resets that swept the scripted cache.
+    pub fn attachment_cache_clears(&self) -> usize {
+        self.attachment_cache_clears
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn connection_state(&self) -> crate::api::ConnectionState {
@@ -1082,6 +1113,62 @@ impl CoreBackend for ScenarioBackend {
             .attachment_descriptor(reference)
             .ok_or_else(|| CoreError::NotFound("attachment occurrence is unavailable".into()));
         Box::pin(async move { descriptor })
+    }
+
+    fn attachment_cache_dir(&self) -> Option<std::path::PathBuf> {
+        self.attachment_cache_dir.lock().expect("cache dir").clone()
+    }
+
+    fn cached_attachments(&self) -> CoreResult<Vec<CachedAttachment>> {
+        Ok(self
+            .cached_attachments
+            .lock()
+            .expect("cached attachments")
+            .clone())
+    }
+
+    fn record_cached_attachment(&self, record: &CachedAttachment) -> CoreResult<()> {
+        let mut rows = self.cached_attachments.lock().expect("cached attachments");
+        rows.retain(|row| row.session != record.session || row.cache_key != record.cache_key);
+        rows.push(record.clone());
+        Ok(())
+    }
+
+    fn touch_cached_attachment(&self, key: &SessionKey, cache_key: &str) -> CoreResult<()> {
+        let mut rows = self.cached_attachments.lock().expect("cached attachments");
+        if let Some(row) = rows
+            .iter_mut()
+            .find(|row| &row.session == key && row.cache_key == cache_key)
+        {
+            row.last_accessed_unix_ms = crate::util::now_unix_ms();
+        }
+        Ok(())
+    }
+
+    fn forget_cached_attachment(&self, key: &SessionKey, cache_key: &str) -> CoreResult<()> {
+        self.cached_attachments
+            .lock()
+            .expect("cached attachments")
+            .retain(|row| !(&row.session == key && row.cache_key == cache_key));
+        Ok(())
+    }
+
+    fn clear_cached_attachments_for_hosts(&self, hosts: &[String]) -> CoreResult<()> {
+        self.cached_attachments
+            .lock()
+            .expect("cached attachments")
+            .retain(|row| !hosts.contains(&row.session.host_id));
+        Ok(())
+    }
+
+    fn clear_cached_attachments(&self) -> CoreResult<()> {
+        self.cached_attachments
+            .lock()
+            .expect("cached attachments")
+            .clear();
+        self.attachment_cache_clears
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
     }
 
     fn load_retained_operations(&self) -> BoxFuture<'_, CoreResult<RetainedOperations>> {
@@ -2078,13 +2165,19 @@ impl CoreBackend for ScenarioBackend {
         _cancellation: Cancellation,
     ) -> BoxFuture<'_, CoreResult<DownloadOutcome>> {
         Box::pin(async move {
+            let materialize = self.scenario.materialize_attachments;
+            let bytes = if materialize {
+                super::catalog::scenario_png_bytes().len() as u64
+            } else {
+                5
+            };
             let _ = progress.send(DownloadProgress {
                 received: 0,
-                total: 5,
+                total: bytes,
             });
             let _ = progress.send(DownloadProgress {
-                received: 5,
-                total: 5,
+                received: bytes,
+                total: bytes,
             });
             let name = request
                 .file_name
@@ -2094,12 +2187,20 @@ impl CoreBackend for ScenarioBackend {
                 .join(&name)
                 .to_string_lossy()
                 .into_owned();
+            if materialize {
+                // The Debug UI fixture writes a deterministic PNG so the real
+                // inline-image -> lightbox path can run without a Host.
+                if let Some(parent) = std::path::Path::new(&path).parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(&path, super::catalog::scenario_png_bytes());
+            }
             Ok(DownloadOutcome {
                 path: path.into(),
                 name,
-                bytes: 5,
+                bytes,
                 sha256: "sha".to_owned(),
-                media_type: "application/octet-stream".to_owned(),
+                media_type: "image/png".to_owned(),
                 verified: true,
             })
         })

@@ -39,6 +39,19 @@
     <string name="conversation_attachment_available">Available</string>
     <string name="conversation_attachment_unavailable">Unavailable</string>
     <string name="conversation_attachment_save">Save</string>
+    <string name="conversation_attachment_image_loading">Loading image</string>
+    <string name="conversation_attachment_image_cancel">Cancel download</string>
+    <string name="conversation_attachment_image_download">Download %1$s</string>
+    <string name="conversation_attachment_image_retry">Retry download</string>
+    <string name="conversation_attachment_image_unavailable">Image unavailable</string>
+    <string name="conversation_attachment_image_open">Open image %1$s</string>
+    <string name="conversation_attachment_gallery_overflow">+%1$d</string>
+    <string name="conversation_attachment_gallery_open">Open image gallery</string>
+    <string name="conversation_attachment_viewer_close">Close</string>
+    <string name="conversation_attachment_viewer_save">Save</string>
+    <string name="conversation_attachment_viewer_page">%1$d / %2$d</string>
+    <string name="conversation_attachment_viewer_zoom">Pinch or double-tap to zoom</string>
+    <string name="conversation_tool_attachments">Attachments</string>
     <string name="conversation_tool_expand">Show full output</string>
     <string name="conversation_tool_collapse">Hide full output</string>
 

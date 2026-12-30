@@ -17,7 +17,14 @@ final class ImagePipeline: @unchecked Sendable {
     static let shared = ImagePipeline()
 
     private static let countLimit = 256
-    private static let costLimit = 24 * 1024 * 1024
+    /// Decoded-byte budget shared by thumbnails, inline images and the
+    /// full-screen viewer. 48 MiB holds a lightbox page plus the visible inline
+    /// rows without letting a long transcript pin every bitmap.
+    private static let costLimit = 48 * 1024 * 1024
+    /// Hard cap for a full-screen decode. The viewer may ask for fewer pixels
+    /// but never more, so a large attachment cannot allocate an unbounded
+    /// bitmap.
+    static let fullImageMaxPixel = 4_096
 
     /// One decode shared by every caller that asked for the same key. A class so
     /// the owning caller can prove the table still stores *this* decode before
@@ -54,6 +61,10 @@ final class ImagePipeline: @unchecked Sendable {
     /// never re-enter the cache.
     private var generation = 0
     private var inFlight: [String: DecodeJob] = [:]
+    /// Maps `<path>|<maxPixel>` to the identity-qualified cache key of a
+    /// decoded bitmap, so `cachedImage` can answer without stat-ing the file.
+    /// Written only when a decode commits a bitmap and cleared by `purge()`.
+    private var identityIndex: [String: String] = [:]
     private var startedDecodes = 0
     private var joinedDecodes = 0
     private let decodeQueue = DispatchQueue(
@@ -99,6 +110,7 @@ final class ImagePipeline: @unchecked Sendable {
             generation += 1
             let tasks = inFlight.values.map(\.task)
             inFlight.removeAll()
+            identityIndex.removeAll()
             cache.removeAllObjects()
             return tasks
         }
@@ -115,6 +127,52 @@ final class ImagePipeline: @unchecked Sendable {
     func displayImage(at url: URL, fitting pointSize: CGFloat, scale: CGFloat) async -> UIImage? {
         let maxPixel = Self.maxPixel(pointSize: pointSize, scale: scale)
         guard maxPixel >= 1 else { return nil }
+        return await image(at: url, maxPixel: maxPixel)
+    }
+
+    /// Returns a full-screen bitmap whose longest side is at most `maxPixel`.
+    ///
+    /// The viewer needs more pixels than a transcript thumbnail but must stay
+    /// bounded: `maxPixel` is clamped to `fullImageMaxPixel`. The decode shares
+    /// the same single-flight table, identity generation and purge fence as
+    /// `displayImage`, and the bitmap is billed against the same decoded-byte
+    /// budget.
+    func fullImage(at url: URL, maxPixel: Int = ImagePipeline.fullImageMaxPixel) async -> UIImage? {
+        await image(at: url, maxPixel: Self.fullPixelBudget(for: maxPixel))
+    }
+
+    /// Synchronous, memory-only lookup for an already-decoded bitmap.
+    ///
+    /// This performs no filesystem access: a previously decoded entry is
+    /// resolved through the identity index instead of stat-ing the file, so a
+    /// scrolling view can paint a decoded image in the same frame without
+    /// blocking on I/O. A miss means the caller must fall back to the async
+    /// `displayImage`/`fullImage` entry point.
+    func cachedImage(at url: URL, fitting pointSize: CGFloat, scale: CGFloat) -> UIImage? {
+        let maxPixel = Self.maxPixel(pointSize: pointSize, scale: scale)
+        guard maxPixel >= 1 else { return nil }
+        let identity = Self.identityKey(url: url, maxPixel: maxPixel)
+        let key: String? = lock.withLock { identityIndex[identity] }
+        guard let key else { return nil }
+        return cache.object(forKey: key as NSString)
+    }
+
+    /// Synchronous, memory-only lookup for a full-screen bitmap.
+    ///
+    /// The viewer asks for the bitmap it already decoded inline (or a previous
+    /// visit decoded), so opening the viewer paints the first frame instead of
+    /// flashing a spinner on top of an image the app already holds.
+    func cachedFullImage(at url: URL, maxPixel: Int = ImagePipeline.fullImageMaxPixel) -> UIImage? {
+        let budget = Self.fullPixelBudget(for: maxPixel)
+        guard budget >= 1 else { return nil }
+        let identity = Self.identityKey(url: url, maxPixel: budget)
+        let key: String? = lock.withLock { identityIndex[identity] }
+        guard let key else { return nil }
+        return cache.object(forKey: key as NSString)
+    }
+
+    /// Shared decode/cache path used by every async entry point.
+    private func image(at url: URL, maxPixel: Int) async -> UIImage? {
         let key = Self.cacheKey(url: url, maxPixel: maxPixel)
         if let cached = cache.object(forKey: key as NSString) {
             return cached
@@ -168,6 +226,7 @@ final class ImagePipeline: @unchecked Sendable {
                 }
                 guard ticket.isOwner, let decoded else { return true }
                 cache.setObject(decoded, forKey: key as NSString, cost: Self.cost(of: decoded))
+                identityIndex[Self.identityKey(url: url, maxPixel: maxPixel)] = key
                 return true
             }
             return identityStillCurrent ? decoded : nil
@@ -208,8 +267,17 @@ final class ImagePipeline: @unchecked Sendable {
         downsample(url: url, maxPixel: maxPixel)
     }
 
+    /// The bounded pixel budget a full-size decode may actually use.
+    static func fullPixelBudget(for maxPixel: Int) -> Int {
+        min(max(maxPixel, 1), fullImageMaxPixel)
+    }
+
     private static func maxPixel(pointSize: CGFloat, scale: CGFloat) -> Int {
         Int((pointSize * max(scale, 1)).rounded(.up))
+    }
+
+    private static func identityKey(url: URL, maxPixel: Int) -> String {
+        "\(url.path)|\(maxPixel)"
     }
 
     private static func downsample(url: URL, maxPixel: Int) -> UIImage? {

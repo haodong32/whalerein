@@ -1194,6 +1194,27 @@
           "number": 5,
           "repeated": false,
           "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "cacheKey",
+          "name": "cache_key",
+          "number": 6,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "width",
+          "name": "width",
+          "number": 7,
+          "repeated": false,
+          "type": "TYPE_UINT32"
+        },
+        {
+          "json_name": "height",
+          "name": "height",
+          "number": 8,
+          "repeated": false,
+          "type": "TYPE_UINT32"
         }
       ]
     },

@@ -96,6 +96,48 @@ extension AppStateBridge {
         attachments?.transfers.first(where: { $0.session == session && $0.attachmentRef == ref })
     }
 
+    /// Look a transfer up by the stable Host content key. Inline images address
+    /// transfers this way because one content key can back several occurrences.
+    func attachmentTransfer(for session: SessionRef, cacheKey: String) -> AttachmentTransfer? {
+        guard !cacheKey.isEmpty else { return nil }
+        return attachments?.transfers.first {
+            $0.session == session && $0.cacheKey == cacheKey
+        }
+    }
+
+    /// Idempotent prefetch/ensure for one inline attachment. Core applies the
+    /// network-tier budget for automatic requests and no-ops for cached bytes.
+    func ensureAttachmentCached(
+        session: SessionRef,
+        attachmentRef: String,
+        cacheKey: String,
+        mediaType: String,
+        name: String,
+        size: UInt64,
+        networkTier: NetworkTier,
+        manual: Bool
+    ) {
+        dispatchIgnoringFailure(.ensureAttachmentCached(
+            session: session,
+            cacheKey: cacheKey,
+            attachmentRef: attachmentRef,
+            mediaType: mediaType,
+            name: name,
+            size: size,
+            networkTier: networkTier,
+            manual: manual
+        ))
+    }
+
+    /// Drop a queued automatic prefetch after the image left the viewport.
+    func cancelQueuedAutoAttachment(session: SessionRef, cacheKey: String) {
+        guard !cacheKey.isEmpty else { return }
+        dispatchIgnoringFailure(.cancelQueuedAutoAttachment(
+            session: session,
+            cacheKey: cacheKey
+        ))
+    }
+
     func toggleBlockExpansion(_ blockId: String) {
         if expandedBlockIds.contains(blockId) {
             expandedBlockIds.remove(blockId)

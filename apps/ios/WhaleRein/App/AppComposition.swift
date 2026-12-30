@@ -65,7 +65,10 @@ enum AppComposition {
         do {
             let bridge = try await AppStateBridge.open(
                 configPath: instance.configPath,
-                diagnosticSink: diagnosticSink
+                diagnosticSink: diagnosticSink,
+                attachmentCacheDir: try AppStorageLocations.prepareAttachmentCacheDirectory(
+                    instanceId: instance.id
+                )
             ) {
                 if let fileSecrets {
                     return try FileSecretStore(directory: fileSecrets)
@@ -93,7 +96,16 @@ enum AppComposition {
     /// different scenario, which used to hide a broken scenario id behind a
     /// fake `conversation.idle-ready` conversation.
     static func makeScenarioBridge(for scenario: Scenario) -> AppStateBridge? {
-        try? AppStateBridge.scenario(scenario.id)
+        if scenario.id == Scenario.uiInlineImagesID,
+           let directory = try? AppStorageLocations.prepareAttachmentCacheDirectory(
+               instanceId: Scenario.uiInlineImagesID
+           ) {
+            return try? AppStateBridge.scenario(
+                scenario.id,
+                attachmentCacheDirectory: directory
+            )
+        }
+        return try? AppStateBridge.scenario(scenario.id)
     }
     #endif
 }

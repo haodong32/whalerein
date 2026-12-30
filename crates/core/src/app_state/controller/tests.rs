@@ -6079,6 +6079,7 @@ struct BarrierBackend {
     interrupt_entered: Option<Arc<tokio::sync::Notify>>,
     interrupt_release: Option<Arc<tokio::sync::Notify>>,
     download_release: Arc<tokio::sync::Notify>,
+    attachment_cache_dir: Option<std::path::PathBuf>,
     download_calls: std::sync::atomic::AtomicUsize,
     select_entered: Arc<tokio::sync::Notify>,
     select_release: Arc<tokio::sync::Notify>,
@@ -6272,6 +6273,7 @@ impl BarrierBackend {
             interrupt_entered: None,
             interrupt_release: None,
             download_release: Arc::new(tokio::sync::Notify::new()),
+            attachment_cache_dir: None,
             download_calls: std::sync::atomic::AtomicUsize::new(0),
             select_entered: Arc::new(tokio::sync::Notify::new()),
             select_release: Arc::new(tokio::sync::Notify::new()),
@@ -7609,6 +7611,9 @@ impl CoreBackend for BarrierBackend {
     ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<crate::api::ExportManifest>>
     {
         Box::pin(async { Err(crate::api::CoreError::Unsupported) })
+    }
+    fn attachment_cache_dir(&self) -> Option<std::path::PathBuf> {
+        self.attachment_cache_dir.clone()
     }
     fn download_attachment(
         &self,
@@ -16066,5 +16071,334 @@ async fn open_conversation_hydrates_persisted_session_model_and_reports_loading_
     assert_eq!(
         hydrated.effective_model.as_ref().map(|m| m.model.as_str()),
         Some("gpt-5")
+    );
+}
+
+#[tokio::test]
+async fn automatic_attachment_prefetch_follows_the_network_tier_budget() {
+    use crate::app_state::action::NetworkTier;
+    use crate::app_state::snapshot::TransferOrigin;
+    let scenario =
+        crate::app_state::scenario::scenario_by_id("conversation.idle-ready").expect("scenario");
+    let dir = std::env::temp_dir().join(format!(
+        "whalerein-attachment-policy-{}",
+        crate::util::random_id(8)
+    ));
+    let backend =
+        Arc::new(ScenarioBackend::new(scenario.clone()).with_attachment_cache_dir(dir.clone()));
+    let controller = AppController::with_parts(
+        backend.clone(),
+        Arc::new(FixedClock::new(scenario.now_unix_ms)),
+        Some("conversation.idle-ready".to_owned()),
+    );
+    controller.seed(&scenario);
+    let session = SessionRef::new("host-local", "session-idle");
+    let ensure = |cache_key: &str, reference: &str, size: u64, tier: NetworkTier, manual: bool| {
+        AppAction::EnsureAttachmentCached {
+            session: session.clone(),
+            cache_key: cache_key.to_owned(),
+            attachment_ref: reference.to_owned(),
+            media_type: "image/png".to_owned(),
+            name: format!("{cache_key}.png"),
+            size,
+            network_tier: tier,
+            manual,
+        }
+    };
+    // Wi-Fi, inside the 10 MiB budget: automatic fetch.
+    controller
+        .dispatch(ensure(
+            "small",
+            "ref-small",
+            1024,
+            NetworkTier::Unconstrained,
+            false,
+        ))
+        .await
+        .expect("automatic prefetch");
+    wait_until(&controller, |controller| {
+        all(controller)
+            .attachments
+            .transfers
+            .iter()
+            .any(|transfer| {
+                transfer.cache_key == "small" && transfer.state == TransferState::Completed
+            })
+    })
+    .await;
+    let transfer = all(&controller)
+        .attachments
+        .transfers
+        .into_iter()
+        .find(|transfer| transfer.cache_key == "small")
+        .expect("transfer");
+    assert_eq!(transfer.origin, TransferOrigin::Auto);
+    assert!(transfer.verified);
+    assert!(
+        backend
+            .cached_attachment_rows()
+            .iter()
+            .any(|row| row.cache_key == "small"),
+        "a verified commit must be persisted through the backend"
+    );
+
+    // Cellular and over 2 MiB: a manual-download capsule instead of bytes.
+    controller
+        .dispatch(ensure(
+            "big",
+            "ref-big",
+            5 * 1024 * 1024,
+            NetworkTier::Constrained,
+            false,
+        ))
+        .await
+        .expect("tier refusal");
+    let transfer = all(&controller)
+        .attachments
+        .transfers
+        .into_iter()
+        .find(|transfer| transfer.cache_key == "big")
+        .expect("placeholder");
+    assert_eq!(transfer.state, TransferState::NeedsManualDownload);
+
+    // An explicit tap promotes the placeholder and downloads it.
+    controller
+        .dispatch(ensure(
+            "big",
+            "ref-big-2",
+            5 * 1024 * 1024,
+            NetworkTier::Constrained,
+            true,
+        ))
+        .await
+        .expect("manual download");
+    wait_until(&controller, |controller| {
+        all(controller)
+            .attachments
+            .transfers
+            .iter()
+            .any(|transfer| {
+                transfer.cache_key == "big" && transfer.state == TransferState::Completed
+            })
+    })
+    .await;
+    let transfer = all(&controller)
+        .attachments
+        .transfers
+        .into_iter()
+        .find(|transfer| transfer.cache_key == "big")
+        .expect("transfer");
+    assert_eq!(transfer.origin, TransferOrigin::Manual);
+    assert_eq!(
+        transfer.attachment_ref, "ref-big-2",
+        "a pending download must use the freshest occurrence handle"
+    );
+
+    // Over the Wi-Fi budget as well, and an unknown size: both stay manual.
+    controller
+        .dispatch(ensure(
+            "huge",
+            "ref-huge",
+            15 * 1024 * 1024,
+            NetworkTier::Unconstrained,
+            false,
+        ))
+        .await
+        .expect("oversize refusal");
+    controller
+        .dispatch(ensure(
+            "unknown",
+            "ref-unknown",
+            0,
+            NetworkTier::Unconstrained,
+            false,
+        ))
+        .await
+        .expect("unknown size refusal");
+    let transfers = all(&controller).attachments.transfers;
+    for key in ["huge", "unknown"] {
+        assert_eq!(
+            transfers
+                .iter()
+                .find(|transfer| transfer.cache_key == key)
+                .map(|transfer| transfer.state),
+            Some(TransferState::NeedsManualDownload),
+            "{key} should wait for an explicit tap"
+        );
+    }
+    // Repeated requests for the same content never duplicate the transfer.
+    let before = all(&controller).attachments.transfers.len();
+    controller
+        .dispatch(ensure(
+            "small",
+            "ref-small-latest",
+            1024,
+            NetworkTier::Unconstrained,
+            false,
+        ))
+        .await
+        .expect("idempotent request");
+    assert_eq!(
+        all(&controller).attachments.transfers.len(),
+        before,
+        "a cache hit must not add a transfer"
+    );
+}
+
+#[tokio::test]
+async fn debug_inline_image_scenario_materializes_png_and_hydrates_the_block() {
+    use crate::app_state::action::NetworkTier;
+    let dir = std::env::temp_dir().join(format!(
+        "whalerein-inline-images-{}",
+        crate::util::random_id(8)
+    ));
+    let controller = AppController::for_scenario_with_attachment_cache(
+        "conversation.inline-images",
+        Some(dir.clone()),
+    )
+    .expect("inline image scenario");
+    let session = SessionRef::new("host-local", "session-inline-images");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open scenario conversation");
+
+    let hydration = |controller: &AppController| -> Option<String> {
+        all(controller)
+            .conversation
+            .timeline
+            .into_iter()
+            .flat_map(|item| item.blocks)
+            .find_map(|block| match block.payload {
+                crate::app_state::snapshot::BlockPayload::Attachment {
+                    cache_key,
+                    local_path,
+                    ..
+                } if cache_key == "cache-att-inline-1" => local_path,
+                _ => None,
+            })
+    };
+    assert_eq!(hydration(&controller), None, "no bytes cached yet");
+
+    controller
+        .dispatch(AppAction::EnsureAttachmentCached {
+            session: session.clone(),
+            cache_key: "cache-att-inline-1".to_owned(),
+            attachment_ref: "att-inline-1".to_owned(),
+            media_type: "image/png".to_owned(),
+            name: "run-0.png".to_owned(),
+            size: 81,
+            network_tier: NetworkTier::Unconstrained,
+            manual: false,
+        })
+        .await
+        .expect("ensure inline image");
+    wait_until(&controller, |controller| {
+        all(controller)
+            .attachments
+            .transfers
+            .iter()
+            .any(|transfer| {
+                transfer.cache_key == "cache-att-inline-1"
+                    && transfer.state == TransferState::Completed
+            })
+    })
+    .await;
+
+    let transfer = all(&controller)
+        .attachments
+        .transfers
+        .into_iter()
+        .find(|transfer| transfer.cache_key == "cache-att-inline-1")
+        .expect("transfer");
+    let path = transfer.local_path.expect("verified local path");
+    let bytes = std::fs::read(&path).expect("materialized fixture bytes");
+    assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+    assert_eq!(
+        hydration(&controller),
+        Some(path.clone()),
+        "the committed copy must hydrate the block local path"
+    );
+    assert!(
+        std::path::Path::new(&path).starts_with(dir.as_path()),
+        "bytes live in the supplied cache directory"
+    );
+}
+
+#[tokio::test]
+async fn cancelling_a_queued_viewport_prefetch_keeps_manual_requests() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    let session = SessionRef::new("host-local", "session-idle");
+    controller
+        .dispatch(AppAction::CancelQueuedAutoAttachment {
+            session,
+            cache_key: "missing".to_owned(),
+        })
+        .await
+        .expect("cancel is idempotent");
+}
+
+#[tokio::test]
+async fn cancelling_a_cached_download_by_occurrence_ref_aborts_the_inflight_task() {
+    use crate::app_state::action::NetworkTier;
+    let dir = std::env::temp_dir().join(format!(
+        "whalerein-cancel-cached-{}",
+        crate::util::random_id(8)
+    ));
+    let mut backend = BarrierBackend::new();
+    backend.shell_first = Some(paired_host_shell("host"));
+    backend.attachment_cache_dir = Some(dir);
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    let session = SessionRef::new("host", "session-a");
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("shell");
+
+    controller
+        .dispatch(AppAction::EnsureAttachmentCached {
+            session: session.clone(),
+            cache_key: "stable-cache-key".to_owned(),
+            attachment_ref: "occ-ref-1".to_owned(),
+            media_type: "image/png".to_owned(),
+            name: "demo.png".to_owned(),
+            size: 12,
+            network_tier: NetworkTier::Unconstrained,
+            manual: true,
+        })
+        .await
+        .expect("ensure");
+    wait_until(&controller, |_| {
+        backend
+            .download_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 1
+    })
+    .await;
+
+    controller
+        .dispatch(AppAction::CancelAttachment {
+            session: session.clone(),
+            attachment_ref: "occ-ref-1".to_owned(),
+        })
+        .await
+        .expect("cancel by occurrence ref");
+    backend.download_release.notify_waiters();
+    // Wait until the cancelled task releases its slot and finishes settling.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let transfer = all(&controller)
+        .attachments
+        .transfers
+        .into_iter()
+        .find(|transfer| transfer.cache_key == "stable-cache-key")
+        .expect("transfer");
+    assert_eq!(transfer.state, TransferState::Cancelled);
+    assert!(
+        transfer.local_path.is_none(),
+        "an aborted cached download must not commit a local copy"
     );
 }

@@ -21,7 +21,7 @@ enum AttachmentCardPresentation {
     }
 
     static func isImage(mediaType: String) -> Bool {
-        mediaType.hasPrefix("image/") || mediaType == "image"
+        InlineImageAttachmentSupport.isImage(mediaType: mediaType)
     }
 
     /// Text-like media types open in the in-app text sheet instead of Quick

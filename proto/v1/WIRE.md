@@ -127,6 +127,15 @@ standard library verifier alongside ML-DSA-65 verification.
 | `owner_node_id` | 128 | printable ASCII, no `|` |
 | History cursor, `source_locator`, `continuation` | 4096 | UTF-8 without control characters or `|`; a cursor may be empty at the origin |
 
+An attachment block additionally carries `cache_key` (a Host-derived stable
+content key), `width` and `height` (optional intrinsic image pixels, `0` when
+unknown). `cache_key` is a domain-separated digest of the session and native
+occurrence identity that stays constant across history reads and Host restarts,
+so a client can reuse one verified local copy; it is opaque, carries no path or
+secret, and never authorizes a read. An old Host omits it (`0`/empty), and a
+client then falls back to the occurrence reference and a fixed placeholder
+aspect ratio.
+
 `attachment_ref` is an opaque Source occurrence identity, not a path or digest.
 A Host may use a Host-scoped handle that carries the Host, authority, instance,
 session and Device scope plus the native occurrence reference; that is why its

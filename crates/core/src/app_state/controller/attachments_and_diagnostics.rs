@@ -315,14 +315,32 @@ impl AppController {
     }
 
     pub(super) fn cancel_attachment(&self, session: &SessionRef, attachment_ref: &str) {
-        if let Some(cancellation) = self
-            .shared
-            .downloads
-            .lock()
-            .expect("download lock")
-            .get(&(session.clone(), attachment_ref.to_owned()))
-            .cloned()
-        {
+        // Cached downloads are registered in `downloads` under their stable
+        // cache key, while legacy caller-staged downloads use `attachment_ref`.
+        // Resolve the canonical key first so cancelling by occurrence reference
+        // aborts the in-flight task in both paths.
+        let canonical_key = {
+            let state = self.shared.state.lock().expect("app state");
+            state.attachments.canonical_key(session, attachment_ref)
+        };
+        let cancellations: Vec<Cancellation> = {
+            let downloads = self.shared.downloads.lock().expect("download lock");
+            let mut found = Vec::new();
+            if let Some(key) = canonical_key.as_ref() {
+                if let Some(cancellation) = downloads.get(&(session.clone(), key.clone())) {
+                    found.push(cancellation.clone());
+                }
+            }
+            if canonical_key.as_deref() != Some(attachment_ref) {
+                if let Some(cancellation) =
+                    downloads.get(&(session.clone(), attachment_ref.to_owned()))
+                {
+                    found.push(cancellation.clone());
+                }
+            }
+            found
+        };
+        for cancellation in cancellations {
             cancellation.cancel();
         }
         self.shared.update(|state| {
@@ -409,6 +427,408 @@ impl AppController {
                     .update(|state| state.diagnostics.fail_export(error.clone()));
                 Err(error)
             }
+        }
+    }
+}
+
+/// One queued attachment download the scheduler is about to start.
+pub(super) struct CachedDownloadDispatch {
+    pub(super) session: SessionRef,
+    pub(super) key: String,
+    pub(super) reference: String,
+    pub(super) generation: u64,
+    pub(super) media_type: String,
+}
+
+impl AppController {
+    /// Ask Core to keep one attachment in its own recoverable cache.
+    ///
+    /// Core owns the whole policy: the tier budget decides whether an automatic
+    /// prefetch starts, an explicit request bypasses that budget, and a cached
+    /// copy short-circuits everything. The call is idempotent, so a redrawn cell
+    /// or a refreshed history page that re-sends the same content key only
+    /// refreshes the occurrence reference.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn ensure_attachment_cached(
+        &self,
+        session: &SessionRef,
+        cache_key: &str,
+        attachment_ref: &str,
+        media_type: &str,
+        name: &str,
+        size: u64,
+        network_tier: crate::app_state::action::NetworkTier,
+        manual: bool,
+    ) -> AppResult<()> {
+        if attachment_ref.is_empty() || media_type.is_empty() {
+            return Err(AppError::new(ErrorCode::InvalidInput));
+        }
+        let key =
+            crate::app_state::stores::attachments::stable_attachment_key(cache_key, attachment_ref);
+        let host_present = {
+            let state = self.shared.state.lock().expect("app state");
+            state.shell.has_host(&session.host_id)
+        };
+        if !host_present {
+            return Err(AppError::new(ErrorCode::NotFound));
+        }
+        // A verified copy Core already holds is the happy path: nothing to
+        // fetch, only the LRU stamp moves. A row whose file the system
+        // reclaimed is dropped here so the occurrence behaves as not cached.
+        let cached = self
+            .shared
+            .mutate_mut(|state| state.attachments.cached_copy(session, &key).cloned());
+        if let Some(copy) = cached {
+            if std::path::Path::new(&copy.local_path).is_file() {
+                // A hit still refreshes the occurrence handle: if the file is
+                // reclaimed later, the retry needs the newest authority.
+                self.shared.mutate_mut(|state| {
+                    state
+                        .attachments
+                        .remember_ref(session, &key, attachment_ref);
+                });
+                let _ = self
+                    .shared
+                    .backend
+                    .touch_cached_attachment(&session.key(), &key);
+                return Ok(());
+            }
+            self.shared
+                .mutate_mut(|state| state.attachments.forget_cached(session, &key));
+            let _ = self
+                .shared
+                .backend
+                .forget_cached_attachment(&session.key(), &key);
+        }
+        if self.shared.backend.attachment_cache_dir().is_none() {
+            // Memory-only environment (CLI, single-shot consumers): there is no
+            // durable destination to own, so automatic caching stays off.
+            return Ok(());
+        }
+        if !manual && !network_tier.allows_automatic_download(size) {
+            self.shared.mutate_mut(|state| {
+                state.attachments.mark_needs_manual_download(
+                    session,
+                    &key,
+                    attachment_ref,
+                    name,
+                    media_type,
+                );
+            });
+            return Ok(());
+        }
+        let generation = self.shared.mutate_mut(|state| {
+            state.attachments.begin_cached_download(
+                session,
+                &key,
+                attachment_ref,
+                name,
+                media_type,
+                if manual {
+                    crate::app_state::snapshot::TransferOrigin::Manual
+                } else {
+                    crate::app_state::snapshot::TransferOrigin::Auto
+                },
+            )
+        });
+        if generation.is_some() {
+            self.shared
+                .mutate_mut(|state| state.attachments.enqueue(session, &key));
+        }
+        self.pump_attachment_queue();
+        Ok(())
+    }
+
+    /// Drop a queued automatic prefetch that scrolled out of the viewport.
+    pub(super) fn cancel_queued_auto_attachment(
+        &self,
+        session: &SessionRef,
+        cache_key: &str,
+    ) -> AppResult<()> {
+        if cache_key.is_empty() {
+            return Err(AppError::new(ErrorCode::InvalidInput));
+        }
+        self.shared
+            .mutate_mut(|state| state.attachments.cancel_queued_auto(session, cache_key));
+        Ok(())
+    }
+}
+
+impl AppController {
+    /// Dispatch queued downloads while a concurrency slot is free.
+    ///
+    /// The store hands out the newest queued key first (LIFO), so a long scroll
+    /// leaves the reader's current viewport at the head of the queue instead of
+    /// downloading everything that flashed past.
+    fn pump_attachment_queue(&self) {
+        loop {
+            let dispatches: Vec<CachedDownloadDispatch> = self.shared.mutate_mut(|state| {
+                let mut out = Vec::new();
+                while let Some((session, key)) = state.attachments.next_dispatch() {
+                    let Some(transfer) = state.attachments.get(&session, &key).cloned() else {
+                        state.attachments.release_slot();
+                        continue;
+                    };
+                    // Read the freshest handle at dispatch time, never the one
+                    // captured when the task was queued.
+                    let Some(reference) = state
+                        .attachments
+                        .latest_ref(&session, &key)
+                        .map(str::to_owned)
+                    else {
+                        state.attachments.release_slot();
+                        continue;
+                    };
+                    out.push(CachedDownloadDispatch {
+                        session,
+                        key,
+                        reference,
+                        generation: transfer.generation,
+                        media_type: transfer.media_type,
+                    });
+                }
+                out
+            });
+            if dispatches.is_empty() {
+                break;
+            }
+            for dispatch in dispatches {
+                self.spawn_cached_download(dispatch);
+            }
+        }
+    }
+
+    /// Align the in-memory verified copy index with the persistent one.
+    ///
+    /// The cache enforces its byte budget by deleting the least-recently-used
+    /// files; after a commit the projection re-reads the index so an evicted
+    /// copy is forgotten (and its block local path cleared) instead of pointing
+    /// at a deleted file until the next appearance.
+    fn sync_cached_attachment_index(&self) {
+        let Ok(records) = self.shared.backend.cached_attachments() else {
+            return;
+        };
+        let live: std::collections::HashSet<(SessionRef, String)> = records
+            .into_iter()
+            .map(|record| {
+                (
+                    SessionRef::new(
+                        record.session.host_id.clone(),
+                        record.session.session_id.clone(),
+                    ),
+                    record.cache_key,
+                )
+            })
+            .collect();
+        self.shared.mutate_mut(|state| {
+            if state.attachments.retain_cached(&live) {
+                state.reconcile_attachment_hydration();
+            }
+        });
+    }
+
+    fn spawn_cached_download(&self, dispatch: CachedDownloadDispatch) {
+        let Some(cache_dir) = self.shared.backend.attachment_cache_dir() else {
+            self.shared.mutate_mut(|state| {
+                state.attachments.release_slot();
+                state.attachments.cancel(&dispatch.session, &dispatch.key);
+            });
+            return;
+        };
+        let file_name = crate::api::attachment_cache_file_name(
+            &dispatch.key,
+            crate::attachments::attachment_extension(&dispatch.media_type),
+        );
+        let download_key = (dispatch.session.clone(), dispatch.key.clone());
+        let scope_token = self.shared.identity_child_token();
+        let cancellation = Cancellation::new();
+        {
+            let mut downloads = self.shared.downloads.lock().expect("download lock");
+            if downloads
+                .get(&download_key)
+                .is_some_and(|current| !current.is_cancelled())
+            {
+                // One task per stable key: a second request is a duplicate.
+                drop(downloads);
+                self.shared.mutate_mut(|state| {
+                    state.attachments.release_slot();
+                    state.attachments.cancel(&dispatch.session, &dispatch.key);
+                });
+                return;
+            }
+            downloads.insert(download_key.clone(), cancellation.clone());
+        }
+        let token = self.shared.identity_scope();
+        let request = AttachmentRequest {
+            key: dispatch.session.key(),
+            reference: dispatch.reference,
+            destination: cache_dir.to_string_lossy().into_owned(),
+            file_name: Some(file_name),
+            overwrite: true,
+        };
+        let session = dispatch.session;
+        let cache_key = dispatch.key;
+        let media_type = dispatch.media_type;
+        let generation = dispatch.generation;
+        let controller = self.clone();
+        tokio::spawn(async move {
+            let (sender, mut receiver) = mpsc::unbounded_channel::<DownloadProgress>();
+            let forward_shared = Arc::clone(&controller.shared);
+            let forward_session = session.clone();
+            let forward_key = cache_key.clone();
+            let forward_token = token.clone();
+            let forwarder = tokio::spawn(async move {
+                while let Some(progress) = receiver.recv().await {
+                    forward_shared.apply_attachment_progress(
+                        &forward_token,
+                        &forward_session,
+                        &forward_key,
+                        generation,
+                        progress,
+                    );
+                }
+            });
+            let scope_cancellation = cancellation.clone();
+            let scope_watcher = tokio::spawn(async move {
+                scope_token.cancelled().await;
+                scope_cancellation.cancel();
+            });
+            let finish_cancellation = cancellation.clone();
+            let result = controller
+                .shared
+                .backend
+                .download_attachment(request, sender, cancellation)
+                .await;
+            scope_watcher.abort();
+            forwarder.await.ok();
+            controller.finish_cached_download(
+                &token,
+                &session,
+                &cache_key,
+                generation,
+                &media_type,
+                &finish_cancellation,
+                result,
+            );
+            controller.pump_attachment_queue();
+        });
+    }
+
+    /// Settle one scheduled cache download and persist its verified copy.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_cached_download(
+        &self,
+        token: &ScopeToken,
+        session: &SessionRef,
+        cache_key: &str,
+        generation: u64,
+        media_type: &str,
+        cancellation: &Cancellation,
+        result: crate::api::CoreResult<DownloadOutcome>,
+    ) {
+        {
+            let key = (session.clone(), cache_key.to_owned());
+            let mut downloads = self.shared.downloads.lock().expect("download lock");
+            match downloads.get(&key) {
+                Some(current) if current.same(cancellation) => {
+                    downloads.remove(&key);
+                }
+                _ => return,
+            }
+        }
+        let mut persist: Option<crate::app_state::backend::CachedAttachment> = None;
+        let state_after = self
+            .shared
+            .commit(token, |state| match result {
+                Ok(outcome) => {
+                    if !state
+                        .attachments
+                        .complete(session, cache_key, generation, &outcome)
+                    {
+                        state.attachments.release_slot();
+                        return None;
+                    }
+                    // The verified outcome is authoritative for the media type;
+                    // the requested type is the fallback when a backend omits it.
+                    let verified_media_type = if outcome.media_type.is_empty() {
+                        media_type
+                    } else {
+                        &outcome.media_type
+                    };
+                    let ext =
+                        crate::attachments::attachment_extension(verified_media_type).to_owned();
+                    state.attachments.release_slot();
+                    state.attachments.remember_cached(
+                        session,
+                        cache_key,
+                        crate::app_state::stores::attachments::CachedAttachmentCopy {
+                            local_path: outcome.path.to_string_lossy().into_owned(),
+                            media_type: outcome.media_type.clone(),
+                            ext: ext.clone(),
+                            bytes: outcome.bytes,
+                            sha256: outcome.sha256.clone(),
+                        },
+                    );
+                    persist = Some(crate::app_state::backend::CachedAttachment {
+                        session: session.key(),
+                        cache_key: cache_key.to_owned(),
+                        media_type: verified_media_type.to_owned(),
+                        ext,
+                        bytes: outcome.bytes,
+                        sha256: outcome.sha256.clone(),
+                        local_path: outcome.path.to_string_lossy().into_owned(),
+                        last_accessed_unix_ms: crate::util::now_unix_ms(),
+                    });
+                    state.attachments.get(session, cache_key).cloned()
+                }
+                Err(error) => {
+                    let app_error = AppError::from(error);
+                    state.attachments.release_slot();
+                    if app_error.code == ErrorCode::Cancelled {
+                        state
+                            .attachments
+                            .cancel_generation(session, cache_key, generation);
+                    } else {
+                        state
+                            .attachments
+                            .fail(session, cache_key, generation, app_error);
+                    }
+                    state.attachments.get(session, cache_key).cloned()
+                }
+            })
+            .flatten();
+        if let Some(record) = persist {
+            // Persistence is best effort: the bytes are verified and usable for
+            // this session even if the metadata row cannot be written.
+            let recorded = self
+                .shared
+                .backend
+                .record_cached_attachment(&record)
+                .is_ok();
+            if recorded {
+                // The commit may have evicted older rows and deleted their
+                // files; drop those copies from the projection in the same turn
+                // so no block keeps a stale local path.
+                self.sync_cached_attachment_index();
+            }
+        } else {
+            // A rejected identity scope skips the transition entirely; release
+            // the dispatch slot so capacity cannot leak.
+            self.shared
+                .mutate_mut(|state| state.attachments.release_slot());
+        }
+        if let Some(transfer) = state_after {
+            self.shared.attachment_changed.notify_waiters();
+            self.shared.publish(
+                Vec::new(),
+                vec![LiveDelta::TransferProgress {
+                    session: session.clone(),
+                    attachment_ref: transfer.attachment_ref.clone(),
+                    received: transfer.received,
+                    total: transfer.total,
+                    state: transfer.state,
+                }],
+            );
         }
     }
 }

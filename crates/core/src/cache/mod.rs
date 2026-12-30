@@ -4,9 +4,14 @@
 //! command projection. Only `drafts` writes draft rows, and it seals their text
 //! before storage. Only a confirmed create writes `session_create_preferences`;
 //! those rows hold no user content, so they stay readable in the Host-scoped
-//! cache. Sensitive payload columns are encrypted with a random cache key held
-//! by `SecretStore`; the key never enters the database.
+//! cache. Only `attachments` writes the local attachment index, and it stores
+//! plaintext metadata only: an opaque Host cache key, a lowercase extension, the
+//! media type, the plaintext length and SHA-256, and LRU timestamps. It never
+//! stores content, a display filename, a Host path or the local cache path.
+//! Sensitive payload columns are encrypted with a random cache key held by
+//! `SecretStore`; the key never enters the database.
 
+mod attachments;
 mod catalogs;
 mod conversation;
 mod sessions;
@@ -23,12 +28,16 @@ use rusqlite::{params, Connection, OptionalExtension};
 use crate::api::{HostInfo, OnlineStatus, PendingCommand, SessionSummary};
 use crate::session::SessionKey;
 
+pub(crate) use attachments::AttachmentCacheRecord;
 pub(crate) use conversation::HistoryView;
 pub(crate) use sessions::{sort_sessions, workspace_summaries};
 
 pub const CACHE_NONCE_LEN: usize = 12;
 pub const SCHEMA_VERSION: i64 = 5;
 const HISTORY_CACHE_BYTES: u64 = 128 * 1024 * 1024;
+/// Logical byte budget of the local attachment index, the same kind of retained
+/// payload budget as `HISTORY_CACHE_BYTES` rather than a physical file limit.
+pub(crate) const ATTACHMENT_CACHE_BYTES: u64 = 200 * 1024 * 1024;
 /// How long an unknown send keeps its idempotency record. It is deliberately
 /// longer than one command request lifetime so a retry after reconnecting can
 /// still recover instead of submitting duplicate user text.
@@ -49,6 +58,8 @@ pub enum CacheError {
     ProjectionMismatch,
     #[error("conversation history exceeds the cache budget")]
     HistoryBudget,
+    #[error("attachment cache record is invalid")]
+    InvalidAttachmentCache,
     #[error("cache payload is corrupt")]
     Corrupt,
     #[error("cache database is missing")]
@@ -505,7 +516,24 @@ impl Cache {
                  agent_id TEXT NOT NULL DEFAULT '',
                  cwd TEXT NOT NULL DEFAULT '',
                  updated_at_unix_ms INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS attachment_cache (
+                 host_id TEXT NOT NULL,
+                 session_id TEXT NOT NULL,
+                 cache_key TEXT NOT NULL,
+                 ext TEXT NOT NULL,
+                 media_type TEXT NOT NULL,
+                 bytes INTEGER NOT NULL,
+                 sha256 TEXT NOT NULL,
+                 created_at_unix_ms INTEGER NOT NULL,
+                 last_accessed_unix_ms INTEGER NOT NULL,
+                 PRIMARY KEY(host_id,session_id,cache_key)
              );",
+        )?;
+        // Keep the LRU scan ordered without a separate sort step.
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_attachment_cache_lru
+               ON attachment_cache(last_accessed_unix_ms ASC);",
         )?;
         #[cfg(test)]
         conn.execute_batch(
@@ -519,10 +547,11 @@ impl Cache {
                  PRIMARY KEY(host_id,session_id,digest)
              );",
         )?;
-        // The drafts and session_create_preferences tables are additive: an
-        // existing version-2 database gains them in the same migration
+        // The drafts, session_create_preferences and attachment_cache tables are
+        // additive: an existing database gains them in the same migration
         // transaction without a version bump, and older binaries safely ignore
-        // the extra tables.
+        // the extra tables. The attachment table is new and empty on upgrade, so
+        // no destructive rule or backfill is needed.
         // Add recovery routing without rebuilding the durable command journal.
         let columns: Vec<String> = conn
             .prepare("PRAGMA table_info(commands)")?
@@ -1256,6 +1285,7 @@ impl Cache {
             "conversation_recent",
             "history_receipts",
             "commands",
+            "attachment_cache",
         ] {
             tx.execute(
                 &format!("DELETE FROM {table} WHERE host_id=?1"),
@@ -1276,7 +1306,7 @@ impl Cache {
         }
         let conn = self.conn.lock().expect("cache mutex");
         conn.execute_batch(
-            "DELETE FROM sessions; DELETE FROM commands; DELETE FROM hosts; DELETE FROM history_receipts; DELETE FROM conversation_views; DELETE FROM conversation_messages; DELETE FROM conversation_stages; DELETE FROM conversation_stage_messages; DELETE FROM conversation_recent; DELETE FROM drafts; DELETE FROM session_create_preferences; DELETE FROM model_catalogs; DELETE FROM session_models;
+            "DELETE FROM sessions; DELETE FROM commands; DELETE FROM hosts; DELETE FROM history_receipts; DELETE FROM conversation_views; DELETE FROM conversation_messages; DELETE FROM conversation_stages; DELETE FROM conversation_stage_messages; DELETE FROM conversation_recent; DELETE FROM drafts; DELETE FROM session_create_preferences; DELETE FROM attachment_cache; DELETE FROM model_catalogs; DELETE FROM session_models;
              UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='cache_generation';",
         )?;
         #[cfg(test)]

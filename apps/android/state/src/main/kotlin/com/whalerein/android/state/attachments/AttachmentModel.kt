@@ -9,7 +9,18 @@ data class AttachmentScope(
     val instanceId: InstanceId,
     val session: SessionRef,
     val attachmentId: String,
-)
+    /**
+     * Stable Host content key Core uses for the cached bytes. Empty when the
+     * Host predates it; [transferKey] then falls back to the occurrence
+     * reference, matching Core's own identity rule.
+     */
+    val cacheKey: String = "",
+    val mediaType: String = "",
+    val displayName: String = "",
+    val sizeBytes: Long = 0,
+) {
+    val transferKey: String get() = cacheKey.ifEmpty { attachmentId }
+}
 
 data class AttachmentDescriptor(
     val attachmentId: String,
@@ -59,6 +70,65 @@ interface AttachmentPort {
     suspend fun describe(scope: AttachmentScope): Outcome<AttachmentDescriptor>
 
     suspend fun fetch(request: AttachmentFetchRequest): Outcome<VerifiedAttachment>
+}
+
+/**
+ * The one render state of a Core-owned cached attachment.
+ *
+ * This mirrors Core's transfer lifecycle; the shell never decides thresholds or
+ * transitions itself. [Idle] means no transfer exists for the content key.
+ */
+enum class AttachmentCacheState {
+    Idle,
+    Cached,
+    Queued,
+    Running,
+    NeedsManualDownload,
+    Failed,
+    Unavailable,
+}
+
+/** One attachment's Core-owned cache state, addressable by stable content key. */
+data class CachedAttachment(
+    val transferKey: String,
+    val state: AttachmentCacheState,
+    /** Verified Core-owned local copy; only meaningful for [AttachmentCacheState.Cached]. */
+    val localPath: String? = null,
+    val receivedBytes: Long = 0,
+    val totalBytes: Long = 0,
+    /** Redaction-safe Core failure code for a failed transfer. */
+    val failureCode: String? = null,
+) {
+    /** Download fraction in the range 0..1, or null while it is unknown. */
+    val progress: Float?
+        get() = when {
+            state != AttachmentCacheState.Running && state != AttachmentCacheState.Queued -> null
+            totalBytes <= 0 -> null
+            else -> (receivedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+        }
+
+    /** Byte count to show in the manual-download capsule. */
+    val sizeBytes: Long get() = totalBytes.coerceAtLeast(0)
+}
+
+/**
+ * Core-owned attachment cache intents.
+ *
+ * [ensureCached] is the single entry point for Core's automatic-download policy:
+ * Core decides from size, network tier and [manual] whether to fetch now, queue
+ * it, or surface the manual capsule. It is idempotent per content key.
+ * [cancelQueuedAuto] drops only a not-yet-started automatic prefetch.
+ */
+interface AttachmentCaching {
+    suspend fun ensureCached(scope: AttachmentScope, manual: Boolean): Outcome<Unit>
+
+    suspend fun cancelQueuedAuto(scope: AttachmentScope): Outcome<Unit>
+
+    /**
+     * Current Core state for one attachment, preferring [AttachmentScope.cacheKey]
+     * and falling back to the occurrence reference for old Hosts.
+     */
+    suspend fun cached(scope: AttachmentScope): Outcome<CachedAttachment?>
 }
 
 data class StagingHandle(

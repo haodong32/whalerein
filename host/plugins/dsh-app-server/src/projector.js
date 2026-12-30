@@ -560,6 +560,16 @@ function projectOne(event) {
       if (content !== '') {
         result.push({ type: 'text', text: boundText(content, TOOL_RESULT_BYTES, state) })
       }
+      // Images and files a tool returned belong to that tool's result, not
+      // to the transcript. Keeping them inside the activity lets clients fold
+      // process screenshots under the tool row instead of leaking each one
+      // into the main timeline.
+      if (Array.isArray(rawContent)) {
+        for (const part of rawContent) {
+          const attachment = attachmentBlock(part)
+          if (attachment !== null) result.push(attachment)
+        }
+      }
       const blocks = [toolActivityBlock({
         call_id: callId,
         name: 'Tool',
@@ -569,12 +579,6 @@ function projectOne(event) {
         failure_code: failed ? 'tool_error' : undefined,
         questions: [],
       })]
-      if (Array.isArray(rawContent)) {
-        for (const part of rawContent) {
-          const attachment = attachmentBlock(part)
-          if (attachment !== null) blocks.push(attachment)
-        }
-      }
       if (state.truncated) blocks.push(truncatedToolOutputNotice())
       return message({
         id: `tool-${event.seq}`,

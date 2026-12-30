@@ -1,11 +1,10 @@
-// Presentation owner for one attachment card.
+// Presentation owner for one non-image attachment card.
 //
-// The card used to run its local-file existence check synchronously from
-// `body` and created the staging directory plus started the download from view
-// code. This model owns that state instead: it resolves the transfer Core
-// reports, caches whether the verified local copy still exists on disk,
-// prepares the staging directory when a download starts, and turns a tap into
-// one presentation request. The view only renders the model and forwards taps.
+// Core owns the download destination and the verified local copy: the card only
+// asks Core to ensure the content key is cached (manual request, because a file
+// is not prefetched automatically), resolves the transfer by stable cache key
+// and turns a tap into one presentation request. The view renders the model and
+// forwards taps; no shell-side staging path exists any more.
 
 import Foundation
 import Observation
@@ -21,13 +20,15 @@ final class AttachmentThumbnailModel {
         case textSheet(URL)
     }
 
-    let attachmentRef: String
+    private(set) var attachmentRef: String
+    /// Stable Host content key; empty for an old Host that predates it.
+    let cacheKey: String
     let hostId: String
     let sessionId: String
-    let mediaType: String
-    let name: String
-    let size: UInt64
-    let available: Bool
+    private(set) var mediaType: String
+    private(set) var name: String
+    private(set) var size: UInt64
+    private(set) var available: Bool
 
     private let bridge: AppStateBridge?
     private let fileManager: FileManager
@@ -41,10 +42,10 @@ final class AttachmentThumbnailModel {
     /// so it never flashes "unavailable" for a file that is already on disk.
     private var checkedPath: String?
     /// A download this card started failed before Core reported a transfer
-    /// state (for example staging-directory creation or the dispatch itself).
+    /// state (for example the dispatch itself).
     private(set) var localError = false
     #if DEBUG
-    var beginDownloadOverride: (() async throws -> Void)?
+    var ensureOverride: (() async throws -> Void)?
     #endif
 
     init(
@@ -56,6 +57,7 @@ final class AttachmentThumbnailModel {
         size: UInt64,
         available: Bool,
         attachmentRef: String,
+        cacheKey: String = "",
         fileManager: FileManager = .default
     ) {
         self.bridge = bridge
@@ -66,15 +68,40 @@ final class AttachmentThumbnailModel {
         self.size = size
         self.available = available
         self.attachmentRef = attachmentRef
+        self.cacheKey = cacheKey
         self.fileManager = fileManager
         self.session = SessionRef(hostId: hostId, sessionId: sessionId)
     }
 
+    /// Refresh mutable occurrence fields in place when a history reload issues
+    /// a new capability handle for the same stable content key, so an open
+    /// Quick Look or text preview sheet stays presented.
+    func updateOccurrence(
+        attachmentRef: String,
+        mediaType: String,
+        name: String,
+        size: UInt64,
+        available: Bool
+    ) {
+        self.attachmentRef = attachmentRef
+        self.mediaType = mediaType
+        self.name = name
+        self.size = size
+        self.available = available
+    }
+
     // MARK: - Transfer projection
+
+    /// The stable key Core uses for this content; the occurrence reference is
+    /// only a fallback for an old Host.
+    var transferKey: String {
+        cacheKey.isEmpty ? attachmentRef : cacheKey
+    }
 
     /// The live transfer Core reports for this attachment, if any.
     var transfer: AttachmentTransfer? {
-        bridge?.attachmentTransfer(for: session, ref: attachmentRef)
+        bridge?.attachmentTransfer(for: session, cacheKey: transferKey)
+            ?? bridge?.attachmentTransfer(for: session, ref: attachmentRef)
     }
 
     /// The verified local path reported by Core, whether or not the file still
@@ -212,45 +239,30 @@ final class AttachmentThumbnailModel {
             guard let url = openableURL else { return nil }
             return isText ? .textSheet(url) : .quickLook(url)
         case .download, .redownloadMissingLocalCopy:
-            Task { await download(overwrite: true) }
+            Task { await download(manual: true) }
             return nil
         case nil:
             return nil
         }
     }
 
-    /// Starts one attachment download into this attachment's staging slot.
-    func download(overwrite: Bool) async {
+    /// Asks Core to keep this attachment in its verified cache.
+    ///
+    /// A file card is an explicit user request, so it bypasses the automatic
+    /// tier budget; Core still owns the destination, the file name, the
+    /// verification and the LRU budget.
+    func download(manual: Bool = true) async {
         guard let bridge else { return }
         localError = false
         do {
-            let base = try AppStorageLocations.attachmentStagingDirectory(
-                in: bridge.shellInstanceDirectory,
-                hostId: hostId,
-                sessionId: sessionId,
-                fileManager: fileManager
-            )
-            let staging = base.appendingPathComponent(
-                AppStorageLocations.attachmentSlot(for: attachmentRef),
-                isDirectory: true
-            )
-            try fileManager.createDirectory(at: staging, withIntermediateDirectories: true)
             #if DEBUG
-            if let beginDownloadOverride {
-                try await beginDownloadOverride()
+            if let ensureOverride {
+                try await ensureOverride()
             } else {
-                try await beginDownload(
-                    bridge: bridge,
-                    destination: staging.path,
-                    overwrite: overwrite
-                )
+                try await ensure(cache: bridge, manual: manual)
             }
             #else
-            try await beginDownload(
-                bridge: bridge,
-                destination: staging.path,
-                overwrite: overwrite
-            )
+            try await ensure(cache: bridge, manual: manual)
             #endif
             bridge.refresh(.attachments)
             await refreshLocalFileExistence()
@@ -259,19 +271,16 @@ final class AttachmentThumbnailModel {
         }
     }
 
-    private func beginDownload(
-        bridge: AppStateBridge,
-        destination: String,
-        overwrite: Bool
-    ) async throws {
-        try await bridge.dispatch(.beginAttachmentDownload(
+    private func ensure(cache bridge: AppStateBridge, manual: Bool) async throws {
+        try await bridge.dispatch(.ensureAttachmentCached(
             session: session,
+            cacheKey: cacheKey,
             attachmentRef: attachmentRef,
-            destination: destination,
-            fileName: nil,
-            overwrite: overwrite,
             mediaType: mediaType,
-            name: name
+            name: name,
+            size: size,
+            networkTier: NetworkTierMonitor.shared.tier,
+            manual: manual
         ))
     }
 }

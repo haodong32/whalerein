@@ -174,7 +174,7 @@ list in a permanent "connecting" state.
 | `SessionListStore` | Host-scoped inventory, sort, filter, workspace grouping | sorted `SessionRow[]`, `WorkspaceGroupView[]`, cached/archived flags |
 | `ConversationStore` | History + live merge, optimistic sends, queue, approvals, questions, the instance-level running-delivery preference, the page's cross-store display fields, the open session's activity phase | `generation` for the open lifecycle, `TimelineItem[]`, `LivePreview`, composer/delivery (including the effective running/idle modes), resolved `title`/`workspace_name`/`is_multi_agent`/`can_fork`, `next_attention_session: AttentionSessionTarget?`, `QueueView`, `ApprovalItem[]`, `QuestionsView`, `activity: ActivityProjection?` |
 | `SessionManagementStore` | Active catalog/model, session-keyed inspection (display/details/model), Agents, create/fork/select, retained mutation outcome | `ModelCatalogView`, `ModelPickerView`, `EffectiveModelView`, `inspection` display/details/model projection, session detail/Agents, mutation states, `retained_mutation` |
-| `AttachmentStore` | Verified downloads, export outcome and described metadata | `AttachmentTransfer[]` with progress and verified result, attachment descriptors |
+| `AttachmentStore` | Verified downloads, export outcome, described metadata, the viewport prefetch queue and the verified local copy index | `AttachmentTransfer[]` with progress, verified result, stable `cache_key` and origin, attachment descriptors |
 | `DiagnosticsStore` | Redacted capture and export | exact document text/bytes, the structured summary projected from the same captured facts, Host report, capture id, sizes, export path |
 
 `SessionListStore` also owns the instance-scoped create-sheet seed. A confirmed
@@ -320,7 +320,7 @@ version bump.
 | Timeline merge | Committed items ordered by authored time; optimistic items stay last; reconciliation prefers the committed `delivery_id`, then identical user text. A send-receipt promotion clamps to the newest committed timestamp and re-sorts; an authoritative committed echo re-sorts a replaced row to its authored position. |
 | History | `Replacement` swaps the committed range but keeps optimistic items plus committed items that are absent from the page and authored at or after the page's newest timestamp (equal timestamps included); the empty-page authority rule is below. `Continuous` prepends older pages and dedupes by message id. |
 | History authority | Only an online, complete empty replacement clears the committed window; cache, partial and suppressed-only empty pages preserve it. |
-| Attachment commit | The staging commit is the linearization point. A cancel observed before it aborts without a file; a cancel that arrives after it is ignored and the transfer finishes `Completed`. A cancelled transfer keeps its generation fence so a restart fences the old task. |
+| Attachment commit | The staging commit is the linearization point. A cancel observed before it aborts without a file; a cancel that arrives after it is ignored and the transfer finishes `Completed`. A cancelled transfer keeps its generation fence so a restart fences the old task. A verified commit is also recorded in Core's persistent attachment index, and the next snapshot hydrates its local path into the matching attachment blocks. Because the commit enforces the 200 MiB LRU budget, the same transition re-reads the persistent index and forgets any copy whose row was just evicted, so no hydrated block keeps a local path to a deleted file. |
 | Command lifecycle | Submitted → accepted → settled / uncertain / rejected, with optimistic bubble state kept in sync. |
 | Deferred stop | A stop requested while a turn-starting send is queued, or while its command receipt is still outstanding, is deferred to that send's proof (accepted or recovered receipt, live commit, or an RPC failure whose send already committed). The proof claims the armed stop in the same transition (`claim_deferred_interrupt`: set `interrupting` and clear every deferred flag) and dispatches one interrupt RPC to the captured session and generation, so a second proof path cannot dispatch a duplicate stop. If the user switches conversations while the send is in flight, the arming is carried (bounded at 8, keyed by the submitting session, client/operation identity and origin generation) and the later accepted or recovered proof dispatches the stop to the submitting session, not the newly open one; a non-accepted, failed or non-converged send discards the carried arming, and closing the conversation drops carried stops. A committed message observed while another conversation is current, or a lost live event recovered from a history/cached baseline, is reconciled against carried stops by session-scoped proof; reopening the submitting conversation dispatches the proved stop once, and the proof is retained until the command lane settles so a later failure or non-proving recovery converges. A stop proved while its conversation was already open still waits for the command lane unless that conversation is reopened. A tap with no in-flight turn-starting send dispatches immediately; a tap while an interrupt is in flight is ignored. |
 | Recovery | Pending commands, cache rebuild, authorization and revocation flags become shell signals. |
@@ -355,8 +355,9 @@ runtime alive.
 Every app domain crosses the boundary through `AppAction` and the snapshots
 above:
 
-- `BeginAttachmentDownload`, `AttachmentTransfer`, `CancelAttachment` and
-  `RecordAttachmentExport`;
+- `BeginAttachmentDownload`, `AttachmentTransfer`, `CancelAttachment`,
+  `RecordAttachmentExport`, `EnsureAttachmentCached` (the idempotent
+  automatic-download policy entry point) and `CancelQueuedAutoAttachment`;
 - `LoadDiagnostics`, `RefreshDiagnostics`, `ClearDiagnostics` and
   `ExportDiagnostics`;
 - `RecoverRetainedSend` (Settings/reconnect paths without an open

@@ -130,12 +130,22 @@ fn attachment_display_name(attachment: &content_block::AttachmentContent) -> Str
     default_attachment_name(&attachment.media_type)
 }
 
+/// Intrinsic pixel size suffix for image attachments; empty when unknown.
+fn attachment_pixel_suffix(attachment: &content_block::AttachmentContent) -> String {
+    if attachment.width > 0 && attachment.height > 0 {
+        format!(", {}x{}", attachment.width, attachment.height)
+    } else {
+        String::new()
+    }
+}
+
 fn render_attachment(attachment: &content_block::AttachmentContent) -> String {
     format!(
-        "[attachment {} ({}, {} bytes{})]",
+        "[attachment {} ({}, {} bytes{}{})]",
         sanitize_field(&attachment_display_name(attachment)),
         sanitize_field(&attachment.media_type),
         attachment.size,
+        attachment_pixel_suffix(attachment),
         if attachment.available {
             ""
         } else {
@@ -608,10 +618,11 @@ fn render_attachment_rows(
     let overrides = attachment_name_overrides(attachments);
     for (attachment, override_name) in attachments.iter().zip(overrides) {
         out.push_str(&format!(
-            "Attachment: {} ({}, {} bytes{})\n",
+            "Attachment: {} ({}, {} bytes{}{})\n",
             sanitize_field(&attachment_display_name(attachment)),
             sanitize_field(&attachment.media_type),
             attachment.size,
+            attachment_pixel_suffix(attachment),
             if attachment.available {
                 ""
             } else {

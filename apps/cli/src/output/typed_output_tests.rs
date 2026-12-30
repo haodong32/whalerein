@@ -482,6 +482,9 @@ fn human_tail_renders_blocks_in_source_order_with_typed_activity_and_notices() {
                     size: 42,
                     available: true,
                     attachment_ref: "ref-1".into(),
+                    cache_key: String::new(),
+                    width: 0,
+                    height: 0,
                 })),
             },
             ContentBlock {

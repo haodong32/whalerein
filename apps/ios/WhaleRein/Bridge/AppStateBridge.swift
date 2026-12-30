@@ -353,6 +353,7 @@ final class AppStateBridge {
     static func open(
         configPath: URL,
         diagnosticSink: (any CoreDiagnosticSink)? = nil,
+        attachmentCacheDir: URL? = nil,
         secretStore: @escaping @Sendable () throws -> any SecretStore
     ) async throws -> AppStateBridge {
         do {
@@ -365,7 +366,8 @@ final class AppStateBridge {
                             configPath: configPath.path,
                             secretStore: store,
                             diagnosticContext: context,
-                            platformTrust: nil
+                            platformTrust: nil,
+                            attachmentCacheDir: attachmentCacheDir?.path
                         )
                         return ControllerHandle(controller)
                     })
@@ -379,6 +381,18 @@ final class AppStateBridge {
 
     static func scenario(_ id: String) throws -> AppStateBridge {
         AppStateBridge(controller: try MobileAppController.scenario(scenarioId: id))
+    }
+
+    /// Debug UI fixture: a scenario whose attachment downloads materialize PNG
+    /// bytes into the supplied purgeable cache directory, so the production
+    /// ensure -> hydrate -> render path runs without a Host.
+    static func scenario(_ id: String, attachmentCacheDirectory: URL) throws -> AppStateBridge {
+        AppStateBridge(
+            controller: try MobileAppController.scenarioWithAttachmentCache(
+                scenarioId: id,
+                attachmentCacheDir: attachmentCacheDirectory.path
+            )
+        )
     }
 
     static func fixture(_ json: String) throws -> AppStateBridge {
@@ -817,7 +831,7 @@ final class AppStateBridge {
         case let .messageCommitted(session, item):
             guard matchesOpenSession(session) else { return }
             let committedCallIds = Set(item.blocks.compactMap { block -> String? in
-                if case .tool(let callId, _, _, _, _, _, _, _) = block.payload, !callId.isEmpty {
+                if case .tool(let callId, _, _, _, _, _, _, _, _) = block.payload, !callId.isEmpty {
                     return callId
                 }
                 return nil

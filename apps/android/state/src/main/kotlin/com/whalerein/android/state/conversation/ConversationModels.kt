@@ -66,6 +66,16 @@ data class MessageBlock(
 
     val attachmentId: String? get() = fields[FIELD_ATTACHMENT_ID]
 
+    /** Intrinsic pixel width Core reported for an image attachment, or zero. */
+    val attachmentWidth: Int get() = fields[FIELD_ATTACHMENT_WIDTH]?.toIntOrNull() ?: 0
+
+    /** Intrinsic pixel height Core reported for an image attachment, or zero. */
+    val attachmentHeight: Int get() = fields[FIELD_ATTACHMENT_HEIGHT]?.toIntOrNull() ?: 0
+
+    /** Verified local copy Core already holds, when it hydrated one. */
+    val attachmentLocalPath: String?
+        get() = fields[FIELD_ATTACHMENT_LOCAL_PATH]?.takeIf { it.isNotEmpty() }
+
     companion object {
         const val FIELD_CALL_ID = "call_id"
         const val FIELD_LANGUAGE = "language"
@@ -73,7 +83,26 @@ data class MessageBlock(
         const val FIELD_ATTACHMENT_ID = "attachment_id"
         const val FIELD_ATTACHMENT_AVAILABLE = "attachment_available"
         const val FIELD_ATTACHMENT_NAME = "attachment_name"
+        const val FIELD_ATTACHMENT_MEDIA_TYPE = "attachment_media_type"
+        const val FIELD_ATTACHMENT_SIZE = "attachment_size"
+        const val FIELD_ATTACHMENT_CACHE_KEY = "attachment_cache_key"
+        const val FIELD_ATTACHMENT_WIDTH = "attachment_width"
+        const val FIELD_ATTACHMENT_HEIGHT = "attachment_height"
+        const val FIELD_ATTACHMENT_LOCAL_PATH = "attachment_local_path"
         const val FIELD_TITLE = "title"
+
+        /**
+         * Number of attachment parts a committed tool result returned.
+         *
+         * The parts themselves use [toolAttachmentField] with the same
+         * `FIELD_ATTACHMENT_*` names, so the render projection reads tool
+         * attachments with one code path.
+         */
+        const val FIELD_TOOL_ATTACHMENT_COUNT = "tool_attachment_count"
+
+        /** Indexed field name for the `index`th tool-result attachment part. */
+        fun toolAttachmentField(index: Int, field: String): String =
+            "tool_attachment_${index}_$field"
     }
 }
 
@@ -121,6 +150,8 @@ data class ToolActivity(
     val summary: String = "",
     val fullOutput: String? = null,
     val incomplete: Boolean = false,
+    /** Attachment parts this tool result returned, projected by the bridge. */
+    val attachments: List<RenderedAttachment> = emptyList(),
 )
 
 enum class RunPhase {

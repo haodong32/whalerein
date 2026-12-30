@@ -71,6 +71,8 @@ pub use crate::security::{MemorySecretStore, SecretError, SecretStore};
 pub use crate::session::SessionKey;
 #[cfg(test)]
 pub use config::default_data_dir;
+pub(crate) use core::attachment_cache::attachment_cache_file_name;
+pub use core::attachment_cache::{AttachmentCacheWrite, CachedAttachmentRecord};
 pub use core::cloud_pairing::{
     CloudClientDevice, CloudClientDirectory, CloudRevocationOutcome, CloudRevocationState,
 };

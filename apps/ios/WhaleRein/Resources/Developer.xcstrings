@@ -970,6 +970,40 @@
         }
       }
     },
+    "scenario.conversation.inline-images.title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Conversation (Inline Images)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会话（内联图片）"
+          }
+        }
+      }
+    },
+    "scenario.conversation.inline-images.notes": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Committed history with an inline gallery and a folded tool attachment; downloads materialize a PNG."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "包含内联图片画廊与折叠工具附件的历史会话；下载会生成真实 PNG 字节。"
+          }
+        }
+      }
+    },
     "scenario.conversation.running-tools.title": {
       "extractionState": "manual",
       "localizations": {

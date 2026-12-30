@@ -619,11 +619,29 @@ pub enum TransferDirection {
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
 pub enum TransferState {
+    /// The automatic-download policy decided not to fetch this occurrence (it
+    /// exceeds the current network tier's budget); the shell shows a download
+    /// capsule and asks for it explicitly.
+    NeedsManualDownload,
     Queued,
     Running,
     Completed,
     Failed,
     Cancelled,
+}
+
+/// Why a transfer was requested. Automatic viewport prefetch and an explicit
+/// user tap share one queue but are cancelled differently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
+pub enum TransferOrigin {
+    /// An explicit user request: it bypasses the tier threshold and is never
+    /// cancelled by leaving the viewport.
+    #[default]
+    Manual,
+    /// A viewport prefetch scheduled by the automatic-download policy.
+    Auto,
 }
 
 /// Native export outcome reported by the platform share sheet.
@@ -653,6 +671,13 @@ pub struct AttachmentResult {
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 pub struct AttachmentTransfer {
     pub attachment_ref: String,
+    /// Stable Host content key that identifies the cached bytes. Empty when the
+    /// Host did not provide one; the occurrence reference is then the key.
+    #[serde(default)]
+    pub cache_key: String,
+    /// Why this transfer was requested.
+    #[serde(default)]
+    pub origin: TransferOrigin,
     pub session: SessionRef,
     pub direction: TransferDirection,
     pub name: String,

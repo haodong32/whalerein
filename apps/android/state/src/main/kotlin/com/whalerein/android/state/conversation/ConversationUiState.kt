@@ -1,5 +1,6 @@
 package com.whalerein.android.state.conversation
 
+import com.whalerein.android.state.attachments.CachedAttachment
 import com.whalerein.android.state.core.CoreFailure
 import com.whalerein.android.state.core.SendId
 import com.whalerein.android.state.core.SessionRef
@@ -22,6 +23,12 @@ data class ConversationUiState(
     val watch: WatchUiState = WatchUiState.Idle,
     val announcement: AnnouncementMilestone? = null,
     val announcementToken: Long = 0,
+    /**
+     * Live Core transfer state for Core-owned attachment cache entries, keyed by
+     * the stable content identity (`cacheKey`, or the occurrence reference for
+     * an old Host). The shell renders it; Core owns every transition.
+     */
+    val attachmentTransfers: Map<String, CachedAttachment> = emptyMap(),
 )
 
 enum class ConversationStatus {

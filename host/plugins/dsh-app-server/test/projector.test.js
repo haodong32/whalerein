@@ -423,15 +423,17 @@ test('tool_results_and_notices_project_to_ordered_blocks', () => {
   assert.equal(result.role, 'tool')
   assert.equal(result.message_id, 'tool-7')
   assert.equal(result.text, '')
+  assert.equal(result.blocks.length, 1)
   assert.equal(result.blocks[0].type, 'tool_activity')
   assert.equal(result.blocks[0].call_id, 'call-1')
   assert.equal(result.blocks[0].outcome, 'succeeded')
   assert.equal(result.blocks[0].name, 'Tool')
-  assert.deepEqual(result.blocks[0].result, [{ type: 'text', text: 'done' }])
-  assert.equal(result.blocks[1].type, 'attachment')
-  assert.equal(result.blocks[1].name, 'p.png')
-  assert.equal(result.blocks[1].size, 44)
-  assert.deepEqual(result.blocks[1].native, {
+  assert.equal(result.blocks[0].result.length, 2)
+  assert.deepEqual(result.blocks[0].result[0], { type: 'text', text: 'done' })
+  assert.equal(result.blocks[0].result[1].type, 'attachment')
+  assert.equal(result.blocks[0].result[1].name, 'p.png')
+  assert.equal(result.blocks[0].result[1].size, 44)
+  assert.deepEqual(result.blocks[0].result[1].native, {
     attachment_id: 'sha256:abc',
     media_type: 'image/webp',
     width: 1,
@@ -445,6 +447,34 @@ test('tool_results_and_notices_project_to_ordered_blocks', () => {
   assert.equal(notice.text, 'Model request retry scheduled')
   assert.equal(notice.blocks[0].category, 'retry')
   assert.equal(notice.blocks[0].state, 'scheduled')
+})
+
+test('repeated_images_in_tool_results_stay_folded_under_their_tool_rows', () => {
+  const attachment = {
+    type: 'image',
+    attachment: {
+      attachmentId: 'sha256:93de4ad5',
+      mediaType: 'image/jpeg',
+      bytes: 103_803,
+      width: 786,
+      height: 1704,
+      name: 'attention-capsule__iphone_light.png',
+    },
+  }
+  for (let seq = 0; seq < 3; seq += 1) {
+    const result = one(event('tool/result', {
+      message: {
+        id: `m${seq}`,
+        source: { callId: `call-${seq}` },
+        content: [{ type: 'text', text: 'read_image' }, attachment],
+      },
+    }, { seq }))
+    assert.equal(result.blocks.length, 1)
+    assert.equal(result.blocks[0].type, 'tool_activity')
+    assert.equal(result.blocks[0].result[1].type, 'attachment')
+    assert.equal(result.blocks[0].result[1].name, 'attention-capsule__iphone_light.png')
+    assert.equal(result.blocks[0].result[1].size, 103_803)
+  }
 })
 
 // ---------------------------------------------------------------------------
@@ -1108,8 +1138,9 @@ test('attachment sanitization is byte/character exact', () => {
     callId: 'c',
     message: { content: [{ type: 'future', attachment: { attachmentId: 'sha256:e' } }] },
   }))
-  assert.equal(nested.blocks[1].type, 'attachment')
-  assert.equal(nested.blocks[1].available, true)
+  assert.equal(nested.blocks.length, 1)
+  assert.equal(nested.blocks[0].result[0].type, 'attachment')
+  assert.equal(nested.blocks[0].result[0].available, true)
 })
 
 test('compaction and retry lifecycle events are classified', () => {

@@ -1,5 +1,6 @@
 package com.whalerein.android.corebridge
 
+import android.content.Context
 import com.whalerein.android.corebridge.diagnostics.CoreDiagnosticReceiver
 import com.whalerein.android.corebridge.diagnostics.newDiagnosticContext
 import com.whalerein.android.corebridge.secret.AndroidSecretStore
@@ -41,17 +42,18 @@ class CoreBridge private constructor(
          * the app has not enabled the journal.
          */
         fun open(
+            context: Context,
             configPath: String,
             instanceDirectory: File,
             diagnosticReceiver: CoreDiagnosticReceiver? = null,
         ): CoreBridge {
-            val context = diagnosticReceiver?.let { newDiagnosticContext(it) }
+            val diagnosticContext = diagnosticReceiver?.let { newDiagnosticContext(it) }
             val secretDiagnostics = diagnosticReceiver?.let { receiver ->
                 SecretStoreDiagnostics { code ->
                     receiver.onDiagnostic(
                         DiagnosticEventView(
                             timeUnixMillis(),
-                            context?.traceId() ?: "",
+                            diagnosticContext?.traceId() ?: "",
                             "warn",
                             code,
                             emptyMap(),
@@ -68,7 +70,7 @@ class CoreBridge private constructor(
                 diagnosticReceiver?.onDiagnostic(
                     DiagnosticEventView(
                         timeUnixMillis(),
-                        context?.traceId() ?: "",
+                        diagnosticContext?.traceId() ?: "",
                         "warn",
                         "native_trust_roots_unavailable",
                         emptyMap(),
@@ -77,11 +79,19 @@ class CoreBridge private constructor(
                 null
             }
             val secrets = AndroidSecretStore.create(instanceDirectory, secretDiagnostics)
+            // Core owns the attachment cache: the shell supplies one absolute,
+            // purgeable cache directory per instance (the instance directory
+            // name is the profile id) and never touches the files inside it.
+            val attachmentCacheDirectory =
+                File(context.cacheDir, "WhaleRein/${instanceDirectory.name}/attachments")
+                    .apply { mkdirs() }
+                    .absolutePath
             val controller = MobileAppController.open(
                 configPath,
                 secrets,
-                context,
+                diagnosticContext,
                 platformTrust,
+                attachmentCacheDirectory,
             )
             return CoreBridge(controller)
         }

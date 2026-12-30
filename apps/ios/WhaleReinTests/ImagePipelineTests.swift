@@ -212,3 +212,34 @@ private final class LockFlag: @unchecked Sendable {
         }
     }
 }
+
+@MainActor
+@Suite("Image pipeline full-screen lookup")
+struct ImagePipelineFullLookupTests {
+    private func fixtureImage() throws -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("whalerein-full-lookup-\(UUID().uuidString).png")
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 120, height: 80), format: format)
+        let image = renderer.image { context in
+            UIColor.systemTeal.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 120, height: 80))
+        }
+        let data = try #require(image.pngData())
+        try data.write(to: url, options: .atomic)
+        return url
+    }
+
+    @Test func a_decoded_full_image_is_available_to_the_synchronous_lookup() async throws {
+        let url = try fixtureImage()
+        defer { try? FileManager.default.removeItem(at: url) }
+        ImagePipeline.shared.purge()
+        #expect(ImagePipeline.shared.cachedFullImage(at: url, maxPixel: 900) == nil)
+        let decoded = await ImagePipeline.shared.fullImage(at: url, maxPixel: 900)
+        #expect(decoded != nil)
+        #expect(ImagePipeline.shared.cachedFullImage(at: url, maxPixel: 900) != nil)
+        ImagePipeline.shared.purge()
+        #expect(ImagePipeline.shared.cachedFullImage(at: url, maxPixel: 900) == nil)
+    }
+}

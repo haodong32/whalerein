@@ -101,6 +101,12 @@ struct MessageRowView: View {
         .accessibilityIdentifier("message.\(item.itemId)")
     }
 
+    /// Display segments for assistant rows: consecutive image attachments merge
+    /// into one gallery, everything else keeps its authored position.
+    private var displaySegments: [MessageDisplaySegment] {
+        MessageDisplaySegments.segments(for: contentBlocks)
+    }
+
     private var userAttachments: [TimelineBlock] {
         contentBlocks.filter { if case .attachment = $0.payload { return true }; return false }
     }
@@ -151,7 +157,17 @@ struct MessageRowView: View {
 
     @ViewBuilder
     private func userAttachmentView(_ block: TimelineBlock) -> some View {
-        if case .attachment(let mediaType, let name, let size, let available, let reference) = block.payload {
+        if case .attachment(
+            let mediaType,
+            let name,
+            let size,
+            let available,
+            let reference,
+            let cacheKey,
+            _,
+            _,
+            _
+        ) = block.payload {
             AttachmentBlockView(
                 bridge: bridge,
                 mediaType: mediaType,
@@ -159,6 +175,7 @@ struct MessageRowView: View {
                 size: size,
                 available: available,
                 attachmentRef: reference,
+                cacheKey: cacheKey,
                 hostId: hostId,
                 sessionId: sessionId,
                 embeddedInBubble: true
@@ -220,6 +237,8 @@ struct MessageRowView: View {
                     ActiveWorkStepRows(
                         steps: steps,
                         bridge: bridge,
+                        hostId: hostId,
+                        sessionId: sessionId,
                         expandedBlockIds: expandedBlockIds,
                         onToggleExpand: onToggleExpand
                     )
@@ -227,6 +246,8 @@ struct MessageRowView: View {
                     TurnWorkDisclosure(
                         itemId: item.itemId,
                         bridge: bridge,
+                        hostId: hostId,
+                        sessionId: sessionId,
                         steps: steps,
                         durationText: durationText,
                         expandedBlockIds: expandedBlockIds,
@@ -242,8 +263,8 @@ struct MessageRowView: View {
             if !contentBlocks.isEmpty {
                 withMessageContextMenu(
                     VStack(alignment: .leading, spacing: 8) {
-                        ForEach(contentBlocks) { block in
-                            blockView(block)
+                        ForEach(displaySegments) { segment in
+                            segmentView(segment)
                         }
                     }
                 )
@@ -317,6 +338,30 @@ struct MessageRowView: View {
     }
 
     @ViewBuilder
+    private func segmentView(_ segment: MessageDisplaySegment) -> some View {
+        switch segment {
+        case .block(let block):
+            blockView(block)
+        case .attachment(let block):
+            if let attachment = InlineImageAttachment(block.payload) {
+                InlineImageAttachmentView(
+                    bridge: bridge,
+                    attachment: attachment,
+                    hostId: hostId,
+                    sessionId: sessionId
+                )
+            }
+        case .imageGallery(let payloads):
+            InlineImageGalleryView(
+                bridge: bridge,
+                payloads: payloads,
+                hostId: hostId,
+                sessionId: sessionId
+            )
+        }
+    }
+
+    @ViewBuilder
     private func blockView(_ block: TimelineBlock) -> some View {
         switch block.payload {
         case .text(let text):
@@ -341,7 +386,17 @@ struct MessageRowView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-        case .attachment(let mediaType, let name, let size, let available, let reference):
+        case .attachment(
+            let mediaType,
+            let name,
+            let size,
+            let available,
+            let reference,
+            let cacheKey,
+            _,
+            _,
+            _
+        ):
             AttachmentBlockView(
                 bridge: bridge,
                 mediaType: mediaType,
@@ -349,6 +404,7 @@ struct MessageRowView: View {
                 size: size,
                 available: available,
                 attachmentRef: reference,
+                cacheKey: cacheKey,
                 hostId: hostId,
                 sessionId: sessionId
             )

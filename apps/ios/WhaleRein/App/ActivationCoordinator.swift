@@ -322,6 +322,14 @@ final class ActivationCoordinator {
                 isDirectory: true
             )
             try? FileManager.default.removeItem(at: downloads)
+            // Core's persistent attachment cache lives in purgeable Caches, so
+            // a signed-out identity must sweep it too instead of relying only on
+            // Core's in-band reset. The instance id is the last path component
+            // of the shell's per-instance directory.
+            let cache = AppStorageLocations.attachmentCacheDirectory(
+                instanceId: shellInstanceDirectory.lastPathComponent
+            )
+            try? FileManager.default.removeItem(at: cache)
         }
         ImagePipeline.shared.purge()
         StreamMarkdownEngine.purgeAll()

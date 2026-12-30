@@ -11,6 +11,41 @@ use crate::app_state::snapshot::{
     PushPreferences, QuestionAnswerInput, QueueItemAction, SessionCreateRequest, SessionRef,
 };
 
+/// Network budget Core applies to automatic attachment downloads.
+///
+/// The shell derives it from the OS path monitor (Wi-Fi/unmetered versus
+/// cellular, low-data mode or expensive) and Core owns the byte thresholds, so
+/// every client applies the same policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
+pub enum NetworkTier {
+    /// Wi-Fi or an unmetered path: images up to 10 MiB download automatically.
+    #[default]
+    Unconstrained,
+    /// Cellular, low-data mode or an expensive path: images up to 2 MiB
+    /// download automatically, larger ones wait for an explicit tap.
+    Constrained,
+}
+
+impl NetworkTier {
+    /// Largest attachment this tier downloads without an explicit request.
+    pub(crate) fn automatic_download_limit(self) -> u64 {
+        match self {
+            Self::Unconstrained => 10 * 1024 * 1024,
+            Self::Constrained => 2 * 1024 * 1024,
+        }
+    }
+
+    /// Whether an occurrence of `size` bytes is inside the tier's budget.
+    ///
+    /// An unknown size (`0`) is never prefetched: the shell has not reported a
+    /// byte count, so Core would otherwise be guessing at the reader's cost.
+    pub(crate) fn allows_automatic_download(self, size: u64) -> bool {
+        size > 0 && size <= self.automatic_download_limit()
+    }
+}
+
 /// One cross-platform user intent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -377,6 +412,38 @@ pub enum AppAction {
         outcome: AppExportOutcome,
         #[serde(default)]
         generation: u64,
+    },
+    /// Ask Core to keep one attachment in its own persistent cache.
+    ///
+    /// This is the single entry point for the automatic-download policy: Core
+    /// decides from the size, the network tier and `manual` whether to fetch now,
+    /// queue the content, or surface a manual-download capsule. It is
+    /// idempotent: repeated calls for the same content key only refresh the
+    /// occurrence reference.
+    EnsureAttachmentCached {
+        session: SessionRef,
+        /// Stable Host content key. Empty falls back to the occurrence
+        /// reference for an old Host.
+        #[serde(default)]
+        cache_key: String,
+        /// The freshest occurrence reference the caller holds.
+        attachment_ref: String,
+        media_type: String,
+        name: String,
+        size: u64,
+        network_tier: NetworkTier,
+        /// True for an explicit user tap: bypasses the tier budget but never
+        /// the Host policy.
+        #[serde(default)]
+        manual: bool,
+    },
+    /// Drop a queued automatic prefetch that scrolled out of the viewport.
+    ///
+    /// Only a not-yet-started automatic request is cancelled; a running
+    /// transfer and an explicit user request are left alone.
+    CancelQueuedAutoAttachment {
+        session: SessionRef,
+        cache_key: String,
     },
 
     /// List retained sends and pending control/pairing operations.

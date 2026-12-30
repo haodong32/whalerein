@@ -680,6 +680,61 @@ impl ConversationStore {
         self.session.as_ref()
     }
 
+    /// Fill verified local paths into committed attachment blocks.
+    ///
+    /// The persistent attachment cache is the only source of those paths: a
+    /// block carries the stable content key, and Core joins the verified copy
+    /// before the shell sees the snapshot, so an inline image renders on the
+    /// first frame after a relaunch or history refresh. Returns true when a
+    /// block changed, which republishes the conversation.
+    pub(crate) fn hydrate_attachment_paths(
+        &mut self,
+        session: &SessionRef,
+        resolve: &dyn Fn(&str) -> Option<String>,
+    ) -> bool {
+        if self.session.as_ref() != Some(session) {
+            return false;
+        }
+        let mut changed = false;
+        for item in &mut self.timeline {
+            for block in &mut item.blocks {
+                match &mut block.payload {
+                    crate::app_state::snapshot::BlockPayload::Attachment {
+                        cache_key,
+                        reference,
+                        local_path,
+                        ..
+                    } => {
+                        let key = super::attachments::stable_attachment_key(cache_key, reference);
+                        let hydrated = resolve(&key);
+                        if *local_path != hydrated {
+                            *local_path = hydrated;
+                            changed = true;
+                        }
+                    }
+                    crate::app_state::snapshot::BlockPayload::Tool { attachments, .. } => {
+                        for attachment in attachments.iter_mut() {
+                            let key = super::attachments::stable_attachment_key(
+                                &attachment.cache_key,
+                                &attachment.reference,
+                            );
+                            let hydrated = resolve(&key);
+                            if attachment.local_path != hydrated {
+                                attachment.local_path = hydrated;
+                                changed = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if changed {
+            self.bump();
+        }
+        changed
+    }
+
     pub(crate) fn generation(&self) -> u64 {
         self.open_generation
     }
@@ -7121,5 +7176,131 @@ mod tests {
             store.take_carried_deferred_stop(&live_session, Some(&live_send), None),
             "dead failed/rejected sends must never evict a live carried stop"
         );
+    }
+
+    #[test]
+    fn attachment_paths_hydrate_from_the_attachment_cache() {
+        use crate::conversation::content_block;
+        let mut store = opened();
+        let mut message = message("m-cached", "see image", MessageRole::User, 10);
+        message.blocks = vec![
+            crate::conversation::ContentBlock {
+                block_id: "b-text".into(),
+                content: Some(content_block::Content::Text(content_block::TextContent {
+                    text: "see image".into(),
+                })),
+            },
+            crate::conversation::ContentBlock {
+                block_id: "attachment-1".into(),
+                content: Some(content_block::Content::Attachment(
+                    content_block::AttachmentContent {
+                        media_type: "image/png".into(),
+                        name: "shot.png".into(),
+                        size: 42,
+                        available: true,
+                        attachment_ref: "ref-1".into(),
+                        cache_key: "content-key".into(),
+                        width: 10,
+                        height: 20,
+                    },
+                )),
+            },
+        ];
+        store.apply_cached_history(&[message]);
+        // Nothing resolved yet: the block stays idle.
+        let timeline = store.snapshot().timeline;
+        let Some(crate::app_state::snapshot::BlockPayload::Attachment { local_path, .. }) =
+            timeline[0].blocks.get(1).map(|block| &block.payload)
+        else {
+            panic!("attachment block");
+        };
+        assert_eq!(local_path, &None);
+
+        let revision = store.revision();
+        let resolved = "/cache/content-key.png".to_owned();
+        let hydrate = |candidate: &str| (candidate == "content-key").then(|| resolved.clone());
+        assert!(store.hydrate_attachment_paths(&session(), &hydrate));
+        assert!(
+            store.revision() > revision,
+            "a hydrated block republishes the conversation"
+        );
+        let timeline = store.snapshot().timeline;
+        let Some(crate::app_state::snapshot::BlockPayload::Attachment { local_path, .. }) =
+            timeline[0].blocks.get(1).map(|block| &block.payload)
+        else {
+            panic!("attachment block");
+        };
+        assert_eq!(local_path.as_deref(), Some("/cache/content-key.png"));
+        // Idempotent: hydrating again with the same resolver changes nothing.
+        let revision = store.revision();
+        assert!(!store.hydrate_attachment_paths(&session(), &hydrate));
+        assert_eq!(store.revision(), revision);
+        // A resolver that no longer knows the copy clears the stale path.
+        assert!(store.hydrate_attachment_paths(&session(), &|_| None));
+        let timeline = store.snapshot().timeline;
+        let Some(crate::app_state::snapshot::BlockPayload::Attachment { local_path, .. }) =
+            timeline[0].blocks.get(1).map(|block| &block.payload)
+        else {
+            panic!("attachment block");
+        };
+        assert_eq!(local_path, &None);
+        // A different session never hydrates into an unopened conversation.
+        let other = SessionRef::new("host", "other");
+        assert!(!store.hydrate_attachment_paths(&other, &|_| Some("/cache/x".into())));
+    }
+
+    #[test]
+    fn tool_result_attachment_paths_hydrate_too() {
+        let mut store = opened();
+        let mut message = message("m-tool", "", MessageRole::Tool, 10);
+        message.blocks = vec![crate::conversation::ContentBlock {
+            block_id: "tool-1".into(),
+            content: Some(crate::conversation::content_block::Content::ToolActivity(
+                crate::conversation::ToolActivity {
+                    id: crate::conversation::ToolActivityId {
+                        call_id: "call-1".into(),
+                    },
+                    name: "read_image".into(),
+                    summary: None,
+                    order: 1,
+                    state: crate::conversation::ToolState::Succeeded,
+                    stages: vec![crate::conversation::ToolStage::Settlement],
+                    progress: None,
+                    failure_code: None,
+                    result: vec![crate::conversation::ToolResultPart::Attachment(
+                        crate::conversation::content_block::AttachmentContent {
+                            media_type: "image/jpeg".into(),
+                            name: "shot.jpg".into(),
+                            size: 9,
+                            available: true,
+                            attachment_ref: "ref-tool".into(),
+                            cache_key: "tool-key".into(),
+                            width: 4,
+                            height: 3,
+                        },
+                    )],
+                    outcome: crate::conversation::ToolOutcome::Succeeded,
+                    attempt: None,
+                    call_missing: false,
+                    questions: Vec::new(),
+                },
+            )),
+        }];
+        store.apply_cached_history(&[message]);
+        assert!(store.hydrate_attachment_paths(&session(), &|key| {
+            (key == "tool-key").then(|| "/cache/tool-key.jpg".to_owned())
+        }));
+        let timeline = store.snapshot().timeline;
+        let Some(crate::app_state::snapshot::BlockPayload::Tool { attachments, .. }) =
+            timeline[0].blocks.first().map(|block| &block.payload)
+        else {
+            panic!("tool block");
+        };
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(
+            attachments[0].local_path.as_deref(),
+            Some("/cache/tool-key.jpg")
+        );
+        assert_eq!(attachments[0].cache_key, "tool-key");
     }
 }

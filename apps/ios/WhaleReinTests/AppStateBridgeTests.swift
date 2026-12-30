@@ -188,7 +188,8 @@ final class AppStateBridgeTests: XCTestCase {
                         progress: nil,
                         failureCode: nil,
                         output: nil,
-                        questions: []
+                        questions: [],
+                        attachments: []
                     )
                 )
             ],

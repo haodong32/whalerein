@@ -538,6 +538,7 @@ impl FixtureSpec {
                     )
                 })
                 .collect(),
+            materialize_attachments: false,
         }
     }
 }

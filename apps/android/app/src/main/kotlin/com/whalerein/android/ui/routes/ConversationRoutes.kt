@@ -134,6 +134,9 @@ fun ConversationRoute(
         onRetryContentRead = controller::retryContentRead,
         onConsumeAnnouncement = controller::consumeAnnouncement,
         onSaveAttachment = onSaveAttachment,
+        onEnsureAttachment = controller::ensureAttachmentCached,
+        onCancelAttachmentDownload = controller::cancelAttachmentDownload,
+        onCancelQueuedAuto = controller::cancelQueuedAutoAttachment,
         modifier = Modifier.fillMaxSize(),
     )
 

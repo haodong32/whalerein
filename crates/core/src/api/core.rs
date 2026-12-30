@@ -40,6 +40,7 @@ use crate::session::SessionKey;
 use crate::sync::SyncService;
 
 mod account_session;
+pub(crate) mod attachment_cache;
 pub(super) mod cloud_pairing;
 mod diagnostic_capture;
 use diagnostic_capture::DiagnosticCapture;
@@ -238,6 +239,9 @@ pub struct Core {
     identity: Arc<Mutex<Option<Arc<crate::security::device::DeviceIdentity>>>>,
     identity_init: Arc<Mutex<()>>,
     cache: Arc<Mutex<Option<Arc<Cache>>>>,
+    /// Recoverable directory for verified attachment copies. `None` keeps the
+    /// attachment state in memory only (CLI, single-shot callers).
+    attachment_cache_dir: Option<PathBuf>,
     pub(crate) watch_active: Arc<AtomicBool>,
     /// One device connection per Host, independent of any session.
     connections: Arc<crate::connection::HostConnections>,

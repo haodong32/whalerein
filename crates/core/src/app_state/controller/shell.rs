@@ -261,6 +261,9 @@ impl AppController {
     /// never awaits the control plane. Both branches are fenced by one bootstrap
     /// generation, so a second `Bootstrap` supersedes the first cleanly.
     pub(super) async fn bootstrap(&self) -> AppResult<()> {
+        // Hydrate Core's verified attachment copies before the first
+        // conversation read so inline images render from disk immediately.
+        self.restore_cached_attachments();
         let generation = self.shared.begin_bootstrap();
         // Fence captured BEFORE the local reads: a forget/revoke or a Cloud
         // account transition while those reads are in flight must discard this
@@ -765,6 +768,10 @@ impl AppController {
         // that owned the registration disappears.
         let _ = self.shared.backend.cleanup_push_registration().await;
         self.shared.reset_identity_scope();
+        // Attachment bytes live outside the cache database, so the reset also
+        // sweeps Core's own cache directory: a signed-out identity must not
+        // leave verified images behind.
+        let _ = self.shared.backend.clear_cached_attachments();
         let _ = self.shared.backend.stop_host_monitor().await;
         self.cancel_wait();
         self.clear_last_session().await;
