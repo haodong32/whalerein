@@ -132,6 +132,21 @@ export function createClient(ctx, directory) {
     )),
     permissionReply: (sessionId, requestId, decision) => call(() => requireMethod(ctx.permission?.reply, 'permission.reply')
       .call(ctx.permission, { sessionID: sessionId, requestID: requestId, decision })),
+    formList: sessionId => call(async () => {
+      const formApi = ctx.session?.form ?? ctx.form
+      if (typeof formApi?.list !== 'function') return []
+      return unwrapData(await formApi.list({ sessionID: sessionId }))
+    }),
+    formReply: (sessionId, formId, answer) => call(() => {
+      const formApi = ctx.session?.form ?? ctx.form
+      return requireMethod(formApi?.reply, 'session.form.reply')
+        .call(formApi, { sessionID: sessionId, formID: formId, answer })
+    }),
+    formCancel: (sessionId, formId, message) => call(() => {
+      const formApi = ctx.session?.form ?? ctx.form
+      return requireMethod(formApi?.cancel, 'session.form.cancel')
+        .call(formApi, { sessionID: sessionId, formID: formId, ...(message ? { message } : {}) })
+    }),
     modelList: () => call(async () => unwrapData(
       await requireMethod(ctx.model?.list, 'model.list').call(ctx.model),
     )),

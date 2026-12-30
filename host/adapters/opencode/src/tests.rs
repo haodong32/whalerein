@@ -187,6 +187,7 @@ fn spec_carries_the_frozen_product_identity() {
         "model.read",
         "model.select",
         "approval.decide",
+        "question.answer",
     ] {
         assert!(
             OPENCODE_SPEC
@@ -200,7 +201,6 @@ fn spec_carries_the_frozen_product_identity() {
         assert!(
             *method != "session.fork"
                 && !method.starts_with("queue.")
-                && !method.starts_with("question.")
                 && !method.starts_with("attachment.")
                 && !method.starts_with("session.wait"),
             "{method} must not be mapped"
@@ -226,7 +226,9 @@ fn spec_carries_the_frozen_product_identity() {
             "session.send",
             "session.cancel",
             "model.select",
-            "approval.decide"
+            "approval.decide",
+            "question.answer",
+            "question.cancel",
         ]
         .as_slice()
     );

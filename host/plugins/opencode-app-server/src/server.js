@@ -21,6 +21,7 @@ import { createIdentity } from './identity.js'
 import { createLive } from './live.js'
 import { createModels } from './models.js'
 import { OPENCODE_PRODUCT } from './product.js'
+import { createQuestions } from './questions.js'
 import { createWorkspaceRouter } from './router.js'
 import { createSessions } from './sessions.js'
 
@@ -55,14 +56,20 @@ export async function createAppServer({ ctx, options = {} } = {}) {
   const live = createLive()
   const models = createModels({ client: router.client })
   const approvals = createApprovals({ client: router.client, arbiter })
-  const sessions = createSessions({
+  let sessions
+  const questions = createQuestions({
+    client: router.client,
+    onChanged: sessionId => sessions?.notifyQuestionsChanged(sessionId),
+  })
+  sessions = createSessions({
     client: router.client,
     directory: identity.profile_dir,
     live,
     approvals,
     models,
+    questions,
   })
-  const methods = { ...sessions.methods, ...models.methods, ...approvals.methods }
+  const methods = { ...sessions.methods, ...models.methods, ...approvals.methods, ...questions.methods }
   const dedupe = createRequestDedupe({
     ttlMs: options.dedupeTtlMs,
     maxEntries: options.dedupeMaxEntries,
@@ -173,6 +180,7 @@ export async function createAppServer({ ctx, options = {} } = {}) {
       seenEvents.clear()
       sessions.close()
       approvals.close()
+      questions.clear()
       live.clear()
       models.clear()
       await transport?.close()

@@ -95,7 +95,7 @@ function blockIdOf(prefix, ordinal) {
  * @param {object} options.approvals approval bridge
  * @param {object} options.models model bridge
  */
-export function createSessions({ client, directory, live, approvals, models } = {}) {
+export function createSessions({ client, directory, live, approvals, models, questions } = {}) {
   const books = new Map()
   const bySession = new Map()
   const watches = createWatchBook({ maxPerClient: MAX_WATCHES })
@@ -194,6 +194,12 @@ export function createSessions({ client, directory, live, approvals, models } = 
     }
   }
 
+  function notifyQuestionsChanged(sessionId) {
+    if (!sessionId) return
+    broadcast(sessionId, [{ method: 'questions.changed', params: { session_id: sessionId } }])
+    broadcastActivity({ session_id: sessionId, kind: 'questions_changed' })
+  }
+
   function broadcastActivity(payload) {
     activity.broadcast(payload)
   }
@@ -279,7 +285,7 @@ export function createSessions({ client, directory, live, approvals, models } = 
       items.push(normalizeSessionSummary(session, {
         directory,
         running: live.isRunning(session.id) || isSessionRunning(session),
-        needsConfirmation: approvals.hasPending(session.id),
+        needsConfirmation: approvals.hasPending(session.id) || (questions?.hasOpen(session.id) ?? false),
       }))
     }
     items.sort((left, right) => (
@@ -319,14 +325,18 @@ export function createSessions({ client, directory, live, approvals, models } = 
     const [session] = await Promise.all([
       client.sessionGet(sessionId),
       approvals.hydrate(sessionId),
+      questions?.hydrate(sessionId),
     ])
     const running = live.isRunning(sessionId) || isSessionRunning(session)
+    const pendingInput = []
+    if (approvals.hasPending(sessionId)) pendingInput.push('approval')
+    if (questions?.hasOpen(sessionId)) pendingInput.push('question')
     return {
       state: {
         active: true,
         running,
         queue_available: false,
-        pending_input: approvals.hasPending(sessionId) ? ['approval'] : [],
+        pending_input: pendingInput,
       },
     }
   }
@@ -344,6 +354,7 @@ export function createSessions({ client, directory, live, approvals, models } = 
     const [entries] = await Promise.all([
       syncMessages(sessionId),
       approvals.hydrate(sessionId),
+      questions?.hydrate(sessionId),
     ])
     const baseline = entries.length
     const entry = watches.open(transportClient, {
@@ -650,6 +661,18 @@ export function createSessions({ client, directory, live, approvals, models } = 
         }
         return
       }
+      case 'form.created': {
+        questions?.created(data)
+        return
+      }
+      case 'form.replied': {
+        questions?.replied(data)
+        return
+      }
+      case 'form.cancelled': {
+        questions?.cancelled(data)
+        return
+      }
       case 'model.updated':
       case 'provider.updated': {
         models.invalidateCatalog()
@@ -693,5 +716,5 @@ export function createSessions({ client, directory, live, approvals, models } = 
     'session.message_reply': messageReply,
   }
 
-  return { methods, handleEvent, broadcastActivity, close, forget }
+  return { methods, handleEvent, broadcastActivity, notifyQuestionsChanged, close, forget }
 }

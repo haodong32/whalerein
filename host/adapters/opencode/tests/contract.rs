@@ -13,6 +13,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use tokio::time::timeout;
+use whalerein_hub::question::BatchAnswerItem;
 use whalerein_hub::{
     ActivityEvent, AgentAdapter, CreateRequest, Decision, ExecutionOutcome, HistoryBlock,
     HistoryCursor, HistoryMessage, Interests, LiveUpdate, NativeCommand, NativeSessionId,
@@ -685,4 +686,86 @@ async fn real_opencode_plugin_satisfies_product_journeys_over_rust_adapter() {
         Some(new_catchup.messages[0].message_id.as_str()),
         "new session first send receipt must equal committed user message_id"
     );
+
+    // Journey 9: OpenCode v2 interactive form question surfaces to the phone
+    // via question_batches, maps the selected label back to OpenCode's option
+    // value, unblocks the turn, and clears the question inventory.
+    assert!(
+        conn.supports_question_batches(),
+        "opencode adapter must advertise question batch support"
+    );
+    let q_send = conn
+        .execute(NativeCommand::Send {
+            request_id: "req_question_1".into(),
+            session: session_id.clone(),
+            input: TurnInput::Text("再来一个问题".into()),
+        })
+        .await
+        .expect("send question-triggering prompt");
+    assert!(q_send.is_confirmed());
+
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if let SourceEvent::QuestionsChanged { session } =
+                watch.events.recv().await.expect("watch channel open")
+            {
+                if session == session_id {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("QuestionsChanged timed out");
+
+    let inv = conn
+        .question_batches(&session_id)
+        .await
+        .expect("list question batches");
+    assert_eq!(inv.batches.len(), 1);
+    let batch = &inv.batches[0];
+    assert!(batch.answerable);
+    assert_eq!(batch.questions.len(), 1);
+    assert_eq!(batch.questions[0].id, "capability");
+    assert_eq!(batch.questions[0].options.len(), 2);
+
+    let answer_outcome = conn
+        .answer_question_batch(
+            batch,
+            &[BatchAnswerItem {
+                id: "capability".into(),
+                selected: vec!["In-app browser (Recommended)".into()],
+                custom: None,
+            }],
+            None,
+        )
+        .await
+        .expect("answer question batch");
+    assert!(
+        answer_outcome.is_confirmed(),
+        "expected Confirmed question answer, got {answer_outcome:?}"
+    );
+
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if let SourceEvent::HistoryBatch { messages, .. } =
+                watch.events.recv().await.expect("watch channel open")
+            {
+                if messages
+                    .iter()
+                    .any(|m| message_text(m).contains("已选择：browser"))
+                {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("post-question reply timed out");
+
+    let inv_after = conn
+        .question_batches(&session_id)
+        .await
+        .expect("list question batches after answer");
+    assert!(inv_after.batches.is_empty());
 }

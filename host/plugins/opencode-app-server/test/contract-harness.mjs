@@ -68,7 +68,9 @@ let eventSeq = 1
 const nextEventId = () => `ev_${eventSeq++}`
 let messageSeq = 10
 let permSeq = 1
+let formSeq = 1
 const pendingApprovals = new Map()
+const pendingForms = new Map()
 const runningTurns = new Map()
 
 function wirePromptBehavior(fake, dir) {
@@ -83,6 +85,7 @@ function wirePromptBehavior(fake, dir) {
     fake.state.messages.set(sessionID, list)
 
     const requiresApproval = text.includes('运行命令') || text.includes('运行危险命令')
+    const requiresQuestion = text.includes('再来一个问题')
     const isLongRunning = text.includes('长任务')
     setTimeout(() => {
       fake.pushEvent({
@@ -97,6 +100,35 @@ function wirePromptBehavior(fake, dir) {
         location: { directory: dir },
         data: { sessionID, inboxID: userId },
       })
+
+      if (requiresQuestion) {
+        const formId = `frm_${formSeq++}`
+        const form = {
+          id: formId,
+          sessionID,
+          title: '下一个测试哪个能力？',
+          fields: [
+            {
+              key: 'capability',
+              type: 'string',
+              title: '下一个测试哪个能力？',
+              options: [
+                { value: 'browser', label: 'In-app browser (Recommended)', description: '加载 browser skill' },
+                { value: 'subagent', label: 'Subagent 委派', description: '启动子代理' },
+              ],
+              custom: true,
+            },
+          ],
+        }
+        pendingForms.set(formId, { fake, dir, sessionID, assistantId, now, list, form })
+        fake.pushEvent({
+          id: nextEventId(),
+          type: 'form.created',
+          location: { directory: dir },
+          data: { form },
+        })
+        return
+      }
 
       if (isLongRunning) {
         runningTurns.set(sessionID, { fake, dir, assistantId, now, list })
@@ -192,6 +224,65 @@ function wirePromptBehavior(fake, dir) {
         data: { sessionID },
       })
     }, 15)
+  }
+
+  fake.ctx.session.form = {
+    async list({ sessionID }) {
+      const items = []
+      for (const entry of pendingForms.values()) {
+        if (entry.sessionID === sessionID) items.push(entry.form)
+      }
+      return items
+    },
+    async reply({ sessionID, formID, answer }) {
+      const pending = pendingForms.get(formID)
+      if (!pending) return
+      pendingForms.delete(formID)
+      const { fake: owner, dir: ownerDir, assistantId, now, list } = pending
+      owner.pushEvent({
+        id: nextEventId(),
+        type: 'form.replied',
+        location: { directory: ownerDir },
+        data: { id: formID, sessionID, answer },
+      })
+      setTimeout(() => {
+        const chosen = answer?.capability ?? ''
+        const replyText = `已选择：${chosen}`
+        owner.pushEvent({
+          id: nextEventId(),
+          type: 'session.text.delta',
+          location: { directory: ownerDir },
+          data: { sessionID, assistantMessageID: assistantId, ordinal: 0, delta: replyText },
+        })
+        list.push(assistantMessage(assistantId, {
+          text: replyText,
+          time: { created: now + 50, completed: now + 80 },
+        }))
+        owner.pushEvent({
+          id: nextEventId(),
+          type: 'session.step.ended',
+          location: { directory: ownerDir },
+          data: { sessionID, assistantMessageID: assistantId },
+        })
+        owner.pushEvent({
+          id: nextEventId(),
+          type: 'session.execution.succeeded',
+          location: { directory: ownerDir },
+          data: { sessionID },
+        })
+      }, 20)
+    },
+    async cancel({ sessionID, formID }) {
+      const pending = pendingForms.get(formID)
+      if (!pending) return
+      pendingForms.delete(formID)
+      pending.fake.pushEvent({
+        id: nextEventId(),
+        type: 'form.cancelled',
+        location: { directory: pending.dir },
+        data: { id: formID, sessionID },
+      })
+    },
   }
 
   fake.ctx.permission.reply = async (call) => {

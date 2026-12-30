@@ -54,6 +54,11 @@ export const IMPLEMENTED_METHODS = Object.freeze([
   'approval.subscribe',
   'approval.unsubscribe',
   'approval.decide',
+  'question.list',
+  'question.list_stamp',
+  'question.answer',
+  'question.answer_admission',
+  'question.cancel',
 ])
 
 /**
@@ -69,10 +74,7 @@ export const KNOWN_METHODS = Object.freeze([
   'session.cancel_wait',
   'queue.read',
   'queue.update',
-  'question.list',
   'question.content',
-  'question.answer',
-  'question.cancel',
   'question.abort_answer',
   'attachment.open',
   'attachment.pull',
@@ -93,6 +95,7 @@ export const WATCH_METHODS = Object.freeze([
   'live.reset',
   'live.ended',
   'run_phase',
+  'questions.changed',
 ])
 
 /** Feature flags for the handshake (`attachments` is deliberately false). */

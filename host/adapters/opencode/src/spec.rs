@@ -89,6 +89,7 @@ const OPENCODE_OPERATION_MAP: &[(&str, OperationKind)] = &[
     ("model.read", OperationKind::ReadModel),
     ("model.select", OperationKind::SetModel),
     ("approval.decide", OperationKind::Approve),
+    ("question.answer", OperationKind::AnswerQuestion),
 ];
 
 /// Methods eligible for bulk transport when the plugin advertises `rpc.bulk`.
@@ -103,6 +104,8 @@ const OPENCODE_FENCED_METHODS: &[&str] = &[
     "session.cancel",
     "model.select",
     "approval.decide",
+    "question.answer",
+    "question.cancel",
 ];
 
 /// OpenCode product spec.
