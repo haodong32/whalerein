@@ -101,7 +101,6 @@ pub struct Scenario {
     pub draft_text: Option<String>,
     pub draft_remote_refs: Vec<AppDraftRemoteRef>,
     pub draft_local_uploads: Vec<AppDraftLocalUpload>,
-    pub draft_active_skill: Option<String>,
 }
 
 /// Seeded remote filesystem policy for deterministic picker scenarios.
@@ -379,7 +378,6 @@ impl AppController {
                 state.draft_text.clone(),
                 state.draft_local_uploads.clone(),
                 state.draft_remote_refs.clone(),
-                state.draft_active_skill.clone(),
             );
             if let Some(seed) = state.completion.clone() {
                 let catalog: Vec<AppCompletionItem> = state

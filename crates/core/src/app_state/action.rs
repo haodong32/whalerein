@@ -295,8 +295,6 @@ pub enum AppAction {
     },
     /// Remove one draft attachment or remote reference.
     RemoveDraftItem { id: String },
-    /// Clear the skill selected by a `/` commit.
-    ClearActiveSkill,
 
     /// Send text through the composer.
     SendMessage {

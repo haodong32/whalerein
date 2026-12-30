@@ -248,12 +248,11 @@ pub struct CachedAttachment {
 pub struct SendAttachments {
     pub local_uploads: Vec<AppDraftLocalUpload>,
     pub remote_refs: Vec<AppDraftRemoteRef>,
-    pub active_skill: Option<String>,
 }
 
 impl SendAttachments {
     pub fn is_empty(&self) -> bool {
-        self.local_uploads.is_empty() && self.remote_refs.is_empty() && self.active_skill.is_none()
+        self.local_uploads.is_empty() && self.remote_refs.is_empty()
     }
 }
 

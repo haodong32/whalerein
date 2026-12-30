@@ -234,13 +234,15 @@ gestures run without a Host.
 
 The composer is a thin renderer of two Core projections:
 `ConversationSnapshot.completion` (the unified `/` and `@` popup) and
-`ConversationSnapshot.draft_local_uploads` / `draft_remote_refs` /
-`draft_active_skill` (the draft tray and skill chip). The shell forwards the
-draft text and the UTF-16 caret offset to Core with `UpdateComposerCursor`; Core
-decides whether a trigger is open, what matches, and what a committed item does
-to the draft. Choosing a completion dispatches `ApplyComposerCompletion`, and a
-remote Host path is opened through `RemoteBrowserSnapshot` /
-`OpenRemoteBrowser` rather than a shell-owned file browser.
+`ConversationSnapshot.draft_local_uploads` / `draft_remote_refs` (the draft tray
+embedded inside the Liquid Glass input pill). The shell forwards the draft text
+and the UTF-16 caret offset to Core with `UpdateComposerCursor`; Core decides
+whether a trigger is open, what matches, and what a committed item does to the
+draft (skills and parameterized commands insert inline `/<trigger> ` text).
+Choosing a completion dispatches `ApplyComposerCompletion`, and a remote Host
+path is opened through `RemoteBrowserSnapshot` / `OpenRemoteBrowser` (with
+pull-to-refresh via `RemoteBrowserRefresh` and stateless pagination via
+`RemoteBrowserLoadMore`) rather than a shell-owned file browser.
 
 Presentation stays in `Views/ComposerAttachAnchorView`,
 `ComposerDraftTrayView`, `ComposerCompletionPopupView`,

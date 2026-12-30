@@ -257,8 +257,6 @@ pub(crate) struct ConversationStore {
     draft_local_uploads: Vec<AppDraftLocalUpload>,
     /// Remote Host references of the composer draft.
     draft_remote_refs: Vec<AppDraftRemoteRef>,
-    /// Skill selected by a `/` completion commit.
-    draft_active_skill: Option<String>,
     /// Monotonic identity for staged upload rows.
     upload_counter: u64,
     queue: Option<QueueView>,
@@ -333,7 +331,6 @@ impl Default for ConversationStore {
             completion_can_browse_host: false,
             draft_local_uploads: Vec::new(),
             draft_remote_refs: Vec::new(),
-            draft_active_skill: None,
             upload_counter: 0,
             queue: None,
             queue_status: LoadStatus::Idle,
@@ -693,7 +690,6 @@ impl ConversationStore {
             completion: self.completion.clone(),
             draft_local_uploads: self.draft_local_uploads.clone(),
             draft_remote_refs: self.draft_remote_refs.clone(),
-            draft_active_skill: self.draft_active_skill.clone(),
             composer,
             delivery,
             queue: self.queue.clone(),
@@ -949,7 +945,6 @@ impl ConversationStore {
         self.completion_can_browse_host = false;
         self.draft_local_uploads.clear();
         self.draft_remote_refs.clear();
-        self.draft_active_skill = None;
         self.queue = None;
         self.queue_status = LoadStatus::Idle;
         self.queue_error = None;
@@ -1208,11 +1203,9 @@ impl ConversationStore {
         match &commit {
             Some(CompletionCommit::Skill { draft: next, .. }) => {
                 self.draft = projected_draft(next);
-                self.draft_active_skill = None;
             }
             Some(CompletionCommit::CommandArgs { draft: next, .. }) => {
                 self.draft = Some(next.clone());
-                self.draft_active_skill = None;
             }
             Some(CompletionCommit::Instant { draft: next, .. }) => {
                 self.draft = projected_draft(next);
@@ -1300,15 +1293,6 @@ impl ConversationStore {
         removed
     }
 
-    /// Drop the skill chip selected by a `/` commit.
-    pub(crate) fn clear_active_skill(&mut self) -> bool {
-        if self.draft_active_skill.take().is_none() {
-            return false;
-        }
-        self.bump();
-        true
-    }
-
     /// Append remote references selected in the browser picker.
     pub(crate) fn apply_remote_refs(&mut self, refs: Vec<AppDraftRemoteRef>) -> usize {
         let appended = merge_remote_refs(&mut self.draft_remote_refs, refs);
@@ -1346,7 +1330,6 @@ impl ConversationStore {
         SendAttachments {
             local_uploads: self.draft_local_uploads.clone(),
             remote_refs: self.draft_remote_refs.clone(),
-            active_skill: self.draft_active_skill.clone(),
         }
     }
 
@@ -1379,10 +1362,9 @@ impl ConversationStore {
         let cleared = std::mem::take(&mut self.draft_local_uploads);
         let had_refs = !self.draft_remote_refs.is_empty();
         let had_draft = self.draft.take().is_some();
-        let had_skill = self.draft_active_skill.take().is_some();
         self.draft_remote_refs.clear();
         self.completion = None;
-        if !cleared.is_empty() || had_refs || had_draft || had_skill {
+        if !cleared.is_empty() || had_refs || had_draft {
             self.bump();
         }
         cleared
@@ -1406,12 +1388,10 @@ impl ConversationStore {
         refs.truncate(crate::app_state::stores::draft_attachments::MAX_REMOTE_REFS);
         let changed = self.draft != text
             || self.draft_local_uploads != uploads
-            || self.draft_remote_refs != refs
-            || self.draft_active_skill.is_some();
+            || self.draft_remote_refs != refs;
         self.draft = text;
         self.draft_local_uploads = uploads;
         self.draft_remote_refs = refs;
-        self.draft_active_skill = None;
         self.completion = None;
         if changed {
             self.bump();
@@ -1420,12 +1400,9 @@ impl ConversationStore {
 
     /// Drop every draft attachment without touching the draft text.
     pub(crate) fn clear_draft_attachments(&mut self) {
-        let changed = !self.draft_local_uploads.is_empty()
-            || !self.draft_remote_refs.is_empty()
-            || self.draft_active_skill.is_some();
+        let changed = !self.draft_local_uploads.is_empty() || !self.draft_remote_refs.is_empty();
         self.draft_local_uploads.clear();
         self.draft_remote_refs.clear();
-        self.draft_active_skill = None;
         if changed {
             self.bump();
         }
@@ -3190,7 +3167,6 @@ impl ConversationStore {
         self.completion_can_browse_host = false;
         self.draft_local_uploads.clear();
         self.draft_remote_refs.clear();
-        self.draft_active_skill = None;
         self.queue = None;
         self.queue_status = LoadStatus::Idle;
         self.queue_error = None;
@@ -3517,12 +3493,10 @@ impl ConversationStore {
         text: Option<String>,
         local_uploads: Vec<AppDraftLocalUpload>,
         remote_refs: Vec<AppDraftRemoteRef>,
-        active_skill: Option<String>,
     ) {
         self.draft = text.filter(|text| !text.is_empty());
         self.draft_local_uploads = local_uploads;
         self.draft_remote_refs = remote_refs;
-        self.draft_active_skill = active_skill;
         self.bump();
     }
 }
@@ -7872,7 +7846,6 @@ mod tests {
             .expect("skill commit");
         assert!(matches!(commit, CompletionCommit::Skill { .. }));
         let snapshot = store.snapshot();
-        assert!(snapshot.draft_active_skill.is_none());
         assert_eq!(snapshot.draft.as_deref(), Some("/review "));
         assert!(snapshot.completion.is_none());
     }
@@ -7996,7 +7969,6 @@ mod tests {
             Some("x".to_owned()),
             vec![staged_upload("u1", "/tmp/a", 1_024, false)],
             Vec::new(),
-            None,
         );
         assert!(restored.validate_draft_attachments().is_ok());
         let mut too_many = opened();
@@ -8006,7 +7978,6 @@ mod tests {
                 .map(|index| staged_upload(&format!("u{index}"), "/tmp/a", 1, false))
                 .collect(),
             Vec::new(),
-            None,
         );
         assert!(too_many.validate_draft_attachments().is_ok());
         too_many.apply_remote_refs(vec![AppDraftRemoteRef {
@@ -8020,7 +7991,7 @@ mod tests {
     }
 
     #[test]
-    fn accepted_send_cleanup_clears_text_skill_refs_and_uploads() {
+    fn accepted_send_cleanup_clears_text_refs_and_uploads() {
         let mut store = opened();
         store.set_draft(Some("x".to_owned()));
         store.seed_draft(
@@ -8033,7 +8004,6 @@ mod tests {
                 full_path: "/work/a".to_owned(),
                 kind: crate::app_state::snapshot::AppRemoteEntryKind::File,
             }],
-            Some("/review".to_owned()),
         );
         let cleared = store.clear_composer_after_accepted_send();
         assert_eq!(cleared.len(), 1);
@@ -8041,7 +8011,6 @@ mod tests {
         assert!(snapshot.draft.is_none());
         assert!(snapshot.draft_local_uploads.is_empty());
         assert!(snapshot.draft_remote_refs.is_empty());
-        assert!(snapshot.draft_active_skill.is_none());
         assert!(store.clear_composer_after_accepted_send().is_empty());
     }
 
@@ -8058,15 +8027,19 @@ mod tests {
                 full_path: "/work/a".to_owned(),
                 kind: crate::app_state::snapshot::AppRemoteEntryKind::File,
             }],
-            None,
         );
         let id = store.begin_send("text", 1, AppDeliveryChoice::Send);
         let draft_payload = store.resend_attachments(None);
         assert_eq!(draft_payload.remote_refs.len(), 1);
         let retained = SendAttachments {
             local_uploads: Vec::new(),
-            remote_refs: Vec::new(),
-            active_skill: Some("/review".to_owned()),
+            remote_refs: vec![AppDraftRemoteRef {
+                id: "r2".to_owned(),
+                host_name: "Host".to_owned(),
+                display_path: "b".to_owned(),
+                full_path: "/work/b".to_owned(),
+                kind: crate::app_state::snapshot::AppRemoteEntryKind::File,
+            }],
         };
         store.set_send_attachments(&id, retained.clone());
         assert_eq!(store.resend_attachments(Some(&id)), retained);

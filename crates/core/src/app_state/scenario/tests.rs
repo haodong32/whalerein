@@ -804,7 +804,6 @@ mod picker_scenario_tests {
             .await
             .expect("commit");
         let snapshot = conversation(&controller);
-        assert!(snapshot.draft_active_skill.is_none());
         assert_eq!(snapshot.draft.as_deref(), Some("/review "));
         assert!(snapshot.completion.is_none());
 
@@ -901,7 +900,6 @@ mod picker_scenario_tests {
             .iter()
             .all(|upload| upload.upload_state == AppDraftUploadState::Staged));
         assert_eq!(snapshot.draft_remote_refs.len(), 1);
-        assert!(snapshot.draft_active_skill.is_none());
 
         controller
             .dispatch(AppAction::RemoveDraftItem {
@@ -912,11 +910,6 @@ mod picker_scenario_tests {
         let snapshot = conversation(&controller);
         assert_eq!(snapshot.draft_local_uploads.len(), 1);
         assert_eq!(snapshot.draft_local_uploads[0].id, "upload-1");
-        controller
-            .dispatch(AppAction::ClearActiveSkill)
-            .await
-            .expect("skill");
-        assert!(conversation(&controller).draft_active_skill.is_none());
         controller
             .dispatch(AppAction::RemoveDraftItem {
                 id: "missing".to_owned(),
@@ -984,7 +977,6 @@ mod picker_scenario_tests {
         let snapshot = conversation(&controller);
         assert!(snapshot.draft_local_uploads.is_empty());
         assert!(snapshot.draft_remote_refs.is_empty());
-        assert!(snapshot.draft_active_skill.is_none());
         assert!(
             !file.exists(),
             "an accepted send deletes its temporary staging file"

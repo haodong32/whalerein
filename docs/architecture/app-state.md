@@ -176,16 +176,17 @@ list in a permanent "connecting" state.
 | `SessionManagementStore` | Active catalog/model, session-keyed inspection (display/details/model), Agents, create/fork/select, retained mutation outcome | `ModelCatalogView`, `ModelPickerView`, `EffectiveModelView`, `inspection` display/details/model projection, session detail/Agents, mutation states, `retained_mutation` |
 | `AttachmentStore` | Verified downloads, export outcome, described metadata, the viewport prefetch queue and the verified local copy index | `AttachmentTransfer[]` with progress, verified result, stable `cache_key` and origin, attachment descriptors |
 | `DiagnosticsStore` | Redacted capture and export | exact document text/bytes, the structured summary projected from the same captured facts, Host report, capture id, sizes, export path |
-| `RemoteBrowserStore` | Host filesystem picker session: mode (multi-select reference or single directory), anchor (workspace/home/recent), current directory, entries, cross-directory selection, search query, filter, capability gate | `RemoteBrowserSnapshot`: `current_path`, `home_path`/`workspace_path`, Core-derived `breadcrumbs` (POSIX and Windows roots), `AppRemoteBrowserEntry[]`, `selected_paths`, `load_state` (idle/loading/loaded with truncation total/offline/permission-denied/failed), `can_create_folder` |
+| `RemoteBrowserStore` | Host filesystem picker session: mode (multi-select reference or single directory), anchor (workspace/home/recent), current directory, entries, stateless pagination (`has_more`/`loading_more`), cross-directory selection, search query, filter, capability gate | `RemoteBrowserSnapshot`: `current_path`, `home_path`/`workspace_path`, Core-derived `breadcrumbs` (POSIX and Windows roots), `AppRemoteBrowserEntry[]`, `selected_paths`, `load_state` (idle/loading/loaded with truncation total/offline/permission-denied/failed), `can_create_folder`, `has_more`, `loading_more` |
 
 `RemoteBrowserStore` is opened by the shell for one Host
-(`OpenRemoteBrowser`) and owns every path rule: the Host lists and searches,
-Core projects breadcrumbs for both `/` and `\` roots, derives the offline and
-permission-denied states from typed failures, and fences a superseded directory
-read or search with the shared operation fence. Multi-select completion appends
-deduplicated remote references to the conversation draft; single-directory
-completion projects the chosen path into `selected_paths`, which the create
-sheet reads as the new session's working directory.
+(`OpenRemoteBrowser`) and owns every path rule: the Host lists (with stateless
+offset pagination via `RemoteBrowserLoadMore` and explicit `RemoteBrowserRefresh`)
+and searches, Core projects breadcrumbs for both `/` and `\` roots, derives the
+offline and permission-denied states from typed failures, and fences a
+superseded directory read or search with the shared operation fence. Multi-select
+completion appends deduplicated remote references to the conversation draft;
+single-directory completion projects the chosen path into `selected_paths`, which
+the create sheet reads as the new session's working directory.
 
 `SessionListStore` also owns the instance-scoped create-sheet seed. A confirmed
 create records the request's `(agent_id, cwd)` for that Host in the instance's
@@ -283,16 +284,16 @@ the inventory was loaded appears once a later transition refreshes it.
 `completion: ComposerCompletionSnapshot?` (trigger, query, UTF-16 replacement
 range, `Ready`/`Loading`/`HostOffline` status, items and `can_browse_host`),
 `draft_local_uploads: AppDraftLocalUpload[]` (staging path, media type, size,
-kind, thumbnail path and per-item upload state), `draft_remote_refs:
-AppDraftRemoteRef[]` and `draft_active_skill`. The unified trigger parser is
-Core-owned: `/` opens only at the start of the draft with no whitespace or path
-separator before the caret, so `/Users/...` never opens a command popup, while
-`@` opens after start-of-text or whitespace. Committing a remote reference
-replaces the `@query` token with the leaf name and appends one deduplicated
-draft reference; committing a skill removes the token and sets
-`draft_active_skill`; an instant command dispatches through the normal send
-pipeline. `HostOffline` is projected only for a confirmed offline state, never
-during the transient `Syncing` window.
+kind, thumbnail path and per-item upload state) and `draft_remote_refs:
+AppDraftRemoteRef[]`. The unified trigger parser is Core-owned: `/` opens only
+at the start of the draft with no whitespace or path separator before the caret,
+so `/Users/...` never opens a command popup, while `@` opens after start-of-text
+or whitespace. Committing a remote reference replaces the `@query` token with
+the leaf name and appends one deduplicated draft reference; committing a skill
+or parameterized command inserts `/<trigger> ` inline into the draft text for
+further input; an instant command dispatches through the normal send pipeline.
+`HostOffline` is projected only for a confirmed offline state, never during the
+transient `Syncing` window.
 
 Core owns the attachment bounds: five images of at most 4 MiB each and 8 MiB
 total, five local files of at most 15 MiB each on the encrypted relay path (or

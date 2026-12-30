@@ -757,7 +757,6 @@ pub fn scenario_by_id(id: &str) -> Option<Scenario> {
         draft_text: None,
         draft_remote_refs: Vec::new(),
         draft_local_uploads: Vec::new(),
-        draft_active_skill: None,
     })
 }
 
@@ -881,159 +880,148 @@ fn picker_scenario(id: &str) -> Option<Scenario> {
                 .collect()
         })
         .unwrap_or_default();
-    let (
-        remote_browser,
-        completion,
-        draft_text,
-        draft_remote_refs,
-        draft_local_uploads,
-        draft_active_skill,
-    ) = match seed {
-        PickerSeed::BrowserLoaded { truncated_total } => (
-            Some(RemoteBrowserSnapshot {
-                revision: 1,
-                host_id: host_id.clone(),
-                host_name: "Studio Mac".to_owned(),
-                mode: AppRemoteBrowserMode::MultiSelectReference,
-                anchor: AppRemoteBrowserAnchor::Workspace,
-                current_path: workspace.clone(),
-                home_path: Some("/Users/me".to_owned()),
-                workspace_path: Some(workspace.clone()),
-                breadcrumbs: Vec::new(),
-                recent_paths: vec![workspace.clone()],
-                load_state: AppRemoteBrowserLoadState::Loaded { truncated_total },
-                entries,
-                selected_paths: vec![format!("{workspace}/README.md")],
-                search_query: String::new(),
-                filter: AppRemoteBrowserFilter::All,
-                can_create_folder: true,
-                has_more: truncated_total.is_some(),
-                loading_more: false,
-            }),
-            None,
-            None,
-            Vec::new(),
-            Vec::new(),
-            None,
-        ),
-        PickerSeed::BrowserOffline => (
-            Some(RemoteBrowserSnapshot {
-                revision: 1,
-                host_id: host_id.clone(),
-                host_name: "Studio Mac".to_owned(),
-                mode: AppRemoteBrowserMode::SingleDirectory,
-                anchor: AppRemoteBrowserAnchor::Workspace,
-                current_path: workspace.clone(),
-                home_path: None,
-                workspace_path: Some(workspace.clone()),
-                breadcrumbs: Vec::new(),
-                recent_paths: Vec::new(),
-                load_state: AppRemoteBrowserLoadState::Offline {
-                    message: "host_offline".to_owned(),
-                },
-                entries: Vec::new(),
-                selected_paths: Vec::new(),
-                search_query: String::new(),
-                filter: AppRemoteBrowserFilter::All,
-                can_create_folder: false,
-                has_more: false,
-                loading_more: false,
-            }),
-            None,
-            None,
-            Vec::new(),
-            Vec::new(),
-            None,
-        ),
-        PickerSeed::CompletionSlash => (
-            None,
-            Some(CompletionSeed {
-                text: "/re".to_owned(),
-                cursor_utf16: 3,
-                status: AppCompletionStatus::Ready,
-                can_browse: true,
-                items: Vec::new(),
-            }),
-            None,
-            Vec::new(),
-            Vec::new(),
-            None,
-        ),
-        PickerSeed::CompletionAt => {
-            let items = remote_fs
-                .as_ref()
-                .and_then(|remote| remote.searches.get("read"))
-                .map(|page| {
-                    page.entries
-                        .iter()
-                        .map(|entry| AppCompletionItem {
-                            id: entry.full_path.clone(),
-                            title: entry.name.clone(),
-                            subtitle: entry.relative_path.clone(),
-                            trigger_name: String::new(),
-                            kind: AppCompletionItemKind::RemoteFile,
-                            instant: false,
-                            path: Some(entry.full_path.clone()),
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let text = "please review @read".to_owned();
-            (
+    let (remote_browser, completion, draft_text, draft_remote_refs, draft_local_uploads) =
+        match seed {
+            PickerSeed::BrowserLoaded { truncated_total } => (
+                Some(RemoteBrowserSnapshot {
+                    revision: 1,
+                    host_id: host_id.clone(),
+                    host_name: "Studio Mac".to_owned(),
+                    mode: AppRemoteBrowserMode::MultiSelectReference,
+                    anchor: AppRemoteBrowserAnchor::Workspace,
+                    current_path: workspace.clone(),
+                    home_path: Some("/Users/me".to_owned()),
+                    workspace_path: Some(workspace.clone()),
+                    breadcrumbs: Vec::new(),
+                    recent_paths: vec![workspace.clone()],
+                    load_state: AppRemoteBrowserLoadState::Loaded { truncated_total },
+                    entries,
+                    selected_paths: vec![format!("{workspace}/README.md")],
+                    search_query: String::new(),
+                    filter: AppRemoteBrowserFilter::All,
+                    can_create_folder: true,
+                    has_more: truncated_total.is_some(),
+                    loading_more: false,
+                }),
+                None,
+                None,
+                Vec::new(),
+                Vec::new(),
+            ),
+            PickerSeed::BrowserOffline => (
+                Some(RemoteBrowserSnapshot {
+                    revision: 1,
+                    host_id: host_id.clone(),
+                    host_name: "Studio Mac".to_owned(),
+                    mode: AppRemoteBrowserMode::SingleDirectory,
+                    anchor: AppRemoteBrowserAnchor::Workspace,
+                    current_path: workspace.clone(),
+                    home_path: None,
+                    workspace_path: Some(workspace.clone()),
+                    breadcrumbs: Vec::new(),
+                    recent_paths: Vec::new(),
+                    load_state: AppRemoteBrowserLoadState::Offline {
+                        message: "host_offline".to_owned(),
+                    },
+                    entries: Vec::new(),
+                    selected_paths: Vec::new(),
+                    search_query: String::new(),
+                    filter: AppRemoteBrowserFilter::All,
+                    can_create_folder: false,
+                    has_more: false,
+                    loading_more: false,
+                }),
+                None,
+                None,
+                Vec::new(),
+                Vec::new(),
+            ),
+            PickerSeed::CompletionSlash => (
                 None,
                 Some(CompletionSeed {
-                    cursor_utf16: text.chars().map(char::len_utf16).sum::<usize>() as u32,
-                    text,
+                    text: "/re".to_owned(),
+                    cursor_utf16: 3,
                     status: AppCompletionStatus::Ready,
                     can_browse: true,
-                    items,
+                    items: Vec::new(),
                 }),
                 None,
                 Vec::new(),
                 Vec::new(),
-                None,
-            )
-        }
-        PickerSeed::DraftMixed => {
-            let image = AppDraftLocalUpload {
-                id: "upload-1".to_owned(),
-                name: "photo.png".to_owned(),
-                media_type: "image/png".to_owned(),
-                size_bytes: 1_048_576,
-                kind: crate::app_state::snapshot::AppDraftLocalUploadKind::Photo,
-                staging_path: "/tmp/whalerein-staging/photo.png".to_owned(),
-                thumbnail_path: None,
-                upload_state: AppDraftUploadState::Staged,
-                error: None,
-            };
-            let file = AppDraftLocalUpload {
-                id: "upload-2".to_owned(),
-                name: "server.log".to_owned(),
-                media_type: "text/plain".to_owned(),
-                size_bytes: 2_097_152,
-                kind: crate::app_state::snapshot::AppDraftLocalUploadKind::File,
-                staging_path: "/tmp/whalerein-staging/server.log".to_owned(),
-                thumbnail_path: None,
-                upload_state: AppDraftUploadState::Staged,
-                error: None,
-            };
-            let remote = AppDraftRemoteRef {
-                id: "remote-ref-1".to_owned(),
-                host_name: "Studio Mac".to_owned(),
-                display_path: "README.md".to_owned(),
-                full_path: format!("{workspace}/README.md"),
-                kind: AppRemoteEntryKind::File,
-            };
-            (
-                None,
-                None,
-                Some("/review Please check the attached logs".to_owned()),
-                vec![remote],
-                vec![image, file],
-                None,
-            )
-        }
-    };
+            ),
+            PickerSeed::CompletionAt => {
+                let items = remote_fs
+                    .as_ref()
+                    .and_then(|remote| remote.searches.get("read"))
+                    .map(|page| {
+                        page.entries
+                            .iter()
+                            .map(|entry| AppCompletionItem {
+                                id: entry.full_path.clone(),
+                                title: entry.name.clone(),
+                                subtitle: entry.relative_path.clone(),
+                                trigger_name: String::new(),
+                                kind: AppCompletionItemKind::RemoteFile,
+                                instant: false,
+                                path: Some(entry.full_path.clone()),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let text = "please review @read".to_owned();
+                (
+                    None,
+                    Some(CompletionSeed {
+                        cursor_utf16: text.chars().map(char::len_utf16).sum::<usize>() as u32,
+                        text,
+                        status: AppCompletionStatus::Ready,
+                        can_browse: true,
+                        items,
+                    }),
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                )
+            }
+            PickerSeed::DraftMixed => {
+                let image = AppDraftLocalUpload {
+                    id: "upload-1".to_owned(),
+                    name: "photo.png".to_owned(),
+                    media_type: "image/png".to_owned(),
+                    size_bytes: 1_048_576,
+                    kind: crate::app_state::snapshot::AppDraftLocalUploadKind::Photo,
+                    staging_path: "/tmp/whalerein-staging/photo.png".to_owned(),
+                    thumbnail_path: None,
+                    upload_state: AppDraftUploadState::Staged,
+                    error: None,
+                };
+                let file = AppDraftLocalUpload {
+                    id: "upload-2".to_owned(),
+                    name: "server.log".to_owned(),
+                    media_type: "text/plain".to_owned(),
+                    size_bytes: 2_097_152,
+                    kind: crate::app_state::snapshot::AppDraftLocalUploadKind::File,
+                    staging_path: "/tmp/whalerein-staging/server.log".to_owned(),
+                    thumbnail_path: None,
+                    upload_state: AppDraftUploadState::Staged,
+                    error: None,
+                };
+                let remote = AppDraftRemoteRef {
+                    id: "remote-ref-1".to_owned(),
+                    host_name: "Studio Mac".to_owned(),
+                    display_path: "README.md".to_owned(),
+                    full_path: format!("{workspace}/README.md"),
+                    kind: AppRemoteEntryKind::File,
+                };
+                (
+                    None,
+                    None,
+                    Some("/review Please check the attached logs".to_owned()),
+                    vec![remote],
+                    vec![image, file],
+                )
+            }
+        };
     Some(Scenario {
         id,
         description,
@@ -1062,7 +1050,6 @@ fn picker_scenario(id: &str) -> Option<Scenario> {
         draft_text,
         draft_remote_refs,
         draft_local_uploads,
-        draft_active_skill,
     })
 }
 

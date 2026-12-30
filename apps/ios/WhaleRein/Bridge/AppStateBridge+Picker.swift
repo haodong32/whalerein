@@ -68,10 +68,6 @@ extension AppStateBridge {
         return local + remote
     }
 
-    var activeDraftSkillName: String? {
-        conversation?.draftActiveSkill
-    }
-
     /// Render state of the unified completion popup, or nil when none is open.
     var composerCompletionPresentation: ComposerCompletionPresentation? {
         guard let completion = conversation?.completion else { return nil }
@@ -262,10 +258,6 @@ extension AppStateBridge {
 
     func removeDraftItem(_ id: String) {
         dispatchIgnoringFailure(.removeDraftItem(id: id))
-    }
-
-    func clearActiveSkill() {
-        dispatchIgnoringFailure(.clearActiveSkill)
     }
 
     // MARK: - Core → presentation mapping

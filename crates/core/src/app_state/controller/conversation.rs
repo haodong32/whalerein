@@ -368,19 +368,6 @@ impl AppController {
         Ok(())
     }
 
-    /// Drop the skill selected by a `/` commit.
-    pub(super) async fn clear_active_skill(&self) -> AppResult<()> {
-        let (session, generation) = self.session_scope()?;
-        let (_, snapshots) = self.shared.mutate(|state| {
-            if state.conversation.is_current(generation, &session) {
-                state.conversation.clear_active_skill();
-            }
-        });
-        self.shared.publish(snapshots, Vec::new());
-        self.persist_draft_document(&session).await;
-        Ok(())
-    }
-
     pub(super) async fn load_sessions(&self, host_id: &str) -> AppResult<()> {
         let (scope, page_token, request) = self.shared.mutate_mut(|state| {
             let scope = state.identity_scope();

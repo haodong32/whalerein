@@ -1885,8 +1885,9 @@ advertise. An unreadable path is a typed failure (`forbidden`,
 
 The Host echoes the display-safe canonical `home_path` and `parent_path` and
 classifies entries as directory, file or image. Entry ordering (directories
-first, then files, each case-insensitively sorted), the hidden-entry rule and
-the truncated `total_count` are Host-owned; a client renders them verbatim. A
+first, then files, each case-insensitively sorted), the hidden-entry rule, the
+truncated `total_count` and stateless pagination (`ListDirectory.cursor` /
+`DirectoryListing.next_cursor`) are Host-owned; a client renders them verbatim. A
 recursive workspace search prunes dependency and build directories, never
 follows a symlinked directory, and is bounded by result count and visited-entry
 budget. The Host never logs a filename, directory path or search query.

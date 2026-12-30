@@ -683,9 +683,6 @@ pub struct ConversationSnapshot {
     /// Remote Host references of the composer draft.
     #[serde(default)]
     pub draft_remote_refs: Vec<AppDraftRemoteRef>,
-    /// Skill selected by a `/` completion commit.
-    #[serde(default)]
-    pub draft_active_skill: Option<String>,
     pub composer: ComposerCapabilities,
     pub delivery: DeliverySelection,
     pub queue: Option<QueueView>,

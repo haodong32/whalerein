@@ -32,9 +32,7 @@ struct ComposerInputRowView: View {
         !bridge.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
     private var hasSubmittableContent: Bool {
-        hasText
-            || !bridge.composerDraftItems.isEmpty
-            || bridge.activeDraftSkillName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        hasText || !bridge.composerDraftItems.isEmpty
     }
     /// Confirmed offline only: the transient reconnect window is a passive
     /// readout in the navigation subtitle, not a composer action.

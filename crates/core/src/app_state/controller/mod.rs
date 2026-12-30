@@ -1438,7 +1438,6 @@ impl AppController {
                     .await
             }
             AppAction::RemoveDraftItem { id } => self.remove_draft_item(&id).await,
-            AppAction::ClearActiveSkill => self.clear_active_skill().await,
             AppAction::SendMessage { text, delivery } => self.send_message(&text, delivery).await,
             AppAction::ResendMessage { text, item_id } => {
                 self.resend_message(&text, item_id.as_deref()).await
