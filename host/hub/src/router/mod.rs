@@ -50,8 +50,8 @@ use crate::types::{
     approval_digest_v2, digest_hex, ApprovalRequest, Decision, DeviceId, HistoryCursor,
     HistoryMessage, NativeCommand, NativeSessionId, NativeTurnId, OperationKind, PublicApprovalId,
     PublicQuestionId, PublicSessionId, QuestionAnswer, QuestionRequest, QueueEntry, RejectCode,
-    Rights, ScopeProof, ServiceMode, SessionPage, SessionSummary, StoreKind, TurnInput,
-    VisibilityGeneration, CURRENT_PROTOCOL_VERSION,
+    RemotePathRef, Rights, ScopeProof, ServiceMode, SessionPage, SessionSummary, StagedFile,
+    StoreKind, TurnInput, VisibilityGeneration, CURRENT_PROTOCOL_VERSION,
 };
 use crate::util::{now_unix_ms, random_hex};
 
@@ -125,6 +125,13 @@ pub enum OperationPayload {
     Deliver {
         text: String,
         images: Vec<crate::InputImage>,
+        /// Decrypted or inline local files the Host staged for this prompt.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<StagedFile>,
+        /// Canonical Host paths the prompt references without transferring
+        /// bytes.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        remote_refs: Vec<RemotePathRef>,
         mode: crate::DeliveryMode,
     },
     Steer {
@@ -180,6 +187,12 @@ pub enum OperationPayload {
     },
     ListModels,
     QueueList,
+    /// Composer `/` command and skill catalog for one Agent instance.
+    ListComposerCommands {
+        /// Optional public session id scoping the catalog; absent means the
+        /// instance-wide catalog.
+        session: Option<PublicSessionId>,
+    },
 }
 
 /// One client-minted routed operation.
@@ -648,13 +661,32 @@ fn native_command(operation: &RoutedOperation, session: &SessionRow) -> HubResul
                 }
             },
         },
-        OperationPayload::Deliver { text, images, mode } => NativeCommand::Send {
+        OperationPayload::Deliver {
+            text,
+            images,
+            files,
+            remote_refs,
+            mode,
+        } => NativeCommand::Send {
             request_id: operation.operation_id.clone(),
             session: session_id,
-            input: TurnInput::Deliver {
-                text: text.clone(),
-                images: images.clone(),
-                mode: *mode,
+            // Attachments need the richer prompt shape; a plain text or
+            // image-only delivery keeps the older input for adapters that
+            // predate staged files and Host path references.
+            input: if files.is_empty() && remote_refs.is_empty() {
+                TurnInput::Deliver {
+                    text: text.clone(),
+                    images: images.clone(),
+                    mode: *mode,
+                }
+            } else {
+                TurnInput::Content {
+                    text: text.clone(),
+                    images: images.clone(),
+                    files: files.clone(),
+                    remote_refs: remote_refs.clone(),
+                    mode: *mode,
+                }
             },
         },
         OperationPayload::Steer { turn, text } => NativeCommand::Send {
@@ -764,6 +796,10 @@ fn payload_matches(kind: &OperationKind, payload: &OperationPayload) -> bool {
             )
             | (OperationKind::ListModels, OperationPayload::ListModels)
             | (OperationKind::QueueList, OperationPayload::QueueList)
+            | (
+                OperationKind::ListComposerCommands,
+                OperationPayload::ListComposerCommands { .. }
+            )
             | (OperationKind::ReadState, OperationPayload::None)
             | (OperationKind::ReadModel, OperationPayload::None)
             | (OperationKind::ListInstances, OperationPayload::None)
@@ -1213,6 +1249,8 @@ mod tests {
         operation.payload = OperationPayload::Deliver {
             text: "fixture".into(),
             images: Vec::new(),
+            files: Vec::new(),
+            remote_refs: Vec::new(),
             mode: DeliveryMode::EnqueueAfterRun,
         };
         let enqueue = operation_digest(&operation).unwrap();
@@ -1226,6 +1264,8 @@ mod tests {
         operation.payload = OperationPayload::Deliver {
             text: "fixture".into(),
             images: Vec::new(),
+            files: Vec::new(),
+            remote_refs: Vec::new(),
             mode: DeliveryMode::Steer,
         };
         let steer = operation_digest(&operation).unwrap();

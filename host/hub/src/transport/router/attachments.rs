@@ -834,6 +834,18 @@ impl HostRouter {
     /// the fence even if the Access object delete failed, because the row is
     /// gone from this Host either way.
     pub async fn delete_session_attachments(&self, session_id: &str) -> usize {
+        // A closed (deleted or revoked) conversation must not keep staged
+        // prompt files: the Agent can never read them again. The session
+        // directory is removed even when no attachment object was cached so a
+        // file staged for a send that then failed cannot outlive the session.
+        let staged =
+            crate::transport::staging::remove_session(&self.hub.config().state_dir, session_id);
+        if staged > 0 {
+            logging::info(
+                LogFields::new("attachment", "staging_released"),
+                &format!("staged prompt files released files={staged}"),
+            );
+        }
         let Some(binding) = self.hub.authority() else {
             return 0;
         };

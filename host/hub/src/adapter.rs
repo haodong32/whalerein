@@ -11,11 +11,10 @@ use async_trait::async_trait;
 use tokio::sync::mpsc;
 
 use crate::types::{
-    ActivityEvent, ApprovalRequest, CapabilitySet, ComposerCommand, Completeness, Decision,
-    HistoryCursor,
-    HistoryMessage, HistoryPage, InstanceIdentity, Interests, MessageReplyEvidence, NativeCommand,
-    NativeSessionId, QuestionAnswer, QuestionRequest, QueueSnapshot, RejectCode, RuntimeState,
-    SessionPage, SessionSummary, SourceEvent, StoreKind,
+    ActivityEvent, ApprovalRequest, CapabilitySet, Completeness, ComposerCommand, Decision,
+    HistoryCursor, HistoryMessage, HistoryPage, InstanceIdentity, Interests, MessageReplyEvidence,
+    NativeCommand, NativeSessionId, QuestionAnswer, QuestionRequest, QueueSnapshot, RejectCode,
+    RuntimeState, SessionPage, SessionSummary, SourceEvent, StoreKind,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]

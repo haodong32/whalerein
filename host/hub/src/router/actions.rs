@@ -461,6 +461,51 @@ impl Hub {
             .map(|row| row.agent_id)
     }
 
+    /// Authorize one Host-level operation that is not scoped to an Agent.
+    ///
+    /// Remote filesystem browsing and directory creation are capabilities of
+    /// the Host OS user, not of any Agent: the authenticated, unrevoked paired
+    /// Device grant is the only authority. Reads require the read right, same
+    /// as `ListSessions`; creating a directory requires the command right
+    /// because it mutates the Host filesystem.
+    pub fn authorize_host_operation(
+        &self,
+        device: &DeviceId,
+        right: crate::types::Right,
+    ) -> HubResult<()> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let grant = self.grants.authenticate(&binding, device)?;
+        if !grant.rights.allows(right) {
+            return Err(HubError::RightDenied);
+        }
+        Ok(())
+    }
+
+    /// Check that a send's session alias exists and is active before the
+    /// transport downloads, decrypts and stages its attachments.
+    ///
+    /// The full admission (capability, incarnation, inventory visibility) still
+    /// happens in dispatch. This pre-check only keeps a bogus or revoked
+    /// session id from causing relay downloads and disk writes; requiring the
+    /// command right keeps it aligned with the `Send` operation.
+    pub fn session_target_for_send(&self, device: &DeviceId, session_id: &str) -> HubResult<()> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let grant = self.grants.authenticate(&binding, device)?;
+        if !grant.rights.allows(crate::types::Right::Command) {
+            return Err(HubError::RightDenied);
+        }
+        let session = self
+            .store
+            .session_by_public(binding.authority.as_str(), session_id)?
+            .ok_or(HubError::SessionNotFound)?;
+        if !session.active {
+            return Err(HubError::StaleTarget);
+        }
+        Ok(())
+    }
+
     pub(crate) fn agent_operations(
         &self,
         device: &DeviceId,

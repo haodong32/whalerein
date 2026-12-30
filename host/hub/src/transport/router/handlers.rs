@@ -37,6 +37,30 @@ impl HostRouter {
                 &format!("attachment spool recovered files={removed}"),
             );
         }
+        // Session attachment staging is process-scoped scratch space below the
+        // Hub data directory. The state lock proves no other writer is alive, so
+        // every session directory found at startup is a previous-process
+        // leftover and is removed before any prompt can stage a new file.
+        let staging_root = crate::transport::staging::staging_root(&hub.config().state_dir);
+        if let Err(error) = std::fs::create_dir_all(&staging_root) {
+            logging::warn(
+                LogFields::new("attachment", "staging_directory_failed")
+                    .with_error_code("staging_unavailable"),
+                &format!("attachment staging directory could not be created: {error}"),
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&staging_root, std::fs::Permissions::from_mode(0o700));
+        }
+        let recovered = crate::transport::staging::cleanup_startup(&hub.config().state_dir);
+        if recovered > 0 {
+            logging::info(
+                LogFields::new("attachment", "staging_recovered"),
+                &format!("attachment staging recovered session_dirs={recovered}"),
+            );
+        }
         let channel_authority = hub.authority().map(|binding| binding.authority);
         let router = Self {
             hub,
@@ -1058,6 +1082,15 @@ impl HostRouter {
                 })
             }
             request_payload::Payload::ListSources(_) => self.list_sources(device),
+            request_payload::Payload::ListDirectory(list) => {
+                self.list_directory(device, list).await
+            }
+            request_payload::Payload::SearchWorkspaceFiles(search) => {
+                self.search_workspace_files(device, search).await
+            }
+            request_payload::Payload::CreateDirectory(create) => {
+                self.create_directory(device, create).await
+            }
             request_payload::Payload::GetRuntimeSnapshot(_) => {
                 self.runtime_snapshot_response(device)
             }
@@ -1784,6 +1817,95 @@ impl HostRouter {
         })
     }
 
+    /// `ListDirectory` — one bounded, canonicalized directory page.
+    ///
+    /// The paired Device grant is the whole authority: this is a Host OS
+    /// capability, not an Agent capability. The scan runs on the blocking pool
+    /// because a slow network mount must never stall the relay loop.
+    pub(crate) async fn list_directory(
+        &self,
+        device: &DeviceId,
+        request: whalerein_proto::ListDirectory,
+    ) -> Result<ResponsePayload, (ErrorCode, String)> {
+        self.hub
+            .authorize_host_operation(device, crate::types::Right::Read)
+            .map_err(hub_error)?;
+        let options = list_directory_options(&request)?;
+        let path = crate::remote_fs::expand_path(&request.path);
+        let (page, home) = tokio::task::spawn_blocking(move || {
+            let home = home_path_string();
+            crate::remote_fs::list_directory(&path, &options).map(|page| (page, home))
+        })
+        .await
+        .map_err(|_| (ErrorCode::Internal, "directory listing failed".into()))?
+        .map_err(remote_fs_error)?;
+        Ok(ResponsePayload {
+            payload: Some(response_payload::Payload::DirectoryListing(
+                proto_directory_listing(page, home),
+            )),
+            ..Default::default()
+        })
+    }
+
+    /// `SearchWorkspaceFiles` — bounded recursive `@` search below one root.
+    pub(crate) async fn search_workspace_files(
+        &self,
+        device: &DeviceId,
+        request: whalerein_proto::SearchWorkspaceFiles,
+    ) -> Result<ResponsePayload, (ErrorCode, String)> {
+        self.hub
+            .authorize_host_operation(device, crate::types::Right::Read)
+            .map_err(hub_error)?;
+        if request.query.len() > MAX_SEARCH_QUERY_BYTES {
+            return Err((
+                ErrorCode::InvalidArgument,
+                "search query is too long".into(),
+            ));
+        }
+        let options = search_workspace_options(&request);
+        let root = crate::remote_fs::expand_path(&request.root_path);
+        let query = request.query;
+        let page = tokio::task::spawn_blocking(move || {
+            crate::remote_fs::search_workspace(&root, &query, &options)
+        })
+        .await
+        .map_err(|_| (ErrorCode::Internal, "workspace search failed".into()))?
+        .map_err(remote_fs_error)?;
+        Ok(ResponsePayload {
+            payload: Some(response_payload::Payload::WorkspaceSearchResult(
+                proto_workspace_search_result(page),
+            )),
+            ..Default::default()
+        })
+    }
+
+    /// `CreateDirectory` — create one directory segment below a canonical
+    /// parent. Mutating the Host filesystem requires the command right.
+    pub(crate) async fn create_directory(
+        &self,
+        device: &DeviceId,
+        request: whalerein_proto::CreateDirectory,
+    ) -> Result<ResponsePayload, (ErrorCode, String)> {
+        self.hub
+            .authorize_host_operation(device, crate::types::Right::Command)
+            .map_err(hub_error)?;
+        let parent = crate::remote_fs::expand_path(&request.parent_path);
+        let name = request.name;
+        let created =
+            tokio::task::spawn_blocking(move || crate::remote_fs::create_directory(&parent, &name))
+                .await
+                .map_err(|_| (ErrorCode::Internal, "directory creation failed".into()))?
+                .map_err(remote_fs_error)?;
+        Ok(ResponsePayload {
+            payload: Some(response_payload::Payload::CreateDirectoryResult(
+                whalerein_proto::CreateDirectoryResult {
+                    canonical_path: path_string(&created),
+                },
+            )),
+            ..Default::default()
+        })
+    }
+
     pub(crate) async fn list_sessions(
         &self,
         device: &DeviceId,
@@ -2015,7 +2137,34 @@ impl HostRouter {
             request_payload::Payload::ReadHistory(read) => Some(read.clone()),
             _ => None,
         };
-        let (kind, target, payload) = map_operation(payload)?;
+        // Attachments are resolved before admission so a missing, corrupt or
+        // unavailable part rejects the whole prompt (fail closed, §8.13) and
+        // never reaches the journal as a partial delivery.
+        let attachments = match &payload {
+            request_payload::Payload::SendMessage(send)
+                if !send.uploaded_files.is_empty()
+                    || !send.inline_files.is_empty()
+                    || !send.remote_refs.is_empty() =>
+            {
+                Some(send.clone())
+            }
+            _ => None,
+        };
+        let (kind, target, mut payload) = map_operation(payload)?;
+        if let Some(send) = attachments {
+            self.hub
+                .session_target_for_send(device, &send.session_id)
+                .map_err(hub_error)?;
+            let resolved = self.resolve_send_attachments(&send).await?;
+            let OperationPayload::Deliver {
+                files, remote_refs, ..
+            } = &mut payload
+            else {
+                return Err((ErrorCode::Internal, "send payload shape changed".into()));
+            };
+            *files = resolved.files;
+            *remote_refs = resolved.remote_refs;
+        }
         if let Some(read) = &history {
             if !read.snapshot && !read.after_cursor.is_empty() {
                 // Adapter history reads are recent/backward pages, not deltas.
@@ -2037,6 +2186,7 @@ impl HostRouter {
         };
         let is_answer = kind == OperationKind::AnswerQuestion;
         let is_models = kind == OperationKind::ListModels;
+        let is_composer = kind == OperationKind::ListComposerCommands;
         let is_model_selection = kind == OperationKind::SetModel;
         let is_create = kind == OperationKind::CreateSession;
         let is_fork = kind == OperationKind::Fork;
@@ -2176,6 +2326,23 @@ impl HostRouter {
                         payload: Some(response_payload::Payload::ModelCatalog(model_catalog(
                             catalog,
                         ))),
+                        ..Default::default()
+                    });
+                }
+                if is_composer {
+                    // The adapter confirmed a catalog; a deserialization
+                    // failure can only mean the adapter produced a shape the
+                    // Host does not understand, so it is an internal failure
+                    // rather than a fabricated empty catalog.
+                    let commands: Vec<crate::ComposerCommand> = receipt
+                        .result
+                        .clone()
+                        .and_then(|value| serde_json::from_value(value).ok())
+                        .ok_or((ErrorCode::Internal, "invalid composer catalog".into()))?;
+                    return Ok(ResponsePayload {
+                        payload: Some(response_payload::Payload::ComposerCommandCatalog(
+                            proto_composer_command_catalog(commands),
+                        )),
                         ..Default::default()
                     });
                 }

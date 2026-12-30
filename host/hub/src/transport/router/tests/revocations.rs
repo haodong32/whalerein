@@ -544,6 +544,7 @@ async fn a_revoked_grant_command_is_forbidden_not_internal() {
                     text: "after revocation".into(),
                     delivery_mode: whalerein_proto::DeliveryMode::StartIfIdle as i32,
                     images: Vec::new(),
+                    ..Default::default()
                 },
             )),
         },

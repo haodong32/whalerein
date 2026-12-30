@@ -35,6 +35,7 @@ mod authority_handshake;
 mod catalog;
 mod direct_path;
 mod pairing;
+mod picker;
 mod revocations;
 mod watch;
 
@@ -2089,6 +2090,7 @@ async fn send_and_approval_map_into_host_operations() {
                         name: "a.png".into(),
                         data: vec![1, 2, 3],
                     }],
+                    ..Default::default()
                 },
             )),
         },
@@ -2279,6 +2281,8 @@ async fn a_duplicate_command_while_admitted_reports_explicit_in_progress() {
         payload: crate::OperationPayload::Deliver {
             text: "hello".into(),
             images: Vec::new(),
+            files: Vec::new(),
+            remote_refs: Vec::new(),
             mode: crate::DeliveryMode::StartIfIdle,
         },
         deadline_ms: 30_000,
@@ -2414,6 +2418,8 @@ async fn a_missing_channel_command_with_an_admitted_journal_reports_in_progress(
         payload: crate::OperationPayload::Deliver {
             text: "hello".into(),
             images: Vec::new(),
+            files: Vec::new(),
+            remote_refs: Vec::new(),
             mode: crate::DeliveryMode::StartIfIdle,
         },
         deadline_ms: 30_000,
@@ -2486,6 +2492,8 @@ async fn a_command_result_while_admitted_reports_in_progress() {
         payload: crate::OperationPayload::Deliver {
             text: "hello".into(),
             images: Vec::new(),
+            files: Vec::new(),
+            remote_refs: Vec::new(),
             mode: crate::DeliveryMode::StartIfIdle,
         },
         deadline_ms: 30_000,
@@ -3086,6 +3094,10 @@ async fn agent_rpcs_refuse_empty_unknown_conflicted_and_offline_targets() {
             Payload::CreateSession(whalerein_proto::CreateSession {
                 agent_id: agent_id.into(),
                 ..Default::default()
+            }),
+            Payload::ListComposerCommands(whalerein_proto::ListComposerCommands {
+                agent_id: agent_id.into(),
+                session_id: String::new(),
             }),
         ];
         for (index, payload) in payloads.into_iter().enumerate() {
@@ -4619,6 +4631,7 @@ async fn a_pre_dispatch_fence_failure_keeps_the_conflict_code_everywhere() {
                 text: "hello".into(),
                 delivery_mode: whalerein_proto::DeliveryMode::StartIfIdle as i32,
                 images: Vec::new(),
+                ..Default::default()
             },
         )),
     };
@@ -4693,6 +4706,7 @@ async fn a_legacy_fence_failure_row_uses_its_durable_code_on_immediate_duplicate
                 text: "hello".into(),
                 delivery_mode: whalerein_proto::DeliveryMode::StartIfIdle as i32,
                 images: Vec::new(),
+                ..Default::default()
             },
         )),
     };
@@ -5543,6 +5557,7 @@ async fn an_enqueue_delivery_mode_is_forwarded_to_the_source() {
                     text: "later".into(),
                     delivery_mode: whalerein_proto::DeliveryMode::EnqueueAfterRun as i32,
                     images: Vec::new(),
+                    ..Default::default()
                 },
             )),
         },
@@ -5905,6 +5920,7 @@ async fn a_sent_message_is_committed_and_readable_exactly() {
                     text: "hello".into(),
                     delivery_mode: whalerein_proto::DeliveryMode::StartIfIdle as i32,
                     images: Vec::new(),
+                    ..Default::default()
                 },
             )),
         },
@@ -8337,6 +8353,7 @@ async fn a_confirmed_command_is_recoverable_by_id() {
                     text: "hello".into(),
                     delivery_mode: whalerein_proto::DeliveryMode::StartIfIdle as i32,
                     images: Vec::new(),
+                    ..Default::default()
                 },
             )),
         },
@@ -8579,37 +8596,133 @@ fn live_updates_map_to_typed_proto_payloads() {
 }
 
 #[test]
-fn send_rejects_more_than_four_or_non_image_attachments() {
+fn send_validates_attachment_bounds_and_shapes() {
     use request_payload::Payload;
-    let images = (0..5)
-        .map(|_| whalerein_proto::ImageInput {
-            media_type: "image/png".into(),
-            name: "a.png".into(),
-            data: vec![1],
-        })
-        .collect();
-    assert!(
-        super::map_operation(Payload::SendMessage(whalerein_proto::SendMessage {
+    let image = |media_type: &str| whalerein_proto::ImageInput {
+        media_type: media_type.into(),
+        name: "a.png".into(),
+        data: vec![1],
+    };
+    let send = |images: Vec<whalerein_proto::ImageInput>| {
+        Payload::SendMessage(whalerein_proto::SendMessage {
             session_id: "0".repeat(32),
             text: "hello".into(),
             delivery_mode: whalerein_proto::DeliveryMode::StartIfIdle as i32,
             images,
-        }))
-        .is_err()
-    );
-    assert!(
-        super::map_operation(Payload::SendMessage(whalerein_proto::SendMessage {
+            ..Default::default()
+        })
+    };
+
+    // Five images is the new per-prompt bound; six is over it.
+    assert!(super::map_operation(send((0..5).map(|_| image("image/png")).collect())).is_ok());
+    assert!(super::map_operation(send((0..6).map(|_| image("image/png")).collect())).is_err());
+    assert!(super::map_operation(send(vec![image("text/plain")])).is_err());
+
+    // Inline files: four parts and 4 MiB total, decoded.
+    let inline = |data: Vec<u8>| whalerein_proto::FileInput {
+        media_type: "text/plain".into(),
+        name: "notes.txt".into(),
+        data,
+    };
+    let inline_send = |files: Vec<whalerein_proto::FileInput>| {
+        Payload::SendMessage(whalerein_proto::SendMessage {
             session_id: "0".repeat(32),
             text: "hello".into(),
             delivery_mode: whalerein_proto::DeliveryMode::StartIfIdle as i32,
-            images: vec![whalerein_proto::ImageInput {
-                media_type: "text/plain".into(),
-                name: "a.txt".into(),
-                data: vec![1],
-            }],
-        }))
-        .is_err()
+            inline_files: files,
+            ..Default::default()
+        })
+    };
+    assert!(super::map_operation(inline_send(vec![inline(b"a".to_vec())])).is_ok());
+    assert!(
+        super::map_operation(inline_send((0..5).map(|_| inline(b"a".to_vec())).collect())).is_err()
     );
+    assert!(super::map_operation(inline_send(vec![inline(vec![])])).is_err());
+    assert!(super::map_operation(inline_send(vec![inline(vec![
+        0u8;
+        (super::MAX_INLINE_BYTES + 1)
+            as usize
+    ])]))
+    .is_err());
+
+    // Uploaded files: five parts, each object sealed with a 32-byte key and a
+    // 12-byte nonce, and a declared plaintext within the 15 MiB bound.
+    let uploaded = |plaintext_bytes: u64| whalerein_proto::UploadedFileRef {
+        object: Some(whalerein_proto::AttachmentObject {
+            object: Some(whalerein_proto::PayloadReference {
+                object_id: "object".into(),
+                ciphertext_bytes: 64,
+                ..Default::default()
+            }),
+            key: vec![1u8; 32],
+            nonce: vec![2u8; 12],
+            plaintext_sha256: vec![3u8; 32],
+            plaintext_bytes,
+        }),
+        media_type: "application/pdf".into(),
+        name: "doc.pdf".into(),
+    };
+    let uploaded_send = |files: Vec<whalerein_proto::UploadedFileRef>| {
+        Payload::SendMessage(whalerein_proto::SendMessage {
+            session_id: "0".repeat(32),
+            text: "hello".into(),
+            delivery_mode: whalerein_proto::DeliveryMode::StartIfIdle as i32,
+            uploaded_files: files,
+            ..Default::default()
+        })
+    };
+    assert!(super::map_operation(uploaded_send(vec![uploaded(1)])).is_ok());
+    assert!(super::map_operation(uploaded_send((0..6).map(|_| uploaded(1)).collect())).is_err());
+    assert!(super::map_operation(uploaded_send(vec![uploaded(
+        super::MAX_UPLOADED_PLAINTEXT_BYTES + 1
+    )]))
+    .is_err());
+    let mut missing_object = uploaded(1);
+    missing_object.object = None;
+    assert!(super::map_operation(uploaded_send(vec![missing_object])).is_err());
+    let mut bad_key = uploaded(1);
+    bad_key.object.as_mut().unwrap().key = vec![1u8; 31];
+    assert!(super::map_operation(uploaded_send(vec![bad_key])).is_err());
+
+    // Remote references: twenty parts, non-empty canonical paths and a known
+    // entry kind.
+    let reference = |path: &str, kind: i32| whalerein_proto::RemoteFileRef {
+        path: path.into(),
+        kind,
+    };
+    let ref_send = |refs: Vec<whalerein_proto::RemoteFileRef>| {
+        Payload::SendMessage(whalerein_proto::SendMessage {
+            session_id: "0".repeat(32),
+            text: "hello".into(),
+            delivery_mode: whalerein_proto::DeliveryMode::StartIfIdle as i32,
+            remote_refs: refs,
+            ..Default::default()
+        })
+    };
+    assert!(super::map_operation(ref_send(vec![reference(
+        "/tmp/a.txt",
+        whalerein_proto::RemoteEntryKind::File as i32
+    )]))
+    .is_ok());
+    assert!(super::map_operation(ref_send(
+        (0..21)
+            .map(|index| reference(
+                &format!("/tmp/{index}.txt"),
+                whalerein_proto::RemoteEntryKind::File as i32
+            ))
+            .collect()
+    ))
+    .is_err());
+    assert!(super::map_operation(ref_send(vec![reference(
+        "",
+        whalerein_proto::RemoteEntryKind::File as i32
+    )]))
+    .is_err());
+    assert!(super::map_operation(ref_send(vec![reference(
+        "/tmp/a.txt",
+        whalerein_proto::RemoteEntryKind::Unspecified as i32
+    )]))
+    .is_err());
 }
 
 #[tokio::test]
@@ -9751,6 +9864,7 @@ async fn operations_metric_counts_confirmed_and_denied_once() {
                 text: "hello".into(),
                 delivery_mode: whalerein_proto::DeliveryMode::StartIfIdle as i32,
                 images: Vec::new(),
+                ..Default::default()
             },
         )),
     };
@@ -10278,6 +10392,7 @@ async fn expired_queries_and_commands_are_rejected_before_dispatch() {
                 text: "hello".into(),
                 delivery_mode: 0,
                 images: Vec::new(),
+                ..Default::default()
             },
         )),
     };
@@ -12239,6 +12354,7 @@ async fn a_rejected_capability_recovery_keeps_the_unsupported_code() {
                     text: "unsupported".into(),
                     delivery_mode: whalerein_proto::DeliveryMode::StartIfIdle as i32,
                     images: Vec::new(),
+                    ..Default::default()
                 },
             )),
         },

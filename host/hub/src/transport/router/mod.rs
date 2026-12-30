@@ -24,6 +24,7 @@ mod live;
 mod owner;
 mod pairing;
 mod question;
+mod send_attachments;
 mod wait;
 mod watch;
 
@@ -865,6 +866,21 @@ async fn attachment_maintenance_once(
     if clean_spool {
         let spool_dir = attachment_spool_directory(hub);
         crate::transport::attachment_spool::cleanup_stale_spool_files(&spool_dir, cutoff);
+    }
+    // Staged prompt files are short-lived: the Agent reads them during the turn
+    // that references them. A directory idle past the TTL belongs to a session
+    // that will never read it again. The sweep is keyed by the Hub data
+    // directory, so an injected test clock only ever touches its own Host.
+    let swept = crate::transport::staging::cleanup_stale(
+        &hub.config().state_dir,
+        now,
+        crate::transport::staging::DEFAULT_TTL_MS,
+    );
+    if swept > 0 {
+        logging::info(
+            LogFields::new("attachment", "staging_sweep"),
+            &format!("attachment staging sweep removed session_dirs={swept}"),
+        );
     }
     if let Ok(handles) = hub.store().stale_open_attachments(authority, cutoff) {
         for handle in handles {

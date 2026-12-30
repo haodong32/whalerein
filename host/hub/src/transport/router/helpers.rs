@@ -1,6 +1,24 @@
 use super::*;
 use crate::router::TARGET_CHANGED_BEFORE_DISPATCH;
 
+/// Bounds for `SendMessage` attachment parts (contract §1.4). The counts and
+/// sizes are validated before any bytes are fetched, decrypted or staged.
+pub(crate) const MAX_UPLOADED_FILES: usize = 5;
+pub(crate) const MAX_UPLOADED_PLAINTEXT_BYTES: u64 = 15 * 1024 * 1024;
+pub(crate) const MAX_UPLOADED_CIPHERTEXT_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const MAX_INLINE_FILES: usize = 4;
+pub(crate) const MAX_INLINE_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const MAX_REMOTE_REFS: usize = 20;
+
+/// Longest `SearchWorkspaceFiles.query` the Host accepts. A search query is a
+/// display string, not a document: a megabyte query is a client bug.
+pub(crate) const MAX_SEARCH_QUERY_BYTES: usize = 512;
+
+/// Associated data binding one uploaded-file ciphertext. Core seals the
+/// plaintext with this exact constant; changing one side silently breaks every
+/// upload, so both sides must update together.
+pub(crate) const UPLOAD_AAD: &[u8] = b"whalerein/upload/v1";
+
 pub(crate) fn model_selection_payload(result: &serde_json::Value) -> Option<ResponsePayload> {
     let selection: crate::ModelSelectionReceipt =
         serde_json::from_value(result.get("model_selection")?.clone()).ok()?;
@@ -1314,10 +1332,10 @@ pub(crate) fn map_operation(
     };
     match payload {
         P::SendMessage(send) => {
-            if send.images.len() > 4 {
+            if send.images.len() > 5 {
                 return Err((
                     ErrorCode::InvalidArgument,
-                    "at most four images may be attached".into(),
+                    "at most five images may be attached".into(),
                 ));
             }
             let total: usize = send.images.iter().map(|image| image.data.len()).sum();
@@ -1331,6 +1349,85 @@ pub(crate) fn map_operation(
                     ErrorCode::InvalidArgument,
                     "invalid image attachment".into(),
                 ));
+            }
+            // Attachment bounds are checked before anything is fetched,
+            // decrypted or staged. A part over its bound is a deterministic
+            // payload failure (contract §0), never a silent drop.
+            if send.uploaded_files.len() > MAX_UPLOADED_FILES {
+                return Err((
+                    ErrorCode::PayloadTooLarge,
+                    "at most five uploaded files may be attached".into(),
+                ));
+            }
+            for uploaded in &send.uploaded_files {
+                let Some(object) = uploaded.object.as_ref() else {
+                    return Err((
+                        ErrorCode::InvalidArgument,
+                        "uploaded file reference is missing its object".into(),
+                    ));
+                };
+                if object.key.len() != 32 || object.nonce.len() != 12 {
+                    return Err((
+                        ErrorCode::InvalidArgument,
+                        "uploaded file seal is malformed".into(),
+                    ));
+                }
+                if object.plaintext_bytes > MAX_UPLOADED_PLAINTEXT_BYTES
+                    || object.object.as_ref().is_none_or(|reference| {
+                        reference.ciphertext_bytes > MAX_UPLOADED_CIPHERTEXT_BYTES
+                    })
+                {
+                    return Err((
+                        ErrorCode::PayloadTooLarge,
+                        "uploaded file exceeds the attachment bound".into(),
+                    ));
+                }
+            }
+            if send.inline_files.len() > MAX_INLINE_FILES {
+                return Err((
+                    ErrorCode::PayloadTooLarge,
+                    "at most four inline files may be attached".into(),
+                ));
+            }
+            let inline_total: u64 = send
+                .inline_files
+                .iter()
+                .map(|file| file.data.len() as u64)
+                .sum();
+            if inline_total > MAX_INLINE_BYTES
+                || send
+                    .inline_files
+                    .iter()
+                    .any(|file| file.data.is_empty() || file.data.len() as u64 > MAX_INLINE_BYTES)
+            {
+                return Err((
+                    ErrorCode::PayloadTooLarge,
+                    "inline file exceeds the attachment bound".into(),
+                ));
+            }
+            if send.remote_refs.len() > MAX_REMOTE_REFS {
+                return Err((
+                    ErrorCode::PayloadTooLarge,
+                    "at most twenty remote references may be attached".into(),
+                ));
+            }
+            for reference in &send.remote_refs {
+                if reference.path.trim().is_empty() {
+                    return Err((
+                        ErrorCode::InvalidArgument,
+                        "remote reference path is empty".into(),
+                    ));
+                }
+                if !matches!(
+                    whalerein_proto::RemoteEntryKind::try_from(reference.kind),
+                    Ok(whalerein_proto::RemoteEntryKind::File)
+                        | Ok(whalerein_proto::RemoteEntryKind::Directory)
+                ) {
+                    return Err((
+                        ErrorCode::InvalidArgument,
+                        "remote reference kind is invalid".into(),
+                    ));
+                }
             }
             let target = session(&send.session_id)?;
             let mode = match whalerein_proto::DeliveryMode::try_from(send.delivery_mode) {
@@ -1348,6 +1445,11 @@ pub(crate) fn map_operation(
                 OperationPayload::Deliver {
                     text: send.text,
                     mode,
+                    // The transport resolves local files and Host path
+                    // references after this validation, before the operation is
+                    // admitted to the journal.
+                    files: Vec::new(),
+                    remote_refs: Vec::new(),
                     images: send
                         .images
                         .into_iter()
@@ -1473,6 +1575,25 @@ pub(crate) fn map_operation(
             agent(models.agent_id)?,
             OperationPayload::ListModels,
         )),
+        P::ListComposerCommands(list) => {
+            let target = agent(list.agent_id)?;
+            // The session scope is optional; an empty value means the
+            // instance-wide catalog. A non-empty value must be a public alias
+            // the Hub can resolve before dispatch.
+            let session = if list.session_id.trim().is_empty() {
+                None
+            } else {
+                Some(
+                    crate::PublicSessionId::from_hex(&list.session_id)
+                        .map_err(|_| (ErrorCode::InvalidArgument, "invalid session id".into()))?,
+                )
+            };
+            Ok((
+                OperationKind::ListComposerCommands,
+                target,
+                OperationPayload::ListComposerCommands { session },
+            ))
+        }
         P::SelectSessionModel(select) => {
             // ListSessions treats a blank selector as absent. Preserve that
             // normalization so blank and omitted selectors are identical here.
@@ -1555,6 +1676,12 @@ pub(crate) fn direct_operation_kind(payload: &RequestPayload) -> Option<Operatio
         | P::CancelQuestionAnswer(_)
         | P::CancelQuestion(_) => Some(OperationKind::AnswerQuestion),
         P::OpenAttachment(_) => Some(OperationKind::AttachmentOpen),
+        // Remote browser reads and one directory creation are Host-level
+        // queries served by the router directly: they are accounted as
+        // read-state traffic, never as a durable Agent operation.
+        P::ListDirectory(_) | P::SearchWorkspaceFiles(_) | P::CreateDirectory(_) => {
+            Some(OperationKind::ReadState)
+        }
         _ => None,
     }
 }
@@ -1765,9 +1892,293 @@ pub(crate) fn host_capabilities() -> whalerein_proto::CapabilitySet {
     }
 }
 
+/// Remote filesystem page bounds. Kept behind a function so a future operator
+/// configuration has exactly one place to change.
+pub(crate) fn remote_fs_limits() -> crate::remote_fs::RemoteFsLimits {
+    crate::remote_fs::RemoteFsLimits::default()
+}
+
+/// Map one typed filesystem failure onto the stable wire error taxonomy
+/// (contract §0). The detail text never contains a path.
+pub(crate) fn remote_fs_error(error: crate::remote_fs::RemoteFsError) -> (ErrorCode, String) {
+    use crate::remote_fs::RemoteFsError;
+    match error {
+        RemoteFsError::PermissionDenied => (ErrorCode::Forbidden, "path is not readable".into()),
+        RemoteFsError::NotFound => (ErrorCode::NotFound, "path not found".into()),
+        RemoteFsError::Conflict => (ErrorCode::Conflict, "directory already exists".into()),
+        RemoteFsError::InvalidArgument => {
+            (ErrorCode::InvalidArgument, "invalid path or name".into())
+        }
+        RemoteFsError::Io => (ErrorCode::Internal, "filesystem failure".into()),
+    }
+}
+
+/// Resolve one `ListDirectory` request into filesystem policy options.
+pub(crate) fn list_directory_options(
+    request: &whalerein_proto::ListDirectory,
+) -> Result<crate::remote_fs::ListOptions, (ErrorCode, String)> {
+    use crate::remote_fs::{ListOptions, RemoteFilter};
+    let filter = match whalerein_proto::RemoteDirectoryFilter::try_from(request.filter) {
+        Ok(whalerein_proto::RemoteDirectoryFilter::All) => RemoteFilter::All,
+        Ok(whalerein_proto::RemoteDirectoryFilter::Images) => RemoteFilter::Images,
+        Ok(whalerein_proto::RemoteDirectoryFilter::Directories) => RemoteFilter::Directories,
+        Err(_) => {
+            return Err((
+                ErrorCode::InvalidArgument,
+                "invalid directory filter".into(),
+            ))
+        }
+    };
+    Ok(ListOptions {
+        include_hidden: request.include_hidden,
+        filter,
+        limit: remote_fs_limits().list_limit(request.limit),
+    })
+}
+
+/// Resolve one `SearchWorkspaceFiles` request into filesystem policy options.
+pub(crate) fn search_workspace_options(
+    request: &whalerein_proto::SearchWorkspaceFiles,
+) -> crate::remote_fs::SearchOptions {
+    crate::remote_fs::SearchOptions {
+        include_hidden: request.include_hidden,
+        limit: remote_fs_limits().search_limit(request.limit),
+    }
+}
+
+/// Display-safe UTF-8 for one Host path. Entry paths are already validated as
+/// UTF-8 by `remote_fs`; a canonical root may still be non-UTF-8, so lossy is
+/// the honest projection.
+pub(crate) fn path_string(path: &std::path::Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+pub(crate) fn proto_remote_entry(
+    entry: crate::remote_fs::DirEntryView,
+) -> whalerein_proto::RemoteFsEntry {
+    use crate::remote_fs::RemoteEntryKindWire;
+    whalerein_proto::RemoteFsEntry {
+        name: entry.name,
+        full_path: entry.full_path,
+        relative_path: entry.relative_path,
+        kind: match entry.kind {
+            RemoteEntryKindWire::Directory => whalerein_proto::RemoteEntryKind::Directory as i32,
+            RemoteEntryKindWire::File => whalerein_proto::RemoteEntryKind::File as i32,
+            RemoteEntryKindWire::Image => whalerein_proto::RemoteEntryKind::Image as i32,
+        },
+        is_hidden: entry.is_hidden,
+        size_bytes: entry.size_bytes,
+    }
+}
+
+pub(crate) fn proto_directory_listing(
+    page: crate::remote_fs::DirectoryPage,
+    home_path: Option<String>,
+) -> whalerein_proto::DirectoryListing {
+    whalerein_proto::DirectoryListing {
+        canonical_path: path_string(&page.canonical_path),
+        home_path: home_path.unwrap_or_default(),
+        parent_path: page.parent_path.as_deref().map(path_string),
+        entries: page.entries.into_iter().map(proto_remote_entry).collect(),
+        total_count: page.total_count,
+        truncated: page.truncated,
+    }
+}
+
+pub(crate) fn proto_workspace_search_result(
+    page: crate::remote_fs::SearchPage,
+) -> whalerein_proto::WorkspaceSearchResult {
+    whalerein_proto::WorkspaceSearchResult {
+        canonical_root: path_string(&page.canonical_root),
+        entries: page.entries.into_iter().map(proto_remote_entry).collect(),
+        truncated: page.truncated,
+    }
+}
+
+pub(crate) fn proto_composer_command_catalog(
+    commands: Vec<crate::ComposerCommand>,
+) -> whalerein_proto::ComposerCommandCatalog {
+    use crate::ComposerCommandKind as Kind;
+    whalerein_proto::ComposerCommandCatalog {
+        entries: commands
+            .into_iter()
+            .map(|command| whalerein_proto::ComposerCommandEntry {
+                id: command.id,
+                trigger_name: command.trigger_name,
+                description: command.description,
+                kind: match command.kind {
+                    Kind::Command => whalerein_proto::ComposerCommandKind::Command as i32,
+                    Kind::Skill => whalerein_proto::ComposerCommandKind::Skill as i32,
+                },
+                instant: command.instant,
+            })
+            .collect(),
+    }
+}
+
+/// Resolve the Host home directory into a display path for `DirectoryListing`.
+pub(crate) fn home_path_string() -> Option<String> {
+    let home = crate::remote_fs::resolve_home()?;
+    let canonical = std::fs::canonicalize(&home).unwrap_or(home);
+    Some(path_string(&canonical))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_fs_payloads_are_accounted_as_read_state() {
+        use request_payload::Payload;
+        let payload = |payload| RequestPayload {
+            payload: Some(payload),
+        };
+        let read = [
+            Payload::ListDirectory(whalerein_proto::ListDirectory::default()),
+            Payload::SearchWorkspaceFiles(whalerein_proto::SearchWorkspaceFiles::default()),
+            Payload::CreateDirectory(whalerein_proto::CreateDirectory::default()),
+        ];
+        for payload in read {
+            assert_eq!(
+                direct_operation_kind(&RequestPayload {
+                    payload: Some(payload.clone())
+                }),
+                Some(crate::OperationKind::ReadState),
+                "{payload:?}"
+            );
+        }
+        // The composer catalog is a routed query counted by the operation path,
+        // so the direct accounting must leave it alone.
+        assert_eq!(
+            direct_operation_kind(&payload(Payload::ListComposerCommands(
+                whalerein_proto::ListComposerCommands::default()
+            ))),
+            None
+        );
+    }
+
+    #[test]
+    fn remote_fs_errors_and_limits_keep_their_contract_values() {
+        use crate::remote_fs::RemoteFsError;
+        assert_eq!(
+            remote_fs_error(RemoteFsError::PermissionDenied).0,
+            ErrorCode::Forbidden
+        );
+        assert_eq!(
+            remote_fs_error(RemoteFsError::NotFound).0,
+            ErrorCode::NotFound
+        );
+        assert_eq!(
+            remote_fs_error(RemoteFsError::Conflict).0,
+            ErrorCode::Conflict
+        );
+        assert_eq!(
+            remote_fs_error(RemoteFsError::InvalidArgument).0,
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(remote_fs_error(RemoteFsError::Io).0, ErrorCode::Internal);
+
+        let options = list_directory_options(&whalerein_proto::ListDirectory {
+            limit: u32::MAX,
+            include_hidden: true,
+            filter: whalerein_proto::RemoteDirectoryFilter::Images as i32,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(options.limit, 500);
+        assert!(options.include_hidden);
+        assert_eq!(options.filter, crate::remote_fs::RemoteFilter::Images);
+        let default_options =
+            list_directory_options(&whalerein_proto::ListDirectory::default()).unwrap();
+        assert_eq!(default_options.limit, 200);
+        assert_eq!(default_options.filter, crate::remote_fs::RemoteFilter::All);
+        let bad_filter = list_directory_options(&whalerein_proto::ListDirectory {
+            filter: 99,
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert_eq!(bad_filter.0, ErrorCode::InvalidArgument);
+
+        let search = search_workspace_options(&whalerein_proto::SearchWorkspaceFiles::default());
+        assert_eq!(search.limit, 20);
+        let bounded = search_workspace_options(&whalerein_proto::SearchWorkspaceFiles {
+            limit: 1_000,
+            include_hidden: true,
+            ..Default::default()
+        });
+        assert_eq!(bounded.limit, 50);
+        assert!(bounded.include_hidden);
+    }
+
+    #[test]
+    fn remote_fs_pages_and_composer_catalogs_map_to_the_wire_shape() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("Folder")).unwrap();
+        std::fs::write(dir.path().join("photo.png"), b"png").unwrap();
+        let page = crate::remote_fs::list_directory(
+            dir.path(),
+            &crate::remote_fs::ListOptions {
+                include_hidden: false,
+                filter: crate::remote_fs::RemoteFilter::All,
+                limit: 10,
+            },
+        )
+        .unwrap();
+        let listing = proto_directory_listing(page, Some("/fixture/home".into()));
+        assert_eq!(listing.home_path, "/fixture/home");
+        assert_eq!(listing.total_count, 2);
+        assert!(!listing.truncated);
+        assert_eq!(
+            listing.entries[0].kind,
+            whalerein_proto::RemoteEntryKind::Directory as i32
+        );
+        assert_eq!(
+            listing.entries[1].kind,
+            whalerein_proto::RemoteEntryKind::Image as i32
+        );
+        assert_eq!(listing.entries[1].size_bytes, 3);
+
+        let search = crate::remote_fs::search_workspace(
+            dir.path(),
+            "photo",
+            &crate::remote_fs::SearchOptions {
+                include_hidden: false,
+                limit: 10,
+            },
+        )
+        .unwrap();
+        let result = proto_workspace_search_result(search);
+        assert_eq!(result.entries.len(), 1);
+        assert_eq!(result.entries[0].name, "photo.png");
+        assert!(!result.truncated);
+
+        let catalog = proto_composer_command_catalog(vec![
+            crate::ComposerCommand {
+                id: "compact".into(),
+                trigger_name: "compact".into(),
+                description: "Compact".into(),
+                kind: crate::ComposerCommandKind::Command,
+                instant: true,
+            },
+            crate::ComposerCommand {
+                id: "review".into(),
+                trigger_name: "review".into(),
+                description: "Review".into(),
+                kind: crate::ComposerCommandKind::Skill,
+                instant: false,
+            },
+        ]);
+        assert_eq!(catalog.entries.len(), 2);
+        assert_eq!(
+            catalog.entries[0].kind,
+            whalerein_proto::ComposerCommandKind::Command as i32
+        );
+        assert!(catalog.entries[0].instant);
+        assert_eq!(
+            catalog.entries[1].kind,
+            whalerein_proto::ComposerCommandKind::Skill as i32
+        );
+    }
 
     #[test]
     fn hub_errors_map_to_stable_wire_codes() {
