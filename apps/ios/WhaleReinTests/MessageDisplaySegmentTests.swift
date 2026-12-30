@@ -154,6 +154,13 @@ struct MessageDisplaySegmentTests {
         #expect(InlineImageAttachmentSupport.isImage(imageBlock("a").payload))
         #expect(!InlineImageAttachmentSupport.isImage(fileBlock("f1").payload))
         #expect(InlineImageAttachmentSupport.isImage(mediaType: "image/heic"))
+        #expect(InlineImageAttachmentSupport.isImage(mediaType: " IMAGE/PNG "))
+        #expect(InlineImageAttachmentSupport.isImage(mediaType: "image/avif"))
         #expect(!InlineImageAttachmentSupport.isImage(mediaType: "application/pdf"))
+        // Vectors and unknown image subtypes cannot be decoded by the raster
+        // pipeline; they stay file cards instead of a permanent placeholder.
+        #expect(!InlineImageAttachmentSupport.isImage(mediaType: "image/svg+xml"))
+        #expect(!InlineImageAttachmentSupport.isImage(mediaType: "image"))
+        #expect(!InlineImageAttachmentSupport.isImage(mediaType: ""))
     }
 }

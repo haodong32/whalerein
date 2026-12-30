@@ -37,12 +37,21 @@ struct InlineImageGalleryView: View {
     }
 
     var body: some View {
-        grid
-            .frame(
-                width: InlineImageGalleryLayout.width,
-                height: InlineImageGalleryLayout.height(count: attachments.count)
-            )
-            .onAppear { ensureAllAutomatic() }
+        let height = InlineImageGalleryLayout.height(count: attachments.count)
+        GeometryReader { proxy in
+            // Narrow windows (iPhone SE, iPad split view) must not clip a
+            // fixed 300pt grid, so the frames are computed from the width the
+            // row actually offers.
+            let totalWidth = min(InlineImageGalleryLayout.width, max(proxy.size.width, 0))
+            grid(frames: InlineImageGalleryLayout.cellFrames(
+                count: attachments.count,
+                totalWidth: totalWidth
+            ))
+            .frame(width: totalWidth, height: height)
+        }
+        .frame(height: height)
+        .frame(maxWidth: InlineImageGalleryLayout.width)
+        .onAppear { ensureAllAutomatic() }
             .onDisappear { cancelQueuedAutomatic() }
             .fullScreenCover(item: $presentation) { presentation in
                 ImageLightboxView(
@@ -53,38 +62,38 @@ struct InlineImageGalleryView: View {
     }
 
     @ViewBuilder
-    private var grid: some View {
+    private func grid(frames: [CGSize]) -> some View {
         let spacing = InlineImageGalleryLayout.spacing
         switch attachments.count {
         case 2:
             HStack(spacing: spacing) {
-                cell(0)
-                cell(1)
+                cell(0, frames: frames)
+                cell(1, frames: frames)
             }
         case 3:
             HStack(spacing: spacing) {
-                cell(0)
+                cell(0, frames: frames)
                 VStack(spacing: spacing) {
-                    cell(1)
-                    cell(2)
+                    cell(1, frames: frames)
+                    cell(2, frames: frames)
                 }
             }
         default:
             VStack(spacing: spacing) {
                 HStack(spacing: spacing) {
-                    cell(0)
-                    cell(1)
+                    cell(0, frames: frames)
+                    cell(1, frames: frames)
                 }
                 HStack(spacing: spacing) {
-                    cell(2)
-                    cell(3)
+                    cell(2, frames: frames)
+                    cell(3, frames: frames)
                 }
             }
         }
     }
 
     @ViewBuilder
-    private func cell(_ index: Int) -> some View {
+    private func cell(_ index: Int, frames: [CGSize]) -> some View {
         if attachments.indices.contains(index), frames.indices.contains(index) {
             let attachment = attachments[index]
             InlineImageAttachmentContent(
@@ -105,10 +114,6 @@ struct InlineImageGalleryView: View {
                 }
             }
         }
-    }
-
-    private var frames: [CGSize] {
-        InlineImageGalleryLayout.cellFrames(count: attachments.count)
     }
 
     private var overflowBadge: some View {

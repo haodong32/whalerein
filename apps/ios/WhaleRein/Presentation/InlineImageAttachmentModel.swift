@@ -12,8 +12,25 @@ import WhaleReinMobile
 
 /// Image/non-image classification shared by the segmenter and the views.
 enum InlineImageAttachmentSupport {
+    /// Raster formats the shared pipeline can actually decode. `image/svg+xml`
+    /// and other vector/unknown `image/*` types stay file cards: treating them
+    /// as inline images would leave a permanent placeholder.
+    private static let rasterMediaTypes: Set<String> = [
+        "image/png",
+        "image/jpeg",
+        "image/jpg",
+        "image/gif",
+        "image/heic",
+        "image/heif",
+        "image/webp",
+        "image/bmp",
+        "image/x-ms-bmp",
+        "image/tiff",
+        "image/avif",
+    ]
+
     static func isImage(mediaType: String) -> Bool {
-        mediaType.hasPrefix("image/") || mediaType == "image"
+        rasterMediaTypes.contains(mediaType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
     }
 
     static func isImage(_ payload: BlockPayload) -> Bool {

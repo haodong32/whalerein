@@ -74,7 +74,7 @@ struct ImageLightboxView: View {
             get: { model.index },
             set: { model.select($0) }
         )) {
-            ForEach(Array(model.items.enumerated()), id: \.element.id) { entry in
+            ForEach(Array(model.items.enumerated()), id: \.offset) { entry in
                 page(item: entry.element, offset: entry.offset, pixelBudget: pixelBudget)
                     .tag(entry.offset)
             }

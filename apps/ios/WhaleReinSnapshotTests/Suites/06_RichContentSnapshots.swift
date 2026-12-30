@@ -610,6 +610,30 @@ final class RichContentInlineImageSnapshots: XCTestCase {
         )
     }
 
+    func test_userBubbleWithOverflowingImages() async throws {
+        let references = (0..<5).map { "user-overflow-\($0)" }
+        var urls: [URL] = []
+        for reference in references {
+            urls.append(try InlineImageFixtures.imageURL(reference))
+        }
+        await InlineImageFixtures.prewarmAnyScale(
+            urls.map { ($0, InlineImageThumbnailStrip.thumbnailSize) }
+        )
+        let bridge = try ConversationFixtures.makeBridge()
+        assertSnapshotView(
+            InlineImageFixtures.userBubbleMixedSurface(
+                imageURLs: urls,
+                bridge: bridge
+            ),
+            bucket: .richContent,
+            kind: .component,
+            component: "inline-image",
+            state: "user-bubble-overflow",
+            canvas: CGSize(width: 393, height: 300),
+            settle: .async(seconds: 0.3)
+        )
+    }
+
     func test_userMessageWithImagesOnly() async throws {
         let first = try InlineImageFixtures.imageURL("user-images-only-a")
         let second = try InlineImageFixtures.imageURL("user-images-only-b")
@@ -645,6 +669,30 @@ final class RichContentInlineImageSnapshots: XCTestCase {
         let frames = InlineImageGalleryLayout.cellFrames(count: references.count)
         let fittings = zip(urls, frames).map { entry, frame in (entry.1, frame.width) }
         return (payloads, fittings)
+    }
+
+    func test_galleryNarrowWidth() async throws {
+        let made = try galleryPayloads(["gallery-narrow-a", "gallery-narrow-b"])
+        // gallerySurface pads the canvas by 16 on each side, so the gallery
+        // itself receives 248pt and computes its cells from that width.
+        let narrowFrames = InlineImageGalleryLayout.cellFrames(
+            count: 2,
+            totalWidth: 280 - 32
+        )
+        await InlineImageFixtures.prewarmAnyScale(
+            zip(made.fittings.map(\.0), narrowFrames).map { ($0, $1.width) }
+        )
+        assertSnapshotView(
+            InlineImageFixtures.gallerySurface(
+                payloads: made.payloads,
+                bridge: try ConversationFixtures.makeBridge()
+            ),
+            bucket: .richContent,
+            kind: .component,
+            component: "inline-image-gallery",
+            state: "two-narrow",
+            canvas: CGSize(width: 280, height: 220)
+        )
     }
 
     func test_galleryTwo() async throws {

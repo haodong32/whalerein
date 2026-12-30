@@ -143,20 +143,26 @@ struct InlineImageThumbnailStrip: View {
     }
 
     private func open(at index: Int, currentState: InlineImageState) {
-        switch currentState {
-        case .loaded:
-            break
-        case .needsManualDownload, .failed, .unavailable, .downloading:
+        guard visibleAttachments.indices.contains(index) else { return }
+        guard case .loaded = currentState else {
             // A tap while there is no verified copy asks Core for the bytes
             // instead of dropping the gesture.
             ensure(visibleAttachments[index], manual: true)
             return
         }
+        Task { await present(at: index) }
+    }
+
+    /// Opens the viewer over every image of the message, not just the visible
+    /// thumbnails: the `+N` overlay promises the hidden images are reachable, so
+    /// the hidden ones are ensured (and awaited briefly) before paging starts.
+    private func present(at index: Int) async {
+        await ensureAllLoaded(timeout: 2.0)
         var items: [ImageLightboxItem] = []
         var requestedIndex = 0
-        for attachment in attachments {
+        for (offset, attachment) in attachments.enumerated() {
             guard case .loaded(let url) = state(for: attachment) else { continue }
-            if attachment.transferKey == visibleAttachments[index].transferKey {
+            if offset == index {
                 requestedIndex = items.count
             }
             items.append(ImageLightboxItem(
@@ -169,6 +175,31 @@ struct InlineImageThumbnailStrip: View {
         }
         guard !items.isEmpty else { return }
         presentation = ImageLightboxPresentation(items: items, index: requestedIndex)
+    }
+
+    /// Asks Core for any image that is not cached yet and waits until every
+    /// available image is loaded or the deadline passes.
+    private func ensureAllLoaded(timeout: TimeInterval) async {
+        let pending = attachments.filter { attachment in
+            guard case .loaded = state(for: attachment) else { return attachment.available }
+            return false
+        }
+        guard !pending.isEmpty else { return }
+        for attachment in pending {
+            ensure(attachment, manual: true)
+        }
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            bridge.refresh(.attachments)
+            let stillPending = attachments.contains { attachment in
+                guard attachment.available else { return false }
+                if case .loaded = state(for: attachment) { return false }
+                guard let transfer = transfer(for: attachment) else { return true }
+                return transfer.state != .failed && transfer.state != .cancelled
+            }
+            if !stillPending { return }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
     }
 
     private func ensure(_ attachment: InlineImageAttachment, manual: Bool) {
