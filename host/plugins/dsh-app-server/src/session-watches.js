@@ -1,173 +1,149 @@
 import { randomUUID } from 'node:crypto'
 
+import { createWatchBook } from '@whalerein/app-server-kit'
+
 import { ERROR, rpcError } from './constants.js'
+import {
+  createWatchState, projectWatchFrame, projectWatchSnapshot, resetWatchState,
+} from './projector.js'
 import {
   PAGE_BUDGET, addressOf, callSignal, optionalNumber, requiredString, sessionIdOf,
 } from './session-values.js'
 
 const MAX_WATCHES_PER_CLIENT = 64
+const SETTLEMENT_HOLD_MS = 70
+const QUESTIONS_CHANGED = 'questions.changed'
 
 /**
- * Each subscription owns one native iterator and belongs to the client that
- * opened it. Keep the iterator, abort controller and transport cleanup together
- * so unwatch and disconnect release the same resources.
+ * Bridge between the native session follow stream and the RFC v1 projector.
+ *
+ * The kit owns the client-scoped subscription registry (limits, signals,
+ * disconnect cleanup, question-change ordering). The projector owns every
+ * semantic decision — revision gating, settlement hoisting, live ordering,
+ * history batches. This module only passes frames through in arrival order,
+ * enforces the frame byte budget, and publishes the resulting notifications.
  */
 export function createSessionWatches(controller, previewTrace) {
-  const watches = new WeakMap()
-  const bySession = new Map()
   const watchEpoch = randomUUID()
+  const book = createWatchBook({ maxPerClient: MAX_WATCHES_PER_CLIENT })
 
   function notifyQuestionsChanged(sessionId) {
-    const entries = bySession.get(sessionId)
-    if (!entries) return
-    for (const entry of entries) {
-      if (!entry.questions || entry.signal.aborted) continue
-      if (!entry.ready) {
-        // The opening snapshot and RPC response are still pending; a change
-        // reported now cannot be matched to a watch the client does not know.
-        entry.pendingQuestionChange = true
-        continue
-      }
-      entry.client.notify('question.changed', { watch_id: entry.id, session_id: sessionId })
-    }
+    book.questionChanged(String(sessionId), QUESTIONS_CHANGED)
   }
 
   async function watch(params, client) {
     const sessionId = sessionIdOf(params)
     const fromSeq = optionalNumber(params.from_seq, 'from_seq')
-    let subscriptions = watches.get(client)
-    if (!subscriptions) watches.set(client, subscriptions = new Map())
-    if (subscriptions.size >= MAX_WATCHES_PER_CLIENT) {
-      throw rpcError(ERROR.LIMIT_EXCEEDED, 'watch limit exceeded')
-    }
-    const id = randomUUID()
-    const stop = new AbortController()
-    const signal = callSignal(client, stop)
-    const iterator = controller.follow({
-      address: addressOf(sessionId),
-      maxMessages: 100,
-      ...(params.interests?.conversation === false ? {} : { assistantStream: true }),
-    }, signal)[Symbol.asyncIterator]()
-    const entry = {
-      id,
-      client,
-      signal,
+    // Registers the per-client limit and the disconnect cleanup before any
+    // native iterator exists, so a failing opening cannot leak resources.
+    const entry = book.open(client, {
+      session_id: sessionId,
+      from_seq: fromSeq,
       questions: params.interests?.questions === true,
-      ready: false,
-      pendingQuestionChange: false,
-    }
-    const close = () => {
-      subscriptions.delete(id)
-      const sessionEntries = bySession.get(sessionId)
-      if (sessionEntries) {
-        sessionEntries.delete(entry)
-        if (sessionEntries.size === 0) bySession.delete(sessionId)
-      }
-      client.cleanups.delete(close)
-      stop.abort()
-    }
-    subscriptions.set(id, close)
-    let sessionEntries = bySession.get(sessionId)
-    if (!sessionEntries) bySession.set(sessionId, sessionEntries = new Set())
-    sessionEntries.add(entry)
-    client.cleanups.add(close)
-    let snapshot
+    })
+    const signal = callSignal(client, entry)
+    const ids = { watchId: entry.id, sessionId }
+    const state = createWatchState({ watchId: entry.id, sessionId })
+    let iterator
     try {
+      iterator = controller.follow({
+        address: addressOf(sessionId),
+        maxMessages: 100,
+        ...(params.interests?.conversation === false ? {} : { assistantStream: true }),
+      }, signal)[Symbol.asyncIterator]()
       const opening = await iterator.next()
       if (opening.done || opening.value?.type !== 'snapshot' || !Number.isSafeInteger(opening.value.cursor)) {
         throw rpcError(ERROR.UNAVAILABLE, 'native watch opening missing')
       }
-      snapshot = opening.value
+      entry.setSnapshot(opening.value)
+      let latestSeq = opening.value.cursor
+      let settlementTimer
+      const gap = reason => {
+        if (signal.aborted) return
+        // Frames dropped by the bridge (byte budget, native stream failure) are
+        // a projection loss: reset revision/turn/head state so a later batch is
+        // not filtered by a stale gate. A resume gap needs no reset because the
+        // opening snapshot re-establishes the state.
+        if (reason !== 'resume_unavailable') resetWatchState(state)
+        client.notify('session.gap', { watch_id: entry.id, session_id: sessionId, reason, latest_seq: latestSeq })
+      }
+      const write = (notifications, onWrite) => {
+        if (signal.aborted) return
+        for (let index = 0; index < notifications.length; index += 1) {
+          const note = notifications[index]
+          if (Buffer.byteLength(JSON.stringify({ method: note.method, params: note.params })) > PAGE_BUDGET) {
+            gap('event_too_large')
+            continue
+          }
+          client.notify(note.method, note.params, index === notifications.length - 1 ? onWrite : undefined)
+        }
+      }
+      // The projector holds one durable assistant/message briefly so a matching
+      // committed assistant-stream end can annotate it with its attempt id.
+      const scheduleFlush = () => {
+        if (!state.settlementPending || settlementTimer) return
+        settlementTimer = setTimeout(() => {
+          settlementTimer = undefined
+          if (signal.aborted) return
+          write(projectWatchFrame(state, { type: 'flush' }, ids))
+          scheduleFlush()
+        }, SETTLEMENT_HOLD_MS)
+        settlementTimer.unref?.()
+      }
+      const frameToProject = event => {
+        if (event?.type === 'assistant-stream') return { type: 'assistant-stream', frame: event.frame }
+        if (event?.type === 'event') {
+          if (Number.isSafeInteger(event.event?.seq)) latestSeq = event.event.seq
+          return {
+            type: 'event',
+            event: event.event,
+            ...(event.attempt_id === undefined ? {} : { attempt_id: event.attempt_id }),
+          }
+        }
+        return event
+      }
+      // Give the RPC transport the watch ID before emitting a frame for it.
+      setImmediate(async () => {
+        try {
+          if (signal.aborted) return
+          entry.ready = true
+          // The opening snapshot is metadata only: history always travels
+          // through the byte-bounded session.history page path, so only a
+          // client already at the delivered cursor can resume without gaps.
+          if (fromSeq !== undefined && fromSeq !== opening.value.cursor) gap('resume_unavailable')
+          write(projectWatchSnapshot(state, { ...opening.value, records: [], hasMore: true }, ids))
+          entry.flushQuestionChange(QUESTIONS_CHANGED)
+          for await (const event of iterator) {
+            if (signal.aborted) break
+            const frame = frameToProject(event)
+            const onWrite = previewTrace?.received(frame.type === 'assistant-stream' ? frame.frame : undefined)
+            write(projectWatchFrame(state, frame, ids), onWrite)
+            scheduleFlush()
+          }
+          if (!signal.aborted) {
+            clearTimeout(settlementTimer)
+            settlementTimer = undefined
+            write(projectWatchFrame(state, { type: 'flush' }, ids))
+            gap('native_watch_closed')
+          }
+        } catch {
+          if (!signal.aborted) gap('native_watch_unavailable')
+        } finally {
+          clearTimeout(settlementTimer)
+          entry.close()
+          await iterator?.return?.().catch(() => {})
+        }
+      })
+      return { watch_id: entry.id, baseline_seq: opening.value.cursor, live_epoch: watchEpoch }
     } catch (error) {
-      close()
-      await iterator.return?.()
+      entry.close()
+      await iterator?.return?.().catch(() => {})
       throw error
     }
-    let seq = snapshot.cursor
-    const publish = (event, onWrite) => client.notify('session.event', { watch_id: id, session_id: sessionId, seq, event }, onWrite)
-    const gap = reason => client.notify('session.gap', { watch_id: id, session_id: sessionId, reason, latest_seq: seq })
-    const attempts = new Set()
-    let settlement
-    let settlementTimer
-    function emit(event, onWrite) {
-      if (signal.aborted) return
-      if (event.type === 'event') seq = event.event.seq
-      if (Buffer.byteLength(JSON.stringify(event)) > PAGE_BUDGET) gap('event_too_large')
-      else publish(event, onWrite)
-    }
-    function flushSettlement(attemptId) {
-      if (!settlement) return
-      clearTimeout(settlementTimer)
-      const event = settlement
-      settlement = undefined
-      emit(attemptId === undefined ? event : { ...event, attempt_id: attemptId })
-    }
-    function forward(event) {
-      const frame = event.type === 'assistant-stream' ? event.frame : undefined
-      const onWrite = previewTrace?.received(frame)
-      const outcome = frame?.type === 'end' ? frame.outcome : undefined
-      if (settlement) {
-        const sameCommit = outcome?.kind === 'committed' && outcome.eventType === 'assistant/message' &&
-          outcome.seq === settlement.event.seq && attempts.has(frame.attemptId)
-        flushSettlement(sameCommit ? frame.attemptId : undefined)
-      }
-      if (frame?.type === 'chunk') {
-        if (attempts.size >= 64) attempts.clear()
-        attempts.add(frame.attemptId)
-      }
-      if (frame?.type === 'end') attempts.delete(frame.attemptId)
-      if (event.type === 'event' && event.event.type === 'assistant/message' && attempts.size) {
-        // DSH emits the attempt's exact committed cursor after the durable
-        // append. Hold at most one event briefly so Watch can join the two.
-        settlement = event
-        settlementTimer = setTimeout(flushSettlement, 70).unref()
-      } else {
-        emit(event, onWrite)
-      }
-    }
-    // Give the RPC transport the watch ID before emitting a frame for it.
-    setImmediate(async () => {
-      try {
-        if (signal.aborted) return
-        // From here on the transport has the watch ID and the response is
-        // queued before the snapshot; flush any question change that arrived
-        // during opening after the snapshot it belongs to.
-        entry.ready = true
-        // The opening snapshot below is delivered without records because
-        // history always travels through the byte-bounded page path. Only a
-        // client already at the delivered cursor can resume without missing
-        // the events between its position and this baseline.
-        if (fromSeq !== undefined && fromSeq !== seq) {
-          gap('resume_unavailable')
-        }
-        // Watch establishes the live cursor; history is always transferred
-        // through the byte-bounded page path, never a notification.
-        snapshot = { ...snapshot, records: [], hasMore: true }
-        if (Buffer.byteLength(JSON.stringify(snapshot)) > PAGE_BUDGET) {
-          gap('snapshot_too_large')
-        } else {
-          publish(snapshot)
-        }
-        if (entry.pendingQuestionChange) {
-          entry.pendingQuestionChange = false
-          client.notify('question.changed', { watch_id: id, session_id: sessionId })
-        }
-        for await (const event of iterator) forward(event)
-        flushSettlement()
-        if (!signal.aborted) gap('native_watch_closed')
-      } catch {
-        if (!signal.aborted) gap('native_watch_unavailable')
-      } finally {
-        clearTimeout(settlementTimer)
-        close()
-        await iterator.return?.().catch(() => {})
-      }
-    })
-    return { watch_id: id, baseline_seq: seq, live_epoch: watchEpoch }
   }
 
   function unwatch(params, client) {
-    watches.get(client)?.get(requiredString(params.watch_id, 'watch_id'))?.()
+    book.unwatch(client, requiredString(params.watch_id, 'watch_id'))
     return { ok: true }
   }
 

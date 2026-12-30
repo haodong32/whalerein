@@ -29,7 +29,7 @@ def public_session_ids(device, scenario):
 
 
 def native_session_ids(scenario):
-    return {item["sessionId"] for item in scenario.native_sessions()}
+    return {item["session_id"] for item in scenario.native_sessions()}
 
 
 def shared_session_alias(primary, other, device, native_id):

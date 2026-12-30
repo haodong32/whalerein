@@ -9,7 +9,7 @@ from environment import wait
 from journey_helpers import wait_online
 from native_history_helpers import public_cut_facts, public_history_page
 
-from _native_dsh_support import events, text_fields
+from _native_dsh_support import events, message_text, text_fields
 
 pytestmark = pytest.mark.__getattr__("native-dsh")
 
@@ -53,9 +53,9 @@ def test_native_stream_prefix_and_fixed_cut(rust_scenario, rust_paired_device, r
     assert len({item["message_id"] for item in final}) == 1
     body = max(text_fields(final), key=len)
     scenario.wait_for_idle(native)
-    history = scenario.request("session.history", session_id=native)["events"]
-    native_message, = [event for event in history if event["type"] == "assistant/message"]
-    native_body = max(text_fields(native_message["data"]["message"]["content"]), key=len)
+    history = scenario.request("session.history", session_id=native)["messages"]
+    native_message, = [message for message in history if message["role"] == "assistant"]
+    native_body = message_text(native_message)
     assert len(native_body) == 80015
     assert hashlib.sha256(native_body.encode()).hexdigest() == "a2f5e1b62155cd7b3d1a2736527c8ac8273767af6a0985291a605681868e163c"
     assert source_facts["bytes"] == len(native_body)

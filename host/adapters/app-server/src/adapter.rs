@@ -1,0 +1,583 @@
+//! Product discovery, installation status and verified attachment.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use whalerein_hub::{
+    AdapterError, AgentAdapter, AgentCandidate, AttachedInstance, EndpointRef, InstallState,
+    InstanceIdentity, StoreKind,
+};
+
+use crate::connection::AppServerConnection;
+use crate::discovery::{connect, instances, Instance};
+use crate::installer::{
+    installed_app_server, previous_plugin_installed, InstallOutcome, PluginInstaller, ProcessRunner,
+};
+use crate::paths::{
+    canonical_profile_path, legacy_runtime_dirs, offline_profile_id, profile_dir,
+    resolve_product_home, runtime_dir, valid_profile_name,
+};
+use crate::spec::ProductSpec;
+
+#[derive(Clone, Debug)]
+pub struct AppServerConfig {
+    pub spec: &'static ProductSpec,
+    pub product_home: Option<PathBuf>,
+    pub bundle_cache: Option<PathBuf>,
+    pub bundle_dir: PathBuf,
+    pub product_bin: String,
+}
+
+impl AppServerConfig {
+    pub fn new(spec: &'static ProductSpec, bundle_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            spec,
+            product_home: None,
+            bundle_cache: None,
+            bundle_dir: bundle_dir.into(),
+            product_bin: spec.executable.into(),
+        }
+    }
+
+    pub fn with_product_home(mut self, home: impl Into<PathBuf>) -> Self {
+        self.product_home = Some(home.into());
+        self
+    }
+
+    pub fn with_product_bin(mut self, bin: impl Into<String>) -> Self {
+        self.product_bin = bin.into();
+        self
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AppServerState {
+    Missing,
+    Update,
+    Restart,
+    Unhealthy,
+    Conflict,
+    Ready,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppServerHealth {
+    pub state: AppServerState,
+    pub bundled_version: &'static str,
+    pub installed_version: Option<String>,
+    pub running_version: Option<String>,
+    pub detail: Option<String>,
+    pub repairable: bool,
+}
+
+pub struct AppServerAdapter {
+    config: AppServerConfig,
+    home: PathBuf,
+    runtime: Option<PathBuf>,
+    install_lock: tokio::sync::Mutex<()>,
+}
+
+impl AppServerAdapter {
+    pub fn new(config: AppServerConfig) -> Result<Self, AdapterError> {
+        let runtime = runtime_dir(config.spec);
+        Self::with_runtime(config, runtime)
+    }
+
+    pub fn with_runtime(
+        config: AppServerConfig,
+        runtime: Option<PathBuf>,
+    ) -> Result<Self, AdapterError> {
+        let display = config.spec.display_name;
+        let home =
+            resolve_product_home(config.spec, config.product_home.as_deref()).ok_or_else(|| {
+                AdapterError::Internal(format!("{display} home could not be resolved"))
+            })?;
+        let home = canonical_profile_path(&home).unwrap_or(home);
+        Ok(Self {
+            config,
+            home,
+            runtime,
+            install_lock: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    pub fn spec(&self) -> &'static ProductSpec {
+        self.config.spec
+    }
+
+    async fn active(&self) -> Result<Vec<Instance>, AdapterError> {
+        let spec = self.config.spec;
+        let mut active = instances(spec, self.runtime.as_deref()).await?;
+        for legacy in legacy_runtime_dirs(spec) {
+            if Some(&legacy) == self.runtime.as_ref() {
+                continue;
+            }
+            if let Ok(mut found) = instances(spec, Some(&legacy)).await {
+                active.append(&mut found);
+            }
+        }
+        if self.config.product_home.is_some() {
+            active.retain(|instance| {
+                instance.hello.home_dir == self.home
+                    || canonical_profile_path(&instance.hello.home_dir)
+                        .ok()
+                        .as_ref()
+                        == Some(&self.home)
+            });
+        }
+        Ok(active)
+    }
+
+    fn installer(&self, home: &Path) -> PluginInstaller {
+        PluginInstaller::new(
+            self.config.spec,
+            home.into(),
+            self.config.bundle_dir.clone(),
+            self.config.bundle_cache.clone(),
+            self.config.product_bin.clone(),
+            Arc::new(ProcessRunner::new(self.config.spec)),
+        )
+    }
+
+    pub async fn install_plugin(&self, profile: &str) -> InstallOutcome {
+        if !valid_profile_name(self.config.spec, profile) {
+            return InstallOutcome::Unsupported {
+                detail: format!("Invalid {} profile name.", self.config.spec.display_name),
+            };
+        }
+        self.install_for(&self.home, profile, false).await
+    }
+
+    pub async fn uninstall_plugin(&self, profile: &str) -> Result<(), String> {
+        let _slot = self.install_lock.lock().await;
+        self.installer(&self.home).uninstall(profile).await
+    }
+
+    pub async fn install_candidate_plugin(&self, candidate: &AgentCandidate) -> InstallOutcome {
+        match self.candidate_home(candidate).await {
+            Ok(home) => self.install_for(&home, &candidate.profile, false).await,
+            Err(detail) => InstallOutcome::Failed { detail },
+        }
+    }
+
+    pub async fn apply_bundled_app_server(
+        &self,
+        candidate: &AgentCandidate,
+    ) -> Result<bool, String> {
+        let spec = self.config.spec;
+        let home = self.candidate_home(candidate).await?;
+        let health = self
+            .app_server_health(candidate)
+            .await
+            .ok_or_else(|| profile_unavailable(spec))?;
+        let repair = match health.state {
+            AppServerState::Missing | AppServerState::Update => false,
+            AppServerState::Conflict if health.repairable => false,
+            AppServerState::Unhealthy if health.repairable => true,
+            _ => {
+                return Err(format!(
+                    "This {} profile does not need App Server setup right now.",
+                    spec.display_name
+                ))
+            }
+        };
+        match self.install_for(&home, &candidate.profile, repair).await {
+            InstallOutcome::Installed { restart_required } => Ok(restart_required),
+            InstallOutcome::AlreadyInstalled => Ok(false),
+            InstallOutcome::Failed { detail } | InstallOutcome::Unsupported { detail } => {
+                Err(detail)
+            }
+        }
+    }
+
+    async fn install_for(&self, home: &Path, profile: &str, repair: bool) -> InstallOutcome {
+        let spec = self.config.spec;
+        let Ok(_slot) = self.install_lock.try_lock() else {
+            return InstallOutcome::Failed {
+                detail: format!(
+                    "Another {} App Server installation is in progress.",
+                    spec.display_name
+                ),
+            };
+        };
+        let profile_path = profile_dir(self.config.spec, home, profile);
+        let installer = self.installer(home);
+        if let Ok(profile_path) = canonical_profile_path(&profile_path) {
+            let active = match self.active().await {
+                Ok(active) => active,
+                Err(error) => {
+                    return InstallOutcome::Failed {
+                        detail: error.to_string(),
+                    }
+                }
+            };
+            let current: Vec<_> = active
+                .iter()
+                .filter(|instance| instance.hello.profile_dir == profile_path)
+                .map(|instance| instance.hello.incarnation_id.as_str())
+                .collect();
+            // Removing the legacy package from disk cannot unload a hook from
+            // an existing process. Fence the exact incarnations before removal.
+            if !current.is_empty()
+                && previous_plugin_installed(self.config.spec, &profile_path)
+                && self.require_restart(&profile_path, &current).is_err()
+            {
+                return InstallOutcome::Failed {
+                    detail: format!(
+                        "Quit the affected {} profile before repairing its App Server installation.",
+                        spec.display_name
+                    ),
+                };
+            }
+        }
+        installer.install(profile, repair).await
+    }
+
+    async fn candidate_home(&self, candidate: &AgentCandidate) -> Result<PathBuf, String> {
+        let spec = self.config.spec;
+        if candidate.product != spec.product || !valid_profile_name(spec, &candidate.profile) {
+            return Err(profile_unavailable(spec));
+        }
+        let locator = candidate
+            .locator
+            .as_deref()
+            .map(Path::new)
+            .ok_or_else(|| profile_unavailable(spec))?;
+        if locator == profile_dir(spec, &self.home, &candidate.profile) {
+            return Ok(self.home.clone());
+        }
+        let active = self.active().await.map_err(|error| error.to_string())?;
+        let instance = active.iter().find(|instance| {
+            instance.endpoint == candidate.endpoint.descriptor
+                && instance.hello.profile == candidate.profile
+                && instance.hello.profile_dir == locator
+        });
+        let Some(instance) = instance else {
+            return Err(profile_unavailable(spec));
+        };
+        let home = &instance.hello.home_dir;
+        if canonical_profile_path(&profile_dir(spec, home, &candidate.profile))
+            .ok()
+            .as_deref()
+            == Some(locator)
+        {
+            Ok(home.clone())
+        } else {
+            Err(format!(
+                "Use the {} plugin manager for this profile's custom directory.",
+                spec.display_name
+            ))
+        }
+    }
+
+    pub async fn app_server_health(&self, candidate: &AgentCandidate) -> Option<AppServerHealth> {
+        let active = self.active().await.ok()?;
+        self.health_from_active(candidate, &active)
+    }
+
+    /// Project a list refresh from one set of App Server handshakes.
+    pub async fn app_server_healths(
+        &self,
+        candidates: &[&AgentCandidate],
+    ) -> Option<Vec<Option<AppServerHealth>>> {
+        let active = self.active().await.ok()?;
+        Some(
+            candidates
+                .iter()
+                .map(|candidate| self.health_from_active(candidate, &active))
+                .collect(),
+        )
+    }
+
+    fn health_from_active(
+        &self,
+        candidate: &AgentCandidate,
+        active: &[Instance],
+    ) -> Option<AppServerHealth> {
+        let spec = self.config.spec;
+        let display = spec.display_name;
+        let profile = Path::new(candidate.locator.as_deref()?);
+        let installed = installed_app_server(spec, profile);
+        let matching: Vec<_> = active
+            .iter()
+            .filter(|instance| {
+                instance.hello.profile_dir == profile
+                    || instance.hello.profile_id == candidate.agent_key
+            })
+            .collect();
+        let running = matching.first();
+        let previous = previous_plugin_installed(spec, profile);
+        let (state, detail, repairable) = if previous && (installed.is_some() || running.is_some())
+        {
+            (
+                AppServerState::Conflict,
+                Some(format!(
+                    "Both {display} plugins are installed. Repair this profile and restart {display}."
+                )),
+                true,
+            )
+        } else if matching.len() > 1 {
+            (
+                AppServerState::Conflict,
+                Some(format!(
+                    "Quit the duplicate {display} processes for this profile."
+                )),
+                false,
+            )
+        } else if running
+            .is_some_and(|instance| self.restart_required(profile, &instance.hello.incarnation_id))
+        {
+            (AppServerState::Restart, None, false)
+        } else if running.is_some_and(|instance| instance.hello.supports(spec.ready_capability)) {
+            (AppServerState::Ready, None, false)
+        } else if running.is_some() {
+            (
+                AppServerState::Unhealthy,
+                Some(format!(
+                    "The {display} App Server does not expose session inventory."
+                )),
+                false,
+            )
+        } else if let Some(installed) = &installed {
+            if installed.version.is_none() {
+                (
+                    AppServerState::Unhealthy,
+                    Some(format!(
+                        "{display} App Server package files could not be resolved."
+                    )),
+                    true,
+                )
+            } else if !installed.compatible {
+                (AppServerState::Update, None, true)
+            } else {
+                (AppServerState::Restart, None, false)
+            }
+        } else {
+            (AppServerState::Missing, None, true)
+        };
+        Some(AppServerHealth {
+            state,
+            bundled_version: (spec.bundle_version)(),
+            installed_version: installed.and_then(|item| item.version),
+            running_version: running.map(|instance| instance.hello.server_version.clone()),
+            detail,
+            repairable,
+        })
+    }
+
+    fn restart_marker(&self, profile: &Path) -> Option<PathBuf> {
+        let hash = Sha256::digest(profile.as_os_str().as_encoded_bytes());
+        self.config.bundle_cache.as_ref().map(|cache| {
+            cache.join(format!(
+                "{}{}",
+                self.config.spec.install_hooks.restart_marker_prefix,
+                hex::encode(hash)
+            ))
+        })
+    }
+
+    fn require_restart(&self, profile: &Path, incarnations: &[&str]) -> std::io::Result<()> {
+        use std::io::Write;
+        let marker = self.restart_marker(profile).ok_or_else(|| {
+            std::io::Error::other(format!(
+                "{} App Server cache unavailable",
+                self.config.spec.display_name
+            ))
+        })?;
+        let cache = marker.parent().expect("marker is in cache");
+        std::fs::create_dir_all(cache)?;
+        let mut file = tempfile::NamedTempFile::new_in(cache)?;
+        file.write_all(incarnations.join("\n").as_bytes())?;
+        file.persist(marker)?;
+        Ok(())
+    }
+
+    fn restart_required(&self, profile: &Path, incarnation: &str) -> bool {
+        marked_for_restart(self.restart_marker(profile).as_deref(), incarnation)
+    }
+
+    fn runtime_candidate(&self, instance: &Instance) -> AgentCandidate {
+        let spec = self.config.spec;
+        let hello = &instance.hello;
+        let denied = previous_plugin_installed(spec, &hello.profile_dir)
+            || self.restart_required(&hello.profile_dir, &hello.incarnation_id)
+            || !hello.supports(spec.ready_capability);
+        candidate(
+            spec,
+            &hello.profile,
+            &hello.profile_dir,
+            &hello.profile_id,
+            Some(&hello.incarnation_id),
+            &instance.endpoint,
+            if denied {
+                InstallState::Unsupported
+            } else {
+                InstallState::Installed
+            },
+        )
+    }
+}
+
+#[async_trait]
+impl AgentAdapter for AppServerAdapter {
+    fn product_key(&self) -> &'static str {
+        self.config.spec.product
+    }
+
+    fn display_name(&self) -> &'static str {
+        self.config.spec.display_name
+    }
+
+    fn endpoint_label(&self) -> Option<&'static str> {
+        Some(self.config.spec.endpoint_label)
+    }
+
+    async fn discover(&self) -> Result<Vec<AgentCandidate>, AdapterError> {
+        let spec = self.config.spec;
+        let active = self.active().await?;
+        let mut candidates: Vec<_> = active
+            .iter()
+            .map(|instance| self.runtime_candidate(instance))
+            .collect();
+        let active_paths: BTreeSet<_> = active
+            .iter()
+            .map(|instance| &instance.hello.profile_dir)
+            .collect();
+        if let Ok(profiles) = std::fs::read_dir(self.home.join(spec.profiles_dir)) {
+            for entry in profiles.flatten() {
+                let name = entry.file_name();
+                let Some(profile) = name.to_str().filter(|name| valid_profile_name(spec, name))
+                else {
+                    continue;
+                };
+                if !entry.path().is_dir() {
+                    continue;
+                }
+                let path = canonical_profile_path(&entry.path()).unwrap_or_else(|_| entry.path());
+                if active_paths.contains(&path) {
+                    continue;
+                }
+                let install = if installed_app_server(spec, &path).is_some() {
+                    InstallState::Installed
+                } else {
+                    InstallState::InstalledWithoutPlugin
+                };
+                candidates.push(candidate(
+                    spec,
+                    profile,
+                    &path,
+                    &offline_profile_id(spec, &path).unwrap_or_default(),
+                    None,
+                    "",
+                    install,
+                ));
+            }
+        }
+        candidates.sort_by(|left, right| {
+            left.label
+                .cmp(&right.label)
+                .then(left.endpoint.fingerprint.cmp(&right.endpoint.fingerprint))
+        });
+        Ok(candidates)
+    }
+
+    async fn attach(&self, candidate: &AgentCandidate) -> Result<AttachedInstance, AdapterError> {
+        let spec = self.config.spec;
+        let runtime = self.runtime.as_ref().ok_or(AdapterError::Unsupported)?;
+        let instance = connect(spec, runtime, &candidate.endpoint.descriptor).await?;
+        if self.config.product_home.is_some()
+            && canonical_profile_path(&instance.hello.home_dir)
+                .ok()
+                .as_ref()
+                != Some(&self.home)
+        {
+            return Err(AdapterError::AttachmentRejected(format!(
+                "{} App Server home is outside the configured scope",
+                spec.display_name
+            )));
+        }
+        let current = self.runtime_candidate(&instance);
+        if current != *candidate || current.install != InstallState::Installed {
+            return Err(AdapterError::AttachmentRejected(format!(
+                "{} App Server identity, installation or capabilities changed",
+                spec.display_name
+            )));
+        }
+        let identity = InstanceIdentity {
+            product_key: current.product,
+            registration: current.registration_key,
+            incarnation: instance.hello.incarnation_id.clone(),
+            label: current.label,
+            store: current.store,
+        };
+        let capabilities = instance.hello.operations(spec);
+        let features = instance.hello.source_features();
+        let profile = instance.hello.profile_dir.clone();
+        let marker = self.restart_marker(&profile);
+        let incarnation = identity.incarnation.clone();
+        instance.rpc.fence_installation(move || {
+            !previous_plugin_installed(spec, &profile)
+                && !marked_for_restart(marker.as_deref(), &incarnation)
+        });
+        instance.rpc.start_heartbeat(identity.incarnation.clone());
+        Ok(AttachedInstance {
+            connection: Arc::new(AppServerConnection::new(
+                spec,
+                identity.clone(),
+                capabilities.clone(),
+                instance,
+            )),
+            identity,
+            capabilities,
+            features,
+        })
+    }
+}
+
+fn marked_for_restart(marker: Option<&Path>, incarnation: &str) -> bool {
+    marker
+        .and_then(|marker| std::fs::read_to_string(marker).ok())
+        .is_some_and(|blocked| blocked.lines().any(|id| id == incarnation))
+}
+
+fn profile_unavailable(spec: &ProductSpec) -> String {
+    format!("The {} profile is unavailable.", spec.display_name)
+}
+
+fn candidate(
+    spec: &'static ProductSpec,
+    profile: &str,
+    path: &Path,
+    profile_id: &str,
+    incarnation: Option<&str>,
+    endpoint: &str,
+    install: InstallState,
+) -> AgentCandidate {
+    let mut fingerprint = Sha256::new();
+    fingerprint.update(path.as_os_str().as_encoded_bytes());
+    fingerprint.update([0]);
+    fingerprint.update(endpoint);
+    AgentCandidate {
+        product: spec.product.into(),
+        agent_key: profile_id.into(),
+        profile: profile.into(),
+        locator: path.to_str().map(str::to_owned),
+        display_hint: profile.into(),
+        instance_id: incarnation.map(str::to_owned),
+        registration_key: profile_id.into(),
+        label: spec.candidate_label(profile),
+        endpoint: EndpointRef {
+            fingerprint: hex::encode(fingerprint.finalize()),
+            descriptor: endpoint.into(),
+        },
+        store: StoreKind::Isolated,
+        install,
+        live: incarnation.is_some(),
+    }
+}

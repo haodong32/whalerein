@@ -27,15 +27,15 @@ def test_w8_reasoning_interleaved_blocks(rust_scenario, rust_paired_device, rust
     """Native reasoning and text keep their original block order and distinct stream indices."""
     scenario = rust_scenario
     history = _source_turn(scenario, rust_paired_device, rust_session_id, "interleaved")
-    header = _source_events(history, "request/header")[-1]["data"]["header"]["config"]
-    assert header["reasoningEffort"] == "high" and header.get("thinking") is None
-    assistant = _source_events(history, "assistant/message")[-1]["data"]
-    blocks = assistant["message"]["content"]
+    assistant = _assistant(history)
+    blocks = assistant["blocks"]
     assert [block["type"] for block in blocks] == ["reasoning", "text"]
     assert [digest(block["text"]) for block in blocks] == [
         digest("native reasoning"), digest("native fixture response"),
     ]
-    assert not assistant.get("interrupted")
+    # RFC v1 history carries no request-header record; the configured reasoning
+    # effort is proven by the committed reasoning block (and the native
+    # reasoning-delta frame below) rather than a request header.
     frames = _facts(scenario, "frames")
     reasoning = next(frame for frame in frames if frame["kind"] == "reasoning-delta")
     text = next(frame for frame in frames if frame["kind"] == "text-delta")
@@ -45,30 +45,50 @@ def test_w8_reasoning_interleaved_blocks(rust_scenario, rust_paired_device, rust
 
 
 def _source_turn(scenario, device, session, kind="text"):
-    """Wait for a native turn to commit before inspecting the App Server log."""
+    """Wait for a native turn to commit before inspecting normalized history."""
     native_id = scenario.only_native_session()
     scenario.model.plan(kind)
     device.send_confirmed(session, "synthetic transcript turn", delivery="start-if-idle")
 
-    def history():
-        return scenario.request("session.history", session_id=native_id)["events"]
+    def assistant_messages():
+        return [message for message in _history(scenario, native_id) if message["role"] == "assistant"]
 
-    wait(lambda: any(event["type"] == "turn/end" for event in history()), timeout=35)
-    return history()
+    wait(lambda: bool(assistant_messages()), timeout=35)
+    # An assistant message can commit before the enclosing turn finishes.
+    scenario.wait_for_idle(native_id)
+    return _history(scenario, native_id)
 
 
-def _source_events(history, kind):
-    return [event for event in history if event["type"] == kind]
+def _history(scenario, native_id):
+    return scenario.request("session.history", session_id=native_id)["messages"]
+
+
+def _assistant(history):
+    assistant, = [message for message in history if message["role"] == "assistant"]
+    return assistant
+
+
+def _attachments(history):
+    return [
+        block for message in history for block in message.get("blocks", ())
+        if block.get("type") == "attachment"
+    ]
 
 
 def _attachment_refs(history):
-    tool, = _source_events(history, "tool/result")
-    content = tool["data"]["message"]["content"]
-    return {block["type"]: block["attachment"] for block in content if block["type"] in ("image", "file")}
+    """The committed image and file attachments, keyed by their normalized kind."""
+    attachments = _attachments(history)
+    assert len(attachments) == 2
+    image = next(block for block in attachments if block["media_type"].startswith("image/"))
+    file = next(block for block in attachments if not block["media_type"].startswith("image/"))
+    assert image["available"] and image["native"]["bytes"] > 0
+    assert file["available"] and file["native"]["bytes"] > 0
+    return {"image": image, "file": file}
 
 
-def _attachment_read(scenario, native, reference):
-    return scenario.request("fixture.read-attachment", session_id=native, attachment_ref=reference)
+def _attachment_read(scenario, native, attachment):
+    """Read one normalized attachment through the native reference it carries."""
+    return scenario.request("fixture.read-attachment", session_id=native, attachment_ref=attachment["native"])
 
 
 @pytest.mark.source_transcript_probe
@@ -77,17 +97,16 @@ def test_w8_tool_result_attachment_hot_and_cold(rust_scenario, rust_paired_devic
     scenario = rust_scenario
     native = scenario.only_native_session()
     hot = _attachment_refs(_source_turn(scenario, rust_paired_device, rust_session_id, "tool-attachment"))
-    assert set(hot) == {"image", "file"}
+    assert hot["image"]["media_type"] == "image/png"
     assert scenario.request("session.state", session_id=native)["state"]["active"]
     image = _attachment_read(scenario, native, hot["image"])
-    assert image["media_type"] == "image/png" and image["bytes"] == hot["image"]["bytes"] > 0
+    assert image["media_type"] == "image/png" and image["bytes"] == hot["image"]["native"]["bytes"] > 0
     file = _attachment_read(scenario, native, hot["file"])
-    assert file["bytes"] == hot["file"]["bytes"] > 0
+    assert file["bytes"] == hot["file"]["native"]["bytes"] > 0
     assert file["digest"] == digest("whalerein native fixture file bytes")
     scenario.restart_source()
     assert not scenario.request("session.state", session_id=native)["state"]["active"]
-    cold = _attachment_refs(scenario.request("session.history", session_id=native)["events"])
+    cold = _attachment_refs(_history(scenario, native))
     assert cold == hot
     assert _attachment_read(scenario, native, cold["image"]) == image
     assert _attachment_read(scenario, native, cold["file"]) == file
-

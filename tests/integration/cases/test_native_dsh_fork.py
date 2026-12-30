@@ -22,7 +22,7 @@ def running_fork_source(rust_scenario, rust_paired_device, rust_session_id):
     )
     scenario.wait_for_assistant(native_parent)
     scenario.wait_for_idle(native_parent)
-    completed = scenario.request("session.history", session_id=native_parent)["events"]
+    completed = scenario.request("session.history", session_id=native_parent)["messages"]
     scenario.model.plan(hold=True)
     try:
         assert scenario.request(
@@ -87,7 +87,7 @@ def test_native_remote_fork_parent_child_histories_independent(
     assert child_before
     assert _recent_cache_digest(device, scenario.host, parent) == parent_before
 
-    native_ids = {row["sessionId"] for row in scenario.native_sessions()}
+    native_ids = {row["session_id"] for row in scenario.native_sessions()}
     assert native_parent in native_ids and len(native_ids) == 2
     native_child, = native_ids - {native_parent}
     watcher = device.start_watch("session", "watch", child, "--host", scenario.host, "--timeout", "40")
@@ -107,4 +107,3 @@ def test_native_remote_fork_parent_child_histories_independent(
     assert child_after and child_after != child_before
     assert _recent_cache_digest(device, scenario.host, parent) == parent_before
     assert scenario.wait_for_assistant(native_parent) == parent_replies
-

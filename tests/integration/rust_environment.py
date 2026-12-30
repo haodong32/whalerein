@@ -222,12 +222,14 @@ class RustScenario(AccessEnvironment):
     def only_native_session(self):
         sessions = self.native_sessions()
         assert len(sessions) == 1
-        return sessions[0].get("session_id") or sessions[0]["sessionId"]
+        return sessions[0]["session_id"]
 
     def wait_for_assistant(self, native_id, count=1):
         def assistant_messages():
-            events = self.request("session.history", session_id=native_id)["events"]
-            return [event for event in events if event["type"] == "assistant/message"]
+            # RFC v1 history pages return folded turn messages; one assistant
+            # message is the committed assistant output of one turn.
+            messages = self.request("session.history", session_id=native_id)["messages"]
+            return [message for message in messages if message["role"] == "assistant"]
 
         wait(lambda: len(assistant_messages()) >= count, timeout=30)
         return assistant_messages()

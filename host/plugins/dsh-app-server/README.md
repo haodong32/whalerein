@@ -1,114 +1,195 @@
 # DSH app server
 
-A DSH plugin exposing one local NDJSON JSON-RPC 2.0 connection per client.
-It requires DSH 0.2.2-rc.1 or later and Node.js 26 LTS. A plugin instance
-supports up to 32 simultaneous connections. Frames are limited to 8 MiB
-before the trailing newline, and string request IDs are limited to 256 UTF-8
-bytes.
+`@whalerein/dsh-app-server` is a Cordis plugin that exposes one DSH profile to
+local clients over the [WhaleRein App Server Protocol
+v1](../../../docs/specs/app-server-protocol-v1.md). It listens on an owner-only
+local endpoint, speaks newline-delimited JSON-RPC 2.0, and emits already
+normalized conversation records: native DSH event names, payload JSON, sequence
+arithmetic and display heuristics never cross the socket.
 
-When initialization advertises `rpc.bulk`, `session.send`, `session.state`,
-`queue.read` and `queue.update` can use bounded transfers on that connection.
-`bulk.open` reserves a JSON request by method and byte size. Send its UTF-8
-bytes in ordered 2 MiB base64 chunks with `bulk.write`, then call `bulk.exec`.
-Small requests can call `bulk.exec` with the method and params directly. A
-large reply supplies an ID and byte size for `bulk.read`. Close the transfer
-with `bulk.close`; disconnect and lease expiry also release its staging.
+The generic machinery — transport, framing, runtime directory, handshake shape,
+write fencing, `client_request_id` dedupe, watch backpressure, bulk staging and
+approval arbitration — comes from
+[`@whalerein/app-server-kit`](../app-server-kit/README.md). This package keeps
+only what is genuinely DSH-specific: native service bindings, version detection,
+the DSH `ProductSpec`, and the projector/history normalization.
 
-Install the package in a DSH profile using the profile's plugin manager and
-start that profile. On macOS, discover sockets in `~/.dsh-as/`. On Linux,
-use `$XDG_RUNTIME_DIR/dsh-as/` or `~/.cache/dsh-as/` when
-`XDG_RUNTIME_DIR` is unset. `DSH_APP_SERVER_RUN_DIR` can override the runtime
-directory. On macOS and Linux the directory must be owned by the running
-user with mode `0700`, and each socket has mode `0600`. A profile keeps the
-same `profile_id` while restarting creates a new `incarnation_id` and endpoint.
+- DSH **0.2.2-rc.1** or later (`engines.dsh`).
+- Node.js **>= 20** (`engines.node`), using only stable `node:*` APIs. DSH ships
+  the runtime it runs its plugins with; the package does not pin a newer Node.
+- One plugin process serves one profile and one `incarnation_id`. It accepts up
+  to 32 simultaneous connections, frames are limited to 8 MiB before the
+  newline, and string request IDs to 256 UTF-8 bytes. Connection, queue, watch,
+  wait, attachment and transfer caps are the protocol defaults.
 
-Send `initialize` with `protocol_version: 1` and a `client` object containing
-`name` and `version`. The response lists the callable methods and supported
-features. Mutating methods accept `expected_incarnation_id` from the
-handshake. Use `session.watch` to receive `session.event` notifications and
-refresh from the source after `session.gap`. An approval can be settled by
-the local UI or any connected, initialized client with its current guard and
-version. See [native service bindings](NATIVE-SERVICES.md) for native behavior.
+See the [RFC](../../../docs/specs/app-server-protocol-v1.md) for the normative
+wire contract, the [architecture note](../../../docs/architecture/dsh-plugin.md)
+for how the plugin and Host adapter divide work, and [native service
+bindings](NATIVE-SERVICES.md) for the verified DSH service signatures.
 
-An App Server advertising `session.wait_ids` accepts independently scoped
-waits through `session.wait`. To stop one observation, call
-`session.cancel_wait` on the same connection with its session and wait IDs.
-Cancellation leaves the native turn running.
+## Source layout
 
-A client recovering a missing history interval can use `session.history`
-with `after_seq` when the server advertises `session.history_forward`.
-Preserve the returned `head_seq` as `through_seq` for every continuation.
-A forward `next_cursor` has the form `seq:<number>`. Pass that sequence as
-`after_seq` on the next call. The normal `cursor` parameter is for older
-pages.
+| Path | Responsibility |
+| --- | --- |
+| `index.js` | Cordis entry (`apply`), identity start-up, kit transport/arbiter/dedupe wiring, capability assembly. |
+| `src/product.js` | The DSH `ProductSpec`: product keys, runtime directory names and legacy dirs, watch channels, known/fenced/idempotent/bulk method sets, error extensions, pipe base/executable. |
+| `src/identity.js` | Native DSH version detection, minimum-version gate, profile identity fields. |
+| `src/sessions.js` | Core method handlers: inventory, create/fork, history paging, state/wait, send/cancel, model catalog/read/select, queue, `session.message_reply`. |
+| `src/projector.js` | Native `session/event` and `agent/assistant-stream` frames to RFC v1 `Message`, `live.*`, `history.*` and `run_phase` records; reply evidence. |
+| `src/history.js` | Turn folding, projected cursors (`dsh-projected:<head>:<before>:<emitted>`), page byte budget and cursor replay removal. |
+| `src/tool-summary.js` | Bounded, privacy-safe tool call summaries and display text. |
+| `src/session-watches.js` | Per-client watch bridge: native `follow` iterator to projector notifications, gap/reset handling. |
+| `src/activity-watches.js` | Connection-wide `session.activity` watch (turn boundaries, question inventory changes). |
+| `src/questions.js` | Question inventory, admission normalization, `question.content` chunks, answer/cancel/abort. |
+| `src/attachments.js` | Chunked `attachment.open/pull/close` over native stored attachments. |
+| `src/lifecycle.js` | Correlates an Agent created during `session.create`/`session.fork` with workspace-attach failures. |
+| `src/preview-trace.js` | Optional preview latency tracing hook. |
+| `src/session-values.js`, `src/session-origin.js`, `src/constants.js` | Small DSH-only value helpers, top-level origin filter, DSH method sets and version constants. |
 
-A client that handles continued questions can send `admission_receipt: true`
-with `question.answer` when the server advertises
-`question.answer_admission`. The `reply_queued` outcome confirms that DSH
-queued the complete reply. The question stays in the projection until the
-Agent admits it. Omitting the option retains settlement verification.
-A client can supply an `answer_id` on an open `question.answer`, then send
-`question.abort_answer` with that ID on the same initialized connection.
-This releases that command's native claim and leaves the original question
-available. The `question.list_stamp` capability supplies a collection stamp
-independent of each batch's answer guard. Passing `normalize_admission: true`
-projects native queued replies as non-answerable while preserving the
-underlying continued question.
+The Rust `events.rs` projection no longer exists: its rules live in
+`src/projector.js` and `src/history.js`, so this plugin is the single owner of
+the DSH projection.
 
-If the server advertises `question.content`, send `defer_content: true` on
-`question.list` to keep large details out of the inventory frame. An item
-with `content.serialized_bytes` carries a summary. To fetch its JSON question
-array, send the same `session_id`, `question_id` and `guard` to
-`question.content` with `offset: 0`. Decode each `data_base64` chunk, then
-advance the byte offset until it reaches `serialized_bytes`. If the guard
-changes, discard the partial read and refresh the list. Session listings mark
-each row with `archived` from the native workspace registry and keep archived
-Sessions in the inventory. Listings omit `subagent` and `side` conversations
-from the top-level directory, matching DSH, while ordinary and `rewind`
-Sessions stay listed. Directory clients can request `summary_only: true` on
-`session.list` for identity, location, update time, title, archive state and
-lightweight running/queued counts without the projection payload; when a live
-state read is unavailable, the row's native `running` flag is used.
+## Wire surface
 
-`attachment.open` returns a handle and chunk bound. A repeated
-`attachment.pull` at the last delivered offset replays that chunk only when
-`max_bytes` still bounds it; a smaller bound returns `guard_mismatch` because
-the stream position already advanced. Close and reopen the handle to change
-the chunk size. A final chunk carries the SHA-256 of the delivered bytes.
+The plugin implements the RFC v1 core surface and advertises each optional
+method only when the native services bound to the Cordis context provide it.
+Capabilities are method names plus `rpc.bulk`; DSH also emits the coarse group
+tokens (`session`, `model`, `queue`, `question`, `attachment`, `approval`) when
+a group has methods, the finer capability tokens `session.wait_ids`,
+`session.history_forward`, `session.history_before_seq`,
+`question.answer_admission` and `question.list_stamp`, and the method-name
+capabilities `session.message_reply` and `question.content` when those methods
+are bound. Clients must ignore tokens they do not know.
 
-Set `pendingQueueEnabled: false` to omit queue listing and mutation RPCs
-from the profile's App Server without disabling native queue behavior.
-Set `approvalTtlMs` in the plugin configuration to change the decision window
-for the profile. It defaults to 300,000 milliseconds. Set `approvalMode` to
-`delegate` to leave decisions to the local DSH UI and omit the approval RPCs
-from the advertised capabilities. The default mode is `claim`.
+`initialize` returns the mandatory RFC v1 identity (`product:"dsh"`,
+`display_name:"DSH"`, `projection:"whalerein/app-server/v1"`, durable
+`profile_id`, per-process `incarnation_id`, canonical `profile_dir`/`home_dir`)
+plus `product_version`/`dsh_version` for the detected DSH runtime and the five
+`features` booleans. Start-up fails closed when the detected DSH runtime is
+older than the package's minimum (`0.2.2-rc.1`).
 
-On macOS and Linux, an explicit plugin setting of `listen: tcp://127.0.0.1:<port>` uses
-loopback TCP. Obtain the bearer token from the owner-readable `.token` file
-in the runtime directory and supply it as `auth_token` during initialization.
+Notifications are the RFC v1 set only: `history.batch`, `history.reset`,
+`live.started`, `live.delta`, `live.reset`, `live.ended`, `run_phase`,
+`session.gap`, `session.activity`, `questions.changed` and `approval.changed`
+(plus the reserved connection-scope methods, which DSH does not emit).
+`questions.changed` is the current name; the retired `question.changed` and
+`session.event` notifications are not emitted.
+
+Behavior that is easy to get wrong:
+
+- **Fencing.** Every fenced method requires `expected_incarnation_id`; the
+  transport rejects a missing fence with `-32602` and a stale one with `-32010`
+  before the handler runs.
+- **Idempotent delivery.** `session.send` honors `client_request_id` (10 minute
+  TTL, bounded cache): a replay returns the cached `accepted` receipt with
+  `"replayed": true`, a reused ID with a different payload is `-32005`, and
+  `unknown` outcomes are never cached.
+- **History.** Pages are bounded to 500 messages and the 8 MiB frame budget;
+  cursors are opaque and projected pages pin a cut. The adapter-only
+  `max_bytes` parameter trims a backward page (absent/0 means no byte trim) and
+  is not a client capability. A page that cannot be represented is `-32015`;
+  a read that cannot advance is `-32012`.
+- **Wait state.** `session.wait_state` and the `state` inside `session.wait`
+  report `{active,running,queue_available,pending_input}` and include the
+  approvals/questions this plugin brokers, not just native pending input.
+- **Reply evidence.** `session.message_reply` reports `committed`, `pending`,
+  `uncertain` or `input_required`. Its `projection_id` is the source projection
+  `whalerein/dsh/v1` (the handshake/history projection stays
+  `whalerein/app-server/v1`), and a committed `source_locator` looks like
+  `dsh:seq:<n>`.
+- **Delivery identity.** A committed user message carries `delivery_id` equal
+  to its `message_id`, which is the submission identity `session.send` returns.
+- **Bulk.** When `rpc.bulk` is advertised, `session.state`, `session.send`,
+  `queue.read` and `queue.update` are the only bulk-eligible methods.
+
+## Discovery and runtime directories
+
+The plugin and the Hub adapter resolve the runtime directory independently from
+the same inputs (they are separate processes):
+
+1. `WHALEREIN_APP_SERVER_RUN_DIR` — generic override, used as-is after
+   resolution to an absolute path.
+2. `DSH_APP_SERVER_RUN_DIR` — DSH compatibility override (the integration
+   harness uses it), same semantics.
+3. Platform default, with the `dsh` segment appended:
+   - macOS: `~/.whalerein-as/dsh/` (endpoint name stays under the 104-byte
+     socket path limit)
+   - Linux: `${XDG_RUNTIME_DIR:-$HOME/.cache}/whalerein-as/dsh/` (no leading dot)
+   - Windows: `%LOCALAPPDATA%\whalerein-app-server\run\dsh\`
+
+On macOS and Linux the directory must be a real directory owned by the running
+user with mode `0700`; each socket is `0600` and named
+`<profileHash8>-<incarnation8>.sock`. On Windows each instance publishes an
+`<endpointId>.pipe` pointer file whose content is the full named-pipe path; the
+pointer, the pipe and the directory are restricted to the running user's SID.
+The former `~/.dsh-as`, `${XDG_RUNTIME_DIR:-$HOME/.cache}/dsh-as` and
+`%LOCALAPPDATA%\dsh-app-server\run` directories are discovered by the Hub
+adapter only, so an endpoint published by an older DSH plugin version that still
+speaks this protocol stays attachable during the transition; this plugin never
+binds there.
+
+## Configuration
+
+The plugin reads its configuration from the DSH profile's Cordis bundle
+(`cordis.patch.yml` inserts it with `config: {}`). Supported keys:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `approvalMode` | `claim` | `claim` races local decisions against subscribed clients; `delegate` leaves approvals entirely to the local DSH UI and omits the approval RPCs. |
+| `approvalTtlMs` | `300000` | Decision window for a claimed approval. |
+| `pendingQueueEnabled` | `true` | `false` omits queue listing/mutation RPCs without changing native queue behavior. |
+| `listen` | unset | `tcp://127.0.0.1:<port>` selects loopback TCP; the bearer token is written to an owner-only `.token` file in the runtime directory and passed as `initialize.auth_token`. |
+| `limits` | kit defaults | Transport limit overrides passed to the kit (connection, queue, frame and request-ID bounds). |
+
+## Install and packaging
+
+Install the package into a profile with the DSH plugin manager (or the Hub's
+install/repair action) and start that profile:
+
+```sh
+dsh plugin --profile <profile> add @whalerein/dsh-app-server
+```
+
+The package imports `@whalerein/app-server-kit` at runtime, so the kit must be
+present next to it in `node_modules`:
+
+- Package dependency: `"@whalerein/app-server-kit": "0.1.0"` in
+  `package.json`. Publish the kit **before** this package; both are published
+  from the same repository and the plugin pins the kit version exactly.
+- Source checkout / tests: the pnpm workspace links the kit, so
+  `node_modules/@whalerein/app-server-kit` is a symlink to
+  `host/plugins/app-server-kit`.
+- Installed bundle: a profile added through the DSH plugin manager resolves
+  dependencies only from `node_modules`, so the Hub installer stages
+  `@whalerein/app-server-kit` (`package.json`, `index.js`, `src/**`) into the
+  prepared bundle at `node_modules/@whalerein/app-server-kit` from the bundled
+  copy. `host/desktop/tauri.conf.json` maps
+  `host/plugins/app-server-kit` to `dsh-app-server/node_modules/@whalerein/app-server-kit`
+  in the Tauri resources. Do not drop those files from a distributed bundle.
 
 ## Windows
 
-Start DSH with this bundle installed. Read the `*.pipe` files under
-`%LOCALAPPDATA%\dsh-app-server\run` (or `DSH_APP_SERVER_RUN_DIR`). Each file
-contains the full local named pipe path. Open that path as a byte stream and
-send the same `initialize` request. Ignore pointers whose pipes have stopped.
-The runtime directory and pointer files have a DACL restricted to the
-running Windows user's SID. The pipe applies the same restriction at
-creation and rejects remote connections. Clients should verify the owner and
-DACL of the directory, pointer and connected pipe before sending requests.
+The Windows path is unchanged: a native helper owns the public named pipe with
+an Owner-only DACL and relays byte streams to the plugin. Read the `*.pipe`
+pointer files and open the named pipe they name; clients verify the directory,
+pointer and pipe ACLs before sending requests.
 
-The plugin automatically starts the bundled Windows pipe component. It
-forwards byte streams to the plugin over private named pipes. Hub and other
-clients connect directly to the DSH endpoint and use the same wire protocol.
+The helper is built from the repository with
+`cargo build --locked --release -p dsh-app-server-pipe` and copied to
+`bin/win32-x64/dsh-app-server-pipe.exe` or
+`bin/win32-arm64/dsh-app-server-pipe.exe`, matching the build architecture.
+The `DSH App Server Windows` workflow builds and tests both architectures,
+assembles one npm archive containing both executables, and verifies their PE
+machine types via `npm run pack:release`. The Windows Tauri bundle additionally
+ships `host/plugins/dsh-app-server/bin` as `dsh-app-server/bin`.
 
-### Package the Windows component
+## Development
 
-The DSH App Server Windows workflow builds and tests on x64 and Arm64
-runners. It assembles a single npm archive with both helper executables. To
-prepare the component in a Windows source checkout, run
-`cargo build --locked --release -p dsh-app-server-pipe` at the repository
-root and copy `target/release/dsh-app-server-pipe.exe` into this package's
-`bin/win32-x64/` or `bin/win32-arm64/`, according to the native build
-architecture. With both architectures staged, run `npm run pack:release`.
-Windows Hub bundles include this same `bin` directory.
+```sh
+npm test        # node --test with the coverage gate
+npm run lint    # syntax-check index.js, src, test and scripts
+```
+
+See the [App Server kit README](../app-server-kit/README.md) for the shared
+transport and protocol invariants.

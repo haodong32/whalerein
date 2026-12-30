@@ -301,8 +301,8 @@ test('an answerable continued question marks its session as needing confirmation
     const summary = await call('session.list', { summary_only: true })
     const full = await call('session.list', {})
     return {
-      summary: summary.items.find(row => row.sessionId === 'fixture')?.needs_confirmation,
-      full: full.items.find(row => row.sessionId === 'fixture')?.needs_confirmation,
+      summary: summary.items.find(row => row.session_id === 'fixture')?.needs_confirmation,
+      full: full.items.find(row => row.session_id === 'fixture')?.needs_confirmation,
     }
   }
   assert.deepEqual(await listings(), { summary: true, full: true })
