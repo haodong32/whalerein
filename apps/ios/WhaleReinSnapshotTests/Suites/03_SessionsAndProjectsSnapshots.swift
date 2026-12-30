@@ -34,6 +34,23 @@ final class SessionsListSnapshots: XCTestCase {
     }
 
     // MARK: Host area
+    func test_syncingInitialInventory() async throws {
+        let bridge = try await SessionBucketFixtures.scenarioBridge()
+        SessionBucketFixtures.applySessionList(
+            bridge,
+            displayState: .loading,
+            rows: []
+        )
+        assertSnapshotView(
+            screen(bridge),
+            bucket: .sessions,
+            kind: .screen,
+            component: "session-list",
+            state: "syncing",
+            settle: .async(seconds: 0.4)
+        )
+    }
+
 
     func test_hostLoading() async throws {
         let bridge = try AppStateBridge.scenario("sessions.multi-workspace")

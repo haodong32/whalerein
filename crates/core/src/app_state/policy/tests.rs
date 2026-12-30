@@ -1681,7 +1681,7 @@ fn connection_presentation_table() {
     );
 
     // Cloud directory says online, but the monitor has not opened a connection
-    // and no live inventory exists yet: show the initial sync.
+    // and no live inventory exists yet: the link is up, the page is syncing.
     assert_eq!(
         session_connection_presentation(
             Some(&host_row(State::NeverOpened, None, true)),
@@ -1690,7 +1690,7 @@ fn connection_presentation_table() {
             false,
             &[],
         ),
-        Badge::Connecting
+        Badge::Syncing
     );
 
     // The same Host with a live inventory reports the online Agent count.
@@ -1707,7 +1707,7 @@ fn connection_presentation_table() {
         }
     );
 
-    // Cached rows are never a live inventory: keep connecting instead of
+    // Cached rows are never a live inventory: keep syncing instead of
     // claiming "Online".
     assert_eq!(
         session_connection_presentation(
@@ -1717,7 +1717,7 @@ fn connection_presentation_table() {
             false,
             std::slice::from_ref(&online),
         ),
-        Badge::Connecting
+        Badge::Syncing
     );
 
     // A failed refresh over cached rows keeps the Host report, never "0 Agents".

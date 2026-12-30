@@ -104,28 +104,30 @@ struct ConversationView: View {
             let connection = bridge.shell?.hosts.first(where: { $0.hostId == hostId })?.connection
             return connection == .connected ? nil : L10nKey.conversationConnecting.string
         }
-        switch conversation.availability {
-        case .live:
+        switch conversation.connectionPresentation {
+        case .healthy, .degraded:
             // A single-Agent Host keeps one quiet title line; a multi-Agent Host
             // names the Agent that owns this conversation.
             guard conversation.isMultiAgent else { return nil }
             return resolvedAgentName(conversation)
+        case .syncing:
+            return L10n.conversationConnectionSyncing.string
+        case .connecting:
+            return L10nKey.conversationConnectionConnecting.string
         case .reconnecting:
             return L10nKey.conversationConnectionReconnecting.string
         case .hostOffline:
             return L10nKey.conversationOfflineHost.string
-        case .agentOffline:
-            if let name = resolvedAgentName(conversation) {
+        case .agentOffline(let name):
+            if let name, !name.isEmpty {
                 return "\(name) \(L10nKey.sessionsAgentOffline.string)"
             }
             return L10nKey.conversationOfflineAgent.string
-        case .sessionDeleted:
-            return L10nKey.conversationConnectionTerminal.string
-        case .unavailable:
-            guard let error = conversation.error else {
+        case .terminal(let code):
+            if code == "session_deleted" {
                 return L10nKey.conversationConnectionTerminal.string
             }
-            return error.code.errorKey.string
+            return L10nKey.hostConnectionErrorKey(for: code).string
         }
     }
 

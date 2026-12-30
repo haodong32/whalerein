@@ -575,7 +575,11 @@ async fn run_owner(
                 let _ = core
                     .runtime
                     .set_state(&key.host_id, ConnectionState::Reconnecting);
-                fresh = true;
+                // A replaced transport does not invalidate the end-to-end Noise
+                // channel (the Hub keeps it alive). Try the cached channel
+                // first; `Core::query` re-handshakes automatically if the Hub
+                // actually restarted and answers `UnknownChannel`.
+                fresh = false;
                 tokio::select! {
                     _ = shared.stop.cancelled() => {}
                     _ = cancellation.cancelled() => {}
@@ -937,21 +941,38 @@ async fn run_connection(
     cancellation: &Cancellation,
     questions: Option<&watch::Sender<Option<QuestionSignal>>>,
 ) -> CoreResult<End> {
-    // Ordering: open and prepare the one authorized WebSocket connection first, then
-    // negotiate Noise on its query lane, then attach the observation's control
-    // and preview receivers before WatchSession can produce events.
+    // Ordering: acquire the one authorized WebSocket connection and attach this
+    // observation's receivers synchronously (no wait), then let `ensure_channel`
+    // settle transport readiness and authority in parallel. The connection
+    // generation is only read after the subscription is live, so a fresh
+    // connection is never mistaken for generation zero.
     let regional = core.cloud_transport().await?;
-    // Install the local receiver before waiting for admission. A new
-    // connection can receive control events as soon as its subscription is
-    // active, even while the watch handshake is still proceeding.
-    let (connection, (subscription, detach)) = core
-        .ready_host_transport(&key.host_id, regional.clone(), cancellation, |connection| {
+    let ensured = core
+        .ensure_channel_for(&key.host_id, fresh, None, |connection| {
             connection.subscribe()
         })
         .await?;
+    // The prepared receiver is installed as soon as the connection exists,
+    // before admission, so no control event can be missed while the channel is
+    // still being negotiated.
+    let (connection, subscription, detach, channel) = match (ensured.connection, ensured.prepared) {
+        (Some(connection), Some((subscription, detach))) => {
+            (connection, subscription, detach, ensured.channel)
+        }
+        _ => {
+            // The test-only legacy HTTP query lane has no transport in
+            // `ensure_channel_for`; attach to the event lane exactly as the
+            // observation did before the parallel path existed.
+            let (connection, (subscription, detach)) = core
+                .ready_host_transport(&key.host_id, regional.clone(), cancellation, |connection| {
+                    connection.subscribe()
+                })
+                .await?;
+            (connection, subscription, detach, ensured.channel)
+        }
+    };
     let subscribed_ns = core.diagnostics.bench().now_ns();
     let connection_generation = connection.generation();
-    let channel = core.ensure_channel(&key.host_id, fresh).await?;
     let channel_ready_ns = core.diagnostics.bench().now_ns();
     let interrupted = subscription.interrupted.clone();
     let overflow = subscription.overflow.clone();
@@ -1028,6 +1049,11 @@ async fn run_connection(
     let Some(response_payload::Payload::WatchReady(ready)) = response.payload else {
         return Err(CoreError::ProtocolIncompatible);
     };
+    // A concurrent recovery inside `Core::query` may have replaced the channel
+    // after the Hub answered `UnknownChannel`. Conversation frames are sealed
+    // with the channel the Host now holds, so decrypt with the currently
+    // installed one instead of the snapshot captured before the call.
+    let channel = core.runtime.channel(&key.host_id).unwrap_or(channel);
     *last_watch = Some(ready.watch_id.clone());
     let wire_key = whalerein_proto::SessionKey::from(key);
     if ready.watch_id.is_empty() {
@@ -1058,6 +1084,8 @@ async fn run_connection(
     }
     core.diagnostics
         .record_stage("core", "watch_ready", "succeeded", "none");
+    core.diagnostics
+        .record_resume_timing("watch_ready", "succeeded", None);
     core.runtime.clear_reconnect_backoff(&key.host_id);
     let watch_ready_ns = core.diagnostics.bench().now_ns();
     let connection_id = format!("{}:{connection_generation}", key.host_id);

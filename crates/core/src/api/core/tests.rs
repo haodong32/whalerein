@@ -1531,7 +1531,7 @@ async fn warm_ws_queries_reuse_cached_channel_without_reentering_handshake() {
 }
 
 #[tokio::test]
-async fn invalidated_channel_generation_forces_a_fresh_handshake_on_first_query() {
+async fn a_cleared_channel_forces_a_fresh_handshake_on_the_next_query() {
     let access = FakeAccess::start().await;
     let dir = tempfile::tempdir().unwrap();
     let (core, _) = core(dir.path());
@@ -1555,9 +1555,9 @@ async fn invalidated_channel_generation_forces_a_fresh_handshake_on_first_query(
         .to_owned();
     let steps_before = access.host.lock().unwrap().channel_handshake_steps;
 
-    // Presence offline clears the marker while the Runtime still caches the
-    // old channel. The next query must handshake again instead of reusing it.
-    connection.note_channel_generation(0);
+    // Hub presence offline clears the Runtime channel. The next query must
+    // handshake again instead of reusing keys the Hub no longer holds.
+    core.runtime.clear_channel("host-1");
     assert_eq!(
         core.list_sessions("host-1").await.unwrap().sessions.len(),
         1
@@ -1577,11 +1577,7 @@ async fn invalidated_channel_generation_forces_a_fresh_handshake_on_first_query(
         next_channel, first_channel,
         "the stale cached channel must not be reused after invalidation"
     );
-    assert_eq!(
-        connection.channel_generation(),
-        connection.generation(),
-        "the fresh channel belongs to the current connection generation"
-    );
+    assert!(connection.is_running(), "the transport stayed up");
 }
 
 #[test]
@@ -1869,4 +1865,103 @@ async fn a_wait_result_without_state_is_a_protocol_version_error() {
     assert_eq!(error.code(), "protocol_version_incompatible", "{error}");
     assert_eq!(error.exit_code(), 9);
     assert_eq!(error.action(), "upgrade");
+}
+
+#[tokio::test]
+async fn transport_tls_config_is_shared_between_http_and_websocket() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    core.config.write().unwrap().as_mut().unwrap().ws_url =
+        Some("wss://access.example.test/v1/ws".into());
+    let config = core.require_config().unwrap();
+    let settings = core.ws_settings(&config).unwrap();
+    assert!(settings.secure());
+    let shared = core.tls_client_config(false).unwrap();
+    assert!(
+        Arc::ptr_eq(
+            settings.tls.as_ref().expect("secure settings share TLS"),
+            &shared
+        ),
+        "the WebSocket settings must reuse Core's cached rustls configuration"
+    );
+    assert!(
+        Arc::ptr_eq(&shared, &core.tls_client_config(false).unwrap()),
+        "repeated reads must return the same cached configuration"
+    );
+}
+
+#[tokio::test]
+async fn reset_reconnect_rebuilds_the_http_pool_but_keeps_tls_sessions() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    let _ = core.http_clients().unwrap();
+    let before = core
+        .http_pool_builds
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let tls = core.tls_client_config(false).unwrap();
+
+    core.reset_reconnect("host-1");
+    let _ = core.http_clients().unwrap();
+
+    assert!(
+        core.http_pool_builds
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > before,
+        "a foreground resume must force a fresh HTTP pool instead of reusing frozen sockets"
+    );
+    assert!(
+        Arc::ptr_eq(&tls, &core.tls_client_config(false).unwrap()),
+        "invalidating the pool must preserve the shared TLS session cache"
+    );
+}
+
+#[tokio::test]
+async fn a_transport_reconnect_reuses_the_end_to_end_channel() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    core.use_ws_queries();
+    assert_eq!(
+        core.list_sessions("host-1").await.unwrap().sessions.len(),
+        1
+    );
+    let channel_id = core
+        .runtime
+        .channel("host-1")
+        .expect("the first query installs a channel")
+        .channel_id()
+        .to_owned();
+    let steps = access.host.lock().unwrap().channel_handshake_steps;
+
+    core.disconnect_host("host-1");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while core.connections.running("host-1").is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the stopped transport must wind down");
+
+    let channel = core.ensure_channel("host-1", false).await.unwrap();
+    assert_eq!(
+        channel.channel_id(),
+        channel_id,
+        "a client WebSocket reconnect must not discard the Hub-held channel"
+    );
+    assert_eq!(
+        access.host.lock().unwrap().channel_handshake_steps,
+        steps,
+        "reusing the channel must not run another SIGMA-I handshake"
+    );
 }

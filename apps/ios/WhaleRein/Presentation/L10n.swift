@@ -71,6 +71,7 @@ enum L10nKey: String, CaseIterable, Sendable {
     case conversationConnectionOffline = "conversation.connection.offline"
     case conversationConnectionConnecting = "conversation.connection.connecting"
     case conversationConnectionReconnecting = "conversation.connection.reconnecting"
+    case conversationConnectionSyncing = "conversation.connection.syncing"
     case conversationConnectionDegraded = "conversation.connection.degraded"
     case conversationPreview = "conversation.preview"
     case conversationStop = "conversation.stop"
@@ -744,6 +745,7 @@ enum L10n {
     static let conversationConnectionOffline = L10nKey.conversationConnectionOffline
     static let conversationConnectionConnecting = L10nKey.conversationConnectionConnecting
     static let conversationConnectionReconnecting = L10nKey.conversationConnectionReconnecting
+    static let conversationConnectionSyncing = L10nKey.conversationConnectionSyncing
     static let conversationConnectionDegraded = L10nKey.conversationConnectionDegraded
     static let conversationPreview = L10nKey.conversationPreview
     static let conversationStop = L10nKey.conversationStop

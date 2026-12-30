@@ -656,20 +656,35 @@ impl AppController {
                 shared.apply_background_access_failure(&scope, &error);
                 return;
             }
-            // The session load paints cached rows before its page, so a
-            // foreground resume never blanks the list.
-            if let Err(error) = controller.load_sessions(&target).await {
-                shared.apply_background_access_failure(&scope, &error);
-            }
             if !shared.resume_is_current(generation) {
                 return;
             }
             // Core owns the paused conversation reconnect: reattach the open
             // session when it belongs to the Host this resume just brought back.
+            // This is dispatched before the session-list read because the open
+            // conversation is the highest-priority surface: `ListSessions` and
+            // `WatchSession` share one WebSocket connection and the same
+            // channel single-flight, so the page no longer waits for the list
+            // to finish before it can reattach.
             conversation::schedule_resume_conversation_reconnect(
                 Arc::clone(&shared),
                 target.clone(),
             );
+            // The session load paints cached rows before its page, so a
+            // foreground resume never blanks the list. It runs on its own
+            // branch: a slow `ListSessions`/`ListSources` round trip must never
+            // delay the conversation's `WatchSession`.
+            let load_controller = controller.clone();
+            let load_shared = Arc::clone(&shared);
+            let load_target = target.clone();
+            tokio::spawn(async move {
+                if !load_shared.resume_is_current(generation) {
+                    return;
+                }
+                if let Err(error) = load_controller.load_sessions(&load_target).await {
+                    load_shared.apply_background_access_failure(&scope, &error);
+                }
+            });
         });
         self.shared.register_resume(generation, task, attach_host);
         Ok(())

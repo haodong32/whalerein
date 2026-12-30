@@ -90,6 +90,7 @@ fn a_store_snapshot_reports_its_revision_and_scope() {
             status: LoadStatus::Idle,
             error: None,
             availability: ConversationAvailability::Live,
+            connection_presentation: SessionConnectionPresentation::Healthy { agent_count: None },
             agent_name: None,
             agent_origin: None,
             title: None,

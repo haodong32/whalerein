@@ -197,7 +197,11 @@ pub struct RecentWorkspacesView {
     pub workspaces: Vec<WorkspaceSummaryView>,
 }
 
-/// Connection badge for the session-list surfaces.
+/// The one connection presentation every surface renders.
+///
+/// Two layers feed it: the authoritative transport state (shared by the whole
+/// app) and the current page's alignment progress (`Syncing`). Shells never
+/// derive their own copy.
 ///
 /// Projected by Core from the Host monitor state, the session-list inventory
 /// (cached versus authoritative) and the failure evidence, so no shell joins
@@ -216,6 +220,10 @@ pub enum SessionConnectionPresentation {
     #[default]
     Connecting,
     Reconnecting,
+    /// The Host link is healthy and the page is still aligning its content
+    /// (WatchSession / ReadHistory / inventory). Distinct from a transport
+    /// reconnect: nothing is broken, data is catching up.
+    Syncing,
     HostOffline {
         cached: bool,
     },

@@ -518,6 +518,7 @@ async fn direct_path_requires_a_subscribed_anchor() {
             permit_refresh: None,
             permit_expires_at: None,
             route_refresh: None,
+            hub_lost: None,
             cloud_session: None,
             runtime: Arc::new(crate::runtime::Runtime::new()),
             diagnostics: Arc::new(crate::diagnostics::journal::Diagnostics::default()),

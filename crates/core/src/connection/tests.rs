@@ -9,6 +9,7 @@ fn input(runtime: Arc<Runtime>) -> ConnectionInput {
         permit_refresh: None,
         permit_expires_at: None,
         route_refresh: None,
+        hub_lost: None,
         cloud_session: None,
         runtime,
         diagnostics: Arc::new(Diagnostics::default()),
@@ -991,6 +992,7 @@ async fn upgrade_offline_host_header_projects_offline_without_flashing_connected
             permit_refresh: None,
             permit_expires_at: None,
             route_refresh: None,
+            hub_lost: None,
             cloud_session: None,
             runtime: runtime.clone(),
             diagnostics: Arc::default(),
@@ -1043,11 +1045,21 @@ async fn upgrade_offline_host_header_projects_offline_without_flashing_connected
 
 #[tokio::test]
 async fn host_presence_offline_interrupts_active_subscribers() {
+    use crate::security::channel::ChannelKeys;
+    use crate::security::SecureChannel;
+
     let (connection, relay) = presence_connection().await;
-    connection
-        .channel_generation
-        .store(connection.generation(), Ordering::SeqCst);
-    assert_eq!(connection.channel_generation(), connection.generation());
+    let runtime = Arc::clone(&connection.runtime);
+    runtime.set_channel(
+        "host-1",
+        SecureChannel::from_keys(
+            ChannelKeys::from_split(([7u8; 32], [9u8; 32])),
+            "chan-offline",
+            "host-1",
+            "device-1",
+        )
+        .expect("channel"),
+    );
     let (parts, _guard) = connection.subscribe();
 
     relay.publish_presence("host-1", false, true);
@@ -1068,10 +1080,9 @@ async fn host_presence_offline_interrupts_active_subscribers() {
         matches!(error, Some(CoreError::HostOffline)),
         "expected HostOffline interruption, got {error:?}"
     );
-    assert_eq!(
-        connection.channel_generation(),
-        0,
-        "offline presence must invalidate the cached Noise channel generation before Hub restart"
+    assert!(
+        runtime.channel("host-1").is_none(),
+        "offline presence must drop the cached Noise channel before the Hub restarts"
     );
     assert_eq!(
         relay.connections(),
@@ -1138,6 +1149,7 @@ async fn connectivity_wake_probes_half_open_socket_and_reconnects() {
             permit_refresh: None,
             permit_expires_at: None,
             route_refresh: None,
+            hub_lost: None,
             cloud_session: None,
             runtime: runtime.clone(),
             diagnostics: Arc::default(),
