@@ -13,7 +13,8 @@
 
 use crate::app_state::snapshot::{
     AppCompletionItem, AppCompletionItemKind, AppCompletionStatus, AppCompletionTrigger,
-    AppDraftRemoteRef, ComposerCompletionSnapshot, SessionConnectionPresentation,
+    AppDraftInlineToken, AppDraftRemoteRef, ComposerCompletionSnapshot,
+    SessionConnectionPresentation,
 };
 
 /// One detected trigger token inside the draft.
@@ -154,6 +155,41 @@ pub(crate) fn completion_status(
     } else {
         AppCompletionStatus::Ready
     }
+}
+
+/// Match recognized leading `/command` or `/skill` tokens in `draft` against
+/// the owning Agent's catalog so shells highlight only real commands/skills and
+/// never arbitrary paths like `/Users/foo`.
+pub(crate) fn recognized_inline_tokens(
+    draft: &str,
+    catalog: &[AppCompletionItem],
+) -> Vec<AppDraftInlineToken> {
+    let Some(rest) = draft.strip_prefix('/') else {
+        return Vec::new();
+    };
+    let end_in_rest = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let name = &rest[..end_in_rest];
+    if name.is_empty() || name.contains('/') {
+        return Vec::new();
+    }
+    let Some(matched) = catalog.iter().find(|item| {
+        matches!(
+            item.kind,
+            AppCompletionItemKind::Command | AppCompletionItemKind::Skill
+        ) && item
+            .trigger_name
+            .strip_prefix('/')
+            .unwrap_or(&item.trigger_name)
+            .eq_ignore_ascii_case(name)
+    }) else {
+        return Vec::new();
+    };
+    let token = &draft[..1 + end_in_rest];
+    vec![AppDraftInlineToken {
+        start_utf16: 0,
+        end_utf16: token.chars().map(char::len_utf16).sum::<usize>() as u32,
+        kind: matched.kind,
+    }]
 }
 
 /// Filter `/` catalog items by the typed query.
@@ -580,5 +616,32 @@ mod tests {
         );
         assert_eq!(filter_slash_items(&items, "").len(), 3);
         assert!(filter_slash_items(&items, "zzz").is_empty());
+    }
+
+    #[test]
+    fn recognized_inline_tokens_matches_only_known_leading_commands_and_skills() {
+        let catalog = vec![
+            command_item("/review", AppCompletionItemKind::Skill, false),
+            command_item("compact", AppCompletionItemKind::Command, true),
+        ];
+        assert_eq!(
+            recognized_inline_tokens("/review check the diff", &catalog),
+            vec![AppDraftInlineToken {
+                start_utf16: 0,
+                end_utf16: 7,
+                kind: AppCompletionItemKind::Skill,
+            }]
+        );
+        assert_eq!(
+            recognized_inline_tokens("/COMPACT", &catalog),
+            vec![AppDraftInlineToken {
+                start_utf16: 0,
+                end_utf16: 8,
+                kind: AppCompletionItemKind::Command,
+            }]
+        );
+        assert!(recognized_inline_tokens("/Users/me/file.rs", &catalog).is_empty());
+        assert!(recognized_inline_tokens("/unknown arg", &catalog).is_empty());
+        assert!(recognized_inline_tokens("please /review", &catalog).is_empty());
     }
 }

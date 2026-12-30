@@ -20,6 +20,9 @@ struct ComposerTextView: UIViewRepresentable {
     var minHeight: CGFloat = Self.defaultMinHeight
     var maxLines: Int = Self.defaultMaxLines
     var textInsets: UIEdgeInsets = Self.defaultInsets
+    /// Core-projected UTF-16 ranges of recognized inline `/command` or `/skill`
+    /// tokens to highlight in tint color + semibold.
+    var highlightedRanges: [NSRange] = []
     var accessibilityIdentifier: String = "composer.input"
     /// Hardware-keyboard `⌘+Return` handler. Ignored while an IME is composing.
     var onSubmit: (() -> Void)? = nil
@@ -41,6 +44,7 @@ struct ComposerTextView: UIViewRepresentable {
         context.coordinator.textView = textView
         textView.delegate = context.coordinator
         textView.text = text
+        textView.applyHighlightedRanges(highlightedRanges)
         textView.placeholder = placeholder
         textView.accessibilityIdentifier = accessibilityIdentifier
         textView.onSubmit = onSubmit
@@ -70,10 +74,13 @@ struct ComposerTextView: UIViewRepresentable {
             uiView.accessibilityIdentifier = accessibilityIdentifier
         }
         // Never overwrite text while IME composition (e.g. Pinyin) is active.
-        if uiView.markedTextRange == nil, uiView.text != text {
-            uiView.text = text
-            uiView.updatePlaceholderVisibility()
-            uiView.invalidateIntrinsicContentSize()
+        if uiView.markedTextRange == nil {
+            if uiView.text != text {
+                uiView.text = text
+                uiView.updatePlaceholderVisibility()
+                uiView.invalidateIntrinsicContentSize()
+            }
+            uiView.applyHighlightedRanges(highlightedRanges)
         }
 
         syncFocus(uiView)

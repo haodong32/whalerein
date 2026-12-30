@@ -251,6 +251,45 @@ final class ComposerUITextView: UITextView {
         }
     }
 
+    private var appliedHighlightText: String?
+    private var appliedHighlightRanges: [NSRange] = []
+
+    /// Applies Core-projected inline command/skill highlights (`tintColor` +
+    /// semibold) without disrupting caret placement or default typing styles.
+    func applyHighlightedRanges(_ ranges: [NSRange]) {
+        guard markedTextRange == nil else { return }
+        let current = text ?? ""
+        guard current != appliedHighlightText || ranges != appliedHighlightRanges else { return }
+        appliedHighlightText = current
+        appliedHighlightRanges = ranges
+
+        let baseFont = UIFont.preferredFont(forTextStyle: .body)
+        let baseAttributes: [NSAttributedString.Key: Any] = [
+            .font: baseFont,
+            .foregroundColor: UIColor.label
+        ]
+        guard !current.isEmpty else {
+            typingAttributes = baseAttributes
+            return
+        }
+
+        let attributed = NSMutableAttributedString(string: current, attributes: baseAttributes)
+        if !ranges.isEmpty {
+            let tokenAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: baseFont.pointSize, weight: .semibold),
+                .foregroundColor: tintColor ?? UIColor.tintColor
+            ]
+            for range in ranges where range.location >= 0 && range.location + range.length <= attributed.length {
+                attributed.addAttributes(tokenAttrs, range: range)
+            }
+        }
+
+        let savedSelection = selectedRange
+        attributedText = attributed
+        selectedRange = savedSelection
+        typingAttributes = baseAttributes
+    }
+
     private func updateAccessibilityHint() {
         let empty = (text ?? "").isEmpty
         accessibilityHint = empty ? accessibilityPlaceholderHint : nil

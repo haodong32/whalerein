@@ -171,6 +171,7 @@ struct ComposerInputRowView: View {
                         : L10n.conversationDraftPlaceholder.string,
                     isFocused: $focused,
                     textInsets: UIEdgeInsets(top: 10, left: 6, bottom: 10, right: 0),
+                    highlightedRanges: bridge.composerInlineTokenRanges,
                     accessibilityIdentifier: "composer.input",
                     onSubmit: submit,
                     onEscape: { focused = false },

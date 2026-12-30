@@ -68,6 +68,18 @@ extension AppStateBridge {
         return local + remote
     }
 
+    /// Core-projected UTF-16 ranges of recognized inline `/command` and `/skill`
+    /// tokens inside the current draft.
+    var composerInlineTokenRanges: [NSRange] {
+        guard let tokens = conversation?.draftInlineTokens, !tokens.isEmpty else { return [] }
+        return tokens.compactMap { token in
+            let start = Int(token.startUtf16)
+            let end = Int(token.endUtf16)
+            guard end > start else { return nil }
+            return NSRange(location: start, length: end - start)
+        }
+    }
+
     /// Render state of the unified completion popup, or nil when none is open.
     var composerCompletionPresentation: ComposerCompletionPresentation? {
         guard let completion = conversation?.completion else { return nil }

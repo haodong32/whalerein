@@ -105,6 +105,7 @@ fn a_store_snapshot_reports_its_revision_and_scope() {
             completion: None,
             draft_local_uploads: Vec::new(),
             draft_remote_refs: Vec::new(),
+            draft_inline_tokens: Vec::new(),
             composer: ComposerCapabilities::default(),
             delivery: DeliverySelection::default(),
             queue: None,

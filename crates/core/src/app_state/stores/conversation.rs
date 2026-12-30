@@ -690,6 +690,16 @@ impl ConversationStore {
             completion: self.completion.clone(),
             draft_local_uploads: self.draft_local_uploads.clone(),
             draft_remote_refs: self.draft_remote_refs.clone(),
+            draft_inline_tokens: self
+                .draft
+                .as_deref()
+                .map(|draft| {
+                    crate::app_state::stores::completion::recognized_inline_tokens(
+                        draft,
+                        &self.completion_catalog,
+                    )
+                })
+                .unwrap_or_default(),
             composer,
             delivery,
             queue: self.queue.clone(),

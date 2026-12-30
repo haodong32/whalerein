@@ -3,8 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 use super::{
-    AppDeliveryChoice, AppDraftLocalUpload, AppDraftRemoteRef, ComposerCompletionSnapshot,
-    LoadStatus, SessionConnectionPresentation, SessionRef,
+    AppDeliveryChoice, AppDraftInlineToken, AppDraftLocalUpload, AppDraftRemoteRef,
+    ComposerCompletionSnapshot, LoadStatus, SessionConnectionPresentation, SessionRef,
 };
 use crate::app_state::error::AppError;
 
@@ -683,6 +683,9 @@ pub struct ConversationSnapshot {
     /// Remote Host references of the composer draft.
     #[serde(default)]
     pub draft_remote_refs: Vec<AppDraftRemoteRef>,
+    /// Recognized inline `/command` or `/skill` tokens inside `draft`.
+    #[serde(default)]
+    pub draft_inline_tokens: Vec<AppDraftInlineToken>,
     pub composer: ComposerCapabilities,
     pub delivery: DeliverySelection,
     pub queue: Option<QueueView>,

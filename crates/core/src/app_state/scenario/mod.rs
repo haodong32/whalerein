@@ -379,28 +379,30 @@ impl AppController {
                 state.draft_local_uploads.clone(),
                 state.draft_remote_refs.clone(),
             );
-            if let Some(seed) = state.completion.clone() {
-                let catalog: Vec<AppCompletionItem> = state
-                    .composer_commands
-                    .iter()
-                    .map(|command| AppCompletionItem {
-                        id: command.id.clone(),
-                        title: command.trigger_name.clone(),
-                        subtitle: command.description.clone(),
-                        trigger_name: command.trigger_name.clone(),
-                        kind: match command.kind {
-                            crate::api::ComposerCommandKind::Command => {
-                                crate::app_state::snapshot::AppCompletionItemKind::Command
-                            }
-                            crate::api::ComposerCommandKind::Skill => {
-                                crate::app_state::snapshot::AppCompletionItemKind::Skill
-                            }
-                        },
-                        instant: command.instant,
-                        path: None,
-                    })
-                    .collect();
+            let catalog: Vec<AppCompletionItem> = state
+                .composer_commands
+                .iter()
+                .map(|command| AppCompletionItem {
+                    id: command.id.clone(),
+                    title: command.trigger_name.clone(),
+                    subtitle: command.description.clone(),
+                    trigger_name: command.trigger_name.clone(),
+                    kind: match command.kind {
+                        crate::api::ComposerCommandKind::Command => {
+                            crate::app_state::snapshot::AppCompletionItemKind::Command
+                        }
+                        crate::api::ComposerCommandKind::Skill => {
+                            crate::app_state::snapshot::AppCompletionItemKind::Skill
+                        }
+                    },
+                    instant: command.instant,
+                    path: None,
+                })
+                .collect();
+            if !catalog.is_empty() {
                 app.conversation.set_completion_catalog(catalog.clone());
+            }
+            if let Some(seed) = state.completion.clone() {
                 app.conversation.update_composer(
                     seed.text.clone(),
                     seed.cursor_utf16,

@@ -72,3 +72,13 @@ pub struct ComposerCompletionSnapshot {
     #[serde(default)]
     pub can_browse_host: bool,
 }
+
+/// One recognized inline token inside the composer draft (such as a leading
+/// `/command` or `/skill` matched against the owning Agent's catalog).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct AppDraftInlineToken {
+    pub start_utf16: u32,
+    pub end_utf16: u32,
+    pub kind: AppCompletionItemKind,
+}
