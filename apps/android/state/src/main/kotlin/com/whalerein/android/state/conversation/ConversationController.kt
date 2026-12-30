@@ -31,4 +31,18 @@ interface ConversationController {
     fun cancelWait()
     fun consumeAnnouncement()
     fun loadExact(messageId: String)
+
+    /**
+     * Idempotently ask Core to keep one attachment in its own cache.
+     *
+     * [manual] marks an explicit user tap; Core owns the tier budget, queueing
+     * and dedupe, so the shell never decides whether a fetch starts.
+     */
+    fun ensureAttachmentCached(attachment: RenderedAttachment, manual: Boolean)
+
+    /** Cancel one in-flight attachment download by its occurrence reference. */
+    fun cancelAttachmentDownload(attachment: RenderedAttachment)
+
+    /** Drop a queued automatic prefetch after the image left the viewport. */
+    fun cancelQueuedAutoAttachment(attachment: RenderedAttachment)
 }

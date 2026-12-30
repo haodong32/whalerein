@@ -220,6 +220,10 @@ impl AppState {
     /// Reconcile the open conversation's display fields from the stores the
     /// timeline screen used to join.
     ///
+    /// Attachment blocks get the same treatment separately: their verified
+    /// local paths are joined from the attachment store in
+    /// [`AppState::reconcile_attachment_hydration`].
+    ///
     /// The title keeps the precedence the shell applied itself: the visible
     /// switcher row, then the loaded session detail read, then the persisted
     /// last-session title. The workspace folder and the Multi-Agent flag come
@@ -276,6 +280,32 @@ impl AppState {
     /// Resolves the title, workspace path, Agent name/origin, Host name and
     /// status once so the details sheet renders one snapshot instead of joining
     /// the session list, shell Hosts and Agent catalog.
+    /// Join verified local copies from the attachment store into the open
+    /// conversation's attachment blocks.
+    ///
+    /// Core owns the cache, so the shell reads a hydrated path from the
+    /// snapshot instead of probing its own staging directory or waiting for a
+    /// first-frame decode after a relaunch.
+    pub(crate) fn reconcile_attachment_hydration(&mut self) {
+        let Some(session) = self.conversation.session().cloned() else {
+            return;
+        };
+        let session_copies: std::collections::HashMap<String, String> = self
+            .attachments
+            .cached_copies()
+            .iter()
+            .filter(|((copy_session, _), _)| copy_session == &session)
+            .map(|((_, key), copy)| (key.clone(), copy.local_path.clone()))
+            .collect();
+        let changed = self
+            .conversation
+            .hydrate_attachment_paths(&session, &|key| session_copies.get(key).cloned());
+        if changed {
+            // The conversation revision already advanced inside
+            // `hydrate_attachment_paths`; nothing else to reconcile here.
+        }
+    }
+
     pub(crate) fn reconcile_inspection_display(&mut self) {
         use crate::app_state::snapshot::{AppSessionDisplay, SessionStatus};
 
@@ -1320,5 +1350,83 @@ mod tests {
             state.conversation.snapshot().session.as_ref(),
             Some(&session)
         );
+    }
+
+    #[test]
+    fn reconcile_attachment_hydration_joins_verified_attachment_paths() {
+        use crate::conversation::content_block;
+        let mut state = AppState::default();
+        let session = SessionRef::new("host", "session");
+        state.conversation.open(&session);
+        let message = crate::conversation::ConversationMessage {
+            message_id: "m1".into(),
+            role: crate::conversation::MessageRole::User,
+            blocks: vec![crate::conversation::ContentBlock {
+                block_id: "attachment-0".into(),
+                content: Some(content_block::Content::Attachment(
+                    content_block::AttachmentContent {
+                        media_type: "image/png".into(),
+                        name: "shot.png".into(),
+                        size: 10,
+                        available: true,
+                        attachment_ref: "ref".into(),
+                        cache_key: "key".into(),
+                        width: 2,
+                        height: 1,
+                    },
+                )),
+            }],
+            authored_at_unix_ms: 1,
+            delivery_id: None,
+        };
+        state.conversation.apply_cached_history(&[message]);
+        state.reconcile_attachment_hydration();
+        let attachment_local_path = |state: &AppState| {
+            let snapshot = state.conversation.snapshot();
+            let Some(crate::app_state::snapshot::BlockPayload::Attachment { local_path, .. }) =
+                snapshot.timeline[0]
+                    .blocks
+                    .first()
+                    .map(|block| block.payload.clone())
+            else {
+                panic!("attachment block");
+            };
+            local_path
+        };
+        assert_eq!(attachment_local_path(&state), None);
+        state.attachments.remember_cached(
+            &session,
+            "key",
+            super::attachments::CachedAttachmentCopy {
+                local_path: "/cache/key.png".into(),
+                media_type: "image/png".into(),
+                ext: "png".into(),
+                bytes: 10,
+                sha256: "sha".into(),
+            },
+        );
+        let revision = state.conversation.revision();
+        state.reconcile_attachment_hydration();
+        assert_eq!(
+            attachment_local_path(&state).as_deref(),
+            Some("/cache/key.png")
+        );
+        assert!(state.conversation.revision() > revision);
+        // A cached copy from another session never leaks into the open one.
+        state.attachments.forget_cached(&session, "key");
+        let other = SessionRef::new("host", "other");
+        state.attachments.remember_cached(
+            &other,
+            "key",
+            super::attachments::CachedAttachmentCopy {
+                local_path: "/cache/other.png".into(),
+                media_type: "image/png".into(),
+                ext: "png".into(),
+                bytes: 10,
+                sha256: "sha".into(),
+            },
+        );
+        state.reconcile_attachment_hydration();
+        assert_eq!(attachment_local_path(&state), None);
     }
 }

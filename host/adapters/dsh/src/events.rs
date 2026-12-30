@@ -328,6 +328,22 @@ pub(crate) fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
                 let bounded = bound_text(&content, Some(4 * 1024), &mut truncated);
                 result.push(whalerein_hub::ToolResultPart::Text { text: bounded });
             }
+            // Images and files a tool returned belong to that tool's result, not
+            // to the transcript. Keeping them inside the activity lets the shell
+            // fold process screenshots under the tool row instead of leaking each
+            // one into the main timeline.
+            if let Some(parts) = data_message
+                .and_then(|message| message.get("content"))
+                .and_then(Value::as_array)
+            {
+                for part in parts {
+                    if let Some(whalerein_hub::HistoryBlock::Attachment(attachment)) =
+                        attachment_block(part)
+                    {
+                        result.push(whalerein_hub::ToolResultPart::Attachment(attachment));
+                    }
+                }
+            }
             let mut blocks = vec![whalerein_hub::HistoryBlock::ToolActivity(
                 whalerein_hub::ToolActivity {
                     call_id: call_id.to_string(),
@@ -345,16 +361,6 @@ pub(crate) fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
                     questions: Vec::new(),
                 },
             )];
-            if let Some(parts) = data_message
-                .and_then(|message| message.get("content"))
-                .and_then(Value::as_array)
-            {
-                for part in parts {
-                    if let Some(block) = attachment_block(part) {
-                        blocks.push(block);
-                    }
-                }
-            }
             if truncated {
                 blocks.push(truncated_tool_output_notice());
             }
@@ -1505,9 +1511,20 @@ mod tests {
                 if activity.call_id == "call-1"
                     && activity.outcome == whalerein_hub::ToolOutcome::Succeeded
         ));
+        // The attachment belongs to the tool result, so it stays folded inside
+        // the activity instead of becoming a sibling timeline block.
+        assert_eq!(
+            message.blocks.len(),
+            1,
+            "a tool result image must not add a top-level block: {:?}",
+            message.blocks
+        );
+        let whalerein_hub::HistoryBlock::ToolActivity(activity) = &message.blocks[0] else {
+            panic!("tool activity");
+        };
         assert!(matches!(
-            &message.blocks[1],
-            whalerein_hub::HistoryBlock::Attachment(attachment)
+            &activity.result[1],
+            whalerein_hub::ToolResultPart::Attachment(attachment)
                 if attachment.name == "p.png"
                     && attachment.size == 44
                     && attachment.native.as_ref().is_some_and(|native| {
@@ -1530,6 +1547,63 @@ mod tests {
             whalerein_hub::HistoryBlock::Notice(notice)
                 if notice.category == whalerein_hub::NoticeCategory::Retry
         ));
+    }
+
+    #[test]
+    fn repeated_images_in_tool_results_stay_folded_under_their_tool_rows() {
+        // A real DSH transcript reads the same golden screenshot in several
+        // steps, so the identical attachment id appears in several
+        // `tool/result` events. Each occurrence must stay inside its own tool
+        // activity: pushing them to the top level produced three copies of the
+        // image in the main timeline.
+        let attachment = serde_json::json!({
+            "type": "image",
+            "attachment": {
+                "attachmentId": "sha256:93de4ad5",
+                "mediaType": "image/jpeg",
+                "bytes": 103_803,
+                "width": 786,
+                "height": 1704,
+                "name": "attention-capsule__iphone_light.png"
+            }
+        });
+        let mut image_entries = 0;
+        for seq in 0..3 {
+            let event = WireSessionEvent {
+                created_at_unix_ms: 0,
+                kind: "tool/result".into(),
+                seq,
+                data: serde_json::json!({
+                    "message": {
+                        "id": format!("m{seq}"),
+                        "source": {"callId": format!("call-{seq}")},
+                        "content": [{"type": "text", "text": "read_image"}, attachment.clone()]
+                    }
+                }),
+            };
+            let message = message_from_event(&event).expect("tool result");
+            assert_eq!(
+                message.blocks.len(),
+                1,
+                "tool result {seq} leaked a top-level block: {:?}",
+                message.blocks
+            );
+            let whalerein_hub::HistoryBlock::ToolActivity(activity) = &message.blocks[0] else {
+                panic!("expected tool activity");
+            };
+            assert!(
+                activity.result.iter().any(|part| matches!(
+                    part,
+                    whalerein_hub::ToolResultPart::Attachment(attachment)
+                        if attachment.name == "attention-capsule__iphone_light.png"
+                            && attachment.media_type == "image/jpeg"
+                            && attachment.size == 103_803
+                )),
+                "the tool result must carry its attachment"
+            );
+            image_entries += 1;
+        }
+        assert_eq!(image_entries, 3, "every repeated occurrence is represented");
     }
 }
 

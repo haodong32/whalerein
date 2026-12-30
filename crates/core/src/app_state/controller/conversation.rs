@@ -250,6 +250,7 @@ impl AppController {
     }
 
     pub(super) async fn open_conversation(&self, session: &SessionRef) -> AppResult<()> {
+        self.restore_cached_attachments();
         self.shared.stop_observation();
         self.cancel_wait();
         let generation = self.shared.mutate_mut(|state| {

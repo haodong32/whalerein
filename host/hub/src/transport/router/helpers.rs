@@ -273,15 +273,52 @@ pub(crate) fn proto_session(
     }
 }
 
+/// Per-response projection seams for Host attachment occurrences.
+///
+/// Both fields describe the same response scope: `seal` issues the short-lived
+/// capability handle a read needs, and `cache_key` derives the stable content
+/// key a client uses for its local copy. Keeping them together means a
+/// projection can never publish one without the other.
+pub(crate) struct AttachmentProjection<'a> {
+    pub(crate) seal: &'a dyn Fn(&crate::NativeAttachmentRef) -> String,
+    pub(crate) cache_key: &'a dyn Fn(&crate::NativeAttachmentRef) -> String,
+}
+
+/// Project one attachment occurrence with its capability handle and cache key.
+pub(crate) fn attachment_content(
+    attachment: crate::AttachmentContent,
+    projection: &AttachmentProjection<'_>,
+) -> whalerein_proto::AttachmentContent {
+    let metadata = attachment.native.as_ref().map(|native| {
+        (
+            (projection.seal)(native),
+            (projection.cache_key)(native),
+            native.width.unwrap_or_default(),
+            native.height.unwrap_or_default(),
+        )
+    });
+    let (attachment_ref, cache_key, width, height) = metadata.unwrap_or_default();
+    whalerein_proto::AttachmentContent {
+        media_type: attachment.media_type,
+        name: attachment.name,
+        size: attachment.size,
+        available: attachment.available,
+        attachment_ref,
+        cache_key,
+        width,
+        height,
+    }
+}
+
 pub(crate) fn history_change(
     message: crate::HistoryMessage,
-    seal: &dyn Fn(&crate::NativeAttachmentRef) -> String,
+    projection: &AttachmentProjection<'_>,
 ) -> whalerein_proto::MessageUpsert {
     whalerein_proto::MessageUpsert {
         message: Some(whalerein_proto::ConversationMessage {
             message_id: message.message_id,
             role: role_code(&message.role),
-            blocks: history_blocks(message.text, message.blocks, seal),
+            blocks: history_blocks(message.text, message.blocks, projection),
             authored_at_unix_ms: message.authored_at_unix_ms,
             delivery_id: String::new(),
         }),
@@ -292,7 +329,7 @@ pub(crate) fn history_change(
 pub(crate) fn history_blocks(
     text: String,
     mut blocks: Vec<crate::HistoryBlock>,
-    seal: &dyn Fn(&crate::NativeAttachmentRef) -> String,
+    projection: &AttachmentProjection<'_>,
 ) -> Vec<whalerein_proto::ContentBlock> {
     use whalerein_proto::content_block::Content;
     if blocks.is_empty() {
@@ -309,7 +346,10 @@ pub(crate) fn history_blocks(
                 crate::HistoryBlock::Reasoning { .. } => format!("reasoning-{index}"),
                 crate::HistoryBlock::ToolActivity(activity) => activity.call_id.clone(),
                 crate::HistoryBlock::Notice(_) => "notice".into(),
-                crate::HistoryBlock::Attachment(_) => "attachment".into(),
+                // Attachment blocks are positional: two images in one message
+                // must not share an identity, or a shell that keys rows by
+                // block id collapses or reorders them.
+                crate::HistoryBlock::Attachment(_) => format!("attachment-{index}"),
             },
             content: Some(match block {
                 crate::HistoryBlock::Text { text } => {
@@ -340,17 +380,7 @@ pub(crate) fn history_blocks(
                                     }
                                     crate::ToolResultPart::Attachment(attachment) => {
                                         whalerein_proto::tool_result_part::Content::Attachment(
-                                            whalerein_proto::AttachmentContent {
-                                                media_type: attachment.media_type,
-                                                name: attachment.name,
-                                                size: attachment.size,
-                                                available: attachment.available,
-                                                attachment_ref: attachment
-                                                    .native
-                                                    .as_ref()
-                                                    .map(seal)
-                                                    .unwrap_or_default(),
-                                            },
+                                            attachment_content(attachment, projection),
                                         )
                                     }
                                 }),
@@ -389,13 +419,7 @@ pub(crate) fn history_blocks(
                     })
                 }
                 crate::HistoryBlock::Attachment(attachment) => {
-                    Content::Attachment(whalerein_proto::AttachmentContent {
-                        media_type: attachment.media_type,
-                        name: attachment.name,
-                        size: attachment.size,
-                        available: attachment.available,
-                        attachment_ref: attachment.native.as_ref().map(seal).unwrap_or_default(),
-                    })
+                    Content::Attachment(attachment_content(attachment, projection))
                 }
             }),
         })
@@ -455,7 +479,7 @@ pub(crate) fn event_batch(
     messages: Vec<crate::HistoryMessage>,
     to: &crate::HistoryCursor,
     live_epoch: &str,
-    seal: &dyn Fn(&crate::NativeAttachmentRef) -> String,
+    projection: &AttachmentProjection<'_>,
 ) -> whalerein_proto::HistoryBatch {
     let changes = messages
         .into_iter()
@@ -468,7 +492,7 @@ pub(crate) fn event_batch(
                         live_epoch: live_epoch.into(),
                         attempt_id,
                     });
-            let mut change = history_change(message, seal);
+            let mut change = history_change(message, projection);
             change.origin = origin;
             change
         })
@@ -903,19 +927,27 @@ pub(crate) async fn run_watch(
                                     messages,
                                     &cursor,
                                     &live_epoch,
-                                    &|native| {
-                                        crate::transport::attachment_handle::seal(
-                                            &identity,
-                                            &crate::transport::attachment_handle::AttachmentScope {
-                                                host_id: host_id.clone(),
-                                                authority: authority.clone(),
-                                                instance: instance.clone(),
-                                                session: session.session_id.clone(),
-                                                device: device_id.clone(),
-                                            },
-                                            native,
-                                            crate::util::now_unix_ms() + attachment_ttl_ms(),
-                                        )
+                                    &AttachmentProjection {
+                                        seal: &|native| {
+                                            crate::transport::attachment_handle::seal(
+                                                &identity,
+                                                &crate::transport::attachment_handle::AttachmentScope {
+                                                    host_id: host_id.clone(),
+                                                    authority: authority.clone(),
+                                                    instance: instance.clone(),
+                                                    session: session.session_id.clone(),
+                                                    device: device_id.clone(),
+                                                },
+                                                native,
+                                                crate::util::now_unix_ms() + attachment_ttl_ms(),
+                                            )
+                                        },
+                                        cache_key: &|native| {
+                                            crate::transport::attachment_cache::cache_key(
+                                                &session.session_id,
+                                                native,
+                                            )
+                                        },
                                     },
                                 ),
                             )),

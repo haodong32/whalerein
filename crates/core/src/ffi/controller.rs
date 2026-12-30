@@ -95,10 +95,20 @@ impl MobileAppController {
         secret_store: Arc<dyn SecretStore>,
         diagnostic_context: Option<Arc<DiagnosticContext>>,
         platform_trust: Option<Vec<u8>>,
+        attachment_cache_dir: Option<String>,
     ) -> Result<Arc<Self>, FfiError> {
         if config_path.is_empty() || config_path.len() > MAX_PATH_BYTES {
             return Err(FfiError::invalid_input());
         }
+        let attachment_cache_dir = match attachment_cache_dir {
+            Some(dir) => {
+                if dir.is_empty() || dir.len() > MAX_PATH_BYTES {
+                    return Err(FfiError::invalid_input());
+                }
+                Some(std::path::PathBuf::from(dir))
+            }
+            None => None,
+        };
         let platform_trust = platform_trust.map(platform_trust_pem).transpose()?;
         let secrets: Arc<dyn CoreSecretStore> = Arc::new(SecretStoreAdapter::new(secret_store));
         let core_context = match diagnostic_context {
@@ -116,6 +126,7 @@ impl MobileAppController {
             ),
             None => Core::open_with_platform_roots(path, secrets, platform_trust),
         }
+        .map(|core| core.configure_attachment_cache_dir(attachment_cache_dir))
         .map_err(|error| FfiError::from(crate::app_state::AppError::from(error)))?;
         Ok(Arc::new(Self {
             controller: AppController::new(state::live_backend(Arc::new(core))),
@@ -130,7 +141,7 @@ impl MobileAppController {
     /// Keychain or Keystore store.
     #[uniffi::constructor]
     pub fn open_with_memory_secret_store(config_path: String) -> Result<Arc<Self>, FfiError> {
-        Self::open(config_path, MemorySecretStore::new(), None, None)
+        Self::open(config_path, MemorySecretStore::new(), None, None, None)
     }
 
     /// Build a controller over one deterministic scenario.
@@ -141,6 +152,28 @@ impl MobileAppController {
     pub fn scenario(scenario_id: String) -> Result<Arc<Self>, FfiError> {
         let runtime = RuntimeHost::start()?;
         let controller = AppController::for_scenario(&scenario_id).map_err(FfiError::from)?;
+        Ok(Arc::new(Self {
+            controller,
+            runtime,
+        }))
+    }
+
+    /// Build a Debug scenario controller with a real attachment cache directory.
+    ///
+    /// The fixture scenario writes deterministic image bytes, so the platform UI
+    /// test can exercise the production ensure -> hydrate -> render path. The
+    /// directory is purgeable shell storage supplied by the caller.
+    #[uniffi::constructor]
+    pub fn scenario_with_attachment_cache(
+        scenario_id: String,
+        attachment_cache_dir: Option<String>,
+    ) -> Result<Arc<Self>, FfiError> {
+        let runtime = RuntimeHost::start()?;
+        let controller = AppController::for_scenario_with_attachment_cache(
+            &scenario_id,
+            attachment_cache_dir.map(std::path::PathBuf::from),
+        )
+        .map_err(FfiError::from)?;
         Ok(Arc::new(Self {
             controller,
             runtime,

@@ -3,11 +3,14 @@ package com.whalerein.android.corebridge.ports
 import com.whalerein.android.corebridge.AndroidCore
 import com.whalerein.android.state.attachments.AttachmentAuthorization
 import com.whalerein.android.state.attachments.AttachmentAuthorizationPort
+import com.whalerein.android.state.attachments.AttachmentCacheState
+import com.whalerein.android.state.attachments.AttachmentCaching
 import com.whalerein.android.state.attachments.AttachmentDescriptor
 import com.whalerein.android.state.attachments.AttachmentFetchRequest
 import com.whalerein.android.state.attachments.AttachmentPort
 import com.whalerein.android.state.attachments.AttachmentScope
 import com.whalerein.android.state.attachments.AttachmentStaging
+import com.whalerein.android.state.attachments.CachedAttachment
 import com.whalerein.android.state.attachments.StagingHandle
 import com.whalerein.android.state.attachments.VerifiedAttachment
 import com.whalerein.android.state.core.InstanceId
@@ -16,6 +19,7 @@ import com.whalerein.android.corebridge.AppAction
 import com.whalerein.android.corebridge.AppAttachmentDescriptor
 import com.whalerein.android.corebridge.AttachmentTransfer
 import com.whalerein.android.corebridge.BlockPayload
+import com.whalerein.android.corebridge.NetworkTier
 import com.whalerein.android.corebridge.SessionRef as AppSessionRef
 import com.whalerein.android.corebridge.TransferState
 import java.io.File
@@ -201,6 +205,120 @@ internal class AttachmentAdapter(private val owner: AndroidCore) : AttachmentPor
             state == TransferState.FAILED ||
             state == TransferState.CANCELLED
 }
+
+/**
+ * Core-owned attachment cache adapter.
+ *
+ * The shell never decides whether a fetch starts: it only forwards the content
+ * identity, the OS network tier and whether the user tapped explicitly. Core
+ * owns the thresholds, the queue, dedupe and the manual bypass.
+ */
+internal class AttachmentCachingAdapter(
+    private val owner: AndroidCore,
+    private val networkTier: NetworkTierSource = AndroidNetworkTierSource(owner.context),
+) : AttachmentCaching {
+    override suspend fun ensureCached(scope: AttachmentScope, manual: Boolean): Outcome<Unit> =
+        suspendOutcome {
+            owner.appController().dispatch(
+                ensureCachedAction(scope, networkTier.current(), manual),
+            )
+        }
+
+    override suspend fun cancelQueuedAuto(scope: AttachmentScope): Outcome<Unit> =
+        suspendOutcome {
+            owner.appController().dispatch(
+                AppAction.CancelQueuedAutoAttachment(
+                    session = scope.toAppSessionRef(),
+                    cacheKey = stableAttachmentKey(scope.cacheKey, scope.attachmentId),
+                ),
+            )
+        }
+
+    override suspend fun cached(scope: AttachmentScope): Outcome<CachedAttachment?> =
+        suspendOutcome {
+            owner.appController()
+                .attachmentsSnapshot()
+                ?.transfers
+                .orEmpty()
+                .let { transfers ->
+                    findAttachmentTransfer(
+                        transfers = transfers,
+                        session = scope.toAppSessionRef(),
+                        cacheKey = scope.cacheKey,
+                        attachmentRef = scope.attachmentId,
+                    )
+                }
+                ?.toCachedAttachment(verifyLocalPath = true)
+        }
+}
+
+/**
+ * Stable content identity Core uses for the cached bytes: the Host content key
+ * when present, otherwise the occurrence reference for an older Host.
+ */
+internal fun stableAttachmentKey(cacheKey: String, attachmentRef: String): String =
+    if (cacheKey.isEmpty()) attachmentRef else cacheKey
+
+/**
+ * Find one transfer by its stable content key first, then by the occurrence
+ * reference the shell last saw. Core stores an empty `cacheKey` when the two
+ * identities coincide, so both fallbacks resolve the same row.
+ */
+internal fun findAttachmentTransfer(
+    transfers: List<AttachmentTransfer>,
+    session: AppSessionRef,
+    cacheKey: String,
+    attachmentRef: String,
+): AttachmentTransfer? {
+    val key = stableAttachmentKey(cacheKey, attachmentRef)
+    transfers.firstOrNull {
+        it.session == session && stableAttachmentKey(it.cacheKey, it.attachmentRef) == key
+    }?.let { return it }
+    return transfers.firstOrNull { it.session == session && it.attachmentRef == attachmentRef }
+}
+
+/** Map one Core transfer onto the render-facing cache state. */
+internal fun AttachmentTransfer.toCachedAttachment(
+    verifyLocalPath: Boolean = false,
+): CachedAttachment {
+    val state = when (this.state) {
+        TransferState.QUEUED -> AttachmentCacheState.Queued
+        TransferState.RUNNING -> AttachmentCacheState.Running
+        TransferState.COMPLETED -> AttachmentCacheState.Cached
+        TransferState.NEEDS_MANUAL_DOWNLOAD -> AttachmentCacheState.NeedsManualDownload
+        TransferState.FAILED, TransferState.CANCELLED -> AttachmentCacheState.Failed
+    }
+    val verifiedPath = localPath
+        ?.takeIf { it.isNotEmpty() && (!verifyLocalPath || File(it).isFile) }
+        ?.takeIf { state == AttachmentCacheState.Cached }
+    return CachedAttachment(
+        transferKey = stableAttachmentKey(cacheKey, attachmentRef),
+        state = state,
+        localPath = verifiedPath,
+        receivedBytes = received.toLong(),
+        totalBytes = total.toLong(),
+        failureCode = error?.code?.wireName(),
+    )
+}
+
+/** Pure mapping from one attachment scope to Core's ensure intent. */
+internal fun ensureCachedAction(
+    scope: AttachmentScope,
+    networkTier: NetworkTier,
+    manual: Boolean,
+): AppAction.EnsureAttachmentCached = AppAction.EnsureAttachmentCached(
+    session = scope.toAppSessionRef(),
+    cacheKey = scope.cacheKey,
+    attachmentRef = scope.attachmentId,
+    mediaType = scope.mediaType,
+    name = scope.displayName,
+    size = scope.sizeBytes.coerceAtLeast(0).toULong(),
+    networkTier = networkTier,
+    manual = manual,
+)
+
+private fun AttachmentScope.toAppSessionRef(): AppSessionRef =
+    AppSessionRef(session.host.hostId.value, session.sessionId.value)
 
 internal class AttachmentStagingAdapter(private val owner: AndroidCore) : AttachmentStaging {
     private fun root(instance: InstanceId): File =

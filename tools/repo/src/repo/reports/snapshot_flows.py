@@ -391,6 +391,15 @@ FLOW_DEFINITIONS: tuple[dict[str, object], ...] = (
                 ),
             ),
             _node(
+                "image-lightbox",
+                "screen",
+                "image-lightbox",
+                title="Image viewer",
+                col=3,
+                row=2,
+                default_state="single-image",
+            ),
+            _node(
                 "conv-reconnecting",
                 "screen",
                 "conversation-reconnecting",
@@ -416,6 +425,7 @@ FLOW_DEFINITIONS: tuple[dict[str, object], ...] = (
             _edge("session-list", "projects", "Projects tab", style="branch"),
             _edge("projects", "project-sessions", "Open project", style="branch"),
             _edge("project-sessions", "conv-live", "Open session", style="branch"),
+            _edge("conv-live", "image-lightbox", "Tap image"),
             _edge("conv-live", "conv-reconnecting", "Link drop", style="branch"),
             _edge("conv-live", "conv-unavailable", "Ended / offline", style="branch"),
             _edge("conv-reconnecting", "conv-unavailable", "Timed out", style="branch"),

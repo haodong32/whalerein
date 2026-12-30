@@ -1481,13 +1481,17 @@ impl HostRouter {
         let snapshot: crate::QueueSnapshot = serde_json::from_value(value)
             .map_err(|_| (ErrorCode::Internal, "queue result invalid".into()))?;
         let scope = self.attachment_scope(device, session, receipt.instance.as_deref())?;
+        let projection = AttachmentProjection {
+            seal: &|native| self.seal_attachment(&scope, native),
+            cache_key: &|native| {
+                crate::transport::attachment_cache::cache_key(&scope.session, native)
+            },
+        };
         let items = snapshot
             .entries
             .into_iter()
             .map(|entry| {
-                let blocks = history_blocks(entry.text, entry.blocks, &|native| {
-                    self.seal_attachment(&scope, native)
-                });
+                let blocks = history_blocks(entry.text, entry.blocks, &projection);
                 whalerein_proto::PendingQueueItem {
                     item_id: entry.native_id,
                     placement: match entry.placement {
@@ -1613,10 +1617,16 @@ impl HostRouter {
             receipt.session.as_ref(),
             receipt.instance.as_deref(),
         )?;
+        let projection = AttachmentProjection {
+            seal: &|native| self.seal_attachment(&scope, native),
+            cache_key: &|native| {
+                crate::transport::attachment_cache::cache_key(&scope.session, native)
+            },
+        };
         let changes = page
             .messages
             .into_iter()
-            .map(|message| history_change(message, &|native| self.seal_attachment(&scope, native)))
+            .map(|message| history_change(message, &projection))
             .collect::<Vec<_>>();
         let continuation = page.next_cursor.map(|cursor| cursor.0);
         let default_end = if changes.is_empty() {

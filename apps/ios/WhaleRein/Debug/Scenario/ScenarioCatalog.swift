@@ -18,6 +18,14 @@ enum ScenarioCatalog {
             entry: .conversation
         ),
         Scenario(
+            id: Scenario.uiInlineImagesID,
+            category: .conversation,
+            title: "Conversation (Inline Images)",
+            notes: "Committed history with an inline gallery and a folded tool attachment; downloads materialize a PNG.",
+            fixture: FixtureScenario(initiallyPaired: true),
+            entry: .conversation
+        ),
+        Scenario(
             id: "conversation.running-tools",
             category: .conversation,
             title: "Conversation (Running Tools)",

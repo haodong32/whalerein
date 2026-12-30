@@ -440,3 +440,111 @@ async fn routing_requires_live_unique_match_across_authorized_hosts() {
         Err(CoreError::Unavailable(_))
     ));
 }
+
+#[tokio::test]
+async fn attachment_cache_persists_verified_copies_and_self_heals_missing_files() {
+    use crate::api::{AttachmentCacheWrite, CachedAttachmentRecord};
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let attachment_dir = dir.path().join("caches").join("attachments");
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    // No directory configured: memory-only clients see an empty cache.
+    assert!(core.attachment_cache_dir().is_none());
+    assert!(core.cached_attachments().unwrap().is_empty());
+    let core = core.configure_attachment_cache_dir(Some(attachment_dir.clone()));
+    assert_eq!(
+        core.attachment_cache_dir(),
+        Some(attachment_dir.as_path()),
+        "the configured directory is created and owned by Core"
+    );
+
+    let key = core.session_key("session-1").await.unwrap();
+    let cache_key = "a".repeat(64);
+    let file = attachment_dir.join(format!("{cache_key}.png"));
+    std::fs::write(&file, b"verified-bytes").unwrap();
+    core.record_cached_attachment(&AttachmentCacheWrite {
+        host_id: key.host_id.clone(),
+        session_id: key.session_id.clone(),
+        cache_key: cache_key.clone(),
+        ext: "png".into(),
+        media_type: "image/png".into(),
+        bytes: 14,
+        sha256: "b".repeat(64),
+    })
+    .unwrap();
+    let rows: Vec<CachedAttachmentRecord> = core.cached_attachments().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].cache_key, cache_key);
+    assert_eq!(rows[0].local_path, file.to_string_lossy());
+    assert_eq!(rows[0].bytes, 14);
+    assert_eq!(rows[0].media_type, "image/png");
+
+    // Touch and forget keep the row and the file in sync.
+    core.touch_cached_attachment(&key, &cache_key).unwrap();
+    core.forget_cached_attachment(&key, &cache_key).unwrap();
+    assert!(core.cached_attachments().unwrap().is_empty());
+    assert!(!file.exists(), "forgetting a copy deletes its file");
+    core.forget_cached_attachment(&key, &cache_key).unwrap();
+
+    // A reclaimed file is self-healed: the row disappears, the copy is gone.
+    std::fs::write(&file, b"verified-bytes").unwrap();
+    core.record_cached_attachment(&AttachmentCacheWrite {
+        host_id: key.host_id.clone(),
+        session_id: key.session_id.clone(),
+        cache_key: cache_key.clone(),
+        ext: "png".into(),
+        media_type: "image/png".into(),
+        bytes: 14,
+        sha256: "b".repeat(64),
+    })
+    .unwrap();
+    assert_eq!(core.cached_attachments().unwrap().len(), 1);
+    std::fs::remove_file(&file).unwrap();
+    assert!(
+        core.cached_attachments().unwrap().is_empty(),
+        "a row whose file the system reclaimed must be dropped"
+    );
+    assert!(!file.exists());
+
+    // An over-budget write evicts older copies and deletes their files.
+    let small_key = "c".repeat(64);
+    let small_file = attachment_dir.join(format!("{small_key}.png"));
+    std::fs::write(&small_file, b"x").unwrap();
+    core.record_cached_attachment(&AttachmentCacheWrite {
+        host_id: key.host_id.clone(),
+        session_id: key.session_id.clone(),
+        cache_key: small_key.clone(),
+        ext: "png".into(),
+        media_type: "image/png".into(),
+        bytes: 1,
+        sha256: "d".repeat(64),
+    })
+    .unwrap();
+    let huge_key = "e".repeat(64);
+    let huge_file = attachment_dir.join(format!("{huge_key}.png"));
+    std::fs::write(&huge_file, b"x").unwrap();
+    core.record_cached_attachment(&AttachmentCacheWrite {
+        host_id: key.host_id.clone(),
+        session_id: key.session_id.clone(),
+        cache_key: huge_key.clone(),
+        ext: "png".into(),
+        media_type: "image/png".into(),
+        // Claim the whole budget plus one byte: the commit under test is
+        // protected, so the older copy is evicted instead.
+        bytes: crate::cache::ATTACHMENT_CACHE_BYTES + 1,
+        sha256: "f".repeat(64),
+    })
+    .unwrap();
+    assert!(!small_file.exists(), "the LRU copy's file is deleted");
+    assert!(huge_file.exists(), "the committing copy is protected");
+    assert_eq!(core.cached_attachments().unwrap().len(), 1);
+
+    // Host removal sweeps the row and the file.
+    core.clear_cached_attachments_for_hosts(std::slice::from_ref(&key.host_id))
+        .unwrap();
+    assert!(core.cached_attachments().unwrap().is_empty());
+    assert!(!huge_file.exists());
+}

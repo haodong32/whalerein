@@ -32,11 +32,34 @@ data class RenderedNotice(
     val body: String,
 )
 
+/** True when Core reported an image media type. */
+fun isImageMediaType(mediaType: String): Boolean =
+    mediaType.startsWith("image/") || mediaType == "image"
+
+/**
+ * One attachment part rendered by the shell.
+ *
+ * [cacheKey] is Core's stable content identity, [localPath] is a verified copy
+ * Core already holds, and [width]/[height] are the intrinsic pixels Core
+ * reported (zero when unknown). None of these values is trusted for rendering
+ * until the shell checks the file itself.
+ */
 data class RenderedAttachment(
     val attachmentId: String,
     val name: String?,
     val available: Boolean,
-)
+    val cacheKey: String = "",
+    val width: Int = 0,
+    val height: Int = 0,
+    val localPath: String? = null,
+    val mediaType: String = "",
+    val size: Long = 0,
+) {
+    /** Stable identity Core uses for cached bytes; old payloads omit it. */
+    val transferKey: String get() = cacheKey.ifEmpty { attachmentId }
+
+    val isImage: Boolean get() = isImageMediaType(mediaType)
+}
 
 data class RenderedBlock(
     val blockId: String,
@@ -55,6 +78,8 @@ data class RenderedBlock(
     val codeLanguage: String? = null,
     val notice: RenderedNotice? = null,
     val attachment: RenderedAttachment? = null,
+    /** Attachment parts of a tool result block; never shown as message body. */
+    val toolAttachments: List<RenderedAttachment> = emptyList(),
     val reasoning: Boolean = false,
     /** False when a reasoning block is currently hidden. */
     val visible: Boolean = true,
@@ -88,6 +113,8 @@ data class RenderedToolItem(
     val fullOutput: String?,
     val expandable: Boolean,
     val expanded: Boolean,
+    /** Attachment parts this tool result returned, in tool-result order. */
+    val attachments: List<RenderedAttachment> = emptyList(),
 ) : RenderedItem {
     val displayText: String get() = if (expanded && fullOutput != null) fullOutput else summary
 }
@@ -169,6 +196,7 @@ object ConversationRenderModel {
                         fullOutput = activity.fullOutput,
                         expandable = activity.fullOutput != null,
                         expanded = activity.callId in options.expandedToolCalls,
+                        attachments = activity.attachments,
                     )
                 }
             }
@@ -207,13 +235,14 @@ object ConversationRenderModel {
             null
         }
         val attachment = if (block.kind == MessageBlockKind.Attachment) {
-            RenderedAttachment(
-                attachmentId = block.attachmentId ?: block.blockId,
-                name = block.fields[MessageBlock.FIELD_ATTACHMENT_NAME],
-                available = block.fields[MessageBlock.FIELD_ATTACHMENT_AVAILABLE] != "false",
-            )
+            attachmentView(block, block.attachmentId ?: block.blockId)
         } else {
             null
+        }
+        val toolAttachments = if (block.kind == MessageBlockKind.Tool) {
+            toolAttachmentViews(block)
+        } else {
+            emptyList()
         }
         val visible = !reasoning || options.reasoningEnabled
         return RenderedBlock(
@@ -234,9 +263,73 @@ object ConversationRenderModel {
             codeLanguage = block.language,
             notice = notice,
             attachment = attachment,
+            toolAttachments = toolAttachments,
             reasoning = reasoning,
             visible = visible,
         )
+    }
+
+    /**
+     * Parse an attachment view from the flat fields the bridge projects.
+     *
+     * Old payloads omit every field beyond name/availability: the defaults keep
+     * them rendering as a file card with no cache identity.
+     */
+    fun attachmentView(block: MessageBlock, attachmentId: String): RenderedAttachment =
+        RenderedAttachment(
+            attachmentId = attachmentId,
+            name = block.fields[MessageBlock.FIELD_ATTACHMENT_NAME],
+            available = block.fields[MessageBlock.FIELD_ATTACHMENT_AVAILABLE] != "false",
+            cacheKey = block.fields[MessageBlock.FIELD_ATTACHMENT_CACHE_KEY].orEmpty(),
+            width = block.attachmentWidth,
+            height = block.attachmentHeight,
+            localPath = block.attachmentLocalPath,
+            mediaType = block.fields[MessageBlock.FIELD_ATTACHMENT_MEDIA_TYPE].orEmpty(),
+            size = block.fields[MessageBlock.FIELD_ATTACHMENT_SIZE]?.toLongOrNull() ?: 0,
+        )
+
+    /** Parse the tool-result attachment parts of one tool block. */
+    fun toolAttachmentViews(block: MessageBlock): List<RenderedAttachment> {
+        val count = block.fields[MessageBlock.FIELD_TOOL_ATTACHMENT_COUNT]?.toIntOrNull() ?: 0
+        if (count <= 0) return emptyList()
+        return (0 until count).mapNotNull { index ->
+            val attachmentId = block.fields[
+                MessageBlock.toolAttachmentField(index, MessageBlock.FIELD_ATTACHMENT_ID)
+            ] ?: return@mapNotNull null
+            RenderedAttachment(
+                attachmentId = attachmentId,
+                name = block.fields[
+                    MessageBlock.toolAttachmentField(index, MessageBlock.FIELD_ATTACHMENT_NAME)
+                ],
+                available = block.fields[
+                    MessageBlock.toolAttachmentField(
+                        index,
+                        MessageBlock.FIELD_ATTACHMENT_AVAILABLE,
+                    )
+                ] != "false",
+                cacheKey = block.fields[
+                    MessageBlock.toolAttachmentField(index, MessageBlock.FIELD_ATTACHMENT_CACHE_KEY)
+                ].orEmpty(),
+                width = block.fields[
+                    MessageBlock.toolAttachmentField(index, MessageBlock.FIELD_ATTACHMENT_WIDTH)
+                ]?.toIntOrNull() ?: 0,
+                height = block.fields[
+                    MessageBlock.toolAttachmentField(index, MessageBlock.FIELD_ATTACHMENT_HEIGHT)
+                ]?.toIntOrNull() ?: 0,
+                localPath = block.fields[
+                    MessageBlock.toolAttachmentField(
+                        index,
+                        MessageBlock.FIELD_ATTACHMENT_LOCAL_PATH,
+                    )
+                ]?.takeIf { it.isNotEmpty() },
+                mediaType = block.fields[
+                    MessageBlock.toolAttachmentField(index, MessageBlock.FIELD_ATTACHMENT_MEDIA_TYPE)
+                ].orEmpty(),
+                size = block.fields[
+                    MessageBlock.toolAttachmentField(index, MessageBlock.FIELD_ATTACHMENT_SIZE)
+                ]?.toLongOrNull() ?: 0,
+            )
+        }
     }
 
     fun messageCopyText(message: Message): String = message.blocks

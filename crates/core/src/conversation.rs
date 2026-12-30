@@ -512,6 +512,14 @@ pub mod content_block {
         pub available: bool,
         /// Opaque Source occurrence reference; never bytes.
         pub attachment_ref: String,
+        /// Host-derived stable content key. Empty for an old Host that predates
+        /// it; a client then falls back to the occurrence reference.
+        pub cache_key: String,
+        /// Intrinsic image width in pixels; zero when the Source did not
+        /// declare it.
+        pub width: u32,
+        /// Intrinsic image height in pixels; zero when unknown.
+        pub height: u32,
     }
 
     /// One typed block payload.
@@ -678,6 +686,9 @@ impl From<whalerein_proto::AttachmentContent> for content_block::AttachmentConte
             size: value.size,
             available: value.available,
             attachment_ref: value.attachment_ref,
+            cache_key: value.cache_key,
+            width: value.width,
+            height: value.height,
         }
     }
 }

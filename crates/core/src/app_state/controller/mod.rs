@@ -213,6 +213,10 @@ struct Shared {
     /// cannot land in storage after a newer selection or model read.
     session_model_persist: tokio::sync::Mutex<()>,
     downloads: Mutex<HashMap<(SessionRef, String), Cancellation>>,
+    /// One-shot guard for hydrating the persistent attachment cache. Loading is
+    /// deferred to the first bootstrap/open so constructing a controller never
+    /// touches the cache database or the profile lock.
+    attachments_restored: std::sync::atomic::AtomicBool,
     /// Wakes `AttachmentTransfer` waiters on every transfer transition.
     attachment_changed: tokio::sync::Notify,
     wait_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -274,6 +278,10 @@ impl Shared {
         // Page snapshots stay self-sufficient: the timeline and details pages
         // project the display fields they used to join from sibling stores.
         state.reconcile_conversation_display();
+        // Verified attachment copies are joined from the attachment store, so
+        // a relaunch or history refresh shows a cached image on the first frame
+        // instead of re-downloading it.
+        state.reconcile_attachment_hydration();
         state.reconcile_inspection_display();
         // The activity projection is derived state rather than a seventh store.
         // Reconcile it before the revision comparison so a phase transition
@@ -290,6 +298,12 @@ impl Shared {
         drop(state);
         if !removed_hosts.is_empty() {
             self.cancel_downloads_for_hosts(&removed_hosts);
+            // The Host's cached attachment files live outside the cache
+            // database, so the row deletion done inside the state transition is
+            // paired with an explicit file sweep here.
+            let _ = self
+                .backend
+                .clear_cached_attachments_for_hosts(&removed_hosts);
         }
         (value, snapshots)
     }
@@ -946,6 +960,7 @@ impl AppController {
                 authority_refresh: Mutex::new(None),
                 session_model_persist: tokio::sync::Mutex::new(()),
                 downloads: Mutex::new(HashMap::new()),
+                attachments_restored: std::sync::atomic::AtomicBool::new(false),
                 attachment_changed: tokio::sync::Notify::new(),
                 wait_task: Mutex::new(None),
                 scenario: self.shared.scenario.clone(),
@@ -975,11 +990,57 @@ impl AppController {
                 authority_refresh: Mutex::new(None),
                 session_model_persist: tokio::sync::Mutex::new(()),
                 downloads: Mutex::new(HashMap::new()),
+                attachments_restored: std::sync::atomic::AtomicBool::new(false),
                 attachment_changed: tokio::sync::Notify::new(),
                 wait_task: Mutex::new(None),
                 scenario,
             }),
         }
+    }
+
+    /// Hydrate verified attachment copies from Core's persistent cache.
+    ///
+    /// A row whose file the system reclaimed was already dropped by the backend,
+    /// so the shell sees a clean "not downloaded" occurrence instead of a stale
+    /// path. Nothing is published: the first snapshot read projects the result.
+    pub(super) fn restore_cached_attachments(&self) {
+        if self
+            .shared
+            .attachments_restored
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        let Ok(records) = self.shared.backend.cached_attachments() else {
+            return;
+        };
+        if records.is_empty() {
+            return;
+        }
+        let restored = self.shared.mutate_mut(|state| {
+            let mut restored = 0usize;
+            for record in records {
+                let session = SessionRef::new(
+                    record.session.host_id.clone(),
+                    record.session.session_id.clone(),
+                );
+                state.attachments.remember_cached(
+                    &session,
+                    &record.cache_key,
+                    crate::app_state::stores::attachments::CachedAttachmentCopy {
+                        local_path: record.local_path,
+                        media_type: record.media_type,
+                        ext: record.ext,
+                        bytes: record.bytes,
+                        sha256: record.sha256,
+                    },
+                );
+                restored += 1;
+            }
+            state.reconcile_attachment_hydration();
+            restored
+        });
+        let _ = restored;
     }
 
     /// Scenario identity for `for_scenario` controllers.
@@ -1456,6 +1517,28 @@ impl AppController {
                 });
                 Ok(())
             }
+            AppAction::EnsureAttachmentCached {
+                session,
+                cache_key,
+                attachment_ref,
+                media_type,
+                name,
+                size,
+                network_tier,
+                manual,
+            } => self.ensure_attachment_cached(
+                &session,
+                &cache_key,
+                &attachment_ref,
+                &media_type,
+                &name,
+                size,
+                network_tier,
+                manual,
+            ),
+            AppAction::CancelQueuedAutoAttachment { session, cache_key } => {
+                self.cancel_queued_auto_attachment(&session, &cache_key)
+            }
             AppAction::LoadRetainedOperations => self.load_retained_operations().await,
             AppAction::RecoverPendingCommand { operation_id } => {
                 self.recover_pending_command(&operation_id).await
@@ -1599,7 +1682,9 @@ impl Shared {
                 Vec::new(),
                 vec![LiveDelta::TransferProgress {
                     session: session.clone(),
-                    attachment_ref: attachment_ref.to_owned(),
+                    // Publish the freshest occurrence handle, which is what the
+                    // shell's transfer lookup keys on, not the stable key.
+                    attachment_ref: transfer.attachment_ref.clone(),
                     received: transfer.received,
                     total: transfer.total,
                     state: transfer.state,

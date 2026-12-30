@@ -93,6 +93,11 @@ pub enum BlockPayload {
         output: Option<String>,
         #[serde(default)]
         questions: Vec<ToolQuestion>,
+        /// Attachment parts this tool result returned, in tool-result order.
+        /// They stay inside the tool row so process screenshots do not leak
+        /// into the main transcript.
+        #[serde(default)]
+        attachments: Vec<ToolAttachment>,
     },
     Notice {
         category: String,
@@ -105,7 +110,40 @@ pub enum BlockPayload {
         size: u64,
         available: bool,
         reference: String,
+        /// Stable Host content key; empty when the Host predates it.
+        #[serde(default)]
+        cache_key: String,
+        /// Intrinsic image width in pixels; zero when unknown.
+        #[serde(default)]
+        width: u32,
+        /// Intrinsic image height in pixels; zero when unknown.
+        #[serde(default)]
+        height: u32,
+        /// Verified local copy Core already holds for this content key. Core
+        /// hydrates it from its own cache before the shell sees the block, so
+        /// an inline image can render on the first frame after a relaunch.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        local_path: Option<String>,
     },
+}
+
+/// One attachment part returned by a tool result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct ToolAttachment {
+    pub media_type: String,
+    pub name: String,
+    pub size: u64,
+    pub available: bool,
+    pub reference: String,
+    #[serde(default)]
+    pub cache_key: String,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_path: Option<String>,
 }
 
 /// One ordered block of a timeline item.

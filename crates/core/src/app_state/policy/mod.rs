@@ -318,6 +318,19 @@ pub(crate) fn committed_block_payload(
                     multi_select: q.multi_select,
                 })
                 .collect();
+            // Tool-result images and files keep their own ordered slot inside
+            // the tool projection. They are process evidence, not transcript
+            // content, so the shell folds them under the tool row.
+            let attachments: Vec<crate::app_state::snapshot::ToolAttachment> = activity
+                .result
+                .iter()
+                .filter_map(|part| match part {
+                    crate::conversation::ToolResultPart::Attachment(attachment) => {
+                        Some(tool_attachment(attachment))
+                    }
+                    crate::conversation::ToolResultPart::Text(_) => None,
+                })
+                .collect();
             // Only ask-tool results carry the structured answers envelope. A
             // result row may have a generic `Tool` name, so coalescing supplies
             // the prompt block's question context when it merges the result.
@@ -372,6 +385,7 @@ pub(crate) fn committed_block_payload(
                 failure_code: activity.failure_code.clone(),
                 output,
                 questions,
+                attachments,
             }
         }
         Content::Notice(notice) => BlockPayload::Notice {
@@ -385,8 +399,30 @@ pub(crate) fn committed_block_payload(
             size: attachment.size,
             available: attachment.available,
             reference: attachment.attachment_ref.clone(),
+            cache_key: attachment.cache_key.clone(),
+            width: attachment.width,
+            height: attachment.height,
+            // Hydrated by the controller from Core's verified local cache.
+            local_path: None,
         },
     })
+}
+
+/// Map one tool-result attachment into the display projection.
+fn tool_attachment(
+    attachment: &crate::conversation::content_block::AttachmentContent,
+) -> crate::app_state::snapshot::ToolAttachment {
+    crate::app_state::snapshot::ToolAttachment {
+        media_type: attachment.media_type.clone(),
+        name: attachment.name.clone(),
+        size: attachment.size,
+        available: attachment.available,
+        reference: attachment.attachment_ref.clone(),
+        cache_key: attachment.cache_key.clone(),
+        width: attachment.width,
+        height: attachment.height,
+        local_path: None,
+    }
 }
 
 pub(crate) fn tool_state(activity: &crate::conversation::ToolActivity) -> ToolRunState {

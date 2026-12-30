@@ -1,87 +1,81 @@
-// Tests for the local filename chosen for a downloaded attachment.
+// Tests for the file-card path of the attachment pipeline.
+//
+// Core owns the download destination, the filename, the verification and the
+// persistent cache; the iOS card only dispatches a manual ensure for the stable
+// content key and resolves the transfer Core reports.
 
 import Foundation
 import Testing
 import WhaleReinMobile
 @testable import WhaleRein
 
-@Suite("Attachment download naming")
+@Suite("Attachment file card download")
 @MainActor
 struct AttachmentDownloadNamingTests {
-    @Test("a path-like Source display name never becomes local directories")
-    func pathLikeDisplayNameDoesNotCreateLocalDirectories() async throws {
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("whalerein-attachment-name-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-
-        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
-        bridge.shellInstanceDirectory = root
-        let session = SessionRef(hostId: "host-local", sessionId: "session-idle")
-        let reference = "att-path"
-        let model = AttachmentThumbnailModel(
+    private func makeModel(
+        bridge: AppStateBridge?,
+        attachmentRef: String = "att-path",
+        cacheKey: String = "cache-key-1"
+    ) -> AttachmentThumbnailModel {
+        AttachmentThumbnailModel(
             bridge: bridge,
-            hostId: session.hostId,
-            sessionId: session.sessionId,
+            hostId: "host-local",
+            sessionId: "session-idle",
             mediaType: "application/pdf",
             name: "reports/2026/q1.pdf",
             size: 5,
             available: true,
-            attachmentRef: reference
+            attachmentRef: attachmentRef,
+            cacheKey: cacheKey
         )
+    }
 
-        await model.download(overwrite: true)
-
-        var transfer: AttachmentTransfer?
-        for _ in 0..<100 {
-            bridge.refresh(.attachments)
-            transfer = bridge.attachmentTransfer(for: session, ref: reference)
-            if transfer?.state == .completed || transfer?.state == .failed {
-                break
-            }
-            try await Task.sleep(for: .milliseconds(10))
+    @Test("a file card dispatches one manual Core ensure for its content key")
+    func fileCardDispatchesManualCoreEnsure() async throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        var dispatched: [AppAction] = []
+        bridge.dispatchInterceptor = { action, _ in
+            dispatched.append(action)
+            return true
         }
-        let finished = try #require(transfer, "the download must reach a terminal transfer state")
-        #expect(finished.state == .completed)
-        let path = try #require(finished.localPath)
-        let staging = try AppStorageLocations.attachmentStagingDirectory(
-            in: root,
-            hostId: session.hostId,
-            sessionId: session.sessionId
-        )
-        let destination = staging.appendingPathComponent(
-            AppStorageLocations.attachmentSlot(for: reference),
-            isDirectory: true
-        )
+        let model = makeModel(bridge: bridge)
+
+        await model.download()
+
+        let action = try #require(dispatched.last)
+        guard case .ensureAttachmentCached(
+            _,
+            let cacheKey,
+            let attachmentRef,
+            let mediaType,
+            let name,
+            let size,
+            _,
+            let manual
+        ) = action else {
+            Issue.record("expected an EnsureAttachmentCached action, got \(action)")
+            return
+        }
+        #expect(cacheKey == "cache-key-1")
+        #expect(attachmentRef == "att-path")
+        #expect(mediaType == "application/pdf")
+        #expect(name == "reports/2026/q1.pdf")
+        #expect(size == 5)
+        #expect(manual, "a file card is an explicit request, never an automatic prefetch")
+        #expect(model.localError == false)
+    }
+
+    @Test("the stable content key addresses the transfer, with the reference as fallback")
+    func stableKeyAddressesTheTransfer() {
+        #expect(makeModel(bridge: nil).transferKey == "cache-key-1")
         #expect(
-            URL(fileURLWithPath: path).deletingLastPathComponent().standardizedFileURL
-                == destination.standardizedFileURL,
-            "a Source display name must stay a filename inside the destination: \(path)"
+            makeModel(bridge: nil, cacheKey: "").transferKey == "att-path",
+            "an old Host without a cache key falls back to the occurrence reference"
         )
-        #expect(!URL(fileURLWithPath: path).lastPathComponent.isEmpty)
     }
 
-    @Test("distinct attachment references cannot share one staging directory")
-    func distinctReferencesGetDistinctStagingDirectories() {
-        let references = [
-            "a-b",
-            "a_b",
-            "a b",
-            String(repeating: "x", count: 80) + "-one",
-            String(repeating: "x", count: 80) + "_two",
-        ]
-        let slots = references.map { AppStorageLocations.attachmentSlot(for: $0) }
-        #expect(Set(slots).count == references.count)
-        #expect(slots.allSatisfy { !$0.isEmpty && $0.count == 64 })
-    }
-
-    @Test("a revoked attachment download start reports the access failure")
-    func revokedAttachmentDownloadReportsAccessFailure() async throws {
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("whalerein-attachment-revoked-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-
+    @Test("a rejected ensure surfaces a retryable local error")
+    func rejectedEnsureSurfacesLocalError() async throws {
         let bridge = try AppStateBridge.fixture("""
         {
           "host_id": "studio-mac",
@@ -90,26 +84,23 @@ struct AttachmentDownloadNamingTests {
           "sessions": []
         }
         """)
-        bridge.shellInstanceDirectory = root
-        let model = AttachmentThumbnailModel(
-            bridge: bridge,
-            hostId: "host-local",
-            sessionId: "session-idle",
-            mediaType: "application/pdf",
-            name: "report.pdf",
-            size: 5,
-            available: true,
-            attachmentRef: "att-revoked"
-        )
-        model.beginDownloadOverride = {
-            try await bridge.dispatch(.refreshShell)
-        }
+        let model = makeModel(bridge: bridge)
 
-        await model.download(overwrite: true)
-        for _ in 0..<100 where bridge.shell?.access != AccessState.revoked {
-            try? await Task.sleep(for: .milliseconds(10))
-        }
+        await model.download()
 
-        #expect(bridge.shell?.access == AccessState.revoked)
+        #expect(model.localError, "a rejected start must not look like a silent success")
+        #expect(model.failureMessage != nil)
+    }
+
+    @Test("a throwing ensure override leaves the card in the failed state")
+    func throwingEnsureOverrideFailsTheCard() async throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        let model = makeModel(bridge: bridge)
+        model.ensureOverride = { throw FfiError.App(AppError(code: .invalidInput, retryable: false)) }
+
+        await model.download()
+
+        #expect(model.localError)
+        #expect(model.failureMessage != nil)
     }
 }

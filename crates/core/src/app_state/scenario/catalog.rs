@@ -223,6 +223,10 @@ pub fn scenario_summaries() -> Vec<ScenarioSummary> {
             description: "Idle session with committed history, approvals and a question batch",
         },
         ScenarioSummary {
+            id: "conversation.inline-images",
+            description: "Committed history with inline images, a gallery and a tool attachment",
+        },
+        ScenarioSummary {
             id: "conversation.running-tools",
             description: "Running session with a live tool activity and steering enabled",
         },
@@ -328,6 +332,40 @@ pub fn scenario_by_id(id: &str) -> Option<Scenario> {
             ],
             vec![approval()],
             vec![question_batch("session-idle")],
+            Vec::new(),
+            None,
+        ),
+        "conversation.inline-images" => (
+            "conversation.inline-images",
+            "Committed history with inline images, a gallery and a tool attachment",
+            vec![session(
+                "session-inline-images",
+                "Inline image gallery",
+                "/work/whalerein",
+                1_700_000_600_000,
+                false,
+            )],
+            Some("session-inline-images"),
+            false,
+            vec![
+                inline_image_message(
+                    "m1",
+                    crate::conversation::MessageRole::User,
+                    "Here are the two failing screenshots.",
+                    &["att-inline-1", "att-inline-2"],
+                    1_700_000_000_000,
+                ),
+                inline_image_message(
+                    "m2",
+                    crate::conversation::MessageRole::Assistant,
+                    "The single run capture is attached.",
+                    &["att-inline-3"],
+                    1_700_000_001_000,
+                ),
+                tool_attachment_message("m3", 1_700_000_002_000),
+            ],
+            Vec::new(),
+            Vec::new(),
             Vec::new(),
             None,
         ),
@@ -683,6 +721,7 @@ pub fn scenario_by_id(id: &str) -> Option<Scenario> {
         active_session: active.map(str::to_owned),
         retained_operations: RetainedOperations::default(),
         attachment_descriptors: HashMap::new(),
+        materialize_attachments: id == "conversation.inline-images",
     })
 }
 
@@ -775,4 +814,109 @@ pub(super) fn event_payload(session: &SessionKey, payload: SessionEventPayload) 
         preview_range: None,
         payload,
     }
+}
+
+/// One message whose blocks are an intro text plus image attachments.
+pub(crate) fn inline_image_message(
+    id: &str,
+    role: crate::conversation::MessageRole,
+    text: &str,
+    references: &[&str],
+    at: i64,
+) -> ConversationMessage {
+    let mut blocks = vec![crate::conversation::ContentBlock {
+        block_id: format!("{id}-text"),
+        content: Some(crate::conversation::content_block::Content::Text(
+            crate::conversation::content_block::TextContent {
+                text: text.to_owned(),
+            },
+        )),
+    }];
+    for (index, reference) in references.iter().enumerate() {
+        blocks.push(scenario_image_block(index, reference));
+    }
+    ConversationMessage {
+        message_id: id.to_owned(),
+        role,
+        blocks,
+        authored_at_unix_ms: at,
+        delivery_id: None,
+    }
+}
+
+/// One deterministic image attachment block shared by the Debug UI fixture.
+pub(crate) fn scenario_image_block(
+    index: usize,
+    reference: &str,
+) -> crate::conversation::ContentBlock {
+    crate::conversation::ContentBlock {
+        block_id: format!("attachment-{index}"),
+        content: Some(crate::conversation::content_block::Content::Attachment(
+            crate::conversation::content_block::AttachmentContent {
+                media_type: "image/png".to_owned(),
+                name: format!("run-{index}.png"),
+                size: 81,
+                available: true,
+                attachment_ref: (*reference).to_owned(),
+                cache_key: format!("cache-{reference}"),
+                width: 8,
+                height: 8,
+            },
+        )),
+    }
+}
+
+/// One tool result that carries an image attachment, for the folded tool strip.
+pub(crate) fn tool_attachment_message(id: &str, at: i64) -> ConversationMessage {
+    use crate::conversation::{
+        content_block, MessageRole, ToolActivity, ToolActivityId, ToolOutcome, ToolResultPart,
+        ToolStage, ToolState,
+    };
+    ConversationMessage {
+        message_id: id.to_owned(),
+        role: MessageRole::Tool,
+        blocks: vec![crate::conversation::ContentBlock {
+            block_id: "tool-1".to_owned(),
+            content: Some(content_block::Content::ToolActivity(ToolActivity {
+                id: ToolActivityId {
+                    call_id: "call-inline".to_owned(),
+                },
+                name: "read_image".to_owned(),
+                summary: Some("read run capture".to_owned()),
+                order: 1,
+                state: ToolState::Succeeded,
+                stages: vec![ToolStage::Settlement],
+                progress: None,
+                failure_code: None,
+                result: vec![ToolResultPart::Attachment(
+                    content_block::AttachmentContent {
+                        media_type: "image/png".to_owned(),
+                        name: "tool-run.png".to_owned(),
+                        size: 81,
+                        available: true,
+                        attachment_ref: "att-inline-tool".to_owned(),
+                        cache_key: "cache-att-inline-tool".to_owned(),
+                        width: 8,
+                        height: 8,
+                    },
+                )],
+                outcome: ToolOutcome::Succeeded,
+                attempt: None,
+                call_missing: false,
+                questions: Vec::new(),
+            })),
+        }],
+        authored_at_unix_ms: at,
+        delivery_id: None,
+    }
+}
+
+/// Deterministic 8x8 PNG written by the Debug inline-image fixture only.
+pub(crate) fn scenario_png_bytes() -> &'static [u8] {
+    &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 8, 0, 0, 0, 8, 8, 2,
+        0, 0, 0, 75, 109, 41, 220, 0, 0, 0, 24, 73, 68, 65, 84, 120, 156, 99, 112, 56, 114, 4, 43,
+        98, 160, 135, 68, 92, 204, 51, 172, 136, 116, 9, 0, 221, 77, 110, 65, 215, 54, 148, 125, 0,
+        0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ]
 }

@@ -1458,6 +1458,84 @@ mod tests {
         }
     }
 
+    #[test]
+    fn attachment_snapshot_json_carries_the_stable_cache_identity() {
+        use whalerein_core::app_state::{
+            AttachmentTransfer, AttachmentsSnapshot, BlockPayload, ConversationSnapshot, ItemRole,
+            SessionRef, StoreSnapshot, TimelineBlock, TimelineItem, TransferDirection,
+            TransferOrigin, TransferState,
+        };
+        let session = SessionRef::new("host-json", "session-json");
+        let transfer = AttachmentTransfer {
+            attachment_ref: "ref-json".into(),
+            cache_key: "a".repeat(64),
+            origin: TransferOrigin::Auto,
+            session: session.clone(),
+            direction: TransferDirection::Download,
+            name: "shot.png".into(),
+            media_type: "image/png".into(),
+            state: TransferState::Completed,
+            received: 42,
+            total: 42,
+            local_path: Some("/cache/aaaa.png".into()),
+            verified: true,
+            result: None,
+            error: None,
+            export: None,
+            generation: 3,
+        };
+        let payload = snapshot_data(&StoreSnapshot::Attachments(AttachmentsSnapshot {
+            revision: 4,
+            transfers: vec![transfer],
+            descriptors: Vec::new(),
+        }));
+        let transfer = &payload["snapshot"]["state"]["transfers"][0];
+        assert_eq!(transfer["cache_key"], "a".repeat(64));
+        assert_eq!(transfer["origin"], "auto");
+        assert_eq!(transfer["local_path"], "/cache/aaaa.png");
+        assert_eq!(transfer["state"], "completed");
+
+        // A cached conversation block projects the same identity, plus the
+        // intrinsic pixel size the inline renderer needs to lock its frame.
+        let block = TimelineBlock {
+            block_id: "attachment-0".into(),
+            streaming: false,
+            payload: BlockPayload::Attachment {
+                media_type: "image/png".into(),
+                name: "shot.png".into(),
+                size: 42,
+                available: true,
+                reference: "ref-json".into(),
+                cache_key: "b".repeat(64),
+                width: 300,
+                height: 200,
+                local_path: Some("/cache/bbbb.png".into()),
+            },
+        };
+        let item = TimelineItem {
+            item_id: "m1".into(),
+            role: ItemRole::Assistant,
+            state: ItemState::Committed,
+            blocks: vec![block],
+            authored_at_unix_ms: 1,
+            attempt_id: None,
+            client_id: None,
+            operation_id: None,
+            turn_duration_ms: None,
+            is_work_only: false,
+        };
+        let conversation = ConversationSnapshot {
+            timeline: vec![item],
+            ..ConversationSnapshot::default()
+        };
+        let payload = snapshot_data(&StoreSnapshot::Conversation(conversation));
+        let block = &payload["snapshot"]["state"]["timeline"][0]["blocks"][0]["payload"];
+        assert_eq!(block["cache_key"], "b".repeat(64));
+        assert_eq!(block["width"], 300);
+        assert_eq!(block["height"], 200);
+        assert_eq!(block["local_path"], "/cache/bbbb.png");
+    }
+
     #[tokio::test]
     async fn a_live_controller_reads_an_unpaired_core() {
         let dir = tempfile::tempdir().expect("temp dir");

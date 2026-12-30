@@ -179,11 +179,53 @@ content is never dropped.
 `Platform/Imaging/ImagePipeline.swift` is the only code allowed to decode an
 image file. It downsamples through ImageIO to the requested display size,
 decodes off the main thread, shares one in-flight decode per file and size,
-and bounds the cache by decoded bytes. Views render `AttachmentThumbnail`,
-which asks the pipeline for a bitmap and keeps a placeholder until it arrives.
-The `image-io-boundary` architecture-gate rule rejects direct
-`UIImage(contentsOfFile:)`, `UIImage(data:)`, `CGImageSource*` or `AsyncImage`
-use anywhere else, so a full-resolution decode cannot return to a cell body.
+and bounds the cache by decoded bytes (48 MiB across thumbnails, inline images
+and the viewer). `cachedImage(at:fitting:scale:)` is a memory-only synchronous
+lookup with zero disk I/O, so a cached attachment paints its first frame
+immediately instead of flashing a placeholder, and `fullImage(at:maxPixel:)`
+feeds the viewer with a hard pixel cap under the same single-flight, purge
+generation and memory-warning fencing. Views render `AttachmentThumbnail` or an
+inline image; they never decode. The `image-io-boundary` architecture-gate
+rule rejects direct `UIImage(contentsOfFile:)`, `UIImage(data:)`,
+`CGImageSource*` or `AsyncImage` use anywhere else, so a full-resolution decode
+cannot return to a cell body.
+
+Attachment bytes themselves are Core's: the runtime computes
+`Library/Caches/WhaleRein/<instance>/attachments` in
+`Domain/AppStorageLocations`, creates it with `FileProtectionType.complete` and
+hands that absolute, purgeable directory to `MobileAppController.open` once per
+launch. Core owns every file in it, the `attachment_cache` metadata rows, the
+200 MiB LRU and the self-heal of reclaimed files, and it hydrates the verified
+local path into the attachment blocks of the conversation snapshot. The shell
+also sweeps that directory on identity exit and prunes directories of instances
+the configuration document no longer lists. `NetworkTierMonitor` maps
+`NWPathMonitor` to the two Core tiers (Wi-Fi/unmetered and
+cellular/low-data/expensive); Core alone owns the byte thresholds and the
+queue.
+
+Conversation rows render images in original block order through
+`Presentation/MessageDisplaySegment` (consecutive bitmap blocks become a gallery
+segment), `Views/InlineImageAttachmentView` (fixed frame locked before decode,
+progress, manual-download capsule, retry and unavailable placeholders) and
+`Views/InlineImageGalleryView` (2, 3 and 4+ grids with a `+N` overlay). A tap
+opens the native `Views/ImageLightboxView` full-screen pager, which supports
+pinch/ double-tap zoom, drag-down dismissal, saving to Photos through the
+add-only `NSPhotoLibraryAddUsageDescription` and sharing the verified local
+file. Tool-result images stay folded inside the tool row and render in
+`Views/ToolAttachmentStripView` when the row is expanded. Attachment values are
+never captured in `@State`: every row reads the current block payload and
+addresses Core transfers by stable `cache_key`, so a refreshed history handle
+cannot leave a stale `attachmentRef` behind. A rejected ensure (host gone, or a
+client without a cache directory) falls back to a retry capsule instead of a
+permanent loading ring. Inline Markdown image spans with an http(s) reference
+stay tappable links even inside lists, quotes and headings; non-http references
+are inert alt text. File (non-bitmap) attachments are explicit, manual Core
+requests too: the compact card asks Core to cache the content key and opens the
+verified local path in QuickLook/`AttachmentPreviewSheet` (no shell-side staging
+directory). `WhaleReinUITests/AttachmentInteractionUITests` drives this path
+against the Debug `conversation.inline-images` scenario, whose fixture downloads
+materialize deterministic PNG bytes so the real ensure, hydrate and viewer
+gestures run without a Host.
 
 ## App shell
 

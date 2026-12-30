@@ -87,19 +87,39 @@ enum InlineTextBuilder {
                 text = text + run.text
                 if let link = run.link { links.append(link) }
                 lastCharacter = latex.last ?? lastCharacter
-            case .image(let alt, _):
-                // Remote images are never fetched; the alt text is the whole
-                // rendering contract for an image span.
+            case .image(let alt, let url):
+                // Remote images are never fetched; inside a text run the alt
+                // text carries a quiet photo marker so the reference reads as
+                // an image instead of an unexplained italic phrase. An explicit
+                // allowed outer link wins (the IR owns the scheme allow-list);
+                // otherwise the image's own http(s) reference stays tappable
+                // even inside lists, quotes and headings, where the block-level
+                // image chip cannot apply.
                 let altText = alt.isEmpty ? configuration.copy.image : alt
-                let run = styledRun(
-                    altText,
-                    span: span,
-                    theme: theme,
-                    inlineCode: false,
-                    font: theme.imagePlaceholderFont
-                )
-                text = text + styled(run.text, style: span.style)
-                if let link = run.link { links.append(link) }
+                let target = allowedLinkURL(for: span)
+                    ?? (span.link == nil ? Self.externalImageURL(url) : nil)
+                if let target {
+                    var attributed = AttributedString(altText)
+                    attributed.font = theme.imagePlaceholderFont
+                    attributed.foregroundColor = theme.linkColor
+                    attributed.link = target
+                    text = text
+                        + Text(Image(systemName: "photo")).font(theme.imagePlaceholderFont)
+                        + Text(verbatim: " ")
+                        + Text(attributed)
+                    links.append(StreamMarkdownInlineLink(text: altText, url: target))
+                } else {
+                    text = text
+                        + Text(Image(systemName: "photo")).font(theme.imagePlaceholderFont)
+                        + Text(verbatim: " ")
+                        + styledRun(
+                            altText,
+                            span: span,
+                            theme: theme,
+                            inlineCode: false,
+                            font: theme.imagePlaceholderFont
+                        ).text
+                }
                 accessible += altText
                 lastCharacter = altText.last ?? lastCharacter
             case .footnoteRef(let label):
@@ -162,6 +182,18 @@ enum InlineTextBuilder {
             font: theme.inlineMathFallbackFont
         )
         return (styled(run.text, style: span.style), run.link)
+    }
+
+    /// An image reference is actionable only for http(s): a Host path or a
+    /// relative reference cannot be opened by the client.
+    static func externalImageURL(_ url: String) -> URL? {
+        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let parsed = URL(string: trimmed),
+              let scheme = parsed.scheme?.lowercased(),
+              scheme == "http" || scheme == "https"
+        else { return nil }
+        return parsed
     }
 
     private static func allowedLinkURL(for span: MarkdownInlineSpan) -> URL? {

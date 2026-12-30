@@ -12,6 +12,7 @@
 // from a plain view instantiation; they are listed as gaps in the bucket report.
 
 import SwiftUI
+import WhaleReinMobile
 import XCTest
 
 @testable import WhaleRein
@@ -270,6 +271,68 @@ final class RichContentArticleSnapshots: XCTestCase {
     }
 }
 
+// MARK: - Full-screen image viewer
+
+@MainActor
+final class RichContentImageLightboxSnapshots: XCTestCase {
+    func test_singleImage() async throws {
+        let url = try InlineImageFixtures.imageURL("lightbox-single")
+        await InlineImageFixtures.prewarmAnyScale([(url, 300)])
+        assertSnapshotView(
+            ImageLightboxFixtures.surface([url]),
+            bucket: .richContent,
+            kind: .screen,
+            component: "image-lightbox",
+            state: "single-image",
+            canvas: ImageLightboxFixtures.canvas,
+            settle: .async(seconds: 0.6)
+        )
+    }
+
+    func test_pagedSecondImage() async throws {
+        let first = try InlineImageFixtures.imageURL("lightbox-page-1")
+        let second = try InlineImageFixtures.imageURL("lightbox-page-2")
+        await InlineImageFixtures.prewarmAnyScale([(first, 300), (second, 300)])
+        assertSnapshotView(
+            ImageLightboxFixtures.surface([first, second], initialIndex: 1),
+            bucket: .richContent,
+            kind: .screen,
+            component: "image-lightbox",
+            state: "paged-second",
+            canvas: ImageLightboxFixtures.canvas,
+            settle: .async(seconds: 0.6)
+        )
+    }
+}
+
+// MARK: - Markdown image references: chips instead of silent fetches
+
+@MainActor
+final class RichContentMarkdownImageSnapshots: XCTestCase {
+    func test_imageReferenceChips() {
+        assertSnapshotView(
+            RichContentFixtures.markdownSurface(RichContentFixtures.imageReferences),
+            bucket: .richContent,
+            kind: .component,
+            component: "stream-markdown-image-chips",
+            state: "external-local-relative",
+            canvas: RichContentFixtures.imageChipsCanvas
+        )
+    }
+
+    func test_imageReferenceChips_dark() {
+        assertSnapshotView(
+            RichContentFixtures.markdownSurface(RichContentFixtures.imageReferences),
+            bucket: .richContent,
+            kind: .component,
+            component: "stream-markdown-image-chips",
+            state: "external-local-relative",
+            variant: .dark,
+            canvas: RichContentFixtures.imageChipsCanvas
+        )
+    }
+}
+
 // MARK: - Attachments: card and preview sheet
 
 @MainActor
@@ -386,6 +449,256 @@ final class RichContentAttachmentSnapshots: XCTestCase {
             bucket: .richContent,
             component: "attachment-preview-sheet",
             state: "unavailable",
+            settle: .async(seconds: 0.3)
+        )
+    }
+}
+
+// MARK: - Inline images inside message rows
+
+@MainActor
+final class RichContentInlineImageSnapshots: XCTestCase {
+    private let singleCanvas = CGSize(width: 393, height: 232)
+    private let galleryTwoCanvas = CGSize(width: 393, height: 192)
+    private let galleryThreeCanvas = CGSize(width: 393, height: 252)
+    private let galleryOverflowCanvas = CGSize(width: 393, height: 272)
+    private let userBubbleCanvas = CGSize(width: 393, height: 330)
+
+    private func loadedAttachment(reference: String) throws -> (InlineImageAttachment, URL) {
+        let url = try InlineImageFixtures.imageURL(reference)
+        let attachment = InlineImageFixtures.attachment(
+            reference: reference,
+            localPath: url.path
+        )
+        return (attachment, url)
+    }
+
+    func test_loadedSingleImage() async throws {
+        let (attachment, url) = try loadedAttachment(reference: "inline-loaded")
+        await InlineImageFixtures.prewarmAnyScale([(url, 300)])
+        assertSnapshotView(
+            InlineImageFixtures.inlineSurface(
+                state: .loaded(url),
+                attachment: attachment
+            ),
+            bucket: .richContent,
+            kind: .component,
+            component: "inline-image",
+            state: "loaded",
+            canvas: singleCanvas,
+            settle: .async(seconds: 0.3)
+        )
+    }
+
+    func test_loadedSingleImage_dark() async throws {
+        let (attachment, url) = try loadedAttachment(reference: "inline-loaded-dark")
+        await InlineImageFixtures.prewarmAnyScale([(url, 300)])
+        assertSnapshotView(
+            InlineImageFixtures.inlineSurface(
+                state: .loaded(url),
+                attachment: attachment
+            ),
+            bucket: .richContent,
+            kind: .component,
+            component: "inline-image",
+            state: "loaded",
+            variant: .dark,
+            canvas: singleCanvas,
+            settle: .async(seconds: 0.3)
+        )
+    }
+
+    func test_loadingPlaceholder() {
+        let attachment = InlineImageFixtures.attachment(reference: "inline-loading")
+        assertSnapshotView(
+            InlineImageFixtures.inlineSurface(
+                state: .downloading(progress: 0.4),
+                attachment: attachment
+            ),
+            bucket: .richContent,
+            kind: .component,
+            component: "inline-image",
+            state: "loading",
+            canvas: singleCanvas
+        )
+    }
+
+    func test_needsManualDownloadCapsule() {
+        let attachment = InlineImageFixtures.attachment(reference: "inline-manual")
+        assertSnapshotView(
+            InlineImageFixtures.inlineSurface(
+                state: .needsManualDownload(size: 2_400_000),
+                attachment: attachment
+            ),
+            bucket: .richContent,
+            kind: .component,
+            component: "inline-image",
+            state: "needs-manual",
+            canvas: singleCanvas
+        )
+    }
+
+    func test_failedRetryCapsule() {
+        let attachment = InlineImageFixtures.attachment(reference: "inline-failed")
+        assertSnapshotView(
+            InlineImageFixtures.inlineSurface(state: .failed, attachment: attachment),
+            bucket: .richContent,
+            kind: .component,
+            component: "inline-image",
+            state: "failed",
+            canvas: singleCanvas
+        )
+    }
+
+    func test_unavailablePlaceholder() {
+        let attachment = InlineImageFixtures.attachment(
+            reference: "inline-unavailable",
+            available: false
+        )
+        assertSnapshotView(
+            InlineImageFixtures.inlineSurface(state: .unavailable, attachment: attachment),
+            bucket: .richContent,
+            kind: .component,
+            component: "inline-image",
+            state: "unavailable",
+            canvas: singleCanvas
+        )
+    }
+
+    func test_userBubbleWithImage() async throws {
+        let url = try InlineImageFixtures.imageURL("user-bubble-inline")
+        await InlineImageFixtures.prewarmAnyScale([(url, 300)])
+        let bridge = try ConversationFixtures.makeBridge()
+        assertSnapshotView(
+            InlineImageFixtures.userBubbleSurface(imageURL: url, bridge: bridge),
+            bucket: .richContent,
+            kind: .component,
+            component: "inline-image",
+            state: "user-bubble",
+            canvas: userBubbleCanvas,
+            settle: .async(seconds: 0.3)
+        )
+    }
+
+    // MARK: - Galleries
+
+    private func galleryPayloads(_ references: [String]) throws -> (payloads: [BlockPayload], fittings: [(URL, CGFloat)]) {
+        var payloads: [BlockPayload] = []
+        var urls: [(String, URL)] = []
+        for reference in references {
+            let url = try InlineImageFixtures.imageURL(reference)
+            payloads.append(InlineImageFixtures.payload(reference: reference, localPath: url.path))
+            urls.append((reference, url))
+        }
+        let frames = InlineImageGalleryLayout.cellFrames(count: references.count)
+        let fittings = zip(urls, frames).map { entry, frame in (entry.1, frame.width) }
+        return (payloads, fittings)
+    }
+
+    func test_galleryTwo() async throws {
+        let made = try galleryPayloads(["gallery-two-a", "gallery-two-b"])
+        await InlineImageFixtures.prewarmAnyScale(made.fittings)
+        let bridge = try ConversationFixtures.makeBridge()
+        assertSnapshotView(
+            InlineImageFixtures.gallerySurface(payloads: made.payloads, bridge: bridge),
+            bucket: .richContent,
+            kind: .component,
+            component: "inline-image-gallery",
+            state: "two",
+            canvas: galleryTwoCanvas,
+            settle: .async(seconds: 0.3)
+        )
+    }
+
+    func test_galleryTwo_dark() async throws {
+        let made = try galleryPayloads(["gallery-two-dark-a", "gallery-two-dark-b"])
+        await InlineImageFixtures.prewarmAnyScale(made.fittings)
+        let bridge = try ConversationFixtures.makeBridge()
+        assertSnapshotView(
+            InlineImageFixtures.gallerySurface(payloads: made.payloads, bridge: bridge),
+            bucket: .richContent,
+            kind: .component,
+            component: "inline-image-gallery",
+            state: "two",
+            variant: .dark,
+            canvas: galleryTwoCanvas,
+            settle: .async(seconds: 0.3)
+        )
+    }
+
+    func test_galleryThree() async throws {
+        let made = try galleryPayloads(["gallery-three-a", "gallery-three-b", "gallery-three-c"])
+        await InlineImageFixtures.prewarmAnyScale(made.fittings)
+        let bridge = try ConversationFixtures.makeBridge()
+        assertSnapshotView(
+            InlineImageFixtures.gallerySurface(payloads: made.payloads, bridge: bridge),
+            bucket: .richContent,
+            kind: .component,
+            component: "inline-image-gallery",
+            state: "three",
+            canvas: galleryThreeCanvas,
+            settle: .async(seconds: 0.3)
+        )
+    }
+
+    func test_galleryOverflow() async throws {
+        let made = try galleryPayloads([
+            "gallery-many-a", "gallery-many-b", "gallery-many-c",
+            "gallery-many-d", "gallery-many-e",
+        ])
+        await InlineImageFixtures.prewarmAnyScale(made.fittings)
+        let bridge = try ConversationFixtures.makeBridge()
+        assertSnapshotView(
+            InlineImageFixtures.gallerySurface(payloads: made.payloads, bridge: bridge),
+            bucket: .richContent,
+            kind: .component,
+            component: "inline-image-gallery",
+            state: "overflow",
+            canvas: galleryOverflowCanvas,
+            settle: .async(seconds: 0.3)
+        )
+    }
+}
+
+// MARK: - Tool-result attachments inside expanded tool details
+
+@MainActor
+final class RichContentToolAttachmentSnapshots: XCTestCase {
+    private let canvas = CGSize(width: 393, height: 260)
+
+    func test_toolResultAttachments() async throws {
+        let imageURL = try InlineImageFixtures.imageURL("tool-attachment-image")
+        _ = try InlineImageFixtures.fileURL("trace.pdf")
+        await InlineImageFixtures.prewarmAnyScale([(imageURL, 48)])
+        assertSnapshotView(
+            InlineImageFixtures.toolAttachmentsSurface(
+                imageURL: imageURL,
+                fileURL: try InlineImageFixtures.fileURL("trace.pdf")
+            ),
+            bucket: .richContent,
+            kind: .component,
+            component: "tool-result-attachments",
+            state: "expanded",
+            canvas: canvas,
+            settle: .async(seconds: 0.3)
+        )
+    }
+
+    func test_toolResultAttachments_dark() async throws {
+        let imageURL = try InlineImageFixtures.imageURL("tool-attachment-image-dark")
+        _ = try InlineImageFixtures.fileURL("trace.pdf")
+        await InlineImageFixtures.prewarmAnyScale([(imageURL, 48)])
+        assertSnapshotView(
+            InlineImageFixtures.toolAttachmentsSurface(
+                imageURL: imageURL,
+                fileURL: try InlineImageFixtures.fileURL("trace.pdf")
+            ),
+            bucket: .richContent,
+            kind: .component,
+            component: "tool-result-attachments",
+            state: "expanded",
+            variant: .dark,
+            canvas: canvas,
             settle: .async(seconds: 0.3)
         )
     }

@@ -81,7 +81,8 @@ struct TranscriptDisplayBuilderTests {
                 progress: nil,
                 failureCode: nil,
                 output: nil,
-                questions: []
+                questions: [],
+                attachments: []
             )
         )
     }

@@ -3787,6 +3787,18 @@
                 "attachment_ref": {
                   "type": "string",
                   "id": 5
+                },
+                "cache_key": {
+                  "type": "string",
+                  "id": 6
+                },
+                "width": {
+                  "type": "uint32",
+                  "id": 7
+                },
+                "height": {
+                  "type": "uint32",
+                  "id": 8
                 }
               }
             },

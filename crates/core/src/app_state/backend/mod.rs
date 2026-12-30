@@ -216,6 +216,23 @@ pub struct AttachmentDescriptor {
     pub available: bool,
 }
 
+/// One verified attachment copy held in Core's own recoverable cache.
+///
+/// Only digests, a media type, an extension and a local filename cross this
+/// boundary; the Host's display name is never persisted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedAttachment {
+    pub session: SessionKey,
+    pub cache_key: String,
+    pub media_type: String,
+    pub ext: String,
+    pub bytes: u64,
+    pub sha256: String,
+    /// Absolute local path of the verified copy.
+    pub local_path: String,
+    pub last_accessed_unix_ms: i64,
+}
+
 /// One journaled operation the shell can list and recover.
 ///
 /// `kind` is one of `send`, `control` or `pairing`; `status` is the shared
@@ -828,6 +845,48 @@ pub trait CoreBackend: Send + Sync + 'static {
         _reference: &str,
     ) -> BoxFuture<'_, CoreResult<AttachmentDescriptor>> {
         Box::pin(async { Err(crate::api::CoreError::Unsupported) })
+    }
+
+    /// Directory Core owns for verified attachment copies, when configured.
+    ///
+    /// A backend without one degrades to in-memory transfer state: nothing is
+    /// persisted and automatic downloads stay disabled.
+    fn attachment_cache_dir(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+
+    /// Verified copies Core currently holds that still exist on disk.
+    ///
+    /// Missing files are the self-heal case: the backend drops their index rows
+    /// before returning, so the shell sees an idle occurrence instead of a
+    /// broken local path.
+    fn cached_attachments(&self) -> CoreResult<Vec<CachedAttachment>> {
+        Ok(Vec::new())
+    }
+
+    /// Record one freshly committed copy and enforce the cache budget.
+    fn record_cached_attachment(&self, _record: &CachedAttachment) -> CoreResult<()> {
+        Ok(())
+    }
+
+    /// Mark one cached copy as just used so the LRU honors the current view.
+    fn touch_cached_attachment(&self, _key: &SessionKey, _cache_key: &str) -> CoreResult<()> {
+        Ok(())
+    }
+
+    /// Forget one cached copy after its file disappeared or was rejected.
+    fn forget_cached_attachment(&self, _key: &SessionKey, _cache_key: &str) -> CoreResult<()> {
+        Ok(())
+    }
+
+    /// Drop every cached copy for Hosts that are no longer signed in.
+    fn clear_cached_attachments_for_hosts(&self, _hosts: &[String]) -> CoreResult<()> {
+        Ok(())
+    }
+
+    /// Drop every cached attachment copy (identity reset / forget device).
+    fn clear_cached_attachments(&self) -> CoreResult<()> {
+        Ok(())
     }
 
     /// List every retained send and pending control/pairing operation.

@@ -614,6 +614,35 @@ fn notice_labels_cover_every_category_and_state() {
 }
 
 #[test]
+fn attachment_lines_include_known_intrinsic_pixel_size() {
+    use content_block::AttachmentContent;
+    let attachment = AttachmentContent {
+        media_type: "image/png".to_owned(),
+        name: "run.png".to_owned(),
+        size: 81,
+        available: true,
+        attachment_ref: "ref-pixels".to_owned(),
+        cache_key: "cache-pixels".to_owned(),
+        width: 1200,
+        height: 800,
+    };
+    assert_eq!(
+        render_attachment(&attachment),
+        "[attachment run.png (image/png, 81 bytes, 1200x800)]"
+    );
+    let unknown = AttachmentContent {
+        width: 0,
+        height: 0,
+        ..attachment
+    };
+    assert_eq!(
+        render_attachment(&unknown),
+        "[attachment run.png (image/png, 81 bytes)]",
+        "unknown dimensions must not print a zero size"
+    );
+}
+
+#[test]
 fn tool_activity_renders_call_gaps_progress_failures_and_attachment_results() {
     use content_block::{AttachmentContent, Content};
     use whalerein_core::conversation::{
@@ -639,6 +668,9 @@ fn tool_activity_renders_call_gaps_progress_failures_and_attachment_results() {
                 size: 12,
                 available: false,
                 attachment_ref: "ref-1".into(),
+                cache_key: String::new(),
+                width: 0,
+                height: 0,
             }),
         ],
         outcome: ToolOutcome::Failed,
@@ -674,6 +706,9 @@ fn tool_activity_renders_call_gaps_progress_failures_and_attachment_results() {
             size: 12,
             available: true,
             attachment_ref: "ref-1".into(),
+            cache_key: String::new(),
+            width: 0,
+            height: 0,
         }),
     ];
     let mut message = message;
@@ -1160,6 +1195,9 @@ fn history_page_and_message_output_list_every_attachment_row() {
         size: 12,
         available: true,
         attachment_ref: "ref-1".into(),
+        cache_key: String::new(),
+        width: 0,
+        height: 0,
     };
     let unavailable = AttachmentContent {
         available: false,

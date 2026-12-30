@@ -29,7 +29,10 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import com.whalerein.android.R
+import com.whalerein.android.state.attachments.CachedAttachment
 import com.whalerein.android.state.conversation.MessageBlockKind
+import com.whalerein.android.state.conversation.MessageSegment
+import com.whalerein.android.state.conversation.MessageSegments
 import com.whalerein.android.state.conversation.RenderedAttachment
 import com.whalerein.android.state.conversation.RenderedBlock
 import com.whalerein.android.state.conversation.RenderedMessageItem
@@ -51,6 +54,8 @@ fun MessageContent(
     onToggleTool: (String) -> Unit,
     onSaveAttachment: (String) -> Unit = {},
     modifier: Modifier = Modifier,
+    attachmentTransfers: Map<String, CachedAttachment> = emptyMap(),
+    attachmentActions: AttachmentActions = AttachmentActions(),
 ) {
     // The Rust Markdown engine builds its language registry on first use (seconds
     // in debug). Warm it off the main thread as soon as a transcript is shown so
@@ -59,12 +64,21 @@ fun MessageContent(
     // idempotent and safe to race.
     LaunchedEffect(Unit) { RustMarkdownParser.warmUp() }
     when (item) {
-        is RenderedMessageItem -> RenderedMessage(item, onSaveAttachment, modifier)
+        is RenderedMessageItem -> RenderedMessage(
+            item = item,
+            onSaveAttachment = onSaveAttachment,
+            attachmentTransfers = attachmentTransfers,
+            attachmentActions = attachmentActions,
+            modifier = modifier,
+        )
         is RenderedPreviewItem -> RenderedPreview(item, modifier)
         is RenderedToolItem -> ToolCard(
             item = item,
             expanded = item.callId in expandedToolCalls,
             onToggle = { onToggleTool(item.callId) },
+            onSaveAttachment = onSaveAttachment,
+            attachmentTransfers = attachmentTransfers,
+            attachmentActions = attachmentActions,
             modifier = modifier,
         )
     }
@@ -74,8 +88,13 @@ fun MessageContent(
 fun RenderedMessage(
     item: RenderedMessageItem,
     onSaveAttachment: (String) -> Unit = {},
+    attachmentTransfers: Map<String, CachedAttachment> = emptyMap(),
+    attachmentActions: AttachmentActions = AttachmentActions(),
     modifier: Modifier = Modifier,
 ) {
+    // Authored block order is preserved; only consecutive image attachments
+    // merge into one gallery segment.
+    val segments = remember(item.blocks) { MessageSegments.group(item.blocks) }
     Column(
         modifier = modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -85,9 +104,19 @@ fun RenderedMessage(
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.primary,
         )
-        item.blocks.forEach { block ->
-            if (block.visible) {
-                BlockContent(block, onSaveAttachment)
+        segments.forEach { segment ->
+            when (segment) {
+                is MessageSegment.Block -> BlockContent(
+                    block = segment.block,
+                    onSaveAttachment = onSaveAttachment,
+                    attachmentTransfers = attachmentTransfers,
+                    attachmentActions = attachmentActions,
+                )
+                is MessageSegment.ImageGallery -> AttachmentGalleryView(
+                    images = segment.images,
+                    transfers = attachmentTransfers,
+                    actions = attachmentActions,
+                )
             }
         }
     }
@@ -124,6 +153,8 @@ fun BlockContent(
     onSaveAttachment: (String) -> Unit = {},
     modifier: Modifier = Modifier,
     isStreaming: Boolean = false,
+    attachmentTransfers: Map<String, CachedAttachment> = emptyMap(),
+    attachmentActions: AttachmentActions = AttachmentActions(),
 ) {
     when (block.kind) {
         MessageBlockKind.Code -> CodeBlock(block, modifier)
@@ -132,16 +163,35 @@ fun BlockContent(
             modifier = modifier,
         )
 
-        MessageBlockKind.Attachment -> AttachmentRow(
-            attachment = requireNotNull(block.attachment),
-            onSave = onSaveAttachment,
+        MessageBlockKind.Attachment -> {
+            val attachment = requireNotNull(block.attachment)
+            if (attachment.isImage) {
+                InlineAttachmentImage(
+                    attachment = attachment,
+                    transfer = attachmentTransfers[attachment.transferKey],
+                    actions = attachmentActions,
+                    modifier = modifier,
+                )
+            } else {
+                AttachmentRow(
+                    attachment = attachment,
+                    onSave = { onSaveAttachment(attachment.attachmentId) },
+                    modifier = modifier,
+                )
+            }
+        }
+
+        MessageBlockKind.Tool -> ToolResultBlock(
+            block = block,
+            onSaveAttachment = onSaveAttachment,
+            attachmentTransfers = attachmentTransfers,
+            attachmentActions = attachmentActions,
             modifier = modifier,
         )
 
         MessageBlockKind.Unknown -> UnknownBlock(block, modifier)
         MessageBlockKind.Text,
         MessageBlockKind.Reasoning,
-        MessageBlockKind.Tool,
         -> MarkdownBlock(block, modifier, isStreaming = isStreaming)
     }
 }
@@ -348,6 +398,9 @@ fun ToolCard(
     expanded: Boolean,
     onToggle: () -> Unit,
     modifier: Modifier = Modifier,
+    onSaveAttachment: (String) -> Unit = {},
+    attachmentTransfers: Map<String, CachedAttachment> = emptyMap(),
+    attachmentActions: AttachmentActions = AttachmentActions(),
 ) {
     Card(modifier = modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
         Column(
@@ -365,6 +418,19 @@ fun ToolCard(
                     fontFamily = FontFamily.Monospace,
                 )
             }
+            if (expanded && item.attachments.isNotEmpty()) {
+                Text(
+                    text = stringResource(R.string.conversation_tool_attachments),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                ToolAttachmentStrip(
+                    attachments = item.attachments,
+                    transfers = attachmentTransfers,
+                    actions = attachmentActions,
+                    onSaveAttachment = onSaveAttachment,
+                )
+            }
             if (item.expandable) {
                 TextButton(onClick = onToggle) {
                     Text(
@@ -378,6 +444,35 @@ fun ToolCard(
                     )
                 }
             }
+        }
+    }
+}
+
+/** Committed tool result: summary text plus any attachment parts it returned. */
+@Composable
+private fun ToolResultBlock(
+    block: RenderedBlock,
+    onSaveAttachment: (String) -> Unit,
+    attachmentTransfers: Map<String, CachedAttachment>,
+    attachmentActions: AttachmentActions,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        if (block.text.isNotBlank()) {
+            SelectionContainer {
+                Text(text = block.text, style = MaterialTheme.typography.bodyMedium)
+            }
+        }
+        if (block.toolAttachments.isNotEmpty()) {
+            ToolAttachmentStrip(
+                attachments = block.toolAttachments,
+                transfers = attachmentTransfers,
+                actions = attachmentActions,
+                onSaveAttachment = onSaveAttachment,
+            )
         }
     }
 }

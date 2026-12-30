@@ -35,6 +35,7 @@ import com.whalerein.android.state.conversation.DeliveryMode
 import com.whalerein.android.state.conversation.FollowMode
 import com.whalerein.android.state.conversation.HistoryPagerStatus
 import com.whalerein.android.state.conversation.RenderOptions
+import com.whalerein.android.state.conversation.RenderedAttachment
 
 /**
  * Stateless conversation screen. It never constructs a ViewModel; the
@@ -65,10 +66,24 @@ fun ConversationScreen(
     onRetryContentRead: () -> Unit,
     onConsumeAnnouncement: () -> Unit,
     onSaveAttachment: (String) -> Unit = {},
+    onEnsureAttachment: (RenderedAttachment, Boolean) -> Unit = { _, _ -> },
+    onCancelAttachmentDownload: (RenderedAttachment) -> Unit = {},
+    onCancelQueuedAuto: (RenderedAttachment) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var reasoningEnabled by rememberSaveable { mutableStateOf(false) }
     var expandedToolCalls by remember { mutableStateOf(emptySet<String>()) }
+    var lightbox by remember { mutableStateOf<LightboxRequest?>(null) }
+    val attachmentActions = remember(onEnsureAttachment, onCancelAttachmentDownload, onCancelQueuedAuto) {
+        AttachmentActions(
+            onEnsureCached = onEnsureAttachment,
+            onCancelDownload = onCancelAttachmentDownload,
+            onCancelQueuedAuto = onCancelQueuedAuto,
+            onOpenViewer = { images, index ->
+                lightbox = LightboxRequest(images = images, index = index)
+            },
+        )
+    }
     val rendered = ConversationRenderModel.renderItems(
         items = state.items,
         options = RenderOptions(
@@ -173,6 +188,8 @@ fun ConversationScreen(
                                 }
                             },
                             onSaveAttachment = onSaveAttachment,
+                            attachmentTransfers = state.attachmentTransfers,
+                            attachmentActions = attachmentActions,
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }
@@ -180,7 +197,27 @@ fun ConversationScreen(
             }
         }
     }
+
+    lightbox?.let { request ->
+        AttachmentLightboxDialog(
+            images = request.images,
+            initialIndex = request.index,
+            transfers = state.attachmentTransfers,
+            onEnsureCached = onEnsureAttachment,
+            onSave = { attachment ->
+                lightbox = null
+                onSaveAttachment(attachment.attachmentId)
+            },
+            onDismiss = { lightbox = null },
+        )
+    }
 }
+
+/** One full-screen viewer request: the gallery images and the tapped index. */
+private data class LightboxRequest(
+    val images: List<RenderedAttachment>,
+    val index: Int,
+)
 
 @Composable
 private fun HistoryHeader(

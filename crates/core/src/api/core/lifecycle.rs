@@ -218,6 +218,7 @@ impl Core {
             identity: Arc::new(Mutex::new(None)),
             identity_init: Arc::new(Mutex::new(())),
             cache: Arc::new(Mutex::new(None)),
+            attachment_cache_dir: None,
             watch_active: Arc::new(AtomicBool::new(false)),
             connections: Arc::new(crate::connection::HostConnections::new()),
             attachments: Arc::new(crate::attachments::Downloads::new()),

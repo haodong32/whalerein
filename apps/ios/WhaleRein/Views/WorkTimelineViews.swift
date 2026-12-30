@@ -46,6 +46,8 @@ enum WorkStepProjection {
 struct ActiveWorkStepRows: View {
     let steps: [WorkStep]
     let bridge: AppStateBridge
+    let hostId: String
+    let sessionId: String
     var expandedBlockIds: Set<String>? = nil
     var onToggleExpand: ((String) -> Void)? = nil
 
@@ -53,7 +55,7 @@ struct ActiveWorkStepRows: View {
         VStack(alignment: .leading, spacing: 6) {
             ForEach(steps) { step in
                 switch step.block.payload {
-                case .tool(let callId, let name, let summary, let state, _, _, let output, let questions):
+                case .tool(let callId, let name, let summary, let state, _, _, let output, let questions, let attachments):
                     let stepId = step.stepId
                     ToolLine(
                         callId: callId,
@@ -62,6 +64,9 @@ struct ActiveWorkStepRows: View {
                         state: state,
                         output: output,
                         questions: questions,
+                        attachments: attachments,
+                        hostId: hostId,
+                        sessionId: sessionId,
                         stepId: stepId,
                         bridge: bridge,
                         isExpandedOverride: expandedBlockIds?.contains(stepId),
@@ -93,6 +98,8 @@ struct ActiveWorkStepRows: View {
 struct TurnWorkDisclosure: View {
     let itemId: String
     let bridge: AppStateBridge
+    let hostId: String
+    let sessionId: String
     let steps: [WorkStep]
     var durationText: String? = nil
     var expandedBlockIds: Set<String>? = nil
@@ -152,7 +159,7 @@ struct TurnWorkDisclosure: View {
                                 isExpandedOverride: expandedBlockIds?.contains(stepId),
                                 onToggleExpand: onToggleExpand.map { toggle in { toggle(stepId) } }
                             )
-                        case .tool(let callId, let name, let summary, let state, _, _, let output, let questions):
+                        case .tool(let callId, let name, let summary, let state, _, _, let output, let questions, let attachments):
                             let stepId = step.stepId
                             ToolLine(
                                 callId: callId,
@@ -161,6 +168,9 @@ struct TurnWorkDisclosure: View {
                                 state: state,
                                 output: output,
                                 questions: questions,
+                                attachments: attachments,
+                                hostId: hostId,
+                                sessionId: sessionId,
                                 stepId: stepId,
                                 bridge: bridge,
                                 isExpandedOverride: expandedBlockIds?.contains(stepId),
@@ -186,7 +196,6 @@ struct TurnWorkDisclosure: View {
         }
     }
 }
-
 /// Reasoning block inside an expanded work disclosure. Matches `ToolLine`'s
 /// compact single-line header (`brain` icon + first-line summary + chevron)
 /// and expands to show the full chain-of-thought text on tap.
@@ -222,7 +231,6 @@ private struct ReasoningStepRow: View {
             .frame(width: 14, height: 14)
             .accessibilityHidden(true)
     }
-
     var body: some View {
         if !trimmed.isEmpty {
             VStack(alignment: .leading, spacing: 6) {

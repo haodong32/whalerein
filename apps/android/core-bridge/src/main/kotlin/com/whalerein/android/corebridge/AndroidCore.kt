@@ -13,8 +13,10 @@ import com.whalerein.android.corebridge.diagnostics.CoreDiagnosticReceiver
 import com.whalerein.android.corebridge.ports.AccountAdapter
 import com.whalerein.android.corebridge.ports.AccessPorts
 import com.whalerein.android.corebridge.ports.AccessRecordStore
+import com.whalerein.android.corebridge.ports.AndroidNetworkTierSource
 import com.whalerein.android.corebridge.ports.AttachmentAdapter
 import com.whalerein.android.corebridge.ports.AttachmentAuthorizationAdapter
+import com.whalerein.android.corebridge.ports.AttachmentCachingAdapter
 import com.whalerein.android.corebridge.ports.AttachmentPorts
 import com.whalerein.android.corebridge.ports.AttachmentStagingAdapter
 import com.whalerein.android.corebridge.ports.CloudAuthAdapter
@@ -29,6 +31,7 @@ import com.whalerein.android.corebridge.ports.PendingInputAdapter
 import com.whalerein.android.corebridge.ports.ProfileAdapter
 import com.whalerein.android.corebridge.ports.SessionListAdapter
 import com.whalerein.android.corebridge.ports.StartupAdapter
+import com.whalerein.android.corebridge.ports.NetworkTierSource
 import com.whalerein.android.corebridge.ports.SupportPorts
 import com.whalerein.android.state.conversation.ConversationController
 import com.whalerein.android.state.conversation.SessionListFeed
@@ -119,11 +122,15 @@ class AndroidCore private constructor(
         )
     }
 
+    /** OS-derived network tier reported to Core; injectable for bridge tests. */
+    internal val networkTier: NetworkTierSource by lazy { AndroidNetworkTierSource(context) }
+
     val attachmentPorts: AttachmentPorts by lazy {
         AttachmentPorts(
             attachments = AttachmentAdapter(this),
             staging = AttachmentStagingAdapter(this),
             authorization = AttachmentAuthorizationAdapter(this),
+            caching = AttachmentCachingAdapter(this, networkTier),
         )
     }
 
@@ -156,7 +163,11 @@ class AndroidCore private constructor(
 
     /** A fresh snapshot-driven conversation screen for the active handle. */
     fun conversationController(): ConversationController =
-        ConversationStateModel(appController(), conversationPorts.draft)
+        ConversationStateModel(
+            controller = appController(),
+            drafts = conversationPorts.draft,
+            attachmentCaching = attachmentPorts.caching,
+        )
 
     /** A fresh snapshot-driven session inventory for the active handle. */
     fun sessionListFeed(): SessionListFeed = SessionListFeedImpl(appController())
@@ -320,6 +331,7 @@ class AndroidCore private constructor(
         val instanceRoot = File(view.configPath).parentFile
             ?: File(view.dataDir)
         return CoreBridge.open(
+            context = context,
             configPath = view.configPath,
             instanceDirectory = instanceRoot,
             diagnosticReceiver = receiver,

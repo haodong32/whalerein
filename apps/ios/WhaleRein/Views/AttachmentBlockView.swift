@@ -1,4 +1,9 @@
 // Quiet attachment card with a layered native preview.
+//
+// The card is a thin wrapper over the current payload values. Its identity is
+// keyed on the display fields, so a refreshed snapshot with a new reference,
+// size or availability recreates the card state instead of keeping a stale
+// attachmentRef inside `@State`.
 
 import SwiftUI
 import QuickLook
@@ -6,11 +11,17 @@ import UniformTypeIdentifiers
 import WhaleReinMobile
 
 struct AttachmentBlockView: View {
+    let bridge: AppStateBridge?
+    let mediaType: String
+    let name: String
+    let size: UInt64
+    let available: Bool
+    let attachmentRef: String
+    /// Stable Host content key; empty for an old Host that predates it.
+    let cacheKey: String
+    let hostId: String
+    let sessionId: String
     let embeddedInBubble: Bool
-    @State private var model: AttachmentThumbnailModel
-    @State private var previewURL: URL?
-    @State private var sheetURL: URL?
-    @State private var showsTextSheet = false
 
     init(
         bridge: AppStateBridge?,
@@ -19,21 +30,59 @@ struct AttachmentBlockView: View {
         size: UInt64,
         available: Bool,
         attachmentRef: String,
+        cacheKey: String = "",
         hostId: String,
         sessionId: String,
         embeddedInBubble: Bool = false
     ) {
+        self.bridge = bridge
+        self.mediaType = mediaType
+        self.name = name
+        self.size = size
+        self.available = available
+        self.attachmentRef = attachmentRef
+        self.cacheKey = cacheKey
+        self.hostId = hostId
+        self.sessionId = sessionId
         self.embeddedInBubble = embeddedInBubble
-        _model = State(initialValue: AttachmentThumbnailModel(
-            bridge: bridge,
-            hostId: hostId,
-            sessionId: sessionId,
-            mediaType: mediaType,
-            name: name,
-            size: size,
-            available: available,
-            attachmentRef: attachmentRef
-        ))
+    }
+
+    var body: some View {
+        AttachmentBlockCard(
+            model: AttachmentThumbnailModel(
+                bridge: bridge,
+                hostId: hostId,
+                sessionId: sessionId,
+                mediaType: mediaType,
+                name: name,
+                size: size,
+                available: available,
+                attachmentRef: attachmentRef,
+                cacheKey: cacheKey
+            ),
+            embeddedInBubble: embeddedInBubble
+        )
+        .id(cardIdentity)
+    }
+
+    /// Every value the card captures, so a changed payload cannot reuse the
+    /// previous card's model (and therefore cannot show stale attachment data).
+    private var cardIdentity: String {
+        "\(attachmentRef)|\(cacheKey)|\(mediaType)|\(name)|\(size)|\(available)"
+    }
+}
+
+private struct AttachmentBlockCard: View {
+    @State private var model: AttachmentThumbnailModel
+    @State private var previewURL: URL?
+    @State private var sheetURL: URL?
+    @State private var showsTextSheet = false
+
+    let embeddedInBubble: Bool
+
+    init(model: AttachmentThumbnailModel, embeddedInBubble: Bool) {
+        _model = State(initialValue: model)
+        self.embeddedInBubble = embeddedInBubble
     }
 
     var body: some View {
@@ -47,9 +96,12 @@ struct AttachmentBlockView: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     if model.size > 0 {
-                        Text(verbatim: ByteCountFormatter.string(fromByteCount: Int64(model.size), countStyle: .file))
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                        Text(verbatim: ByteCountFormatter.string(
+                            fromByteCount: Int64(model.size),
+                            countStyle: .file
+                        ))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                     }
                     if let failureMessage = model.failureMessage {
                         Text(failureMessage)
@@ -70,8 +122,16 @@ struct AttachmentBlockView: View {
                 trailing
             }
             .padding(10)
-            .background(embeddedInBubble ? Color(.systemBackground) : Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay { if embeddedInBubble { RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color(.separator).opacity(0.25), lineWidth: 0.5) } }
+            .background(
+                embeddedInBubble ? Color(.systemBackground) : Color(.secondarySystemBackground),
+                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+            )
+            .overlay {
+                if embeddedInBubble {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Color(.separator).opacity(0.25), lineWidth: 0.5)
+                }
+            }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -149,7 +209,11 @@ struct AttachmentBlockView: View {
 
     private var symbol: String {
         if model.isImage { return "photo" }
-        if model.isText { return extensionName == "md" ? "text.document" : "chevron.left.forwardslash.chevron.right" }
+        if model.isText {
+            return extensionName == "md"
+                ? "text.document"
+                : "chevron.left.forwardslash.chevron.right"
+        }
         if model.mediaType.contains("pdf") { return "doc.richtext" }
         if model.mediaType.hasPrefix("audio/") { return "waveform" }
         if model.mediaType.hasPrefix("video/") { return "play.rectangle" }

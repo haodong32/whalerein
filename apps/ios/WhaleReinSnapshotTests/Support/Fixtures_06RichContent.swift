@@ -12,6 +12,7 @@
 
 import Foundation
 import SwiftUI
+import UIKit
 import WhaleReinMobile
 import XCTest
 
@@ -72,6 +73,7 @@ enum RichContentFixtures {
     static let detailsCanvas = CGSize(width: 393, height: 160)
     static let footnoteCanvas = CGSize(width: 393, height: 210)
     static let articleCanvas = CGSize(width: 393, height: 700)
+    static let imageChipsCanvas = CGSize(width: 393, height: 240)
     static let attachmentCardCanvas = CGSize(width: 393, height: 130)
     static let previewSheetCanvas = CGSize(width: 393, height: 560)
 
@@ -266,6 +268,16 @@ enum RichContentFixtures {
         """
 
     /// Mixed article used for the dark and large-font variants.
+    /// Image references only: a paragraph made of image references renders as
+    /// link/route chips, never as a silent fetch.
+    static let imageReferences = """
+        ![architecture diagram](https://example.com/diagram.png)
+
+        ![local golden](/tmp/whalerein-snapshot-fixtures/golden.png)
+
+        ![relative reference](docs/screenshot.png)
+        """
+
     static let article = """
         ## Snapshot article
 
@@ -376,5 +388,299 @@ enum RichContentFixtures {
             isMarkdown: isMarkdown,
             loader: loader
         )
+    }
+}
+
+// MARK: - Inline image and tool-attachment fixtures
+
+/// Deterministic local image fixtures for the inline-image and tool-result
+/// components. The suite never decodes with UIImage itself: it only writes a
+/// PNG the view loads through `ImagePipeline`, and prewarms that pipeline so
+/// the render is synchronous and stable.
+enum InlineImageFixtures {
+    static let directory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("whalerein-inline-image-fixtures", isDirectory: true)
+
+    static let pixelWidth: UInt32 = 1_200
+    static let pixelHeight: UInt32 = 800
+
+    static func attachment(
+        reference: String,
+        localPath: String? = nil,
+        width: UInt32 = pixelWidth,
+        height: UInt32 = pixelHeight,
+        available: Bool = true,
+        cacheKey: String? = nil,
+        mediaType: String = "image/png",
+        name: String = "inline-fixture.png",
+        size: UInt64 = 240_000
+    ) -> InlineImageAttachment {
+        InlineImageAttachment(
+            mediaType: mediaType,
+            name: name,
+            size: size,
+            available: available,
+            reference: reference,
+            cacheKey: cacheKey ?? "cache-\(reference)",
+            width: width,
+            height: height,
+            localPath: localPath
+        )
+    }
+
+    static func payload(
+        reference: String,
+        localPath: String? = nil,
+        width: UInt32 = pixelWidth,
+        height: UInt32 = pixelHeight,
+        available: Bool = true
+    ) -> BlockPayload {
+        .attachment(
+            mediaType: "image/png",
+            name: "\(reference).png",
+            size: 240_000,
+            available: available,
+            reference: reference,
+            cacheKey: "cache-\(reference)",
+            width: width,
+            height: height,
+            localPath: localPath
+        )
+    }
+
+    static func imageURL(_ name: String) throws -> URL {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = directory.appendingPathComponent("\(name).png")
+        // Rewrite every run so a stale or partially written fixture can never
+        // change what the golden captures.
+        try? FileManager.default.removeItem(at: url)
+
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let renderer = UIGraphicsImageRenderer(
+            size: CGSize(width: Int(pixelWidth), height: Int(pixelHeight)),
+            format: format
+        )
+        let image = renderer.image { context in
+            UIColor.systemTeal.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: CGFloat(pixelWidth), height: CGFloat(pixelHeight)))
+            UIColor.systemIndigo.setFill()
+            context.fill(CGRect(
+                x: 0,
+                y: CGFloat(pixelHeight) * 0.62,
+                width: CGFloat(pixelWidth),
+                height: CGFloat(pixelHeight) * 0.38
+            ))
+            UIColor.white.setFill()
+            context.fill(CGRect(x: 48, y: 48, width: 240, height: 40))
+        }
+        let data = try XCTUnwrap(image.pngData())
+        try data.write(to: url, options: .atomic)
+        return url
+    }
+
+    static func fileURL(_ name: String) throws -> URL {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = directory.appendingPathComponent(name)
+        if !FileManager.default.fileExists(atPath: url.path) {
+            try Data("fixture file bytes".utf8).write(to: url)
+        }
+        return url
+    }
+
+    /// Prewarms the pipeline at the exact fittings the views request, so the
+    /// synchronous cache lookup paints the image on the first rendered frame.
+    static func prewarm(_ fittings: [(URL, CGFloat)], scale: CGFloat = 2) async {
+        for (url, fitting) in fittings {
+            _ = await ImagePipeline.shared.displayImage(at: url, fitting: fitting, scale: scale)
+        }
+    }
+
+    /// The snapshot host can surface `displayScale` 1 or 2 depending on the
+    /// hosting path, so warm every scale the renderer may request.
+    static func prewarmAnyScale(_ fittings: [(URL, CGFloat)]) async {
+        for scale in [CGFloat(1), 2, 3] {
+            await prewarm(fittings, scale: scale)
+        }
+    }
+
+    static func inlineSurface(
+        state: InlineImageState,
+        attachment: InlineImageAttachment,
+        embeddedInBubble: Bool = false
+    ) -> some View {
+        InlineImageAttachmentContent(
+            state: state,
+            attachment: attachment,
+            frame: InlineImageAttachmentModel.frame(for: attachment),
+            embeddedInBubble: embeddedInBubble
+        )
+        .padding(16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    static func gallerySurface(
+        payloads: [BlockPayload],
+        bridge: AppStateBridge
+    ) -> some View {
+        InlineImageGalleryView(
+            bridge: bridge,
+            payloads: payloads,
+            hostId: SnapshotFixtures.sampleHostId,
+            sessionId: SnapshotFixtures.sampleSessionId
+        )
+        .padding(16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    static func userBubbleSurface(
+        imageURL: URL,
+        bridge: AppStateBridge
+    ) -> some View {
+        let attachment = payload(
+            reference: "user-inline-image",
+            localPath: imageURL.path
+        )
+        let item = TimelineItem(
+            itemId: "item-user-inline-image",
+            role: .user,
+            state: .committed,
+            blocks: [
+                TimelineBlock(
+                    blockId: "item-user-inline-image-text",
+                    streaming: false,
+                    payload: .text(text: "Here is the screenshot from the failing run.")
+                ),
+                TimelineBlock(
+                    blockId: "item-user-inline-image-attachment",
+                    streaming: false,
+                    payload: attachment
+                ),
+            ],
+            authoredAtUnixMs: ConversationFixtures.fixedUnixMs,
+            attemptId: nil,
+            clientId: nil,
+            operationId: "operation-user-inline-image",
+            turnDurationMs: nil,
+            isWorkOnly: false
+        )
+        return MessageRowView(
+            bridge: bridge,
+            item: item,
+            reasoningVisible: true,
+            hostId: SnapshotFixtures.sampleHostId,
+            sessionId: SnapshotFixtures.sampleSessionId
+        )
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    static func toolAttachmentsSurface(imageURL: URL, fileURL: URL) -> some View {
+        ToolLine(
+            callId: "call-tool-attachments",
+            name: "bash",
+            summary: "Screenshot captured",
+            state: .succeeded,
+            output: "Captured 2 artifacts",
+            questions: [],
+            attachments: [
+                toolAttachment(
+                    reference: "tool-image",
+                    mediaType: "image/png",
+                    name: "screenshot.png",
+                    size: 240_000,
+                    width: pixelWidth,
+                    height: pixelHeight,
+                    localPath: imageURL.path
+                ),
+                toolAttachment(
+                    reference: "tool-file",
+                    mediaType: "application/pdf",
+                    name: "trace.pdf",
+                    size: 19,
+                    width: 0,
+                    height: 0,
+                    localPath: fileURL.path
+                ),
+            ],
+            hostId: SnapshotFixtures.sampleHostId,
+            sessionId: SnapshotFixtures.sampleSessionId,
+            isExpandedOverride: true
+        )
+        .padding(16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private static func toolAttachment(
+        reference: String,
+        mediaType: String,
+        name: String,
+        size: UInt64,
+        width: UInt32,
+        height: UInt32,
+        localPath: String?
+    ) -> ToolAttachment {
+        ToolAttachment(
+            mediaType: mediaType,
+            name: name,
+            size: size,
+            available: true,
+            reference: reference,
+            cacheKey: "cache-\(reference)",
+            width: width,
+            height: height,
+            localPath: localPath
+        )
+    }
+}
+
+// MARK: - Full-screen image viewer fixtures
+
+/// Deterministic local images for the native viewer. The suite only writes the
+/// files and prewarms the pipeline; every bitmap comes back through
+/// `ImagePipeline`.
+enum ImageLightboxFixtures {
+    static let canvas = CGSize(width: 393, height: 852)
+
+    static func items(_ urls: [URL]) -> [ImageLightboxItem] {
+        urls.enumerated().map { index, url in
+            ImageLightboxItem(
+                url: url,
+                name: "golden-\(index + 1).png",
+                byteSize: 240_000,
+                pixelWidth: Int(InlineImageFixtures.pixelWidth),
+                pixelHeight: Int(InlineImageFixtures.pixelHeight)
+            )
+        }
+    }
+
+    static func surface(_ urls: [URL], initialIndex: Int = 0) -> some View {
+        ImageLightboxView(
+            items: items(urls),
+            initialIndex: initialIndex,
+            debugImages: bitmaps(urls)
+        )
+    }
+
+    /// Fixed bitmaps for the debug-only snapshot seam, so the golden captures
+    /// the viewer chrome with a real image instead of the async decode spinner.
+    static func bitmaps(_ urls: [URL]) -> [String: UIImage] {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let renderer = UIGraphicsImageRenderer(
+            size: CGSize(
+                width: Int(InlineImageFixtures.pixelWidth),
+                height: Int(InlineImageFixtures.pixelHeight)
+            ),
+            format: format
+        )
+        let image = renderer.image { context in
+            UIColor.systemTeal.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 1_200, height: 800))
+            UIColor.systemIndigo.setFill()
+            context.fill(CGRect(x: 0, y: 496, width: 1_200, height: 304))
+        }
+        return Dictionary(uniqueKeysWithValues: urls.map { ($0.absoluteString, image) })
     }
 }

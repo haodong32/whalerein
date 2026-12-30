@@ -620,6 +620,33 @@ occurrence reference once the Source provides it. The CLI download command
 surface is reserved for that path; in this build it reports the capability as
 unavailable and reads no bytes.
 
+On mobile, Core also owns the persistent attachment cache so a relaunch does not
+re-download visible images. The shell passes one absolute, purgeable directory
+(iOS: `Library/Caches/WhaleRein/<instance>/attachments`) at open time; Core
+creates it privately, derives every filename from the Host's stable
+`cache_key` plus a media-whitelisted extension, and never writes a display name
+or Host path anywhere. A plaintext `attachment_cache` SQLite table in the
+instance cache database indexes those files by `(host, session, cache_key)` with
+the plaintext digest, size, media type, extension and access timestamps; the
+bytes themselves are outside the database in the purgeable directory. The
+budget is 200 MiB: each verified commit evicts the least recently used rows and
+deletes their files, and opening the cache drops rows whose file the system
+already reclaimed (self-heal), which is what makes a reclaimed image render as
+"not downloaded" instead of a broken path. Core hydrates the verified local path
+into the committed attachment blocks before the shell sees a snapshot.
+
+Automatic fetching is one Core policy. The shell reports a network tier
+(`unconstrained` = Wi-Fi/unmetered, `constrained` = cellular/low-data/expensive)
+and Core decides from the declared size whether a viewport prefetch starts
+(≤10 MiB and ≤2 MiB respectively), whether an occurrence needs an explicit
+download capsule, or whether an already verified copy is reused. An explicit
+request bypasses the tier budget but never the Host policy. Queued prefetches
+are dispatched LIFO so the content the reader stopped on wins over everything
+scrolled past, capped at four concurrent downloads, and leaving the viewport
+cancels only a not-yet-started automatic request. Every dispatch re-reads the
+freshest occurrence reference, so a re-issued capability from a history refresh
+is never wasted on a stale handle.
+
 The client `[transport]` profile is loaded from the packaged generated Rust
 artifact and validated before any connection use: the complete WebSocket packet
 budget, logical envelope, aggregate reservations, timeout ordering and the

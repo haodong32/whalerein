@@ -7,6 +7,7 @@ import com.whalerein.android.state.access.PairingPort
 import com.whalerein.android.state.access.ProfilePort
 import com.whalerein.android.state.access.StartupPort
 import com.whalerein.android.state.attachments.AttachmentAuthorizationPort
+import com.whalerein.android.state.attachments.AttachmentCaching
 import com.whalerein.android.state.attachments.AttachmentPort
 import com.whalerein.android.state.attachments.AttachmentStaging
 import com.whalerein.android.state.conversation.DraftPort
@@ -41,4 +42,6 @@ data class AttachmentPorts(
     val attachments: AttachmentPort,
     val staging: AttachmentStaging,
     val authorization: AttachmentAuthorizationPort,
+    /** Core-owned persistent cache intents for inline images. */
+    val caching: AttachmentCaching,
 )

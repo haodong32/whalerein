@@ -627,6 +627,14 @@ final class AppRuntime {
             config = nil
         }
         let active = config?.activeInstance
+        if let config {
+            // Drop verified attachment caches of instances the authoritative
+            // document no longer lists.
+            AppStorageLocations.pruneAttachmentCacheDirectories(
+                keeping: Set(config.instances.map(\.id)),
+                fileManager: fileManager
+            )
+        }
         let diagnosticSink = CoreDiagnosticBridge(log: log)
         var bridge: AppStateBridge?
         if let active {

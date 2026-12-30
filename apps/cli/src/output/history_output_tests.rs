@@ -72,6 +72,9 @@ fn history_json_identifies_source_continuation_and_attachment_save_action() {
             size: 42,
             available: true,
             attachment_ref: "opaque-ref".into(),
+            cache_key: String::new(),
+            width: 0,
+            height: 0,
         })),
     });
     let value = history_page_data(&key(), &page, false);
@@ -301,6 +304,9 @@ fn an_unnamed_attachment_displays_and_saves_under_a_media_derived_name() {
         size: 3,
         available: true,
         attachment_ref: "ref-1".into(),
+        cache_key: String::new(),
+        width: 0,
+        height: 0,
     };
     assert!(render_attachment(&attachment).contains("attachment.png"));
     let key = SessionKey::new("host-1", "session-1").unwrap();
@@ -351,6 +357,9 @@ fn duplicate_attachment_names_get_distinct_saves_and_unavailable_rows_explain() 
         size: 4,
         available: true,
         attachment_ref: "ref-1".into(),
+        cache_key: String::new(),
+        width: 0,
+        height: 0,
     };
     let mut second = first.clone();
     second.attachment_ref = "ref-2".into();
@@ -360,6 +369,9 @@ fn duplicate_attachment_names_get_distinct_saves_and_unavailable_rows_explain() 
         size: 4,
         available: false,
         attachment_ref: "ref-3".into(),
+        cache_key: String::new(),
+        width: 0,
+        height: 0,
     };
     let rows = render_attachment_rows(&key, &[first.clone(), second, unavailable]);
     assert!(rows.contains("--name attachment-2.bin"), "{rows}");
@@ -375,6 +387,9 @@ fn duplicate_attachment_names_get_distinct_saves_and_unavailable_rows_explain() 
         size: 40 * 1024 * 1024,
         available: true,
         attachment_ref: "ref-4".into(),
+        cache_key: String::new(),
+        width: 0,
+        height: 0,
     };
     let rows = render_attachment_rows(&key, &[large]);
     assert!(rows.contains("Large image"), "{rows}");
@@ -389,6 +404,9 @@ fn generated_attachment_names_avoid_source_names_and_case_only_collisions() {
             size: 4,
             available: true,
             attachment_ref: reference.into(),
+            cache_key: String::new(),
+            width: 0,
+            height: 0,
         };
     let attachments = [
         // This source-suggested name already looks generated; a later duplicate

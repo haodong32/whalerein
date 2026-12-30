@@ -17,8 +17,8 @@ use crate::history::{HistoryPage, HistoryPageRequest};
 use tokio::sync::mpsc;
 
 use super::{
-    AttachmentDescriptor, AttachmentRequest, BoxFuture, CachedAgentLookup, CoreBackend,
-    HostMonitorSubscription, LiveActivityRegistrationRequest, PushRegistrationRequest,
+    AttachmentDescriptor, AttachmentRequest, BoxFuture, CachedAgentLookup, CachedAttachment,
+    CoreBackend, HostMonitorSubscription, LiveActivityRegistrationRequest, PushRegistrationRequest,
     RetainedOperation, RetainedOperations, SendFollowResult, SessionSubscription, ShellLoadOptions,
     ShellStatus,
 };
@@ -1279,6 +1279,62 @@ impl CoreBackend for LiveCoreBackend {
                 available: descriptor.available,
             })
         })
+    }
+
+    fn attachment_cache_dir(&self) -> Option<std::path::PathBuf> {
+        self.core
+            .attachment_cache_dir()
+            .map(std::path::Path::to_path_buf)
+    }
+
+    fn cached_attachments(&self) -> CoreResult<Vec<CachedAttachment>> {
+        Ok(self
+            .core
+            .cached_attachments()?
+            .into_iter()
+            .map(|record| CachedAttachment {
+                session: SessionKey {
+                    host_id: record.host_id.clone(),
+                    session_id: record.session_id.clone(),
+                },
+                cache_key: record.cache_key,
+                media_type: record.media_type,
+                ext: record.ext,
+                bytes: record.bytes,
+                sha256: record.sha256,
+                local_path: record.local_path,
+                last_accessed_unix_ms: record.last_accessed_unix_ms,
+            })
+            .collect())
+    }
+
+    fn record_cached_attachment(&self, record: &CachedAttachment) -> CoreResult<()> {
+        self.core
+            .record_cached_attachment(&crate::api::AttachmentCacheWrite {
+                host_id: record.session.host_id.clone(),
+                session_id: record.session.session_id.clone(),
+                cache_key: record.cache_key.clone(),
+                ext: record.ext.clone(),
+                media_type: record.media_type.clone(),
+                bytes: record.bytes,
+                sha256: record.sha256.clone(),
+            })
+    }
+
+    fn touch_cached_attachment(&self, key: &SessionKey, cache_key: &str) -> CoreResult<()> {
+        self.core.touch_cached_attachment(key, cache_key)
+    }
+
+    fn forget_cached_attachment(&self, key: &SessionKey, cache_key: &str) -> CoreResult<()> {
+        self.core.forget_cached_attachment(key, cache_key)
+    }
+
+    fn clear_cached_attachments_for_hosts(&self, hosts: &[String]) -> CoreResult<()> {
+        self.core.clear_cached_attachments_for_hosts(hosts)
+    }
+
+    fn clear_cached_attachments(&self) -> CoreResult<()> {
+        self.core.clear_cached_attachments()
     }
 
     fn load_retained_operations(&self) -> BoxFuture<'_, CoreResult<RetainedOperations>> {

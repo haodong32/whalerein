@@ -1111,7 +1111,8 @@ struct TranscriptCoordinatorAnchoringTests {
                         progress: nil,
                         failureCode: nil,
                         output: nil,
-                        questions: []
+                        questions: [],
+                        attachments: []
                     )
                 )
             ],
@@ -1161,7 +1162,8 @@ struct TranscriptCoordinatorAnchoringTests {
                         progress: nil,
                         failureCode: nil,
                         output: "ok",
-                        questions: []
+                        questions: [],
+                        attachments: []
                     )
                 ),
             ],

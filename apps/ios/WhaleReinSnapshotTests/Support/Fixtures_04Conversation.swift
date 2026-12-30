@@ -240,7 +240,11 @@ enum ConversationFixtures {
                         name: "golden-snapshot-acceptance-notes.md",
                         size: 18_432,
                         available: true,
-                        reference: "attachment-04-1"
+                        reference: "attachment-04-1",
+                        cacheKey: "",
+                        width: 0,
+                        height: 0,
+                        localPath: nil
                     )
                 ),
             ]
@@ -316,7 +320,8 @@ enum ConversationFixtures {
                         progress: nil,
                         failureCode: nil,
                         output: toolOutputSample,
-                        questions: []
+                        questions: [],
+                        attachments: []
                     )
                 ),
                 block(
@@ -329,7 +334,8 @@ enum ConversationFixtures {
                         progress: nil,
                         failureCode: nil,
                         output: nil,
-                        questions: []
+                        questions: [],
+                        attachments: []
                     )
                 ),
             ],
@@ -365,7 +371,8 @@ enum ConversationFixtures {
                         progress: nil,
                         failureCode: state == .failed ? "command_failed" : nil,
                         output: output,
-                        questions: []
+                        questions: [],
+                        attachments: []
                     )
                 )
             ],

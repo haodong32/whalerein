@@ -6914,6 +6914,15 @@ type AttachmentContent struct {
 	// Opaque Source occurrence reference scoped to the committed session. It
 	// never carries bytes; a read requires the attachment query family.
 	AttachmentRef string `protobuf:"bytes,5,opt,name=attachment_ref,json=attachmentRef,proto3" json:"attachment_ref,omitempty"`
+	// Host-derived stable content cache key. Equal media stored under the same
+	// session maps to the same key across history reads and Host restarts, so a
+	// client can reuse a verified local copy instead of re-downloading it. It is
+	// an opaque digest and never an authorization token or a Host path.
+	CacheKey string `protobuf:"bytes,6,opt,name=cache_key,json=cacheKey,proto3" json:"cache_key,omitempty"`
+	// Optional intrinsic image size in pixels. Zero means the Source did not
+	// declare it; clients then keep a fixed placeholder aspect ratio.
+	Width         uint32 `protobuf:"varint,7,opt,name=width,proto3" json:"width,omitempty"`
+	Height        uint32 `protobuf:"varint,8,opt,name=height,proto3" json:"height,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -6981,6 +6990,27 @@ func (x *AttachmentContent) GetAttachmentRef() string {
 		return x.AttachmentRef
 	}
 	return ""
+}
+
+func (x *AttachmentContent) GetCacheKey() string {
+	if x != nil {
+		return x.CacheKey
+	}
+	return ""
+}
+
+func (x *AttachmentContent) GetWidth() uint32 {
+	if x != nil {
+		return x.Width
+	}
+	return 0
+}
+
+func (x *AttachmentContent) GetHeight() uint32 {
+	if x != nil {
+		return x.Height
+	}
+	return 0
 }
 
 type ContentBlock struct {
@@ -10197,14 +10227,17 @@ const file_session_proto_rawDesc = "" +
 	"\x05state\x18\x02 \x01(\x0e2\x19.whalerein.v1.NoticeStateR\x05state\x12\x1d\n" +
 	"\asummary\x18\x03 \x01(\tH\x00R\asummary\x88\x01\x01B\n" +
 	"\n" +
-	"\b_summary\"\x9f\x01\n" +
+	"\b_summary\"\xea\x01\n" +
 	"\x11AttachmentContent\x12\x1d\n" +
 	"\n" +
 	"media_type\x18\x01 \x01(\tR\tmediaType\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x12\n" +
 	"\x04size\x18\x03 \x01(\x04R\x04size\x12\x1c\n" +
 	"\tavailable\x18\x04 \x01(\bR\tavailable\x12%\n" +
-	"\x0eattachment_ref\x18\x05 \x01(\tR\rattachmentRef\"\x86\x03\n" +
+	"\x0eattachment_ref\x18\x05 \x01(\tR\rattachmentRef\x12\x1b\n" +
+	"\tcache_key\x18\x06 \x01(\tR\bcacheKey\x12\x14\n" +
+	"\x05width\x18\a \x01(\rR\x05width\x12\x16\n" +
+	"\x06height\x18\b \x01(\rR\x06height\"\x86\x03\n" +
 	"\fContentBlock\x12\x19\n" +
 	"\bblock_id\x18\x01 \x01(\tR\ablockId\x12/\n" +
 	"\x04text\x18\x02 \x01(\v2\x19.whalerein.v1.TextContentH\x00R\x04text\x12A\n" +

@@ -8411,9 +8411,11 @@ fn rich_history_blocks_map_to_the_wire() {
             }),
         ],
     };
-    let message = history_change(message, &|_| "sealed".into())
-        .message
-        .unwrap();
+    let projection = super::AttachmentProjection {
+        seal: &|_| "sealed".into(),
+        cache_key: &|_| "cache-key".into(),
+    };
+    let message = history_change(message, &projection).message.unwrap();
     assert_eq!(message.authored_at_unix_ms, 123);
     let blocks = message.blocks;
     assert_eq!(blocks.len(), 4);
@@ -8437,10 +8439,61 @@ fn rich_history_blocks_map_to_the_wire() {
         blocks[2].content,
         Some(whalerein_proto::content_block::Content::Notice(_))
     ));
-    assert!(matches!(
-        blocks[3].content,
-        Some(whalerein_proto::content_block::Content::Attachment(_))
-    ));
+    let Some(whalerein_proto::content_block::Content::Attachment(attachment)) = &blocks[3].content
+    else {
+        panic!("attachment block");
+    };
+    assert_eq!(blocks[3].block_id, "attachment-3");
+    assert_eq!(attachment.attachment_ref, "sealed");
+    assert_eq!(attachment.cache_key, "cache-key");
+}
+
+#[test]
+fn sibling_attachment_blocks_get_distinct_positional_ids() {
+    // Two images committed in one message previously shared the literal
+    // `attachment` block id, so a shell that keys rows by id collapsed them.
+    let message = crate::HistoryMessage {
+        origin_attempt: None,
+        authored_at_unix_ms: 1,
+        message_id: "m".into(),
+        role: "user".into(),
+        text: String::new(),
+        blocks: (0..3)
+            .map(|index| {
+                crate::HistoryBlock::Attachment(crate::AttachmentContent {
+                    media_type: "image/png".into(),
+                    name: format!("p{index}.png"),
+                    size: index + 1,
+                    available: true,
+                    native: Some(crate::NativeAttachmentRef {
+                        attachment_id: format!("sha256:{index}"),
+                        media_type: "image/png".into(),
+                        width: Some(4 + index as u32),
+                        height: Some(3),
+                        bytes: Some(index + 1),
+                        name: None,
+                    }),
+                })
+            })
+            .collect(),
+    };
+    let projection = super::AttachmentProjection {
+        seal: &|native| format!("ref:{}", native.attachment_id),
+        cache_key: &|native| format!("key:{}", native.attachment_id),
+    };
+    let blocks = super::history_blocks(message.text, message.blocks, &projection);
+    let ids = blocks
+        .iter()
+        .map(|block| block.block_id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(ids, ["attachment-0", "attachment-1", "attachment-2"]);
+    let Some(whalerein_proto::content_block::Content::Attachment(second)) = &blocks[1].content
+    else {
+        panic!("attachment block");
+    };
+    assert_eq!(second.width, 5);
+    assert_eq!(second.height, 3);
+    assert_eq!(second.cache_key, "key:sha256:1");
 }
 
 #[tokio::test]

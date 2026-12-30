@@ -101,12 +101,15 @@ struct MessageRowView: View {
         .accessibilityIdentifier("message.\(item.itemId)")
     }
 
-    private var userAttachments: [TimelineBlock] {
-        contentBlocks.filter { if case .attachment = $0.payload { return true }; return false }
+    /// Display segments for this row: consecutive image attachments merge into
+    /// one gallery, everything else keeps its authored position.
+    private var displaySegments: [MessageDisplaySegment] {
+        MessageDisplaySegments.segments(for: contentBlocks)
     }
 
     private var userRow: some View {
-        let hasContent = !fullText.isEmpty || !userAttachments.isEmpty
+        let segments = displaySegments
+        let hasContent = !segments.isEmpty
         return Group {
             if hasContent || isUncertain || item.state == .failed {
                 HStack(alignment: .center, spacing: 2) {
@@ -117,25 +120,9 @@ struct MessageRowView: View {
                         statusButton(symbol: "exclamationmark.circle.fill", color: .red)
                     }
                     if hasContent {
-                        VStack(alignment: .leading, spacing: 8) {
-                            if !userAttachments.isEmpty {
-                                VStack(spacing: 6) {
-                                    ForEach(userAttachments) { block in
-                                        userAttachmentView(block)
-                                    }
-                                }
-                                .padding(.horizontal, 8)
-                                .padding(.top, 8)
-                                .padding(.bottom, fullText.isEmpty ? 8 : 0)
-                            }
-                            if !fullText.isEmpty {
-                                Text(verbatim: fullText)
-                                    .font(.body)
-                                    .foregroundStyle(.primary)
-                                    .textSelection(.enabled)
-                                    .padding(.horizontal, 14)
-                                    .padding(.top, userAttachments.isEmpty ? 10 : 0)
-                                    .padding(.bottom, 10)
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(segments) { segment in
+                                userSegmentView(segment)
                             }
                         }
                         .background(
@@ -150,19 +137,52 @@ struct MessageRowView: View {
     }
 
     @ViewBuilder
-    private func userAttachmentView(_ block: TimelineBlock) -> some View {
-        if case .attachment(let mediaType, let name, let size, let available, let reference) = block.payload {
-            AttachmentBlockView(
+    private func userSegmentView(_ segment: MessageDisplaySegment) -> some View {
+        switch segment {
+        case .block(let block):
+            switch block.payload {
+            case .text(let text):
+                Text(verbatim: text)
+                    .font(.body)
+                    .foregroundStyle(.primary)
+                    .textSelection(.enabled)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+            case .notice(_, _, let summary):
+                if let summary, !summary.isEmpty {
+                    Text(verbatim: summary)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                }
+            default:
+                blockView(block, embeddedInBubble: true)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+            }
+        case .attachment(let block):
+            if let attachment = InlineImageAttachment(block.payload) {
+                InlineImageAttachmentView(
+                    bridge: bridge,
+                    attachment: attachment,
+                    hostId: hostId,
+                    sessionId: sessionId,
+                    embeddedInBubble: true
+                )
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+            }
+        case .imageGallery(let payloads):
+            InlineImageGalleryView(
                 bridge: bridge,
-                mediaType: mediaType,
-                name: name,
-                size: size,
-                available: available,
-                attachmentRef: reference,
+                payloads: payloads,
                 hostId: hostId,
                 sessionId: sessionId,
                 embeddedInBubble: true
             )
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
         }
     }
 
@@ -220,6 +240,8 @@ struct MessageRowView: View {
                     ActiveWorkStepRows(
                         steps: steps,
                         bridge: bridge,
+                        hostId: hostId,
+                        sessionId: sessionId,
                         expandedBlockIds: expandedBlockIds,
                         onToggleExpand: onToggleExpand
                     )
@@ -227,6 +249,8 @@ struct MessageRowView: View {
                     TurnWorkDisclosure(
                         itemId: item.itemId,
                         bridge: bridge,
+                        hostId: hostId,
+                        sessionId: sessionId,
                         steps: steps,
                         durationText: durationText,
                         expandedBlockIds: expandedBlockIds,
@@ -242,8 +266,8 @@ struct MessageRowView: View {
             if !contentBlocks.isEmpty {
                 withMessageContextMenu(
                     VStack(alignment: .leading, spacing: 8) {
-                        ForEach(contentBlocks) { block in
-                            blockView(block)
+                        ForEach(displaySegments) { segment in
+                            segmentView(segment)
                         }
                     }
                 )
@@ -317,7 +341,31 @@ struct MessageRowView: View {
     }
 
     @ViewBuilder
-    private func blockView(_ block: TimelineBlock) -> some View {
+    private func segmentView(_ segment: MessageDisplaySegment) -> some View {
+        switch segment {
+        case .block(let block):
+            blockView(block)
+        case .attachment(let block):
+            if let attachment = InlineImageAttachment(block.payload) {
+                InlineImageAttachmentView(
+                    bridge: bridge,
+                    attachment: attachment,
+                    hostId: hostId,
+                    sessionId: sessionId
+                )
+            }
+        case .imageGallery(let payloads):
+            InlineImageGalleryView(
+                bridge: bridge,
+                payloads: payloads,
+                hostId: hostId,
+                sessionId: sessionId
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func blockView(_ block: TimelineBlock, embeddedInBubble: Bool = false) -> some View {
         switch block.payload {
         case .text(let text):
             MarkdownView(
@@ -333,7 +381,17 @@ struct MessageRowView: View {
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-        case .attachment(let mediaType, let name, let size, let available, let reference):
+        case .attachment(
+            let mediaType,
+            let name,
+            let size,
+            let available,
+            let reference,
+            _,
+            _,
+            _,
+            _
+        ):
             AttachmentBlockView(
                 bridge: bridge,
                 mediaType: mediaType,
@@ -342,7 +400,8 @@ struct MessageRowView: View {
                 available: available,
                 attachmentRef: reference,
                 hostId: hostId,
-                sessionId: sessionId
+                sessionId: sessionId,
+                embeddedInBubble: embeddedInBubble
             )
         case .reasoning, .tool:
             EmptyView()
