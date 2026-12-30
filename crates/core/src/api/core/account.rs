@@ -82,31 +82,40 @@ impl Core {
                 }
             }
         }
-        let tls = crate::access::tls::client_config(ca.as_deref(), roots.as_deref(), &[])
-            .map_err(CoreError::from)?;
-        let provider_tls =
-            crate::access::tls::provider_client_config(ca.as_deref(), roots.as_deref())
-                .map_err(CoreError::from)?;
+        let tls = self.tls_client_config(false)?;
+        let provider_tls = self.tls_client_config(true)?;
         let account = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(15))
+            .pool_idle_timeout(Duration::from_secs(15))
+            .tcp_keepalive(Duration::from_secs(15))
+            .connect_timeout(Duration::from_secs(5))
             .use_preconfigured_tls((*tls).clone())
             .build()
             .map_err(|_| CoreError::Unavailable("HTTP client initialization failed".into()))?;
         let access = reqwest::Client::builder()
             .timeout(crate::access::http::DEFAULT_TIMEOUT)
             .user_agent(concat!("whalerein-core/", env!("CARGO_PKG_VERSION")))
+            .pool_idle_timeout(Duration::from_secs(15))
+            .tcp_keepalive(Duration::from_secs(15))
+            .connect_timeout(Duration::from_secs(5))
             .use_preconfigured_tls((*tls).clone())
             .build()
             .map_err(|_| CoreError::Unavailable("HTTP client initialization failed".into()))?;
         let provider = reqwest::Client::builder()
             .timeout(crate::access::http::DEFAULT_TIMEOUT)
             .user_agent(concat!("whalerein-core/", env!("CARGO_PKG_VERSION")))
+            .pool_idle_timeout(Duration::from_secs(15))
+            .tcp_keepalive(Duration::from_secs(15))
+            .connect_timeout(Duration::from_secs(5))
             .use_preconfigured_tls((*provider_tls).clone())
             .build()
             .map_err(|_| {
                 CoreError::Unavailable("provider HTTP client initialization failed".into())
             })?;
+        #[cfg(test)]
+        self.http_pool_builds
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let pool = HttpClientPool {
             ca_pem: ca,
             platform_roots: roots,
@@ -116,6 +125,63 @@ impl Core {
         };
         *self.http_pool.lock().expect("http pool lock") = Some(pool);
         Ok((account, access, provider))
+    }
+
+    /// Return the shared rustls configuration for this trust setup.
+    ///
+    /// The builder installs an in-memory `ClientSessionStore`, so keeping one
+    /// `Arc<ClientConfig>` for the lifetime of the `Core` is what makes TLS 1.3
+    /// session resumption work across WebSocket reconnects. HTTP clients reuse
+    /// the very same configuration.
+    pub(crate) fn tls_client_config(
+        &self,
+        provider: bool,
+    ) -> CoreResult<Arc<rustls::ClientConfig>> {
+        use super::TlsConfigKey;
+
+        let key = TlsConfigKey {
+            ca_pem: self.ca_pem(),
+            platform_roots: self.platform_roots(),
+            provider,
+        };
+        if let Some(config) = self
+            .tls_configs
+            .lock()
+            .expect("tls configs")
+            .get(&key)
+            .cloned()
+        {
+            return Ok(config);
+        }
+        let config = if provider {
+            crate::access::tls::provider_client_config(
+                key.ca_pem.as_deref(),
+                key.platform_roots.as_deref(),
+            )
+        } else {
+            crate::access::tls::client_config(
+                key.ca_pem.as_deref(),
+                key.platform_roots.as_deref(),
+                &[],
+            )
+        }
+        .map_err(CoreError::from)?;
+        self.tls_configs
+            .lock()
+            .expect("tls configs")
+            .insert(key, Arc::clone(&config));
+        Ok(config)
+    }
+
+    /// Drop idle HTTP sockets after a suspend/resume boundary without touching
+    /// the shared TLS session cache.
+    ///
+    /// iOS may freeze the process with half-open TCP sockets in reqwest's pool;
+    /// reusing one after wake makes the first control-plane request stall on
+    /// retransmission. Replacing the pool forces a fresh dial while the
+    /// `rustls::ClientConfig` (and its resumption tickets) survives.
+    pub(super) fn invalidate_http_pool(&self) {
+        *self.http_pool.lock().expect("http pool lock") = None;
     }
 
     pub(crate) async fn cloud_transport(
@@ -154,11 +220,15 @@ impl Core {
                 if let Some(permit) = region.permission() {
                     if permit.is_fresh(now, local.expires) {
                         self.runtime.bind_cloud_session(&region.id);
+                        self.diagnostics
+                            .record_resume_timing("permit_ready", "cached", None);
                         return Ok(Some(region));
                     }
                     if permit.is_usable(now, local.expires) {
                         self.spawn_background_regional_renewal(identity);
                         self.runtime.bind_cloud_session(&region.id);
+                        self.diagnostics
+                            .record_resume_timing("permit_ready", "background", None);
                         return Ok(Some(region));
                     }
                 }
@@ -184,6 +254,8 @@ impl Core {
                         .is_some_and(|permit| permit.is_fresh(now, local.expires))
                 {
                     self.runtime.bind_cloud_session(&region.id);
+                    self.diagnostics
+                        .record_resume_timing("permit_ready", "cached", None);
                     return Ok(Some(region));
                 }
             }
@@ -197,6 +269,8 @@ impl Core {
             return Err(CoreError::AuthenticationRequired);
         }
         self.runtime.bind_cloud_session(&region.id);
+        self.diagnostics
+            .record_resume_timing("permit_ready", "renewed", None);
         Ok(Some(region))
     }
 

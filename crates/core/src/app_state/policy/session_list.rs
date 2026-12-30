@@ -400,7 +400,10 @@ pub(crate) fn session_connection_presentation(
         && !has_failed
         && ((!has_host_snapshot && !inventory_loaded) || showing_cached);
     if awaiting_initial_sync {
-        return SessionConnectionPresentation::Connecting;
+        // The Host link is already connected; only this page's inventory is
+        // still aligning. Reporting `Connecting` here made a healthy transport
+        // look broken and delayed the badge until the list query finished.
+        return SessionConnectionPresentation::Syncing;
     }
     let inventory = inventory_loaded.then_some(agents);
     match reachability {

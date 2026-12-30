@@ -182,6 +182,10 @@ impl Core {
                         complete,
                     )?;
                 }
+                if cursor.is_none() {
+                    self.diagnostics
+                        .record_resume_timing("sessions_loaded", "succeeded", None);
+                }
                 Ok(page)
             }
             Err(error) => Err(error),

@@ -580,6 +580,7 @@ async fn production_request_lane_waits_for_a_reconnecting_generation() {
         permit_refresh: None,
         permit_expires_at: None,
         route_refresh: None,
+        hub_lost: None,
         cloud_session: None,
         runtime: Arc::new(Runtime::new()),
         diagnostics: Arc::new(crate::diagnostics::journal::Diagnostics::default()),

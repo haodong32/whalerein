@@ -55,6 +55,16 @@ final class ConversationBucketConnectionStatusSnapshots: XCTestCase {
         )
     }
 
+    func test_syncing() {
+        assertSnapshotView(
+            ConversationFixtures.connectionStatusSurface(.syncing),
+            bucket: .conversation,
+            kind: .component,
+            component: "connection-status",
+            state: "syncing"
+        )
+    }
+
     func test_hostOfflineCached() {
         assertSnapshotView(
             ConversationFixtures.connectionStatusSurface(.hostOffline(cached: true)),
@@ -743,6 +753,40 @@ final class ConversationBucketScreenSnapshots: XCTestCase {
             kind: .screen,
             component: "conversation-reconnecting",
             state: "reconnecting",
+            settle: .async(seconds: 0.9)
+        )
+    }
+
+    func test_syncingConversation() async throws {
+        var messages = ConversationFixtures.transcriptMessages()
+        // The cached transcript is visible and the online baseline never lands,
+        // so the page is `Live` and still aligning (the Syncing state).
+        messages.append([
+            "id": "short-3",
+            "role": "assistant",
+            "text": "Older transcript window still aligning.",
+            "at": ConversationFixtures.fixedUnixMs + 4_000,
+        ])
+        let bridge = try ConversationFixtures.makeBridge(
+            messages: messages,
+            cachedHistory: true,
+            historyPending: true
+        )
+        await bridge.openConversation(
+            hostId: ConversationFixtures.hostId,
+            sessionId: ConversationFixtures.sessionId,
+            title: ConversationFixtures.sessionTitle
+        )
+        let syncing = await ConversationFixtures.waitUntil {
+            bridge.conversation?.connectionPresentation == .syncing
+        }
+        XCTAssertTrue(syncing, "a live page with an incomplete history window is syncing")
+        assertSnapshotView(
+            screen(bridge),
+            bucket: .conversation,
+            kind: .screen,
+            component: "conversation-syncing",
+            state: "syncing",
             settle: .async(seconds: 0.9)
         )
     }

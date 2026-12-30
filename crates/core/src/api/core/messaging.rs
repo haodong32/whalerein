@@ -7,7 +7,6 @@ use crate::commands::RecoveredCommand;
 pub(super) enum AuthorityDelivery {
     Fresh,
     Stale,
-    GenerationChanged,
 }
 
 /// Signed validity window of a relayed Host authority.
@@ -42,12 +41,19 @@ pub(super) struct HandshakeAuthority {
     pub proof_key: crate::access::http::SessionProofKey,
 }
 
+/// A settled channel together with the transport it was negotiated on.
+///
+/// `connection`/`prepared` are `None` on the test-only legacy HTTP query lane,
+/// which has no WebSocket transport to attach to.
+pub(crate) struct EnsuredChannel<T> {
+    pub connection: Option<std::sync::Arc<crate::connection::HostConnection>>,
+    pub prepared: Option<T>,
+    pub channel: crate::security::SecureChannel,
+}
+
 /// A fetched authority retained until its renewal instant.
 #[derive(Clone)]
 pub(super) struct CachedAuthority {
-    /// Access connection generation the Host staged it on (zero before the
-    /// first connection).
-    generation: u64,
     /// Earliest instant a renewal is due (70% of the signed lifetime).
     renew_after: i64,
     issued_at_unix_ms: i64,
@@ -264,21 +270,14 @@ impl Core {
         }
     }
 
-    /// Decide whether a cached authority delivery is still usable.
+    /// Decide whether a cached authority delivery is still before its renewal
+    /// instant.
     ///
-    /// A Host restart clears its in-memory staging area and advances the
-    /// connection generation, so a delivery cached against the previous
-    /// generation must be fetched again. A cache entry recorded before any
-    /// connection existed (generation zero) stays valid for the first one.
-    pub(super) fn authority_delivery_state(
-        cached_generation: u64,
-        renew_after: i64,
-        generation: u64,
-        now: i64,
-    ) -> AuthorityDelivery {
-        if cached_generation != 0 && cached_generation != generation {
-            return AuthorityDelivery::GenerationChanged;
-        }
+    /// The cache is not tied to the client WebSocket generation: a transport
+    /// reconnect keeps the Hub-held channel and its staged permit. Real
+    /// invalidation (`HostPresence { online: false }`, revocation, logout)
+    /// clears the entry explicitly.
+    pub(super) fn authority_delivery_state(renew_after: i64, now: i64) -> AuthorityDelivery {
         if now < renew_after {
             AuthorityDelivery::Fresh
         } else {
@@ -359,29 +358,16 @@ impl Core {
             .clone()
     }
 
-    /// The current Access connection generation, or zero before the first one.
-    fn authority_connection_generation(&self, host_id: &str) -> u64 {
-        self.connections
-            .running(host_id)
-            .map_or(0, |connection| connection.generation())
-    }
-
     /// The cached authority when a new handshake can reuse it: still before its
     /// renewal instant and comfortably before its signed expiry.
-    fn reusable_authority(
-        &self,
-        key: &str,
-        generation: u64,
-        now: i64,
-    ) -> Option<(Vec<u8>, AuthorityWindow)> {
-        let cached = self.cached_authority(key, generation)?;
+    fn reusable_authority(&self, key: &str, now: i64) -> Option<(Vec<u8>, AuthorityWindow)> {
+        let cached = self.cached_authority(key)?;
         // A *new* handshake must have enough signed validity left to finish:
         // the Host re-checks `expires > now` when it verifies message 3, so a
         // permit that expires mid-handshake would fail a slow but valid connect.
         // The 70% renewal rule stays for established channels only.
         let handshake_headroom = Self::authority_handshake_headroom();
-        match Self::authority_delivery_state(cached.generation, cached.renew_after, generation, now)
-        {
+        match Self::authority_delivery_state(cached.renew_after, now) {
             AuthorityDelivery::Fresh
                 if cached.expires_at_unix_ms.saturating_sub(now) > handshake_headroom =>
             {
@@ -391,40 +377,28 @@ impl Core {
             // Past the renewal instant the next reuse triggers a background
             // renewal; until then a fresh fetch keeps the new channel honest.
             AuthorityDelivery::Fresh | AuthorityDelivery::Stale => None,
-            // `cached_authority` already dropped a generation-changed entry.
-            AuthorityDelivery::GenerationChanged => None,
         }
     }
 
-    /// Read the cached authority for `key`, dropping it when the Host restarted
-    /// (the staging area is per connection generation).
-    fn cached_authority(&self, key: &str, generation: u64) -> Option<CachedAuthority> {
-        let mut deliveries = self
-            .authority_deliveries
+    /// Read the cached authority for `key`.
+    fn cached_authority(&self, key: &str) -> Option<CachedAuthority> {
+        self.authority_deliveries
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let cached = deliveries.get(key).cloned()?;
-        if cached.generation != 0 && cached.generation != generation {
-            // The Host restarts with a fresh in-memory staging area; a permit
-            // staged on the previous connection is gone.
-            deliveries.remove(key);
-            return None;
-        }
-        Some(cached)
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(key)
+            .cloned()
     }
 
     fn store_authority(
         &self,
         key: &str,
         session_id: &str,
-        generation: u64,
         raw: &[u8],
         window: AuthorityWindow,
         now: i64,
     ) -> CoreResult<()> {
         let renew_after = Self::validate_authority_window(window, now)?;
         let cached = CachedAuthority {
-            generation,
             renew_after,
             issued_at_unix_ms: window.issued_at_unix_ms,
             expires_at_unix_ms: window.expires_at_unix_ms,
@@ -455,15 +429,15 @@ impl Core {
     {
         let key = format!("{session_id}|{host_id}");
         let now = crate::util::now_unix_ms();
-        let generation = self.authority_connection_generation(host_id);
-        if let Some(cached) = self.reusable_authority(&key, generation, now) {
+        if let Some(cached) = self.reusable_authority(&key, now) {
+            self.diagnostics
+                .record_resume_timing("authority_ready", "cached", Some(true));
             return Ok(cached);
         }
         let delivery_lock = self.authority_delivery_lock(&key, session_id);
         let _guard = delivery_lock.lock().await;
         let now = crate::util::now_unix_ms();
-        let generation = self.authority_connection_generation(host_id);
-        if let Some(cached) = self.reusable_authority(&key, generation, now) {
+        if let Some(cached) = self.reusable_authority(&key, now) {
             return Ok(cached);
         }
         let (raw, window) = fetch(now).await?;
@@ -482,7 +456,9 @@ impl Core {
                 "Host authority expires in {remaining}ms, before the channel handshake can finish"
             )));
         }
-        self.store_authority(&key, session_id, generation, &raw, window, now)?;
+        self.store_authority(&key, session_id, &raw, window, now)?;
+        self.diagnostics
+            .record_resume_timing("authority_ready", "handshake", None);
         Ok((raw, window))
     }
 
@@ -606,8 +582,7 @@ impl Core {
         let delivery_lock = self.authority_delivery_lock(&key, &session_id);
         let _guard = delivery_lock.lock().await;
         let now = crate::util::now_unix_ms();
-        let generation = self.authority_connection_generation(host_id);
-        if let Some(cached) = self.cached_authority(&key, generation) {
+        if let Some(cached) = self.cached_authority(&key) {
             // Another caller (or the background task) already refreshed it: a
             // renewal is only skipped while the cached entry is before its
             // renewal instant, not merely while it is unexpired.
@@ -633,7 +608,7 @@ impl Core {
         access.relay_authority(host_id, &raw).await?;
         self.diagnostics
             .record_stage("core", "authority", "renewed", "none");
-        self.store_authority(&key, &session_id, generation, &raw, window, now)?;
+        self.store_authority(&key, &session_id, &raw, window, now)?;
         Ok(())
     }
 
@@ -691,20 +666,30 @@ impl Core {
         };
         let key = format!("{session_id}|{host_id}");
         let now = crate::util::now_unix_ms();
-        let generation = self.authority_connection_generation(host_id);
-        let Some(cached) = self.cached_authority(&key, generation) else {
+        let Some(cached) = self.cached_authority(&key) else {
             // No permit is tracked for this channel: refresh it in the
             // background so later `proof_expected` dispatches stay authorized.
             self.spawn_background_authority_renewal(host_id, key);
             return Ok(());
         };
         match Self::authority_renewal_decision(cached.window(), now) {
-            AuthorityRenewal::None => Ok(()),
-            AuthorityRenewal::Background => {
-                self.spawn_background_authority_renewal(host_id, key);
+            AuthorityRenewal::None => {
+                self.diagnostics
+                    .record_resume_timing("authority_ready", "cached", Some(true));
                 Ok(())
             }
-            AuthorityRenewal::Blocking => self.renew_authority_for_host(host_id).await,
+            AuthorityRenewal::Background => {
+                self.spawn_background_authority_renewal(host_id, key);
+                self.diagnostics
+                    .record_resume_timing("authority_ready", "background", Some(true));
+                Ok(())
+            }
+            AuthorityRenewal::Blocking => {
+                self.renew_authority_for_host(host_id).await?;
+                self.diagnostics
+                    .record_resume_timing("authority_ready", "renewed", Some(true));
+                Ok(())
+            }
         }
     }
 
@@ -725,6 +710,16 @@ impl Core {
             .clear();
     }
 
+    /// Drop the staged authority for one Host after the Hub lost its channel
+    /// registry. Other Hosts and other App sessions keep their permits.
+    pub(super) fn clear_authority_for_host(&self, host_id: &str) {
+        let suffix = format!("|{host_id}");
+        self.authority_deliveries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|key, _| !key.ends_with(&suffix));
+    }
+
     /// Install a synthetic cached authority so a test can place the renewal
     /// decision at an exact point of its signed lifetime without waiting.
     #[cfg(test)]
@@ -736,12 +731,10 @@ impl Core {
         expires_at_unix_ms: i64,
         raw: Vec<u8>,
     ) -> CoreResult<()> {
-        let generation = self.authority_connection_generation(host_id);
         let key = format!("{session_id}|{host_id}");
         self.store_authority(
             &key,
             session_id,
-            generation,
             &raw,
             AuthorityWindow {
                 issued_at_unix_ms,
@@ -756,7 +749,10 @@ impl Core {
         host_id: &str,
         force_new: bool,
     ) -> CoreResult<crate::security::SecureChannel> {
-        self.ensure_channel_inner(host_id, force_new, None).await
+        Ok(self
+            .ensure_channel_inner(host_id, force_new, None)
+            .await?
+            .channel)
     }
 
     async fn ensure_channel_after(
@@ -764,8 +760,10 @@ impl Core {
         host_id: &str,
         stale_channel_id: &str,
     ) -> CoreResult<crate::security::SecureChannel> {
-        self.ensure_channel_inner(host_id, true, Some(stale_channel_id))
-            .await
+        Ok(self
+            .ensure_channel_inner(host_id, true, Some(stale_channel_id))
+            .await?
+            .channel)
     }
 
     pub(super) async fn ensure_channel_inner(
@@ -773,7 +771,26 @@ impl Core {
         host_id: &str,
         force_new: bool,
         stale_channel_id: Option<&str>,
-    ) -> CoreResult<crate::security::SecureChannel> {
+    ) -> CoreResult<EnsuredChannel<()>> {
+        self.ensure_channel_for(host_id, force_new, stale_channel_id, |_| ())
+            .await
+    }
+
+    /// Ensure a channel while letting the caller attach to the transport it
+    /// settled on.
+    ///
+    /// The prepared value is produced synchronously as soon as the connection
+    /// exists (before admission), and again for every replacement the managed
+    /// authorization retry opens, so an observation never misses a frame. It is
+    /// absent only on the test-only legacy HTTP query lane, which has no
+    /// transport to attach to.
+    pub(crate) async fn ensure_channel_for<T>(
+        &self,
+        host_id: &str,
+        force_new: bool,
+        stale_channel_id: Option<&str>,
+        prepare: impl Fn(&std::sync::Arc<crate::connection::HostConnection>) -> T,
+    ) -> CoreResult<EnsuredChannel<T>> {
         #[cfg(test)]
         let legacy_http = self
             .legacy_http_queries
@@ -781,28 +798,69 @@ impl Core {
         #[cfg(not(test))]
         let legacy_http = false;
         if !force_new && stale_channel_id.is_none() && !self.runtime.is_revoked() {
-            // The cached channel is only reusable while the transport
-            // generation that negotiated it is still current; an Access
-            // restart replaces the connection and invalidates the channel even
-            // though the Runtime still holds it.
-            if let Some(connection) = self.connections.running(host_id) {
-                if connection.channel_generation() == connection.generation() {
-                    if let Some(channel) = self
-                        .runtime
-                        .channel(host_id)
-                        .filter(|channel| !channel.rotation_required())
-                    {
-                        // A live channel outlives the scoped authority (hours vs
-                        // 60s). This is the only point that can notice the
-                        // permit decaying under a reused channel, so keep it
-                        // fresh without re-handshaking. Standalone sessions
-                        // carry no authority at all.
-                        if !legacy_http {
-                            self.maintain_authority_for_reuse(host_id).await?;
-                        }
-                        return Ok(channel);
-                    }
+            if let Some(channel) = self
+                .runtime
+                .channel(host_id)
+                .filter(|channel| !channel.rotation_required())
+            {
+                if legacy_http {
+                    return Ok(EnsuredChannel {
+                        connection: None,
+                        prepared: None,
+                        channel,
+                    });
                 }
+                // A cached channel survives a client WebSocket reconnect: the
+                // channel is Client<->Hub end-to-end state that the Hub keeps
+                // for 30 minutes, while the Access socket is only a carrier.
+                // Wait for the carrier and keep the staged authority fresh
+                // concurrently, so a cold authority renewal and the WebSocket
+                // dial cost `max` instead of their sum.
+                let regional = self.cloud_transport().await?;
+                let ws_reused = self.connections.running(host_id).is_some_and(|conn| {
+                    conn.snapshot().state == crate::api::ConnectionState::Connected
+                });
+                let cancellation = Cancellation::new();
+                let (ready, authority) = tokio::join!(
+                    self.ready_host_transport(host_id, regional, &cancellation, &prepare),
+                    self.maintain_authority_for_reuse(host_id),
+                );
+                let (connection, prepared) = ready.inspect_err(|error| {
+                    self.diagnostics.record_stage(
+                        error.source_layer(),
+                        "ws_subscription",
+                        "unavailable",
+                        error.code(),
+                    );
+                })?;
+                self.diagnostics.record_resume_timing(
+                    "ws_connected",
+                    self.diagnostics.ws_family(),
+                    Some(ws_reused),
+                );
+                authority?;
+                // A revocation or a Hub-offline presence that landed while the
+                // carrier was recovering may have cleared the channel. If the
+                // device is still authorized, fall through to negotiate a fresh
+                // channel immediately instead of failing the caller with a
+                // retryable error and incurring backoff.
+                if let Some(channel) = self
+                    .runtime
+                    .channel(host_id)
+                    .filter(|channel| !channel.rotation_required())
+                {
+                    self.diagnostics
+                        .record_resume_timing("channel_ready", "reused", Some(true));
+                    return Ok(EnsuredChannel {
+                        connection: Some(connection),
+                        prepared: Some(prepared),
+                        channel,
+                    });
+                }
+                if self.runtime.is_revoked() {
+                    return Err(CoreError::Revoked);
+                }
+                drop(prepared);
             }
         }
         self.diagnostics
@@ -814,7 +872,7 @@ impl Core {
             let access = self.access_client().await?;
             let expected = self.confirmed_host_fingerprint(host_id)?;
             let grant_id = self.confirmed_host_grant_id(host_id);
-            return crate::runtime::channel::ensure_channel(
+            let channel = crate::runtime::channel::ensure_channel(
                 &self.runtime,
                 &access,
                 &identity.key,
@@ -824,7 +882,12 @@ impl Core {
                 Some(&expected),
                 grant_id.as_deref(),
             )
-            .await;
+            .await?;
+            return Ok(EnsuredChannel {
+                connection: None,
+                prepared: None,
+                channel,
+            });
         }
         let handshake = async {
             let config = self.require_config()?;
@@ -836,6 +899,9 @@ impl Core {
             // its own active snapshot. A legacy profile sends nothing.
             let grant_id = config.host_grant_id_for(host_id).map(str::to_owned);
             let regional = self.cloud_transport().await?;
+            let ws_reused = self.connections.running(host_id).is_some_and(|conn| {
+                conn.snapshot().state == crate::api::ConnectionState::Connected
+            });
             // The Cloud-signed authority and the authorized WebSocket
             // subscription are independent, so a cold connect pays for
             // `max(authority, ws_ready)` instead of their sum. `join!` is used
@@ -848,10 +914,10 @@ impl Core {
             let cancellation = Cancellation::new();
             let (authority, ready) = tokio::join!(
                 self.fetch_authority_for_handshake(host_id),
-                self.ready_host_transport(host_id, regional, &cancellation, |_| ()),
+                self.ready_host_transport(host_id, regional, &cancellation, &prepare),
             );
             let authority = authority?;
-            let (connection, ()) = ready.inspect_err(|error| {
+            let (connection, prepared) = ready.inspect_err(|error| {
                 self.diagnostics.record_stage(
                     error.source_layer(),
                     "ws_subscription",
@@ -859,6 +925,11 @@ impl Core {
                     error.code(),
                 );
             })?;
+            self.diagnostics.record_resume_timing(
+                "ws_connected",
+                self.diagnostics.ws_family(),
+                Some(ws_reused),
+            );
             let signed_authority =
                 authority
                     .as_ref()
@@ -868,7 +939,7 @@ impl Core {
                         expires_at_unix_ms: authority.window.expires_at_unix_ms,
                         proof_key: &authority.proof_key,
                     });
-            if let Some(stale) = stale_channel_id {
+            let opened = if let Some(stale) = stale_channel_id {
                 ensure_channel_after_on(
                     &self.runtime,
                     &access,
@@ -896,7 +967,8 @@ impl Core {
                     signed_authority,
                 )
                 .await
-            }
+            };
+            opened.map(|channel| (connection, prepared, channel))
         };
         let opened = match tokio::time::timeout(
             Duration::from_millis(crate::runtime::channel::HANDSHAKE_TIMEOUT_MS as u64),
@@ -922,7 +994,14 @@ impl Core {
             },
             opened.as_ref().err().map_or("none", CoreError::code),
         );
-        self.settle(opened).await
+        let (connection, prepared, channel) = self.settle(opened).await?;
+        self.diagnostics
+            .record_resume_timing("channel_ready", "handshake", Some(false));
+        Ok(EnsuredChannel {
+            connection: Some(connection),
+            prepared: Some(prepared),
+            channel,
+        })
     }
 
     pub(crate) async fn query(

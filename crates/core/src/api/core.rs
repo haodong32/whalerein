@@ -217,6 +217,14 @@ pub(super) struct HttpClientPool {
     pub(super) provider: reqwest::Client,
 }
 
+/// Cache key for one shared rustls client configuration.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct TlsConfigKey {
+    ca_pem: Option<Vec<u8>>,
+    platform_roots: Option<Vec<u8>>,
+    provider: bool,
+}
+
 #[derive(Clone)]
 pub struct Core {
     options: CoreOptions,
@@ -259,6 +267,13 @@ pub struct Core {
     /// rediscovering the store through a process-global path.
     platform_roots: Option<Arc<Vec<u8>>>,
     http_pool: Arc<Mutex<Option<HttpClientPool>>>,
+    /// Shared `rustls::ClientConfig` per trust configuration, so reqwest and
+    /// every WebSocket reconnect reuse one in-memory TLS session cache.
+    tls_configs: Arc<Mutex<std::collections::HashMap<TlsConfigKey, Arc<rustls::ClientConfig>>>>,
+    /// Test-only count of rebuilt HTTP pools, so invalidation is observable
+    /// rather than inferred from a transport side effect.
+    #[cfg(test)]
+    pub(super) http_pool_builds: Arc<std::sync::atomic::AtomicUsize>,
     regional_renewal_lock: Arc<tokio::sync::Mutex<()>>,
     regional_renewal_in_flight: Arc<AtomicBool>,
     /// Per-profile node-quality probe cooldown and single-flight gate.

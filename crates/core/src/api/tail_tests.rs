@@ -1069,11 +1069,11 @@ async fn a_bounded_tail_on_an_offline_host_reports_host_offline_not_timeout() {
         .watch_session(&key, Some(Duration::from_secs(2)), |_| true)
         .await
         .unwrap_err();
-    // The fixture's raw listener never answers the WebSocket connection, so the
-    // bounded wait reports its own timeout before Access can report the Host
-    // offline hint. It never fabricates output or a success.
-    assert_eq!(error.code(), "timeout");
-    assert_eq!(error.exit_code(), 7);
+    // The shared Host connection already carries Access' offline presence, so
+    // the bounded wait reports the actionable Host condition instead of a bare
+    // timeout. It never fabricates output or a success.
+    assert_eq!(error.code(), "host_offline");
+    assert_eq!(error.exit_code(), 5);
 }
 
 #[tokio::test]

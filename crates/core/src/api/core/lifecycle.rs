@@ -230,6 +230,9 @@ impl Core {
             instance,
             platform_roots: platform_roots.map(Arc::new),
             http_pool: Arc::new(Mutex::new(None)),
+            tls_configs: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            #[cfg(test)]
+            http_pool_builds: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             regional_renewal_lock: Arc::new(tokio::sync::Mutex::new(())),
             regional_renewal_in_flight: Arc::new(AtomicBool::new(false)),
             node_probe: Arc::new(super::NodeProbeState::new()),
@@ -562,10 +565,14 @@ impl Core {
             Some(url) => WsSettings::parse_with_policy(&url, policy)?,
             None => WsSettings::from_access_url_with_policy(&config.access_url, policy)?,
         };
-        Ok(settings
+        let settings = settings
             .with_ca(self.ca_pem())
             .with_platform_roots(self.platform_roots())
-            .with_transport_budget(self.transport_budget()))
+            .with_transport_budget(self.transport_budget());
+        if settings.secure() {
+            return Ok(settings.with_client_config(self.tls_client_config(false)?));
+        }
+        Ok(settings)
     }
 
     /// Load the cache key that encrypts the local draft store. Reads never

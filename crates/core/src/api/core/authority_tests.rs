@@ -92,31 +92,12 @@ async fn standalone_device_tokens_need_no_cloud_authority() {
 #[test]
 fn authority_delivery_is_reused_until_the_renewal_instant() {
     assert_eq!(
-        Core::authority_delivery_state(0, 1_000, 7, 999),
+        Core::authority_delivery_state(1_000, 999),
         AuthorityDelivery::Fresh
     );
     assert_eq!(
-        Core::authority_delivery_state(7, 1_000, 7, 999),
-        AuthorityDelivery::Fresh
-    );
-    assert_eq!(
-        Core::authority_delivery_state(7, 1_000, 7, 1_000),
+        Core::authority_delivery_state(1_000, 1_000),
         AuthorityDelivery::Stale
-    );
-}
-
-#[test]
-fn a_host_restart_invalidates_the_cached_authority() {
-    // The Host stages authorities in memory; a new connection generation means
-    // the previously staged copy is gone and must be fetched again.
-    assert_eq!(
-        Core::authority_delivery_state(3, 9_999, 4, 1),
-        AuthorityDelivery::GenerationChanged
-    );
-    // An authority recorded before the first connection stays valid for it.
-    assert_eq!(
-        Core::authority_delivery_state(0, 9_999, 4, 1),
-        AuthorityDelivery::Fresh
     );
 }
 

@@ -1989,7 +1989,12 @@ pub(super) fn schedule_resume_conversation_reconnect(shared: Arc<Shared>, host_i
         if !state.conversation.needs_resume_reconnect(&host_id) {
             return None;
         }
-        state.conversation.begin_reconnect()
+        let transport_connected = state.shell.host(&host_id).is_some_and(|host| {
+            host.connection == crate::app_state::snapshot::HostConnectionState::Connected
+        });
+        state
+            .conversation
+            .begin_reconnect_with_transport(transport_connected)
     });
     let Some((session, generation)) = target else {
         return;

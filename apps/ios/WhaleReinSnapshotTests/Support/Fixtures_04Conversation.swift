@@ -48,6 +48,8 @@ enum ConversationFixtures {
         running: Bool = false,
         pagedHistory: Bool = false,
         shortHistory: Bool = false,
+        cachedHistory: Bool = false,
+        historyPending: Bool = false,
         historyRevoked: Bool = false,
         emptyConversation: Bool = false,
         nextAttentionTitle: String? = nil
@@ -61,6 +63,8 @@ enum ConversationFixtures {
             "running": running,
             "paged_history": pagedHistory,
             "short_history": shortHistory,
+            "cached_history": cachedHistory,
+            "history_pending": historyPending,
             "session_history_revoked": historyRevoked,
         ]
         if let nextAttentionTitle {

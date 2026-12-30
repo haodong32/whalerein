@@ -170,7 +170,8 @@ impl Core {
                         stale_channel_id.is_some(),
                         stale_channel_id.as_deref(),
                     )
-                    .await?;
+                    .await?
+                    .channel;
                 attempted_channel = Some(channel.channel_id().to_owned());
                 let commands = self
                     .command_service_for_session(expected_session.as_deref())

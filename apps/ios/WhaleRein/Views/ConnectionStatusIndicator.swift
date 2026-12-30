@@ -16,7 +16,7 @@ extension SessionConnectionPresentation {
 
     var isTransient: Bool {
         switch self {
-        case .connecting, .reconnecting:
+        case .connecting, .reconnecting, .syncing:
             return true
         default:
             return false
@@ -118,7 +118,7 @@ struct ConnectionStatusIndicator: View {
         switch shown {
         case .degraded, .terminal:
             return true
-        case .healthy, .connecting, .reconnecting, .hostOffline, .agentOffline:
+        case .healthy, .connecting, .reconnecting, .syncing, .hostOffline, .agentOffline:
             return false
         }
     }
@@ -127,7 +127,7 @@ struct ConnectionStatusIndicator: View {
         switch shown {
         case .healthy:
             return .green
-        case .degraded, .connecting, .reconnecting:
+        case .degraded, .connecting, .reconnecting, .syncing:
             return .orange
         case .hostOffline, .agentOffline:
             return Color(.tertiaryLabel)
@@ -144,6 +144,8 @@ struct ConnectionStatusIndicator: View {
             return L10nKey.sessionsStatusConnecting.string
         case .reconnecting:
             return L10n.conversationConnectionReconnecting.string
+        case .syncing:
+            return L10n.conversationConnectionSyncing.string
         case .hostOffline(let cached):
             return cached
                 ? L10nKey.sessionsStatusOfflineCached.string

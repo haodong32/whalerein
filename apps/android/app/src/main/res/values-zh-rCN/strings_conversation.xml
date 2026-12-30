@@ -16,7 +16,7 @@
     <string name="conversation_cancel">取消</string>
 
     <string name="conversation_status_loading">正在加载…</string>
-    <string name="conversation_status_resyncing">正在与主机同步…</string>
+    <string name="conversation_status_resyncing">同步中</string>
     <string name="conversation_cached_badge">显示的是缓存历史</string>
     <string name="conversation_history_load_older">加载更早的消息</string>
     <string name="conversation_history_load_cached">读取缓存历史</string>
