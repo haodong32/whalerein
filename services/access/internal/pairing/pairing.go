@@ -104,16 +104,17 @@ type PolicySink interface {
 
 // Dependencies wires the pairing service.
 type Dependencies struct {
-	Store     Store
-	Policy    PolicySink
-	Transport Transport
-	Presence  Presence
-	Config    Config
-	Metrics   *diagnostics.Metrics
-	Masker    *diagnostics.Masker
-	Logger    *slog.Logger
-	Now       func() time.Time
-	Random    io.Reader
+	Store                   Store
+	Policy                  PolicySink
+	Transport               Transport
+	Presence                Presence
+	Config                  Config
+	Metrics                 *diagnostics.Metrics
+	Masker                  *diagnostics.Masker
+	Logger                  *slog.Logger
+	Now                     func() time.Time
+	Random                  io.Reader
+	OnCloudPairingCommitted func(context.Context)
 }
 
 const (
@@ -153,16 +154,17 @@ func validHostGrantID(value string) bool {
 }
 
 type Service struct {
-	store     Store
-	policy    PolicySink
-	transport Transport
-	presence  Presence
-	cfg       Config
-	metrics   *diagnostics.Metrics
-	masker    *diagnostics.Masker
-	logger    *slog.Logger
-	now       func() time.Time
-	random    io.Reader
+	store                   Store
+	policy                  PolicySink
+	transport               Transport
+	presence                Presence
+	cfg                     Config
+	metrics                 *diagnostics.Metrics
+	masker                  *diagnostics.Masker
+	logger                  *slog.Logger
+	now                     func() time.Time
+	random                  io.Reader
+	onCloudPairingCommitted func(context.Context)
 
 	locksMu sync.Mutex
 	locks   map[string]*tokenLock
@@ -198,17 +200,18 @@ func New(deps Dependencies) (*Service, error) {
 		deps.Random = rand.Reader
 	}
 	return &Service{
-		store:     deps.Store,
-		policy:    deps.Policy,
-		transport: deps.Transport,
-		presence:  deps.Presence,
-		cfg:       deps.Config,
-		metrics:   deps.Metrics,
-		masker:    deps.Masker,
-		logger:    deps.Logger,
-		now:       deps.Now,
-		random:    deps.Random,
-		locks:     make(map[string]*tokenLock),
+		store:                   deps.Store,
+		policy:                  deps.Policy,
+		transport:               deps.Transport,
+		presence:                deps.Presence,
+		cfg:                     deps.Config,
+		metrics:                 deps.Metrics,
+		masker:                  deps.Masker,
+		logger:                  deps.Logger,
+		now:                     deps.Now,
+		random:                  deps.Random,
+		onCloudPairingCommitted: deps.OnCloudPairingCommitted,
+		locks:                   make(map[string]*tokenLock),
 	}, nil
 }
 

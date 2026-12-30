@@ -501,6 +501,19 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		return err
 	}
 
+	var onCloudPairingCommitted func(context.Context)
+	if controlClient != nil {
+		cc := controlClient
+		onCloudPairingCommitted = func(ctx context.Context) {
+			syncCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			if _, err := cc.Heartbeat(syncCtx); err != nil {
+				logger.Warn("post-pairing control heartbeat failed", "error", err.Error())
+				cc.Trigger()
+			}
+		}
+	}
+
 	pairingService, err := pairing.New(pairing.Dependencies{
 		Store:     db.Control(),
 		Policy:    enforcer,
@@ -515,9 +528,10 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 			MaxFailures:     cfg.Pairing.MaxFailures,
 			ProtocolVersion: cfg.Protocol.Version,
 		},
-		Metrics: metrics,
-		Masker:  masker,
-		Logger:  logger,
+		Metrics:                 metrics,
+		Masker:                  masker,
+		Logger:                  logger,
+		OnCloudPairingCommitted: onCloudPairingCommitted,
 	})
 	if err != nil {
 		return err
