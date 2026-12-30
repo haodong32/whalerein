@@ -18,9 +18,8 @@ struct SessionListContentSectionsView: View {
     let recentSessions: [SessionRow]
     /// Row subtitle shape: on for a Multi-Agent Host with no active Agent filter.
     let multiAgent: Bool
-    @Binding var selectedId: String?
-    @Binding var activeProjectScopeCwd: String?
     @Binding var createContext: SessionCreateContext?
+    let onOpenProject: (ProjectDrillDownTarget) -> Void
     let onSelect: (SessionRow) -> Void
     let onDetails: (SessionRow) -> Void
     let onFork: (SessionRow) -> Void
@@ -81,24 +80,13 @@ struct SessionListContentSectionsView: View {
         ProjectSectionsView(
             sections: bridge.sessionProjectSections,
             bridge: bridge,
-            selectedId: $selectedId,
-            activeProjectScopeCwd: $activeProjectScopeCwd,
             hostId: bridge.sessionHostId,
             canCreateEmpty: bridge.canCreateSession(hostId: bridge.sessionHostId)
                 && bridge.hostStatus(
                     for: bridge.sessionHostId,
                     fallbackOnline: bridge.host(bridge.sessionHostId)?.online ?? false
                 ).isOnline,
-            onSelect: onSelect,
-            onDetails: onDetails,
-            onFork: onFork,
-            onCreate: { project in
-                createContext = SessionCreateContext(
-                    hostId: bridge.sessionHostId,
-                    agentId: project.instanceId,
-                    cwd: project.cwd
-                )
-            },
+            onOpenProject: onOpenProject,
             onCreateEmpty: {
                 createContext = SessionCreateContext(
                     hostId: bridge.sessionHostId,
@@ -169,4 +157,12 @@ struct SessionListPaginationFooter: View {
             onLoadMore()
         }
     }
+}
+
+struct SessionCreateContext: Identifiable {
+    let hostId: String
+    /// Explicit project/workspace folder context from a project row.
+    var agentId: String? = nil
+    var cwd: String? = nil
+    var id: String { "\(hostId)/\(agentId ?? "")/\(cwd ?? "")" }
 }

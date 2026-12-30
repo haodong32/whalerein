@@ -51,7 +51,10 @@ struct SessionProjectRow: View {
                 }
             }
             Spacer(minLength: 6)
-            Text(verbatim: String(format: L10nKey.sessionsProjectCount.string, Int64(project.sessionCount)))
+            Text(verbatim: String.localizedStringWithFormat(
+                NSLocalizedString(L10nKey.sessionsProjectCount.rawValue, comment: ""),
+                Int64(project.sessionCount)
+            ))
                 .font(.callout.monospacedDigit())
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
@@ -62,23 +65,74 @@ struct SessionProjectRow: View {
     }
 }
 
+/// Target pushed onto the sidebar's own `NavigationStack` when a project row is
+/// tapped. Using a `Button` + `.navigationDestination(item:)` keeps the project
+/// drill-down inside the sidebar column instead of triggering
+/// `NavigationSplitView`'s `detail` column (which showed the empty placeholder).
+struct ProjectDrillDownTarget: Identifiable, Hashable {
+    let hostId: String
+    let project: WorkspaceSummaryView
+    let agentName: String?
+
+    var id: String { "\(hostId)/\(agentName ?? "")/\(project.cwd)" }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.hostId == rhs.hostId
+            && lhs.project.cwd == rhs.project.cwd
+            && lhs.agentName == rhs.agentName
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(hostId)
+        hasher.combine(project.cwd)
+        hasher.combine(agentName)
+    }
+}
+
+/// Destination wrapper for a pushed project drill-down so the route value stays
+/// a pure `Hashable` model.
+struct ProjectDrillDownDestinationView: View {
+    let target: ProjectDrillDownTarget
+    let bridge: AppStateBridge
+    @Binding var selectedId: String?
+    @Binding var activeProjectScopeCwd: String?
+    let onSelect: (SessionRow) -> Void
+    let onDetails: (SessionRow) -> Void
+    let onFork: (SessionRow) -> Void
+    let onCreate: (SessionCreateContext) -> Void
+
+    var body: some View {
+        ProjectSessionsView(
+            hostId: target.hostId,
+            project: target.project,
+            agentName: target.agentName,
+            bridge: bridge,
+            selectedId: $selectedId,
+            activeProjectScopeCwd: $activeProjectScopeCwd,
+            onSelect: onSelect,
+            onDetails: onDetails,
+            onFork: onFork,
+            onCreate: {
+                onCreate(SessionCreateContext(
+                    hostId: target.hostId,
+                    agentId: target.project.instanceId,
+                    cwd: target.project.cwd
+                ))
+            }
+        )
+    }
+}
+
 /// Projects-mode rows, grouped by Agent only when Core reports a Multi-Agent
 /// Host with no active Agent filter.
 struct ProjectSectionsView: View {
     let sections: [SessionProjectSectionView]
     let bridge: AppStateBridge
-    @Binding var selectedId: String?
-    /// Workspace scope the pushed drill-down owns; the root uses it to tell a
-    /// live project scope from a late dispatch after the drill-down popped.
-    @Binding var activeProjectScopeCwd: String?
     let hostId: String
     /// The empty-computer action mirrors the toolbar: available only when the
     /// Host can create sessions and is online.
     let canCreateEmpty: Bool
-    let onSelect: (SessionRow) -> Void
-    let onDetails: (SessionRow) -> Void
-    let onFork: (SessionRow) -> Void
-    let onCreate: (WorkspaceSummaryView) -> Void
+    let onOpenProject: (ProjectDrillDownTarget) -> Void
     let onCreateEmpty: () -> Void
 
     @ViewBuilder
@@ -150,22 +204,25 @@ struct ProjectSectionsView: View {
     }
 
     private func projectLink(_ project: WorkspaceSummaryView, agentName: String?) -> some View {
-        NavigationLink {
-            ProjectSessionsView(
-                hostId: hostId,
-                project: project,
-                agentName: agentName,
-                bridge: bridge,
-                selectedId: $selectedId,
-                activeProjectScopeCwd: $activeProjectScopeCwd,
-                onSelect: onSelect,
-                onDetails: onDetails,
-                onFork: onFork,
-                onCreate: { onCreate(project) }
+        Button {
+            onOpenProject(
+                ProjectDrillDownTarget(
+                    hostId: hostId,
+                    project: project,
+                    agentName: agentName
+                )
             )
         } label: {
-            SessionProjectRow(project: project)
+            HStack(spacing: 8) {
+                SessionProjectRow(project: project)
+                Image(systemName: "chevron.right")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
+            }
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
         .accessibilityIdentifier("sessions.project.link.\(project.cwd)")
     }
 }

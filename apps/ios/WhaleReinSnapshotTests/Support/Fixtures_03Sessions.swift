@@ -372,14 +372,9 @@ enum SessionBucketFixtures {
                 ProjectSectionsView(
                     sections: sections,
                     bridge: bridge,
-                    selectedId: .constant(nil),
-                    activeProjectScopeCwd: .constant(nil),
                     hostId: hostId,
                     canCreateEmpty: canCreateEmpty,
-                    onSelect: { _ in },
-                    onDetails: { _ in },
-                    onFork: { _ in },
-                    onCreate: { _ in },
+                    onOpenProject: { _ in },
                     onCreateEmpty: {}
                 )
             }
