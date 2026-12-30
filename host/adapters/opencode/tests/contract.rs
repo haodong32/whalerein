@@ -205,10 +205,10 @@ async fn real_opencode_plugin_satisfies_product_journeys_over_rust_adapter() {
         })
         .await
         .expect("send message");
-    assert!(
-        matches!(send_outcome, ExecutionOutcome::Confirmed(_)),
-        "expected Confirmed send outcome, got {send_outcome:?}"
-    );
+    let send_receipt = match send_outcome {
+        ExecutionOutcome::Confirmed(receipt) => receipt,
+        other => panic!("expected Confirmed send outcome, got {other:?}"),
+    };
 
     let mut streamed_text = String::new();
     let mut latest_batch_cursor: Option<HistoryCursor> = None;
@@ -264,6 +264,10 @@ async fn real_opencode_plugin_satisfies_product_journeys_over_rust_adapter() {
     assert_eq!(
         catchup_texts,
         vec!["请回复".to_string(), "已收到，一切正常。".to_string()]
+    );
+    assert_eq!(
+        send_receipt.native_receipt, catchup.messages[0].message_id,
+        "send receipt message_id must equal committed user message_id so Core never duplicates user bubbles"
     );
 
     // Full reload must also match chronologically with zero empty replies.
@@ -620,7 +624,10 @@ async fn real_opencode_plugin_satisfies_product_journeys_over_rust_adapter() {
         })
         .await
         .expect("send first message on new session");
-    assert!(first_send.is_confirmed());
+    let first_receipt = match first_send {
+        ExecutionOutcome::Confirmed(receipt) => receipt,
+        other => panic!("expected Confirmed first send, got {other:?}"),
+    };
 
     let mut new_streamed = String::new();
     let mut new_head_cursor: Option<HistoryCursor> = None;
@@ -671,5 +678,9 @@ async fn real_opencode_plugin_satisfies_product_journeys_over_rust_adapter() {
     assert_eq!(
         new_texts,
         vec!["新建会话你好".to_string(), "新会话已就绪".to_string()]
+    );
+    assert_eq!(
+        first_receipt.native_receipt, new_catchup.messages[0].message_id,
+        "new session first send receipt must equal committed user message_id"
     );
 }

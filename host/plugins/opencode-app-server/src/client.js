@@ -61,6 +61,13 @@ function unwrapData(payload) {
   return []
 }
 
+function unwrapObject(payload) {
+  if (payload && typeof payload === 'object' && Object.hasOwn(payload, 'data') && payload.data && typeof payload.data === 'object') {
+    return payload.data
+  }
+  return payload
+}
+
 /**
  * Wrap the native OpenCode v2 plugin context.
  */
@@ -102,15 +109,18 @@ export function createClient(ctx, directory) {
   return {
     directory,
     sessionList,
-    sessionGet: sessionId => call(() => requireMethod(ctx.session?.get, 'session.get')
-      .call(ctx.session, { sessionID: sessionId })),
+    sessionGet: sessionId => call(async () => unwrapObject(
+      await requireMethod(ctx.session?.get, 'session.get').call(ctx.session, { sessionID: sessionId }),
+    )),
     sessionContext: sessionId => call(async () => unwrapData(
       await requireMethod(ctx.session?.context, 'session.context').call(ctx.session, { sessionID: sessionId }),
     )),
-    sessionCreate: body => call(() => requireMethod(ctx.session?.create, 'session.create')
-      .call(ctx.session, body ?? {})),
-    sessionPrompt: (sessionId, body) => call(() => requireMethod(ctx.session?.prompt, 'session.prompt')
-      .call(ctx.session, { sessionID: sessionId, ...body })),
+    sessionCreate: body => call(async () => unwrapObject(
+      await requireMethod(ctx.session?.create, 'session.create').call(ctx.session, body ?? {}),
+    )),
+    sessionPrompt: (sessionId, body) => call(async () => unwrapObject(
+      await requireMethod(ctx.session?.prompt, 'session.prompt').call(ctx.session, { sessionID: sessionId, ...body }),
+    )),
     sessionInterrupt: sessionId => call(() => requireMethod(ctx.session?.interrupt, 'session.interrupt')
       .call(ctx.session, { sessionID: sessionId })),
     sessionSwitchModel: (sessionId, model) => call(() => requireMethod(ctx.session?.switchModel, 'session.switchModel')

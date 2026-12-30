@@ -167,7 +167,16 @@ function wirePromptBehavior(fake, dir) {
       })
     }, 15)
 
-    return { id: userId, sessionID, time: { created: now }, type: 'user', payload: { text }, delivery: 'queue' }
+    return {
+      data: {
+        id: userId,
+        sessionID,
+        time: { created: now },
+        type: 'user',
+        payload: { text },
+        delivery: 'queue',
+      },
+    }
   }
 
   fake.ctx.session.interrupt = async ({ sessionID }) => {

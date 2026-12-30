@@ -111,6 +111,8 @@ export function createSessions({ client, directory, live, approvals, models } = 
       book = {
         head: null,
         ids: new Map(),
+        nativeToClient: new Map(),
+        clientToNative: new Map(),
         cursor: undefined,
         emitted: new Set(),
         baseline: false,
@@ -141,6 +143,10 @@ export function createSessions({ client, directory, live, approvals, models } = 
     for (const row of rows) {
       const msg = normalizeMessage(row)
       if (!msg) continue
+      if (msg.role === 'user') {
+        const deliveryId = book.nativeToClient.get(msg.message_id)
+        if (deliveryId) msg.delivery_id = deliveryId
+      }
       normalized.push({ raw: row, message: msg })
       book.ids.set(msg.message_id, normalized.length)
     }
@@ -426,7 +432,7 @@ export function createSessions({ client, directory, live, approvals, models } = 
     const text = promptText(params)
     const mode = params.mode ?? 'queue'
     if (mode !== 'queue') throw rpcError(ERROR.INVALID_PARAMS, 'invalid params')
-    const requestedId = requestIdOf(params.request_id)
+    const requestedId = requestIdOf(params.client_request_id) ?? requestIdOf(params.request_id)
     if (params.expected_turn !== undefined) {
       if (typeof params.expected_turn !== 'string' || params.expected_turn.length === 0) {
         throw rpcError(ERROR.INVALID_PARAMS, 'invalid params')
@@ -439,7 +445,13 @@ export function createSessions({ client, directory, live, approvals, models } = 
     const body = { text }
     if (requestedId && OPENCODE_MESSAGE_ID.test(requestedId)) body.id = requestedId
     const res = await client.sessionPrompt(sessionId, body)
-    const messageId = stringOf(res?.id) ?? requestedId ?? `msg_${randomUUID().replace(/-/g, '')}`
+    const nativeId = stringOf(res?.id)
+    if (nativeId && requestedId) {
+      const book = bookOf(sessionId)
+      book.nativeToClient.set(nativeId, requestedId)
+      book.clientToNative.set(requestedId, nativeId)
+    }
+    const messageId = nativeId ?? requestedId ?? `msg_${randomUUID().replace(/-/g, '')}`
     return { outcome: 'accepted', message_id: messageId }
   }
 
@@ -458,7 +470,8 @@ export function createSessions({ client, directory, live, approvals, models } = 
       approvals.hydrate(sessionId),
     ])
     const rows = Array.isArray(rawMessages) ? rawMessages : []
-    const userIndex = rows.findIndex(row => row?.type === 'user' && row.id === submitted)
+    const nativeSubmitted = bookOf(sessionId).clientToNative.get(submitted) ?? submitted
+    const userIndex = rows.findIndex(row => row?.type === 'user' && row.id === nativeSubmitted)
     let match
     if (userIndex >= 0) {
       for (let index = userIndex + 1; index < rows.length; index += 1) {
