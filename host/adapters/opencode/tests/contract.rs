@@ -266,7 +266,8 @@ async fn real_opencode_plugin_satisfies_product_journeys_over_rust_adapter() {
         vec!["请回复".to_string(), "已收到，一切正常。".to_string()]
     );
     assert_eq!(
-        send_receipt.native_receipt, catchup.messages[0].message_id,
+        send_receipt.message_id.as_deref(),
+        Some(catchup.messages[0].message_id.as_str()),
         "send receipt message_id must equal committed user message_id so Core never duplicates user bubbles"
     );
 
@@ -680,7 +681,8 @@ async fn real_opencode_plugin_satisfies_product_journeys_over_rust_adapter() {
         vec!["新建会话你好".to_string(), "新会话已就绪".to_string()]
     );
     assert_eq!(
-        first_receipt.native_receipt, new_catchup.messages[0].message_id,
+        first_receipt.message_id.as_deref(),
+        Some(new_catchup.messages[0].message_id.as_str()),
         "new session first send receipt must equal committed user message_id"
     );
 }

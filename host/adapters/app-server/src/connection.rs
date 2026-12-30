@@ -1279,12 +1279,15 @@ impl AgentConnection for AppServerConnection {
                 }
             }
             "session.send" => {
-                let message_id = value["message_id"]
-                    .as_str()
-                    .filter(|id| !id.is_empty())
-                    .map(str::to_owned)
-                    .unwrap_or(receipt);
-                command_outcome(&value, message_id)
+                let mut outcome = command_outcome(&value, receipt);
+                if let ExecutionOutcome::Confirmed(ref mut confirmed) = outcome {
+                    if let Some(message_id) =
+                        value["message_id"].as_str().filter(|id| !id.is_empty())
+                    {
+                        confirmed.message_id = Some(message_id.to_owned());
+                    }
+                }
+                outcome
             }
             _ => command_outcome(&value, receipt),
         })
