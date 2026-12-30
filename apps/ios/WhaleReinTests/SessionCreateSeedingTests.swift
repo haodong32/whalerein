@@ -117,4 +117,35 @@ struct SessionCreateSeedingTests {
         #expect(view.directory != .custom("/legacy/path"))
         #expect(view.directory != .recent("/legacy/path"))
     }
+
+    @Test("remote-browsed folder paths normalize trailing slashes and map to recent or custom")
+    func remoteBrowsedFolderDisplayAndChoice() {
+        #expect(SessionCreatePresentation.normalizedDisplayPath("/Users/a/Documents/") == "/Users/a/Documents")
+        #expect(SessionCreatePresentation.normalizedDisplayPath("/") == "/")
+        #expect(SessionCreatePresentation.folderDisplayName(for: "/Users/a/Documents") == "Documents")
+        #expect(SessionCreatePresentation.folderDisplayName(for: "/") == "/")
+
+        let recent = [
+            WorkspaceSummaryView(
+                cwd: "/Users/a/proj",
+                name: "proj",
+                instanceId: "",
+                sessionCount: 1,
+                activeCount: 0,
+                latestUpdatedAtUnixMs: 1
+            )
+        ]
+        #expect(
+            SessionCreatePresentation.directoryChoice(
+                forPath: "/Users/a/proj/",
+                recentWorkspaces: recent
+            ) == .recent("/Users/a/proj")
+        )
+        #expect(
+            SessionCreatePresentation.directoryChoice(
+                forPath: "/Users/a/Documents/",
+                recentWorkspaces: recent
+            ) == .custom("/Users/a/Documents")
+        )
+    }
 }

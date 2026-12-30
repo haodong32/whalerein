@@ -37,6 +37,7 @@ struct SessionListView: View {
 
     @State var searchText = ""
     @State var createContext: SessionCreateContext?
+    @State var selectedProject: ProjectDrillDownTarget?
     /// The workspace scope a pushed project drill-down applied, if any. The
     /// root never sets a workspace scope, so a scope without this marker is a
     /// late dispatch from a drill-down that already popped.
@@ -181,9 +182,8 @@ struct SessionListView: View {
                 activeSessions: activeSessions,
                 recentSessions: recentSessions,
                 multiAgent: bridge.isMultiAgent && bridge.agentFilter == nil,
-                selectedId: $selectedId,
-                activeProjectScopeCwd: $activeProjectScopeCwd,
                 createContext: $createContext,
+                onOpenProject: { selectedProject = $0 },
                 onSelect: onSelect,
                 onDetails: onDetails,
                 onFork: onFork,
@@ -224,17 +224,33 @@ struct SessionListView: View {
             onRefresh: onRefresh
         ))
         .task(id: searchText) { await submitSearch() }
-        .onAppear {
-            // The root list is the visible screen again, so no project
-            // drill-down owns a workspace scope any more.
-            activeProjectScopeCwd = nil
-            clearProjectFilterIfNeeded()
+        .navigationDestination(item: $selectedProject) { target in
+            ProjectDrillDownDestinationView(
+                target: target,
+                bridge: bridge,
+                selectedId: $selectedId,
+                activeProjectScopeCwd: $activeProjectScopeCwd,
+                onSelect: onSelect,
+                onDetails: onDetails,
+                onFork: onFork,
+                onCreate: { createContext = $0 }
+            )
         }
+        .onAppear { resetProjectScopeIfAtRoot() }
+        .onChange(of: bridge.selectedHostId) { _, hostId in
+            if selectedProject?.hostId != hostId { selectedProject = nil }
+        }
+        .onChange(of: selectedProject) { _, _ in resetProjectScopeIfAtRoot() }
         .onChange(of: bridge.cwdFilter) { _, _ in clearProjectFilterIfNeeded() }
         .onChange(of: activeProjectScopeCwd) { _, scope in
-            guard scope == nil else { return }
-            clearProjectFilterIfNeeded()
+            if scope == nil, selectedProject == nil { clearProjectFilterIfNeeded() }
         }
+    }
+
+    private func resetProjectScopeIfAtRoot() {
+        guard selectedProject == nil else { return }
+        activeProjectScopeCwd = nil
+        clearProjectFilterIfNeeded()
     }
 
     /// Connection badge for the selected Host. The loaded list owns the
@@ -261,9 +277,7 @@ struct SessionListView: View {
     }
 
     private func loadCreateSupportIfNeeded(hostId: String) async {
-        guard !bridge.createSupportKnown(hostId: hostId) || bridge.agents(for: hostId).isEmpty else {
-            return
-        }
+        guard !bridge.createSupportKnown(hostId: hostId) || bridge.agents(for: hostId).isEmpty else { return }
         await bridge.loadCreateSupport(hostId: hostId)
     }
 
@@ -273,8 +287,7 @@ struct SessionListView: View {
     }
 
     /// Clear a project scope left by `ProjectSessionsView` when the root list is
-    /// shown again, or a late one that lands after the drill-down popped. Core
-    /// reloads page 1 for the unfiltered list.
+    /// shown again, or a late one that lands after the drill-down popped.
     private func clearProjectFilterIfNeeded() {
         guard SessionListPresentation.shouldClearProjectScope(
             cwdFilter: bridge.cwdFilter,
@@ -284,12 +297,4 @@ struct SessionListView: View {
         ) else { return }
         Task { await bridge.setSessionWorkspaceFilter(nil) }
     }
-}
-
-struct SessionCreateContext: Identifiable {
-    let hostId: String
-    /// Explicit project/workspace folder context from a project row.
-    var agentId: String? = nil
-    var cwd: String? = nil
-    var id: String { "\(hostId)/\(agentId ?? "")/\(cwd ?? "")" }
 }

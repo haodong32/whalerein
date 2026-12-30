@@ -155,6 +155,40 @@ enum SessionCreatePresentation {
         return trimmed.isEmpty ? nil : trimmed
     }
 
+    /// Normalize a browsed or entered path for display (trims whitespace and
+    /// trailing separators while preserving root `/`).
+    static func normalizedDisplayPath(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count > 1 else { return trimmed }
+        var normalized = trimmed
+        while normalized.count > 1, normalized.hasSuffix("/") {
+            normalized.removeLast()
+        }
+        return normalized
+    }
+
+    /// Primary row title for a custom folder path: its last path component,
+    /// falling back to the full path for root `/`.
+    static func folderDisplayName(for normalizedPath: String) -> String {
+        guard normalizedPath != "/" else { return "/" }
+        let last = (normalizedPath as NSString).lastPathComponent
+        return last.isEmpty ? normalizedPath : last
+    }
+
+    /// Maps a browsed or manually entered path to `.recent` if it matches an
+    /// existing recent workspace, or `.custom` otherwise, after normalizing
+    /// trailing slashes.
+    static func directoryChoice(
+        forPath raw: String,
+        recentWorkspaces: [WorkspaceSummaryView]
+    ) -> SessionCreateDirectoryChoice {
+        let normalized = normalizedDisplayPath(raw)
+        if let matched = recentWorkspaces.first(where: { normalizedDisplayPath($0.cwd) == normalized }) {
+            return .recent(matched.cwd)
+        }
+        return .custom(normalized)
+    }
+
     // MARK: - Submission
 
     static func canSubmit(

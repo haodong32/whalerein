@@ -42,12 +42,14 @@ struct SessionListHeaderSection: View {
         }
     }
 
-    /// Connection badge for the selected Hub plus a compact Agents status pill.
+    /// Connection badge for the selected Hub plus a compact Agents status pill
+    /// shown only when at least one Agent needs attention (offline, unavailable,
+    /// or all Agents disabled).
     private var hostStatusStrip: some View {
         HStack(spacing: 8) {
             ConnectionStatusIndicator(presentation: hostPresentation, style: .full)
             Spacer(minLength: 0)
-            if !agents.isEmpty {
+            if SessionAgentsSummaryPill.shouldShow(for: agents) {
                 SessionAgentsSummaryPill(agents: agents) {
                     showsAgentsSheet = true
                 }
@@ -77,6 +79,16 @@ struct SessionListHeaderSection: View {
 struct SessionAgentsSummaryPill: View {
     let agents: [SessionListAgentSummary]
     let onTap: () -> Void
+
+    /// Hidden when every enabled Agent is online so the status strip stays quiet;
+    /// shown whenever any enabled Agent is offline or unavailable, or when all
+    /// configured Agents are disabled.
+    static func shouldShow(for agents: [SessionListAgentSummary]) -> Bool {
+        guard !agents.isEmpty else { return false }
+        let enabled = agents.filter { $0.availability != .disabled }
+        if enabled.isEmpty { return true }
+        return enabled.contains { !$0.isOnline || $0.availability == .unavailable }
+    }
 
     var body: some View {
         Button(action: onTap) {

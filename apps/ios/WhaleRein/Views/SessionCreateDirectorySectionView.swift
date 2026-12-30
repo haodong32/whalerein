@@ -9,30 +9,48 @@ struct SessionCreateDirectorySectionView: View {
     let directory: SessionCreateDirectoryChoice
     let bridge: AppStateBridge?
     let hostId: String
-    let hostName: String
     /// A remote Host browser needs a live Host; otherwise the row keeps the
     /// plain custom-path sheet fallback.
     let isHostOnline: Bool
     let onSelectRecent: (String) -> Void
     let onSelectAgentDefault: () -> Void
     let onOpenCustomPath: () -> Void
+    var onOpenRemoteBrowser: () -> Void = {}
     let onApplyRemoteDirectory: (String) -> Void
+
+    private static let leadingIconWidth: CGFloat = 22
 
     var body: some View {
         Section {
             ForEach(workspaces, id: \.cwd) { workspace in
                 directoryRow(
+                    icon: "folder",
                     title: workspace.name,
                     subtitle: workspace.cwd,
-                    selected: directory == .recent(workspace.cwd)
+                    selected: directory == .recent(workspace.cwd),
+                    accessibilityId: "create.directory.\(workspace.name)"
                 ) {
                     onSelectRecent(workspace.cwd)
                 }
             }
+            if case let .custom(path) = directory {
+                let normalized = SessionCreatePresentation.normalizedDisplayPath(path)
+                directoryRow(
+                    icon: "folder",
+                    title: SessionCreatePresentation.folderDisplayName(for: normalized),
+                    subtitle: normalized,
+                    selected: true,
+                    accessibilityId: "create.directory.custom"
+                ) {
+                    if bridge == nil || !isHostOnline { onOpenCustomPath() }
+                }
+            }
             directoryRow(
+                icon: "house",
                 title: L10nKey.sessionsCreateAgentDefault.string,
                 subtitle: nil,
                 selected: directory == .agentDefault,
+                accessibilityId: "create.directory.\(L10nKey.sessionsCreateAgentDefault.string)",
                 action: onSelectAgentDefault
             )
             customPathRow
@@ -44,7 +62,8 @@ struct SessionCreateDirectorySectionView: View {
     }
 
     /// Remote Host browsing when a live Host and bridge are available; the plain
-    /// custom-path sheet otherwise. Both paths write the same directory choice.
+    /// custom-path sheet otherwise. Always rendered as a single-line action row
+    /// with no checkmark or path subtitle mixed into it.
     @ViewBuilder
     private var customPathRow: some View {
         if let bridge, isHostOnline {
@@ -55,50 +74,40 @@ struct SessionCreateDirectorySectionView: View {
                     initialPath: initialBrowserPath,
                     onApply: onApplyRemoteDirectory
                 )
+                .onAppear { onOpenRemoteBrowser() }
             } label: {
-                customPathLabel(browsing: true)
+                browseActionLabel(
+                    icon: "folder.badge.magnifyingglass",
+                    title: L10nKey.sessionsCreateBrowseFolders.key
+                )
             }
             .accessibilityIdentifier("create.customPath")
         } else {
             Button {
                 onOpenCustomPath()
             } label: {
-                customPathLabel(browsing: false)
+                browseActionLabel(
+                    icon: "folder.badge.plus",
+                    title: L10nKey.sessionsCreateCustomPathTitle.key
+                )
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("create.customPath")
         }
     }
 
-    private func customPathLabel(browsing: Bool) -> some View {
+    private func browseActionLabel(icon: String, title: LocalizedStringKey) -> some View {
         HStack(spacing: 10) {
-            Image(systemName: browsing ? "laptopcomputer" : "folder.badge.plus")
-                .foregroundStyle(.secondary)
+            Image(systemName: icon)
+                .foregroundStyle(.tint)
+                .frame(width: Self.leadingIconWidth, alignment: .center)
                 .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(browsing
-                    ? browseTitle
-                    : L10nKey.sessionsCreateCustomPathTitle.string)
-                    .foregroundStyle(.primary)
-                if case let .custom(path) = directory {
-                    Text(verbatim: path)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-            }
+            Text(title)
+                .foregroundStyle(.primary)
+                .lineLimit(1)
             Spacer(minLength: 8)
-            if case .custom = directory {
-                Image(systemName: "checkmark")
-                    .foregroundStyle(.tint)
-            }
         }
         .contentShape(Rectangle())
-    }
-
-    private var browseTitle: String {
-        String(format: L10nKey.sessionsCreateBrowseFolders.string, hostName)
     }
 
     private var initialBrowserPath: String? {
@@ -112,19 +121,23 @@ struct SessionCreateDirectorySectionView: View {
     }
 
     private func directoryRow(
+        icon: String,
         title: String,
         subtitle: String?,
         selected: Bool,
+        accessibilityId: String,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
             HStack(spacing: 10) {
-                Image(systemName: "folder")
+                Image(systemName: icon)
                     .foregroundStyle(.secondary)
+                    .frame(width: Self.leadingIconWidth, alignment: .center)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(verbatim: title)
                         .foregroundStyle(.primary)
+                        .lineLimit(1)
                     if let subtitle, !subtitle.isEmpty {
                         Text(verbatim: subtitle)
                             .font(.caption)
@@ -142,7 +155,7 @@ struct SessionCreateDirectorySectionView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityIdentifier("create.directory.\(title)")
+        .accessibilityIdentifier(accessibilityId)
     }
 }
 

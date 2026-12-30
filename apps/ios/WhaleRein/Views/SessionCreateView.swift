@@ -59,6 +59,7 @@ struct SessionCreateView: View {
     @State var isSubmitting = false
     @State var errorKey: L10nKey?
     @State var submission = SessionCreateSubmissionToken()
+    @State var presentationDetent: PresentationDetent
     #if DEBUG
     var createOverride: ((String, SessionCreateRequest) async -> String?)?
     #endif
@@ -103,6 +104,10 @@ struct SessionCreateView: View {
                 recentCwds: recentCwds
             )
         )
+        let options = SessionCreatePresentation.agentOptions(bridge: bridge, hostId: hostId)
+        _presentationDetent = State(
+            initialValue: SessionCreatePresentation.showsAgentSection(options) ? .large : .medium
+        )
     }
 
     var body: some View {
@@ -120,13 +125,13 @@ struct SessionCreateView: View {
                     directory: directory,
                     bridge: bridge,
                     hostId: hostId,
-                    hostName: bridge?.host(hostId)?.displayName ?? hostId,
                     isHostOnline: bridge?.host(hostId)?.online == true,
                     onSelectRecent: { directory = .recent($0) },
                     onSelectAgentDefault: { directory = .agentDefault },
                     onOpenCustomPath: openCustomPath,
+                    onOpenRemoteBrowser: { presentationDetent = .large },
                     onApplyRemoteDirectory: { path in
-                        directory = .custom(path)
+                        directory = SessionCreatePresentation.directoryChoice(forPath: path, recentWorkspaces: recentWorkspaces)
                         showsPathRequired = false
                     }
                 )
@@ -162,7 +167,7 @@ struct SessionCreateView: View {
             } message: {
                 Text(errorKey?.key ?? L10nKey.errorInternal.key)
             }
-            .presentationDetents([.medium, .large])
+            .presentationDetents([.medium, .large], selection: $presentationDetent)
             .presentationDragIndicator(.visible)
             .onDisappear { submission.cancel() }
             .sheet(isPresented: $showsCustomPath) {
@@ -228,7 +233,7 @@ struct SessionCreateView: View {
             showsPathRequired = true
             return
         }
-        directory = .custom(trimmed)
+        directory = SessionCreatePresentation.directoryChoice(forPath: trimmed, recentWorkspaces: recentWorkspaces)
         showsPathRequired = false
         showsCustomPath = false
     }
@@ -260,15 +265,9 @@ struct SessionCreateView: View {
         #if DEBUG
         job.createOverride = createOverride
         #endif
-        let outcome = await job.submit(
-            agentId: agentId,
-            directory: directory,
-            token: token
-        )
+        let outcome = await job.submit(agentId: agentId, directory: directory, token: token)
         switch outcome {
         case .confirmed(let sessionId):
-            // Core records the confirmed create's Agent and cwd as the instance's
-            // create preference; the sheet never writes the memory itself.
             openConversation(hostId, sessionId)
             dismiss()
         case .retained(let sessionId):
@@ -286,15 +285,7 @@ struct SessionCreateView: View {
         SessionCreatePresentation.onlineAgentIds(bridge: bridge, hostId: hostId)
     }
 
-    static func resolveAgentId(
-        selected: String?,
-        initial: String?,
-        onlineAgentIds: [String]
-    ) -> String? {
-        SessionCreatePresentation.resolveAgentId(
-            selected: selected,
-            initial: initial,
-            onlineAgentIds: onlineAgentIds
-        )
+    static func resolveAgentId(selected: String?, initial: String?, onlineAgentIds: [String]) -> String? {
+        SessionCreatePresentation.resolveAgentId(selected: selected, initial: initial, onlineAgentIds: onlineAgentIds)
     }
 }

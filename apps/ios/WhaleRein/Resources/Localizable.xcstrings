@@ -6964,7 +6964,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "智能体"
+            "value" : "Agent"
           }
         }
       }
@@ -7264,13 +7264,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Workspace ID"
+            "value" : "Folder"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "工作区 ID"
+            "value" : "工作目录"
           }
         }
       }
@@ -7908,9 +7908,21 @@
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%lld sessions"
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld session"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld sessions"
+                }
+              }
+            }
           }
         },
         "zh-Hans" : {
@@ -11763,13 +11775,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Browse %@ Folders…"
+            "value" : "Browse Folders…"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "浏览 %@ 文件夹…"
+            "value" : "浏览文件夹…"
           }
         }
       }

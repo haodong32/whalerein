@@ -125,4 +125,43 @@ struct HostSessionScopeTests {
         )
         #expect(SessionAgentsSummaryPill(agents: allOnline, onTap: {}).label == allReady)
     }
+
+    @Test("Agents pill hides when all enabled Agents are online and shows on degraded or all-disabled states")
+    func agentsPillVisibilityShowsOnlyWhenDegraded() {
+        func agent(
+            _ id: String,
+            _ availability: AgentAvailability,
+            online: Bool
+        ) -> SessionListAgentSummary {
+            SessionListAgentSummary(
+                agentId: id,
+                name: id,
+                origin: "dsh",
+                isOnline: online,
+                availability: availability,
+                needsConfirmationCount: 0
+            )
+        }
+        #expect(!SessionAgentsSummaryPill.shouldShow(for: []))
+        #expect(!SessionAgentsSummaryPill.shouldShow(for: [agent("a", .online, online: true)]))
+        #expect(!SessionAgentsSummaryPill.shouldShow(for: [
+            agent("a", .online, online: true),
+            agent("b", .online, online: true)
+        ]))
+        #expect(!SessionAgentsSummaryPill.shouldShow(for: [
+            agent("a", .online, online: true),
+            agent("b", .disabled, online: false)
+        ]))
+        #expect(SessionAgentsSummaryPill.shouldShow(for: [
+            agent("a", .online, online: true),
+            agent("b", .offline, online: false)
+        ]))
+        #expect(SessionAgentsSummaryPill.shouldShow(for: [
+            agent("a", .online, online: true),
+            agent("b", .unavailable, online: false)
+        ]))
+        #expect(SessionAgentsSummaryPill.shouldShow(for: [
+            agent("a", .disabled, online: false)
+        ]))
+    }
 }
