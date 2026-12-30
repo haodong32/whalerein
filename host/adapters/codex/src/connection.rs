@@ -1187,6 +1187,61 @@ impl crate::AgentConnection for CodexConnection {
         })
     }
 
+    async fn read_wait_state(
+        &self,
+        session: &NativeSessionId,
+    ) -> Result<crate::WaitState, AdapterError> {
+        if !self.rpc.is_alive() {
+            return Err(AdapterError::Transport("connection is closed".into()));
+        }
+        // Passive activity/baseline reads must never call `thread/resume`,
+        // which loads an idle thread into the child process and can race
+        // Codex Desktop/CLI over the same profile. Prefer cached state and
+        // fall back to read-only `thread/read(includeTurns: false)`.
+        let cached = self
+            .state
+            .threads
+            .lock()
+            .await
+            .get(&session.0)
+            .map(|meta| meta.summary.running || meta.active_turn.is_some());
+        let running = match cached {
+            Some(running) => running,
+            None => match self.read_loaded_summary(session.0.clone()).await? {
+                Some(summary) => summary.running,
+                None => return Err(AdapterError::Rejected(RejectCode::NotFound)),
+            },
+        };
+        let now = now_unix_ms();
+        let mut pending_input = Vec::new();
+        if self
+            .state
+            .approvals
+            .snapshot(Some(session))
+            .await
+            .into_iter()
+            .any(|item| item.expires_at_unix_ms == 0 || item.expires_at_unix_ms > now)
+        {
+            pending_input.push(crate::WaitInput::Approval);
+        }
+        if self
+            .state
+            .questions
+            .snapshot(Some(session))
+            .await
+            .into_iter()
+            .any(|item| item.expires_at_unix_ms == 0 || item.expires_at_unix_ms > now)
+        {
+            pending_input.push(crate::WaitInput::Question);
+        }
+        Ok(crate::WaitState {
+            active: true,
+            running,
+            queue_available: false,
+            pending_input,
+        })
+    }
+
     async fn watch(
         &self,
         session: &NativeSessionId,
@@ -1271,12 +1326,52 @@ impl crate::AgentConnection for CodexConnection {
     async fn watch_activity(
         &self,
     ) -> Result<mpsc::Receiver<whalerein_hub::ActivityEvent>, AdapterError> {
-        // Codex App Server emits live notifications only for threads loaded in
-        // this child process. A connection-wide stream cannot cover threads
-        // started in Codex Desktop/CLI or not yet resumed here, so advertise no
-        // activity stream: the Hub then uses its per-session watch fallback,
-        // which resumes each target thread before streaming live events.
-        Err(AdapterError::Unsupported)
+        if !self
+            .capabilities
+            .contains(&crate::types::OperationKind::Watch)
+        {
+            return Err(AdapterError::Unsupported);
+        }
+        if !self.rpc.is_alive() {
+            return Err(AdapterError::Transport("connection is closed".into()));
+        }
+        // Provide an O(1) connection-wide activity stream backed by this
+        // connection's notification/request broadcast. Resuming every
+        // historical thread via per-session watches would load the entire
+        // Codex profile into memory, spike CPU, and still cannot observe
+        // threads running in Codex Desktop/CLI.
+        let mut receiver = self.state.events.subscribe();
+        let (sender, events) = mpsc::channel(256);
+        let rpc = Arc::clone(&self.rpc);
+        tokio::spawn(async move {
+            loop {
+                let event = tokio::select! {
+                    event = receiver.recv() => event,
+                    _ = sender.closed() => break,
+                    _ = rpc.wait_closed() => break,
+                };
+                match event {
+                    Ok(event) => {
+                        let Some(activity) = source_event_to_activity(event) else {
+                            continue;
+                        };
+                        if sender.send(activity).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        let gap = whalerein_hub::ActivityEvent::Gap {
+                            reason: format!("activity stream skipped {skipped} events"),
+                        };
+                        if sender.send(gap).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+        Ok(events)
     }
 
     async fn create_session(
@@ -2860,6 +2955,44 @@ fn interest_matches(event: &SourceEvent, interests: &Interests) -> bool {
     }
 }
 
+fn source_event_to_activity(event: SourceEvent) -> Option<whalerein_hub::ActivityEvent> {
+    match event {
+        SourceEvent::RunPhaseChanged { session, running } => {
+            Some(whalerein_hub::ActivityEvent::RunPhaseChanged { session, running })
+        }
+        SourceEvent::Live {
+            session,
+            update: crate::LiveUpdate::Ended { committed, .. },
+            ..
+        } => Some(whalerein_hub::ActivityEvent::TurnEnded { session, committed }),
+        SourceEvent::ApprovalRequested(request) => {
+            Some(whalerein_hub::ActivityEvent::AttentionChanged {
+                session: request.session,
+            })
+        }
+        SourceEvent::QuestionRequested(request) => {
+            Some(whalerein_hub::ActivityEvent::AttentionChanged {
+                session: request.session,
+            })
+        }
+        SourceEvent::QuestionsChanged { session } => {
+            Some(whalerein_hub::ActivityEvent::AttentionChanged { session })
+        }
+        SourceEvent::ApprovalResolved { .. } | SourceEvent::QuestionResolved { .. } => {
+            Some(whalerein_hub::ActivityEvent::AttentionChangedAll)
+        }
+        SourceEvent::SessionWithdrawn { native_id } => {
+            Some(whalerein_hub::ActivityEvent::SessionWithdrawn { session: native_id })
+        }
+        SourceEvent::Gap { reason, .. } => Some(whalerein_hub::ActivityEvent::Gap { reason }),
+        SourceEvent::SessionUpserted(_)
+        | SourceEvent::HistoryBatch { .. }
+        | SourceEvent::HistoryReset { .. }
+        | SourceEvent::Live { .. }
+        | SourceEvent::QueueChanged { .. } => None,
+    }
+}
+
 fn failure_to_error(failure: RpcFailure) -> AdapterError {
     let kind = match failure.kind {
         crate::rpc::FailureKind::Timeout => "timeout",
@@ -3923,7 +4056,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn watch_activity_is_unsupported_so_the_hub_uses_per_session_watches() {
+    async fn watch_activity_streams_connection_wide_events_without_resuming_threads() {
         let no_watch = test_connection(Box::new(FailingWriter), Box::new(PendingReader));
         assert!(matches!(
             no_watch.watch_activity().await,
@@ -3963,15 +4096,155 @@ mod tests {
             None,
         );
         assert!(!connection.is_closed());
-        assert!(
-            matches!(
-                connection.watch_activity().await,
-                Err(AdapterError::Unsupported)
-            ),
-            "Codex must decline a connection-wide activity stream even with Watch advertised"
+        let mut activity = connection
+            .watch_activity()
+            .await
+            .expect("Codex must provide an O(1) connection-wide activity stream");
+
+        let session = NativeSessionId("thread-1".into());
+        connection.publish(SourceEvent::RunPhaseChanged {
+            session: session.clone(),
+            running: true,
+        });
+        assert_eq!(
+            activity.recv().await,
+            Some(whalerein_hub::ActivityEvent::RunPhaseChanged {
+                session: session.clone(),
+                running: true,
+            })
         );
+
+        connection.publish(SourceEvent::Live {
+            session: session.clone(),
+            attempt: "turn-1".into(),
+            update: crate::LiveUpdate::Delta {
+                block_id: "b1".into(),
+                kind: crate::LiveBlockKind::Text,
+                text: "ignored delta".into(),
+            },
+        });
+        connection.publish(SourceEvent::Live {
+            session: session.clone(),
+            attempt: "turn-1".into(),
+            update: crate::LiveUpdate::Ended {
+                committed: true,
+                committed_seq: None,
+            },
+        });
+        assert_eq!(
+            activity.recv().await,
+            Some(whalerein_hub::ActivityEvent::TurnEnded {
+                session: session.clone(),
+                committed: true,
+            })
+        );
+
+        connection.publish(SourceEvent::ApprovalResolved {
+            native_id: "appr-1".into(),
+        });
+        assert_eq!(
+            activity.recv().await,
+            Some(whalerein_hub::ActivityEvent::AttentionChangedAll)
+        );
+
+        connection.publish(SourceEvent::QuestionsChanged {
+            session: session.clone(),
+        });
+        assert_eq!(
+            activity.recv().await,
+            Some(whalerein_hub::ActivityEvent::AttentionChanged {
+                session: session.clone(),
+            })
+        );
+
+        connection.publish(SourceEvent::SessionWithdrawn {
+            native_id: session.clone(),
+        });
+        assert_eq!(
+            activity.recv().await,
+            Some(whalerein_hub::ActivityEvent::SessionWithdrawn {
+                session: session.clone(),
+            })
+        );
+
+        connection.publish(SourceEvent::Gap {
+            scope: "codex".into(),
+            reason: "lagged".into(),
+        });
+        assert_eq!(
+            activity.recv().await,
+            Some(whalerein_hub::ActivityEvent::Gap {
+                reason: "lagged".into(),
+            })
+        );
+
         connection.rpc.close();
         assert!(connection.is_closed());
+        assert_eq!(activity.recv().await, None);
+        assert!(matches!(
+            connection.watch_activity().await,
+            Err(AdapterError::Transport(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn read_wait_state_reads_cache_without_resuming_threads() {
+        let connection = test_connection(Box::new(FailingWriter), Box::new(PendingReader));
+        cached_thread(&connection, "thread-idle", "idle", false, None).await;
+        cached_thread(&connection, "thread-active", "active", false, Some("t1")).await;
+
+        // Cached threads answer without any RPC (FailingWriter would fail if
+        // thread/resume or thread/read were attempted).
+        let idle = connection
+            .read_wait_state(&NativeSessionId("thread-idle".into()))
+            .await
+            .expect("cached idle thread");
+        assert!(idle.active);
+        assert!(!idle.running);
+        assert!(!idle.queue_available);
+        assert!(idle.pending_input.is_empty());
+
+        let active = connection
+            .read_wait_state(&NativeSessionId("thread-active".into()))
+            .await
+            .expect("cached active thread");
+        assert!(active.active);
+        assert!(active.running);
+        assert!(active.pending_input.is_empty());
+
+        // Pending approval/question entries are reflected in pending_input.
+        connection
+            .state
+            .approvals
+            .insert(
+                ApprovalRequest {
+                    native_id: "appr-1".into(),
+                    session: NativeSessionId("thread-active".into()),
+                    turn: Some(NativeTurnId("t1".into())),
+                    tool_name: "commandExecution".into(),
+                    call_id: "c1".into(),
+                    reason: "run".into(),
+                    version: 1,
+                    expires_at_unix_ms: now_unix_ms() + 60_000,
+                    native_guard: "g1".into(),
+                },
+                JsonId::Number(1),
+            )
+            .await;
+        let waiting = connection
+            .read_wait_state(&NativeSessionId("thread-active".into()))
+            .await
+            .expect("waiting thread");
+        assert_eq!(waiting.pending_input, vec![crate::WaitInput::Approval]);
+
+        // Once the RPC transport closes, cached threads must not be reported as live.
+        connection.rpc.close();
+        assert!(matches!(
+            connection
+                .read_wait_state(&NativeSessionId("thread-active".into()))
+                .await,
+            Err(AdapterError::Transport(_))
+        ));
     }
 
     async fn cached_thread(
