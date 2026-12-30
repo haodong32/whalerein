@@ -226,10 +226,16 @@ Consequences that callers must know:
   opening an inert stream; a genuinely unmaterialized thread keeps an empty
   baseline. A missing thread fails with `NotFound` instead of opening a watch
   over a phantom session.
-- `watch_activity` is not supported: App Server live notifications flow only
-  for threads loaded in this child, so a connection-wide stream cannot cover
-  Desktop/CLI or not-yet-resumed sessions. The Hub's per-session watch fallback
-  resumes each alert target before streaming its live events.
+- `watch_activity` provides an O(1) connection-wide activity stream backed by
+  the connection's single notification/request broadcast (`RunPhaseChanged`,
+  `TurnEnded`, `AttentionChanged`/`AttentionChangedAll`, `SessionWithdrawn`,
+  `Gap`). App Server live notifications flow only for threads loaded in this
+  child; falling back to per-session watches would `thread/resume` and scan
+  history for every historical thread on disk, spiking CPU and risking races
+  with Codex Desktop/CLI without gaining visibility into external processes.
+- `read_wait_state` answers from the cached thread state (falling back to
+  read-only `thread/read` with `includeTurns: false`) plus pending
+  approvals/questions, without calling `thread/resume`.
 - `Interests` selects delivered event classes:
   - `conversation`: `HistoryBatch`, `HistoryReset`, `Live`, `RunPhaseChanged`;
   - `questions`: `QuestionRequested`, `QuestionResolved`, `QuestionsChanged`;

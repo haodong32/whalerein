@@ -18,7 +18,15 @@ use whalerein_hub::{CatalogInstance, DiscoveredSource, Hub, InstallState, Operat
 
 const TICK: Duration = Duration::from_secs(2);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// Minimum time a freshly attached child must stay alive before its restart
+/// backoff resets. If it exits or is killed sooner, the supervisor backs off
+/// exponentially instead of respawning every 2 seconds in a tight crash loop.
+const STABILITY_WINDOW: Duration = Duration::from_secs(30);
 const INVENTORY_INTERVAL: Duration = Duration::from_secs(15);
+/// Interval between full multi-page inventory sweeps in steady state.
+/// Intermediate ticks refresh only the first page (most recent sessions) so
+/// adapters with large histories are not crawled end-to-end every 15 seconds.
+const FULL_INVENTORY_INTERVAL: Duration = Duration::from_secs(300);
 const MAX_INVENTORY_JOBS: usize = 4;
 
 /// Handle that keeps one reconciliation loop alive.
@@ -62,7 +70,7 @@ async fn run(
 ) {
     let mut ticker = tokio::time::interval(TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut backoff: HashMap<String, Retry> = HashMap::new();
+    let mut backoff: HashMap<(String, String), Retry> = HashMap::new();
     let mut misses: HashMap<String, u8> = HashMap::new();
     let mut inventories = InventoryPolls::default();
     loop {
@@ -92,6 +100,7 @@ struct InventoryPoll {
     generation: u64,
     incarnation: String,
     next: Instant,
+    next_full: Instant,
     job: AbortHandle,
 }
 
@@ -132,7 +141,8 @@ impl InventoryPolls {
             if self.jobs.len() >= MAX_INVENTORY_JOBS {
                 break;
             }
-            if self.scheduled.get(&agent.public_id).is_some_and(|poll| {
+            let existing = self.scheduled.get(&agent.public_id);
+            if existing.is_some_and(|poll| {
                 !poll.job.is_finished()
                     || (poll.generation == agent.visibility_generation
                         && poll.incarnation == *incarnation
@@ -140,10 +150,24 @@ impl InventoryPolls {
             }) {
                 continue;
             }
+            let full_sweep = existing.is_none_or(|poll| {
+                poll.generation != agent.visibility_generation
+                    || poll.incarnation != *incarnation
+                    || now >= poll.next_full
+            });
+            let next_full = if full_sweep {
+                now + FULL_INVENTORY_INTERVAL
+            } else {
+                existing.map_or(now + FULL_INVENTORY_INTERVAL, |poll| poll.next_full)
+            };
             let hub = Arc::clone(hub);
             let id = agent.public_id.clone();
             let job = self.jobs.spawn(async move {
-                let _ = hub.refresh_inventory(&id).await;
+                if full_sweep {
+                    let _ = hub.refresh_inventory(&id).await;
+                } else {
+                    let _ = hub.refresh_inventory_first_page(&id).await;
+                }
             });
             self.scheduled.insert(
                 agent.public_id.clone(),
@@ -151,6 +175,7 @@ impl InventoryPolls {
                     generation: agent.visibility_generation,
                     incarnation: incarnation.clone(),
                     next: now + INVENTORY_INTERVAL,
+                    next_full,
                     job,
                 },
             );
@@ -161,16 +186,50 @@ impl InventoryPolls {
 struct Retry {
     next: Instant,
     delay: Duration,
+    attached_at: Option<Instant>,
 }
 
 impl Retry {
-    fn ready(&self) -> bool {
-        Instant::now() >= self.next
+    fn new(now: Instant) -> Self {
+        Self {
+            next: now,
+            delay: Duration::from_secs(1),
+            attached_at: None,
+        }
     }
 
-    fn failed(&mut self) {
+    fn ready_at(&self, now: Instant) -> bool {
+        now >= self.next
+    }
+
+    fn failed_at(&mut self, now: Instant) {
+        self.attached_at = None;
         self.delay = (self.delay * 2).min(MAX_BACKOFF);
-        self.next = Instant::now() + self.delay;
+        self.next = now + self.delay;
+    }
+
+    fn note_attached(&mut self, now: Instant) {
+        self.attached_at = Some(now);
+    }
+
+    /// Observe that a previously attached incarnation is no longer live.
+    /// Exiting within [`STABILITY_WINDOW`] triggers exponential backoff;
+    /// exiting after a stable run allows an immediate single restart.
+    fn note_lost_at(&mut self, now: Instant) {
+        if let Some(attached_at) = self.attached_at.take() {
+            if now.saturating_duration_since(attached_at) < STABILITY_WINDOW {
+                self.failed_at(now);
+            } else {
+                self.delay = Duration::from_secs(1);
+                self.next = now;
+            }
+        }
+    }
+
+    fn is_stable_at(&self, now: Instant) -> bool {
+        self.attached_at.is_some_and(|attached_at| {
+            now.saturating_duration_since(attached_at) >= STABILITY_WINDOW
+        })
     }
 }
 
@@ -178,8 +237,19 @@ async fn reconcile(
     hub: &Hub,
     diagnostics: &Diagnostics,
     metrics: &HubMetrics,
-    backoff: &mut HashMap<String, Retry>,
+    backoff: &mut HashMap<(String, String), Retry>,
     misses: &mut HashMap<String, u8>,
+) -> Option<Vec<CatalogInstance>> {
+    reconcile_at(hub, diagnostics, metrics, backoff, misses, Instant::now()).await
+}
+
+async fn reconcile_at(
+    hub: &Hub,
+    diagnostics: &Diagnostics,
+    metrics: &HubMetrics,
+    backoff: &mut HashMap<(String, String), Retry>,
+    misses: &mut HashMap<String, u8>,
+    now: Instant,
 ) -> Option<Vec<CatalogInstance>> {
     let discovered = hub.discover().await.ok()?;
     let catalog = hub.owner_catalog().ok()?;
@@ -188,6 +258,9 @@ async fn reconcile(
         .filter(|instance| instance.checked)
         .map(|instance| instance.public_id.as_str())
         .collect();
+    // Clearing an Agent's switch resets its restart backoff so manually
+    // re-enabling it always attaches immediately.
+    backoff.retain(|(agent_id, _), _| checked.contains(agent_id.as_str()));
 
     let mut candidates: HashMap<String, Vec<_>> = HashMap::new();
     for source in &discovered {
@@ -217,20 +290,27 @@ async fn reconcile(
         };
         misses.remove(agent_id);
         for source in sources {
+            let key = (
+                agent_id.clone(),
+                source.candidate.endpoint.fingerprint.clone(),
+            );
             if hub.has_source_incarnation(agent_id, source) {
+                if backoff
+                    .get(&key)
+                    .is_some_and(|retry| retry.is_stable_at(now))
+                {
+                    backoff.remove(&key);
+                }
                 continue;
             }
-            let fingerprint = &source.candidate.endpoint.fingerprint;
-            let retry = backoff.entry(fingerprint.clone()).or_insert(Retry {
-                next: Instant::now(),
-                delay: Duration::from_secs(1),
-            });
-            if !retry.ready() {
+            let retry = backoff.entry(key).or_insert_with(|| Retry::new(now));
+            retry.note_lost_at(now);
+            if !retry.ready_at(now) {
                 continue;
             }
             match hub.attach(source).await {
                 Ok(_) => {
-                    backoff.remove(fingerprint);
+                    retry.note_attached(now);
                 }
                 Err(_) => {
                     diagnostics.record_error(
@@ -245,7 +325,7 @@ async fn reconcile(
                     metrics.record_adapter_attach_failure();
                     metrics.record_error();
                     metrics.set_recent_errors(diagnostics.len() as u64);
-                    retry.failed();
+                    retry.failed_at(now);
                 }
             }
         }
@@ -409,16 +489,42 @@ mod tests {
 
     #[test]
     fn retry_backoff_doubles_and_is_bounded() {
-        let mut retry = Retry {
-            next: Instant::now(),
-            delay: Duration::from_secs(1),
-        };
-        assert!(retry.ready());
+        let now = Instant::now();
+        let mut retry = Retry::new(now);
+        assert!(retry.ready_at(now));
         for expected in [2u64, 4, 8, 16, 30, 30] {
-            retry.failed();
+            retry.failed_at(now);
             assert_eq!(retry.delay, Duration::from_secs(expected));
         }
-        assert!(!retry.ready());
+        assert!(!retry.ready_at(now));
+    }
+
+    #[test]
+    fn retry_crash_loop_backs_off_until_stable_window_passes() {
+        let t0 = Instant::now();
+        let mut retry = Retry::new(t0);
+        retry.note_attached(t0);
+        assert!(!retry.is_stable_at(t0 + Duration::from_secs(10)));
+        assert!(retry.is_stable_at(t0 + STABILITY_WINDOW));
+
+        // Exiting prematurely backs off exponentially instead of respawning immediately.
+        retry.note_lost_at(t0 + Duration::from_secs(5));
+        assert_eq!(retry.delay, Duration::from_secs(2));
+        assert!(!retry.ready_at(t0 + Duration::from_secs(6)));
+        assert!(retry.ready_at(t0 + Duration::from_secs(7)));
+
+        // A second premature exit keeps growing the delay.
+        let t1 = t0 + Duration::from_secs(7);
+        retry.note_attached(t1);
+        retry.note_lost_at(t1 + Duration::from_secs(1));
+        assert_eq!(retry.delay, Duration::from_secs(4));
+
+        // Exiting after surviving the stability window resets backoff for an immediate restart.
+        let t2 = t1 + Duration::from_secs(10);
+        retry.note_attached(t2);
+        retry.note_lost_at(t2 + STABILITY_WINDOW);
+        assert_eq!(retry.delay, Duration::from_secs(1));
+        assert!(retry.ready_at(t2 + STABILITY_WINDOW));
     }
 }
 
@@ -619,12 +725,51 @@ mod reporter_tests {
         // Checked: a Hub restart (or a child exit) re-attaches it.
         hub.set_checked(&registered.public_id, true)
             .expect("checked");
-        let _ = super::reconcile(&hub, &diagnostics, &metrics, &mut backoff, &mut misses).await;
+        let t0 = std::time::Instant::now();
+        let _ =
+            super::reconcile_at(&hub, &diagnostics, &metrics, &mut backoff, &mut misses, t0).await;
         assert_eq!(
             adapter.attach_calls(),
             calls_before + 1,
             "a checked restartable Agent must be re-attached"
         );
         assert!(hub.has_source_incarnation(&registered.public_id, &source));
+
+        // If the child is killed immediately (within STABILITY_WINDOW), the
+        // supervisor backs off instead of respawning on the next tick.
+        hub.mark_offline(&registered.public_id).expect("offline");
+        let t1 = t0 + std::time::Duration::from_secs(1);
+        let _ =
+            super::reconcile_at(&hub, &diagnostics, &metrics, &mut backoff, &mut misses, t1).await;
+        assert_eq!(
+            adapter.attach_calls(),
+            calls_before + 1,
+            "a premature child exit must trigger crash-loop backoff"
+        );
+
+        // Once the backoff elapses, it re-attaches.
+        let t2 = t1 + std::time::Duration::from_secs(2);
+        let _ =
+            super::reconcile_at(&hub, &diagnostics, &metrics, &mut backoff, &mut misses, t2).await;
+        assert_eq!(
+            adapter.attach_calls(),
+            calls_before + 2,
+            "the child re-attaches once the backoff window elapses"
+        );
+
+        // Unchecking clears the backoff so a manual re-enable attaches immediately.
+        hub.mark_offline(&registered.public_id).expect("offline");
+        hub.set_checked(&registered.public_id, false)
+            .expect("unchecked");
+        let _ = super::reconcile_at(
+            &hub,
+            &diagnostics,
+            &metrics,
+            &mut backoff,
+            &mut misses,
+            t2 + std::time::Duration::from_secs(1),
+        )
+        .await;
+        assert!(backoff.is_empty());
     }
 }
