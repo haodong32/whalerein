@@ -1,9 +1,9 @@
 // Quiet attachment card with a layered native preview.
 //
-// The card is a thin wrapper over the current payload values. Its identity is
-// keyed on the display fields, so a refreshed snapshot with a new reference,
-// size or availability recreates the card state instead of keeping a stale
-// attachmentRef inside `@State`.
+// The card anchors its view identity on the stable content key (falling back to
+// `attachmentRef` for older Hosts) and updates mutable occurrence fields in
+// place, so a history refresh that mints a new capability handle never leaves a
+// stale `attachmentRef` behind and never dismisses an open preview sheet.
 
 import SwiftUI
 import QuickLook
@@ -60,15 +60,22 @@ struct AttachmentBlockView: View {
                 attachmentRef: attachmentRef,
                 cacheKey: cacheKey
             ),
+            attachmentRef: attachmentRef,
+            mediaType: mediaType,
+            name: name,
+            size: size,
+            available: available,
             embeddedInBubble: embeddedInBubble
         )
         .id(cardIdentity)
     }
 
-    /// Every value the card captures, so a changed payload cannot reuse the
-    /// previous card's model (and therefore cannot show stale attachment data).
+    /// Stable content identity so a history reload that rotates `attachmentRef`
+    /// keeps the card (and any presented preview sheet) alive while updating
+    /// the latest occurrence fields in place.
     private var cardIdentity: String {
-        "\(attachmentRef)|\(cacheKey)|\(mediaType)|\(name)|\(size)|\(available)"
+        let stableKey = cacheKey.isEmpty ? attachmentRef : cacheKey
+        return "\(hostId)|\(sessionId)|\(stableKey)"
     }
 }
 
@@ -78,11 +85,33 @@ private struct AttachmentBlockCard: View {
     @State private var sheetURL: URL?
     @State private var showsTextSheet = false
 
+    let attachmentRef: String
+    let mediaType: String
+    let name: String
+    let size: UInt64
+    let available: Bool
     let embeddedInBubble: Bool
 
-    init(model: AttachmentThumbnailModel, embeddedInBubble: Bool) {
+    init(
+        model: AttachmentThumbnailModel,
+        attachmentRef: String,
+        mediaType: String,
+        name: String,
+        size: UInt64,
+        available: Bool,
+        embeddedInBubble: Bool
+    ) {
         _model = State(initialValue: model)
+        self.attachmentRef = attachmentRef
+        self.mediaType = mediaType
+        self.name = name
+        self.size = size
+        self.available = available
         self.embeddedInBubble = embeddedInBubble
+    }
+
+    private var occurrenceSignature: String {
+        "\(attachmentRef)|\(mediaType)|\(name)|\(size)|\(available)"
     }
 
     var body: some View {
@@ -156,6 +185,15 @@ private struct AttachmentBlockCard: View {
         }
         .task(id: model.verifiedPath) {
             await model.refreshLocalFileExistence()
+        }
+        .onChange(of: occurrenceSignature) { _, _ in
+            model.updateOccurrence(
+                attachmentRef: attachmentRef,
+                mediaType: mediaType,
+                name: name,
+                size: size,
+                available: available
+            )
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("attachment.\(model.attachmentRef)")

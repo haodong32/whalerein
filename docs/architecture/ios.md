@@ -203,27 +203,22 @@ the configuration document no longer lists. `NetworkTierMonitor` maps
 cellular/low-data/expensive); Core alone owns the byte thresholds and the
 queue.
 
-On the user side a message stays one visual bubble: text, notices and file
-cards keep the gray bubble at their 14pt/10pt inset, and images attach to it as
-a compact thumbnail row (64pt squares, up to four, then a `+N` overlay) inside
-the same inset, with a tap opening the full-screen viewer over the message's
-images. A message that only carries images skips the gray bubble and shows the
-large image cluster instead. This keeps one bubble boundary and one inset per
-message (product decision after visual review); it supersedes the earlier
-"images flush inside the mixed bubble" and "separate image bubble" layouts.
-Assistant rows render images in original block order through
-`Presentation/MessageDisplaySegment` (consecutive bitmap blocks become a gallery
-segment), `Views/InlineImageAttachmentView` (fixed frame locked before decode,
-progress, manual-download capsule, retry and unavailable placeholders) and
-`Views/InlineImageGalleryView` (2, 3 and 4+ grids with a `+N` overlay). A tap
-opens the native `Views/ImageLightboxView` full-screen pager, which supports
-pinch/ double-tap zoom, drag-down dismissal, saving to Photos through the
-add-only `NSPhotoLibraryAddUsageDescription` and sharing the verified local
-file. Tool-result images stay folded inside the tool row and render in
-`Views/ToolAttachmentStripView` when the row is expanded. Attachment values are
-never captured in `@State`: every row reads the current block payload and
-addresses Core transfers by stable `cache_key`, so a refreshed history handle
-cannot leave a stale `attachmentRef` behind. A rejected ensure (host gone, or a
+User messages keep the existing gray bubble with compact attachment cards
+(`Views/AttachmentBlockView`, forwarding `cacheKey` so cached user attachments
+also reuse verified local copies). Assistant rows render images in original
+block order through `Presentation/MessageDisplaySegment` (consecutive bitmap
+blocks become a gallery segment), `Views/InlineImageAttachmentView` (fixed frame
+locked before decode, progress, manual-download capsule, retry and unavailable
+placeholders) and `Views/InlineImageGalleryView` (2, 3 and 4+ grids with a `+N`
+overlay). A tap opens the native `Views/ImageLightboxView` full-screen pager,
+which supports pinch/double-tap zoom, drag-down dismissal, saving to Photos
+through the add-only `NSPhotoLibraryAddUsageDescription` and sharing the
+verified local file. Tool-result images stay folded inside the tool row and
+render in `Views/ToolAttachmentStripView` when the row is expanded. Attachment
+values are never captured as stale state: inline views read the current block
+payload directly and file cards key view identity on the stable `cache_key`
+while refreshing occurrence fields in place, so a refreshed history handle
+cannot leave a stale `attachmentRef` behind or dismiss an open preview sheet. A rejected ensure (host gone, or a
 client without a cache directory) falls back to a retry capsule instead of a
 permanent loading ring. Inline Markdown image spans with an http(s) reference
 stay tappable links even inside lists, quotes and headings; non-http references

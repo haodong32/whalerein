@@ -506,14 +506,12 @@ enum InlineImageFixtures {
 
     static func inlineSurface(
         state: InlineImageState,
-        attachment: InlineImageAttachment,
-        embeddedInBubble: Bool = false
+        attachment: InlineImageAttachment
     ) -> some View {
         InlineImageAttachmentContent(
             state: state,
             attachment: attachment,
-            frame: InlineImageAttachmentModel.frame(for: attachment),
-            embeddedInBubble: embeddedInBubble
+            frame: InlineImageAttachmentModel.frame(for: attachment)
         )
         .padding(16)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)

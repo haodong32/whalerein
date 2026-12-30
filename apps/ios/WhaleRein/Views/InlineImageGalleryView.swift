@@ -13,7 +13,6 @@ struct InlineImageGalleryView: View {
     let payloads: [BlockPayload]
     let hostId: String
     let sessionId: String
-    var embeddedInBubble: Bool = false
     var cornerRadius: CGFloat = InlineImageAttachmentModel.cornerRadius
 
     @State private var presentation: ImageLightboxPresentation?
@@ -100,7 +99,6 @@ struct InlineImageGalleryView: View {
                 state: state(at: index),
                 attachment: attachment,
                 frame: frames[index],
-                embeddedInBubble: embeddedInBubble,
                 cornerRadius: cornerRadius,
                 onOpen: { openLightbox(at: index) },
                 onCancel: { cancelActiveDownload(attachment) },

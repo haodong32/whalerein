@@ -15,7 +15,6 @@ struct InlineImageAttachmentView: View {
     let attachment: InlineImageAttachment
     let hostId: String
     let sessionId: String
-    var embeddedInBubble: Bool = false
     var cornerRadius: CGFloat = InlineImageAttachmentModel.cornerRadius
 
     @State private var presentation: ImageLightboxPresentation?
@@ -49,7 +48,6 @@ struct InlineImageAttachmentView: View {
             state: state,
             attachment: attachment,
             frame: frame,
-            embeddedInBubble: embeddedInBubble,
             cornerRadius: cornerRadius,
             onOpen: openLightbox,
             onCancel: cancelActiveDownload,

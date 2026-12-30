@@ -13,9 +13,6 @@ struct InlineImageAttachmentContent: View {
     let state: InlineImageState
     let attachment: InlineImageAttachment
     let frame: CGSize
-    var embeddedInBubble: Bool = false
-    /// Outer corner radius. A bubble renders its images flush, so the bubble's
-    /// own clipping supplies the corner and this becomes zero.
     var cornerRadius: CGFloat = InlineImageAttachmentModel.cornerRadius
     var onOpen: (() -> Void)? = nil
     var onCancel: (() -> Void)? = nil

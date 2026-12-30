@@ -20,15 +20,15 @@ final class AttachmentThumbnailModel {
         case textSheet(URL)
     }
 
-    let attachmentRef: String
+    private(set) var attachmentRef: String
     /// Stable Host content key; empty for an old Host that predates it.
     let cacheKey: String
     let hostId: String
     let sessionId: String
-    let mediaType: String
-    let name: String
-    let size: UInt64
-    let available: Bool
+    private(set) var mediaType: String
+    private(set) var name: String
+    private(set) var size: UInt64
+    private(set) var available: Bool
 
     private let bridge: AppStateBridge?
     private let fileManager: FileManager
@@ -71,6 +71,23 @@ final class AttachmentThumbnailModel {
         self.cacheKey = cacheKey
         self.fileManager = fileManager
         self.session = SessionRef(hostId: hostId, sessionId: sessionId)
+    }
+
+    /// Refresh mutable occurrence fields in place when a history reload issues
+    /// a new capability handle for the same stable content key, so an open
+    /// Quick Look or text preview sheet stays presented.
+    func updateOccurrence(
+        attachmentRef: String,
+        mediaType: String,
+        name: String,
+        size: UInt64,
+        available: Bool
+    ) {
+        self.attachmentRef = attachmentRef
+        self.mediaType = mediaType
+        self.name = name
+        self.size = size
+        self.available = available
     }
 
     // MARK: - Transfer projection

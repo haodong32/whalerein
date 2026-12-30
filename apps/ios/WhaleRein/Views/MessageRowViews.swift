@@ -362,7 +362,7 @@ struct MessageRowView: View {
     }
 
     @ViewBuilder
-    private func blockView(_ block: TimelineBlock, embeddedInBubble: Bool = false) -> some View {
+    private func blockView(_ block: TimelineBlock) -> some View {
         switch block.payload {
         case .text(let text):
             MarkdownView(
@@ -406,8 +406,7 @@ struct MessageRowView: View {
                 attachmentRef: reference,
                 cacheKey: cacheKey,
                 hostId: hostId,
-                sessionId: sessionId,
-                embeddedInBubble: embeddedInBubble
+                sessionId: sessionId
             )
         case .reasoning, .tool:
             EmptyView()
