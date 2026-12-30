@@ -185,7 +185,7 @@ upload API: `uploadImageStream` accepts only the four canonical image types and
 rejects parameters with `UNSUPPORTED_IMAGE_TYPE`. That variant belongs to a
 legacy/foreign history projection. Unit-test pointers:
 
-- `host/adapters/dsh/src/events.rs` (`safe_media_type`, file fallback);
+- `host/plugins/dsh-app-server/src/projector.js` (`safe_media_type`, file fallback);
 - `crates/core/src/attachments.rs` (media-type validation).
 
 Manual legacy-history drill (disposable `DSH_HOME` only): stop DSH, edit the

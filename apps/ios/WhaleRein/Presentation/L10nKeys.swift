@@ -230,3 +230,69 @@ extension PairingFailure {
         }
     }
 }
+
+extension L10nKey {
+    private static func normalizedNoticeToken(_ raw: String, prefix: String) -> String {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.hasPrefix(prefix) {
+            return String(lower.dropFirst(prefix.count))
+        }
+        return lower
+    }
+
+    static func isFailureNotice(category: String, state: String) -> Bool {
+        let normalizedCategory = normalizedNoticeToken(category, prefix: "notice_category_")
+        let normalizedState = normalizedNoticeToken(state, prefix: "notice_state_")
+        return normalizedState == "failed" && (normalizedCategory == "turn" || normalizedCategory == "compaction")
+    }
+
+    /// Resolve a localized notice label from Core's typed `(category, state, count)`
+    /// fields, falling back to the protocol summary for unknown combinations.
+    static func noticeText(
+        category: String,
+        state: String,
+        summary: String?,
+        count: UInt32?
+    ) -> String? {
+        let normalizedCategory = normalizedNoticeToken(category, prefix: "notice_category_")
+        let normalizedState = normalizedNoticeToken(state, prefix: "notice_state_")
+        let repeatCount = Int(count ?? 0)
+
+        switch (normalizedCategory, normalizedState) {
+        case ("retry", "scheduled"):
+            return repeatCount > 1
+                ? String(format: conversationNoticeRetryScheduledCount.string, repeatCount)
+                : conversationNoticeRetryScheduled.string
+        case ("retry", "started"):
+            return repeatCount > 1
+                ? String(format: conversationNoticeRetryStartedCount.string, repeatCount)
+                : conversationNoticeRetryStarted.string
+        case ("retry", "cancelled"):
+            return repeatCount > 1
+                ? String(format: conversationNoticeRetryCancelledCount.string, repeatCount)
+                : conversationNoticeRetryCancelled.string
+        case ("turn", "failed"):
+            switch summary?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "turn blocked":
+                return conversationNoticeTurnBlocked.string
+            case "turn interrupted":
+                return conversationNoticeTurnInterrupted.string
+            default:
+                return conversationNoticeTurnFailed.string
+            }
+        case ("turn", "cancelled"):
+            return conversationNoticeTurnCancelled.string
+        case ("max_output", "reached"):
+            return conversationNoticeMaxOutputReached.string
+        case ("compaction", "started"):
+            return conversationNoticeCompactionStarted.string
+        case ("compaction", "completed"):
+            return conversationNoticeCompactionCompleted.string
+        case ("compaction", "failed"):
+            return conversationNoticeCompactionFailed.string
+        default:
+            let trimmed = summary?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (trimmed?.isEmpty == false) ? trimmed : nil
+        }
+    }
+}

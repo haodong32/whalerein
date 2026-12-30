@@ -1109,6 +1109,7 @@ fn client_enum_labels_round_trip_and_default_to_unspecified() {
     check!(NoticeCategory, false, [
         0 => "NOTICE_CATEGORY_UNSPECIFIED", 1 => "RETRY", 2 => "MAX_OUTPUT",
         3 => "COMPACTION", 4 => "COMMAND", 5 => "CONTEXT", 6 => "OMISSION",
+        7 => "UNSUPPORTED_CONTENT", 8 => "TURN",
     ]);
     check!(NoticeState, true, [
         0 => "NOTICE_STATE_UNSPECIFIED", 1 => "SCHEDULED", 2 => "STARTED",

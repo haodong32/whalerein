@@ -1,19 +1,18 @@
 //! WhaleRein Hub adapter for the local DSH App Server.
+//!
+//! This crate owns only the DSH `ProductSpec`, its install hooks and the
+//! compatibility surface used by `host/desktop` and the examples. The generic
+//! engine lives in `whalerein-hub-app-server`.
 
-pub mod adapter;
-mod bulk;
-pub mod connection;
-mod discovery;
-mod events;
-pub mod installer;
-mod paths;
-mod protocol;
-mod transport;
-
-pub use adapter::{AppServerHealth, AppServerState, DshAdapter, DshConfig};
-pub use connection::DshConnection;
-pub use installer::InstallOutcome;
-pub use whalerein_hub::{AdapterError, AgentAdapter, AgentConnection};
+mod config;
+pub mod spec;
 
 #[cfg(test)]
 mod tests;
+
+pub use config::{DshAdapter, DshConfig};
+pub use spec::{DSH_SPEC, DSH_SPEC_REF};
+pub use whalerein_hub::{AdapterError, AgentAdapter, AgentConnection};
+pub use whalerein_hub_app_server::{
+    AppServerConnection as DshConnection, AppServerHealth, AppServerState, InstallOutcome,
+};

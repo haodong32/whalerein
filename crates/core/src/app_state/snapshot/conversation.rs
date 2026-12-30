@@ -98,6 +98,9 @@ pub enum BlockPayload {
         category: String,
         state: String,
         summary: Option<String>,
+        /// Collapsed attempt count when consecutive retry notices are folded into one row.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        count: Option<u32>,
     },
     Attachment {
         media_type: String,

@@ -506,6 +506,7 @@ pub enum NoticeCategory {
     Context,
     Omission,
     UnsupportedContent,
+    Turn,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

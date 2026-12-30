@@ -74,7 +74,13 @@ test_platforms = ["linux", "macos"]
 
 [[projects]]
 id = "dsh-app-server"
+depends_on = ["app-server-kit"]
 path = "host/plugins/dsh-app-server"
+kind = "node"
+
+[[projects]]
+id = "app-server-kit"
+path = "host/plugins/app-server-kit"
 kind = "node"
 
 [[projects]]
@@ -83,8 +89,14 @@ path = "host/plugins/dsh-app-server/native"
 kind = "rust"
 
 [[projects]]
+id = "hub-app-server"
+depends_on = ["hub"]
+path = "host/adapters/app-server"
+kind = "rust"
+
+[[projects]]
 id = "hub-dsh"
-depends_on = ["hub", "dsh-app-server", "dsh-app-server-pipe", "adapter-jsonrpc"]
+depends_on = ["hub", "hub-app-server", "dsh-app-server", "dsh-app-server-pipe", "adapter-jsonrpc"]
 path = "host/adapters/dsh"
 kind = "rust"
 

@@ -1,6 +1,6 @@
 {
   "name": "@whalerein/dsh-app-server",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "description": "A local JSON-RPC server for DSH profiles",
   "license": "AGPL-3.0-only",
   "publishConfig": { "access": "public" },
@@ -13,8 +13,10 @@
     "./icon": "./icon.svg"
   },
   "files": ["index.js", "src", "cordis.patch.yml", "NATIVE-SERVICES.md", "locale/*.json", "icon.svg", "bin/win32-*/dsh-app-server-pipe.exe", "scripts/verify-release.mjs"],
-  "engines": { "node": ">=26", "dsh": ">=0.2.2-rc.1" },
-  "dependencies": {},
+  "engines": { "node": ">=20", "dsh": ">=0.2.2-rc.1" },
+  "dependencies": {
+    "@whalerein/app-server-kit": "0.1.0"
+  },
   "scripts": {
     "lint": "node ../../../tools/repo/js/check-node-syntax.mjs index.js src test scripts",
     "pack:release": "node scripts/verify-release.mjs && npm pack",

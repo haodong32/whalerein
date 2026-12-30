@@ -68,8 +68,11 @@ def test_reconnect_does_not_replay_committed_history(rust_scenario, rust_paired_
                 pytest.fail("the replacement Host has no registered watch")
             if any(watch_id == before[0] for watch_id, _ in active):
                 pytest.fail("the watch registration did not change after restart")
-            reply = scenario.wait_for_assistant(native, count=2)[-1]["seq"]
-            if not any(cursor and cursor.startswith("seq:") and int(cursor[4:]) >= reply
+            # RFC v1 history messages carry no per-record sequence; the fixed
+            # source head of the history read is the equivalent committed
+            # position the replacement Host must have forwarded.
+            head = scenario.request("session.history", session_id=native)["head_seq"]
+            if not any(cursor and cursor.startswith("seq:") and int(cursor[4:]) >= head
                        for _, cursor in active):
                 pytest.fail("the replacement Host has not forwarded the committed history head")
             if len(baselines) < 2:

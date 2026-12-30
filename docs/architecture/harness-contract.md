@@ -1,6 +1,7 @@
 # Harness Conversation Contract
 
 [Overview](../architecture.md) · [Glossary](../glossary.md) ·
+[App Server Protocol v1](../specs/app-server-protocol-v1.md) ·
 [Wire schema](../../proto/v1/WIRE.md) · [Streaming](../streaming.md)
 
 WhaleRein uses one typed conversation model across Harness connectors. DSH is the
@@ -11,7 +12,7 @@ not claim their APIs or behavior are implemented.
 
 | Component | Owns |
 |---|---|
-| Source adapter | Native session/history reads, actions, event interpretation, source lifecycle and opaque cursors. |
+| Source adapter | Native session/history reads, actions, source lifecycle, opaque cursors and (for a product connector) event normalization. |
 | Shared Host runtime | Pairing peers, command outcomes, watches, event sequencing, encryption and bounded delivery. |
 | Access | Grants, request copies, forwarding and opaque relay. |
 | Core | Channel security, cursor continuity, encrypted cache, synchronization and conversation reduction. |
@@ -58,9 +59,12 @@ opens one adapter watch per session with all facets, so a questions-only client
 watch still starts a native follow (and may return `SessionState` or project
 conversation events); a source adapter's `watch` must tolerate all interests
 being requested. Pure question reads (stamp, list page, detail) do not read
-history. The adapter translates native data into
-the shared types and advertises per-session capabilities such as resumable
-history, live text, interruption, approvals and question read/open/continued.
+history. A product connector translates native data into
+the shared types; DSH does so inside its plugin under the
+[App Server Protocol v1](../specs/app-server-protocol-v1.md), and the generic
+Host adapter relays the normalized records. The adapter advertises per-session
+capabilities such as resumable history, live text, interruption, approvals and
+question read/open/continued.
 Unsupported capabilities return explicit results; adapters do not simulate them.
 
 Question reads return a source-owned observation stamp with every page: an epoch

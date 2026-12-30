@@ -9,13 +9,20 @@ service, RPC carrier, browser credential, or external runtime dependency is
 needed. DSH's separate `dsh-sdk-jsonrpc-server` owns SDK-created agents and a
 different wire contract.
 
+This document covers only the native DSH adaptation. The wire contract is the
+[WhaleRein App Server Protocol
+v1](../../../docs/specs/app-server-protocol-v1.md); transport, identity, watch
+backpressure, fencing, request dedupe and approval arbitration come from
+[`@whalerein/app-server-kit`](../app-server-kit/README.md). Everything below
+runs inside the plugin's method handlers.
+
 | App server operation | Verified native signature and adaptation |
 | --- | --- |
 | Session list | `list({}, signal)` returns `{ items }` in activity order. Apply the page limit and a server cursor to that inventory. Mark every row with `archived` from `workspaceRegistry.archivedSessionIds`; a missing or unreadable registry reports `false` and archived Sessions stay listed. Omit `origin: 'subagent'` and `origin: 'side'` rows from the top-level directory inventory, matching DSH's Session tree; ordinary and `rewind` rows stay listed. Summary rows fall back to the native row's `running` flag when a live state read fails or is unavailable. |
 | Create | `create({ sessionId?, cwd?, workspaceId?, agentPreset? })` returns `{ sessionId, agentPreset? }`. Native create may reuse the requested blank session. When available, `workspaceRegistry.get(workspaceId)` and `agentPresets.resolve(agentPreset)` establish explicit missing-placement errors before the mutation starts. The preferred-ID inventory probe is advisory: a failed lookup or its 5-second timeout leaves `disposition: 'accepted'` and never blocks creation. |
 | Fork | `fork({ sessionId, atSeq?, allowMigration? })` returns `{ sessionId }`. |
 | State | `state({ sessionId }, signal)` returns cursor, active, running, queue, and pendingInput without starting an Agent. DSH 0.3 exposes no `turnId`; `expected_turn` checks read `turn/start` events instead. |
-| History | `events({ address: { kind: 'session', sessionId }, throughSeq?, beforeSeq?, maxMessages? }, signal)` returns a chronological page of `{ type: 'event', event }` records and `{ cursor, hasMore }`. Pin the first page's `cursor` as the cut for earlier pages. The App Server accepts `through_seq` for a read pinned to the watch cut, reports that cut as `head_seq`, and uses a separate opaque cursor for the next older page. An adapter that discards extra projected rows can resume with an exclusive `before_seq` at the same `through_seq`, without advancing past the discarded rows. |
+| History | `events({ address: { kind: 'session', sessionId }, throughSeq?, beforeSeq?, maxMessages? }, signal)` returns a page of `{ type: 'event', event }` records in source order plus `{ cursor, hasMore }`; pages advance backwards and the first page's `cursor` is pinned as the cut for older pages. The App Server accepts `through_seq` for a read pinned to the watch cut, reports that cut as the numeric `head_seq`, and returns a separate opaque cursor for the next older page. The plugin folds turns and trims a reverse page to a turn boundary, so a client never discards projected rows or resumes with `before_seq`; older pages continue from the opaque cursor at the same cut. |
 | Watch | `follow({ address, maxMessages?, assistantStream: true }, signal)` yields one snapshot with a durable `cursor`, then native event or assistant-stream frames. Each subscription owns its own abort signal. The native runtime does not accept a follow-from-sequence argument. Validate requested resumption against the opening snapshot and signal a gap if it cannot cover that range. |
 | Activity watch | `session.watch_activity` / `session.unwatch_activity` registers one connection-level `ctx.on('session/event', ..., { global: true })` listener (lazily attached while subscribed) and forwards top-level `turn/start`, `turn/end` (with authoritative `committed` boolean), `session/interrupted`, and `questions_changed` notifications as `session.activity` without opening per-session `follow` iterators. |
 | Send | `prompt({ sessionId, requestId, mode, content }, signal)` validates input, records the caller's request ID on the message, and returns `{ accepted: true }` after admission. The method accepts native text and image content parts. |
@@ -76,7 +83,8 @@ The declarations and runtime bodies in `@deepseek-ai/dsh-user-questions`,
 the matching event, service and reference definitions. Capability detection
 uses the services bound to the current Cordis context.
 
-An isolated Web profile on macOS with DSH 0.2.2-rc.1 and Node 26.13.1 exposed
+An isolated Web profile on macOS with DSH 0.2.2-rc.1 (on its Node 26.13.1
+runtime) exposed
 all of these service entry points. The native smoke probe exercised session
 inventory, creation, state, history, watch, wait, model catalog and selection
 read, queue read, and both answering and dismissing a live question. Forking

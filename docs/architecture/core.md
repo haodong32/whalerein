@@ -560,7 +560,7 @@ polling while returning only proof-backed state: `Committed` with a canonical
 `MessageReference`, `InputRequired` with evidenced `InputKind` values, or
 `Uncertain`; the public `Pending` variant is currently never returned because a
 wire pending state is polled until the next reply or the caller's deadline.
-Message bodies remain in history. The DSH adapter proves that a settled reply
+Message bodies remain in history. The DSH connector proves that a settled reply
 belongs to the original submission and derives the reference from the same
 committed projection used for live and paged history; ambiguous, missing or late
 unrelated evidence stays pending or uncertain. Pending input is reported only

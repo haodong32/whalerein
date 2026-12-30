@@ -15,6 +15,13 @@ The native local tray application (`host/desktop` + `host/hub`) that shares mult
 local Agents under one Host identity and exposes the local-only owner view.
 _Avoid_: relay, account server
 
+**App Server**:
+A product-owned local endpoint that implements WhaleRein App Server Protocol v1:
+it normalizes the product's native events into committed history and live
+records and serves them over one owner-only NDJSON JSON-RPC connection per
+client.
+_Avoid_: adapter, backend
+
 **Authority**:
 One Cloud account/workspace or Standalone installation (`AuthorityId`). Grants,
 Agents, aliases, journals and presence are strictly isolated by Authority.
@@ -35,6 +42,12 @@ _Avoid_: Agent identity
 A configured Harness instance that owns a conversation and decides its history
 and actions.
 _Avoid_: provider (which may mean the model provider), backend
+
+**Product**:
+One agent implementation that a plugin serves (for example DSH), identified by
+a stable key and display name plus a `ProductSpec` of runtime, projection and
+installation configuration.
+_Avoid_: connector, source
 
 **Connector**:
 The installed WhaleRein integration (such as `@whalerein/dsh-app-server` or a

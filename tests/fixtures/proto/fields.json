@@ -428,6 +428,10 @@
       {
         "name": "NOTICE_CATEGORY_UNSUPPORTED_CONTENT",
         "number": 7
+      },
+      {
+        "name": "NOTICE_CATEGORY_TURN",
+        "number": 8
       }
     ],
     "NoticeState": [
@@ -852,6 +856,14 @@
       {
         "name": "SOURCE_STALE",
         "number": 3
+      },
+      {
+        "name": "SOURCE_AVAILABILITY_UNAVAILABLE",
+        "number": 4
+      },
+      {
+        "name": "SOURCE_AVAILABILITY_DISABLED",
+        "number": 5
       }
     ],
     "ToolOutcome": [

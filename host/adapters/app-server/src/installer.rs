@@ -1,0 +1,441 @@
+//! App Server installation through App Server's profile plugin manager.
+//!
+//! The command shape, bundle layout, manifest keys, legacy packages and error
+//! redaction are supplied by [`ProductSpec`]; this module owns the generic
+//! staging/command/verification state machine.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use serde_json::Value;
+
+use crate::paths::{profile_dir, valid_profile_name};
+use crate::spec::ProductSpec;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InstallOutcome {
+    Installed { restart_required: bool },
+    AlreadyInstalled,
+    Unsupported { detail: String },
+    Failed { detail: String },
+}
+
+#[derive(Clone, Debug)]
+pub struct CommandOutput {
+    pub success: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+#[async_trait]
+pub trait CommandRunner: Send + Sync {
+    async fn run(
+        &self,
+        program: &str,
+        args: &[String],
+        home: &Path,
+    ) -> Result<CommandOutput, String>;
+}
+
+/// Runs App Server CLI as a child process with App Server home exported.
+pub struct ProcessRunner {
+    spec: &'static ProductSpec,
+}
+
+impl ProcessRunner {
+    pub fn new(spec: &'static ProductSpec) -> Self {
+        Self { spec }
+    }
+}
+
+#[async_trait]
+impl CommandRunner for ProcessRunner {
+    async fn run(
+        &self,
+        program: &str,
+        args: &[String],
+        home: &Path,
+    ) -> Result<CommandOutput, String> {
+        let program = program.to_string();
+        let args = args.to_vec();
+        let home = home.to_path_buf();
+        let spec = self.spec;
+        let display = spec.display_name;
+        tokio::task::spawn_blocking(move || {
+            let mut command = std::process::Command::new(&program);
+            if let Some(directory) = Path::new(&program).parent().filter(|p| p.is_absolute()) {
+                let path = std::env::var_os("PATH").unwrap_or_default();
+                if let Ok(path) = std::env::join_paths(
+                    std::iter::once(directory.to_path_buf()).chain(std::env::split_paths(&path)),
+                ) {
+                    command.env("PATH", path);
+                }
+            }
+            let output = command.args(&args).env(spec.executable_env, &home).output();
+            #[cfg(windows)]
+            let output = output.or_else(|error| {
+                if program == spec.executable && error.kind() == std::io::ErrorKind::NotFound {
+                    return std::process::Command::new(format!("{}.cmd", spec.executable))
+                        .args(&args)
+                        .env(spec.executable_env, &home)
+                        .output();
+                }
+                Err(error)
+            });
+            let output =
+                output.map_err(|_| format!("{display} could not be started for plugin setup"))?;
+            Ok(CommandOutput {
+                success: output.status.success(),
+                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            })
+        })
+        .await
+        .map_err(|_| "plugin command task failed".to_string())?
+    }
+}
+
+struct PreparedBundle {
+    path: PathBuf,
+    temp: Option<tempfile::TempDir>,
+}
+
+impl PreparedBundle {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn keep(mut self) {
+        if let Some(temp) = self.temp.take() {
+            let _ = temp.keep();
+        }
+    }
+}
+
+pub struct PluginInstaller {
+    spec: &'static ProductSpec,
+    home: PathBuf,
+    bundle_dir: PathBuf,
+    cache: Option<PathBuf>,
+    executable: String,
+    runner: Arc<dyn CommandRunner>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct InstalledAppServer {
+    pub version: Option<String>,
+    pub compatible: bool,
+}
+
+impl PluginInstaller {
+    pub(crate) fn new(
+        spec: &'static ProductSpec,
+        home: PathBuf,
+        bundle_dir: PathBuf,
+        cache: Option<PathBuf>,
+        executable: String,
+        runner: Arc<dyn CommandRunner>,
+    ) -> Self {
+        Self {
+            spec,
+            home,
+            bundle_dir,
+            cache,
+            executable,
+            runner,
+        }
+    }
+
+    pub async fn install(&self, profile: &str, repair: bool) -> InstallOutcome {
+        if !valid_profile_name(self.spec, profile)
+            || !profile_dir(self.spec, &self.home, profile).is_dir()
+        {
+            return InstallOutcome::Unsupported {
+                detail: format!(
+                    "The {} profile does not exist. Open it once first.",
+                    self.spec.display_name
+                ),
+            };
+        }
+        match self.install_inner(profile, repair).await {
+            Ok(true) => InstallOutcome::Installed {
+                restart_required: true,
+            },
+            Ok(false) => InstallOutcome::AlreadyInstalled,
+            Err(detail) => InstallOutcome::Failed { detail },
+        }
+    }
+
+    async fn install_inner(&self, profile: &str, repair: bool) -> Result<bool, String> {
+        let path = profile_dir(self.spec, &self.home, profile);
+        let installed = installed_app_server(self.spec, &path);
+        let cleanup = previous_plugin_installed(self.spec, &path);
+        if !repair && !cleanup && installed.as_ref().is_some_and(|item| item.compatible) {
+            return Ok(false);
+        }
+        let target = if repair || !installed.as_ref().is_some_and(|item| item.compatible) {
+            Some(self.prepare_bundle()?)
+        } else {
+            None
+        };
+        if cleanup {
+            for legacy in self.spec.legacy_packages {
+                self.command(profile, "remove", legacy).await?;
+            }
+            if previous_plugin_installed(self.spec, &path) {
+                return Err(format!(
+                    "{} still has the previous plugin installed. Remove it before retrying.",
+                    self.spec.display_name
+                ));
+            }
+        }
+        if let Some(target) = &target {
+            self.command(profile, "add", &target.path().to_string_lossy())
+                .await?;
+        }
+        if !installed_app_server(self.spec, &path).is_some_and(|item| item.compatible) {
+            return Err(format!(
+                "{} did not record a compatible App Server installation.",
+                self.spec.display_name
+            ));
+        }
+        if let Some(target) = target {
+            // The product may keep a link to the package source after
+            // installation succeeds.
+            target.keep();
+        }
+        // An endpoint can confirm plugin startup only after the profile loads
+        // it. A profile that has yet to load the package is indistinguishable
+        // from an offline profile by socket discovery alone.
+        Ok(true)
+    }
+
+    pub(crate) async fn uninstall(&self, profile: &str) -> Result<(), String> {
+        if !valid_profile_name(self.spec, profile)
+            || !profile_dir(self.spec, &self.home, profile).is_dir()
+        {
+            return Err(format!(
+                "The {} profile is unavailable.",
+                self.spec.display_name
+            ));
+        }
+        self.command(profile, "remove", self.spec.plugin_package)
+            .await
+    }
+
+    fn prepare_bundle(&self) -> Result<PreparedBundle, String> {
+        let display = self.spec.display_name;
+        if !compatible_manifest(self.spec, &self.bundle_dir.join("package.json")) {
+            return Err(format!(
+                "The bundled {display} App Server manifest is invalid."
+            ));
+        }
+        #[cfg(windows)]
+        let native_binaries = ["win32-x64", "win32-arm64"]
+            .into_iter()
+            .map(|arch| {
+                PathBuf::from("bin")
+                    .join(arch)
+                    .join(self.spec.pipe_executable_rel)
+            })
+            .filter(|path| self.bundle_dir.join(path).is_file())
+            .collect::<Vec<_>>();
+        #[cfg(windows)]
+        if native_binaries.is_empty() {
+            return Err(format!(
+                "The bundled {display} App Server is missing its Windows pipe component."
+            ));
+        }
+        let Some(cache) = &self.cache else {
+            return Ok(PreparedBundle {
+                path: self.bundle_dir.clone(),
+                temp: None,
+            });
+        };
+        std::fs::create_dir_all(cache)
+            .map_err(|_| format!("The {display} App Server package cache is unavailable."))?;
+        let prepared = tempfile::Builder::new()
+            .prefix(self.spec.install_hooks.install_cache_prefix)
+            .tempdir_in(cache)
+            .map_err(|_| format!("The {display} App Server package could not be prepared."))?;
+        for file in self.spec.bundle_layout.files {
+            std::fs::copy(self.bundle_dir.join(file), prepared.path().join(file))
+                .map_err(|_| format!("The {display} App Server package could not be copied."))?;
+        }
+        for (directory, extension) in self.spec.bundle_layout.directories {
+            let destination = prepared.path().join(directory);
+            std::fs::create_dir(&destination)
+                .map_err(|_| format!("The {display} App Server package could not be prepared."))?;
+            let modules = std::fs::read_dir(self.bundle_dir.join(directory))
+                .map_err(|_| format!("The {display} App Server package is incomplete."))?;
+            for module in modules {
+                let module = module.map_err(|_| {
+                    format!("The {display} App Server package could not be copied.")
+                })?;
+                if module
+                    .path()
+                    .extension()
+                    .is_some_and(|ext| ext == *extension)
+                {
+                    std::fs::copy(module.path(), destination.join(module.file_name())).map_err(
+                        |_| format!("The {display} App Server package could not be copied."),
+                    )?;
+                }
+            }
+        }
+        for dependency in self.spec.bundle_layout.dependencies {
+            stage_dependency(display, &self.bundle_dir, prepared.path(), dependency)?;
+        }
+        #[cfg(windows)]
+        for relative in native_binaries {
+            let target = prepared.path().join(&relative);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|_| "The Windows pipe component could not be prepared.")?;
+            }
+            std::fs::copy(self.bundle_dir.join(relative), target)
+                .map_err(|_| "The Windows pipe component could not be copied.")?;
+        }
+        Ok(PreparedBundle {
+            path: prepared.path().to_path_buf(),
+            temp: Some(prepared),
+        })
+    }
+
+    async fn command(&self, profile: &str, action: &str, package: &str) -> Result<(), String> {
+        let args = (self.spec.plugin_command)(profile, action, package);
+        let result = self.runner.run(&self.executable, &args, &self.home).await?;
+        if result.success {
+            Ok(())
+        } else {
+            Ok(Err::<(), String>((self
+                .spec
+                .install_hooks
+                .command_failure)(
+                &result.stdout, &result.stderr
+            ))?)
+        }
+    }
+}
+
+pub(crate) fn installed_app_server(
+    spec: &ProductSpec,
+    profile: &Path,
+) -> Option<InstalledAppServer> {
+    let root = profile.join("node_modules").join(spec.plugin_package);
+    let manifest_path = root.join("package.json");
+    let package_manifest = manifest(&manifest_path);
+    let resolved = package_manifest
+        .as_ref()
+        .filter(|value| value["name"] == spec.plugin_package);
+    if let Some(resolved) = resolved {
+        return Some(InstalledAppServer {
+            version: resolved["version"].as_str().map(str::to_owned),
+            compatible: protocol_compatible(spec, resolved),
+        });
+    }
+    package_present(profile, spec.plugin_package).then_some(InstalledAppServer {
+        version: None,
+        compatible: false,
+    })
+}
+
+pub(crate) fn previous_plugin_installed(spec: &ProductSpec, profile: &Path) -> bool {
+    (spec.install_hooks.legacy_conflict)(profile)
+}
+
+/// Whether a package is installed or declared by a profile.
+///
+/// Shared with product install hooks that need to inspect legacy packages.
+pub fn package_present(profile: &Path, package: &str) -> bool {
+    profile
+        .join("node_modules")
+        .join(package)
+        .symlink_metadata()
+        .is_ok()
+        || manifest(&profile.join("package.json"))
+            .is_some_and(|value| value["dependencies"].get(package).is_some())
+}
+
+fn compatible_manifest(spec: &ProductSpec, path: &Path) -> bool {
+    manifest(path).is_some_and(|value| {
+        value["name"] == spec.plugin_package && protocol_compatible(spec, &value)
+    })
+}
+
+fn protocol_compatible(spec: &ProductSpec, manifest: &Value) -> bool {
+    // A different package version means the installed files are stale even when
+    // the wire protocol still matches: health reports `Update` and a repair
+    // reinstalls the bundled package so an upgraded bundled plugin replaces the
+    // old one instead of being silently accepted.
+    manifest[spec.plugin_protocol_key].as_u64() == Some(spec.plugin_protocol)
+        && manifest["version"].as_str() == Some((spec.bundle_version)())
+}
+
+/// Stage one bundle dependency under `<bundle>/node_modules/<package>`.
+fn stage_dependency(
+    display: &str,
+    bundle_dir: &Path,
+    prepared: &Path,
+    dependency: &crate::spec::BundleDependency,
+) -> Result<(), String> {
+    let source = dependency
+        .sources
+        .iter()
+        .map(|candidate| bundle_dir.join(candidate))
+        .find(|candidate| candidate.is_dir())
+        .ok_or_else(|| {
+            format!(
+                "The {display} App Server package dependency {} is missing.",
+                dependency.package
+            )
+        })?;
+    let target = prepared.join("node_modules").join(dependency.package);
+    for file in dependency.files {
+        let destination = target.join(file);
+        if let Some(parent) = destination.parent() {
+            std::fs::create_dir_all(parent).map_err(|_| {
+                format!("The {display} App Server package dependency could not be prepared.")
+            })?;
+        }
+        std::fs::copy(source.join(file), destination).map_err(|_| {
+            format!(
+                "The {display} App Server package dependency {} is incomplete.",
+                dependency.package
+            )
+        })?;
+    }
+    for (directory, extension) in dependency.directories {
+        copy_extension_tree(&source.join(directory), &target.join(directory), extension).map_err(
+            |_| {
+                format!(
+                    "The {display} App Server package dependency {} is incomplete.",
+                    dependency.package
+                )
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// Copy every file below `source` whose extension matches, keeping its relative
+/// path so nested module directories keep resolving.
+fn copy_extension_tree(source: &Path, target: &Path, extension: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(target)?;
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let path = entry.path();
+        let destination = target.join(entry.file_name());
+        if path.is_dir() {
+            copy_extension_tree(&path, &destination, extension)?;
+        } else if path.extension().is_some_and(|ext| ext == extension) {
+            std::fs::copy(&path, &destination)?;
+        }
+    }
+    Ok(())
+}
+
+fn manifest(path: &Path) -> Option<Value> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}

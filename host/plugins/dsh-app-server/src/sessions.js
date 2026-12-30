@@ -2,7 +2,12 @@ import { randomUUID } from 'node:crypto'
 
 import { ERROR, rpcError } from './constants.js'
 import { createActivityWatches } from './activity-watches.js'
+import {
+  HistoryCursorError, HistoryTooLargeError, aggregateTurns, buildHistoryPage, byteBudgetFor, encodeProjectedCursor,
+  estimatedMessageBytes, parseProjectedCursor, startsOnTurnBoundary, unresolvedRetryTurns,
+} from './history.js'
 import { observeLifecycle } from './lifecycle.js'
+import { createProjection, observeEvent, replyEvidence } from './projector.js'
 import { createQuestions } from './questions.js'
 import { isTopLevelOrigin } from './session-origin.js'
 import { createSessionWatches } from './session-watches.js'
@@ -14,6 +19,18 @@ import {
 const MAX_PAGE = 500
 const MODEL_EFFECT = 'session_and_source_default_attempt'
 const PROBE_TIMEOUT_MS = 5_000
+// Native history windows for the projected (RFC v1) page path. A reverse page
+// must start on a turn boundary so the older page cannot re-project half of a
+// turn under a different message id; the chase bounds keep a pathological turn
+// from growing memory without bound.
+const RETRY_SEED_PAGE_LIMIT = 200
+const RAW_BATCH_LIMIT = 200
+const MAX_RAW_BATCHES = 6
+const MAX_TURN_BATCHES = 64
+const MAX_TURN_CHASE_BYTES = 8 * 1024 * 1024
+const MAX_REPLY_PAGES = 8
+const MAX_REPLY_PAGE_SIZE = 200
+const MAX_REQUEST_ID_BYTES = 128
 
 function pageLimit(params) {
   return optionalNumber(params.limit, 'limit', { min: 1, max: MAX_PAGE }) ?? 100
@@ -84,13 +101,12 @@ function archivedSessionIds(ctx) {
 
 function sessionSummary(row, state, archived = false, needsConfirmation = false) {
   // Clients building the session directory need the title plus lightweight live
-  // status. Including all projections would let one pending question block the
-  // whole inventory.
+  // status. The normalized RFC v1 summary is the only shape on the wire.
   return {
-    sessionId: row.sessionId,
-    updatedAt: row.updatedAt,
-    cwd: row.cwd,
-    projections: { values: { title: row.projections?.values?.title } },
+    session_id: String(row.sessionId),
+    title: typeof row.projections?.values?.title === 'string' ? row.projections.values.title : '',
+    ...(typeof row.cwd === 'string' ? { cwd: row.cwd } : {}),
+    updated_at_unix_ms: Number.isSafeInteger(row.updatedAt) ? row.updatedAt : 0,
     // A failed or unavailable state read must not hide a running native row.
     running: Boolean(state?.running ?? row.running),
     queued_prompts: Array.isArray(state?.queue) ? state.queue.length : 0,
@@ -108,6 +124,76 @@ function directoryRows(items) {
   // DSH surfaces subagent children through their parent's catalog and side
   // conversations through the source Session; neither is a top-level row.
   return items.filter(row => isTopLevelOrigin(row.origin))
+}
+
+function waitInputKinds(native) {
+  const kinds = []
+  const push = kind => {
+    if (!kinds.includes(kind)) kinds.push(kind)
+  }
+  for (const input of native?.pendingInput ?? []) {
+    push(input === 'approval' ? 'approval' : input === 'question' ? 'question' : 'other')
+  }
+  return kinds
+}
+
+function historyLimit(params) {
+  return Math.min(Math.max(pageLimit(params), 1), MAX_PAGE)
+}
+
+function readNativePage(page) {
+  return {
+    events: page.records.map(record => record.event),
+    hasMore: page.hasMore === true,
+    cursor: page.cursor,
+  }
+}
+
+/**
+ * Replay retry-lifecycle events from older native pages so a paged read emits
+ * the same cancellation notices a live watcher observed. Only retry state is
+ * advanced; no messages are produced from the older pages themselves.
+ */
+async function seedProjection(controller, sessionId, { events, reverse, hasMore, headSeq, afterSeq }, signal) {
+  const projection = createProjection()
+  const needed = unresolvedRetryTurns(events)
+  if (needed.size === 0 || events.length === 0) return projection
+  const firstSeq = events[0].seq
+  let beforeSeq
+  if (reverse) {
+    if (!hasMore) return projection
+    beforeSeq = firstSeq
+  } else {
+    if (afterSeq === undefined || afterSeq < 0 || firstSeq <= 0) return projection
+    beforeSeq = firstSeq
+  }
+  let oldestSeen = firstSeq
+  const collected = []
+  while (needed.size > 0) {
+    const page = readNativePage(await controller.events({
+      address: addressOf(sessionId), throughSeq: headSeq, beforeSeq, maxMessages: RETRY_SEED_PAGE_LIMIT,
+    }, signal))
+    let advanced = false
+    for (let index = page.events.length - 1; index >= 0; index -= 1) {
+      const event = page.events[index]
+      if (!Number.isSafeInteger(event?.seq) || event.seq >= oldestSeen) continue
+      advanced = true
+      collected.push(event)
+      if (event.type === 'turn/end' || event.type === 'turn/start') {
+        needed.delete(event.data?.turn ?? null)
+      }
+      if (needed.size === 0) break
+    }
+    if (needed.size === 0 || !page.hasMore) break
+    const pageOldest = page.events[0]?.seq
+    if (!advanced || !Number.isSafeInteger(pageOldest) || pageOldest >= oldestSeen) break
+    oldestSeen = pageOldest
+    beforeSeq = pageOldest
+  }
+  for (let index = collected.length - 1; index >= 0; index -= 1) {
+    observeEvent(projection, collected[index])
+  }
+  return projection
 }
 
 export function createSessions(ctx, {
@@ -208,22 +294,8 @@ export function createSessions(ctx, {
       // the normalized question inventory as well.
       return questions.hasPendingConfirmation(row.sessionId, client.signal)
     }))
-    let projected
-    if (params.summary_only === true) {
-      projected = window.map((row, index) =>
-        sessionSummary(
-          row,
-          states[index],
-          archived.has(String(row.sessionId)),
-          confirmations[index],
-        ))
-    } else {
-      projected = window.map((row, index) => ({
-        ...row,
-        archived: archived.has(String(row.sessionId)),
-        needs_confirmation: confirmations[index],
-      }))
-    }
+    const projected = window.map((row, index) =>
+      sessionSummary(row, states[index], archived.has(String(row.sessionId)), confirmations[index]))
     const page = boundedItems(projected)
     const next = offset + page.length
     return {
@@ -304,76 +376,296 @@ export function createSessions(ctx, {
     }, child => ({ session_id: child, parent_session_id: sessionId }))
   })
 
-  const readState = async (params, client) => ({
-    state: await nativeState(sessionIdOf(params), client.signal),
+  bind('session.state', ['state'], async (params, client) => {
+    const state = await nativeState(sessionIdOf(params), client.signal)
+    return { state: normalizeState(state) }
   })
-  bind('session.state', ['state'], readState)
 
-  bind('session.history', ['events'], async (params, client) => {
+  function normalizeState(state) {
+    const running = state?.running === true
+    const active = state?.active === true
+    const turnId = state?.turnId ?? state?.turn_id
+    return {
+      running,
+      active,
+      ...(typeof turnId === 'string' && turnId ? { turn_id: turnId } : {}),
+      phase: running ? 'running' : active ? 'idle' : 'inactive',
+    }
+  }
+
+  async function pendingInputKinds(sessionId, state, signal) {
+    const kinds = waitInputKinds(state)
+    if (state?.running !== true) return kinds
+    // The App Server can own a pending approval or an open question without the
+    // native local wait state reporting it.
+    if (hasPendingApproval(sessionId) && !kinds.includes('approval')) kinds.push('approval')
+    try {
+      if (await questions.hasPendingConfirmation(sessionId, signal) && !kinds.includes('question')) {
+        kinds.push('question')
+      }
+    } catch {
+      // A pending-input read must not fail the mutation it describes.
+    }
+    return kinds
+  }
+
+  bind('session.wait_state', ['state'], async (params, client) => {
     const sessionId = sessionIdOf(params)
-    const maxMessages = pageLimit(params)
+    const state = await nativeState(sessionId, client.signal)
+    return {
+      state: {
+        active: state?.active === true,
+        running: state?.running === true,
+        queue_available: Array.isArray(state?.queue),
+        pending_input: await pendingInputKinds(sessionId, state, client.signal),
+      },
+    }
+  })
+
+  async function sessionHistory(params, client) {
+    const sessionId = sessionIdOf(params)
+    const limit = historyLimit(params)
+    // The plugin always implements projected windows; they are part of RFC v1.
+    const projectionWindows = true
+    const maxBytes = optionalNumber(params.max_bytes, 'max_bytes', { min: 0 }) ?? 0
     const address = addressOf(sessionId)
-    let throughSeq = optionalNumber(params.through_seq, 'history cut', { min: -1 })
-    if (params.after_seq !== undefined) {
-      const afterSeq = optionalNumber(params.after_seq, 'after_seq', { min: -1 })
-      if (params.cursor !== undefined || params.before_seq !== undefined) {
-        throw rpcError(ERROR.INVALID_PARAMS, 'forward history cannot use an older-page position')
-      }
-      // Native history reads backwards. Bound the native cut by the number
-      // of sequence positions to recover so a dense range cannot omit its
-      // earliest events. Keep the original head fixed across all pages.
-      const atHead = await controller.events({ address, throughSeq, maxMessages: 1 }, client.signal)
-      const head = atHead.cursor
-      if (afterSeq > head) throw rpcError(ERROR.INVALID_PARAMS, 'history position exceeds the cut')
-      const scanEnd = afterSeq + Math.min(maxMessages, head - afterSeq)
-      const page = await controller.events({ address, throughSeq: scanEnd, maxMessages }, client.signal)
-      const events = page.records.map(record => record.event).filter(event => event.seq > afterSeq)
-      // A history item that cannot fit a page is a response-size failure, not
-      // an inventory limit: the Host maps it to payload_too_large so the client
-      // knows the read cannot progress instead of retrying an uncertain page.
-      const bounded = boundedItems(events, { tooLargeCode: ERROR.RESPONSE_TOO_LARGE })
-      const end = bounded.length === events.length ? scanEnd : bounded.at(-1).seq
-      return {
-        events: bounded,
-        head_seq: head,
-        ...(end < head ? { next_cursor: `seq:${end}` } : {}),
-        has_more: end < head,
-      }
-    }
+    let cut = optionalNumber(params.through_seq, 'history cut', { min: -1 })
     let beforeSeq = optionalNumber(params.before_seq, 'before_seq')
-    if (beforeSeq !== undefined && (params.cursor !== undefined || throughSeq === undefined || beforeSeq > throughSeq + 1)) {
-      throw rpcError(ERROR.INVALID_PARAMS, 'invalid history window')
-    }
-    // Keep the original native cut on continuation so new events cannot move
-    // older entries between pages while the client is reading backwards.
-    if (params.cursor !== undefined) {
-      const [kind, owner, through, before] = readCursor(params.cursor, 4)
-      if (kind !== 'history' || owner !== sessionId || through === undefined || before === undefined ||
-          optionalNumber(before, 'cursor position') > optionalNumber(through, 'cursor cut')) {
+    let afterSeq = optionalNumber(params.after_seq, 'after_seq', { min: -1 })
+    let projected = null
+    let legacy = null
+    const cursor = params.cursor
+    if (cursor !== undefined) {
+      if (typeof cursor !== 'string' || cursor.length === 0 || Buffer.byteLength(cursor) > 1024) {
         throw rpcError(ERROR.INVALID_PARAMS, 'invalid history cursor')
       }
-      if (throughSeq !== undefined && throughSeq !== through) {
+      if (cursor === 'history-start') {
+        afterSeq = -1
+      } else if (cursor === 'history-end') {
+        // Read the newest page: no positional bound.
+      } else if (/^seq:-?\d+$/.test(cursor)) {
+        const position = Number(cursor.slice(4))
+        if (!Number.isSafeInteger(position) || position < -1) {
+          throw rpcError(ERROR.INVALID_PARAMS, 'invalid history position')
+        }
+        afterSeq = position
+      } else {
+        try {
+          projected = parseProjectedCursor(cursor)
+        } catch {
+          throw rpcError(ERROR.INVALID_PARAMS, 'invalid history cursor')
+        }
+        if (projected === null) {
+          // Legacy plugin-issued continuation (`cursorFor(['history', ...])`).
+          try {
+            const [kind, owner, through, before] = readCursor(cursor, 4)
+            if (kind === 'history' && owner === sessionId) {
+              legacy = { through, before }
+            }
+          } catch {
+            // Malformed cursor; the generic invalid-cursor error follows.
+          }
+          if (!legacy) throw rpcError(ERROR.INVALID_PARAMS, 'invalid history cursor')
+        }
+      }
+    }
+
+    if (afterSeq !== undefined) {
+      if (params.before_seq !== undefined || projected || legacy) {
+        throw rpcError(ERROR.INVALID_PARAMS, 'forward history cannot use an older-page position')
+      }
+      // Native history reads backwards. Bound the native cut by the number of
+      // sequence positions to recover so a dense range cannot omit its earliest
+      // events. Keep the original head fixed across all pages.
+      const atHead = await controller.events({ address, throughSeq: cut, maxMessages: 1 }, client.signal)
+      const head = atHead.cursor
+      if (afterSeq > head) throw rpcError(ERROR.INVALID_PARAMS, 'history position exceeds the cut')
+      const scanEnd = afterSeq + Math.min(limit, head - afterSeq)
+      const page = readNativePage(await controller.events({
+        address, throughSeq: scanEnd, maxMessages: limit,
+      }, client.signal))
+      const events = page.events.filter(event => event.seq > afterSeq)
+      const projection = await seedProjection(controller, sessionId, {
+        events, reverse: false, hasMore: page.hasMore, headSeq: head, afterSeq,
+      }, client.signal)
+      const end = events.length > 0 ? events.at(-1).seq : afterSeq
+      const hasMore = end < head
+      const result = buildHistoryPage({
+        events,
+        projection,
+        limit,
+        maxBytes,
+        headSeq: head,
+        nextCursor: hasMore ? `seq:${end}` : null,
+        hasMore,
+        projectionWindows,
+        previousCursor: null,
+        reverse: false,
+      })
+      assertPageFits(result)
+      return result
+    }
+
+    if (projected !== null) {
+      if (cut !== undefined && cut !== projected.head) {
+        throw rpcError(ERROR.GUARD_MISMATCH, 'projected history cut changed')
+      }
+      cut = projected.head
+      beforeSeq = projected.before
+      if (params.before_seq !== undefined) {
+        throw rpcError(ERROR.INVALID_PARAMS, 'invalid history window')
+      }
+    } else if (legacy) {
+      const through = optionalNumber(legacy.through, 'cursor cut')
+      const before = optionalNumber(legacy.before, 'cursor position')
+      if (cut !== undefined && cut !== through) {
         throw rpcError(ERROR.INVALID_PARAMS, 'history cut does not match continuation')
       }
-      throughSeq = through
+      if (before > through + 1) throw rpcError(ERROR.INVALID_PARAMS, 'invalid history cursor')
+      cut = through
       beforeSeq = before
+    } else if (beforeSeq !== undefined) {
+      if (cut === undefined || beforeSeq > cut + 1) {
+        throw rpcError(ERROR.INVALID_PARAMS, 'invalid history window')
+      }
     }
-    const page = await controller.events({ address, throughSeq, beforeSeq, maxMessages }, client.signal)
-    const allEvents = page.records.map(record => record.event)
-    const events = boundedItems(allEvents, {
-      fromEnd: true,
-      tooLargeCode: ERROR.RESPONSE_TOO_LARGE,
-    })
-    const hasMore = page.hasMore || events.length < allEvents.length
+
+    const rawLimit = projectionWindows
+      ? Math.min(limit * 4, Math.max(RAW_BATCH_LIMIT, limit))
+      : limit
+    const first = readNativePage(await controller.events({
+      address, throughSeq: cut, beforeSeq, maxMessages: rawLimit,
+    }, client.signal))
+    let events = first.events
+    let hasMore = first.hasMore
+    const headSeq = cut ?? first.cursor
+    if (!Number.isSafeInteger(headSeq)) throw rpcError(ERROR.UNAVAILABLE, 'native history cut is missing')
+    if (projected !== null && headSeq !== projected.head) {
+      throw rpcError(ERROR.GUARD_MISMATCH, 'projected history cut changed')
+    }
+    let batches = 1
+    while (hasMore) {
+      const probe = createProjection()
+      const aggregated = aggregateTurns(events, probe)
+      const totalBytes = aggregated.reduce((sum, entry) => sum + estimatedMessageBytes(entry.message), 0)
+      const enough = aggregated.length >= limit || totalBytes >= byteBudgetFor(maxBytes)
+      if (startsOnTurnBoundary(events)) {
+        // Keep gathering older raw batches only while the page is short and the
+        // normal batch budget is not exhausted.
+        if (enough || batches >= MAX_RAW_BATCHES) break
+      } else if (batches >= MAX_TURN_BATCHES || totalBytes >= MAX_TURN_CHASE_BYTES) {
+        // A page that starts inside an assistant turn would return a partial
+        // message and let the older page re-project another segment of the same
+        // native turn under a different message id. Fail explicitly instead.
+        throw new HistoryTooLargeError('turn boundary not reachable')
+      }
+      const oldestSeen = events[0]?.seq
+      if (!Number.isSafeInteger(oldestSeen)) throw rpcError(ERROR.UNAVAILABLE, 'native history could not advance the page')
+      const older = readNativePage(await controller.events({
+        address, throughSeq: headSeq, beforeSeq: oldestSeen, maxMessages: rawLimit,
+      }, client.signal))
+      const prefix = older.events.filter(event => event.seq < oldestSeen)
+      if (prefix.length === 0) {
+        hasMore = older.hasMore
+        break
+      }
+      events = [...prefix, ...events]
+      hasMore = older.hasMore
+      batches += 1
+    }
+    if (hasMore && !startsOnTurnBoundary(events)) {
+      throw new HistoryTooLargeError('turn boundary not reachable')
+    }
     if (hasMore && events.length === 0) {
       throw rpcError(ERROR.UNAVAILABLE, 'native history could not advance the page')
     }
-    return {
+    const projection = await seedProjection(controller, sessionId, {
+      events, reverse: true, hasMore, headSeq,
+    }, client.signal)
+    const previousCursor = projected
+    const nextCursor = hasMore
+      ? encodeProjectedCursor({ head: headSeq, before: events[0].seq, emitted: 0 })
+      : null
+    const page = buildHistoryPage({
       events,
-      head_seq: throughSeq ?? page.cursor,
-      ...(hasMore ? { next_cursor: cursorFor(['history', sessionId, throughSeq ?? page.cursor, events[0].seq]) } : {}),
-      has_more: hasMore,
+      projection,
+      limit,
+      maxBytes,
+      headSeq,
+      nextCursor,
+      hasMore,
+      projectionWindows,
+      previousCursor,
+      reverse: true,
+    })
+    assertPageFits(page)
+    return page
+  }
+
+  function assertPageFits(page) {
+    // One projected message that cannot fit a frame is a response-size
+    // failure, not an inventory limit: the Host must report payload_too_large
+    // so the client knows the read cannot progress.
+    if (Buffer.byteLength(JSON.stringify(page.messages)) > PAGE_BUDGET) {
+      throw rpcError(ERROR.RESPONSE_TOO_LARGE, 'response_too_large')
     }
+  }
+
+  bind('session.history', ['events'], async (params, client) => {
+    try {
+      return await sessionHistory(params, client)
+    } catch (error) {
+      // A history item that cannot fit a page is a response-size failure, not
+      // an inventory limit: the Host maps it to payload_too_large so the client
+      // knows the read cannot progress instead of retrying an uncertain page.
+      if (error instanceof HistoryTooLargeError) {
+        throw rpcError(ERROR.RESPONSE_TOO_LARGE, 'response_too_large')
+      }
+      if (error instanceof HistoryCursorError) {
+        throw rpcError(ERROR.GUARD_MISMATCH, 'guard_mismatch')
+      }
+      throw error
+    }
+  })
+
+  bind('session.message_reply', ['events', 'state'], async (params, client) => {
+    const sessionId = sessionIdOf(params)
+    const submitted = requiredString(params.submitted_message_id, 'submitted_message_id')
+    const pages = []
+    let throughSeq
+    let beforeSeq
+    for (let index = 0; index < MAX_REPLY_PAGES; index += 1) {
+      const page = readNativePage(await controller.events({
+        address: addressOf(sessionId), throughSeq, beforeSeq, maxMessages: MAX_REPLY_PAGE_SIZE,
+      }, client.signal))
+      pages.push(page.events)
+      if (!page.hasMore) break
+      const oldest = page.events[0]?.seq
+      if (!Number.isSafeInteger(oldest)) throw rpcError(ERROR.UNAVAILABLE, 'native history could not advance the page')
+      throughSeq ??= page.cursor
+      beforeSeq = oldest
+    }
+    // Read newest-first above; evidence walks the stream chronologically.
+    const events = pages.reverse().flat()
+    // The observation lets the evidence report a stopped session as uncertain
+    // and an open turn waiting on this submission as input_required.
+    const state = await nativeState(sessionId, client.signal)
+    const evidence = replyEvidence(events, submitted, {
+      running: state?.running === true,
+      pendingInput: await pendingInputKinds(sessionId, state, client.signal),
+    })
+    if (evidence?.state === 'committed') {
+      return {
+        state: 'committed',
+        message_id: evidence.message_id,
+        source_locator: evidence.source_locator,
+        projection_id: evidence.projection_id,
+      }
+    }
+    if (evidence?.state === 'input_required') {
+      return { state: 'input_required', kinds: evidence.kinds ?? [] }
+    }
+    return { state: evidence?.state === 'uncertain' ? 'uncertain' : 'pending' }
   })
 
   async function assertTurn(sessionId, expected, signal) {
@@ -408,6 +700,14 @@ export function createSessions(ctx, {
 
   bind('session.send', ['prompt'], async (params, client) => {
     const sessionId = sessionIdOf(params)
+    if (params.client_request_id !== undefined) {
+      // The transport dedupes this id for `session.send`; validate it here too
+      // so direct callers see the same invalid-input contract.
+      if (typeof params.client_request_id !== 'string' || params.client_request_id.length === 0 ||
+          Buffer.byteLength(params.client_request_id) > MAX_REQUEST_ID_BYTES) {
+        throw rpcError(ERROR.INVALID_PARAMS, 'invalid client_request_id')
+      }
+    }
     const requestId = params.request_id === undefined ? randomUUID() : requiredString(params.request_id, 'request_id')
     const mode = params.mode ?? 'queue'
     if (!['queue', 'steer'].includes(mode)) throw rpcError(ERROR.INVALID_PARAMS, 'invalid delivery mode')
@@ -446,13 +746,24 @@ export function createSessions(ctx, {
     const stop = new AbortController()
     pending.set(key, stop)
     try {
-      return await controller.wait(request, callSignal(client, stop))
+      const value = await controller.wait(request, callSignal(client, stop))
+      if (value?.state === undefined || value.state === null) return value
+      // The RFC normalizes the observed wait state wherever it appears, and the
+      // App Server broker owns approval/question input the native local wait
+      // state cannot report.
+      return {
+        ...value,
+        state: {
+          active: value.state.active === true,
+          running: value.state.running === true,
+          queue_available: Array.isArray(value.state.queue),
+          pending_input: await pendingInputKinds(sessionId, value.state, client.signal),
+        },
+      }
     } finally {
       pending.delete(key)
     }
   })
-
-  bind('session.wait_state', ['state'], readState)
 
   bind('session.cancel_wait', ['wait'], (params, client) => {
     const waitId = params.wait_id === undefined ? '' : requiredString(params.wait_id, 'wait_id')
@@ -628,6 +939,7 @@ export function createSessions(ctx, {
     registered.some(method => method.startsWith(`${group}.`)))
   if (methods['session.wait']) capabilities.push('session.wait_ids')
   if (methods['session.history']) capabilities.push('session.history_forward', 'session.history_before_seq')
+  if (methods['session.message_reply']) capabilities.push('session.message_reply')
   if (methods['question.answer']) capabilities.push('question.answer_admission', 'question.list_stamp')
   const live = Boolean(methods['session.watch'])
   return {

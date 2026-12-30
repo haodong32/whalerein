@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
 
-import { combineAndRestore } from './combined-signal.js'
+import { combineAndRestore } from '@whalerein/app-server-kit'
 import { ERROR, rpcError } from './constants.js'
 import { isTopLevelSession } from './session-origin.js'
 import {
