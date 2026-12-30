@@ -1,0 +1,550 @@
+// Bucket `05-composer-controls` golden snapshots for the new file/photo/folder
+// picker UI: anchored Liquid Glass (+) popover (including clipboard image paste
+// and offline host), mixed local/remote draft tray, unified `/` & `@` completion
+// popup, and Apple Files-style remote browser (including cross-directory
+// selection strip, loading, offline fallback, and large-directory truncation).
+
+import SwiftUI
+import XCTest
+
+@testable import WhaleRein
+
+// MARK: - Composer attach anchor
+
+private struct ComposerAttachSnapshotSurface: View {
+    let isHostOnline: Bool
+    let hasClipboardImage: Bool
+    let isExpanded: Bool
+    let draftItems: [ComposerDraftItem]
+
+    @State private var expanded: Bool
+
+    init(
+        isHostOnline: Bool = true,
+        hasClipboardImage: Bool = false,
+        isExpanded: Bool = true,
+        draftItems: [ComposerDraftItem] = []
+    ) {
+        self.isHostOnline = isHostOnline
+        self.hasClipboardImage = hasClipboardImage
+        self.isExpanded = isExpanded
+        self.draftItems = draftItems
+        self._expanded = State(initialValue: isExpanded)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Spacer(minLength: 0)
+            VStack(spacing: 8) {
+                HStack {
+                    Text("Claude Sonnet 4 · High")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color(.secondarySystemBackground), in: Capsule())
+                    Spacer()
+                }
+                ComposerDraftTrayView(items: draftItems, onRemove: { _ in })
+                HStack(alignment: .bottom, spacing: 8) {
+                    ComposerAttachAnchorView(
+                        hostName: "MacBook Pro",
+                        isHostOnline: isHostOnline,
+                        hasClipboardImage: hasClipboardImage,
+                        isExpanded: $expanded,
+                        onSelectRemoteFiles: {},
+                        onSelectPhotos: {},
+                        onSelectCamera: {},
+                        onSelectLocalFiles: {},
+                        onPasteClipboardImage: hasClipboardImage ? {} : nil
+                    )
+                    .zIndex(5)
+
+                    HStack(alignment: .bottom, spacing: 8) {
+                        Text("Message, / command, @ file…")
+                            .font(.subheadline)
+                            .foregroundStyle(.tertiary)
+                            .padding(.leading, 14)
+                            .padding(.vertical, 11)
+                        Spacer(minLength: 0)
+                        Image(systemName: "arrow.up")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 34, height: 34)
+                            .background(Color(.tertiarySystemFill), in: Circle())
+                            .padding(.trailing, 5)
+                            .padding(.bottom, 5)
+                    }
+                    .frame(minHeight: 44)
+                    .liquidGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.bottom, 14)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(.systemBackground))
+    }
+}
+
+@MainActor
+final class Composer05PickerAnchorSnapshots: XCTestCase {
+    private let canvas = CGSize(width: 393, height: 380)
+
+    func test_attachAnchor_anchoredPopoverExpanded() {
+        assertSnapshotView(
+            ComposerAttachSnapshotSurface(isHostOnline: true, isExpanded: true),
+            bucket: .composerControls,
+            kind: .component,
+            component: "composer-attach-anchor",
+            state: "anchored-popover-expanded",
+            canvas: canvas
+        )
+    }
+
+    func test_attachAnchor_anchoredPopoverExpanded_dark() {
+        assertSnapshotView(
+            ComposerAttachSnapshotSurface(isHostOnline: true, isExpanded: true),
+            bucket: .composerControls,
+            kind: .component,
+            component: "composer-attach-anchor",
+            state: "anchored-popover-expanded",
+            variant: .dark,
+            canvas: canvas
+        )
+    }
+
+    func test_attachAnchor_clipboardImageReady() {
+        assertSnapshotView(
+            ComposerAttachSnapshotSurface(isHostOnline: true, hasClipboardImage: true, isExpanded: true),
+            bucket: .composerControls,
+            kind: .component,
+            component: "composer-attach-anchor",
+            state: "clipboard-image-ready",
+            canvas: canvas
+        )
+    }
+
+    func test_attachAnchor_hostOffline() {
+        assertSnapshotView(
+            ComposerAttachSnapshotSurface(isHostOnline: false, isExpanded: true),
+            bucket: .composerControls,
+            kind: .component,
+            component: "composer-attach-anchor",
+            state: "host-offline",
+            canvas: canvas
+        )
+    }
+}
+
+// MARK: - Composer draft tray (Local upload vs Remote reference)
+
+@MainActor
+final class Composer05PickerDraftTraySnapshots: XCTestCase {
+    private let canvas = CGSize(width: 393, height: 140)
+
+    private var mixedItems: [ComposerDraftItem] {
+        [
+            .localUpload(id: "p1", name: "IMG_4029.png", sizeText: "1.4 MB", kind: .photo),
+            .remoteRef(
+                id: "r1",
+                hostName: "MacBook Pro",
+                displayPath: "apps/ios/ComposerView.swift",
+                fullPath: "/Users/haodong/workspace/whalerein/apps/ios/ComposerView.swift",
+                kind: .file
+            ),
+            .remoteRef(
+                id: "r2",
+                hostName: "MacBook Pro",
+                displayPath: "crates/core/app_state",
+                fullPath: "/Users/haodong/workspace/whalerein/crates/core/app_state",
+                kind: .directory
+            ),
+        ]
+    }
+
+    func test_draftTray_mixedLocalAndRemote() {
+        assertSnapshotView(
+            ComposerSnapshotFixtures.fullWidthSurface(
+                ComposerDraftTrayView(items: mixedItems, onRemove: { _ in })
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+            ),
+            bucket: .composerControls,
+            kind: .component,
+            component: "composer-draft-tray",
+            state: "mixed-local-and-remote",
+            canvas: canvas
+        )
+    }
+
+    func test_draftTray_mixedLocalAndRemote_dark() {
+        assertSnapshotView(
+            ComposerSnapshotFixtures.fullWidthSurface(
+                ComposerDraftTrayView(items: mixedItems, onRemove: { _ in })
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+            ),
+            bucket: .composerControls,
+            kind: .component,
+            component: "composer-draft-tray",
+            state: "mixed-local-and-remote",
+            variant: .dark,
+            canvas: canvas
+        )
+    }
+}
+
+// MARK: - Unified `/` and `@` completion popup
+
+@MainActor
+final class Composer05PickerCompletionSnapshots: XCTestCase {
+    private let canvas = CGSize(width: 393, height: 340)
+
+    private var remoteCompletionItems: [ComposerCompletionItem] {
+        [
+            ComposerCompletionItem(
+                id: "/Users/haodong/workspace/whalerein/apps/ios",
+                section: "Folder",
+                symbolName: "folder.fill",
+                title: "ios",
+                subtitle: "apps/ios",
+                accentSymbol: true
+            ),
+            ComposerCompletionItem(
+                id: "/Users/haodong/workspace/whalerein/apps/ios/ComposerView.swift",
+                section: "File",
+                symbolName: "doc.text",
+                title: "ComposerView.swift",
+                subtitle: "apps/ios/ComposerView.swift"
+            ),
+            ComposerCompletionItem(
+                id: "/Users/haodong/workspace/whalerein/crates/core/app_state/action.rs",
+                section: "File",
+                symbolName: "doc.text",
+                title: "action.rs",
+                subtitle: "crates/core/app_state/action.rs"
+            ),
+        ]
+    }
+
+    func test_completion_slashCommandsAndSkills() {
+        assertSnapshotView(
+            ComposerSnapshotFixtures.surface(
+                ComposerCompletionPopupView(
+                    trigger: .slash,
+                    title: "Commands & Skills",
+                    query: "",
+                    items: PickerUIShowcaseData.slashCatalog,
+                    offlineMessage: nil,
+                    footerActionTitle: nil,
+                    onSelect: { _ in },
+                    onFooterAction: nil,
+                    onDismiss: {}
+                ),
+                padding: 14
+            ),
+            bucket: .composerControls,
+            kind: .component,
+            component: "composer-completion-popup",
+            state: "slash-commands-and-skills",
+            canvas: canvas
+        )
+    }
+
+    func test_completion_slashCommandsAndSkills_dark() {
+        assertSnapshotView(
+            ComposerSnapshotFixtures.surface(
+                ComposerCompletionPopupView(
+                    trigger: .slash,
+                    title: "Commands & Skills",
+                    query: "",
+                    items: PickerUIShowcaseData.slashCatalog,
+                    offlineMessage: nil,
+                    footerActionTitle: nil,
+                    onSelect: { _ in },
+                    onFooterAction: nil,
+                    onDismiss: {}
+                ),
+                padding: 14
+            ),
+            bucket: .composerControls,
+            kind: .component,
+            component: "composer-completion-popup",
+            state: "slash-commands-and-skills",
+            variant: .dark,
+            canvas: canvas
+        )
+    }
+
+    func test_completion_atRemoteFiles() {
+        assertSnapshotView(
+            ComposerSnapshotFixtures.surface(
+                ComposerCompletionPopupView(
+                    trigger: .at,
+                    title: "MacBook Pro · Workspace",
+                    query: "comp",
+                    items: remoteCompletionItems,
+                    offlineMessage: nil,
+                    footerActionTitle: "Browse MacBook Pro…",
+                    onSelect: { _ in },
+                    onFooterAction: {},
+                    onDismiss: {}
+                ),
+                padding: 14
+            ),
+            bucket: .composerControls,
+            kind: .component,
+            component: "composer-completion-popup",
+            state: "at-remote-files",
+            canvas: canvas
+        )
+    }
+
+    func test_completion_atRemoteFiles_dark() {
+        assertSnapshotView(
+            ComposerSnapshotFixtures.surface(
+                ComposerCompletionPopupView(
+                    trigger: .at,
+                    title: "MacBook Pro · Workspace",
+                    query: "comp",
+                    items: remoteCompletionItems,
+                    offlineMessage: nil,
+                    footerActionTitle: "Browse MacBook Pro…",
+                    onSelect: { _ in },
+                    onFooterAction: {},
+                    onDismiss: {}
+                ),
+                padding: 14
+            ),
+            bucket: .composerControls,
+            kind: .component,
+            component: "composer-completion-popup",
+            state: "at-remote-files",
+            variant: .dark,
+            canvas: canvas
+        )
+    }
+
+    func test_completion_atHostOffline() {
+        assertSnapshotView(
+            ComposerSnapshotFixtures.surface(
+                ComposerCompletionPopupView(
+                    trigger: .at,
+                    title: "MacBook Pro · Workspace",
+                    query: "comp",
+                    items: [],
+                    offlineMessage: "MacBook Pro is offline.",
+                    footerActionTitle: nil,
+                    onSelect: { _ in },
+                    onFooterAction: nil,
+                    onDismiss: {}
+                ),
+                padding: 14
+            ),
+            bucket: .composerControls,
+            kind: .component,
+            component: "composer-completion-popup",
+            state: "at-host-offline",
+            canvas: CGSize(width: 393, height: 180)
+        )
+    }
+}
+
+// MARK: - Remote file & directory browser sheets
+
+private struct RemoteBrowserSnapshotHost: View {
+    let mode: RemoteBrowserMode
+    let currentPath: String
+    let loadState: RemoteBrowserLoadState
+    let entries: [RemoteBrowserEntry]
+
+    @State private var searchText = ""
+    @State private var filter: RemoteBrowserFilter = .all
+    @State private var selectedPaths: Set<String>
+
+    init(
+        mode: RemoteBrowserMode,
+        currentPath: String,
+        loadState: RemoteBrowserLoadState = .loaded(),
+        entries: [RemoteBrowserEntry],
+        selectedPaths: Set<String> = []
+    ) {
+        self.mode = mode
+        self.currentPath = currentPath
+        self.loadState = loadState
+        self.entries = entries
+        self._selectedPaths = State(initialValue: selectedPaths)
+    }
+
+    var body: some View {
+        NavigationStack {
+            RemoteFileBrowserView(
+                hostName: "MacBook Pro",
+                mode: mode,
+                currentPath: currentPath,
+                selectedAnchor: .workspace,
+                loadState: loadState,
+                entries: entries,
+                searchText: $searchText,
+                filter: $filter,
+                selectedPaths: $selectedPaths,
+                onSelectAnchor: { _ in },
+                onNavigatePath: { _ in },
+                onCreateFolder: mode == .singleDirectory ? { _ in } : nil,
+                onConfirm: {},
+                onCancel: mode == .multiSelectReference ? {} : nil
+            )
+        }
+    }
+}
+
+@MainActor
+final class Composer05PickerBrowserSnapshots: XCTestCase {
+    private var iosEntries: [RemoteBrowserEntry] {
+        PickerUIShowcaseData.defaultRemoteTree()["/Users/haodong/workspace/whalerein/apps/ios"] ?? []
+    }
+
+    private var rootEntries: [RemoteBrowserEntry] {
+        PickerUIShowcaseData.defaultRemoteTree()["/Users/haodong/workspace/whalerein"] ?? []
+    }
+
+    private var crossDirSelected: Set<String> {
+        [
+            "/Users/haodong/workspace/whalerein/apps/ios/ComposerView.swift",
+            "/Users/haodong/workspace/whalerein/crates/core/app_state/action.rs",
+        ]
+    }
+
+    private func conversationBackground(_ bridge: AppStateBridge) -> some View {
+        NavigationStack {
+            ConversationView(
+                bridge: bridge,
+                hostId: bridge.openHostId,
+                sessionId: bridge.openSessionId,
+                sessionTitle: "fix-composer-picker",
+                reasoningVisible: true,
+                isCached: false
+            )
+        }
+    }
+
+    func test_remoteBrowser_multiSelectWorkspace() throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        assertSnapshotSheet(
+            background: conversationBackground(bridge),
+            sheet: RemoteBrowserSnapshotHost(
+                mode: .multiSelectReference,
+                currentPath: "/Users/haodong/workspace/whalerein/apps/ios",
+                entries: iosEntries,
+                selectedPaths: crossDirSelected
+            ),
+            detent: .large,
+            bucket: .composerControls,
+            component: "remote-file-browser",
+            state: "multi-select-workspace"
+        )
+    }
+
+    func test_remoteBrowser_multiSelectWorkspace_dark() throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        assertSnapshotSheet(
+            background: conversationBackground(bridge),
+            sheet: RemoteBrowserSnapshotHost(
+                mode: .multiSelectReference,
+                currentPath: "/Users/haodong/workspace/whalerein/apps/ios",
+                entries: iosEntries,
+                selectedPaths: crossDirSelected
+            ),
+            detent: .large,
+            bucket: .composerControls,
+            component: "remote-file-browser",
+            state: "multi-select-workspace",
+            variant: .dark
+        )
+    }
+
+    func test_remoteBrowser_singleDirectoryCreate() throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        assertSnapshotSheet(
+            background: conversationBackground(bridge),
+            sheet: RemoteBrowserSnapshotHost(
+                mode: .singleDirectory,
+                currentPath: "/Users/haodong/workspace/whalerein",
+                entries: rootEntries
+            ),
+            detent: .large,
+            bucket: .composerControls,
+            component: "remote-file-browser",
+            state: "single-directory-create"
+        )
+    }
+
+    func test_remoteBrowser_singleDirectoryCreate_dark() throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        assertSnapshotSheet(
+            background: conversationBackground(bridge),
+            sheet: RemoteBrowserSnapshotHost(
+                mode: .singleDirectory,
+                currentPath: "/Users/haodong/workspace/whalerein",
+                entries: rootEntries
+            ),
+            detent: .large,
+            bucket: .composerControls,
+            component: "remote-file-browser",
+            state: "single-directory-create",
+            variant: .dark
+        )
+    }
+
+    func test_remoteBrowser_loading() throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        assertSnapshotSheet(
+            background: conversationBackground(bridge),
+            sheet: RemoteBrowserSnapshotHost(
+                mode: .multiSelectReference,
+                currentPath: "/Users/haodong/workspace/whalerein/apps/ios",
+                loadState: .loading,
+                entries: []
+            ),
+            detent: .large,
+            bucket: .composerControls,
+            component: "remote-file-browser",
+            state: "loading"
+        )
+    }
+
+    func test_remoteBrowser_offlineFallback() throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        assertSnapshotSheet(
+            background: conversationBackground(bridge),
+            sheet: RemoteBrowserSnapshotHost(
+                mode: .singleDirectory,
+                currentPath: "/Users/haodong/workspace/whalerein",
+                loadState: .offline(message: "Reconnect MacBook Pro or enter a path manually."),
+                entries: []
+            ),
+            detent: .large,
+            bucket: .composerControls,
+            component: "remote-file-browser",
+            state: "offline-fallback"
+        )
+    }
+
+    func test_remoteBrowser_truncatedLargeDir() throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        assertSnapshotSheet(
+            background: conversationBackground(bridge),
+            sheet: RemoteBrowserSnapshotHost(
+                mode: .multiSelectReference,
+                currentPath: "/Users/haodong/workspace/whalerein/apps/ios",
+                loadState: .loaded(truncatedTotal: 1420),
+                entries: iosEntries
+            ),
+            detent: .large,
+            bucket: .composerControls,
+            component: "remote-file-browser",
+            state: "truncated-large-dir"
+        )
+    }
+}

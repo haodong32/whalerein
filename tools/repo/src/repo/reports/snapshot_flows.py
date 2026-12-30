@@ -388,6 +388,11 @@ FLOW_DEFINITIONS: tuple[dict[str, object], ...] = (
                         "Attachment preview",
                         default_state="markdown-preview",
                     ),
+                    _sheet(
+                        "remote-file-browser",
+                        "Remote file browser",
+                        default_state="multi-select-workspace",
+                    ),
                 ),
             ),
             _node(

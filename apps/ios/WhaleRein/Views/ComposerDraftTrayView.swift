@@ -1,0 +1,147 @@
+// Horizontally scrollable draft tray distinguishing local phone uploads
+// (thumbnail/icon + byte size) from remote Host path references (Host icon +
+// filename + parent folder). Tapping a chip opens a pre-send preview.
+
+import SwiftUI
+
+struct ComposerDraftTrayView: View {
+    let items: [ComposerDraftItem]
+    let onPreview: (ComposerDraftItem) -> Void
+    let onRemove: (String) -> Void
+
+    init(
+        items: [ComposerDraftItem],
+        onPreview: @escaping (ComposerDraftItem) -> Void = { _ in },
+        onRemove: @escaping (String) -> Void
+    ) {
+        self.items = items
+        self.onPreview = onPreview
+        self.onRemove = onRemove
+    }
+
+    var body: some View {
+        if !items.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(items) { item in
+                        itemChip(item)
+                    }
+                }
+                .padding(.horizontal, 2)
+                .padding(.vertical, 2)
+            }
+            .accessibilityIdentifier("composer.draftTray")
+        }
+    }
+
+    @ViewBuilder
+    private func itemChip(_ item: ComposerDraftItem) -> some View {
+        switch item {
+        case let .localUpload(id, name, sizeText, kind, thumbnailPath):
+            HStack(spacing: 6) {
+                Button {
+                    onPreview(item)
+                } label: {
+                    HStack(spacing: 8) {
+                        localThumbnail(path: thumbnailPath, kind: kind)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(verbatim: name)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .frame(maxWidth: 112, alignment: .leading)
+                            Text(verbatim: "iPhone · \(sizeText)")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint("Preview attachment")
+
+                removeButton(id: id, label: "Remove \(name)")
+            }
+            .padding(.leading, 8)
+            .padding(.trailing, 6)
+            .padding(.vertical, 6)
+            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+        case let .remoteRef(id, hostName, displayPath, _, kind):
+            let leafName = displayPath.split(separator: "/").last.map(String.init) ?? displayPath
+            let parentDir = displayPath.contains("/")
+                ? displayPath.split(separator: "/").dropLast().joined(separator: "/")
+                : ""
+            let subtitle = parentDir.isEmpty ? hostName : "\(hostName) · \(parentDir)"
+            HStack(spacing: 6) {
+                Button {
+                    onPreview(item)
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: kind == .directory ? "folder.fill" : "laptopcomputer")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(Color.accentColor)
+                            .frame(width: 28, height: 28)
+                            .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .accessibilityHidden(true)
+
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(verbatim: leafName)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .frame(maxWidth: 144, alignment: .leading)
+                            Text(verbatim: subtitle)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .frame(maxWidth: 144, alignment: .leading)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint("Preview remote path")
+
+                removeButton(id: id, label: "Remove \(leafName)")
+            }
+            .padding(.leading, 8)
+            .padding(.trailing, 6)
+            .padding(.vertical, 6)
+            .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+    }
+
+    @ViewBuilder
+    private func localThumbnail(path: String?, kind: ComposerLocalUploadKind) -> some View {
+        if let path, !path.isEmpty {
+            AttachmentThumbnail(url: URL(fileURLWithPath: path), pointSize: 28, cornerRadius: 8)
+        } else {
+            Image(systemName: kind.symbolName)
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(.primary)
+                .frame(width: 28, height: 28)
+                .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .accessibilityHidden(true)
+        }
+    }
+
+    private func removeButton(id: String, label: String) -> some View {
+        Button {
+            onRemove(id)
+        } label: {
+            Image(systemName: "xmark")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(.secondary)
+                .frame(width: 24, height: 24)
+                .background(Color(.tertiarySystemFill), in: Circle())
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+    }
+}
