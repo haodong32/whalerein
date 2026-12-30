@@ -1221,7 +1221,8 @@ impl ConversationStore {
             Some(CompletionCommit::Instant { draft: next, .. }) => {
                 self.draft = projected_draft(next);
             }
-            Some(CompletionCommit::RemoteRef { draft: next }) => {
+            Some(CompletionCommit::RemoteRef { draft: next })
+            | Some(CompletionCommit::DrillDirectory { draft: next, .. }) => {
                 self.draft = projected_draft(next);
             }
             None => {}

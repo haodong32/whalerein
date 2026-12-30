@@ -127,12 +127,21 @@ struct ComposerCompletionPopupView: View {
 
                 Spacer(minLength: 8)
 
-                Text(verbatim: item.section)
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(Color(.tertiarySystemFill), in: Capsule())
+                HStack(spacing: 4) {
+                    Text(verbatim: item.section)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Color(.tertiarySystemFill), in: Capsule())
+
+                    if trigger == .at, item.symbolName == "folder.fill" {
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                            .accessibilityHidden(true)
+                    }
+                }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 9)

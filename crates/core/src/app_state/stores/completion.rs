@@ -36,6 +36,9 @@ pub(crate) enum CompletionCommit {
     CommandArgs { draft: String, trigger: String },
     /// Replace `@query` with an inline `@path ` mention inside the draft text.
     RemoteRef { draft: String },
+    /// Drill into a remote directory: insert `@dir/` without a trailing space
+    /// and keep the `@` popup open for its children.
+    DrillDirectory { draft: String, cursor_utf16: u32 },
     /// Clear the token and dispatch the zero-argument command immediately.
     Instant { draft: String, trigger: String },
 }
@@ -355,6 +358,23 @@ pub(crate) fn commit_item(
                 } else {
                     base.to_owned()
                 };
+            if item.kind == AppCompletionItemKind::RemoteDirectory
+                && !display.chars().any(char::is_whitespace)
+            {
+                let replacement = format!("@{display}");
+                let draft = replace_utf16(
+                    draft,
+                    completion.replace_start_utf16,
+                    completion.replace_end_utf16,
+                    &replacement,
+                )?;
+                let cursor_utf16 = completion.replace_start_utf16
+                    + replacement.chars().map(char::len_utf16).sum::<usize>() as u32;
+                return Some(CompletionCommit::DrillDirectory {
+                    draft,
+                    cursor_utf16,
+                });
+            }
             let replacement = if display.chars().any(char::is_whitespace) {
                 format!("@\"{display}\" ")
             } else {
@@ -626,8 +646,9 @@ mod tests {
         .expect("directory commit");
         assert_eq!(
             directory,
-            CompletionCommit::RemoteRef {
-                draft: "at @relative/leaf/ ".to_owned(),
+            CompletionCommit::DrillDirectory {
+                draft: "at @relative/leaf/".to_owned(),
+                cursor_utf16: 18,
             }
         );
 

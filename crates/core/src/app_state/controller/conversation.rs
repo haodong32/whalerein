@@ -263,6 +263,13 @@ impl AppController {
         let Some(commit) = commit else {
             return Err(AppError::new(ErrorCode::InvalidInput));
         };
+        if let CompletionCommit::DrillDirectory {
+            draft,
+            cursor_utf16,
+        } = commit
+        {
+            return self.update_composer_cursor(draft, cursor_utf16).await;
+        }
         if matches!(commit, CompletionCommit::RemoteRef { .. }) {
             self.persist_draft_document(&session).await;
         }
