@@ -8,7 +8,7 @@
 
 import { createHash } from 'node:crypto'
 
-import { defineProduct } from '@whalerein/app-server-kit'
+import { defineProduct, parseSeqCursor } from '@whalerein/app-server-kit'
 
 import {
   BULK_METHODS, DEDUPED_METHODS, KNOWN_METHODS, PROTOCOL_PROJECTION, SERVER_VERSION, WATCH_METHODS,
@@ -18,8 +18,12 @@ function latestSeq(params) {
   if (Number.isSafeInteger(params?.latest_seq)) return params.latest_seq
   if (Number.isSafeInteger(params?.seq)) return params.seq
   if (typeof params?.cursor === 'string') {
-    const seq = /^seq:(\d+)$/.exec(params.cursor)
-    if (seq) return Number(seq[1])
+    try {
+      const parsed = parseSeqCursor(params.cursor)
+      if (parsed?.kind === 'seq') return parsed.seq
+    } catch {
+      return undefined
+    }
     const oc = /^oc(?::|f:)(\d+):(\d+)$/.exec(params.cursor)
     if (oc) return Number(oc[2])
   }

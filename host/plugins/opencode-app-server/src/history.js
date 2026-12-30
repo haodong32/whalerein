@@ -16,7 +16,7 @@
  */
 
 import {
-  ERROR, PAGE_BUDGET, rpcError,
+  ERROR, PAGE_BUDGET, parseSeqCursor, rpcError,
 } from '@whalerein/app-server-kit'
 
 import {
@@ -25,7 +25,6 @@ import {
 
 const BACKWARD_CURSOR = /^oc:(\d{1,9}):(\d{1,9})$/
 const FORWARD_CURSOR = /^ocf:(\d{1,9}):(\d{1,9})$/
-const SEQ_CURSOR = /^seq:(-?\d{1,9})$/
 
 export const HISTORY_PROJECTION_ID = PROTOCOL_PROJECTION
 
@@ -42,13 +41,10 @@ export function encodeForwardCursor({ head, after }) {
 /** Decode and structurally validate a history cursor. */
 export function decodeHistoryCursor(value) {
   if (typeof value !== 'string') throw rpcError(ERROR.INVALID_PARAMS, 'invalid cursor')
-  if (value === 'history-start') return { forward: true, head: null, after: 0 }
-  if (value === 'history-end') return { forward: false, head: null, before: null }
-  const seq = SEQ_CURSOR.exec(value)
-  if (seq) {
-    const position = Number(seq[1])
-    if (!Number.isSafeInteger(position) || position < -1) throw rpcError(ERROR.INVALID_PARAMS, 'invalid cursor')
-    return { forward: true, head: null, after: position === -1 ? 0 : position }
+  const standard = parseSeqCursor(value)
+  if (standard !== null) {
+    if (standard.kind === 'end') return { forward: false, head: null, before: null }
+    return { forward: true, head: null, after: standard.seq }
   }
   const backward = BACKWARD_CURSOR.exec(value)
   if (backward) {

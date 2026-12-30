@@ -15,5 +15,6 @@ whalerein-hub = { path = "../../hub" }
 serde_json = "1"
 
 [dev-dependencies]
+serde_json = "1"
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }

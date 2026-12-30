@@ -11,7 +11,7 @@
 import { randomUUID } from 'node:crypto'
 
 import {
-  createActivityBook, createWatchBook, fingerprint, rpcError, ERROR, requiredString, sessionIdOf,
+  createActivityBook, createWatchBook, fingerprint, rpcError, ERROR, requiredString, seqCursor, sessionIdOf,
 } from '@whalerein/app-server-kit'
 
 import { DEFAULT_HISTORY_LIMIT, MAX_HISTORY_LIMIT, SOURCE_PROJECTION } from './constants.js'
@@ -208,7 +208,7 @@ export function createSessions({ client, directory, live, approvals, models } = 
       }
       book.emitted.add(id)
       const seq = book.ids.get(id) ?? book.head
-      const cursor = `seq:${seq}`
+      const cursor = seqCursor(seq)
       const from = book.cursor
       book.cursor = cursor
       frames.push({
@@ -346,7 +346,7 @@ export function createSessions({ client, directory, live, approvals, models } = 
       onClose: () => removeWatch(sessionId, entry),
     })
     addWatch(sessionId, entry)
-    const openingCursor = `seq:${baseline}`
+    const openingCursor = seqCursor(baseline)
     setImmediate(() => {
       if (entry.closed) return
       transportClient.notify('history.batch', {

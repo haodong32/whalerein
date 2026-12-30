@@ -3,6 +3,8 @@ import { test } from 'node:test'
 
 import {
   ERROR,
+  HISTORY_END_CURSOR,
+  HISTORY_START_CURSOR,
   PAGE_BUDGET,
   RpcError,
   addressOf,
@@ -13,9 +15,11 @@ import {
   fingerprint,
   isFingerprint,
   optionalNumber,
+  parseSeqCursor,
   readCursor,
   requiredString,
   rpcError,
+  seqCursor,
   sessionIdOf,
 } from '../index.js'
 
@@ -88,4 +92,19 @@ test('maps unknown failures to RpcError without hiding protocol errors', () => {
   assert.ok(mapped instanceof RpcError)
   assert.equal(mapped.code, ERROR.UNAVAILABLE)
   assert.equal(mapped.message, 'unavailable')
+})
+
+test('formats and parses protocol-standard sequence cursors', () => {
+  assert.equal(seqCursor(0), 'seq:0')
+  assert.equal(seqCursor(42), 'seq:42')
+  for (const bad of [-1, 1.5, '4', Number.NaN]) {
+    assert.throws(() => seqCursor(bad), { code: ERROR.INVALID_PARAMS })
+  }
+  assert.deepEqual(parseSeqCursor(HISTORY_START_CURSOR), { kind: 'start', seq: 0 })
+  assert.deepEqual(parseSeqCursor(HISTORY_END_CURSOR), { kind: 'end', seq: null })
+  assert.deepEqual(parseSeqCursor('seq:-1'), { kind: 'seq', seq: 0 })
+  assert.deepEqual(parseSeqCursor('seq:7'), { kind: 'seq', seq: 7 })
+  assert.equal(parseSeqCursor('oc:5:2'), null)
+  assert.equal(parseSeqCursor(42), null)
+  assert.throws(() => parseSeqCursor('seq:-2'), { code: ERROR.INVALID_PARAMS })
 })

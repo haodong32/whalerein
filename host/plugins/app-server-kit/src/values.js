@@ -87,6 +87,44 @@ export function boundedItems(items, { fromEnd = false, tooLargeCode = ERROR.LIMI
   return fromEnd ? items.slice(items.length - index) : items.slice(0, index)
 }
 
+/** Canonical sentinel cursor for reading history from the start. */
+export const HISTORY_START_CURSOR = 'history-start'
+
+/** Canonical sentinel cursor for reading history from the latest end. */
+export const HISTORY_END_CURSOR = 'history-end'
+
+const SEQ_CURSOR = /^seq:(-?\d{1,15})$/
+
+/**
+ * Format an App Server Protocol v1 native sequence cursor (`seq:<n>`).
+ * Used on `history.batch` and cut positions so the Rust adapter can pass
+ * `through_seq` without plugin-specific cursor drift.
+ */
+export function seqCursor(seq) {
+  if (!Number.isSafeInteger(seq) || seq < 0) {
+    throw rpcError(ERROR.INVALID_PARAMS, 'invalid sequence cursor')
+  }
+  return `seq:${seq}`
+}
+
+/**
+ * Parse a protocol-standard sequence or sentinel cursor (`history-start`,
+ * `history-end`, or `seq:<n>`). Returns `null` for non-standard opaque plugin
+ * cursors so callers can fall back to product-specific formats.
+ */
+export function parseSeqCursor(value) {
+  if (typeof value !== 'string') return null
+  if (value === HISTORY_START_CURSOR) return { kind: 'start', seq: 0 }
+  if (value === HISTORY_END_CURSOR) return { kind: 'end', seq: null }
+  const match = SEQ_CURSOR.exec(value)
+  if (!match) return null
+  const position = Number(match[1])
+  if (!Number.isSafeInteger(position) || position < -1) {
+    throw rpcError(ERROR.INVALID_PARAMS, 'invalid cursor')
+  }
+  return { kind: 'seq', seq: position === -1 ? 0 : position }
+}
+
 /** Re-throw `error` as an RpcError, mapping unknown failures to `unavailable`. */
 export function asRpcError(error) {
   if (error instanceof RpcError) return error
