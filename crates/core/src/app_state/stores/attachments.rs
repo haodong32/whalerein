@@ -104,6 +104,12 @@ impl AttachmentStore {
             .find(|transfer| Self::matches(transfer, session, identity))
     }
 
+    /// Resolve an occurrence reference or stable key to the canonical key under
+    /// which this store and the controller's active download map index it.
+    pub(crate) fn canonical_key(&self, session: &SessionRef, identity: &str) -> Option<String> {
+        self.get(session, identity).map(Self::key_of)
+    }
+
     fn get_mut(&mut self, session: &SessionRef, identity: &str) -> Option<&mut AttachmentTransfer> {
         self.transfers
             .iter_mut()
@@ -622,7 +628,10 @@ impl AttachmentStore {
     }
 
     pub(crate) fn cancel(&mut self, session: &SessionRef, attachment_ref: &str) -> bool {
-        let Some(transfer) = self.get_mut(session, attachment_ref) else {
+        let Some(key) = self.canonical_key(session, attachment_ref) else {
+            return false;
+        };
+        let Some(transfer) = self.get_mut(session, &key) else {
             return false;
         };
         if matches!(
@@ -636,6 +645,10 @@ impl AttachmentStore {
         }
         transfer.state = TransferState::Cancelled;
         transfer.error = Some(AppError::new(crate::app_state::error::ErrorCode::Cancelled));
+        // Drop any queued-but-not-yet-dispatched entry so a later pump cannot
+        // launch a download the caller already cancelled.
+        self.queue
+            .retain(|(queued_session, queued_key)| queued_session != session || queued_key != &key);
         // Keep the generation fence on the cancelled transfer so a commit
         // already in flight for this exact task can still be observed, while a
         // restarted download replaces the generation and fences the old task.
@@ -1260,5 +1273,35 @@ mod tests {
         assert!(store.revision() > revision, "forgetting republishes");
         // Idempotent: nothing left to prune.
         assert!(!store.retain_cached(&live));
+    }
+
+    #[test]
+    fn cancelling_by_occurrence_ref_drops_a_queued_cached_entry() {
+        let mut store = AttachmentStore::default();
+        let s = session();
+        store
+            .begin_cached_download(
+                &s,
+                "stable-key",
+                "occ-ref-1",
+                "demo.png",
+                "image/png",
+                TransferOrigin::Manual,
+            )
+            .expect("generation");
+        store.enqueue(&s, "stable-key");
+        assert_eq!(store.queued_count(), 1);
+        assert_eq!(
+            store.canonical_key(&s, "occ-ref-1").as_deref(),
+            Some("stable-key")
+        );
+
+        assert!(store.cancel(&s, "occ-ref-1"));
+        assert_eq!(store.queued_count(), 0);
+        assert_eq!(
+            store.get(&s, "stable-key").expect("transfer").state,
+            TransferState::Cancelled
+        );
+        assert!(store.next_dispatch().is_none());
     }
 }

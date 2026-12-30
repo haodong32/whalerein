@@ -6079,6 +6079,7 @@ struct BarrierBackend {
     interrupt_entered: Option<Arc<tokio::sync::Notify>>,
     interrupt_release: Option<Arc<tokio::sync::Notify>>,
     download_release: Arc<tokio::sync::Notify>,
+    attachment_cache_dir: Option<std::path::PathBuf>,
     download_calls: std::sync::atomic::AtomicUsize,
     select_entered: Arc<tokio::sync::Notify>,
     select_release: Arc<tokio::sync::Notify>,
@@ -6272,6 +6273,7 @@ impl BarrierBackend {
             interrupt_entered: None,
             interrupt_release: None,
             download_release: Arc::new(tokio::sync::Notify::new()),
+            attachment_cache_dir: None,
             download_calls: std::sync::atomic::AtomicUsize::new(0),
             select_entered: Arc::new(tokio::sync::Notify::new()),
             select_release: Arc::new(tokio::sync::Notify::new()),
@@ -7609,6 +7611,9 @@ impl CoreBackend for BarrierBackend {
     ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<crate::api::ExportManifest>>
     {
         Box::pin(async { Err(crate::api::CoreError::Unsupported) })
+    }
+    fn attachment_cache_dir(&self) -> Option<std::path::PathBuf> {
+        self.attachment_cache_dir.clone()
     }
     fn download_attachment(
         &self,
@@ -16274,4 +16279,67 @@ async fn cancelling_a_queued_viewport_prefetch_keeps_manual_requests() {
         })
         .await
         .expect("cancel is idempotent");
+}
+
+#[tokio::test]
+async fn cancelling_a_cached_download_by_occurrence_ref_aborts_the_inflight_task() {
+    use crate::app_state::action::NetworkTier;
+    let dir = std::env::temp_dir().join(format!(
+        "whalerein-cancel-cached-{}",
+        crate::util::random_id(8)
+    ));
+    let mut backend = BarrierBackend::new();
+    backend.shell_first = Some(paired_host_shell("host"));
+    backend.attachment_cache_dir = Some(dir);
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    let session = SessionRef::new("host", "session-a");
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("shell");
+
+    controller
+        .dispatch(AppAction::EnsureAttachmentCached {
+            session: session.clone(),
+            cache_key: "stable-cache-key".to_owned(),
+            attachment_ref: "occ-ref-1".to_owned(),
+            media_type: "image/png".to_owned(),
+            name: "demo.png".to_owned(),
+            size: 12,
+            network_tier: NetworkTier::Unconstrained,
+            manual: true,
+        })
+        .await
+        .expect("ensure");
+    wait_until(&controller, |_| {
+        backend
+            .download_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 1
+    })
+    .await;
+
+    controller
+        .dispatch(AppAction::CancelAttachment {
+            session: session.clone(),
+            attachment_ref: "occ-ref-1".to_owned(),
+        })
+        .await
+        .expect("cancel by occurrence ref");
+    backend.download_release.notify_waiters();
+    // Wait until the cancelled task releases its slot and finishes settling.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let transfer = all(&controller)
+        .attachments
+        .transfers
+        .into_iter()
+        .find(|transfer| transfer.cache_key == "stable-cache-key")
+        .expect("transfer");
+    assert_eq!(transfer.state, TransferState::Cancelled);
+    assert!(
+        transfer.local_path.is_none(),
+        "an aborted cached download must not commit a local copy"
+    );
 }

@@ -315,14 +315,32 @@ impl AppController {
     }
 
     pub(super) fn cancel_attachment(&self, session: &SessionRef, attachment_ref: &str) {
-        if let Some(cancellation) = self
-            .shared
-            .downloads
-            .lock()
-            .expect("download lock")
-            .get(&(session.clone(), attachment_ref.to_owned()))
-            .cloned()
-        {
+        // Cached downloads are registered in `downloads` under their stable
+        // cache key, while legacy caller-staged downloads use `attachment_ref`.
+        // Resolve the canonical key first so cancelling by occurrence reference
+        // aborts the in-flight task in both paths.
+        let canonical_key = {
+            let state = self.shared.state.lock().expect("app state");
+            state.attachments.canonical_key(session, attachment_ref)
+        };
+        let cancellations: Vec<Cancellation> = {
+            let downloads = self.shared.downloads.lock().expect("download lock");
+            let mut found = Vec::new();
+            if let Some(key) = canonical_key.as_ref() {
+                if let Some(cancellation) = downloads.get(&(session.clone(), key.clone())) {
+                    found.push(cancellation.clone());
+                }
+            }
+            if canonical_key.as_deref() != Some(attachment_ref) {
+                if let Some(cancellation) =
+                    downloads.get(&(session.clone(), attachment_ref.to_owned()))
+                {
+                    found.push(cancellation.clone());
+                }
+            }
+            found
+        };
+        for cancellation in cancellations {
             cancellation.cancel();
         }
         self.shared.update(|state| {
