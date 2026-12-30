@@ -424,6 +424,7 @@ pub trait CoreBackend: Send + Sync + 'static {
         _path: &str,
         _include_hidden: bool,
         _limit: u32,
+        _cursor: Option<&str>,
     ) -> BoxFuture<'_, CoreResult<DirectoryPage>> {
         Box::pin(async { Err(crate::api::CoreError::Unsupported) })
     }

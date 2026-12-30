@@ -118,12 +118,14 @@ pub enum RemoteFilter {
 }
 
 /// Resolved options for one directory listing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListOptions {
     pub include_hidden: bool,
     pub filter: RemoteFilter,
     /// Page size; already resolved through [`RemoteFsLimits::list_limit`].
     pub limit: u32,
+    /// Opaque pagination cursor from a previous [`DirectoryPage::next_cursor`].
+    pub cursor: Option<String>,
 }
 
 /// Resolved options for one recursive workspace search.
@@ -147,6 +149,8 @@ pub struct DirectoryPage {
     /// True when the listing is incomplete: the scan cap was reached or more
     /// entries matched than were returned.
     pub truncated: bool,
+    /// Opaque continuation cursor for the next page, when more entries follow.
+    pub next_cursor: Option<String>,
 }
 
 /// One page of a recursive workspace search.
@@ -327,6 +331,7 @@ fn list_directory_with_cap(
     scan_cap: usize,
 ) -> Result<DirectoryPage, RemoteFsError> {
     validate_path_argument(root)?;
+    let offset = parse_directory_cursor(options.cursor.as_deref())?;
     let canonical = canonical_directory(root)?;
     let limit = usize::try_from(options.limit).unwrap_or(usize::MAX);
 
@@ -358,16 +363,37 @@ fn list_directory_with_cap(
     }
 
     sort_entries(&mut matches);
-    let total_count = u32::try_from(matches.len()).unwrap_or(u32::MAX);
-    let truncated = capped || matches.len() > limit;
-    matches.truncate(limit);
+    let total = matches.len();
+    let total_count = u32::try_from(total).unwrap_or(u32::MAX);
+    let page_entries: Vec<DirEntryView> = matches.into_iter().skip(offset).take(limit).collect();
+    let next_offset = offset.saturating_add(page_entries.len());
+    let has_more_in_scan = limit > 0 && next_offset < total;
+    let next_cursor = if has_more_in_scan {
+        Some(format!("offset:{next_offset}"))
+    } else {
+        None
+    };
+    let truncated = capped || (offset == 0 && total > limit) || has_more_in_scan;
     Ok(DirectoryPage {
         parent_path: canonical.parent().map(Path::to_path_buf),
         canonical_path: canonical,
-        entries: matches,
+        entries: page_entries,
         total_count,
         truncated,
+        next_cursor,
     })
+}
+
+fn parse_directory_cursor(cursor: Option<&str>) -> Result<usize, RemoteFsError> {
+    let Some(raw) = cursor.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        return Ok(0);
+    };
+    let Some(digits) = raw.strip_prefix("offset:") else {
+        return Err(RemoteFsError::InvalidArgument);
+    };
+    digits
+        .parse::<usize>()
+        .map_err(|_| RemoteFsError::InvalidArgument)
 }
 
 fn search_workspace_with_cap(
@@ -642,7 +668,52 @@ mod tests {
             include_hidden,
             filter,
             limit,
+            cursor: None,
         }
+    }
+
+    #[test]
+    fn list_directory_paginates_deterministically_with_stateless_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"] {
+            write(&dir.path().join(name), b"x");
+        }
+        let page1 = list_directory(dir.path(), &options(false, RemoteFilter::All, 2)).unwrap();
+        assert_eq!(names(&page1), vec!["a.txt", "b.txt"]);
+        assert_eq!(page1.total_count, 5);
+        assert!(page1.truncated);
+        let cursor1 = page1.next_cursor.clone().expect("cursor after page 1");
+
+        let page2 = list_directory(
+            dir.path(),
+            &ListOptions {
+                cursor: Some(cursor1),
+                ..options(false, RemoteFilter::All, 2)
+            },
+        )
+        .unwrap();
+        assert_eq!(names(&page2), vec!["c.txt", "d.txt"]);
+        let cursor2 = page2.next_cursor.clone().expect("cursor after page 2");
+
+        let page3 = list_directory(
+            dir.path(),
+            &ListOptions {
+                cursor: Some(cursor2),
+                ..options(false, RemoteFilter::All, 2)
+            },
+        )
+        .unwrap();
+        assert_eq!(names(&page3), vec!["e.txt"]);
+        assert!(page3.next_cursor.is_none());
+
+        let bad = list_directory(
+            dir.path(),
+            &ListOptions {
+                cursor: Some("bogus".into()),
+                ..options(false, RemoteFilter::All, 2)
+            },
+        );
+        assert_eq!(bad, Err(RemoteFsError::InvalidArgument));
     }
 
     fn names(page: &DirectoryPage) -> Vec<String> {

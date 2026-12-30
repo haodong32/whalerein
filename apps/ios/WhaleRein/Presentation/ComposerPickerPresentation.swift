@@ -20,6 +20,8 @@ struct RemoteBrowserPresentation: Equatable {
     let searchQuery: String
     let filter: RemoteBrowserFilter
     let canCreateFolder: Bool
+    var hasMore: Bool = false
+    var isLoadingMore: Bool = false
 
     var isSingleDirectory: Bool { mode == .singleDirectory }
 

@@ -131,6 +131,12 @@ pub struct RemoteBrowserSnapshot {
     /// Host advertises `HostCapabilities.remote_fs_mkdir`.
     #[serde(default)]
     pub can_create_folder: bool,
+    /// True when the Host returned a `next_cursor` for the current directory.
+    #[serde(default)]
+    pub has_more: bool,
+    /// True while `RemoteBrowserLoadMore` is in flight.
+    #[serde(default)]
+    pub loading_more: bool,
 }
 
 /// Leaf name of one Host path, for `@` completion token replacement.

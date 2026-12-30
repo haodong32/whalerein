@@ -687,6 +687,7 @@ enum L10nKey: String, CaseIterable, Sendable {
     case remoteBrowserEmptySingle = "remoteBrowser.emptySingle"
     case remoteBrowserEmptyMulti = "remoteBrowser.emptyMulti"
     case remoteBrowserTruncated = "remoteBrowser.truncated"
+    case remoteBrowserLoadMore = "remoteBrowser.loadMore"
     case remoteBrowserSearchFolders = "remoteBrowser.searchFolders"
     case remoteBrowserSearchIn = "remoteBrowser.searchIn"
     case remoteBrowserManualPathPlaceholder = "remoteBrowser.manualPathPlaceholder"

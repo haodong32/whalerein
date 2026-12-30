@@ -31,6 +31,7 @@ impl Core {
         path: &str,
         include_hidden: bool,
         limit: u32,
+        cursor: Option<&str>,
     ) -> CoreResult<DirectoryPage> {
         let response = self
             .query(
@@ -42,6 +43,7 @@ impl Core {
                             include_hidden,
                             filter: Self::directory_filter_wire(),
                             limit,
+                            cursor: cursor.map(str::to_owned),
                         },
                     )),
                 },

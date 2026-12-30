@@ -5496,7 +5496,10 @@ type ListDirectory struct {
 	IncludeHidden bool                  `protobuf:"varint,2,opt,name=include_hidden,json=includeHidden,proto3" json:"include_hidden,omitempty"`
 	Filter        RemoteDirectoryFilter `protobuf:"varint,3,opt,name=filter,proto3,enum=whalerein.v1.RemoteDirectoryFilter" json:"filter,omitempty"`
 	// Bounded by the Host (default 200, max 500).
-	Limit         uint32 `protobuf:"varint,4,opt,name=limit,proto3" json:"limit,omitempty"`
+	Limit uint32 `protobuf:"varint,4,opt,name=limit,proto3" json:"limit,omitempty"`
+	// Opaque pagination cursor returned as DirectoryListing.next_cursor.
+	// Absent starts from the first entry.
+	Cursor        *string `protobuf:"bytes,5,opt,name=cursor,proto3,oneof" json:"cursor,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -5559,6 +5562,13 @@ func (x *ListDirectory) GetLimit() uint32 {
 	return 0
 }
 
+func (x *ListDirectory) GetCursor() string {
+	if x != nil && x.Cursor != nil {
+		return *x.Cursor
+	}
+	return ""
+}
+
 type DirectoryListing struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	CanonicalPath string                 `protobuf:"bytes,1,opt,name=canonical_path,json=canonicalPath,proto3" json:"canonical_path,omitempty"`
@@ -5567,6 +5577,9 @@ type DirectoryListing struct {
 	Entries       []*RemoteFsEntry       `protobuf:"bytes,4,rep,name=entries,proto3" json:"entries,omitempty"`
 	TotalCount    uint32                 `protobuf:"varint,5,opt,name=total_count,json=totalCount,proto3" json:"total_count,omitempty"`
 	Truncated     bool                   `protobuf:"varint,6,opt,name=truncated,proto3" json:"truncated,omitempty"`
+	// Opaque continuation cursor for the next page. Absent when no more entries
+	// follow in this listing.
+	NextCursor    *string `protobuf:"bytes,7,opt,name=next_cursor,json=nextCursor,proto3,oneof" json:"next_cursor,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -5641,6 +5654,13 @@ func (x *DirectoryListing) GetTruncated() bool {
 		return x.Truncated
 	}
 	return false
+}
+
+func (x *DirectoryListing) GetNextCursor() string {
+	if x != nil && x.NextCursor != nil {
+		return *x.NextCursor
+	}
+	return ""
 }
 
 type SearchWorkspaceFiles struct {
@@ -11256,12 +11276,14 @@ const file_session_proto_rawDesc = "" +
 	"\x04kind\x18\x04 \x01(\x0e2\x1d.whalerein.v1.RemoteEntryKindR\x04kind\x12\x1b\n" +
 	"\tis_hidden\x18\x05 \x01(\bR\bisHidden\x12\x1d\n" +
 	"\n" +
-	"size_bytes\x18\x06 \x01(\x04R\tsizeBytes\"\x9d\x01\n" +
+	"size_bytes\x18\x06 \x01(\x04R\tsizeBytes\"\xc5\x01\n" +
 	"\rListDirectory\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12%\n" +
 	"\x0einclude_hidden\x18\x02 \x01(\bR\rincludeHidden\x12;\n" +
 	"\x06filter\x18\x03 \x01(\x0e2#.whalerein.v1.RemoteDirectoryFilterR\x06filter\x12\x14\n" +
-	"\x05limit\x18\x04 \x01(\rR\x05limit\"\x82\x02\n" +
+	"\x05limit\x18\x04 \x01(\rR\x05limit\x12\x1b\n" +
+	"\x06cursor\x18\x05 \x01(\tH\x00R\x06cursor\x88\x01\x01B\t\n" +
+	"\a_cursor\"\xb8\x02\n" +
 	"\x10DirectoryListing\x12%\n" +
 	"\x0ecanonical_path\x18\x01 \x01(\tR\rcanonicalPath\x12\x1b\n" +
 	"\thome_path\x18\x02 \x01(\tR\bhomePath\x12$\n" +
@@ -11270,8 +11292,11 @@ const file_session_proto_rawDesc = "" +
 	"\aentries\x18\x04 \x03(\v2\x1b.whalerein.v1.RemoteFsEntryR\aentries\x12\x1f\n" +
 	"\vtotal_count\x18\x05 \x01(\rR\n" +
 	"totalCount\x12\x1c\n" +
-	"\ttruncated\x18\x06 \x01(\bR\ttruncatedB\x0e\n" +
-	"\f_parent_path\"\x86\x01\n" +
+	"\ttruncated\x18\x06 \x01(\bR\ttruncated\x12$\n" +
+	"\vnext_cursor\x18\a \x01(\tH\x01R\n" +
+	"nextCursor\x88\x01\x01B\x0e\n" +
+	"\f_parent_pathB\x0e\n" +
+	"\f_next_cursor\"\x86\x01\n" +
 	"\x14SearchWorkspaceFiles\x12\x1b\n" +
 	"\troot_path\x18\x01 \x01(\tR\brootPath\x12\x14\n" +
 	"\x05query\x18\x02 \x01(\tR\x05query\x12\x14\n" +
@@ -12295,6 +12320,7 @@ func file_session_proto_init() {
 	file_session_proto_msgTypes[24].OneofWrappers = []any{}
 	file_session_proto_msgTypes[25].OneofWrappers = []any{}
 	file_session_proto_msgTypes[26].OneofWrappers = []any{}
+	file_session_proto_msgTypes[49].OneofWrappers = []any{}
 	file_session_proto_msgTypes[50].OneofWrappers = []any{}
 	file_session_proto_msgTypes[63].OneofWrappers = []any{}
 	file_session_proto_msgTypes[72].OneofWrappers = []any{}

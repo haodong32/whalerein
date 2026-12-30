@@ -92,6 +92,7 @@ async fn list_directory_returns_the_contract_shape_and_orders_directories_first(
                 include_hidden: false,
                 filter: whalerein_proto::RemoteDirectoryFilter::All as i32,
                 limit: 0,
+                cursor: None,
             },
         )),
     )
@@ -143,6 +144,7 @@ async fn list_directory_returns_the_contract_shape_and_orders_directories_first(
                 include_hidden: true,
                 filter: whalerein_proto::RemoteDirectoryFilter::All as i32,
                 limit: 0,
+                cursor: None,
             },
         )),
     )
@@ -173,6 +175,7 @@ async fn list_directory_returns_the_contract_shape_and_orders_directories_first(
                 include_hidden: false,
                 filter: whalerein_proto::RemoteDirectoryFilter::Images as i32,
                 limit: 0,
+                cursor: None,
             },
         )),
     )
@@ -200,6 +203,7 @@ async fn list_directory_returns_the_contract_shape_and_orders_directories_first(
                 include_hidden: false,
                 filter: whalerein_proto::RemoteDirectoryFilter::All as i32,
                 limit: 1,
+                cursor: None,
             },
         )),
     )

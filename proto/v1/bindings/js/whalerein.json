@@ -3165,6 +3165,13 @@
               }
             },
             "ListDirectory": {
+              "oneofs": {
+                "_cursor": {
+                  "oneof": [
+                    "cursor"
+                  ]
+                }
+              },
               "fields": {
                 "path": {
                   "type": "string",
@@ -3181,6 +3188,13 @@
                 "limit": {
                   "type": "uint32",
                   "id": 4
+                },
+                "cursor": {
+                  "type": "string",
+                  "id": 5,
+                  "options": {
+                    "proto3_optional": true
+                  }
                 }
               }
             },
@@ -3189,6 +3203,11 @@
                 "_parent_path": {
                   "oneof": [
                     "parent_path"
+                  ]
+                },
+                "_next_cursor": {
+                  "oneof": [
+                    "next_cursor"
                   ]
                 }
               },
@@ -3220,6 +3239,13 @@
                 "truncated": {
                   "type": "bool",
                   "id": 6
+                },
+                "next_cursor": {
+                  "type": "string",
+                  "id": 7,
+                  "options": {
+                    "proto3_optional": true
+                  }
                 }
               }
             },

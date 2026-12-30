@@ -14,12 +14,16 @@ struct RemoteFileBrowserView: View {
     let selectedAnchor: RemoteBrowserAnchor
     let loadState: RemoteBrowserLoadState
     let entries: [RemoteBrowserEntry]
+    let hasMore: Bool
+    let isLoadingMore: Bool
     @Binding var searchText: String
     @Binding var filter: RemoteBrowserFilter
     @Binding var selectedPaths: Set<String>
     let onSelectAnchor: (RemoteBrowserAnchor) -> Void
     let onNavigatePath: (String) -> Void
     let onCreateFolder: ((String) -> Void)?
+    let onRefresh: (() async -> Void)?
+    let onLoadMore: (() -> Void)?
     let onConfirm: () -> Void
     let onCancel: (() -> Void)?
 
@@ -35,12 +39,16 @@ struct RemoteFileBrowserView: View {
         selectedAnchor: RemoteBrowserAnchor,
         loadState: RemoteBrowserLoadState = .loaded(),
         entries: [RemoteBrowserEntry],
+        hasMore: Bool = false,
+        isLoadingMore: Bool = false,
         searchText: Binding<String>,
         filter: Binding<RemoteBrowserFilter>,
         selectedPaths: Binding<Set<String>>,
         onSelectAnchor: @escaping (RemoteBrowserAnchor) -> Void,
         onNavigatePath: @escaping (String) -> Void,
         onCreateFolder: ((String) -> Void)?,
+        onRefresh: (() async -> Void)? = nil,
+        onLoadMore: (() -> Void)? = nil,
         onConfirm: @escaping () -> Void,
         onCancel: (() -> Void)?
     ) {
@@ -50,12 +58,16 @@ struct RemoteFileBrowserView: View {
         self.selectedAnchor = selectedAnchor
         self.loadState = loadState
         self.entries = entries
+        self.hasMore = hasMore
+        self.isLoadingMore = isLoadingMore
         self._searchText = searchText
         self._filter = filter
         self._selectedPaths = selectedPaths
         self.onSelectAnchor = onSelectAnchor
         self.onNavigatePath = onNavigatePath
         self.onCreateFolder = onCreateFolder
+        self.onRefresh = onRefresh
+        self.onLoadMore = onLoadMore
         self.onConfirm = onConfirm
         self.onCancel = onCancel
     }
@@ -225,6 +237,21 @@ struct RemoteFileBrowserView: View {
                     }
                     .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
 
+                    if hasMore, let onLoadMore {
+                        Button(action: onLoadMore) {
+                            if isLoadingMore {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Text(L10nKey.remoteBrowserLoadMore.key)
+                                    .font(.footnote.weight(.medium))
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(isLoadingMore)
+                        .accessibilityIdentifier("remoteBrowser.loadMore")
+                    }
+
                     if let truncatedTotal {
                         HStack(spacing: 6) {
                             Image(systemName: "info.circle")
@@ -243,6 +270,9 @@ struct RemoteFileBrowserView: View {
                 .padding(.horizontal, 16)
                 .padding(.bottom, 24)
             }
+        }
+        .refreshable {
+            await onRefresh?()
         }
     }
 

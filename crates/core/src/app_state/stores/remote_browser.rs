@@ -37,6 +37,8 @@ pub(crate) struct RemoteBrowserStore {
     filter: AppRemoteBrowserFilter,
     can_create_folder: bool,
     can_browse: bool,
+    next_cursor: Option<String>,
+    loading_more: bool,
     fence: OpFence,
 }
 
@@ -69,6 +71,10 @@ impl RemoteBrowserStore {
         self.workspace_path.as_deref()
     }
 
+    pub(crate) fn search_query(&self) -> &str {
+        &self.search_query
+    }
+
     pub(crate) fn snapshot(&self) -> RemoteBrowserSnapshot {
         let entries = self
             .entries
@@ -97,6 +103,8 @@ impl RemoteBrowserStore {
             search_query: self.search_query.clone(),
             filter: self.filter,
             can_create_folder: self.can_create_folder,
+            has_more: self.next_cursor.is_some() && self.search_query.is_empty(),
+            loading_more: self.loading_more,
         }
     }
 
@@ -141,6 +149,8 @@ impl RemoteBrowserStore {
         self.filter = AppRemoteBrowserFilter::All;
         self.can_browse = can_browse;
         self.can_create_folder = can_create_folder;
+        self.next_cursor = None;
+        self.loading_more = false;
         self.fence.invalidate();
         self.bump();
     }
@@ -166,6 +176,8 @@ impl RemoteBrowserStore {
         self.can_browse = false;
         self.home_path = None;
         self.workspace_path = None;
+        self.next_cursor = None;
+        self.loading_more = false;
         self.fence.invalidate();
         self.bump();
     }
@@ -207,6 +219,8 @@ impl RemoteBrowserStore {
         self.filter = AppRemoteBrowserFilter::default();
         self.can_create_folder = false;
         self.can_browse = false;
+        self.next_cursor = None;
+        self.loading_more = false;
         self.fence.invalidate();
         self.bump();
     }
@@ -217,9 +231,20 @@ impl RemoteBrowserStore {
             return None;
         }
         let token = self.fence.begin();
+        self.next_cursor = None;
+        self.loading_more = false;
         self.load_state = AppRemoteBrowserLoadState::Loading;
         self.bump();
         Some(token)
+    }
+
+    /// Update capability flags on refresh (e.g. when a Host comes back online).
+    pub(crate) fn update_capabilities(&mut self, can_browse: bool, can_create_folder: bool) {
+        if !self.open {
+            return;
+        }
+        self.can_browse = can_browse;
+        self.can_create_folder = can_create_folder;
     }
 
     /// Apply one fenced directory response.
@@ -232,11 +257,60 @@ impl RemoteBrowserStore {
             self.home_path = Some(page.home_path.clone());
         }
         self.entries = page.entries.iter().map(project_entry).collect();
+        self.next_cursor = page.next_cursor.clone();
+        self.loading_more = false;
         self.load_state = AppRemoteBrowserLoadState::Loaded {
             truncated_total: page.truncated.then_some(page.total_count),
         };
         self.remember_recent(&page.canonical_path);
         self.anchor = self.derive_anchor();
+        self.bump();
+        true
+    }
+
+    /// Begin loading the next directory page. Returns `None` when no cursor is
+    /// available, a search is active, or another page load is already in flight.
+    pub(crate) fn begin_load_more(&mut self) -> Option<(OpToken, String)> {
+        if !self.open || !self.can_browse || self.loading_more || !self.search_query.is_empty() {
+            return None;
+        }
+        let cursor = self.next_cursor.clone()?;
+        let token = self.fence.begin();
+        self.loading_more = true;
+        self.bump();
+        Some((token, cursor))
+    }
+
+    /// Append one fenced continuation page to the current directory entries.
+    pub(crate) fn apply_directory_page(&mut self, token: OpToken, page: &DirectoryPage) -> bool {
+        if !self.open || !self.fence.accepts(token) {
+            return false;
+        }
+        for entry in page.entries.iter().map(project_entry) {
+            if !self
+                .entries
+                .iter()
+                .any(|existing| existing.full_path == entry.full_path)
+            {
+                self.entries.push(entry);
+            }
+        }
+        self.next_cursor = page.next_cursor.clone();
+        self.loading_more = false;
+        self.load_state = AppRemoteBrowserLoadState::Loaded {
+            truncated_total: page.truncated.then_some(page.total_count),
+        };
+        self.bump();
+        true
+    }
+
+    /// Clear `loading_more` when a continuation read fails without dropping the
+    /// already-loaded entries.
+    pub(crate) fn fail_load_more(&mut self, token: OpToken) -> bool {
+        if !self.open || !self.fence.accepts(token) {
+            return false;
+        }
+        self.loading_more = false;
         self.bump();
         true
     }
@@ -248,6 +322,8 @@ impl RemoteBrowserStore {
             return None;
         }
         let token = self.fence.begin();
+        self.next_cursor = None;
+        self.loading_more = false;
         self.load_state = AppRemoteBrowserLoadState::Loading;
         self.bump();
         Some(token)
@@ -262,6 +338,8 @@ impl RemoteBrowserStore {
             self.current_path = page.canonical_root.clone();
         }
         self.entries = page.entries.iter().map(project_entry).collect();
+        self.next_cursor = None;
+        self.loading_more = false;
         self.load_state = AppRemoteBrowserLoadState::Loaded {
             truncated_total: None,
         };
@@ -275,6 +353,8 @@ impl RemoteBrowserStore {
         if !self.open || !self.fence.accepts(token) {
             return false;
         }
+        self.next_cursor = None;
+        self.loading_more = false;
         self.load_state = load_state_for_error(error);
         self.entries.clear();
         self.bump();
@@ -306,6 +386,8 @@ impl RemoteBrowserStore {
         self.current_path = path.to_owned();
         self.search_query.clear();
         self.entries.clear();
+        self.next_cursor = None;
+        self.loading_more = false;
         self.fence.invalidate();
         self.anchor = self.derive_anchor();
         self.bump();
@@ -574,7 +656,54 @@ mod tests {
             entries,
             total_count: 7,
             truncated,
+            next_cursor: truncated.then(|| "offset:2".to_owned()),
         }
+    }
+
+    #[test]
+    fn load_more_appends_deduped_entries_and_preserves_list_on_failure() {
+        let mut store = open_store();
+        let token = store.begin_load().expect("load");
+        assert!(store.apply_directory(
+            token,
+            &page(
+                vec![
+                    entry("a.rs", AppRemoteEntryKind::File, false),
+                    entry("b.rs", AppRemoteEntryKind::File, false),
+                ],
+                true,
+            ),
+        ));
+        assert!(store.snapshot().has_more);
+        assert!(!store.snapshot().loading_more);
+
+        // Failed continuation clears loading_more without dropping page 1.
+        let (fail_token, cursor) = store.begin_load_more().expect("first load more");
+        assert_eq!(cursor, "offset:2");
+        assert!(store.snapshot().loading_more);
+        assert!(store.begin_load_more().is_none(), "single in-flight page");
+        assert!(store.fail_load_more(fail_token));
+        assert!(!store.snapshot().loading_more);
+        assert!(store.snapshot().has_more);
+        assert_eq!(store.snapshot().entries.len(), 2);
+
+        // Successful continuation appends only unseen entries and clears cursor.
+        let (next_token, _) = store.begin_load_more().expect("retry load more");
+        assert!(store.apply_directory_page(
+            next_token,
+            &page(
+                vec![
+                    entry("b.rs", AppRemoteEntryKind::File, false),
+                    entry("c.rs", AppRemoteEntryKind::File, false),
+                ],
+                false,
+            ),
+        ));
+        let snapshot = store.snapshot();
+        assert!(!snapshot.has_more);
+        assert!(!snapshot.loading_more);
+        let names: Vec<_> = snapshot.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["a.rs", "b.rs", "c.rs"]);
     }
 
     fn open_store() -> RemoteBrowserStore {

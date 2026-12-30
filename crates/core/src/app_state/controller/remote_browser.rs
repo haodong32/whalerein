@@ -58,7 +58,7 @@ impl AppController {
         match self
             .shared
             .backend
-            .list_directory(host_id, path, true, DIRECTORY_LIMIT)
+            .list_directory(host_id, path, true, DIRECTORY_LIMIT, None)
             .await
         {
             Ok(page) => {
@@ -101,6 +101,87 @@ impl AppController {
                 });
             }
         }
+    }
+
+    pub(super) async fn remote_browser_refresh(&self) -> AppResult<()> {
+        let context = {
+            let state = self.shared.state.lock().expect("app state");
+            if !state.remote_browser.is_open() {
+                return Ok(());
+            }
+            (
+                state.remote_browser.host_id().to_owned(),
+                state.remote_browser.current_path().to_owned(),
+                state.remote_browser.workspace_path().map(str::to_owned),
+                state.remote_browser.search_query().to_owned(),
+            )
+        };
+        let (host_id, path, workspace, query) = context;
+        if !self.host_is_online(&host_id) {
+            self.shared.update(|state| {
+                state
+                    .remote_browser
+                    .set_load_state(AppRemoteBrowserLoadState::Offline {
+                        message: ErrorCode::HostOffline.as_str().to_owned(),
+                    });
+            });
+            return Ok(());
+        }
+        let capabilities = self.remote_fs_capabilities(&host_id).await;
+        self.shared.update(|state| {
+            state
+                .remote_browser
+                .update_capabilities(capabilities.browse, capabilities.mkdir);
+        });
+        if !capabilities.browse {
+            self.shared.update(|state| {
+                state
+                    .remote_browser
+                    .set_load_state(AppRemoteBrowserLoadState::Failed {
+                        message: ErrorCode::Unsupported.as_str().to_owned(),
+                    });
+            });
+            return Ok(());
+        }
+        if query.is_empty() {
+            self.read_remote_directory(&host_id, &path).await;
+        } else {
+            let root = workspace.unwrap_or(path);
+            self.read_remote_search(&host_id, &root, &query).await;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn remote_browser_load_more(&self) -> AppResult<()> {
+        let request = self.shared.update(|state| {
+            let host_id = state.remote_browser.host_id().to_owned();
+            let path = state.remote_browser.current_path().to_owned();
+            state
+                .remote_browser
+                .begin_load_more()
+                .map(|(token, cursor)| (host_id, path, token, cursor))
+        });
+        let Some((host_id, path, token, cursor)) = request else {
+            return Ok(());
+        };
+        match self
+            .shared
+            .backend
+            .list_directory(&host_id, &path, true, DIRECTORY_LIMIT, Some(&cursor))
+            .await
+        {
+            Ok(page) => {
+                self.shared.update(|state| {
+                    state.remote_browser.apply_directory_page(token, &page);
+                });
+            }
+            Err(_) => {
+                self.shared.update(|state| {
+                    state.remote_browser.fail_load_more(token);
+                });
+            }
+        }
+        Ok(())
     }
 
     pub(super) async fn open_remote_browser(

@@ -515,12 +515,14 @@ impl CoreBackend for LiveCoreBackend {
         path: &str,
         include_hidden: bool,
         limit: u32,
+        cursor: Option<&str>,
     ) -> BoxFuture<'_, CoreResult<DirectoryPage>> {
         let host_id = host_id.to_owned();
         let path = path.to_owned();
+        let cursor = cursor.map(str::to_owned);
         Box::pin(async move {
             self.core
-                .list_directory(&host_id, &path, include_hidden, limit)
+                .list_directory(&host_id, &path, include_hidden, limit, cursor.as_deref())
                 .await
         })
     }

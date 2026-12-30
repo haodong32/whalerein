@@ -21,6 +21,8 @@ struct RemoteBrowserContentView: View {
                 selectedAnchor: browser.anchor,
                 loadState: browser.loadState,
                 entries: browser.entries,
+                hasMore: browser.hasMore,
+                isLoadingMore: browser.isLoadingMore,
                 searchText: Binding(
                     get: { bridge.remoteBrowserPresentation?.searchQuery ?? "" },
                     set: { bridge.searchRemoteBrowser($0) }
@@ -38,6 +40,8 @@ struct RemoteBrowserContentView: View {
                 onCreateFolder: browser.canCreateFolder
                     ? { bridge.createRemoteFolder(named: $0) }
                     : nil,
+                onRefresh: { await bridge.refreshRemoteBrowser() },
+                onLoadMore: { bridge.loadMoreRemoteBrowser() },
                 onConfirm: onConfirm,
                 onCancel: onCancel
             )

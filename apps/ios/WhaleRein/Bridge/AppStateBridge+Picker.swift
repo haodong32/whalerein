@@ -37,7 +37,9 @@ extension AppStateBridge {
             selectedPaths: browser.selectedPaths,
             searchQuery: browser.searchQuery,
             filter: Self.presentation(browser.filter),
-            canCreateFolder: browser.canCreateFolder
+            canCreateFolder: browser.canCreateFolder,
+            hasMore: browser.hasMore,
+            isLoadingMore: browser.loadingMore
         )
     }
 
@@ -156,6 +158,14 @@ extension AppStateBridge {
                 ? (conversation?.draftRemoteRefs.map(\.fullPath) ?? [])
                 : []
         )
+    }
+
+    func refreshRemoteBrowser() async {
+        await dispatchBestEffort(.remoteBrowserRefresh)
+    }
+
+    func loadMoreRemoteBrowser() {
+        dispatchIgnoringFailure(.remoteBrowserLoadMore)
     }
 
     func navigateRemoteBrowser(to path: String) {

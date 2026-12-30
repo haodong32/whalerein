@@ -1407,6 +1407,8 @@ impl AppController {
                 self.remote_browser_create_folder(&name).await
             }
             AppAction::RemoteBrowserApplySelection => self.remote_browser_apply_selection(),
+            AppAction::RemoteBrowserRefresh => self.remote_browser_refresh().await,
+            AppAction::RemoteBrowserLoadMore => self.remote_browser_load_more().await,
             AppAction::CloseRemoteBrowser => self.close_remote_browser(),
             AppAction::UpdateComposerCursor { text, cursor_utf16 } => {
                 self.update_composer_cursor(text, cursor_utf16).await

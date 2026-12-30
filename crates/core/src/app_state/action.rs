@@ -269,6 +269,10 @@ pub enum AppAction {
     RemoteBrowserCreateFolder { name: String },
     /// Apply the picker selection to the composer draft and close the browser.
     RemoteBrowserApplySelection,
+    /// Reload the current directory or search from page one.
+    RemoteBrowserRefresh,
+    /// Fetch the next page of entries for the current directory.
+    RemoteBrowserLoadMore,
     /// Close the remote browser.
     CloseRemoteBrowser,
 

@@ -421,6 +421,9 @@ message ListDirectory {
   RemoteDirectoryFilter filter = 3;
   // Bounded by the Host (default 200, max 500).
   uint32 limit = 4;
+  // Opaque pagination cursor returned as DirectoryListing.next_cursor.
+  // Absent starts from the first entry.
+  optional string cursor = 5;
 }
 
 message DirectoryListing {
@@ -430,6 +433,9 @@ message DirectoryListing {
   repeated RemoteFsEntry entries = 4;
   uint32 total_count = 5;
   bool truncated = 6;
+  // Opaque continuation cursor for the next page. Absent when no more entries
+  // follow in this listing.
+  optional string next_cursor = 7;
 }
 
 message SearchWorkspaceFiles {

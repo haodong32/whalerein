@@ -1933,6 +1933,7 @@ pub(crate) fn list_directory_options(
         include_hidden: request.include_hidden,
         filter,
         limit: remote_fs_limits().list_limit(request.limit),
+        cursor: request.cursor.clone(),
     })
 }
 
@@ -1982,6 +1983,7 @@ pub(crate) fn proto_directory_listing(
         entries: page.entries.into_iter().map(proto_remote_entry).collect(),
         total_count: page.total_count,
         truncated: page.truncated,
+        next_cursor: page.next_cursor,
     }
 }
 
@@ -2121,6 +2123,7 @@ mod tests {
                 include_hidden: false,
                 filter: crate::remote_fs::RemoteFilter::All,
                 limit: 10,
+                cursor: None,
             },
         )
         .unwrap();

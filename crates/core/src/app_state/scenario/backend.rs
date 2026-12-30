@@ -1062,7 +1062,8 @@ impl CoreBackend for ScenarioBackend {
         _host_id: &str,
         path: &str,
         _include_hidden: bool,
-        _limit: u32,
+        limit: u32,
+        cursor: Option<&str>,
     ) -> BoxFuture<'_, CoreResult<DirectoryPage>> {
         let Some(remote) = self.scenario.remote_fs.clone() else {
             return Box::pin(async { Err(CoreError::Unsupported) });
@@ -1073,7 +1074,25 @@ impl CoreBackend for ScenarioBackend {
         if remote.permission_denied.iter().any(|denied| denied == path) {
             return Box::pin(async { Err(CoreError::Unauthorized) });
         }
-        let page = remote.directories.get(path).cloned();
+        let offset = match cursor.map(str::trim).filter(|raw| !raw.is_empty()) {
+            None => 0usize,
+            Some(raw) => match raw.strip_prefix("offset:").and_then(|n| n.parse::<usize>().ok()) {
+                Some(n) => n,
+                None => return Box::pin(async { Err(CoreError::InvalidInput("invalid cursor".into())) }),
+            },
+        };
+        let page = remote.directories.get(path).cloned().map(|mut page| {
+            if offset > 0 || (limit > 0 && page.entries.len() > limit as usize) {
+                let total = page.entries.len();
+                let limit_usize = limit as usize;
+                let slice: Vec<_> = page.entries.into_iter().skip(offset).take(limit_usize).collect();
+                let next_offset = offset.saturating_add(slice.len());
+                page.entries = slice;
+                page.next_cursor = (next_offset < total).then(|| format!("offset:{next_offset}"));
+                page.truncated = page.truncated || next_offset < total;
+            }
+            page
+        });
         let path = path.to_owned();
         Box::pin(async move {
             page.ok_or_else(|| CoreError::NotFound(format!("no seeded directory {path}")))

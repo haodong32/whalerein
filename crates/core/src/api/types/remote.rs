@@ -75,6 +75,7 @@ pub struct DirectoryPage {
     pub entries: Vec<RemoteDirEntry>,
     pub total_count: u32,
     pub truncated: bool,
+    pub next_cursor: Option<String>,
 }
 
 impl From<whalerein_proto::DirectoryListing> for DirectoryPage {
@@ -86,6 +87,7 @@ impl From<whalerein_proto::DirectoryListing> for DirectoryPage {
             entries: value.entries.into_iter().map(Into::into).collect(),
             total_count: value.total_count,
             truncated: value.truncated,
+            next_cursor: value.next_cursor.filter(|cursor| !cursor.is_empty()),
         }
     }
 }

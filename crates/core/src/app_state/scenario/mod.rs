@@ -137,6 +137,7 @@ impl RemoteFsScenario {
                     ],
                     total_count: 3,
                     truncated: false,
+                    next_cursor: None,
                 },
             ),
             (
@@ -152,6 +153,7 @@ impl RemoteFsScenario {
                     ],
                     total_count: 3,
                     truncated: false,
+                    next_cursor: None,
                 },
             ),
             (
@@ -177,6 +179,7 @@ impl RemoteFsScenario {
                     ],
                     total_count: 3,
                     truncated: false,
+                    next_cursor: None,
                 },
             ),
         ]);
