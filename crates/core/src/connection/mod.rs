@@ -125,6 +125,10 @@ pub(crate) struct ConnectionInput {
     /// Returns `true` if the Host migrated to a new Access node and this stale
     /// connection should stop so the caller reconnects to the updated route.
     pub route_refresh: Option<RouteRefreshFn>,
+    /// Invoked when Access reports the bound Hub offline. The Hub lost its
+    /// in-memory channel registry, so the Client must drop its end-to-end
+    /// channel and any staged authority before reconnecting.
+    pub hub_lost: Option<Arc<dyn Fn() + Send + Sync>>,
     pub cloud_session: Option<String>,
     pub runtime: Arc<Runtime>,
     pub diagnostics: Arc<Diagnostics>,
@@ -563,9 +567,6 @@ pub(crate) struct HostConnection {
     /// WebSocket connection generation. Advances on every reconnect and fences
     /// waiters created under an older session.
     generation: AtomicU64,
-    /// Generation that installed the channel currently cached in the Runtime.
-    /// Zero means no channel has been installed through this connection.
-    channel_generation: AtomicU64,
     queries: QueryWaiters,
     notices: Arc<NoticeWaiters>,
     publisher: Arc<PublisherSlot>,
@@ -625,7 +626,6 @@ impl HostConnection {
             running: AtomicBool::new(true),
             queue_bytes: input.queue_bytes,
             generation: AtomicU64::new(0),
-            channel_generation: AtomicU64::new(0),
             queries: QueryWaiters::default(),
             notices: Arc::new(NoticeWaiters::default()),
             publisher: Arc::clone(&publisher),
@@ -729,16 +729,6 @@ impl HostConnection {
     /// The current WebSocket session generation. Zero means no session yet.
     pub(crate) fn generation(&self) -> u64 {
         self.generation.load(Ordering::SeqCst)
-    }
-
-    /// Record the generation whose transport carried the current handshake. A
-    /// later generation means the cached channel belongs to a dead connection.
-    pub(crate) fn note_channel_generation(&self, generation: u64) {
-        self.channel_generation.store(generation, Ordering::SeqCst);
-    }
-
-    pub(crate) fn channel_generation(&self) -> u64 {
-        self.channel_generation.load(Ordering::SeqCst)
     }
 
     pub(crate) fn is_connected(&self) -> bool {
@@ -1519,6 +1509,7 @@ impl HostConnection {
             client = client.with_permit_expiry(expires_at);
         }
         let route_refresh = input.route_refresh;
+        let hub_lost = input.hub_lost;
         let last_route_check_ms = Arc::new(AtomicU64::new(0));
         let owner_for_refresh = owner.clone();
         let owner_for_fault = owner.clone();
@@ -1597,7 +1588,13 @@ impl HostConnection {
                             // recovers. The relay socket itself stays open.
                             if !online {
                                 owner.detach_direct_path("hub_offline");
-                                owner.channel_generation.store(0, Ordering::SeqCst);
+                                // The Hub dropped its channel registry, so the
+                                // end-to-end channel and staged authority must
+                                // not survive this presence transition.
+                                owner.runtime.clear_channel(&owner.host_id);
+                                if let Some(hub_lost) = hub_lost.as_ref() {
+                                    hub_lost();
+                                }
                                 if was_connected {
                                     owner.interrupt_subscribers(|| CoreError::HostOffline);
                                 }
@@ -1773,6 +1770,7 @@ pub(crate) fn test_connection(
             permit_refresh: None,
             permit_expires_at: None,
             route_refresh: None,
+            hub_lost: None,
             cloud_session: None,
             runtime: Arc::new(Runtime::new()),
             diagnostics: Arc::new(Diagnostics::default()),

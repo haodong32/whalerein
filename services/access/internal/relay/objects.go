@@ -86,15 +86,23 @@ func (s *Service) Upload(ctx context.Context, target UploadTarget, body io.Reade
 // object.
 func (s *Service) Finish(ctx context.Context, req FinishRequest) (Object, error) {
 	started := time.Now()
+	var hostAuthFields auth.RelayFields
+	hostAuthenticated := false
 	object, err := s.loadObject(ctx, req.ObjectRequest, func(object store.PayloadObject) error {
-		return s.verifyHost(ctx, auth.RelayAuthFinish, req.ObjectRequest, auth.RelayFields{
+		fields := auth.RelayFields{
 			RelayVersion:    req.RelayVersion,
 			HostID:          object.HostID,
 			ObjectID:        object.ObjectID,
 			CiphertextBytes: req.CiphertextBytes,
 			SHA256:          req.SHA256,
 			SignedAtUnixMs:  req.SignedAtUnixMs,
-		})
+		}
+		if err := s.verifyHost(ctx, auth.RelayAuthFinish, req.ObjectRequest, fields); err != nil {
+			return err
+		}
+		hostAuthFields = fields
+		hostAuthenticated = true
+		return nil
 	}, true, false, false, false)
 	if err != nil {
 		s.observeRelay("", relayRequestID("", req.ObjectID), req.ObjectID, observation.RelayFinish, observation.OutcomeError, 0)
@@ -103,8 +111,14 @@ func (s *Service) Finish(ctx context.Context, req FinishRequest) (Object, error)
 		}
 		return Object{}, err
 	}
+	releaseOnTransient := func(cause error) {
+		if hostAuthenticated && retryableRelayMutationFailure(cause) {
+			_ = s.releaseRelaySignature(ctx, auth.RelayAuthFinish, hostAuthFields, req.Signature)
+		}
+	}
 	requestID := relayRequestID(object.RequestID, object.ObjectID)
 	if err := s.checkResultParent(ctx, object); err != nil {
+		releaseOnTransient(err)
 		s.observeRelay(relayScope(object.HostID, object.DeviceID), requestID, object.ObjectID, observation.RelayFinish, observation.OutcomeError, 0)
 		if s.metrics != nil {
 			s.metrics.ObserveAccessStage("relay_finish", time.Since(started), string(observation.OutcomeError))
@@ -141,11 +155,13 @@ func (s *Service) Finish(ctx context.Context, req FinishRequest) (Object, error)
 	verifyStarted := time.Now()
 	finished, err := s.backend.Finish(ctx, refFor(object), req.CompletedParts)
 	if err != nil {
+		translated := translate(err)
+		releaseOnTransient(translated)
 		s.observeRelay(relayScope(object.HostID, object.DeviceID), requestID, object.ObjectID, observation.RelayVerify, observation.OutcomeError, 0)
 		if s.metrics != nil {
 			s.metrics.ObserveAccessStage("relay_verify", time.Since(verifyStarted), string(observation.OutcomeError))
 		}
-		return Object{}, translate(err)
+		return Object{}, translated
 	}
 	s.observeRelay(relayScope(object.HostID, object.DeviceID), requestID, object.ObjectID, observation.RelayVerify, observation.OutcomeOK, int(finished.Length))
 	if s.metrics != nil {
@@ -688,22 +704,59 @@ func (s *Service) Fence(ctx context.Context, req FenceRequest) error {
 	if len(req.Signature) == 0 {
 		return ErrUnauthorized
 	}
-	if err := s.auth.AuthenticateRelayRequest(ctx, auth.RelayAuthFence, auth.RelayFields{
+	fields := auth.RelayFields{
 		HostID:          req.HostID,
 		AttachmentScope: req.Scope,
 		SignedAtUnixMs:  req.SignedAtUnixMs,
-	}, req.Signature); err != nil {
+	}
+	return s.withRelaySignature(ctx, auth.RelayAuthFence, fields, req.Signature, func() (bool, error) {
+		// The budget applies only after authentication: a caller without the
+		// Host key still sees the uniform 401 and never a 429.
+		if !s.allowFence(req.HostID) {
+			return true, ErrFenceRateLimited
+		}
+		if _, err := s.store.BumpAttachmentFence(ctx, req.HostID, req.Scope, s.now(), s.config.FenceMaxPerHost); err != nil {
+			return true, err
+		}
+		return false, nil
+	})
+}
+
+// withRelaySignature authenticates one Host relay signature and runs fn. When
+// fn reports that its error left no durable side effect (releaseOnErr == true),
+// the consumed signature is released on a bounded detached context so the
+// identical signed request can be retried after a transient failure.
+func (s *Service) withRelaySignature(
+	ctx context.Context,
+	purpose string,
+	fields auth.RelayFields,
+	signature []byte,
+	fn func() (releaseOnErr bool, err error),
+) error {
+	if err := s.auth.AuthenticateRelayRequest(ctx, purpose, fields, signature); err != nil {
 		return translateAuth(err)
 	}
-	// The budget applies only after authentication: a caller without the Host
-	// key still sees the uniform 401 and never a 429.
-	if !s.allowFence(req.HostID) {
-		return ErrFenceRateLimited
+	releaseOnErr, err := fn()
+	if err != nil && releaseOnErr {
+		_ = s.releaseRelaySignature(ctx, purpose, fields, signature)
 	}
-	if _, err := s.store.BumpAttachmentFence(ctx, req.HostID, req.Scope, s.now(), s.config.FenceMaxPerHost); err != nil {
-		return err
-	}
-	return nil
+	return err
+}
+
+func (s *Service) releaseRelaySignature(ctx context.Context, purpose string, fields auth.RelayFields, signature []byte) error {
+	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	return s.auth.ReleaseRelaySignature(releaseCtx, purpose, fields, signature)
+}
+
+// retryableRelayMutationFailure reports a transient backend/store/context
+// failure that left no durable relay state and may safely release a consumed
+// one-time Host signature for retry.
+func retryableRelayMutationFailure(err error) bool {
+	return errors.Is(err, store.ErrUnavailable) ||
+		errors.Is(err, ErrProviderUnavailable) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded)
 }
 
 func (s *Service) verifyHost(ctx context.Context, purpose string, req ObjectRequest, fields auth.RelayFields) error {

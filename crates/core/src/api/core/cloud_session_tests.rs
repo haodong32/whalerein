@@ -1728,9 +1728,32 @@ async fn an_authentication_failure_keeps_the_pending_rotation_for_replay() {
         .rotate_device()
         .await
         .expect_err("the authentication failure must be reported");
-    assert!(matches!(rejected, CoreError::Unauthorized), "{rejected:?}");
+    assert!(
+        matches!(rejected, CoreError::AuthenticationRequired),
+        "a dead App session must discard its credential and require re-authentication: {rejected:?}"
+    );
+    assert_eq!(
+        cloud.lock().unwrap().rotation_requests.len(),
+        1,
+        "the rejected request was sent once"
+    );
 
     cloud.lock().unwrap().rotation_failure = None;
+    let retry_without_reauth = core
+        .rotate_device()
+        .await
+        .expect_err("the discarded session must not be replayed");
+    assert!(
+        matches!(retry_without_reauth, CoreError::AuthenticationRequired),
+        "{retry_without_reauth:?}"
+    );
+    assert_eq!(
+        cloud.lock().unwrap().rotation_requests.len(),
+        1,
+        "a retry before re-authentication must not resend the dead credential"
+    );
+
+    core.login(|_| {}).await.expect("fresh sign-in");
     core.rotate_device()
         .await
         .expect("the saved operation/key is replayed after re-authentication");

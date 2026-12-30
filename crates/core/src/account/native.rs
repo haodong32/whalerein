@@ -682,6 +682,15 @@ impl AccountClient {
         identity: &DeviceIdentity,
         target_origin: Option<&str>,
     ) -> CoreResult<RegionalSession> {
+        // A locally stale `expires` timestamp may already have been extended
+        // server-side via sliding renewal; verify with `/me` once before
+        // failing closed.
+        let needs_status_refresh = load_state(&self.secrets)?
+            .active
+            .is_some_and(|active| active.expires <= unix_now() && !active.proof_key.is_empty());
+        if needs_status_refresh {
+            let _ = self.status().await;
+        }
         let (session, regional) = {
             let _lock = self.lock("account.lock").await?;
             let mut state = load_state(&self.secrets)?;
@@ -732,21 +741,29 @@ impl AccountClient {
         let active = state
             .active
             .as_mut()
-            .filter(|active| active.id == session.id && active.expires > unix_now())
+            .filter(|active| active.id == session.id)
             .ok_or(CoreError::AuthenticationRequired)?;
-        let expires = active.expires;
-        let regional = active
+        if active
             .regional
-            .as_mut()
-            .filter(|current| current.device_id == regional.device_id)
-            .ok_or(CoreError::AuthenticationRequired)?;
-        let mut permission = match renewed {
-            Ok(permission) => permission,
+            .as_ref()
+            .is_none_or(|current| current.device_id != regional.device_id)
+        {
+            return Err(CoreError::AuthenticationRequired);
+        }
+        let (mut permission, session_expires_at) = match renewed {
+            Ok(result) => result,
             Err(error @ (CoreError::Timeout | CoreError::Unavailable(_))) => {
+                if active.expires <= unix_now() {
+                    return Err(CoreError::AuthenticationRequired);
+                }
                 // Keep serving an unexpired permit for the requested origin
                 // only; a permit cached for another origin is never a
                 // substitute for a failed renewal.
-                if let Some(cached) = regional.resolve(target_origin) {
+                if let Some(cached) = active
+                    .regional
+                    .as_ref()
+                    .and_then(|current| current.resolve(target_origin))
+                {
                     if cached
                         .permission()
                         .is_some_and(|permit| permit.expires_at > unix_now())
@@ -758,6 +775,19 @@ impl AccountClient {
             }
             Err(error) => return Err(error),
         };
+        if let Some(extended) = session_expires_at {
+            if extended > active.expires {
+                active.expires = extended;
+            }
+        }
+        if active.expires <= unix_now() {
+            return Err(CoreError::AuthenticationRequired);
+        }
+        let expires = active.expires;
+        let regional = active
+            .regional
+            .as_mut()
+            .ok_or(CoreError::AuthenticationRequired)?;
         let now = unix_now();
         if permission.expires_at <= now
             || permission.expires_at > expires
@@ -804,7 +834,15 @@ impl AccountClient {
         identity: &DeviceIdentity,
         credential: &str,
         target_origin: Option<&str>,
-    ) -> CoreResult<RegionalPermission> {
+    ) -> CoreResult<(RegionalPermission, Option<u64>)> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct PermissionResponse {
+            #[serde(flatten)]
+            permission: RegionalPermission,
+            #[serde(default)]
+            session_expires_at: Option<u64>,
+        }
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
         struct Device<'a> {
@@ -868,8 +906,12 @@ impl AccountClient {
                 .send()
                 .await
                 .map_err(request_error)?;
-            match decode_scoped(self.check_active(response, credential).await?).await {
-                Ok(permission) => return Ok(permission),
+            match decode_scoped::<PermissionResponse>(
+                self.check_active(response, credential).await?,
+            )
+            .await
+            {
+                Ok(issued) => return Ok((issued.permission, issued.session_expires_at)),
                 Err(error) if permission_challenge_expired(&error) && !retried_challenge => {
                     retried_challenge = true;
                 }
@@ -1425,10 +1467,11 @@ impl AccountClient {
         struct Status {
             state: String,
         }
+        let credential = self.access().await?;
         let response = self
             .http
             .post(self.endpoint(&format!("clients/{client_id}/keys"))?)
-            .bearer_auth(self.access().await?)
+            .bearer_auth(&credential)
             .json(&serde_json::json!({
                 "operationId": operation_id,
                 "deviceIdentityKey": URL_SAFE_NO_PAD.encode(public_key),
@@ -1436,6 +1479,11 @@ impl AccountClient {
             .send()
             .await
             .map_err(request_error)?;
+        // Rotation follows the same native authentication boundary as every
+        // other App-session route: a 401 means this credential is dead, so
+        // discard it before returning reauthentication-required. The caller's
+        // pending rotation record stays persisted for replay after sign-in.
+        let response = self.check_active(response, &credential).await?;
         let status: Status = decode_scoped(response).await?;
         Ok(status.state)
     }
@@ -1639,11 +1687,21 @@ impl AccountClient {
             .active
             .ok_or(CoreError::AuthenticationRequired)?;
         verify_bound_scope(&self.instance, &session.verified)?;
-        if session.expires <= unix_now()
-            || session.proof_key.is_empty()
-            || expected.is_some_and(|id| id != session.id)
-        {
+        if session.proof_key.is_empty() || expected.is_some_and(|id| id != session.id) {
             return Err(CoreError::AuthenticationRequired);
+        }
+        if session.expires <= unix_now() {
+            let _ = self.status().await;
+            session = load_state(&self.secrets)?
+                .active
+                .ok_or(CoreError::AuthenticationRequired)?;
+            verify_bound_scope(&self.instance, &session.verified)?;
+            if session.expires <= unix_now()
+                || session.proof_key.is_empty()
+                || expected.is_some_and(|id| id != session.id)
+            {
+                return Err(CoreError::AuthenticationRequired);
+            }
         }
         Ok(std::mem::take(&mut session.credential))
     }

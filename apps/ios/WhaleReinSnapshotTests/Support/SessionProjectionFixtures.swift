@@ -151,7 +151,7 @@ enum SessionProjectionFixtures {
             if !hasHostSnapshot && !inventoryLoaded { return true }
             return showingCached
         }()
-        if awaitingInitialSync { return .connecting }
+        if awaitingInitialSync { return .syncing }
         let inventory = inventoryLoaded ? agents : nil
         switch rawStatus {
         case .connected, .degraded:

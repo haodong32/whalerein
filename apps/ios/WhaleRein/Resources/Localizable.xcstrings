@@ -10023,6 +10023,22 @@
           }
         }
       }
+    },
+    "conversation.connection.syncing" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Syncing"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "同步中"
+          }
+        }
+      }
     }
   },
   "version" : "1.0"

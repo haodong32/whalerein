@@ -1619,6 +1619,52 @@ fn recent_workspaces_table() {
 }
 
 #[test]
+fn disabled_agents_are_not_create_targets_or_project_variants() {
+    use crate::app_state::snapshot::AgentAvailability;
+
+    let mut retired = agent_with("retired", false, 0);
+    retired.availability = AgentAvailability::Disabled;
+    let active = agent_with("active", true, 0);
+    let other = agent_with("other", true, 0);
+    let agents = [retired.clone(), active, other];
+
+    let seed = resolve_create_seed(Some(("retired", "/work/retired")), &agents, None);
+    assert_eq!(
+        seed.agent_id, None,
+        "a remembered Agent that is disabled must not seed a create request"
+    );
+
+    let workspaces = [
+        section_workspace("/work/retired", "retired"),
+        section_workspace("/work/active", "active"),
+        section_workspace("/work/other", "other"),
+    ];
+    let variants = project_recent_workspaces(&workspaces, &agents);
+    assert_eq!(
+        variants
+            .iter()
+            .map(|variant| variant.agent_id.as_deref())
+            .collect::<Vec<_>>(),
+        vec![None, Some("active"), Some("other")],
+        "only enabled Agents get a recent-workspace ordering"
+    );
+
+    let sections = project_project_sections(&workspaces, &agents, true, None);
+    assert!(
+        sections.iter().all(|section| section.id != "retired"),
+        "a disabled Agent must not own a project section"
+    );
+    assert_eq!(
+        sections
+            .iter()
+            .flat_map(|section| section.projects.iter())
+            .count(),
+        3,
+        "workspaces belonging only to a disabled Agent remain reachable under Other"
+    );
+}
+
+#[test]
 fn connection_presentation_table() {
     use crate::app_state::snapshot::HostConnectionState as State;
     use crate::app_state::snapshot::SessionConnectionPresentation as Badge;
@@ -1635,7 +1681,7 @@ fn connection_presentation_table() {
     );
 
     // Cloud directory says online, but the monitor has not opened a connection
-    // and no live inventory exists yet: show the initial sync.
+    // and no live inventory exists yet: the link is up, the page is syncing.
     assert_eq!(
         session_connection_presentation(
             Some(&host_row(State::NeverOpened, None, true)),
@@ -1644,7 +1690,7 @@ fn connection_presentation_table() {
             false,
             &[],
         ),
-        Badge::Connecting
+        Badge::Syncing
     );
 
     // The same Host with a live inventory reports the online Agent count.
@@ -1661,7 +1707,7 @@ fn connection_presentation_table() {
         }
     );
 
-    // Cached rows are never a live inventory: keep connecting instead of
+    // Cached rows are never a live inventory: keep syncing instead of
     // claiming "Online".
     assert_eq!(
         session_connection_presentation(
@@ -1671,7 +1717,7 @@ fn connection_presentation_table() {
             false,
             std::slice::from_ref(&online),
         ),
-        Badge::Connecting
+        Badge::Syncing
     );
 
     // A failed refresh over cached rows keeps the Host report, never "0 Agents".

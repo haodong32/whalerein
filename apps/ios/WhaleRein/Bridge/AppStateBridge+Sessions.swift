@@ -128,6 +128,11 @@ extension AppStateBridge {
     var sessionRows: [SessionRow] { sessionList?.rows ?? [] }
     var sessionWorkspaces: [WorkspaceSummaryView] { sessionList?.workspaces ?? [] }
     var sessionAgents: [SessionListAgentSummary] { sessionList?.agents ?? [] }
+    /// Agent rows safe to render for a Host in the current selection chrome.
+    func sessionAgents(forHost hostId: String) -> [SessionListAgentSummary] {
+        guard !hostId.isEmpty, sessionHostId == hostId else { return [] }
+        return sessionAgents
+    }
     var isMultiAgent: Bool { sessionList?.isMultiAgent ?? false }
     var agentFilter: String? { sessionList?.agentFilter }
     var cwdFilter: String? { sessionList?.cwdFilter }

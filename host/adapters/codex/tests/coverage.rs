@@ -2190,6 +2190,127 @@ async fn native_server_request_resolved_emits_real_approval_and_question_native_
     );
 }
 
+#[tokio::test]
+async fn pending_native_confirmation_is_projected_into_session_summaries() {
+    let directory = tempfile::tempdir().unwrap();
+    let (store, server, _adapter, connection) = external_harness(directory.path()).await;
+    let thread = store.seed_thread("/tmp/project", "seed").await;
+
+    let approval = server
+        .request_approval(&thread, "turn-1", "item-1", None)
+        .await;
+    wait_for_approvals(&connection, None, 1).await;
+    let page = connection.list_sessions(None).await.unwrap();
+    let summary = page
+        .sessions
+        .iter()
+        .find(|summary| summary.native_id.0 == thread)
+        .expect("pending approval thread is listed");
+    assert!(
+        summary.needs_confirmation,
+        "an unresolved command approval must keep the inventory summary awaiting confirmation"
+    );
+
+    server.resolve_pending_request(approval.id).await;
+    for _ in 0..300 {
+        if connection.approvals(None).await.unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(connection.approvals(None).await.unwrap().is_empty());
+    let page = connection.list_sessions(None).await.unwrap();
+    let summary = page
+        .sessions
+        .iter()
+        .find(|summary| summary.native_id.0 == thread)
+        .expect("resolved approval thread is still listed");
+    assert!(
+        !summary.needs_confirmation,
+        "a resolved approval must clear the inventory summary"
+    );
+
+    let question = server
+        .request_user_input(&thread, "turn-1", "item-2", "q1", false)
+        .await;
+    wait_for_questions(&connection, None, 1).await;
+    let page = connection.list_sessions(None).await.unwrap();
+    let summary = page
+        .sessions
+        .iter()
+        .find(|summary| summary.native_id.0 == thread)
+        .expect("pending question thread is listed");
+    assert!(
+        summary.needs_confirmation,
+        "an unresolved native question must keep the inventory summary awaiting confirmation"
+    );
+    server.resolve_pending_request(question.id).await;
+}
+
+#[tokio::test]
+async fn idle_inventory_reconciles_a_stale_cached_active_turn() {
+    use std::sync::atomic::Ordering;
+
+    let directory = tempfile::tempdir().unwrap();
+    let (store, _server, _adapter, connection) = external_harness(directory.path()).await;
+    store.auto_complete.store(false, Ordering::SeqCst);
+    let thread = store.seed_thread("/tmp/project", "seed").await;
+    let target = session(&thread);
+
+    let first = connection
+        .execute(NativeCommand::Send {
+            request_id: "first".into(),
+            session: target.clone(),
+            input: TurnInput::Text("first".into()),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(first, ExecutionOutcome::Confirmed(_)), "{first:?}");
+
+    // The turn ended natively without this connection observing its
+    // completion notification. The next authoritative inventory reports the
+    // thread idle; the cached active-turn id must not outlive that evidence.
+    {
+        let mut threads = store.threads.lock().await;
+        let entry = threads
+            .iter_mut()
+            .find(|entry| entry.id == thread)
+            .expect("seeded thread");
+        entry.active_turn = None;
+        entry.status = "idle".into();
+    }
+    let page = connection.list_sessions(None).await.unwrap();
+    let listed = page
+        .sessions
+        .iter()
+        .find(|summary| summary.native_id.0 == thread)
+        .expect("seeded thread is listed");
+    assert!(!listed.running, "inventory reports the thread idle");
+
+    let second = connection
+        .execute(NativeCommand::Send {
+            request_id: "second".into(),
+            session: target,
+            input: TurnInput::Text("second".into()),
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(second, ExecutionOutcome::Confirmed(_)),
+        "an idle native thread must accept a new turn instead of a stale Busy: {second:?}"
+    );
+    assert_eq!(
+        store
+            .log_entries()
+            .await
+            .iter()
+            .filter(|entry| *entry == "turn/start")
+            .count(),
+        2,
+        "the second turn must be dispatched after idle inventory reconciliation"
+    );
+}
+
 /// `Interests` selects which session-scoped event classes a direct embedder
 /// receives. `watch` used to ignore the parameter and forward every event to
 /// every watcher, so a conversation-only watcher received native approvals and

@@ -52,8 +52,14 @@ describe('hub-01-settings', () => {
     {
       state: 'cloud-sign-in-error',
       scenario: 'sign-in-error',
-      wait: async (p) =>
-        expect(p.getByRole('button', { name: 'Sign in with browser' })).toBeVisible()
+      wait: async (p) => {
+        const signIn = p.getByRole('button', { name: 'Sign in with browser' });
+        await expect(signIn).toBeVisible();
+        // This baseline must depict the provider failure, not merely the
+        // signed-out button before sign-in has been attempted.
+        await signIn.click();
+        await expect(p.getByText('Sign-in timed out. Try again.')).toBeVisible();
+      }
     },
     {
       state: 'cloud-session-expired',

@@ -15,9 +15,7 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::WebSocketStream;
-use tokio_tungstenite::{
-    connect_async_tls_with_config, connect_async_with_config, Connector, MaybeTlsStream,
-};
+use tokio_tungstenite::{client_async_tls_with_config, Connector, MaybeTlsStream};
 use url::Url;
 use whalerein_endpoint::EndpointError;
 use whalerein_proto::{
@@ -47,8 +45,10 @@ pub const WS_SUBPROTOCOL: &str = "whalerein.v1";
 pub(super) const HOST_ONLINE_HEADER: &str = "x-whalerein-host-online";
 
 /// Bounded pong deadline after a platform connectivity change (`network_restored`)
-/// probes a live WebSocket for a half-open TCP drop.
-pub(super) const CONNECTIVITY_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+/// probes a live WebSocket for a half-open TCP drop. Staging round trips are
+/// about 250-300ms, so 1.5s covers several RTTs of jitter while letting a dead
+/// socket switch to the reconnect path promptly.
+pub(super) const CONNECTIVITY_PROBE_TIMEOUT: Duration = Duration::from_millis(1_500);
 
 /// A hard-disconnected device must be observable promptly; the connection
 /// sends a protocol ping on this cadence so a dead peer is detected without
@@ -92,6 +92,11 @@ pub const BACKOFF_CAP: Duration = Duration::from_secs(30);
 /// Upper bound for the TCP + TLS + WebSocket upgrade handshake.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// RFC 8305 stagger between address attempts: after this delay the next
+/// address family starts connecting even if the previous attempt is still
+/// pending, so a black-holed IPv6 address cannot stall an IPv4-reachable peer.
+pub(super) const CONNECTION_ATTEMPT_DELAY: Duration = Duration::from_millis(250);
+
 /// A connection must stay usable this long before it resets reconnect backoff.
 /// A peer that accepts and immediately closes (1012/4408/EOF) keeps escalating
 /// instead of being retried at the base delay forever.
@@ -108,7 +113,7 @@ pub(super) const REQUEST_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const HEARTBEAT_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Connection settings for the Device WebSocket transport.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct WsSettings {
     /// Absolute `ws://` or `wss://` endpoint including [`whalerein_endpoint::WS_PATH`].
     pub endpoint: Url,
@@ -121,6 +126,10 @@ pub struct WsSettings {
     /// expires. Without it the connection is re-established after a 4401 close.
     pub reauth_interval: Option<Duration>,
     pub(crate) budget: TransportBudget,
+    /// Shared TLS configuration supplied by `Core`. Reusing it keeps the
+    /// rustls in-memory session cache alive across reconnects, so a redial can
+    /// resume the previous TLS 1.3 session instead of a full handshake.
+    pub(crate) tls: Option<Arc<rustls::ClientConfig>>,
 }
 
 impl WsSettings {
@@ -160,6 +169,7 @@ impl WsSettings {
             ping_interval: DEFAULT_PING_INTERVAL,
             reauth_interval: Some(DEFAULT_REAUTH_INTERVAL),
             budget: TransportBudget::default(),
+            tls: None,
         })
     }
 
@@ -189,6 +199,7 @@ impl WsSettings {
             ping_interval: DEFAULT_PING_INTERVAL,
             reauth_interval: Some(DEFAULT_REAUTH_INTERVAL),
             budget: TransportBudget::default(),
+            tls: None,
         })
     }
 
@@ -207,16 +218,26 @@ impl WsSettings {
         self
     }
 
+    pub(crate) fn with_client_config(mut self, tls: Arc<rustls::ClientConfig>) -> Self {
+        self.tls = Some(tls);
+        self
+    }
+
     pub(super) fn client_config(&self) -> Result<Arc<rustls::ClientConfig>, AccessError> {
-        crate::access::tls::client_config(
-            self.ca_pem.as_deref(),
-            self.platform_roots.as_deref(),
-            &[],
+        self.tls.clone().map_or_else(
+            || {
+                crate::access::tls::client_config(
+                    self.ca_pem.as_deref(),
+                    self.platform_roots.as_deref(),
+                    &[],
+                )
+            },
+            Ok,
         )
     }
 
     /// True when the endpoint requires TLS.
-    pub(super) fn secure(&self) -> bool {
+    pub(crate) fn secure(&self) -> bool {
         self.endpoint.scheme() == "wss"
     }
 }
@@ -1721,26 +1742,55 @@ impl DeviceWsClient {
         // Bound the whole upgrade so a hung TCP connect or TLS handshake turns
         // into a retryable error instead of an indefinitely pending future.
         let handshake = async {
-            if self.settings.secure() {
+            let host = self
+                .settings
+                .endpoint
+                .host_str()
+                .ok_or_else(|| AccessError::protocol("WebSocket URL has no host"))?;
+            let port = self
+                .settings
+                .endpoint
+                .port_or_known_default()
+                .ok_or_else(|| AccessError::protocol("WebSocket URL has no port"))?;
+            let addresses: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
+                .await
+                .map_err(|_| AccessError::transport("WebSocket DNS resolution failed"))?
+                .collect();
+            if addresses.is_empty() {
+                return Err(AccessError::transport(
+                    "WebSocket endpoint resolved to no addresses",
+                ));
+            }
+            let tcp = race_connects(
+                happy_eyeballs_addresses(addresses),
+                CONNECTION_ATTEMPT_DELAY,
+                tokio::net::TcpStream::connect,
+            )
+            .await
+            .map_err(|_| AccessError::transport("WebSocket TCP connect failed"))?;
+            tcp.set_nodelay(true)
+                .map_err(|_| AccessError::transport("WebSocket TCP setup failed"))?;
+            self.diagnostics.record_ws_family(match tcp.peer_addr() {
+                Ok(address) if address.is_ipv6() => "v6",
+                Ok(_) => "v4",
+                Err(_) => "unknown",
+            });
+            let connector = if self.settings.secure() {
                 let tls = self
                     .tls
                     .get_or_try_init(|| async { self.settings.client_config() })
                     .await?
                     .clone();
-                let connector = Connector::Rustls(tls);
-                let (socket, response) =
-                    connect_async_tls_with_config(request, Some(config), true, Some(connector))
-                        .await
-                        .map_err(|error| handshake_error(&error))?;
-                verify_subprotocol(&response)?;
-                Ok((socket, parse_host_online_header(&response)))
+                Connector::Rustls(tls)
             } else {
-                let (socket, response) = connect_async_with_config(request, Some(config), true)
+                Connector::Plain
+            };
+            let (socket, response) =
+                client_async_tls_with_config(request, tcp, Some(config), Some(connector))
                     .await
                     .map_err(|error| handshake_error(&error))?;
-                verify_subprotocol(&response)?;
-                Ok((socket, parse_host_online_header(&response)))
-            }
+            verify_subprotocol(&response)?;
+            Ok((socket, parse_host_online_header(&response)))
         };
         match tokio::time::timeout(CONNECT_TIMEOUT, handshake).await {
             Ok(result) => result,
@@ -1762,6 +1812,75 @@ pub(super) fn parse_host_online_header<T>(
         Some("0") => Some(false),
         _ => None,
     }
+}
+
+/// Order resolved addresses per RFC 8305: keep the resolver's preferred family
+/// first and alternate families so a dual-stack peer is reachable even when one
+/// family is black-holed.
+pub(super) fn happy_eyeballs_addresses(
+    addresses: Vec<std::net::SocketAddr>,
+) -> Vec<std::net::SocketAddr> {
+    let preferred_v6 = addresses.first().is_some_and(std::net::SocketAddr::is_ipv6);
+    let (v6, v4): (Vec<_>, Vec<_>) = addresses
+        .into_iter()
+        .partition(std::net::SocketAddr::is_ipv6);
+    let (first, second) = if preferred_v6 { (v6, v4) } else { (v4, v6) };
+    let mut ordered = Vec::with_capacity(first.len() + second.len());
+    let mut first = first.into_iter();
+    let mut second = second.into_iter();
+    loop {
+        let mut pushed = false;
+        if let Some(address) = first.next() {
+            ordered.push(address);
+            pushed = true;
+        }
+        if let Some(address) = second.next() {
+            ordered.push(address);
+            pushed = true;
+        }
+        if !pushed {
+            break;
+        }
+    }
+    ordered
+}
+
+/// Race one connection attempt per address, starting each after a staggered
+/// delay and cancelling the rest as soon as one succeeds.
+///
+/// `connect` is a parameter so tests can prove the stagger without depending on
+/// real network topology.
+pub(super) async fn race_connects<T, F, Fut>(
+    addresses: Vec<std::net::SocketAddr>,
+    attempt_delay: Duration,
+    connect: F,
+) -> std::io::Result<T>
+where
+    F: Fn(std::net::SocketAddr) -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<T>>,
+{
+    use futures_util::StreamExt;
+
+    let connect = &connect;
+    let mut attempts = futures_util::stream::FuturesUnordered::new();
+    for (index, address) in addresses.into_iter().enumerate() {
+        attempts.push(async move {
+            if index > 0 {
+                tokio::time::sleep(attempt_delay.saturating_mul(index as u32)).await;
+            }
+            connect(address).await
+        });
+    }
+    let mut last_error = None;
+    while let Some(result) = attempts.next().await {
+        match result {
+            Ok(value) => return Ok(value),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, "no addresses to connect")
+    }))
 }
 
 /// Bounded socket write. A peer that stops reading must not freeze the read

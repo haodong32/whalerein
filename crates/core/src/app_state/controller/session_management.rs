@@ -5,6 +5,31 @@ use crate::app_state::stores::op_fence::OpToken;
 use super::*;
 
 impl AppController {
+    /// Persist the newest fenced in-memory model for one session.
+    ///
+    /// The fenced projection is the source of truth. Reading it again under
+    /// the persistence lock means an older accepted read that finishes after a
+    /// newer selection can only write the newer model, never overwrite it.
+    async fn persist_latest_session_model(&self, host_id: &str, session_id: &str) {
+        if host_id.is_empty() || session_id.is_empty() {
+            return;
+        }
+        let _persist = self.shared.session_model_persist.lock().await;
+        let latest = {
+            let state = self.shared.state.lock().expect("app state");
+            state
+                .session_management
+                .cached_session_model(host_id, session_id)
+        };
+        if let Some(model) = latest {
+            let _ = self
+                .shared
+                .backend
+                .save_session_model(host_id, session_id, &model)
+                .await;
+        }
+    }
+
     /// Resolve the authoritative persisted `(host, session) -> Agent` mapping.
     ///
     /// The backend reports an explicit [`CachedAgentLookup`]: `Found` is an
@@ -251,16 +276,18 @@ impl AppController {
             }
         }
         if let Ok(model) = model_result {
-            let _ = self
+            let applied = self
                 .shared
-                .backend
-                .save_session_model(&session.host_id, &session.session_id, &model)
-                .await;
-            self.shared.commit(&token, |state| {
-                state
-                    .session_management
-                    .apply_session_model(model_generation, model)
-            });
+                .commit(&token, |state| {
+                    state
+                        .session_management
+                        .apply_session_model(model_generation, model)
+                })
+                .unwrap_or(false);
+            if applied {
+                self.persist_latest_session_model(&session.host_id, &session.session_id)
+                    .await;
+            }
         }
         Ok(())
     }
@@ -330,22 +357,24 @@ impl AppController {
         }
         match self.shared.backend.read_session_model(&session.key()).await {
             Ok(model) => {
-                let _ = self
+                let applied = self
                     .shared
-                    .backend
-                    .save_session_model(&session.host_id, &session.session_id, &model)
-                    .await;
-                self.shared.commit(&token, |state| {
-                    if active {
-                        state
-                            .session_management
-                            .apply_session_model(generation, model)
-                    } else {
-                        state
-                            .session_management
-                            .apply_inspection_session_model(generation, model)
-                    }
-                });
+                    .commit(&token, |state| {
+                        if active {
+                            state
+                                .session_management
+                                .apply_session_model(generation, model)
+                        } else {
+                            state
+                                .session_management
+                                .apply_inspection_session_model(generation, model)
+                        }
+                    })
+                    .unwrap_or(false);
+                if applied {
+                    self.persist_latest_session_model(&session.host_id, &session.session_id)
+                        .await;
+                }
                 Ok(())
             }
             Err(error) => {
@@ -717,7 +746,7 @@ impl AppController {
                     .as_ref()
                     .and_then(|receipt| receipt.selected.as_ref())
                     .is_some();
-                let Some((model_generation, persisted_model)) = self
+                let Some((model_generation, _)) = self
                     .shared
                     .commit(&token, |state| {
                         let model_generation = if active {
@@ -738,34 +767,34 @@ impl AppController {
                 else {
                     return Ok(());
                 };
-                if let Some(model) = persisted_model {
-                    let _ = self
-                        .shared
-                        .backend
-                        .save_session_model(&session.host_id, &session.session_id, &model)
-                        .await;
-                }
+                self.persist_latest_session_model(&session.host_id, &session.session_id)
+                    .await;
                 // Only fall back to a remote read-back when the receipt did not
                 // include the confirmed choice.
                 if !has_selected {
                     if let Ok(model) = self.shared.backend.read_session_model(&session.key()).await
                     {
-                        let _ = self
+                        let applied = self
                             .shared
-                            .backend
-                            .save_session_model(&session.host_id, &session.session_id, &model)
+                            .commit(&token, |state| {
+                                if active {
+                                    state
+                                        .session_management
+                                        .apply_session_model(model_generation, model)
+                                } else {
+                                    state
+                                        .session_management
+                                        .apply_inspection_session_model(model_generation, model)
+                                }
+                            })
+                            .unwrap_or(false);
+                        if applied {
+                            self.persist_latest_session_model(
+                                &session.host_id,
+                                &session.session_id,
+                            )
                             .await;
-                        self.shared.commit(&token, |state| {
-                            if active {
-                                state
-                                    .session_management
-                                    .apply_session_model(model_generation, model)
-                            } else {
-                                state
-                                    .session_management
-                                    .apply_inspection_session_model(model_generation, model)
-                            }
-                        });
+                        }
                     }
                 }
                 Ok(())

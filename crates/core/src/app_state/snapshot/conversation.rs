@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{AppDeliveryChoice, LoadStatus, SessionRef};
+use super::{AppDeliveryChoice, LoadStatus, SessionConnectionPresentation, SessionRef};
 use crate::app_state::error::AppError;
 
 // ---------------------------------------------------------------------------
@@ -584,6 +584,10 @@ pub struct ConversationSnapshot {
     pub error: Option<AppError>,
     /// Reachability of the Host and Agent owning this conversation.
     pub availability: ConversationAvailability,
+    /// Unified connection presentation for the conversation page: the shared
+    /// transport state plus this page's own alignment progress (`Syncing`).
+    #[serde(default)]
+    pub connection_presentation: SessionConnectionPresentation,
     /// Display name of the owning Agent, when known.
     pub agent_name: Option<String>,
     /// Product presentation key of the owning Agent (`codex`, `dsh`, ...).

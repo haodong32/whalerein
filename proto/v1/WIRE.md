@@ -1176,7 +1176,13 @@ Host identity keys and the proof, and creates the enrollment with `operation_id`
 from `precondition` and `current_credential_operation_id` from the recovery
 `operation_id`, starting at credential generation 1. The recovery operation row
 and replay fencing use the fresh operation id; the same authorization returns a
-credential-free receipt and never a second credential. A disabled or differently
+credential-free receipt and never a second credential. That `200` receipt carries
+the additive `credentialIssued` boolean (true only when this response delivered
+the credential) and `operationId`; a replay has `credentialIssued: false` with an
+empty credential placeholder. Clients should report a replay as already
+delivered and request a new credential recovery authorization rather than as a
+malformed success response. The fields are additive and older clients may ignore
+them. A disabled or differently
 bound local enrollment is refused instead of overwritten. Same-node recovery
 keeps its existing enrollment; an empty `precondition` is ignored, while a
 non-empty one that names another original operation or Host key pair is refused

@@ -1509,6 +1509,118 @@ struct AppRuntimeTests {
         }
     }
 
+    @Test("a late fork cannot dismiss a newly presented create sheet or steal navigation")
+    func lateForkAfterPresentingCreateSheetPreservesTheNewSurface() async throws {
+        let (runtime, dir) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        await runtime.launchRestore()
+        let bridge = try #require(runtime.bridge)
+        let hostId = try #require(bridge.shell?.hosts.first?.hostId)
+        let gate = ForgetGate()
+        bridge.dispatchInterceptor = { action, _ in
+            guard case .forkSessionAt = action else { return false }
+            await gate.wait()
+            return false
+        }
+        let flow = RootFlowPresentation(app: runtime)
+        let before = runtime.conversation?.sessionId
+        flow.startFork(hostId: hostId, sessionId: "session-a")
+        #expect(await waitUntil { gate.isWaiting })
+        flow.presentCreateSheet(hostId: hostId)
+        #expect(runtime.presentation.showsCreate)
+        #expect(
+            runtime.presentation.forkingSessionId == nil,
+            "opening another root sheet supersedes the fork's ownership of the surface"
+        )
+        gate.release()
+        #expect(await waitUntil { runtime.notice != nil })
+        #expect(runtime.presentation.showsCreate)
+        #expect(runtime.presentation.createHostId == hostId)
+        #expect(runtime.presentation.forkFailure == nil)
+        #expect(runtime.presentation.forkingSessionId == nil)
+        #expect(runtime.conversation?.sessionId == before)
+        if case let .sessionCreated(noticeHost, childId, _)? = runtime.notice {
+            #expect(noticeHost == hostId)
+            #expect(childId == "session-a-fork")
+        } else {
+            Issue.record("expected the confirmed late fork to become a session-created notice")
+        }
+    }
+
+    @Test("a late fork cannot dismiss Conversation Details or replace it with the child")
+    func lateForkAfterShowingDetailsPreservesTheManagementSheet() async throws {
+        let (runtime, dir) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        await runtime.launchRestore()
+        let bridge = try #require(runtime.bridge)
+        let hostId = try #require(bridge.shell?.hosts.first?.hostId)
+        let gate = ForgetGate()
+        bridge.dispatchInterceptor = { action, _ in
+            guard case .forkSessionAt = action else { return false }
+            await gate.wait()
+            return false
+        }
+        let flow = RootFlowPresentation(app: runtime)
+        let before = runtime.conversation?.sessionId
+        flow.startFork(hostId: hostId, sessionId: "session-a")
+        #expect(await waitUntil { gate.isWaiting })
+        flow.showDetails(hostId: hostId, sessionId: "session-b")
+        #expect(
+            runtime.presentation.forkingSessionId == nil,
+            "presenting Details dismisses the old fork progress surface"
+        )
+        gate.release()
+        #expect(await waitUntil { runtime.notice != nil })
+        if case let .details(detailsHost, detailsSession)? = runtime.presentation.management {
+            #expect(detailsHost == hostId)
+            #expect(detailsSession == "session-b")
+        } else {
+            Issue.record("the newly opened Details sheet was dismissed by the late fork")
+        }
+        #expect(runtime.presentation.forkFailure == nil)
+        #expect(runtime.conversation?.sessionId == before)
+        if case let .sessionCreated(_, childId, _)? = runtime.notice {
+            #expect(childId == "session-a-fork")
+        } else {
+            Issue.record("expected the confirmed late fork to become a session-created notice")
+        }
+    }
+
+    @Test("a late fork cannot navigate behind Settings after the user opens it")
+    func lateForkAfterOpeningSettingsKeepsTheRouteAndBecomesANotice() async throws {
+        let (runtime, dir) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        await runtime.launchRestore()
+        let bridge = try #require(runtime.bridge)
+        let hostId = try #require(bridge.shell?.hosts.first?.hostId)
+        let gate = ForgetGate()
+        bridge.dispatchInterceptor = { action, _ in
+            guard case .forkSessionAt = action else { return false }
+            await gate.wait()
+            return false
+        }
+        let flow = RootFlowPresentation(app: runtime)
+        let before = runtime.conversation?.sessionId
+        flow.startFork(hostId: hostId, sessionId: "session-a")
+        #expect(await waitUntil { gate.isWaiting })
+        flow.openSettings()
+        #expect(runtime.router.presented == .settings)
+        #expect(
+            runtime.presentation.forkingSessionId == nil,
+            "opening Settings supersedes the fork's presentation ownership"
+        )
+        gate.release()
+        #expect(await waitUntil { runtime.notice != nil })
+        #expect(runtime.router.presented == .settings)
+        #expect(runtime.presentation.forkFailure == nil)
+        #expect(runtime.conversation?.sessionId == before)
+        if case let .sessionCreated(_, childId, _)? = runtime.notice {
+            #expect(childId == "session-a-fork")
+        } else {
+            Issue.record("expected the confirmed late fork to become a session-created notice")
+        }
+    }
+
     @Test("a revoked shell snapshot drives the revoked root state")
     func revokedShellSnapshotDrivesRootState() async throws {
         let json = """

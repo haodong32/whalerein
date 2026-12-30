@@ -760,6 +760,7 @@ test('Pairing exposes verified FINISH for local owner approval', async (t) => {
   const request = page.getByRole('region', { name: 'Pairing request from New phone' });
   await expect(request).toContainText('Device-reported name');
   await expect(request).toContainText('AABBCCDDEEFF0011');
+  await expect(request).toBeInViewport();
   await request.getByRole('button', { name: 'Approve', exact: true }).click();
   await waitForCall(page, 'decide_pairing', { claimId: 'claim-1', approve: true });
   await expect(page.locator('main')).toHaveAttribute('data-phase', 'paired');
@@ -2352,6 +2353,21 @@ test('Enrollment accepts manual URL and token entry and validates pasted CA text
     hasCa: true
   });
   await expect(page.getByText('Self-hosted server connected', { exact: true })).toBeVisible();
+});
+
+test('The styled enrollment CA file control opens the certificate picker', async (t) => {
+  const page = await windowTest(t, { scenario: 'signed-out' });
+  await openEnrollDialog(page);
+  await page.getByRole('button', { name: /Custom CA certificate/ }).click();
+  const chooserPromise = page.waitForEvent('filechooser', { timeout: 2_000 });
+  await button(page, 'Choose a file').click();
+  const chooser = await chooserPromise;
+  await chooser.setFiles({
+    name: 'ca.pem',
+    mimeType: 'application/x-pem-file',
+    buffer: Buffer.from(CA_PEM)
+  });
+  await expect(page.getByText('Selected ca.pem')).toBeVisible();
 });
 
 test('Manual enrollment only reports an error once both fields are present', async (t) => {

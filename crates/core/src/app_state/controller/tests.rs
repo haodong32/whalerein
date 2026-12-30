@@ -8523,6 +8523,21 @@ async fn select_model_read_back_survives_a_passive_read_started_while_selecting(
         1,
         "confirming a receipt with a selected choice must not trigger a redundant read-back"
     );
+    let persisted = backend
+        .cached_session_models
+        .lock()
+        .expect("cached session models")
+        .get(&("host-a".to_owned(), "session-1".to_owned()))
+        .cloned()
+        .expect("the confirmed selection is persisted");
+    assert_eq!(
+        persisted
+            .next
+            .as_ref()
+            .and_then(|next| next.effort.as_deref()),
+        Some("high"),
+        "a stale passive model read must not overwrite the persisted confirmed selection"
+    );
 }
 
 #[tokio::test]
@@ -15332,6 +15347,65 @@ async fn resume_reattaches_the_paused_open_conversation() {
         timeline,
         "a resume reattach must not clear the timeline"
     );
+}
+
+#[tokio::test]
+async fn resume_reconnects_the_open_conversation_before_the_session_list_finishes() {
+    let mut backend = BarrierBackend::new();
+    backend.sessions = Some(cached_page("session-1", "/work"));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    backend.sessions_entered = Some(Arc::clone(&entered));
+    backend.sessions_release = Some(Arc::clone(&release));
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone() as Arc<dyn CoreBackend>);
+    let session = SessionRef::new("host-local", "session-1");
+    controller.update_state(|state| {
+        state.shell.apply(paired_host_shell("host-local"));
+        let token = state.session_list.begin_load("host-local");
+        state.session_list.apply_page(
+            token,
+            "host-local",
+            &cached_page("session-1", "/work"),
+            &std::collections::HashMap::new(),
+            &[],
+            false,
+        );
+        state.conversation.open(&session);
+        state.conversation.pause();
+    });
+
+    controller
+        .dispatch(AppAction::Resume)
+        .await
+        .expect("resume");
+
+    // The session list is now blocked inside its first page read. The open
+    // conversation must already have been handed to the backend instead of
+    // waiting for that read.
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .expect("the resume must still start the session list");
+    let reattached = tokio::time::timeout(Duration::from_secs(2), async {
+        while backend
+            .observe_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 0
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(
+        reattached.is_ok(),
+        "WatchSession must start while ListSessions is still in flight"
+    );
+
+    release.notify_waiters();
+    wait_until(&controller, |controller| {
+        !all(controller).session_list.rows.is_empty()
+    })
+    .await;
 }
 
 #[tokio::test]

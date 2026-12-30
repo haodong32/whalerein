@@ -20,15 +20,16 @@
 //!   records it. A still-pending identical intent is journaled as-is: the
 //!   revision is not bumped, so a late settlement still matches it.
 //! - [`AccountClient::flush_push_registration`] claims one process-wide in-flight
-//!   marker per `(instance, account scope, device, journal revision)` and skips
-//!   the round trip when an identical flush already owns it. A *newer* intent is
-//!   never queued behind an older round trip; it flushes concurrently and the
-//!   revision/settlement reconciliation above still makes it win.
+//!   owner per `(instance, account scope, device, journal revision)`. An
+//!   identical waiter joins that owner's settlement instead of returning an
+//!   interim pending snapshot. A *newer* intent is never queued behind an older
+//!   round trip; it flushes concurrently and the revision/settlement
+//!   reconciliation above still makes it win.
 //!
 //! Tokens never leave this module through a projection: [`PushRegistrationStatus`]
 //! carries presence booleans and a truncated fingerprint only.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -341,15 +342,16 @@ struct FlushKey {
     revision: u64,
 }
 
-/// Process-wide set of flush claims.
+/// Process-wide owner/waiter table for flush claims.
 ///
 /// The guard is a `std` mutex because the critical section only inserts or
 /// removes one key and never awaits: holding a `tokio` mutex across the whole
 /// network flush would serialize a newer intent behind an older round trip,
 /// which is exactly the foreground latency this coalescing must avoid.
-fn in_flight_flushes() -> &'static Mutex<HashSet<FlushKey>> {
-    static IN_FLIGHT: OnceLock<Mutex<HashSet<FlushKey>>> = OnceLock::new();
-    IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()))
+fn in_flight_flushes() -> &'static Mutex<HashMap<FlushKey, tokio::sync::watch::Sender<bool>>> {
+    static IN_FLIGHT: OnceLock<Mutex<HashMap<FlushKey, tokio::sync::watch::Sender<bool>>>> =
+        OnceLock::new();
+    IN_FLIGHT.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Releases one flush claim when the flushing scope ends (normally, on an early
@@ -358,10 +360,15 @@ struct FlushClaim(FlushKey);
 
 impl Drop for FlushClaim {
     fn drop(&mut self) {
-        let mut in_flight = in_flight_flushes()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        in_flight.remove(&self.0);
+        let removed = {
+            let mut in_flight = in_flight_flushes()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            in_flight.remove(&self.0)
+        };
+        if let Some(done) = removed {
+            done.send_replace(true);
+        }
     }
 }
 
@@ -758,10 +765,30 @@ impl AccountClient {
         let mut in_flight = in_flight_flushes()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !in_flight.insert(key.clone()) {
+        if in_flight.contains_key(&key) {
             return None;
         }
+        in_flight.insert(key.clone(), tokio::sync::watch::channel(false).0);
         Some(FlushClaim(key))
+    }
+
+    fn flush_waiter(
+        &self,
+        scope: &str,
+        device_id: &str,
+        revision: u64,
+    ) -> Option<tokio::sync::watch::Receiver<bool>> {
+        let key = FlushKey {
+            runtime_dir: self.instance.runtime_dir(),
+            scope: scope.to_owned(),
+            device_id: device_id.to_owned(),
+            revision,
+        };
+        in_flight_flushes()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&key)
+            .map(tokio::sync::watch::Sender::subscribe)
     }
 
     /// Reconcile every pending leg with the Cloud push gateway.
@@ -794,6 +821,9 @@ impl AccountClient {
         // returns the current projection; a different (newer) intent gets its
         // own claim and flushes concurrently instead of waiting here.
         let Some(_claim) = self.claim_flush(&scope, device_id, journal.revision) else {
+            if let Some(mut settled) = self.flush_waiter(&scope, device_id, journal.revision) {
+                let _ = settled.wait_for(|done| *done).await;
+            }
             return self.push_status();
         };
         let api = self.account_api()?;
@@ -1250,6 +1280,14 @@ mod tests {
         );
         assert!(left.is_ok(), "{left:?}");
         assert!(right.is_ok(), "{right:?}");
+        assert!(
+            left.unwrap().registration_ready,
+            "every identical concurrent caller observes the settled registration"
+        );
+        assert!(
+            right.unwrap().registration_ready,
+            "the coalesced caller must not be stranded on an interim pending status"
+        );
         assert_eq!(
             counter.load(Ordering::SeqCst),
             1,
@@ -1353,13 +1391,6 @@ mod tests {
                 })
             })
             .collect();
-        for duplicate in duplicates {
-            let status = duplicate.await.unwrap().unwrap();
-            assert!(
-                status.registration.is_some(),
-                "the duplicate still projects the retained registration"
-            );
-        }
         assert_eq!(
             requests.load(Ordering::SeqCst),
             1,
@@ -1374,6 +1405,20 @@ mod tests {
         release.notify_one();
         let status = first.await.unwrap().unwrap();
         assert!(status.registration_ready);
+        // Duplicate callers await the owner's settlement instead of returning
+        // an interim pending snapshot that a newer controller generation could
+        // strand. They all observe the same completed registration.
+        for duplicate in duplicates {
+            let status = duplicate.await.unwrap().unwrap();
+            assert!(
+                status.registration.is_some(),
+                "the duplicate still projects the retained registration"
+            );
+            assert!(
+                status.registration_ready,
+                "a coalesced duplicate must observe the settled registration"
+            );
+        }
         assert_eq!(requests.load(Ordering::SeqCst), 1);
     }
 

@@ -278,6 +278,82 @@ async fn monitor_publishes_attention_withdrawal_and_terminal_transitions() {
     assert_eq!(completed.phase, 4, "completed");
 }
 
+#[tokio::test]
+async fn fallback_monitor_does_not_mark_a_running_turn_idle_on_attempt_end() {
+    let (hub, router, _device, mut outbox) = fixture_with_outbox().await;
+    let registration = "reg-attempt-ended";
+    let adapter = attach_spec(&hub, shared_spec(registration).with_runtime_phase("idle")).await;
+    let targets = hub.alert_targets().expect("alert targets");
+    let target = targets[0].clone();
+
+    router.enable_session_alerts_with(fast_config(Duration::from_millis(50)));
+    wait_for_background_watch(&adapter, registration).await;
+
+    assert!(adapter.set_runtime_phase(registration, "running"));
+    assert_eq!(
+        adapter.emit(
+            registration,
+            crate::SourceEvent::RunPhaseChanged {
+                session: native(),
+                running: true,
+            },
+        ),
+        1
+    );
+    let running = next_alert(&mut outbox).await;
+    assert_eq!(running.phase, 1, "running");
+    let before = hub
+        .store()
+        .session_by_public(&target.authority, &target.session_public)
+        .expect("read session")
+        .expect("session row");
+    assert!(before.running);
+
+    // A settled native attempt is not the turn boundary. The fallback monitor
+    // must keep the session running until the adapter reports the turn phase.
+    assert!(
+        adapter.emit(
+            registration,
+            crate::SourceEvent::Live {
+                session: native(),
+                attempt: "attempt-step".into(),
+                update: crate::LiveUpdate::Ended {
+                    committed: true,
+                    committed_seq: Some(1),
+                },
+            },
+        ) >= 1
+    );
+    // SessionWithdrawn ends the watch after every preceding event has been
+    // consumed, giving the test a deterministic completion barrier.
+    for _ in 0..1000 {
+        adapter.emit(
+            registration,
+            crate::SourceEvent::SessionWithdrawn {
+                native_id: native(),
+            },
+        );
+        if adapter.watcher_count(registration) == 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(adapter.watcher_count(registration), 0);
+    let after = hub
+        .store()
+        .session_by_public(&target.authority, &target.session_public)
+        .expect("read session after attempt end")
+        .expect("session row after attempt end");
+    assert!(
+        after.running,
+        "an attempt-level Live Ended must not mark the running turn idle"
+    );
+    assert_eq!(
+        after.updated_at_unix_ms, before.updated_at_unix_ms,
+        "an attempt-level Live Ended must not advance the turn completion watermark"
+    );
+}
+
 /// A continuously running turn stops changing phase, so the monitor refreshes
 /// the announced `running` phase with a low-frequency keepalive on the existing
 /// tick. A keepalive is best effort and must never enter the retained-transition

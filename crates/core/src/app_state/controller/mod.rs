@@ -209,6 +209,9 @@ struct Shared {
     /// schedules. Op-fenced like every other load; never runs under the state
     /// lock.
     authority_refresh: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Serializes last-known session-model writes so an older accepted read
+    /// cannot land in storage after a newer selection or model read.
+    session_model_persist: tokio::sync::Mutex<()>,
     downloads: Mutex<HashMap<(SessionRef, String), Cancellation>>,
     /// Wakes `AttachmentTransfer` waiters on every transfer transition.
     attachment_changed: tokio::sync::Notify,
@@ -941,6 +944,7 @@ impl AppController {
                 bootstrap: Mutex::new(BootstrapRuntime::default()),
                 resume: Mutex::new(ResumeRuntime::default()),
                 authority_refresh: Mutex::new(None),
+                session_model_persist: tokio::sync::Mutex::new(()),
                 downloads: Mutex::new(HashMap::new()),
                 attachment_changed: tokio::sync::Notify::new(),
                 wait_task: Mutex::new(None),
@@ -969,6 +973,7 @@ impl AppController {
                 bootstrap: Mutex::new(BootstrapRuntime::default()),
                 resume: Mutex::new(ResumeRuntime::default()),
                 authority_refresh: Mutex::new(None),
+                session_model_persist: tokio::sync::Mutex::new(()),
                 downloads: Mutex::new(HashMap::new()),
                 attachment_changed: tokio::sync::Notify::new(),
                 wait_task: Mutex::new(None),

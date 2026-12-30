@@ -585,6 +585,15 @@ impl CloudEnrollment {
                 "Access enrollment response binding does not match".into(),
             ));
         }
+        if payload["credentialIssued"].as_bool() == Some(false) {
+            // Access delivers the secret exactly once. A retry of the same
+            // authorization gets a credential-free receipt; report what the
+            // operator must do next instead of calling that receipt malformed.
+            return Err(CloudError::Rejected(
+                "Access already delivered this credential; request a new credential recovery authorization"
+                    .into(),
+            ));
+        }
         let password = string_field(credential, "password")?;
         if credential["hostId"].as_str() != Some(host_id) {
             return Err(CloudError::Rejected(
@@ -1062,6 +1071,59 @@ mod tests {
             "credential WebSocket URL must be rejected: {error:?}"
         );
         assert!(!error.to_string().contains("fixture-password"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn credential_replay_is_reported_as_already_delivered_not_a_protocol_fault() {
+        let (client, listener, origin, identity) = fixture().await;
+        let server = tokio::spawn(async move {
+            let (request, socket) = receive(&listener).await;
+            assert_eq!(request.headers["authorization"], format!("Bearer {BEARER}"));
+            let mut authorization = authorization(&origin, &identity);
+            authorization["authorization"]["purpose"] = json!("host_credential_recovery");
+            respond(socket, "200 OK", &authorization).await;
+
+            let (request, socket) = receive(&listener).await;
+            assert_eq!(
+                request.line,
+                format!("POST /v1/enrollments/hosts/{HOST}/credential HTTP/1.1\r\n")
+            );
+            // The prior response was lost after Access committed the one-time
+            // credential. Its replay receipt deliberately carries no secret.
+            respond(
+                socket,
+                "200 OK",
+                &json!({
+                    "credential": {
+                        "hostId": HOST,
+                        "wsUrl": "",
+                        "username": "",
+                        "password": ""
+                    },
+                    "credentialIssued": false,
+                    "operationId": "operation-1",
+                    "state": "enrollment_ready",
+                    "revision": "1",
+                }),
+            )
+            .await;
+        });
+
+        let error = client
+            .enroll_with_bearer(BEARER, "workspace-1")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, CloudError::Rejected(_)),
+            "a receipt without a credential is a replay, not malformed protocol data: {error:?}"
+        );
+        let message = error.to_string();
+        assert!(message.contains("already delivered"), "{message}");
+        assert!(
+            message.contains("new credential recovery authorization"),
+            "{message}"
+        );
         server.await.unwrap();
     }
 
