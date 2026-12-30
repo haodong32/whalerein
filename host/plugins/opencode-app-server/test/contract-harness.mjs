@@ -4,7 +4,7 @@
  *
  * Boots the real `opencode-app-server` plugin attached to two workspaces in
  * one process, backed by an in-memory OpenCode v2 `ctx` that emits authentic
- * OpenCode v2 streaming, message, and permission lifecycle events.
+ * OpenCode v2 streaming, message, interrupt, and permission lifecycle events.
  */
 
 import { mkdir, realpath } from 'node:fs/promises'
@@ -67,131 +67,168 @@ beta.state.messages.set('ses_beta', [
 let eventSeq = 1
 const nextEventId = () => `ev_${eventSeq++}`
 let messageSeq = 10
+let permSeq = 1
 const pendingApprovals = new Map()
+const runningTurns = new Map()
 
-// Override alpha.ctx.session.prompt and permission.reply so prompts drive
-// realistic asynchronous OpenCode v2 event streams and tool approvals.
-alpha.ctx.session.prompt = async (call) => {
-  const sessionID = call?.sessionID
-  const list = alpha.state.messages.get(sessionID) ?? []
-  const userId = `msg_u${messageSeq++}`
-  const assistantId = `msg_a${messageSeq++}`
-  const now = 1_700_000_010_000 + messageSeq * 10
-  const text = call?.text ?? ''
-  list.push(userMessage(userId, text, { time: { created: now } }))
-  alpha.state.messages.set(sessionID, list)
+function wirePromptBehavior(fake, dir) {
+  fake.ctx.session.prompt = async (call) => {
+    const sessionID = call?.sessionID
+    const list = fake.state.messages.get(sessionID) ?? []
+    const userId = `msg_u${messageSeq++}`
+    const assistantId = `msg_a${messageSeq++}`
+    const now = 1_700_000_010_000 + messageSeq * 10
+    const text = call?.text ?? ''
+    list.push(userMessage(userId, text, { time: { created: now } }))
+    fake.state.messages.set(sessionID, list)
 
-  const requiresApproval = text.includes('运行命令')
-  setTimeout(() => {
-    alpha.pushEvent({
-      id: nextEventId(),
-      type: 'session.execution.started',
-      location: { directory: alphaDir },
-      data: { sessionID },
-    })
-    alpha.pushEvent({
-      id: nextEventId(),
-      type: 'session.inbox.delivered',
-      location: { directory: alphaDir },
-      data: { sessionID, inboxID: userId },
-    })
-
-    if (!requiresApproval) {
-      alpha.pushEvent({
+    const requiresApproval = text.includes('运行命令') || text.includes('运行危险命令')
+    const isLongRunning = text.includes('长任务')
+    setTimeout(() => {
+      fake.pushEvent({
         id: nextEventId(),
-        type: 'session.text.delta',
-        location: { directory: alphaDir },
-        data: { sessionID, assistantMessageID: assistantId, ordinal: 0, delta: '已收到，' },
+        type: 'session.execution.started',
+        location: { directory: dir },
+        data: { sessionID },
       })
-      setTimeout(() => {
-        alpha.pushEvent({
+      fake.pushEvent({
+        id: nextEventId(),
+        type: 'session.inbox.delivered',
+        location: { directory: dir },
+        data: { sessionID, inboxID: userId },
+      })
+
+      if (isLongRunning) {
+        runningTurns.set(sessionID, { fake, dir, assistantId, now, list })
+        fake.pushEvent({
           id: nextEventId(),
           type: 'session.text.delta',
-          location: { directory: alphaDir },
-          data: { sessionID, assistantMessageID: assistantId, ordinal: 0, delta: '一切正常。' },
+          location: { directory: dir },
+          data: { sessionID, assistantMessageID: assistantId, ordinal: 0, delta: '正在处理...' },
         })
-        list.push(assistantMessage(assistantId, {
-          text: '已收到，一切正常。',
-          time: { created: now + 20, completed: now + 40 },
-        }))
-        alpha.pushEvent({
-          id: nextEventId(),
-          type: 'session.step.ended',
-          location: { directory: alphaDir },
-          data: { sessionID, assistantMessageID: assistantId },
-        })
-        alpha.pushEvent({
-          id: nextEventId(),
-          type: 'session.execution.succeeded',
-          location: { directory: alphaDir },
-          data: { sessionID },
-        })
-      }, 25)
-      return
-    }
+        return
+      }
 
-    const permission = {
-      id: 'perm_cmd_1',
-      sessionID,
-      action: 'bash',
-      resources: ['ls -la'],
-      save: ['ls -la'],
-      metadata: { command: 'ls -la' },
-      source: { type: 'tool', id: 'call_bash_1', messageID: assistantId },
-    }
-    alpha.state.permissions.set(sessionID, [permission])
-    pendingApprovals.set(permission.id, { sessionID, assistantId, now, list })
-    alpha.pushEvent({
+      if (!requiresApproval) {
+        const chunks = text.includes('新建会话')
+          ? ['新会话', '已就绪']
+          : ['已收到，', '一切正常。']
+        fake.pushEvent({
+          id: nextEventId(),
+          type: 'session.text.delta',
+          location: { directory: dir },
+          data: { sessionID, assistantMessageID: assistantId, ordinal: 0, delta: chunks[0] },
+        })
+        setTimeout(() => {
+          fake.pushEvent({
+            id: nextEventId(),
+            type: 'session.text.delta',
+            location: { directory: dir },
+            data: { sessionID, assistantMessageID: assistantId, ordinal: 0, delta: chunks[1] },
+          })
+          list.push(assistantMessage(assistantId, {
+            text: chunks.join(''),
+            time: { created: now + 20, completed: now + 40 },
+          }))
+          fake.pushEvent({
+            id: nextEventId(),
+            type: 'session.step.ended',
+            location: { directory: dir },
+            data: { sessionID, assistantMessageID: assistantId },
+          })
+          fake.pushEvent({
+            id: nextEventId(),
+            type: 'session.execution.succeeded',
+            location: { directory: dir },
+            data: { sessionID },
+          })
+        }, 25)
+        return
+      }
+
+      const id = `perm_cmd_${permSeq++}`
+      const cmd = text.includes('危险') ? 'rm -rf /tmp/demo' : 'ls -la'
+      const permission = {
+        id,
+        sessionID,
+        action: 'bash',
+        resources: [cmd],
+        save: [cmd],
+        metadata: { command: cmd },
+        source: { type: 'tool', id: `call_${id}`, messageID: assistantId },
+      }
+      fake.state.permissions.set(sessionID, [permission])
+      pendingApprovals.set(permission.id, { fake, dir, sessionID, assistantId, now, list })
+      fake.pushEvent({
+        id: nextEventId(),
+        type: 'permission.asked',
+        location: { directory: dir },
+        data: permission,
+      })
+    }, 15)
+
+    return { id: userId, sessionID, time: { created: now }, type: 'user', payload: { text }, delivery: 'queue' }
+  }
+
+  fake.ctx.session.interrupt = async ({ sessionID }) => {
+    fake.state.interruptCalls.push(sessionID)
+    const active = runningTurns.get(sessionID)
+    if (!active) return
+    runningTurns.delete(sessionID)
+    setTimeout(() => {
+      active.fake.pushEvent({
+        id: nextEventId(),
+        type: 'session.execution.interrupted',
+        location: { directory: active.dir },
+        data: { sessionID },
+      })
+    }, 15)
+  }
+
+  fake.ctx.permission.reply = async (call) => {
+    const requestID = call?.requestID
+    fake.state.replyCalls.push(call)
+    const pending = pendingApprovals.get(requestID)
+    if (!pending) return
+    pendingApprovals.delete(requestID)
+    const { fake: owner, dir: ownerDir, sessionID, assistantId, now, list } = pending
+    owner.state.permissions.set(sessionID, [])
+    owner.pushEvent({
       id: nextEventId(),
-      type: 'permission.asked',
-      location: { directory: alphaDir },
-      data: permission,
+      type: 'permission.replied',
+      location: { directory: ownerDir },
+      data: { sessionID, requestID, reply: call?.decision ?? 'once' },
     })
-  }, 15)
-
-  return { id: userId, sessionID, time: { created: now }, type: 'user', payload: { text }, delivery: 'queue' }
+    setTimeout(() => {
+      const replyText = call?.decision === 'reject' ? '命令已取消' : '命令执行完成'
+      owner.pushEvent({
+        id: nextEventId(),
+        type: 'session.text.delta',
+        location: { directory: ownerDir },
+        data: { sessionID, assistantMessageID: assistantId, ordinal: 0, delta: replyText },
+      })
+      list.push(assistantMessage(assistantId, {
+        text: replyText,
+        time: { created: now + 50, completed: now + 80 },
+      }))
+      owner.pushEvent({
+        id: nextEventId(),
+        type: 'session.step.ended',
+        location: { directory: ownerDir },
+        data: { sessionID, assistantMessageID: assistantId },
+      })
+      owner.pushEvent({
+        id: nextEventId(),
+        type: 'session.execution.succeeded',
+        location: { directory: ownerDir },
+        data: { sessionID },
+      })
+    }, 20)
+  }
 }
 
-alpha.ctx.permission.reply = async (call) => {
-  const requestID = call?.requestID
-  alpha.state.replyCalls.push(call)
-  const pending = pendingApprovals.get(requestID)
-  if (!pending) return
-  pendingApprovals.delete(requestID)
-  const { sessionID, assistantId, now, list } = pending
-  alpha.state.permissions.set(sessionID, [])
-  alpha.pushEvent({
-    id: nextEventId(),
-    type: 'permission.replied',
-    location: { directory: alphaDir },
-    data: { sessionID, requestID, reply: call?.reply ?? 'once' },
-  })
-  setTimeout(() => {
-    const replyText = call?.reply === 'reject' ? '命令已取消' : '命令执行完成'
-    alpha.pushEvent({
-      id: nextEventId(),
-      type: 'session.text.delta',
-      location: { directory: alphaDir },
-      data: { sessionID, assistantMessageID: assistantId, ordinal: 0, delta: replyText },
-    })
-    list.push(assistantMessage(assistantId, {
-      text: replyText,
-      time: { created: now + 50, completed: now + 80 },
-    }))
-    alpha.pushEvent({
-      id: nextEventId(),
-      type: 'session.step.ended',
-      location: { directory: alphaDir },
-      data: { sessionID, assistantMessageID: assistantId },
-    })
-    alpha.pushEvent({
-      id: nextEventId(),
-      type: 'session.execution.succeeded',
-      location: { directory: alphaDir },
-      data: { sessionID },
-    })
-  }, 20)
-}
+wirePromptBehavior(alpha, alphaDir)
+wirePromptBehavior(beta, betaDir)
 
 const opts = {
   directory: runDir,

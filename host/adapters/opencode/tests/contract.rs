@@ -14,8 +14,9 @@ use std::time::Duration;
 
 use tokio::time::timeout;
 use whalerein_hub::{
-    AgentAdapter, Decision, ExecutionOutcome, HistoryBlock, HistoryCursor, HistoryMessage,
-    Interests, LiveUpdate, NativeCommand, NativeSessionId, SourceEvent, TurnInput,
+    ActivityEvent, AgentAdapter, CreateRequest, Decision, ExecutionOutcome, HistoryBlock,
+    HistoryCursor, HistoryMessage, Interests, LiveUpdate, NativeCommand, NativeSessionId,
+    SourceEvent, TurnInput,
 };
 use whalerein_hub_opencode::{config, OpencodeAdapter};
 
@@ -368,5 +369,307 @@ async fn real_opencode_plugin_satisfies_product_journeys_over_rust_adapter() {
     assert!(
         set_model.is_confirmed(),
         "expected Confirmed model switch, got {set_model:?}"
+    );
+
+    // Journey 5: Backward history pagination (scroll up) returns all 6
+    // messages across 3 pages with zero duplicates, gaps, or protocol errors.
+    let page1 = conn
+        .read_history(&session_id, None, 2)
+        .await
+        .expect("backward page 1");
+    assert!(!page1.complete);
+    let cut = page1.head_cursor.clone();
+    let cursor1 = page1.next_cursor.clone().expect("page 1 next_cursor");
+    let page2 = conn
+        .read_history_at(&session_id, Some(cursor1), cut.clone(), 2)
+        .await
+        .expect("backward page 2");
+    assert!(!page2.complete);
+    let cursor2 = page2.next_cursor.clone().expect("page 2 next_cursor");
+    let page3 = conn
+        .read_history_at(&session_id, Some(cursor2), cut, 2)
+        .await
+        .expect("backward page 3");
+    assert!(page3.complete);
+    assert!(page3.next_cursor.is_none());
+
+    let stitched: Vec<String> = page3
+        .messages
+        .iter()
+        .chain(page2.messages.iter())
+        .chain(page1.messages.iter())
+        .map(message_text)
+        .collect();
+    assert_eq!(
+        stitched,
+        vec![
+            "你好".to_string(),
+            "你好！有什么我可以帮你的吗？".to_string(),
+            "请回复".to_string(),
+            "已收到，一切正常。".to_string(),
+            "运行命令".to_string(),
+            "命令执行完成".to_string(),
+        ]
+    );
+
+    // Journey 6: Background activity stream + rejecting a tool approval.
+    let mut activity = conn
+        .watch_activity()
+        .await
+        .expect("open background activity watch");
+
+    let reject_send = conn
+        .execute(NativeCommand::Send {
+            request_id: "req_reject_1".into(),
+            session: session_id.clone(),
+            input: TurnInput::Text("运行危险命令".into()),
+        })
+        .await
+        .expect("send rejectable approval prompt");
+    assert!(reject_send.is_confirmed());
+
+    let reject_req = timeout(Duration::from_secs(5), async {
+        loop {
+            if let SourceEvent::ApprovalRequested(req) =
+                watch.events.recv().await.expect("watch channel open")
+            {
+                break req;
+            }
+        }
+    })
+    .await
+    .expect("second ApprovalRequested timed out");
+
+    let reject_outcome = conn
+        .resolve_approval(&reject_req, Decision::Reject)
+        .await
+        .expect("reject approval");
+    assert!(reject_outcome.is_confirmed());
+
+    let mut saw_reject_resolved = false;
+    let mut saw_reject_reply = false;
+    timeout(Duration::from_secs(5), async {
+        while !(saw_reject_resolved && saw_reject_reply) {
+            match watch.events.recv().await.expect("watch channel open") {
+                SourceEvent::ApprovalResolved { native_id }
+                    if native_id == reject_req.native_id =>
+                {
+                    saw_reject_resolved = true;
+                }
+                SourceEvent::HistoryBatch { messages, .. }
+                    if messages
+                        .iter()
+                        .any(|m| message_text(m).contains("命令已取消")) =>
+                {
+                    saw_reject_reply = true;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("post-rejection completion timed out");
+    assert!(conn
+        .approvals(Some(&session_id))
+        .await
+        .expect("approvals after reject")
+        .is_empty());
+
+    let mut saw_activity_started = false;
+    let mut saw_activity_attention = false;
+    let mut saw_activity_ended = false;
+    timeout(Duration::from_secs(5), async {
+        while !(saw_activity_started && saw_activity_attention && saw_activity_ended) {
+            match activity.recv().await.expect("activity channel open") {
+                ActivityEvent::RunPhaseChanged {
+                    session,
+                    running: true,
+                } if session == session_id => {
+                    saw_activity_started = true;
+                }
+                ActivityEvent::AttentionChanged { session } if session == session_id => {
+                    saw_activity_attention = true;
+                }
+                ActivityEvent::TurnEnded {
+                    session,
+                    committed: true,
+                } if session == session_id => {
+                    saw_activity_ended = true;
+                }
+                ActivityEvent::Gap { reason } => {
+                    panic!("unexpected activity Gap: {reason}")
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("background activity events timed out");
+
+    // Journey 7: Interrupting an active turn stops generation cleanly.
+    let long_send = conn
+        .execute(NativeCommand::Send {
+            request_id: "req_interrupt_1".into(),
+            session: session_id.clone(),
+            input: TurnInput::Text("长任务".into()),
+        })
+        .await
+        .expect("send long-running prompt");
+    assert!(long_send.is_confirmed());
+
+    timeout(Duration::from_secs(5), async {
+        loop {
+            match watch.events.recv().await.expect("watch channel open") {
+                SourceEvent::Live {
+                    update: LiveUpdate::Delta { text, .. },
+                    ..
+                } if text.contains("正在处理") => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("long-running delta timed out");
+
+    let interrupt_outcome = conn
+        .execute(NativeCommand::Interrupt {
+            session: session_id.clone(),
+            turn: None,
+        })
+        .await
+        .expect("interrupt active turn");
+    assert!(
+        interrupt_outcome.is_confirmed(),
+        "expected Confirmed interrupt outcome, got {interrupt_outcome:?}"
+    );
+
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if let SourceEvent::RunPhaseChanged { running: false, .. } =
+                watch.events.recv().await.expect("watch channel open")
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("interrupt idle transition timed out");
+
+    // Journey 8: Creating a brand-new session in workspace-beta routes to the
+    // second workspace, starts from an empty baseline, and streams cleanly.
+    let created = conn
+        .create_session(CreateRequest {
+            request_id: "req_create_beta_1".into(),
+            preferred_session: None,
+            cwd: Some(harness.beta_dir.clone()),
+            workspace: None,
+            preset: None,
+        })
+        .await
+        .expect("create session in workspace-beta");
+
+    let updated_sessions = conn
+        .list_sessions(None)
+        .await
+        .expect("list_sessions after create");
+    let created_summary = updated_sessions
+        .sessions
+        .iter()
+        .find(|s| s.native_id == created.native_id)
+        .expect("newly created session appears in inventory");
+    assert_eq!(
+        created_summary.cwd.as_deref(),
+        Some(harness.beta_dir.as_str())
+    );
+
+    let empty_history = conn
+        .read_history(&created.native_id, None, 50)
+        .await
+        .expect("read empty history on new session");
+    assert!(empty_history.messages.is_empty());
+
+    let mut new_watch = conn
+        .watch(
+            &created.native_id,
+            Interests {
+                conversation: true,
+                questions: true,
+                approvals: true,
+            },
+        )
+        .await
+        .expect("watch new session");
+
+    let new_opening_cursor = timeout(Duration::from_secs(3), async {
+        loop {
+            if let SourceEvent::HistoryBatch { cursor, .. } =
+                new_watch.events.recv().await.expect("new watch open")
+            {
+                break cursor;
+            }
+        }
+    })
+    .await
+    .expect("new session opening HistoryBatch timed out");
+
+    let first_send = conn
+        .execute(NativeCommand::Send {
+            request_id: "req_new_first_1".into(),
+            session: created.native_id.clone(),
+            input: TurnInput::Text("新建会话你好".into()),
+        })
+        .await
+        .expect("send first message on new session");
+    assert!(first_send.is_confirmed());
+
+    let mut new_streamed = String::new();
+    let mut new_head_cursor: Option<HistoryCursor> = None;
+    let mut new_settled = false;
+    let mut new_idle = false;
+    timeout(Duration::from_secs(5), async {
+        while !(new_settled && new_idle) {
+            match new_watch.events.recv().await.expect("new watch open") {
+                SourceEvent::Live {
+                    update: LiveUpdate::Delta { text, .. },
+                    ..
+                } => new_streamed.push_str(&text),
+                SourceEvent::HistoryBatch {
+                    messages, cursor, ..
+                } => {
+                    new_head_cursor = Some(cursor);
+                    if messages
+                        .iter()
+                        .any(|m| message_text(m).contains("新会话已就绪"))
+                    {
+                        new_settled = true;
+                    }
+                }
+                SourceEvent::RunPhaseChanged { running: false, .. } => {
+                    new_idle = true;
+                }
+                SourceEvent::HistoryReset { reason, .. } => {
+                    panic!("unexpected HistoryReset on new session: {reason}")
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("new session first turn timed out");
+
+    assert_eq!(new_streamed, "新会话已就绪");
+    let new_catchup = conn
+        .read_history_at(
+            &created.native_id,
+            Some(new_opening_cursor),
+            new_head_cursor,
+            50,
+        )
+        .await
+        .expect("incremental catch-up on new session from seq:0");
+    let new_texts: Vec<String> = new_catchup.messages.iter().map(message_text).collect();
+    assert_eq!(
+        new_texts,
+        vec!["新建会话你好".to_string(), "新会话已就绪".to_string()]
     );
 }
