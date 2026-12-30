@@ -103,7 +103,9 @@ function remoteRefText(reference) {
  *
  * Text, image and receipt parts pass through. The additive Host parts are
  * forwarded through a native shape instead of being dropped:
- * - `remote_ref` becomes the documented `@path` mention text.
+ * - `remote_ref` files are re-staged into DSH's own upload store so DSH Web
+ *   and mobile clients render them as native file attachment cards; directories
+ *   (or deployments without `fileUploads`) fall back to `@path` mention text.
  * - `staged_file` bytes are re-staged into DSH's own upload store and forwarded
  *   as its durable file receipt.
  */
@@ -111,7 +113,21 @@ async function nativePromptContent(content, { sessionId, fileUploads, signal }) 
   const native = []
   for (const part of content) {
     if (part.type === 'remote_ref') {
-      native.push({ type: 'text', text: remoteRefText(part) })
+      const mention = remoteRefText(part)
+      if (part.kind !== 'directory' && typeof fileUploads?.uploadStream === 'function') {
+        const info = await stat(part.path).catch(() => null)
+        if (info !== null && info.isFile()) {
+          const upload = await fileUploads.uploadStream({
+            sessionId,
+            data: createReadStream(part.path),
+            name: basename(part.path),
+            signal,
+          })
+          native.push({ type: 'file', receiptId: upload.receiptId })
+          continue
+        }
+      }
+      native.push({ type: 'text', text: mention })
       continue
     }
     if (part.type === 'staged_file') {

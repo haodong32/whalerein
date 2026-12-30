@@ -697,6 +697,7 @@ impl ConversationStore {
                     crate::app_state::stores::completion::recognized_inline_tokens(
                         draft,
                         &self.completion_catalog,
+                        self.completion.as_ref(),
                     )
                 })
                 .unwrap_or_default(),
@@ -1200,7 +1201,7 @@ impl ConversationStore {
     pub(crate) fn commit_completion(
         &mut self,
         item_id: &str,
-        host_name: &str,
+        _host_name: &str,
     ) -> Option<CompletionCommit> {
         let completion = self.completion.take()?;
         let item = completion
@@ -1220,16 +1221,8 @@ impl ConversationStore {
             Some(CompletionCommit::Instant { draft: next, .. }) => {
                 self.draft = projected_draft(next);
             }
-            Some(CompletionCommit::RemoteRef {
-                draft: next,
-                remote_ref,
-            }) => {
+            Some(CompletionCommit::RemoteRef { draft: next }) => {
                 self.draft = projected_draft(next);
-                let mut remote_ref = remote_ref.clone();
-                if remote_ref.host_name.is_empty() {
-                    remote_ref.host_name = host_name.to_owned();
-                }
-                merge_remote_refs(&mut self.draft_remote_refs, [remote_ref]);
             }
             None => {}
         }
@@ -7890,9 +7883,9 @@ mod tests {
             .expect("remote commit");
         assert!(matches!(commit, CompletionCommit::RemoteRef { .. }));
         let snapshot = store.snapshot();
-        assert_eq!(snapshot.draft.as_deref(), Some("look README.md "));
-        assert_eq!(snapshot.draft_remote_refs.len(), 1);
-        assert_eq!(snapshot.draft_remote_refs[0].host_name, "Host");
+        assert_eq!(snapshot.draft.as_deref(), Some("look @README.md "));
+        assert!(snapshot.draft_remote_refs.is_empty());
+        assert_eq!(snapshot.draft_inline_tokens.len(), 1);
         assert_eq!(
             store.commit_completion("missing", "Host"),
             None,

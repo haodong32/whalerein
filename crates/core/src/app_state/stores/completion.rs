@@ -13,8 +13,7 @@
 
 use crate::app_state::snapshot::{
     AppCompletionItem, AppCompletionItemKind, AppCompletionStatus, AppCompletionTrigger,
-    AppDraftInlineToken, AppDraftRemoteRef, ComposerCompletionSnapshot,
-    SessionConnectionPresentation,
+    AppDraftInlineToken, ComposerCompletionSnapshot, SessionConnectionPresentation,
 };
 
 /// One detected trigger token inside the draft.
@@ -35,11 +34,8 @@ pub(crate) enum CompletionCommit {
     Skill { draft: String, skill: String },
     /// Keep `/trigger ` ready for command arguments.
     CommandArgs { draft: String, trigger: String },
-    /// Replace `@query` and append one deduplicated remote reference.
-    RemoteRef {
-        draft: String,
-        remote_ref: AppDraftRemoteRef,
-    },
+    /// Replace `@query` with an inline `@path ` mention inside the draft text.
+    RemoteRef { draft: String },
     /// Clear the token and dispatch the zero-argument command immediately.
     Instant { draft: String, trigger: String },
 }
@@ -157,39 +153,105 @@ pub(crate) fn completion_status(
     }
 }
 
-/// Match recognized leading `/command` or `/skill` tokens in `draft` against
-/// the owning Agent's catalog so shells highlight only real commands/skills and
-/// never arbitrary paths like `/Users/foo`.
+/// Match recognized inline tokens in `draft`:
+/// - leading `/command` or `/skill` matched against the owning Agent's catalog
+///   (never arbitrary paths like `/Users/foo`);
+/// - completed `@path` / `@"path with space"` mentions preceded by start-of-text
+///   or whitespace (skipping an actively edited `@query` popup span).
 pub(crate) fn recognized_inline_tokens(
     draft: &str,
     catalog: &[AppCompletionItem],
+    active_completion: Option<&ComposerCompletionSnapshot>,
 ) -> Vec<AppDraftInlineToken> {
-    let Some(rest) = draft.strip_prefix('/') else {
-        return Vec::new();
-    };
-    let end_in_rest = rest.find(char::is_whitespace).unwrap_or(rest.len());
-    let name = &rest[..end_in_rest];
-    if name.is_empty() || name.contains('/') {
-        return Vec::new();
+    let mut tokens = Vec::new();
+    if let Some(rest) = draft.strip_prefix('/') {
+        let end_in_rest = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let name = &rest[..end_in_rest];
+        if !name.is_empty() && !name.contains('/') {
+            if let Some(matched) = catalog.iter().find(|item| {
+                matches!(
+                    item.kind,
+                    AppCompletionItemKind::Command | AppCompletionItemKind::Skill
+                ) && item
+                    .trigger_name
+                    .strip_prefix('/')
+                    .unwrap_or(&item.trigger_name)
+                    .eq_ignore_ascii_case(name)
+            }) {
+                let token = &draft[..1 + end_in_rest];
+                tokens.push(AppDraftInlineToken {
+                    start_utf16: 0,
+                    end_utf16: token.chars().map(char::len_utf16).sum::<usize>() as u32,
+                    kind: matched.kind,
+                });
+            }
+        }
     }
-    let Some(matched) = catalog.iter().find(|item| {
-        matches!(
-            item.kind,
-            AppCompletionItemKind::Command | AppCompletionItemKind::Skill
-        ) && item
-            .trigger_name
-            .strip_prefix('/')
-            .unwrap_or(&item.trigger_name)
-            .eq_ignore_ascii_case(name)
-    }) else {
-        return Vec::new();
-    };
-    let token = &draft[..1 + end_in_rest];
-    vec![AppDraftInlineToken {
-        start_utf16: 0,
-        end_utf16: token.chars().map(char::len_utf16).sum::<usize>() as u32,
-        kind: matched.kind,
-    }]
+
+    let bytes = draft.as_bytes();
+    let mut index = 0usize;
+    let mut utf16_offset = 0u32;
+    let mut prev_is_boundary = true;
+    while index < bytes.len() {
+        let ch = draft[index..].chars().next().expect("valid char boundary");
+        let ch_len = ch.len_utf8();
+        let ch_utf16 = ch.len_utf16() as u32;
+        if ch == '@' && prev_is_boundary {
+            let start_utf16 = utf16_offset;
+            let after_at = index + ch_len;
+            let (end_byte, is_dir) = if draft[after_at..].starts_with('"') {
+                if let Some(rel_close) = draft[after_at + 1..].find('"') {
+                    if rel_close > 0 {
+                        let inner = &draft[after_at + 1..after_at + 1 + rel_close];
+                        (after_at + 1 + rel_close + 1, inner.ends_with('/'))
+                    } else {
+                        (after_at, false)
+                    }
+                } else {
+                    (after_at, false)
+                }
+            } else {
+                let run_len = draft[after_at..]
+                    .find(char::is_whitespace)
+                    .unwrap_or(draft.len() - after_at);
+                let inner = &draft[after_at..after_at + run_len];
+                if !inner.is_empty() && !inner.contains('@') {
+                    (after_at + run_len, inner.ends_with('/'))
+                } else {
+                    (after_at, false)
+                }
+            };
+            if end_byte > after_at {
+                let token_slice = &draft[index..end_byte];
+                let token_utf16 = token_slice.chars().map(char::len_utf16).sum::<usize>() as u32;
+                let end_utf16 = start_utf16 + token_utf16;
+                let is_active_at = active_completion.is_some_and(|completion| {
+                    completion.trigger == AppCompletionTrigger::At
+                        && completion.replace_start_utf16 == start_utf16
+                });
+                if !is_active_at {
+                    tokens.push(AppDraftInlineToken {
+                        start_utf16,
+                        end_utf16,
+                        kind: if is_dir {
+                            AppCompletionItemKind::RemoteDirectory
+                        } else {
+                            AppCompletionItemKind::RemoteFile
+                        },
+                    });
+                }
+                index = end_byte;
+                utf16_offset = end_utf16;
+                prev_is_boundary = false;
+                continue;
+            }
+        }
+        prev_is_boundary = ch.is_whitespace();
+        index += ch_len;
+        utf16_offset += ch_utf16;
+    }
+
+    tokens
 }
 
 /// Filter `/` catalog items by the typed query.
@@ -279,39 +341,32 @@ pub(crate) fn commit_item(
             ) {
                 return None;
             }
-            let leaf = crate::app_state::snapshot::path_leaf(path);
-            if leaf.is_empty() {
+            let base = if !item.subtitle.trim().is_empty() {
+                item.subtitle.trim().to_owned()
+            } else {
+                crate::app_state::snapshot::path_leaf(path)
+            };
+            if base.is_empty() {
                 return None;
             }
-            let replacement = format!("{leaf} ");
+            let display =
+                if item.kind == AppCompletionItemKind::RemoteDirectory && !base.ends_with('/') {
+                    format!("{base}/")
+                } else {
+                    base.to_owned()
+                };
+            let replacement = if display.chars().any(char::is_whitespace) {
+                format!("@\"{display}\" ")
+            } else {
+                format!("@{display} ")
+            };
             let draft = replace_utf16(
                 draft,
                 completion.replace_start_utf16,
                 completion.replace_end_utf16,
                 &replacement,
             )?;
-            let kind = match item.kind {
-                AppCompletionItemKind::RemoteDirectory => {
-                    crate::app_state::snapshot::AppRemoteEntryKind::Directory
-                }
-                _ => {
-                    if item.subtitle.starts_with("image") {
-                        crate::app_state::snapshot::AppRemoteEntryKind::Image
-                    } else {
-                        crate::app_state::snapshot::AppRemoteEntryKind::File
-                    }
-                }
-            };
-            Some(CompletionCommit::RemoteRef {
-                draft,
-                remote_ref: AppDraftRemoteRef {
-                    id: format!("remote-ref-{}", item.id),
-                    host_name: String::new(),
-                    display_path: item.subtitle.clone(),
-                    full_path: path.to_owned(),
-                    kind,
-                },
-            })
+            Some(CompletionCommit::RemoteRef { draft })
         }
     }
 }
@@ -548,7 +603,7 @@ mod tests {
     }
 
     #[test]
-    fn at_commit_replaces_the_token_with_the_leaf_and_appends_a_ref() {
+    fn at_commit_replaces_the_token_with_an_inline_path_mention() {
         let at = completion(AppCompletionTrigger::At, 4, 11);
         let commit = commit_item(
             &at,
@@ -556,18 +611,12 @@ mod tests {
             "see @readme",
         )
         .expect("remote commit");
-        match commit {
-            CompletionCommit::RemoteRef { draft, remote_ref } => {
-                assert_eq!(draft, "see readme.md ");
-                assert_eq!(remote_ref.full_path, "/work/docs/readme.md");
-                assert_eq!(remote_ref.display_path, "relative/leaf");
-                assert_eq!(
-                    remote_ref.kind,
-                    crate::app_state::snapshot::AppRemoteEntryKind::File
-                );
+        assert_eq!(
+            commit,
+            CompletionCommit::RemoteRef {
+                draft: "see @relative/leaf ".to_owned(),
             }
-            other => panic!("unexpected commit {other:?}"),
-        }
+        );
 
         let directory = commit_item(
             &completion(AppCompletionTrigger::At, 3, 9),
@@ -575,16 +624,21 @@ mod tests {
             "at @alpha",
         )
         .expect("directory commit");
-        match directory {
-            CompletionCommit::RemoteRef { draft, remote_ref } => {
-                assert_eq!(draft, "at alpha ");
-                assert_eq!(
-                    remote_ref.kind,
-                    crate::app_state::snapshot::AppRemoteEntryKind::Directory
-                );
+        assert_eq!(
+            directory,
+            CompletionCommit::RemoteRef {
+                draft: "at @relative/leaf/ ".to_owned(),
             }
-            other => panic!("unexpected commit {other:?}"),
-        }
+        );
+
+        let mut spaced = remote_item("/work/my doc.md", false);
+        spaced.subtitle = "docs/my doc.md".to_owned();
+        assert_eq!(
+            commit_item(&at, &spaced, "see @readme"),
+            Some(CompletionCommit::RemoteRef {
+                draft: "see @\"docs/my doc.md\" ".to_owned(),
+            })
+        );
 
         assert_eq!(
             commit_item(
@@ -619,29 +673,54 @@ mod tests {
     }
 
     #[test]
-    fn recognized_inline_tokens_matches_only_known_leading_commands_and_skills() {
+    fn recognized_inline_tokens_matches_commands_skills_and_at_mentions() {
         let catalog = vec![
             command_item("/review", AppCompletionItemKind::Skill, false),
             command_item("compact", AppCompletionItemKind::Command, true),
         ];
         assert_eq!(
-            recognized_inline_tokens("/review check the diff", &catalog),
-            vec![AppDraftInlineToken {
-                start_utf16: 0,
-                end_utf16: 7,
-                kind: AppCompletionItemKind::Skill,
-            }]
+            recognized_inline_tokens("/review check @src/main.rs and @docs/", &catalog, None),
+            vec![
+                AppDraftInlineToken {
+                    start_utf16: 0,
+                    end_utf16: 7,
+                    kind: AppCompletionItemKind::Skill,
+                },
+                AppDraftInlineToken {
+                    start_utf16: 14,
+                    end_utf16: 26,
+                    kind: AppCompletionItemKind::RemoteFile,
+                },
+                AppDraftInlineToken {
+                    start_utf16: 31,
+                    end_utf16: 37,
+                    kind: AppCompletionItemKind::RemoteDirectory,
+                },
+            ]
         );
         assert_eq!(
-            recognized_inline_tokens("/COMPACT", &catalog),
+            recognized_inline_tokens("/COMPACT", &catalog, None),
             vec![AppDraftInlineToken {
                 start_utf16: 0,
                 end_utf16: 8,
                 kind: AppCompletionItemKind::Command,
             }]
         );
-        assert!(recognized_inline_tokens("/Users/me/file.rs", &catalog).is_empty());
-        assert!(recognized_inline_tokens("/unknown arg", &catalog).is_empty());
-        assert!(recognized_inline_tokens("please /review", &catalog).is_empty());
+        assert_eq!(
+            recognized_inline_tokens("check @\"docs/my file.md\" now", &catalog, None),
+            vec![AppDraftInlineToken {
+                start_utf16: 6,
+                end_utf16: 24,
+                kind: AppCompletionItemKind::RemoteFile,
+            }]
+        );
+        // An actively edited `@query` popup span is not highlighted prematurely.
+        let active_at = completion(AppCompletionTrigger::At, 6, 11);
+        assert!(recognized_inline_tokens("check @read", &catalog, Some(&active_at)).is_empty());
+        // Paths, unknown commands, and email addresses are never highlighted.
+        assert!(recognized_inline_tokens("/Users/me/file.rs", &catalog, None).is_empty());
+        assert!(recognized_inline_tokens("/unknown arg", &catalog, None).is_empty());
+        assert!(recognized_inline_tokens("please /review", &catalog, None).is_empty());
+        assert!(recognized_inline_tokens("email user@example.com", &catalog, None).is_empty());
     }
 }

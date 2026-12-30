@@ -1286,6 +1286,28 @@ test('session.send restages a staged file through the native upload receipt', as
     name: 'report.pdf',
     bytes: 'pdf-bytes',
   }])
+
+  // A remote_ref pointing at a real file also stages into a native file card
+  // when fileUploads is available, while directories keep `@path/` mention text.
+  uploads.length = 0
+  await fixture.call('session.send', {
+    ...fixture.session,
+    content: [
+      { type: 'text', text: 'check this' },
+      { type: 'remote_ref', path, kind: 'file' },
+      { type: 'remote_ref', path: directory, kind: 'directory' },
+    ],
+  })
+  assert.deepEqual(fixture.trace.at(-1)[1].content, [
+    { type: 'text', text: 'check this' },
+    { type: 'file', receiptId: 'receipt-1' },
+    { type: 'text', text: `@${directory}/` },
+  ])
+  assert.deepEqual(uploads, [{
+    sessionId: fixture.session.session_id,
+    name: 'report.pdf',
+    bytes: 'pdf-bytes',
+  }])
 })
 
 test('session.send fails closed on staged files without a native upload store', async t => {

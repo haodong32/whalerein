@@ -940,33 +940,11 @@ mod picker_scenario_tests {
             .await
             .expect("commit");
         let snapshot = conversation(&controller);
-        assert_eq!(snapshot.draft.as_deref(), Some("please review README.md "));
-        assert_eq!(snapshot.draft_remote_refs.len(), 1);
-        assert_eq!(
-            snapshot.draft_remote_refs[0].full_path,
-            "/Users/me/whalerein/README.md"
-        );
-
-        // Committing the same path again does not duplicate the reference.
-        controller
-            .dispatch(AppAction::UpdateComposerCursor {
-                text: "please review README.md @read".to_owned(),
-                cursor_utf16: 29,
-            })
-            .await
-            .expect("cursor");
-        let completion = conversation(&controller).completion.expect("popup");
-        let readme = completion
-            .items
-            .iter()
-            .find(|item| item.title == "README.md")
-            .expect("readme item")
-            .clone();
-        controller
-            .dispatch(AppAction::ApplyComposerCompletion { item_id: readme.id })
-            .await
-            .expect("commit again");
-        assert_eq!(conversation(&controller).draft_remote_refs.len(), 1);
+        assert_eq!(snapshot.draft.as_deref(), Some("please review @README.md "));
+        assert!(snapshot.draft_remote_refs.is_empty());
+        assert_eq!(snapshot.draft_inline_tokens.len(), 1);
+        assert_eq!(snapshot.draft_inline_tokens[0].start_utf16, 14);
+        assert_eq!(snapshot.draft_inline_tokens[0].end_utf16, 24);
     }
 
     #[tokio::test]

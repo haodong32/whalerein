@@ -657,6 +657,7 @@ final class AppStateBridgeTests: XCTestCase {
 
         let atBridge = try AppStateBridge.scenario("picker.completion-at")
         XCTAssertEqual(atBridge.draftText, "please review @read")
+        XCTAssertTrue(atBridge.composerInlineTokenRanges.isEmpty)
         let itemId = try XCTUnwrap(atBridge.composerCompletionPresentation?.items.first?.id)
         atBridge.applyComposerCompletion(itemId)
         let atSettled = await atBridge.waitForPushedProjection(timeout: .seconds(2)) {
@@ -664,8 +665,9 @@ final class AppStateBridgeTests: XCTestCase {
         }
         XCTAssertTrue(atSettled)
         await Task.yield()
-        XCTAssertFalse(atBridge.draftText.contains("@read"))
-        XCTAssertFalse(atBridge.composerDraftItems.isEmpty)
+        XCTAssertEqual(atBridge.draftText, "please review @README.md ")
+        XCTAssertEqual(atBridge.composerInlineTokenRanges, [NSRange(location: 14, length: 10)])
+        XCTAssertTrue(atBridge.composerDraftItems.isEmpty)
     }
 
     func testSubsequentConversationSnapshotDoesNotOverwriteActiveDraftText() throws {
