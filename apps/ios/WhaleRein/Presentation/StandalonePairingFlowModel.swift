@@ -35,7 +35,7 @@ final class StandalonePairingFlowModel {
     /// Text in the manual-link drawer. Purely local input state.
     private(set) var invitationText: String = ""
 
-    private var bridge: AppStateBridge
+    private var bridge: AppStateBridge?
     private let actions: StandalonePairingFlowActions
     /// The link that arrived while another pairing step (preflight, pairing start
     /// or the fingerprint decision) was in flight. Core rejects a second
@@ -59,7 +59,7 @@ final class StandalonePairingFlowModel {
     var preflightOverride: ((String) async throws -> InvitationPreflight)?
     /// Test seam: the bridge this flow currently drives (it changes after a CA
     /// reload). Production code always uses the private stored bridge.
-    var bridgeForTesting: AppStateBridge { bridge }
+    var bridgeForTesting: AppStateBridge? { bridge }
     #endif
 
     init(
@@ -76,7 +76,7 @@ final class StandalonePairingFlowModel {
 
     /// Confirmed Host prompt rendered from the Core projection.
     var prompt: PairingPrompt? {
-        guard let prompt = bridge.shell?.pairing.prompt,
+        guard let prompt = bridge?.shell?.pairing.prompt,
               let accessURL = URL(string: prompt.accessUrl) else { return nil }
         return PairingPrompt(
             hostId: prompt.hostId,
@@ -96,7 +96,7 @@ final class StandalonePairingFlowModel {
     /// post-decision commit window.
     var isBusy: Bool {
         if isSubmitting || isCAWorking || isAwaitingDecisionResult { return true }
-        if attemptStarted, prompt == nil, bridge.shell?.pairing.outcome == nil {
+        if attemptStarted, prompt == nil, bridge?.shell?.pairing.outcome == nil {
             return true
         }
         return false
@@ -203,7 +203,7 @@ final class StandalonePairingFlowModel {
         failureCode = nil
         failureKey = nil
         isAwaitingDecisionResult = true
-        await bridge.decidePairing(
+        await bridge?.decidePairing(
             approved: true,
             expectedFingerprint: prompt.fingerprint
         )
@@ -216,7 +216,7 @@ final class StandalonePairingFlowModel {
         // Rejecting is a local decision: the terminal `cancelled` outcome must
         // not surface as a failure after the container returns to the scanner.
         attemptStarted = false
-        await bridge.decidePairing(approved: false, expectedFingerprint: nil)
+        await bridge?.decidePairing(approved: false, expectedFingerprint: nil)
         preflight = nil
         drawer = nil
         flowErrorKey = nil
@@ -230,7 +230,7 @@ final class StandalonePairingFlowModel {
     func cancelConfirmation() async {
         attemptStarted = false
         isAwaitingDecisionResult = false
-        await bridge.cancelPairing()
+        await bridge?.cancelPairing()
         preflight = nil
         drawer = nil
         flowErrorKey = nil
@@ -308,7 +308,7 @@ final class StandalonePairingFlowModel {
     /// access failure that changes the root lifecycle. Stale outcomes (one from
     /// an attempt this flow never started) are ignored.
     func applyPairingProjection() -> StandalonePairingProjectionEvent? {
-        let pairing = bridge.shell?.pairing
+        let pairing = bridge?.shell?.pairing
         guard let outcome = pairing?.outcome else { return nil }
         guard attemptStarted else { return nil }
         attemptStarted = false
@@ -359,6 +359,14 @@ final class StandalonePairingFlowModel {
         }
     }
 
+    /// Drop the controller reference during temporary-session teardown so the
+    /// Core bridge and its file handles are released before activation opens the
+    /// same Standalone instance directory again. Active-standalone flows never
+    /// call this; their runtime continues to own the bridge.
+    func releaseBridge() {
+        bridge = nil
+    }
+
     // MARK: - Private
 
     /// One submission at a time across preflight and the Core pairing submit,
@@ -397,6 +405,10 @@ final class StandalonePairingFlowModel {
         lastInvitation = raw
         attemptStarted = true
         do {
+            guard let bridge else {
+                attemptStarted = false
+                return
+            }
             try await bridge.submitPairing(uri: raw)
         } catch {
             attemptStarted = false
@@ -426,6 +438,7 @@ final class StandalonePairingFlowModel {
             return try await preflightOverride(raw)
         }
         #endif
+        guard let bridge else { throw CancellationError() }
         return try await bridge.pairingPreflight(uri: raw)
     }
 

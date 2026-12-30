@@ -34,6 +34,7 @@
   let caPem = $state('');
   let caFileName = $state('');
   let caError = $state('');
+  let caFileInput: HTMLInputElement | undefined;
   let parsed = $state<EnrollUriInfo | null>(null);
   // The exact input the current `parsed` verdict belongs to. Derived state only
   // trusts the verdict while the field still holds that value, so a stale
@@ -134,6 +135,15 @@
     caPem = '';
     caFileName = '';
     caError = '';
+  }
+
+  async function chooseCaFile() {
+    if (caMode !== 'file') {
+      caMode = 'file';
+      caError = '';
+      await tick();
+    }
+    caFileInput?.click();
   }
 
   function clearCa() {
@@ -381,7 +391,7 @@
                 size="sm"
                 type="button"
                 variant={caMode === 'file' ? 'secondary' : 'ghost'}
-                onclick={() => switchCaMode('file')}
+                onclick={() => void chooseCaFile()}
               >
                 Choose a file
               </Button>
@@ -396,10 +406,12 @@
             </div>
             {#if caMode === 'file'}
               <input
-                class="enroll-file"
+                bind:this={caFileInput}
+                class="enroll-file sr-only"
                 type="file"
                 accept=".pem,.crt,.cer"
                 aria-label="CA certificate file"
+                tabindex="-1"
                 disabled={busy}
                 onchange={readCaFile}
               />
@@ -523,9 +535,6 @@
     margin-block-start: 10px;
     padding-block-start: 10px;
     border-top: 1px solid var(--hub-hairline);
-  }
-  .enroll-file {
-    font-size: 12px;
   }
   .enroll-steps {
     display: grid;

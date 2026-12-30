@@ -74,7 +74,7 @@ struct SessionListHeaderSection: View {
 }
 
 /// Compact Agents status summary pill on the right of the Hub status strip.
-private struct SessionAgentsSummaryPill: View {
+struct SessionAgentsSummaryPill: View {
     let agents: [SessionListAgentSummary]
     let onTap: () -> Void
 
@@ -128,17 +128,17 @@ private struct SessionAgentsSummaryPill: View {
         return Color(.tertiaryLabel)
     }
 
-    private var label: String {
-        if onlineCount == agents.count {
+    var label: String {
+        if onlineCount == enabledAgents.count {
             return String.localizedStringWithFormat(
                 NSLocalizedString(L10nKey.sessionsAgentsPillCount.rawValue, comment: ""),
-                Int64(agents.count)
+                Int64(enabledAgents.count)
             )
         }
         return String.localizedStringWithFormat(
             NSLocalizedString(L10nKey.sessionsAgentsPillReady.rawValue, comment: ""),
             Int64(onlineCount),
-            Int64(agents.count)
+            Int64(enabledAgents.count)
         )
     }
 }

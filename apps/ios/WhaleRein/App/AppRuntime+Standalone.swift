@@ -52,6 +52,7 @@ final class StandalonePairingFlowSession {
         await model.cancelConfirmation()
         guard isTemporary, let bridge else { return }
         self.bridge = nil
+        model.releaseBridge()
         bridge.closeConversation()
         await bridge.stopHostMonitorAndWait()
     }

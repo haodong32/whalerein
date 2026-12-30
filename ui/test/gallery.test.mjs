@@ -531,6 +531,36 @@ test('AC-01.gallery every reviewed component renders from the built gallery', as
   }
 });
 
+test('AC-01.progress indeterminate fill is animated while determinate fill is steady', async () => {
+  const { context, page } = await openPage(harness.browser, {
+    viewport: { width: 1280, height: 900 }
+  });
+  try {
+    await visit(page, 'Progress');
+    const indeterminate = page
+      .getByRole('progressbar', { name: 'Checking status' })
+      .locator('.wr-progress-fill');
+    const moving = await indeterminate.evaluate((element) => {
+      const style = getComputedStyle(element);
+      return { name: style.animationName, duration: style.animationDuration };
+    });
+    assert.notEqual(
+      moving.name,
+      'none',
+      'indeterminate progress must animate rather than freeze at 35%'
+    );
+    assert.ok(parseFloat(moving.duration) > 0, 'indeterminate progress needs a running duration');
+
+    const determinate = page
+      .getByRole('progressbar', { name: 'Progress 65%' })
+      .locator('.wr-progress-fill');
+    const steady = await determinate.evaluate((element) => getComputedStyle(element).animationName);
+    assert.equal(steady, 'none', 'determinate progress must not sweep like unknown progress');
+  } finally {
+    await context.close();
+  }
+});
+
 async function visit(page, component) {
   await page.goto(`${harness.baseURL}/?library-review=${component}&theme=light`);
   await page.getByTestId('library-review').waitFor({ state: 'visible' });

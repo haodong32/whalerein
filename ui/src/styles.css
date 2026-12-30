@@ -591,6 +591,23 @@
   border-radius: inherit;
   transition: width 160ms;
 }
+.wr-progress-fill.wr-progress-indeterminate {
+  animation: wr-progress-indeterminate 1.2s ease-in-out infinite;
+}
+@keyframes wr-progress-indeterminate {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(286%);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .wr-progress-fill.wr-progress-indeterminate {
+    animation: none;
+    transform: translateX(92.857%);
+  }
+}
 .wr-toast-description {
   color: var(--wr-text-muted) !important;
   font-size: 13px;

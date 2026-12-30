@@ -390,6 +390,23 @@ final class SessionsProjectDrilldownSnapshots: XCTestCase {
             state: "archived-only"
         )
     }
+
+    func test_noEnabledAgents() async throws {
+        let bridge = try await SessionBucketFixtures.scenarioBridge()
+        SessionBucketFixtures.applySessionList(
+            bridge,
+            displayState: .empty,
+            emptyReason: .noEnabledAgents,
+            cwdFilter: project.cwd
+        )
+        assertSnapshotView(
+            screen(bridge),
+            bucket: .sessions,
+            kind: .screen,
+            component: "project-sessions",
+            state: "no-enabled-agents"
+        )
+    }
 }
 
 // MARK: - Root list, Projects mode

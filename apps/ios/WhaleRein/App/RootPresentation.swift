@@ -63,6 +63,15 @@ final class RootPresentation {
         standalonePairingIsRoot = false
     }
 
+    /// A newer root-owned surface now owns the user's attention. Invalidate any
+    /// in-flight fork so its completion becomes a notice instead of navigating
+    /// away, dismissing this surface, or raising a stale failure over it.
+    func invalidateForkPresentation() {
+        forkPresentationToken &+= 1
+        forkingSessionId = nil
+        forkFailure = nil
+    }
+
     /// Drop every root-owned surface that belongs to the identity being torn
     /// down, including sheets, the fork banner and the fork failure alert.
     func dismissOwnedSheets(preservingStandalonePairing: Bool = false) {
