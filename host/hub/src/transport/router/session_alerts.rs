@@ -1620,15 +1620,10 @@ async fn run_session_alert_watch(
                         ..
                     } => {
                         tracker.note_live_ended(committed);
-                        if baseline_installed {
-                            if let Some(hub) = hub.upgrade() {
-                                hub.record_session_activity(
-                                    &target.session_public,
-                                    false,
-                                    Some(now_ms),
-                                );
-                            }
-                        }
+                        // An attempt settlement is not the native turn
+                        // boundary: DSH can settle or retry a step and keep
+                        // the turn running. Only RunPhaseChanged(false) may
+                        // end the cached turn and advance its watermark.
                         None
                     }
                     SourceEvent::ApprovalRequested(_)

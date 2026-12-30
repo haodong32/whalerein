@@ -2122,6 +2122,56 @@ mod answer_validation_tests {
     }
 
     #[tokio::test]
+    async fn stale_but_available_inventory_retains_live_session_flags() {
+        use crate::synthetic::{session, SyntheticInstanceSpec};
+        use crate::types::StoreKind;
+        use crate::SyntheticAdapter;
+
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(HubConfig::new(dir.path())).unwrap();
+        let authority = crate::AuthorityId::parse("cloud:acct:ws").unwrap();
+        hub.set_authority(authority.clone(), ServiceMode::Cloud)
+            .unwrap();
+        let mut live = session("native-1", "Waiting", true, true, None);
+        live.running = true;
+        live.queued_prompts = 2;
+        live.needs_confirmation = true;
+        let adapter = Arc::new(SyntheticAdapter::new(vec![SyntheticInstanceSpec::new(
+            "dsh-a",
+            "DSH · web",
+            "fp-a",
+            StoreKind::Isolated,
+        )
+        .with_session(live)]));
+        hub.register_adapter(adapter).unwrap();
+        let source = hub.discover().await.unwrap().remove(0);
+        let attached = hub.attach(&source).await.unwrap();
+        hub.set_checked(&attached.public_id, true).unwrap();
+        hub.refresh_inventory(&attached.public_id).await.unwrap();
+        let row = hub
+            .store()
+            .instance_by_public(authority.as_str(), &attached.public_id)
+            .unwrap()
+            .expect("attached row");
+        hub.store()
+            .set_inventory_state(authority.as_str(), &row, Availability::Stale)
+            .unwrap();
+
+        let visible = hub.owner_sessions(&attached.public_id).unwrap();
+        assert_eq!(visible.availability, Availability::Stale);
+        let visible = &visible.sessions[0];
+        assert!(
+            visible.running,
+            "a stale-but-available Agent keeps running state"
+        );
+        assert_eq!(visible.queued_prompts, 2);
+        assert!(
+            visible.needs_confirmation,
+            "a stale-but-available Agent keeps pending confirmation state"
+        );
+    }
+
+    #[tokio::test]
     async fn reconcile_live_catalog_keeps_unobserved_pages_fresh() {
         use crate::synthetic::{session, InventoryMode, SyntheticInstanceSpec};
         use crate::types::StoreKind;

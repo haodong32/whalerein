@@ -145,8 +145,10 @@ func (s *Server) handleCredentialReplacement(w http.ResponseWriter, r *http.Requ
 			Incarnation:        replacement.Credential.Incarnation,
 			AuthorityPublicKey: replacement.Credential.AuthorityPublicKey,
 		},
-		State:    replacement.State,
-		Revision: replacement.Revision,
+		CredentialIssued: replacement.CredentialIssued,
+		OperationID:      replacement.OperationID,
+		State:            replacement.State,
+		Revision:         replacement.Revision,
 	})
 }
 
@@ -176,8 +178,14 @@ type issuedCredentialResponse struct {
 
 type credentialReplacementResponse struct {
 	Credential issuedCredentialResponse `json:"credential"`
-	State      string                   `json:"state"`
-	Revision   string                   `json:"revision"`
+	// CredentialIssued is an additive receipt discriminator: a committed
+	// replay returns false with a credential-free placeholder so clients do
+	// not mistake the intentionally absent one-time secret for a protocol
+	// fault. Older clients ignore both receipt fields.
+	CredentialIssued bool   `json:"credentialIssued"`
+	OperationID      string `json:"operationId,omitempty"`
+	State            string `json:"state"`
+	Revision         string `json:"revision"`
 }
 
 // externalReadAuth accepts the admin bearer for administrative reads.

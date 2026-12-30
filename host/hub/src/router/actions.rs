@@ -1033,7 +1033,11 @@ impl Hub {
         if !row.checked {
             return Err(HubError::NotChecked);
         }
-        let online = row.availability == Availability::Online;
+        // Stale means a live attached Agent whose directory backfill is still
+        // incomplete. It is advertised as available, so it keeps the live
+        // running/queued/confirmation projection; only a genuinely offline or
+        // conflicted Agent masks those fields.
+        let online = matches!(row.availability, Availability::Online | Availability::Stale);
         let visible = self
             .inventory
             .visible_sessions(binding.authority.as_str(), &row)?;

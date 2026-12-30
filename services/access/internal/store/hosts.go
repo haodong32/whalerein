@@ -145,7 +145,13 @@ func (s *Store) SetHostAuthorizationKey(ctx context.Context, hostID string, publ
 	}
 	cmd, err := s.db.Exec(ctx, `
 		UPDATE hosts SET hybrid_authorization_public_key = ?2
-		WHERE host_id = ?1 AND hybrid_authorization_public_key IS NULL`, hostID, publicKey)
+		WHERE host_id = ?1 AND hybrid_authorization_public_key IS NULL
+		  AND (
+		      (relay_credential_hash IS NOT NULL AND disabled_at IS NULL)
+		      OR EXISTS (
+		          SELECT 1 FROM external_enrollments e WHERE e.host_id = hosts.host_id
+		      )
+		  )`, hostID, publicKey)
 	if err != nil {
 		return fmt.Errorf("set host authorization key: %w", err)
 	}
@@ -160,6 +166,11 @@ func (s *Store) SetHostAuthorizationKey(ctx context.Context, hostID string, publ
 			return ErrNotFound
 		}
 		return fmt.Errorf("read host authorization key: %w", err)
+	}
+	if len(existing) == 0 {
+		// The host row exists but has no live enrollment authority: either the
+		// managed enrollment was evicted or the legacy Host was disabled.
+		return ErrNotFound
 	}
 	if !bytes.Equal(existing, publicKey) {
 		return ErrConflict

@@ -448,6 +448,15 @@ func TestEvictionClearsManagedHostAuthorizationKey(t *testing.T) {
 	if _, err := s.HostAuthorizationKey(ctx, "host-other"); err != nil {
 		t.Fatalf("unrelated managed Host key was cleared: %v", err)
 	}
+	// A HostReady verification that observed the enrollment just before
+	// eviction can reach RememberKey afterwards. Without a live enrollment it
+	// must not resurrect the evicted Host's signing authority.
+	if err := s.SetHostAuthorizationKey(ctx, "host-managed", key); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("late pin after eviction = %v, want ErrNotFound", err)
+	}
+	if _, err := s.HostAuthorizationKey(ctx, "host-managed"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("late pin resurrected evicted managed Host key: %v", err)
+	}
 
 	// A returning Host re-pins after a verified enrollment becomes ready.
 	enrollCloudHost(t, s, "workspace", "host-managed", "2", "enroll-return", now.Add(time.Second))

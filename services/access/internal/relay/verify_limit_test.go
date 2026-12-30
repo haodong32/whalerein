@@ -179,6 +179,63 @@ func TestFenceRateLimitAppliesAfterAuthentication(t *testing.T) {
 	}
 }
 
+func TestFenceRetryableFailureReleasesTheSignedRequestForRetry(t *testing.T) {
+	// The rate limiter rejects after authentication but before any fence write.
+	// The same signed request must remain retryable instead of becoming a
+	// one-time signature replay against a fence that never advanced.
+	limited, authority, _ := newFenceLimitedService(t, 1, 1)
+	if err := limited.Fence(context.Background(), fenceRequest("session-a")); err != nil {
+		t.Fatalf("first signed fence: %v", err)
+	}
+	authority.released = nil
+	retry := fenceRequest("session-b")
+	if err := limited.Fence(context.Background(), retry); !errors.Is(err, ErrFenceRateLimited) {
+		t.Fatalf("rate-limited fence = %v, want ErrFenceRateLimited", err)
+	}
+	if len(authority.released) != 1 || authority.released[0].AttachmentScope != "session-b" {
+		t.Fatalf("released relay signatures = %+v, want the rate-limited request", authority.released)
+	}
+
+	// A transient metadata failure also produced no durable fence and must
+	// release the signature so the Host can retry the identical request.
+	service, authority, metadata := newFenceLimitedService(t, 0, 0)
+	metadata.bumpFenceErr = errors.New("temporary sqlite outage")
+	retry = fenceRequest("session-a")
+	if err := service.Fence(context.Background(), retry); err == nil {
+		t.Fatal("store failure was not reported")
+	}
+	if len(authority.released) != 1 || authority.released[0].AttachmentScope != "session-a" {
+		t.Fatalf("released relay signatures = %+v, want the failed store mutation", authority.released)
+	}
+	metadata.bumpFenceErr = nil
+	if err := service.Fence(context.Background(), retry); err != nil {
+		t.Fatalf("retrying the same signed request after recovery: %v", err)
+	}
+	if generation := metadata.fences[metadata.fenceKey("host-1", "session-a")]; generation != 1 {
+		t.Fatalf("fence generation = %d, want 1 after retry", generation)
+	}
+}
+
+func TestFinishRetryableFailureReleasesTheSignedRequestForRetry(t *testing.T) {
+	service, authority, metadata, payloads := newLimitedService(t, 0, 0)
+	metadata.grant = testGrant()
+	object := testObject()
+	metadata.objects[object.ObjectID] = object
+	payloads.finishErr = ErrProviderUnavailable
+
+	req := FinishRequest{
+		ObjectRequest:   verifyRequest(object),
+		CiphertextBytes: uint64(object.Length),
+		SHA256:          object.Digest,
+	}
+	if _, err := service.Finish(context.Background(), req); !errors.Is(err, ErrProviderUnavailable) {
+		t.Fatalf("transient finish failure = %v, want ErrProviderUnavailable", err)
+	}
+	if len(authority.released) != 1 || authority.released[0].ObjectID != object.ObjectID {
+		t.Fatalf("released relay signatures = %+v, want %s", authority.released, object.ObjectID)
+	}
+}
+
 // TestFenceRateLimitConfiguration proves zero values select the documented
 // fence defaults, a negative rate disables the bound, and the per-Host cap
 // rejects a negative value.
