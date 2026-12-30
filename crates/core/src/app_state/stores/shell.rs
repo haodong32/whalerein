@@ -1147,6 +1147,10 @@ impl ShellStore {
             cloud,
             ..ShellIdentity::default()
         };
+        // Dropping the visible identity projection is not enough: an async
+        // push response captured before Forget/Revoke must also be fenced from
+        // resurrecting registration state on the cleared identity.
+        self.reset_push();
         self.bump();
     }
 }
@@ -2239,5 +2243,50 @@ mod tests {
         assert_eq!(store.snapshot().push, PushSnapshot::default());
         store.apply_push_for_generation(gen2, settled_gen1);
         assert_eq!(store.snapshot().push, PushSnapshot::default());
+    }
+
+    #[test]
+    fn identity_reset_fences_in_flight_push_generation() {
+        let mut store = ShellStore::default();
+        let old_generation = store.current_push_generation();
+        let old_pending = PushSnapshot {
+            sync_pending: true,
+            registration_ready: false,
+            ..PushSnapshot::default()
+        };
+        let old_settled = PushSnapshot {
+            sync_pending: false,
+            registration_ready: true,
+            ..PushSnapshot::default()
+        };
+        store.apply_push_for_generation(old_generation, old_pending);
+        assert!(store.snapshot().push.sync_pending);
+
+        store.reset_identity();
+        assert_eq!(store.snapshot().push, PushSnapshot::default());
+        assert!(
+            store.current_push_generation() > old_generation,
+            "an identity reset must advance the push fence"
+        );
+
+        // The old identity's in-flight response arrives after Forget/Revoke.
+        store.apply_push_for_generation(old_generation, old_settled);
+        assert_eq!(
+            store.snapshot().push,
+            PushSnapshot::default(),
+            "a pre-reset push response must not resurrect registration state"
+        );
+
+        // The replacement identity's retry at its own current generation is
+        // still admitted.
+        let new_generation = store.current_push_generation();
+        let new_pending = PushSnapshot {
+            sync_pending: true,
+            registration_ready: false,
+            last_error_code: None,
+            ..PushSnapshot::default()
+        };
+        store.apply_push_for_generation(new_generation, new_pending.clone());
+        assert_eq!(store.snapshot().push, new_pending);
     }
 }

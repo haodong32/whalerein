@@ -8523,6 +8523,21 @@ async fn select_model_read_back_survives_a_passive_read_started_while_selecting(
         1,
         "confirming a receipt with a selected choice must not trigger a redundant read-back"
     );
+    let persisted = backend
+        .cached_session_models
+        .lock()
+        .expect("cached session models")
+        .get(&("host-a".to_owned(), "session-1".to_owned()))
+        .cloned()
+        .expect("the confirmed selection is persisted");
+    assert_eq!(
+        persisted
+            .next
+            .as_ref()
+            .and_then(|next| next.effort.as_deref()),
+        Some("high"),
+        "a stale passive model read must not overwrite the persisted confirmed selection"
+    );
 }
 
 #[tokio::test]
