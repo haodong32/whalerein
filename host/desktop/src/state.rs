@@ -2184,6 +2184,22 @@ mod harness_tests {
 
     #[tokio::test]
     async fn the_cloud_monitor_refreshes_an_expired_signed_in_account() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", server.local_addr().unwrap());
+        let responder = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let (mut stream, _) = server.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            let body = "{}";
+            let reply = format!(
+                "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(reply.as_bytes()).await;
+        });
+
         let (app, _runtime) = standalone_app().await;
         let state = app.state();
         state.set_service_runtime(ServiceRuntime {
@@ -2197,11 +2213,15 @@ mod harness_tests {
             enrolled: true,
             ..ServiceRuntime::default()
         });
-        let _ = tokio::time::timeout(
-            std::time::Duration::from_millis(200),
-            monitor_cloud(app.handle()),
+        let client = AccountClient::new(
+            CloudEnvironment::Production,
+            crate::test_support::INSTALLATION,
         )
-        .await;
+        .with_api_origin(origin);
+        let _ = state
+            .sync_cloud_with_client(&|| {}, true, false, &client)
+            .await;
+        responder.await.unwrap();
         assert_eq!(state.sign_in_status().state, SignInState::Expired);
     }
 
@@ -3096,6 +3116,22 @@ mod harness_tests {
 
     #[tokio::test]
     async fn expired_sessions_clear_credentials_and_require_a_new_sign_in() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", server.local_addr().unwrap());
+        let responder = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let (mut stream, _) = server.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            let body = "{}";
+            let reply = format!(
+                "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(reply.as_bytes()).await;
+        });
+
         let app = MockApp::new();
         app.configure(Mode::Cloud, None);
         let _runtime = crate::test_support::start_runtime(&app).await;
@@ -3118,7 +3154,16 @@ mod harness_tests {
             paired: None,
             pre_mint_claim_ids: Default::default(),
         });
-        state.retry_cloud(app.handle()).await.unwrap();
+        let client = AccountClient::new(
+            CloudEnvironment::Production,
+            crate::test_support::INSTALLATION,
+        )
+        .with_api_origin(origin);
+        state
+            .sync_cloud_with_client(&|| {}, true, true, &client)
+            .await
+            .unwrap();
+        responder.await.unwrap();
         let view = state.sign_in_status();
         assert_eq!(view.state, SignInState::Expired);
         assert!(view.error.is_some());
