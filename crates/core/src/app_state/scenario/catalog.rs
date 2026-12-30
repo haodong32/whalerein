@@ -945,7 +945,7 @@ fn picker_scenario(id: &str) -> Option<Scenario> {
                     can_browse: true,
                     items: Vec::new(),
                 }),
-                None,
+                Some("/re".to_owned()),
                 Vec::new(),
                 Vec::new(),
             ),
@@ -973,12 +973,12 @@ fn picker_scenario(id: &str) -> Option<Scenario> {
                     None,
                     Some(CompletionSeed {
                         cursor_utf16: text.chars().map(char::len_utf16).sum::<usize>() as u32,
-                        text,
+                        text: text.clone(),
                         status: AppCompletionStatus::Ready,
                         can_browse: true,
                         items,
                     }),
-                    None,
+                    Some(text),
                     Vec::new(),
                     Vec::new(),
                 )
